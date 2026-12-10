@@ -36,8 +36,11 @@
 // Quarantine: after Quarantine the vault head points into the old file, so
 // Seal refuses. Rebase writes a keyed log-rebased entry (second entry of the
 // fresh log) committing to the old head and to the quarantined file's name and
-// SHA-256; the caller stores its seq/MAC as the new head. Verify accepts the
-// log-quarantined/log-rebased pair only in that position and only keyed.
+// SHA-256, and naming the key it is MAC'd under (Requester = key id, see
+// keyID); the caller stores its seq/MAC as the new head. Verify accepts the
+// log-quarantined/log-rebased pair only in that position and only keyed, and
+// starts the rebased log on the one key whose id matches, so later rotations
+// carry verification forward as usual.
 //
 // Events never carry secret values; Event has no byte-slice fields.
 package audit
@@ -83,7 +86,10 @@ const (
 	KindLogRebased     = "log-rebased"     // keyed second entry written by Rebase
 )
 
-const commitLabel = "coffer log-key commit v1"
+const (
+	commitLabel = "coffer log-key commit v1" // rotation: commits to the NEW key
+	keyIDLabel  = "coffer log-key id v1"     // rebase: names the key the entry is MAC'd under
+)
 
 // ErrTampered is matched (errors.Is) by every integrity failure.
 var ErrTampered = errors.New("audit: log tampered")
@@ -102,7 +108,8 @@ func (e *TamperError) Is(target error) bool { return target == ErrTampered }
 func tampered(seq uint64, why string) error { return &TamperError{Seq: seq, Reason: why} }
 
 // Event is one audit record. Seq, Time, Keyed, Prev and MAC are filled in by
-// the log. For kind log-key-rotated, Item holds the new-key commitment.
+// the log. For kind log-key-rotated, Item holds the new-key commitment; for
+// log-rebased, Requester holds the id (keyID) of the key the entry is MAC'd under.
 type Event struct {
 	Seq       uint64    `json:"seq"`
 	Time      time.Time `json:"time"`
@@ -289,9 +296,15 @@ func macOf(key []byte, e Event) ([]byte, error) {
 }
 
 // commit returns hex(HMAC-SHA-256(key, commitLabel || vaultID)).
-func commit(key, vaultID []byte) string {
+func commit(key, vaultID []byte) string { return labelled(key, commitLabel, vaultID) }
+
+// keyID returns hex(HMAC-SHA-256(key, keyIDLabel || vaultID)): it identifies
+// key among the vault's log keys without revealing it.
+func keyID(key, vaultID []byte) string { return labelled(key, keyIDLabel, vaultID) }
+
+func labelled(key []byte, label string, vaultID []byte) string {
 	m := hmac.New(sha256.New, key)
-	m.Write([]byte(commitLabel))
+	m.Write([]byte(label))
 	m.Write(vaultID)
 	return hex.EncodeToString(m.Sum(nil))
 }
@@ -399,7 +412,9 @@ func (l *Log) Seal(keys [][]byte, headSeq uint64, headMAC []byte) (uint64, []byt
 // while the log consists solely of the log-quarantined start entry. It appends
 // a KEYED log-rebased entry (Decision = old head seq, Method = hex old head
 // MAC, Item/ItemID copied from entry 1: the quarantined file's name and
-// SHA-256) and returns the new head for the vault's SetLogHead.
+// SHA-256, Requester = keyID of the current key, so Verify knows which key the
+// rebased log starts on after later rotations) and returns the new head for
+// the vault's SetLogHead.
 func (l *Log) Rebase(keys [][]byte, oldHeadSeq uint64, oldHeadMAC []byte) (uint64, []byte, error) {
 	if len(keys) == 0 {
 		return 0, nil, errors.New("audit: no keys")
@@ -419,8 +434,9 @@ func (l *Log) Rebase(keys [][]byte, oldHeadSeq uint64, oldHeadMAC []byte) (uint6
 	if res.seq != l.seq || res.mac != l.lastMAC {
 		return 0, nil, tampered(l.seq, "file tail differs from the running log")
 	}
-	return l.write(keys[len(keys)-1], Event{
-		Kind: KindLogRebased, Item: l.firstItem, ItemID: l.firstItemID,
+	cur := keys[len(keys)-1]
+	return l.write(cur, Event{
+		Kind: KindLogRebased, Item: l.firstItem, ItemID: l.firstItemID, Requester: keyID(cur, l.vaultID),
 		Decision: strconv.FormatUint(oldHeadSeq, 10), Method: hex.EncodeToString(oldHeadMAC),
 	})
 }
@@ -501,6 +517,19 @@ func verifyFile(path string, vaultID []byte, keys [][]byte, headSeq uint64, head
 	err = scanEntries(f, func(e *Event) error {
 		seq, last = e.Seq, e.MAC
 		res.Entries++
+		if e.Seq == 2 && e.Kind == KindLogRebased && firstKind == KindLogQuarantined {
+			// A rebased log starts on the key named by the rebase entry,
+			// which may be older than the current one after later rekeys.
+			n := 0
+			for i, k := range keys {
+				if hmac.Equal([]byte(e.Requester), []byte(keyID(k, vaultID))) {
+					idx, n = i, n+1
+				}
+			}
+			if n != 1 {
+				return tampered(e.Seq, "log-rebased key id matches no single vault key")
+			}
+		}
 		var key []byte
 		if e.Keyed {
 			if idx >= len(keys) {
@@ -531,7 +560,7 @@ func verifyFile(path string, vaultID []byte, keys [][]byte, headSeq uint64, head
 		if e.Seq == 1 {
 			firstKind, firstItem, firstItemID = e.Kind, e.Item, e.ItemID
 			if e.Kind == KindLogQuarantined && len(keys) > 0 {
-				idx = len(keys) - 1 // a rebased log starts on the current key
+				idx = len(keys) - 1 // until a log-rebased entry names its key
 			}
 		}
 		if e.Kind == KindLogKeyRotated {

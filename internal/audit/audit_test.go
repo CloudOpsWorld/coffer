@@ -644,3 +644,114 @@ func TestInvalidUTF8Requester(t *testing.T) {
 		t.Fatalf("not sanitised: %s", lines(t, p)[0])
 	}
 }
+
+// quarantinedLog returns an opened fresh log holding only log-quarantined.
+func quarantinedLog(t *testing.T) (*Log, string) {
+	t.Helper()
+	l, p := newLog(t)
+	fill(t, l, 2)
+	l.Close()
+	ls := lines(t, p)
+	ls[0] = "garbage"
+	writeLines(t, p, ls)
+	if _, err := Quarantine(p); err != nil {
+		t.Fatal(err)
+	}
+	l2, err := Open(p, vid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l2.Close() })
+	return l2, p
+}
+
+func TestRebasedLogSurvivesLaterRekey(t *testing.T) {
+	l, p := quarantinedLog(t)
+	seq, mac, err := l.Rebase([][]byte{key1, key2}, 9, bytes.Repeat([]byte{9}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.AppendLocked(ev("unlock-failed")); err != nil {
+		t.Fatal(err)
+	}
+	if seq, mac, err = l.Seal([][]byte{key1, key2}, seq, mac); err != nil {
+		t.Fatal(err)
+	}
+	// rekey: (a) vault saved with [k1,k2,k3]; the rebased log still verifies
+	// (pending rotation tolerated)
+	keys := [][]byte{key1, key2, key3}
+	if err := Verify(p, vid, keys, seq, mac); err != nil {
+		t.Fatalf("after vault rekey, before rotation entry: %v", err)
+	}
+	// (b) RotateKey k2->k3, (c) head = rotation entry, then appends under k3
+	if seq, mac, err = l.RotateKey(key2, key3); err != nil {
+		t.Fatal(err)
+	}
+	if seq, mac, err = l.Append(key3, ev("unlock")); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := VerifyReport(p, vid, keys, seq, mac)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.Rebased || rep.Entries != 6 {
+		t.Fatalf("report = %+v", rep)
+	}
+	if err := l.AppendLocked(ev("unlock-failed")); err != nil {
+		t.Fatal(err)
+	}
+	s, m, err := l.Seal(keys, seq, mac)
+	if err != nil || s != 8 {
+		t.Fatalf("seal after rekey: %d %v", s, err)
+	}
+	if err := Verify(p, vid, keys, s, m); err != nil {
+		t.Fatal(err)
+	}
+	// the k2-MAC'd rebase entry does not verify under the k3 id
+	if err := Verify(p, vid, [][]byte{key3}, 0, nil); !errors.Is(err, ErrTampered) {
+		t.Fatalf("k3 only: %v", err)
+	}
+}
+
+func TestRebasedLogSealCompletesPendingRotation(t *testing.T) {
+	l, p := quarantinedLog(t)
+	seq, mac, err := l.Rebase([][]byte{key1, key2}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := [][]byte{key1, key2, key3} // vault rekeyed, rotation entry not written
+	if err := l.AppendLocked(ev("unlock-failed")); err != nil {
+		t.Fatal(err)
+	}
+	s, m, err := l.Seal(keys, seq, mac)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ls := lines(t, p)
+	if len(ls) != 5 || !strings.Contains(ls[3], `"log-key-rotated"`) || !strings.Contains(ls[4], `"seal"`) {
+		t.Fatalf("log = %v", ls)
+	}
+	if err := Verify(p, vid, keys, s, m); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRebaseKeyIDMatchesNoKey(t *testing.T) {
+	l, p := quarantinedLog(t)
+	seq, mac, err := l.Rebase([][]byte{key3}, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Verify(p, vid, [][]byte{key3}, seq, mac); err != nil {
+		t.Fatal(err)
+	}
+	err = Verify(p, vid, [][]byte{key1, key2}, seq, mac)
+	wantTampered(t, err, 2)
+	if !strings.Contains(err.Error(), "key id") {
+		t.Fatalf("unclear error: %v", err)
+	}
+	// key id is bound to the vault
+	wantTampered(t, Verify(p, []byte("another-vault-id"), [][]byte{key3}, 0, nil), 2)
+	// the same key listed twice is ambiguous
+	wantTampered(t, Verify(p, vid, [][]byte{key3, key3}, 0, nil), 2)
+}
