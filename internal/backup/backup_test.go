@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -543,5 +544,45 @@ func TestEmbeddedVaultCopiedOutIsRefused(t *testing.T) {
 	os.WriteFile(raw, vb, 0o600)
 	if _, err := vault.OpenWithRecovery(raw, rk, m.ctr); !errors.Is(err, vault.ErrRollback) {
 		t.Fatalf("OpenWithRecovery(raw backup) = %v, want ErrRollback", err)
+	}
+}
+
+// vault.Restore itself (not only the backup-level checks in front of it)
+// refuses a wrong recovery key before enrolling or writing anything, and
+// refuses an existing dest.
+func TestVaultRestoreDirect(t *testing.T) {
+	old := newMachine(t)
+	v, rk, _ := newVault(t, old)
+	vb := v.ExportForBackup()
+	if vb == nil {
+		t.Fatal("ExportForBackup returned nil")
+	}
+	wrong, _ := recovery.Generate()
+	defer wrong.Wipe()
+
+	m := newMachine(t)
+	dest := m.path("vault.coffer")
+	if _, err := vault.Restore(vb, wrong, dest, newPass, m.be, m.ctr); !errors.Is(err, vault.ErrNoSlot) {
+		t.Fatalf("vault.Restore(wrong key) = %v, want ErrNoSlot", err)
+	}
+	if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dest exists after failed restore: %v", err)
+	}
+	if _, err := os.Lstat(dest + ".lock"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("lock file created on failed restore: %v", err)
+	}
+	if slices.Contains(m.be.Calls(), "Enroll") {
+		t.Fatalf("device enrolled on failed restore: %v", m.be.Calls())
+	}
+
+	os.WriteFile(dest, []byte("precious"), 0o600)
+	if _, err := vault.Restore(vb, rk, dest, newPass, m.be, m.ctr); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("vault.Restore over existing = %v, want fs.ErrExist", err)
+	}
+	if b, _ := os.ReadFile(dest); string(b) != "precious" {
+		t.Fatal("existing dest modified")
+	}
+	if slices.Contains(m.be.Calls(), "Enroll") {
+		t.Fatalf("device enrolled on refused restore: %v", m.be.Calls())
 	}
 }
