@@ -1,0 +1,203 @@
+package agent
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"sync"
+	"time"
+
+	"coffer/internal/audit"
+	"coffer/internal/ipc"
+	"coffer/internal/secmem"
+	"coffer/internal/store"
+)
+
+// Client is a connection to the agent. Safe for concurrent use (calls are
+// serialised on the connection).
+type Client struct {
+	mu   sync.Mutex
+	conn net.Conn
+	br   *bufio.Reader
+}
+
+// Dial connects to the agent at the ipc endpoint name.
+func Dial(name string) (*Client, error) {
+	c, err := ipc.Dial(name)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{conn: c, br: bufio.NewReaderSize(c, maxLine)}, nil
+}
+
+// Close closes the connection.
+func (c *Client) Close() error { return c.conn.Close() }
+
+// Call sends one raw request and returns the raw response. A transport
+// failure is an error; an agent-side refusal is Response.Err. The caller
+// owns (and must wipe) req.Secret and the returned Response.Secret.
+func (c *Client) Call(req Request) (Response, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := writeJSON(c.conn, req); err != nil {
+		return Response{}, err
+	}
+	line, err := readLine(c.br)
+	if err != nil {
+		return Response{}, err
+	}
+	var resp Response
+	err = json.Unmarshal(line, &resp)
+	secmem.Wipe(line)
+	if err != nil {
+		return Response{}, fmt.Errorf("agent: bad response: %w", err)
+	}
+	return resp, nil
+}
+
+func remoteErr(msg string) error {
+	for _, e := range codes {
+		if msg == e.Error() {
+			return e
+		}
+	}
+	return errors.New("agent: " + msg)
+}
+
+// do runs a request; out (if non-nil) receives Data. Any returned secret is
+// handed back to the caller.
+func (c *Client) do(op string, args map[string]string, secret []byte, out any) ([]byte, error) {
+	resp, err := c.Call(Request{Op: op, Args: args, Secret: secret})
+	if err != nil {
+		return nil, err
+	}
+	if !resp.OK {
+		secmem.Wipe(resp.Secret)
+		return nil, remoteErr(resp.Err)
+	}
+	if out != nil && len(resp.Data) > 0 {
+		if err := json.Unmarshal(resp.Data, out); err != nil {
+			secmem.Wipe(resp.Secret)
+			return nil, fmt.Errorf("agent: bad response data: %w", err)
+		}
+	}
+	return resp.Secret, nil
+}
+
+func name(n string) map[string]string { return map[string]string{"name": n} }
+
+func (c *Client) Status() (st Status, err error) {
+	_, err = c.do("status", nil, nil, &st)
+	return
+}
+
+// Unlock unlocks the vault. The caller keeps (and wipes) pass.
+func (c *Client) Unlock(pass []byte) (info UnlockInfo, err error) {
+	_, err = c.do("unlock", nil, pass, &info)
+	return
+}
+
+func (c *Client) Lock() error { _, err := c.do("lock", nil, nil, nil); return err }
+
+func (c *Client) List() (items []ItemMeta, err error) {
+	_, err = c.do("list", nil, nil, &items)
+	return
+}
+
+func (c *Client) Show(nameOrID string) (m ItemMeta, err error) {
+	_, err = c.do("show", name(nameOrID), nil, &m)
+	return
+}
+
+// Get returns the item's secret; the caller must wipe it.
+func (c *Client) Get(nameOrID string) ([]byte, error) {
+	return c.do("get", name(nameOrID), nil, nil)
+}
+
+// Put creates or updates an item (see PutArgs). The caller keeps secret.
+func (c *Client) Put(p PutArgs, secret []byte) (m ItemMeta, err error) {
+	_, err = c.do("put", p.args(), secret, &m)
+	return
+}
+
+func (c *Client) Delete(nameOrID string) error {
+	_, err := c.do("delete", name(nameOrID), nil, nil)
+	return err
+}
+
+// Backup makes the agent write a signed backup to out (a path on this machine).
+func (c *Client) Backup(out string) error {
+	_, err := c.do("backup", map[string]string{"out": out}, nil, nil)
+	return err
+}
+
+func (c *Client) AuditVerify() (rep audit.Report, err error) {
+	_, err = c.do("audit-verify", nil, nil, &rep)
+	return
+}
+
+// Passwd changes the vault passphrase. The caller keeps newPass.
+func (c *Client) Passwd(newPass []byte) error {
+	_, err := c.do("passwd", nil, newPass, nil)
+	return err
+}
+
+// RotateRecovery returns the new recovery key (display form); the caller
+// must show it once and wipe it.
+func (c *Client) RotateRecovery() ([]byte, error) { return c.do("rotate-recovery", nil, nil, nil) }
+
+func (c *Client) Rekey() error { _, err := c.do("rekey", nil, nil, nil); return err }
+
+func (c *Client) EnrollApprove(code string) error {
+	_, err := c.do("enroll-approve", map[string]string{"code": code}, nil, nil)
+	return err
+}
+
+// spawnAgent starts `<this executable> agent` detached from the caller's
+// terminal / console. (The `agent` subcommand is wired up by the CLI task.)
+var spawnAgent = func() error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(exe, "agent")
+	cmd.SysProcAttr = detached()
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("agent: start: %w", err)
+	}
+	return cmd.Process.Release()
+}
+
+// EnsureRunning connects to the agent at store.SocketPath(), starting it
+// detached first if it is not reachable.
+func EnsureRunning() (*Client, error) {
+	n, err := store.SocketPath()
+	if err != nil {
+		return nil, err
+	}
+	return ensureRunning(n, spawnAgent, 10*time.Second)
+}
+
+func ensureRunning(n string, spawn func() error, wait time.Duration) (*Client, error) {
+	if c, err := Dial(n); err == nil {
+		return c, nil
+	}
+	if err := spawn(); err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(wait)
+	for {
+		c, err := Dial(n)
+		if err == nil {
+			return c, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("agent: not reachable after start: %w", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
