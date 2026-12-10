@@ -73,6 +73,8 @@ type Vault struct {
 	hasPrevLog       bool
 	oldLogKeys       []byte // concatenated 32-byte log keys retired by Rekey, oldest first; persisted sealed
 	backupSignSealed []byte
+	// dirty: changed in memory since the last read or Save.
+	dirty bool
 
 	// pending: device handles replaced in this session that the file on
 	// disk still references; deleted after the next successful Save.
@@ -518,6 +520,7 @@ func (v *Vault) Save() error {
 	}
 	v.hdr.Generation = gen
 	v.unsaved = nil // the enrolled handle is now referenced on disk
+	v.dirty = false
 	if err := v.ctr.Advance(v.hdr.VaultID, gen); err != nil {
 		return fmt.Errorf("vault: advance counter: %w", err)
 	}
@@ -682,6 +685,7 @@ func (v *Vault) Put(it Item) error {
 	} else {
 		v.items = append(v.items, rec)
 	}
+	v.dirty = true
 	return nil
 }
 
@@ -697,6 +701,7 @@ func (v *Vault) Delete(id string) error {
 		return ErrNotFound
 	}
 	v.items = slices.Delete(v.items, i, i+1)
+	v.dirty = true
 	return nil
 }
 
@@ -728,6 +733,7 @@ func (v *Vault) ChangePassphrase(newPass []byte) error {
 	*ds = ns
 	v.hdr.KDF = kdf
 	v.setKEK(kek)
+	v.dirty = true
 	return nil
 }
 
@@ -760,6 +766,7 @@ func (v *Vault) EnrollDevice(pass []byte, be hw.Backend) error {
 	v.be = be
 	v.unsaved = &pendingDelete{be: be, handle: ns.Handle}
 	v.setKEK(kek)
+	v.dirty = true
 	return nil
 }
 
@@ -773,7 +780,11 @@ func (v *Vault) RotateRecovery() (*recovery.Key, error) {
 	if v.closed {
 		return nil, ErrClosed
 	}
-	return v.installRecovery()
+	rk, err := v.installRecovery()
+	if err == nil {
+		v.dirty = true
+	}
+	return rk, err
 }
 
 // Rekey generates a new VDK and a new audit-log key (the previous log key
@@ -850,6 +861,7 @@ func (v *Vault) Rekey() error {
 	v.hasPrevLog = true
 	v.oldLogKeys = append(v.oldLogKeys, v.logKey...)
 	copy(v.logKey, nl)
+	v.dirty = true
 	return nil
 }
 
@@ -912,6 +924,7 @@ func (v *Vault) SetLogHead(seq uint64, mac []byte) error {
 		return errors.New("vault: log head mac must be 32 bytes")
 	}
 	v.hdr.LogHead = &logHead{Seq: seq, MAC: bytes.Clone(mac)}
+	v.dirty = true
 	return nil
 }
 

@@ -162,5 +162,6 @@ func (v *Vault) addTransferSlot(pub []byte, expires time.Time) error {
 		return err
 	}
 	v.hdr.Slots = append(v.hdr.Slots, s)
+	v.dirty = true
 	return nil
 }

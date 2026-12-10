@@ -30,7 +30,9 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"coffer/internal/crypto/recovery"
@@ -44,7 +46,7 @@ import (
 const Ext = ".cofferbak"
 
 const (
-	magic            = "COFFERBAK\x00"
+	magic            = vault.BackupMagic
 	containerVersion = 1
 	prefixLen        = len(magic) + 1
 	maxManifestLen   = 64 << 10
@@ -58,6 +60,9 @@ var (
 	ErrSignature = errors.New("backup: signature verification failed")
 	// ErrExists: the restore destination already exists.
 	ErrExists = errors.New("backup: destination already exists")
+	// ErrVaultKnownHere: non-force restore of a vault this machine already
+	// uses (see vault.ErrVaultKnownHere); restore over it with RestoreForce.
+	ErrVaultKnownHere = vault.ErrVaultKnownHere
 )
 
 // Manifest describes a backup. Fingerprint is not stored in the file: it is
@@ -80,10 +85,13 @@ func Fingerprint(pub ed25519.PublicKey) string {
 
 func formatErr(why string) error { return fmt.Errorf("%w: %s", ErrFormat, why) }
 
-// Write writes a signed backup of v (its current in-memory state; back up a
-// freshly opened or just-saved vault) to out, replacing out atomically if it
-// exists.
+// Write writes a signed backup of v to out, replacing out atomically if it
+// exists. v must have no unsaved changes (vault.ErrUnsaved), and out must
+// not be the vault file itself.
 func Write(v *vault.Vault, out string) error {
+	if samePath(out, v.Path()) {
+		return errors.New("backup: output path is the vault file itself")
+	}
 	snap, err := v.Snapshot()
 	if err != nil {
 		return err
@@ -115,6 +123,20 @@ func Write(v *vault.Vault, out string) error {
 		return errors.New("backup: vault changed during backup; retry")
 	}
 	return store.WriteAtomic(out, append(msg, sig...))
+}
+
+// samePath reports whether a and b name the same file: the same existing
+// file, or the same cleaned absolute path (case-insensitively, which at worst
+// over-refuses on case-sensitive file systems).
+func samePath(a, b string) bool {
+	if sa, err := os.Stat(a); err == nil {
+		if sb, err := os.Stat(b); err == nil && os.SameFile(sa, sb) {
+			return true
+		}
+	}
+	aa, err1 := filepath.Abs(a)
+	ab, err2 := filepath.Abs(b)
+	return err1 == nil && err2 == nil && strings.EqualFold(aa, ab)
 }
 
 type parsed struct {
@@ -244,29 +266,33 @@ func VerifyDeep(path string, rk *recovery.Key) (Manifest, error) {
 	return p.man, nil
 }
 
-// Restore deep-verifies the backup at path and restores it to dest (which
-// must not exist: ErrExists) with a new device slot for be/pass. See
-// vault.Restore for the generation and rollback-counter handling. On failure
-// dest is not created.
-func Restore(path string, rk *recovery.Key, dest string, pass []byte, be hw.Backend, ctr hw.Counter) (*vault.Vault, error) {
+// Restore deep-verifies the backup at path (as VerifyDeep) and restores it
+// to dest with a new device slot for be/pass, returning the restored vault
+// and the backup's manifest (so the caller can show the generation delta and
+// prompt for recovery-key rotation). It refuses with ErrExists if dest exists
+// and with ErrVaultKnownHere if this machine already uses the vault (R14);
+// see vault.Restore for generation and counter handling. On failure nothing
+// is written or enrolled.
+func Restore(path string, rk *recovery.Key, dest string, pass []byte, be hw.Backend, ctr hw.Counter) (*vault.Vault, Manifest, error) {
 	return restore(path, rk, dest, pass, be, ctr, false)
 }
 
-// RestoreForce is Restore that replaces an existing dest (see
-// vault.RestoreForce).
-func RestoreForce(path string, rk *recovery.Key, dest string, pass []byte, be hw.Backend, ctr hw.Counter) (*vault.Vault, error) {
+// RestoreForce is Restore that supersedes this machine's copy of the vault,
+// atomically replacing dest (normally the original vault path); see
+// vault.RestoreForce.
+func RestoreForce(path string, rk *recovery.Key, dest string, pass []byte, be hw.Backend, ctr hw.Counter) (*vault.Vault, Manifest, error) {
 	return restore(path, rk, dest, pass, be, ctr, true)
 }
 
-func restore(path string, rk *recovery.Key, dest string, pass []byte, be hw.Backend, ctr hw.Counter, force bool) (*vault.Vault, error) {
+func restore(path string, rk *recovery.Key, dest string, pass []byte, be hw.Backend, ctr hw.Counter, force bool) (*vault.Vault, Manifest, error) {
 	if !force {
 		if _, err := os.Lstat(dest); err == nil {
-			return nil, fmt.Errorf("%w: %s", ErrExists, dest)
+			return nil, Manifest{}, fmt.Errorf("%w: %s", ErrExists, dest)
 		}
 	}
 	p, err := deep(path, rk)
 	if err != nil {
-		return nil, err
+		return nil, Manifest{}, err
 	}
 	var v *vault.Vault
 	if force {
@@ -275,7 +301,10 @@ func restore(path string, rk *recovery.Key, dest string, pass []byte, be hw.Back
 		v, err = vault.Restore(p.vault, rk, dest, pass, be, ctr)
 	}
 	if errors.Is(err, fs.ErrExist) {
-		return nil, fmt.Errorf("%w: %s", ErrExists, dest)
+		return nil, Manifest{}, fmt.Errorf("%w: %s", ErrExists, dest)
 	}
-	return v, err
+	if err != nil {
+		return nil, Manifest{}, err
+	}
+	return v, p.man, nil
 }

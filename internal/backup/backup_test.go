@@ -284,7 +284,7 @@ func TestBackupResignedByAttackerShowsDifferentFingerprint(t *testing.T) {
 		t.Fatal("VerifyDeep accepted forgery")
 	}
 	m2 := newMachine(t)
-	if _, err := Restore(out, rk, m2.path("v.coffer"), newPass, m2.be, m2.ctr); err == nil {
+	if _, _, err := Restore(out, rk, m2.path("v.coffer"), newPass, m2.be, m2.ctr); err == nil {
 		t.Fatal("Restore accepted forgery")
 	}
 }
@@ -343,9 +343,12 @@ func TestRestoreOnNewMachine(t *testing.T) {
 
 	m := newMachine(t) // fresh hardware, fresh counter
 	dest := m.path("vault.coffer")
-	r, err := Restore(out, rk, dest, newPass, m.be, m.ctr)
+	r, man, err := Restore(out, rk, dest, newPass, m.be, m.ctr)
 	if err != nil {
 		t.Fatalf("Restore: %v", err)
+	}
+	if man.Generation != gen || man.ItemCount != 3 {
+		t.Fatalf("returned manifest %+v", man)
 	}
 	checkItems(t, r)
 	if r.Generation() != gen+1 {
@@ -390,7 +393,7 @@ func TestRestoreWrongRecoveryKey(t *testing.T) {
 	defer wrong.Wipe()
 	m := newMachine(t)
 	dest := m.path("vault.coffer")
-	if _, err := Restore(out, wrong, dest, newPass, m.be, m.ctr); err == nil {
+	if _, _, err := Restore(out, wrong, dest, newPass, m.be, m.ctr); err == nil {
 		t.Fatal("Restore with wrong recovery key succeeded")
 	}
 	if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
@@ -411,13 +414,13 @@ func TestRestoreRefusesExistingDest(t *testing.T) {
 	if err := os.WriteFile(dest, []byte("precious"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Restore(out, rk, dest, newPass, m.be, m.ctr); !errors.Is(err, ErrExists) {
+	if _, _, err := Restore(out, rk, dest, newPass, m.be, m.ctr); !errors.Is(err, ErrExists) {
 		t.Fatalf("Restore over existing = %v, want ErrExists", err)
 	}
 	if b, _ := os.ReadFile(dest); string(b) != "precious" {
 		t.Fatal("existing dest modified")
 	}
-	r, err := RestoreForce(out, rk, dest, newPass, m.be, m.ctr)
+	r, _, err := RestoreForce(out, rk, dest, newPass, m.be, m.ctr)
 	if err != nil {
 		t.Fatalf("RestoreForce: %v", err)
 	}
@@ -466,13 +469,23 @@ func TestBackupHasNoDeviceSlot(t *testing.T) {
 	o.Close()
 }
 
-// Restoring an older backup on the same machine: the counter is ahead of the
-// backup's generation, restore still succeeds, and writes above the counter.
+// Restoring an older backup on the same machine (R14): RestoreForce over the
+// original path. The counter is ahead of the backup's generation; the
+// restored vault holds the backup's (older) content at a generation above
+// the counter, the old device key is deleted, and normal Open works.
 func TestRestoreOlderBackupOnSameMachine(t *testing.T) {
 	m := newMachine(t)
 	v, rk, p := newVault(t, m)
 	out := writeBackup(t, v, m)
 	backupGen := v.Generation()
+	// Change content after the backup.
+	if err := v.Put(vault.Item{Name: "added-later", Type: vault.TypeToken, Secret: []byte("new")}); err != nil {
+		t.Fatal(err)
+	}
+	notes, _ := v.Get("notes")
+	if err := v.Delete(notes.ID); err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < 3; i++ {
 		if err := v.Save(); err != nil {
 			t.Fatal(err)
@@ -484,28 +497,85 @@ func TestRestoreOlderBackupOnSameMachine(t *testing.T) {
 		t.Fatalf("setup: counter %d not ahead of backup %d", ctrBefore, backupGen)
 	}
 	v.Close()
+	nCalls := len(m.be.Calls())
 
-	dest := m.path("restored.coffer")
-	r, err := Restore(out, rk, dest, newPass, m.be, m.ctr)
+	r, man, err := RestoreForce(out, rk, p, newPass, m.be, m.ctr)
 	if err != nil {
-		t.Fatalf("Restore: %v", err)
+		t.Fatalf("RestoreForce: %v", err)
 	}
-	checkItems(t, r)
+	if man.Generation != backupGen {
+		t.Fatalf("manifest generation %d, want %d", man.Generation, backupGen)
+	}
+	checkItems(t, r) // the backup's content: notes back, added-later gone
+	if _, err := r.Get("added-later"); !errors.Is(err, vault.ErrNotFound) {
+		t.Fatalf("post-backup item present after restore: %v", err)
+	}
 	if r.Generation() <= ctrBefore {
 		t.Fatalf("restored generation %d not above counter %d", r.Generation(), ctrBefore)
 	}
 	if c, _ := m.ctr.Read(id); c != r.Generation() {
 		t.Fatalf("counter %d, want %d", c, r.Generation())
 	}
+	if !slices.Contains(m.be.Calls()[nCalls:], "Delete") {
+		t.Fatalf("old device key of the superseded vault not deleted: %v", m.be.Calls()[nCalls:])
+	}
 	r.Close()
-	o, err := vault.Open(dest, newPass, m.be, m.ctr)
+	o, err := vault.Open(p, newPass, m.be, m.ctr)
 	if err != nil {
 		t.Fatalf("normal Open after restore: %v", err)
 	}
+	checkItems(t, o)
 	o.Close()
-	// The original file now trails the counter (same vault id): documented.
-	if _, err := vault.Open(p, pass, m.be, m.ctr); !errors.Is(err, vault.ErrRollback) {
-		t.Fatalf("original after restore: %v, want ErrRollback", err)
+}
+
+// Non-force restore on a machine that already uses the vault is refused
+// (R14): nothing is written or enrolled and the original still opens.
+func TestRestoreSameMachineNonForceRefused(t *testing.T) {
+	m := newMachine(t)
+	v, rk, p := newVault(t, m)
+	out := writeBackup(t, v, m)
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	v.Close()
+	nCalls := len(m.be.Calls())
+	dest := m.path("elsewhere.coffer")
+	if _, _, err := Restore(out, rk, dest, newPass, m.be, m.ctr); !errors.Is(err, ErrVaultKnownHere) {
+		t.Fatalf("Restore = %v, want ErrVaultKnownHere", err)
+	}
+	for _, f := range []string{dest, dest + ".lock"} {
+		if _, err := os.Lstat(f); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s left behind: %v", f, err)
+		}
+	}
+	if c := m.be.Calls()[nCalls:]; len(c) != 0 {
+		t.Fatalf("backend used on refused restore: %v", c)
+	}
+	o, err := vault.Open(p, pass, m.be, m.ctr)
+	if err != nil {
+		t.Fatalf("original no longer opens: %v", err)
+	}
+	o.Close()
+}
+
+// RestoreForce over a file holding a different vault must not delete that
+// vault's device key (its header is not ours to trust).
+func TestRestoreForceOverDifferentVaultKeepsItsDeviceKey(t *testing.T) {
+	src := newMachine(t)
+	v, rk, _ := newVault(t, src)
+	out := writeBackup(t, v, src)
+
+	m := newMachine(t)
+	other, _, otherPath := newVault(t, m) // a different vault on m
+	other.Close()
+	nCalls := len(m.be.Calls())
+	r, _, err := RestoreForce(out, rk, otherPath, newPass, m.be, m.ctr)
+	if err != nil {
+		t.Fatalf("RestoreForce: %v", err)
+	}
+	r.Close()
+	if slices.Contains(m.be.Calls()[nCalls:], "Delete") {
+		t.Fatalf("device key of an unrelated vault deleted: %v", m.be.Calls()[nCalls:])
 	}
 }
 
@@ -584,5 +654,137 @@ func TestVaultRestoreDirect(t *testing.T) {
 	}
 	if slices.Contains(m.be.Calls(), "Enroll") {
 		t.Fatalf("device enrolled on refused restore: %v", m.be.Calls())
+	}
+	noFiles(t, dest+".lock")
+}
+
+// failCounter wraps a counter whose Advance fails.
+type failCounter struct{ hw.Counter }
+
+func (failCounter) Advance([]byte, uint64) error { return errors.New("counter broken") }
+
+// failEnroll is a backend whose Enroll fails.
+type failEnroll struct{ *soft.FakeHardware }
+
+func (failEnroll) Enroll([]byte) ([]byte, error) { return nil, errors.New("enroll broken") }
+
+func noFiles(t *testing.T, paths ...string) {
+	t.Helper()
+	for _, f := range paths {
+		if _, err := os.Lstat(f); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s left behind: %v", f, err)
+		}
+	}
+}
+
+func TestRestoreAdvanceFailureLeavesNothing(t *testing.T) {
+	src := newMachine(t)
+	v, rk, _ := newVault(t, src)
+	out := writeBackup(t, v, src)
+
+	m := newMachine(t)
+	dest := m.path("vault.coffer")
+	if _, _, err := Restore(out, rk, dest, newPass, m.be, failCounter{m.ctr}); err == nil {
+		t.Fatal("Restore with failing counter succeeded")
+	}
+	noFiles(t, dest, dest+".lock")
+	c := m.be.Calls()
+	if !slices.Equal(c[:1], []string{"Enroll"}) || c[len(c)-1] != "Delete" {
+		t.Fatalf("enrolled key not deleted: %v", c)
+	}
+}
+
+// Force mode: the old file is already replaced when Advance fails, so the
+// complete restored file stays (documented) and opens normally, which
+// catches the counter up.
+func TestRestoreForceAdvanceFailureKeepsCompleteFile(t *testing.T) {
+	m := newMachine(t)
+	v, rk, p := newVault(t, m)
+	out := writeBackup(t, v, m)
+	v.Close()
+	nCalls := len(m.be.Calls())
+	if _, _, err := RestoreForce(out, rk, p, newPass, m.be, failCounter{m.ctr}); err == nil {
+		t.Fatal("RestoreForce with failing counter succeeded")
+	}
+	if slices.Contains(m.be.Calls()[nCalls:], "Delete") {
+		t.Fatalf("keys deleted on failed RestoreForce: %v", m.be.Calls()[nCalls:])
+	}
+	o, err := vault.Open(p, newPass, m.be, m.ctr)
+	if err != nil {
+		t.Fatalf("restored file does not open: %v", err)
+	}
+	checkItems(t, o)
+	o.Close()
+}
+
+func TestRestoreEnrollFailureLeavesNothing(t *testing.T) {
+	src := newMachine(t)
+	v, rk, _ := newVault(t, src)
+	out := writeBackup(t, v, src)
+
+	m := newMachine(t)
+	dest := m.path("vault.coffer")
+	if _, _, err := Restore(out, rk, dest, newPass, failEnroll{m.be}, m.ctr); err == nil {
+		t.Fatal("Restore with failing enroll succeeded")
+	}
+	noFiles(t, dest, dest+".lock")
+	if c, _ := m.ctr.Read(mustInspectBackup(t, out).VaultID); c != 0 {
+		t.Fatalf("counter advanced to %d", c)
+	}
+}
+
+func mustInspectBackup(t *testing.T, out string) vault.FileInfo {
+	t.Helper()
+	b, _ := os.ReadFile(out)
+	_, vb, _ := splitT(t, b)
+	fi, err := vault.InspectFile(vb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi
+}
+
+func TestWriteRefusesUnsavedChanges(t *testing.T) {
+	m := newMachine(t)
+	v, _, _ := newVault(t, m)
+	if err := v.Put(vault.Item{Name: "unsaved", Type: vault.TypeNote, Secret: []byte("x")}); err != nil {
+		t.Fatal(err)
+	}
+	out := m.path("snap" + Ext)
+	if err := Write(v, out); !errors.Is(err, vault.ErrUnsaved) {
+		t.Fatalf("Write = %v, want ErrUnsaved", err)
+	}
+	noFiles(t, out)
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if err := Write(v, out); err != nil {
+		t.Fatalf("Write after Save: %v", err)
+	}
+}
+
+func TestWriteRefusesVaultPath(t *testing.T) {
+	m := newMachine(t)
+	v, _, p := newVault(t, m)
+	for _, out := range []string{p, filepath.Join(filepath.Dir(p), ".", filepath.Base(p))} {
+		if err := Write(v, out); err == nil {
+			t.Fatalf("Write(%s) over the vault succeeded", out)
+		}
+	}
+	o, err := vault.Open(p, pass, m.be, m.ctr)
+	if err != nil {
+		t.Fatalf("vault damaged: %v", err)
+	}
+	o.Close()
+}
+
+func TestSignBackupOnlySignsContainers(t *testing.T) {
+	m := newMachine(t)
+	v, _, _ := newVault(t, m)
+	if _, err := v.SignBackup([]byte("transfer 1000 EUR")); err == nil {
+		t.Fatal("SignBackup signed a non-backup message")
+	}
+	if _, err := v.SignBackup([]byte(magic + "x")); err != nil {
+		t.Fatalf("SignBackup(container prefix): %v", err)
 	}
 }

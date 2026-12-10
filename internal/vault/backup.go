@@ -3,6 +3,7 @@ package vault
 import (
 	"bytes"
 	"crypto/ed25519"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -13,6 +14,28 @@ import (
 	"coffer/internal/secmem"
 	"coffer/internal/store"
 )
+
+// BackupMagic starts every backup container; SignBackup signs nothing else.
+const BackupMagic = "COFFERBAK\x00"
+
+var (
+	// ErrUnsaved is returned by Snapshot when the vault has in-memory
+	// changes that are not on disk yet: save first, so that a backup labelled
+	// generation N holds exactly what generation N holds on disk.
+	ErrUnsaved = errors.New("vault: unsaved changes; save before backing up")
+	// ErrVaultKnownHere is returned by Restore (non-force) when this machine's
+	// rollback counter already knows the vault id: a copy of this vault,
+	// possibly newer than the backup, exists here and restoring elsewhere
+	// would make it unopenable. Use RestoreForce (normally over that copy).
+	ErrVaultKnownHere = errors.New("vault: this vault is already in use on this machine; restore over it with force")
+)
+
+// Path returns the file path the vault was opened from or written to.
+func (v *Vault) Path() string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.path
+}
 
 // Generation returns the generation of the vault as last read or saved.
 func (v *Vault) Generation() uint64 {
@@ -38,8 +61,8 @@ type BackupSnapshot struct {
 	SignPub    ed25519.PublicKey // backup_sign_pub in Data's header
 }
 
-// Snapshot exports the in-memory state (which equals the file on disk when
-// the vault was freshly opened or just saved) as a vault file without device
+// Snapshot exports the vault (refusing with ErrUnsaved if it has unsaved
+// in-memory changes, so the export equals the file on disk) as a vault file without device
 // or transfer slots. The header is re-encoded without them and the body is
 // re-sealed under the VDK with the new header bytes as AAD, so the export
 // opens with the recovery key only. The live vault is not modified.
@@ -48,6 +71,9 @@ func (v *Vault) Snapshot() (BackupSnapshot, error) {
 	defer v.mu.Unlock()
 	if v.closed {
 		return BackupSnapshot{}, ErrClosed
+	}
+	if v.dirty {
+		return BackupSnapshot{}, ErrUnsaved
 	}
 	h := v.hdr
 	h.Slots = nil // fresh slice: never touch v.hdr.Slots' backing array
@@ -80,8 +106,14 @@ func (v *Vault) ExportForBackup() []byte {
 }
 
 // SignBackup signs msg with the backup-signing key (unsealed from the body
-// for the duration of the call only).
+// for the duration of the call only). msg must be a backup container
+// (starting with BackupMagic), so the key cannot be used to sign anything
+// else. It must never be exposed over IPC (agent socket or similar): it is
+// for the in-process backup writer only.
 func (v *Vault) SignBackup(msg []byte) ([]byte, error) {
+	if !bytes.HasPrefix(msg, []byte(BackupMagic)) {
+		return nil, errors.New("vault: SignBackup only signs backup containers")
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.closed {
@@ -174,29 +206,56 @@ func CheckBackup(data []byte, rk *recovery.Key) (CheckedBackup, error) {
 	return CheckedBackup{VaultID: slices.Clone(v.hdr.VaultID), Generation: v.hdr.Generation, ItemCount: len(v.items)}, nil
 }
 
-// Restore writes the exported vault data to dest (which must not exist:
-// otherwise an error wrapping fs.ErrExist) with a new device slot for
-// be/pass and the backup's recovery slot. Restoring is an explicit,
-// user-driven rollback, so it bypasses the rollback check for the backup's
-// own generation: the restored file is written at generation
-// max(backupGen, counter)+1 and the counter is advanced to it. Any other copy
-// of the same vault (same vault id) on this machine is then older than the
-// counter and refused by Open.
+// Restore writes the exported vault data to dest with a new device slot for
+// be/pass and the backup's recovery slot. Restore is for a machine that does
+// not know this vault: if the rollback counter already has its vault id it
+// returns ErrVaultKnownHere (use RestoreForce), and if dest exists it returns
+// an error wrapping fs.ErrExist. Restoring is an explicit, user-driven
+// rollback, so it bypasses the rollback check for the backup's own
+// generation: the file is written at generation max(backupGen, counter)+1
+// and the counter is advanced to it.
 //
-// A wrong recovery key or a damaged export fails before anything is
-// enrolled or written. Restore never leaves a partial dest behind.
+// On any failure nothing is left behind: no dest, no lock file created by
+// this call, no enrolled device key (if advancing the counter fails, the
+// just-written dest is removed again).
 func Restore(backupVaultBytes []byte, rk *recovery.Key, dest string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, error) {
 	return restore(backupVaultBytes, rk, dest, pass, be, ctr, false)
 }
 
-// RestoreForce is Restore that atomically replaces an existing dest. If the
-// replaced file was a vault whose device slot belongs to be, its device key
-// is deleted afterwards (best effort). If advancing the counter fails after
-// the replacement, the error is returned and the complete restored file is
-// left in place (the old one is already gone; opening the restored file
-// catches the counter up).
+// RestoreForce is Restore without the ErrVaultKnownHere and existing-dest
+// refusals: it atomically replaces dest (normally the original vault, which
+// it supersedes). The replaced file's device key is deleted (best effort)
+// only if that file is an authentic copy of the same vault (same vault id
+// and its body opens under the restored VDK) and its device slot belongs to
+// be; anything else is left alone. If advancing the counter fails after the
+// replacement, the error is returned and the complete restored file is left
+// in place (the old one is gone; opening the restored file catches the
+// counter up), with its device key kept.
 func RestoreForce(backupVaultBytes []byte, rk *recovery.Key, dest string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, error) {
 	return restore(backupVaultBytes, rk, dest, pass, be, ctr, true)
+}
+
+// oldDeviceHandle returns the device handle of the vault file at dest if it
+// is an authentic copy of v's vault on backend be, else nil.
+func (v *Vault) oldDeviceHandle(dest string, be hw.Backend) []byte {
+	b, err := os.ReadFile(dest)
+	if err != nil {
+		return nil
+	}
+	h, hb, sealed, err := parseFile(b)
+	if err != nil || !bytes.Equal(h.VaultID, v.hdr.VaultID) {
+		return nil
+	}
+	pt, err := openUnder(v.vdk, infoBody, sealed, hb) // authenticates the header
+	if err != nil {
+		return nil
+	}
+	secmem.Wipe(pt)
+	ds := h.deviceSlot()
+	if ds == nil || ds.Backend != be.Name() {
+		return nil
+	}
+	return slices.Clone(ds.Handle)
 }
 
 func restore(data []byte, rk *recovery.Key, dest string, pass []byte, be hw.Backend, ctr hw.Counter, force bool) (*Vault, error) {
@@ -210,28 +269,43 @@ func restore(data []byte, rk *recovery.Key, dest string, pass []byte, be hw.Back
 			v.Close()
 		}
 	}()
+	id := v.hdr.VaultID
+	c, err := ctr.Read(id)
+	if err != nil {
+		return nil, fmt.Errorf("vault: read counter: %w", err)
+	}
+	if c > 0 && !force {
+		return nil, ErrVaultKnownHere
+	}
+	// store.Lock creates dest+".lock"; remove it on failure if we created it.
+	// (Registered before unlock, so it runs after unlock.)
+	lockPath := dest + ".lock"
+	_, lerr := os.Lstat(lockPath)
+	createdLock := os.IsNotExist(lerr)
+	defer func() {
+		if !ok && createdLock {
+			os.Remove(lockPath)
+		}
+	}()
 	unlock, err := store.Lock(dest)
 	if err != nil {
 		return nil, fmt.Errorf("vault: %w", err)
 	}
 	defer unlock()
-	var oldDev *slot
+	if c, err = ctr.Read(id); err != nil { // re-read under the lock
+		return nil, fmt.Errorf("vault: read counter: %w", err)
+	}
+	if c > 0 && !force {
+		return nil, ErrVaultKnownHere
+	}
+	var oldHandle []byte
 	if _, err := os.Lstat(dest); err == nil {
 		if !force {
 			return nil, fmt.Errorf("vault: %s: %w", dest, fs.ErrExist)
 		}
-		if b, err := os.ReadFile(dest); err == nil {
-			if h, _, _, err := parseFile(b); err == nil {
-				oldDev = h.deviceSlot()
-			}
-		}
+		oldHandle = v.oldDeviceHandle(dest, be)
 	} else if !os.IsNotExist(err) {
 		return nil, err
-	}
-	id := v.hdr.VaultID
-	c, err := ctr.Read(id)
-	if err != nil {
-		return nil, fmt.Errorf("vault: read counter: %w", err)
 	}
 	gen := max(v.hdr.Generation, c) + 1
 	dev, kdf, kek, err := newDeviceSlot(id, v.vdk, pass, be, "restore vault")
@@ -263,8 +337,8 @@ func restore(data []byte, rk *recovery.Key, dest string, pass []byte, be hw.Back
 		}
 		return nil, fmt.Errorf("vault: advance counter: %w", err)
 	}
-	if oldDev != nil && oldDev.Backend == be.Name() && !bytes.Equal(oldDev.Handle, dev.Handle) {
-		_ = be.Delete(oldDev.Handle)
+	if oldHandle != nil && !bytes.Equal(oldHandle, dev.Handle) {
+		_ = be.Delete(oldHandle)
 	}
 	ok = true
 	return v, nil
