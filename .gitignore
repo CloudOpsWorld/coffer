@@ -1,1 +1,8 @@
 .superpowers/
+
+# Go
+*.exe
+*.test
+*.out
+/coffer
+/dist/
