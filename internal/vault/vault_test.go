@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -522,8 +523,11 @@ func TestRekeyKeepsData(t *testing.T) {
 	if err := v.Save(); err != nil {
 		t.Fatal(err)
 	}
-	old, _ := os.ReadFile(e.path)
 	oldVDK := bytes.Clone(v.vdk)
+	oldSecrets := map[string][]byte{}
+	for _, it := range v.items {
+		oldSecrets[it.ID] = bytes.Clone(it.Secret)
+	}
 	if err := v.Rekey(); err != nil {
 		t.Fatalf("Rekey: %v", err)
 	}
@@ -531,14 +535,38 @@ func TestRekeyKeepsData(t *testing.T) {
 		t.Fatal("VDK unchanged")
 	}
 	checkAllSecrets(t, v, items)
+	rekeyedVDK := bytes.Clone(v.vdk)
 	if err := v.Save(); err != nil {
 		t.Fatal(err)
 	}
 	v.Close()
-	if _, _, oldBody, _ := parseFile(old); true {
-		cur, _ := os.ReadFile(e.path)
-		if bytes.Contains(cur, oldBody[:64]) {
-			t.Fatal("body not re-sealed")
+	// The old VDK can no longer open the body or any item secret.
+	cur, _ := os.ReadFile(e.path)
+	h, hb, sealed, err := parseFile(cur)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openUnder(oldVDK, infoBody, sealed, hb); err == nil {
+		t.Fatal("old VDK still opens the rekeyed body")
+	}
+	newBody, err := openUnder(rekeyedVDK, infoBody, sealed, hb)
+	if err != nil {
+		t.Fatalf("new VDK cannot open body: %v", err)
+	}
+	var b body
+	if err := json.Unmarshal(newBody, &b); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Items) != len(items) {
+		t.Fatalf("items in body: %d", len(b.Items))
+	}
+	for i := range b.Items {
+		it := &b.Items[i]
+		if bytes.Equal(it.Secret, oldSecrets[it.ID]) {
+			t.Fatalf("item %s ciphertext unchanged", it.Name)
+		}
+		if _, err := openItem(oldVDK, h.VaultID, it); err == nil {
+			t.Fatalf("old VDK opens item %s", it.Name)
 		}
 	}
 	w := e.open(t, pass)
@@ -679,4 +707,196 @@ func TestTransferSlotExpiry(t *testing.T) {
 	if _, err := OpenWithKEM(e.path, tk.KEM(), e.ctr); !errors.Is(err, ErrNoSlot) {
 		t.Fatalf("expired transfer slot: %v", err)
 	}
+}
+
+// failingCounter reads 0 and refuses to advance.
+type failingCounter struct{}
+
+func (failingCounter) Read([]byte) (uint64, error) { return 0, nil }
+func (failingCounter) Advance([]byte, uint64) error {
+	return errors.New("counter store unavailable")
+}
+
+func countCalls(calls []string, name string) int {
+	n := 0
+	for _, c := range calls {
+		if c == name {
+			n++
+		}
+	}
+	return n
+}
+
+func TestCreateCounterFailureCleansUp(t *testing.T) {
+	fh := soft.NewFakeHardware()
+	path := filepath.Join(t.TempDir(), "vault.coffer")
+	v, rk, err := Create(path, pass, fh, failingCounter{})
+	if err == nil {
+		v.Close()
+		rk.Wipe()
+		t.Fatal("Create succeeded with a failing counter")
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("vault file left behind: %v", err)
+	}
+	if countCalls(fh.Calls(), "Delete") != 1 {
+		t.Fatalf("device handle not deleted: %v", fh.Calls())
+	}
+}
+
+func TestStaleSaveRefused(t *testing.T) {
+	e := newEnv(t, soft.NewNone())
+	a, _ := e.create(t)
+	if err := a.Save(); err != nil {
+		t.Fatal(err)
+	}
+	b := e.open(t, pass)
+	putAll(t, b, sampleItems()[:1])
+	if err := b.Save(); err != nil {
+		t.Fatal(err)
+	}
+	putAll(t, b, sampleItems()[1:2])
+	if err := b.Save(); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(e.path)
+	putAll(t, a, sampleItems()[2:3])
+	if err := a.Save(); !errors.Is(err, ErrStale) {
+		t.Fatalf("stale Save: err = %v, want ErrStale", err)
+	}
+	after, _ := os.ReadFile(e.path)
+	if !bytes.Equal(before, after) {
+		t.Fatal("stale Save wrote the file")
+	}
+	w := e.open(t, pass)
+	if n := len(w.Items()); n != 2 {
+		t.Fatalf("items after refused stale save: %d, want 2", n)
+	}
+}
+
+func TestGraceOnlyOnSSHKeys(t *testing.T) {
+	e := newEnv(t, soft.NewNone())
+	v, _ := e.create(t)
+	grace := Policy{Mode: PolicyGrace, GraceMinutes: 5}
+	for _, ty := range []ItemType{TypePassword, TypeNote, TypeToken} {
+		if err := v.Put(Item{Name: "g-" + string(ty), Type: ty, Secret: []byte("s"), Policy: grace}); err == nil {
+			t.Fatalf("grace accepted on %s", ty)
+		}
+	}
+	if err := v.Put(Item{Name: "key", Type: TypeSSHKey, Secret: []byte("s"), Policy: grace}); err != nil {
+		t.Fatalf("grace on ssh-key: %v", err)
+	}
+	it := mustGet(t, v, "key")
+	it.Type = TypeNote
+	if err := v.Put(it); err == nil {
+		t.Fatal("changing a grace ssh-key item to note was accepted")
+	}
+	if got := mustGet(t, v, "key"); got.Type != TypeSSHKey || got.Version != 1 {
+		t.Fatalf("rejected update modified the item: %+v", got)
+	}
+}
+
+func TestGraceOnNonSSHInBodyRejected(t *testing.T) {
+	b := body{
+		Items:                []itemJSON{{ID: "x", Name: "n", Type: TypeNote, Version: 1, Policy: Policy{Mode: PolicyGrace, GraceMinutes: 1}}},
+		LogKeySealed:         []byte{1},
+		LogKeyCheck:          make([]byte, 32),
+		BackupSignPrivSealed: []byte{1},
+	}
+	if err := b.validate(); !errors.Is(err, ErrFormat) {
+		t.Fatalf("err = %v, want ErrFormat", err)
+	}
+	b.Items[0].Type = TypeSSHKey
+	if err := b.validate(); err != nil {
+		t.Fatalf("ssh-key grace rejected: %v", err)
+	}
+}
+
+func TestRekeyRotatesLogKey(t *testing.T) {
+	e := newEnv(t, soft.NewFakeHardware())
+	v, _ := e.create(t)
+	if v.PrevLogKey() != nil {
+		t.Fatal("PrevLogKey before any Rekey")
+	}
+	oldLog := bytes.Clone(v.logKey)
+	if err := v.Rekey(); err != nil {
+		t.Fatal(err)
+	}
+	prev := v.PrevLogKey()
+	if !bytes.Equal(prev, oldLog) {
+		t.Fatal("PrevLogKey is not the pre-rekey log key")
+	}
+	if bytes.Equal(v.logKey, oldLog) {
+		t.Fatal("log key not rotated")
+	}
+	prev[0] ^= 0xff // returned copy must not alias internal state
+	if !bytes.Equal(v.PrevLogKey(), oldLog) {
+		t.Fatal("PrevLogKey returned shared memory")
+	}
+	newLog := bytes.Clone(v.logKey)
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	internalPrev := v.prevLogKey
+	v.Close()
+	if !bytes.Equal(internalPrev, make([]byte, 32)) {
+		t.Fatal("previous log key not wiped on Close")
+	}
+	if v.PrevLogKey() != nil {
+		t.Fatal("PrevLogKey after Close")
+	}
+	w := e.open(t, pass)
+	if !bytes.Equal(w.logKey, newLog) {
+		t.Fatal("rotated log key not persisted")
+	}
+	if w.PrevLogKey() != nil {
+		t.Fatal("PrevLogKey is in-memory only")
+	}
+}
+
+func TestEnrollDeviceUnsavedHandlesDeleted(t *testing.T) {
+	orig := soft.NewFakeHardware()
+	e := newEnv(t, orig)
+	v, _ := e.create(t)
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	b1, b2 := soft.NewFakeHardware(), soft.NewFakeHardware()
+	if err := v.EnrollDevice(pass, b1); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.EnrollDevice(pass, b2); err != nil {
+		t.Fatal(err)
+	}
+	if countCalls(b1.Calls(), "Delete") != 1 {
+		t.Fatalf("superseded unsaved handle not deleted: %v", b1.Calls())
+	}
+	v.Close()
+	if countCalls(b2.Calls(), "Delete") != 1 {
+		t.Fatalf("unsaved handle not deleted on Close: %v", b2.Calls())
+	}
+	if countCalls(orig.Calls(), "Delete") != 0 {
+		t.Fatalf("saved handle deleted without a Save: %v", orig.Calls())
+	}
+	w := e.open(t, pass) // file still uses the original device
+	// Enroll + Save: new handle is kept, old one deleted after Save.
+	b3 := soft.NewFakeHardware()
+	if err := w.EnrollDevice(pass, b3); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Save(); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	if countCalls(b3.Calls(), "Delete") != 0 {
+		t.Fatalf("saved handle deleted on Close: %v", b3.Calls())
+	}
+	if countCalls(orig.Calls(), "Delete") != 1 {
+		t.Fatalf("replaced handle not deleted after Save: %v", orig.Calls())
+	}
+	x, err := Open(e.path, pass, b3, e.ctr)
+	if err != nil {
+		t.Fatalf("open with newly enrolled device: %v", err)
+	}
+	x.Close()
 }

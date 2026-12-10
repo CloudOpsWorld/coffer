@@ -26,6 +26,11 @@ import (
 // with the minimum accepted parameters; production uses the spec defaults.
 var newKDFParams = sym.DefaultKDFParams
 
+// ErrStale is returned by Save when the rollback counter shows that another
+// instance has saved a newer generation since this one was opened. Nothing
+// is written; reopen the vault and redo the change.
+var ErrStale = errors.New("vault: vault was saved by another instance; reopen it")
+
 // ErrExists is returned by Put when another item already has that name.
 var ErrExists = errors.New("vault: an item with that name already exists")
 
@@ -53,7 +58,7 @@ type Vault struct {
 	be     hw.Backend // nil when opened via a KEM slot until EnrollDevice
 
 	hdr header
-	// keys is one locked buffer holding vdk | kek | logKey, so a single
+	// keys is one locked buffer holding vdk | kek | logKey | prevLogKey, so a single
 	// Lock/Unlock covers them (page locks are not reference-counted).
 	keys   []byte
 	vdk    []byte // keys[0:32]
@@ -62,17 +67,25 @@ type Vault struct {
 	items  []itemJSON
 
 	logKey           []byte // keys[64:96]
+	prevLogKey       []byte // keys[96:128]; valid only if hasPrevLog
+	hasPrevLog       bool
 	backupSignSealed []byte
 
+	// pending: device handles replaced in this session that the file on
+	// disk still references; deleted after the next successful Save.
 	pending []pendingDelete
+	// unsaved: a handle enrolled in this session that no saved file
+	// references yet; deleted if replaced again or on Close before Save.
+	unsaved *pendingDelete
 }
 
 // ---- locked-memory helpers ----
 
 func newVault(path string, ctr hw.Counter) *Vault {
-	v := &Vault{path: path, ctr: ctr, keys: make([]byte, 96)}
+	v := &Vault{path: path, ctr: ctr, keys: make([]byte, 128)}
 	_ = secmem.Lock(v.keys) // best effort; not all platforms support it
-	v.vdk, v.kek, v.logKey = v.keys[0:32:32], v.keys[32:64:64], v.keys[64:96:96]
+	v.vdk, v.kek = v.keys[0:32:32], v.keys[32:64:64]
+	v.logKey, v.prevLogKey = v.keys[64:96:96], v.keys[96:128:128]
 	return v
 }
 
@@ -204,7 +217,12 @@ func Create(path string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, *r
 	}
 	v.hdr.Generation = 1
 	if err := ctr.Advance(vaultID, 1); err != nil {
+		// The file was created by us (O_EXCL) a moment ago and its recovery
+		// key is about to be wiped unseen: remove it rather than leave a
+		// vault nobody can recover.
 		rk.Wipe()
+		os.Remove(path)
+		be.Delete(dev.Handle)
 		return nil, nil, fmt.Errorf("vault: advance counter: %w", err)
 	}
 	ok = true
@@ -424,6 +442,13 @@ func (v *Vault) Save() error {
 	if v.closed {
 		return ErrClosed
 	}
+	c, err := v.ctr.Read(v.hdr.VaultID)
+	if err != nil {
+		return fmt.Errorf("vault: read counter: %w", err)
+	}
+	if c > v.hdr.Generation {
+		return ErrStale
+	}
 	gen := v.hdr.Generation + 1
 	data, err := v.encodeWith(gen, gen)
 	if err != nil {
@@ -433,6 +458,7 @@ func (v *Vault) Save() error {
 		return err
 	}
 	v.hdr.Generation = gen
+	v.unsaved = nil // the enrolled handle is now referenced on disk
 	if err := v.ctr.Advance(v.hdr.VaultID, gen); err != nil {
 		return fmt.Errorf("vault: advance counter: %w", err)
 	}
@@ -540,6 +566,9 @@ func (v *Vault) Put(it Item) error {
 	}
 	if err := it.Policy.validate(); err != nil {
 		return fmt.Errorf("vault: %w", err)
+	}
+	if err := checkPolicyType(it.Policy, it.Type); err != nil {
+		return err
 	}
 	idx := -1
 	if it.ID != "" {
@@ -657,7 +686,11 @@ func (v *Vault) EnrollDevice(pass []byte, be hw.Backend) error {
 	}
 	defer secmem.Wipe(kek)
 	if old := v.hdr.deviceSlot(); old != nil {
-		if v.be != nil && v.be.Name() == old.Backend {
+		switch {
+		case v.unsaved != nil && bytes.Equal(v.unsaved.handle, old.Handle):
+			// Never saved: nothing on disk needs it.
+			_ = v.unsaved.be.Delete(v.unsaved.handle)
+		case v.be != nil && v.be.Name() == old.Backend:
 			v.pending = append(v.pending, pendingDelete{be: v.be, handle: old.Handle})
 		}
 		*old = ns
@@ -666,12 +699,15 @@ func (v *Vault) EnrollDevice(pass []byte, be hw.Backend) error {
 	}
 	v.hdr.KDF = kdf
 	v.be = be
+	v.unsaved = &pendingDelete{be: be, handle: ns.Handle}
 	v.setKEK(kek)
 	return nil
 }
 
 // RotateRecovery replaces the recovery key (and with it the backup-signing
-// key). The old recovery key stops working once the vault is saved.
+// key). The old recovery key stops working once the vault is saved. The
+// caller must show the new key to the user only after Save succeeds: until
+// then the file on disk still needs the old key.
 func (v *Vault) RotateRecovery() (*recovery.Key, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -681,8 +717,9 @@ func (v *Vault) RotateRecovery() (*recovery.Key, error) {
 	return v.installRecovery()
 }
 
-// Rekey generates a new VDK, re-seals every item secret, the log key and the
-// backup-signing key, and rewraps the device and recovery slots. Transfer
+// Rekey generates a new VDK and a new audit-log key (the previous log key
+// stays available from PrevLogKey until Close), re-seals every item secret
+// and the backup-signing key, and rewraps the device and recovery slots. Transfer
 // slots are dropped (their public keys are not kept). If the vault has a
 // device slot whose KEK is unknown (opened via recovery), Rekey fails:
 // enroll a device first.
@@ -699,6 +736,11 @@ func (v *Vault) Rekey() error {
 	nv := make([]byte, 32)
 	defer secmem.Wipe(nv)
 	if _, err := rand.Read(nv); err != nil {
+		return err
+	}
+	nl := make([]byte, 32)
+	defer secmem.Wipe(nl)
+	if _, err := rand.Read(nl); err != nil {
 		return err
 	}
 	id := v.hdr.VaultID
@@ -745,7 +787,22 @@ func (v *Vault) Rekey() error {
 	v.backupSignSealed = bss
 	v.hdr.Slots = slots
 	copy(v.vdk, nv)
+	copy(v.prevLogKey, v.logKey)
+	v.hasPrevLog = true
+	copy(v.logKey, nl)
 	return nil
+}
+
+// PrevLogKey returns a copy of the audit-log key that was in effect before
+// the last Rekey in this session, or nil if there was none. The caller must
+// wipe it.
+func (v *Vault) PrevLogKey() []byte {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed || !v.hasPrevLog {
+		return nil
+	}
+	return bytes.Clone(v.prevLogKey)
 }
 
 // Weak reports whether the device slot is passphrase-only (StrengthNone) or
@@ -765,10 +822,22 @@ func (v *Vault) Close() {
 		return
 	}
 	v.closed = true
+	if v.unsaved != nil {
+		_ = v.unsaved.be.Delete(v.unsaved.handle)
+		v.unsaved = nil
+	}
 	secmem.Wipe(v.keys)
 	_ = secmem.Unlock(v.keys)
-	v.hasKEK = false
+	v.hasKEK, v.hasPrevLog = false, false
 	v.items = nil
 	v.backupSignSealed = nil
 	v.pending = nil
+}
+
+// checkPolicyType enforces that grace windows are only allowed on SSH keys.
+func checkPolicyType(p Policy, t ItemType) error {
+	if p.Mode == PolicyGrace && t != TypeSSHKey {
+		return errors.New("vault: grace policy is only allowed on ssh-key items")
+	}
+	return nil
 }

@@ -252,7 +252,7 @@ func (b *body) validate() error {
 		if it.ID == "" || it.Name == "" || !it.Type.valid() || it.Version < 1 || ids[it.ID] || names[it.Name] {
 			return formatErr("item record")
 		}
-		if err := it.Policy.validate(); err != nil {
+		if err := it.Policy.validate(); err != nil || checkPolicyType(it.Policy, it.Type) != nil {
 			return formatErr("item policy")
 		}
 		ids[it.ID], names[it.Name] = true, true
