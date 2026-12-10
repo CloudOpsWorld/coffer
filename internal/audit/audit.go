@@ -121,14 +121,15 @@ type Event struct {
 // Log is an append-only audit log file. It is safe for concurrent use by
 // goroutines of one process; the daemon is the only writer.
 type Log struct {
-	mu        sync.Mutex
-	f         *os.File
-	path      string
-	vaultID   []byte
-	seq       uint64
-	lastMAC   string
-	lastKeys  bool   // newest entry is keyed
-	firstKind string // kind of entry 1
+	mu                     sync.Mutex
+	f                      *os.File
+	path                   string
+	vaultID                []byte
+	seq                    uint64
+	lastMAC                string
+	lastKeys               bool   // newest entry is keyed
+	firstKind              string // kind of entry 1
+	firstItem, firstItemID string // Item/ItemID of entry 1
 }
 
 // Open opens (creating if needed) the log and positions at its tail. vaultID
@@ -201,7 +202,7 @@ func (l *Log) scan(r io.Reader) error {
 	return scanEntries(r, func(e *Event) error {
 		l.seq, l.lastMAC, l.lastKeys = e.Seq, e.MAC, e.Keyed
 		if e.Seq == 1 {
-			l.firstKind = e.Kind
+			l.firstKind, l.firstItem, l.firstItemID = e.Kind, e.Item, e.ItemID
 		}
 		return nil
 	}, func() (uint64, string) { return l.seq, l.lastMAC })
@@ -329,7 +330,7 @@ func (l *Log) write(key []byte, e Event) (uint64, []byte, error) {
 	}
 	l.seq, l.lastMAC, l.lastKeys = e.Seq, e.MAC, e.Keyed
 	if e.Seq == 1 {
-		l.firstKind = e.Kind
+		l.firstKind, l.firstItem, l.firstItemID = e.Kind, e.Item, e.ItemID
 	}
 	return e.Seq, mac, nil
 }
@@ -371,11 +372,12 @@ func (l *Log) Seal(keys [][]byte, headSeq uint64, headMAC []byte) (uint64, []byt
 	if len(keys) == 0 {
 		return 0, nil, errors.New("audit: no keys")
 	}
-	seq, mac, idx, err := verifyFile(l.path, l.vaultID, keys, headSeq, headMAC)
+	res, err := verifyFile(l.path, l.vaultID, keys, headSeq, headMAC)
 	if err != nil {
 		return 0, nil, err
 	}
-	if seq != l.seq || mac != l.lastMAC {
+	idx := res.idx
+	if res.seq != l.seq || res.mac != l.lastMAC {
 		return 0, nil, tampered(l.seq, "file tail differs from the running log")
 	}
 	if idx == len(keys)-2 {
@@ -392,14 +394,15 @@ func (l *Log) Seal(keys [][]byte, headSeq uint64, headMAC []byte) (uint64, []byt
 	return l.write(keys[idx], Event{Kind: KindSeal})
 }
 
-// Rebase re-anchors a freshly quarantined log. It is valid only while the log
-// consists solely of the log-quarantined start entry. It appends a KEYED
-// log-rebased entry (Decision = old head seq, Method = hex old head MAC, Item
-// = quarantined file name, ItemID = its SHA-256) and returns the new head for
-// the vault's SetLogHead.
-func (l *Log) Rebase(key []byte, oldHeadSeq uint64, oldHeadMAC []byte, quarantinedName, quarantinedSHA256 string) (uint64, []byte, error) {
-	if len(key) == 0 {
-		return 0, nil, errors.New("audit: empty key")
+// Rebase re-anchors a freshly quarantined log. keys are the vault's log keys
+// oldest..current; the entry is MAC'd under the current key. It is valid only
+// while the log consists solely of the log-quarantined start entry. It appends
+// a KEYED log-rebased entry (Decision = old head seq, Method = hex old head
+// MAC, Item/ItemID copied from entry 1: the quarantined file's name and
+// SHA-256) and returns the new head for the vault's SetLogHead.
+func (l *Log) Rebase(keys [][]byte, oldHeadSeq uint64, oldHeadMAC []byte) (uint64, []byte, error) {
+	if len(keys) == 0 {
+		return 0, nil, errors.New("audit: no keys")
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -409,23 +412,24 @@ func (l *Log) Rebase(key []byte, oldHeadSeq uint64, oldHeadMAC []byte, quarantin
 	if l.seq != 1 || l.firstKind != KindLogQuarantined {
 		return 0, nil, errors.New("audit: rebase only valid on a freshly quarantined log")
 	}
-	seq, mac, _, err := verifyFile(l.path, l.vaultID, [][]byte{key}, 0, nil)
+	res, err := verifyFile(l.path, l.vaultID, keys, 0, nil)
 	if err != nil {
 		return 0, nil, err
 	}
-	if seq != l.seq || mac != l.lastMAC {
+	if res.seq != l.seq || res.mac != l.lastMAC {
 		return 0, nil, tampered(l.seq, "file tail differs from the running log")
 	}
-	return l.write(key, Event{
-		Kind: KindLogRebased, Item: quarantinedName, ItemID: quarantinedSHA256,
+	return l.write(keys[len(keys)-1], Event{
+		Kind: KindLogRebased, Item: l.firstItem, ItemID: l.firstItemID,
 		Decision: strconv.FormatUint(oldHeadSeq, 10), Method: hex.EncodeToString(oldHeadMAC),
 	})
 }
 
 // RotateKey appends the hand-off entry: kind log-key-rotated, MAC'd under
 // oldKey, committing to newKey (bound to the vault ID given to Open).
-// Subsequent Append calls must use newKey. Write this BEFORE saving the vault
-// with the new key. The returned head is MAC'd under oldKey.
+// Subsequent Append calls must use newKey. Write this after the vault has been
+// saved holding the new key; then save the vault with head = this entry. The
+// returned head is MAC'd under oldKey.
 func (l *Log) RotateKey(oldKey, newKey []byte) (uint64, []byte, error) {
 	if len(oldKey) == 0 || len(newKey) == 0 {
 		return 0, nil, errors.New("audit: empty key")
@@ -447,28 +451,56 @@ func (l *Log) RotateKey(oldKey, newKey []byte) (uint64, []byte, error) {
 // head are checked for chain/MAC consistency only. Failures match ErrTampered
 // and identify the first bad seq.
 func Verify(path string, vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte) error {
-	_, _, _, err := verifyFile(path, vaultID, keys, headSeq, headMAC)
+	_, err := VerifyReport(path, vaultID, keys, headSeq, headMAC)
 	return err
 }
 
-func verifyFile(path string, vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte) (uint64, string, int, error) {
+// Report describes a verified log. Rebased is true when the log starts with
+// log-quarantined + keyed log-rebased (history before it lives in the
+// quarantined file named by QuarantinedName / QuarantinedSHA256).
+type Report struct {
+	Entries           int
+	Rebased           bool
+	QuarantinedName   string
+	QuarantinedSHA256 string
+}
+
+// VerifyReport is Verify plus a Report of what was verified.
+func VerifyReport(path string, vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte) (Report, error) {
+	res, err := verifyFile(path, vaultID, keys, headSeq, headMAC)
+	if err != nil {
+		return Report{}, err
+	}
+	return res.Report, nil
+}
+
+type fileResult struct {
+	Report
+	seq uint64
+	mac string
+	idx int
+}
+
+func verifyFile(path string, vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte) (fileResult, error) {
+	var res fileResult
 	f, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if headSeq == 0 {
-				return 0, "", 0, nil
+				return res, nil
 			}
-			return 0, "", 0, tampered(headSeq, "log file missing")
+			return res, tampered(headSeq, "log file missing")
 		}
-		return 0, "", 0, err
+		return res, err
 	}
 	defer f.Close()
 	idx := 0
 	var seq uint64
-	var last, firstKind string
+	var last, firstKind, firstItem, firstItemID string
 	headOK := headSeq == 0
 	err = scanEntries(f, func(e *Event) error {
 		seq, last = e.Seq, e.MAC
+		res.Entries++
 		var key []byte
 		if e.Keyed {
 			if idx >= len(keys) {
@@ -490,12 +522,17 @@ func verifyFile(path string, vaultID []byte, keys [][]byte, headSeq uint64, head
 				return tampered(e.Seq, "misplaced log-quarantined entry")
 			}
 		case KindLogRebased:
-			if e.Seq != 2 || !e.Keyed || firstKind != KindLogQuarantined {
-				return tampered(e.Seq, "misplaced or unkeyed log-rebased entry")
+			if e.Seq != 2 || !e.Keyed || firstKind != KindLogQuarantined ||
+				e.Item != firstItem || e.ItemID != firstItemID {
+				return tampered(e.Seq, "misplaced, unkeyed or mismatched log-rebased entry")
 			}
+			res.Rebased, res.QuarantinedName, res.QuarantinedSHA256 = true, e.Item, e.ItemID
 		}
 		if e.Seq == 1 {
-			firstKind = e.Kind
+			firstKind, firstItem, firstItemID = e.Kind, e.Item, e.ItemID
+			if e.Kind == KindLogQuarantined && len(keys) > 0 {
+				idx = len(keys) - 1 // a rebased log starts on the current key
+			}
 		}
 		if e.Kind == KindLogKeyRotated {
 			if !e.Keyed {
@@ -518,13 +555,14 @@ func verifyFile(path string, vaultID []byte, keys [][]byte, headSeq uint64, head
 		return nil
 	}, func() (uint64, string) { return seq, last })
 	if err != nil {
-		return 0, "", 0, err
+		return fileResult{}, err
 	}
 	if !headOK {
-		return 0, "", 0, tampered(headSeq, "head entry missing (log truncated)")
+		return fileResult{}, tampered(headSeq, "head entry missing (log truncated)")
 	}
 	if seq > 0 && idx != len(keys)-1 && idx != len(keys)-2 {
-		return 0, "", 0, tampered(seq, "key list does not match the log's rotations")
+		return fileResult{}, tampered(seq, "key list does not match the log's rotations")
 	}
-	return seq, last, idx, nil
+	res.seq, res.mac, res.idx = seq, last, idx
+	return res, nil
 }

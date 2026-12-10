@@ -337,7 +337,7 @@ func TestSealRefusesForgedHistory(t *testing.T) {
 	if _, _, err := l2.Seal([][]byte{key1}, seq, mac); !errors.Is(err, ErrTampered) {
 		t.Fatalf("Seal over forged history: %v", err)
 	}
-	if got, _ := os.ReadFile(p); !bytes.Equal(got, b) {
+	if got, err := os.ReadFile(p); err != nil || !bytes.Equal(got, b) {
 		t.Fatal("Seal wrote to a forged log")
 	}
 }
@@ -401,7 +401,7 @@ func TestMalformedOpenAndQuarantine(t *testing.T) {
 	if _, err := Open(p, vid); !errors.Is(err, ErrTampered) {
 		t.Fatalf("err = %v", err)
 	}
-	if after, _ := os.ReadFile(p); !bytes.Equal(before, after) {
+	if after, err := os.ReadFile(p); err != nil || !bytes.Equal(before, after) {
 		t.Fatal("Open modified a tampered file")
 	}
 	np, err := Quarantine(p)
@@ -411,7 +411,7 @@ func TestMalformedOpenAndQuarantine(t *testing.T) {
 	if !strings.Contains(filepath.Base(np), "audit.log.tampered-") {
 		t.Fatalf("name %s", np)
 	}
-	if got, _ := os.ReadFile(np); !bytes.Equal(got, before) {
+	if got, err := os.ReadFile(np); err != nil || !bytes.Equal(got, before) {
 		t.Fatal("quarantined file altered")
 	}
 	l2, err := Open(p, vid)
@@ -526,13 +526,13 @@ func TestQuarantineRebaseSealVerify(t *testing.T) {
 	l, p := newLog(t)
 	oldSeq, oldMAC := fill(t, l, 3)
 	l.Close()
+	ls := lines(t, p)
+	ls[1] = "garbage"
+	writeLines(t, p, ls)
 	old, err := os.ReadFile(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ls := lines(t, p)
-	ls[1] = "garbage"
-	writeLines(t, p, ls)
 	np, err := Quarantine(p)
 	if err != nil {
 		t.Fatal(err)
@@ -542,17 +542,17 @@ func TestQuarantineRebaseSealVerify(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer l2.Close()
-	keys := [][]byte{key1}
+	keys := [][]byte{key1, key2} // vault was rekeyed: rebase must MAC under k2
 	// before rebase the stale head makes Seal refuse
 	if _, _, err := l2.Seal(keys, oldSeq, oldMAC); !errors.Is(err, ErrTampered) {
 		t.Fatalf("seal on stale head: %v", err)
 	}
-	sum := sha256.Sum256(old) // content differs after garbage edit; hash is only a recorded commitment
-	seq, mac, err := l2.Rebase(key1, oldSeq, oldMAC, filepath.Base(np), hex.EncodeToString(sum[:]))
+	sum := sha256.Sum256(old)
+	seq, mac, err := l2.Rebase(keys, oldSeq, oldMAC)
 	if err != nil || seq != 2 {
 		t.Fatalf("rebase: %d %v", seq, err)
 	}
-	if _, _, err := l2.Rebase(key1, oldSeq, oldMAC, "x", "y"); err == nil {
+	if _, _, err := l2.Rebase(keys, oldSeq, oldMAC); err == nil {
 		t.Fatal("second rebase accepted")
 	}
 	if err := l2.AppendLocked(ev("unlock-failed")); err != nil {
@@ -562,8 +562,12 @@ func TestQuarantineRebaseSealVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Verify(p, vid, keys, s, m); err != nil {
+	rep, err := VerifyReport(p, vid, keys, s, m)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if !rep.Rebased || rep.Entries != 4 || rep.QuarantinedName != filepath.Base(np) || rep.QuarantinedSHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatalf("report = %+v", rep)
 	}
 	if !strings.Contains(strings.Join(lines(t, p), "\n"), hex.EncodeToString(oldMAC)) {
 		t.Fatal("rebase does not commit to old head")
@@ -591,7 +595,7 @@ func TestForgedQuarantineStartRejected(t *testing.T) {
 		t.Fatalf("forged vs real head: %v", err)
 	}
 	wantTampered(t, Verify(p, vid, [][]byte{key1}, 0, nil), 2) // unkeyed rebase is structurally invalid
-	if _, _, err := f.Rebase(key1, 0, nil, "x", "y"); err == nil {
+	if _, _, err := f.Rebase([][]byte{key1}, 0, nil); err == nil {
 		t.Fatal("rebase on a log that already has entry 2")
 	}
 	// keyed rebase written by someone without the key
@@ -604,7 +608,7 @@ func TestForgedQuarantineStartRejected(t *testing.T) {
 	if _, _, err := g.write(nil, Event{Kind: KindLogQuarantined}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := g.Rebase(key2, 0, nil, "x", "y"); err != nil {
+	if _, _, err := g.Rebase([][]byte{key2}, 0, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := Verify(p2, vid, [][]byte{key1}, 2, mac); !errors.Is(err, ErrTampered) {
