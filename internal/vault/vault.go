@@ -1,0 +1,774 @@
+package vault
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"sync"
+
+	"coffer/internal/crypto/recovery"
+	"coffer/internal/crypto/sym"
+	"coffer/internal/crypto/xwing"
+	"coffer/internal/hw"
+	"coffer/internal/secmem"
+)
+
+// newKDFParams yields KDF parameters for new device slots. Tests replace it
+// with the minimum accepted parameters; production uses the spec defaults.
+var newKDFParams = sym.DefaultKDFParams
+
+// ErrExists is returned by Put when another item already has that name.
+var ErrExists = errors.New("vault: an item with that name already exists")
+
+const (
+	infoBody       = "coffer body v1"
+	infoItem       = "coffer item v1"
+	infoLog        = "coffer log v1"
+	infoBackupSign = "coffer backup-sign v1"
+	logCheckLabel  = "coffer log key check v1"
+)
+
+type pendingDelete struct {
+	be     hw.Backend
+	handle []byte
+}
+
+// Vault is an unlocked vault. Only the VDK, the cached device KEK and the
+// log key are held in plaintext (in locked memory); item secrets stay sealed
+// until Reveal. All methods are safe for concurrent use.
+type Vault struct {
+	mu     sync.Mutex
+	closed bool
+	path   string
+	ctr    hw.Counter
+	be     hw.Backend // nil when opened via a KEM slot until EnrollDevice
+
+	hdr header
+	// keys is one locked buffer holding vdk | kek | logKey, so a single
+	// Lock/Unlock covers them (page locks are not reference-counted).
+	keys   []byte
+	vdk    []byte // keys[0:32]
+	kek    []byte // keys[32:64]; valid only if hasKEK
+	hasKEK bool
+	items  []itemJSON
+
+	logKey           []byte // keys[64:96]
+	backupSignSealed []byte
+
+	pending []pendingDelete
+}
+
+// ---- locked-memory helpers ----
+
+func newVault(path string, ctr hw.Counter) *Vault {
+	v := &Vault{path: path, ctr: ctr, keys: make([]byte, 96)}
+	_ = secmem.Lock(v.keys) // best effort; not all platforms support it
+	v.vdk, v.kek, v.logKey = v.keys[0:32:32], v.keys[32:64:64], v.keys[64:96:96]
+	return v
+}
+
+func (v *Vault) setKEK(k []byte) {
+	copy(v.kek, k)
+	v.hasKEK = true
+}
+
+func logCheck(logKey []byte) []byte {
+	m := hmac.New(sha256.New, logKey)
+	m.Write([]byte(logCheckLabel))
+	return m.Sum(nil)
+}
+
+// sealUnder seals pt under HKDF(vdk, info) with aad.
+func sealUnder(vdk []byte, info string, pt, aad []byte) ([]byte, error) {
+	k := sym.Derive(vdk, info)
+	defer secmem.Wipe(k)
+	return sym.Seal(k, pt, aad)
+}
+
+func openUnder(vdk []byte, info string, ct, aad []byte) ([]byte, error) {
+	k := sym.Derive(vdk, info)
+	defer secmem.Wipe(k)
+	return sym.Open(k, ct, aad)
+}
+
+// itemAAD binds a sealed secret to vault, item id, version and type.
+func itemAAD(vaultID []byte, id string, version uint64, typ ItemType) []byte {
+	b := []byte(infoItem)
+	b = appendLP(b, vaultID)
+	b = appendLP(b, []byte(id))
+	b = binary.BigEndian.AppendUint64(b, version)
+	return appendLP(b, []byte(typ))
+}
+
+func sealItem(vdk, vaultID []byte, it *itemJSON, secret []byte) error {
+	k := sym.Derive(vdk, infoItem, []byte(it.ID))
+	defer secmem.Wipe(k)
+	ct, err := sym.Seal(k, secret, itemAAD(vaultID, it.ID, it.Version, it.Type))
+	if err != nil {
+		return err
+	}
+	it.Secret = ct
+	return nil
+}
+
+func openItem(vdk, vaultID []byte, it *itemJSON) ([]byte, error) {
+	k := sym.Derive(vdk, infoItem, []byte(it.ID))
+	defer secmem.Wipe(k)
+	pt, err := sym.Open(k, it.Secret, itemAAD(vaultID, it.ID, it.Version, it.Type))
+	if err != nil {
+		return nil, formatErr("item secret")
+	}
+	return pt, nil
+}
+
+func writeNew(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		os.Remove(path)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(path)
+		return err
+	}
+	return nil
+}
+
+// ---- create / open ----
+
+// Create makes a new vault at path (which must not exist) with a device slot
+// for be/pass and a recovery slot. The returned recovery key must be shown to
+// the user once and then wiped by the caller.
+func Create(path string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, *recovery.Key, error) {
+	if _, err := os.Lstat(path); err == nil {
+		return nil, nil, fmt.Errorf("vault: %s already exists", path)
+	}
+	vaultID := make([]byte, vaultIDLen)
+	if _, err := rand.Read(vaultID); err != nil {
+		return nil, nil, err
+	}
+	if c, err := ctr.Read(vaultID); err != nil {
+		return nil, nil, fmt.Errorf("vault: read counter: %w", err)
+	} else if c != 0 {
+		return nil, nil, errors.New("vault: counter already exists for new vault id")
+	}
+	v := newVault(path, ctr)
+	v.be = be
+	var ok bool
+	defer func() {
+		if !ok {
+			v.Close()
+		}
+	}()
+	if _, err := rand.Read(v.vdk); err != nil {
+		return nil, nil, err
+	}
+	if _, err := rand.Read(v.logKey); err != nil {
+		return nil, nil, err
+	}
+	v.hdr.VaultID = vaultID
+	dev, kdf, kek, err := newDeviceSlot(vaultID, v.vdk, pass, be, "create vault")
+	if err != nil {
+		return nil, nil, err
+	}
+	v.setKEK(kek)
+	secmem.Wipe(kek)
+	v.hdr.KDF = kdf
+	v.hdr.Slots = []slot{dev}
+	rk, err := v.installRecovery()
+	if err != nil {
+		be.Delete(dev.Handle)
+		return nil, nil, err
+	}
+	data, err := v.encodeWith(1, 1)
+	if err == nil {
+		err = writeNew(path, data)
+	}
+	if err != nil {
+		rk.Wipe()
+		be.Delete(dev.Handle)
+		return nil, nil, err
+	}
+	v.hdr.Generation = 1
+	if err := ctr.Advance(vaultID, 1); err != nil {
+		rk.Wipe()
+		return nil, nil, fmt.Errorf("vault: advance counter: %w", err)
+	}
+	ok = true
+	return v, rk, nil
+}
+
+// installRecovery generates a recovery key, (re)places the recovery slot,
+// recovery_pub, backup_sign_pub and the sealed backup-signing key. Caller
+// holds the lock (or owns v exclusively).
+func (v *Vault) installRecovery() (*recovery.Key, error) {
+	rk, err := recovery.Generate()
+	if err != nil {
+		return nil, err
+	}
+	kem := rk.KEM()
+	pub := kem.Public()
+	rs, err := newKEMSlot(slotRecovery, v.hdr.VaultID, pub, v.vdk, nil)
+	if err != nil {
+		rk.Wipe()
+		return nil, err
+	}
+	sk := rk.SigningKey()
+	defer secmem.Wipe(sk)
+	sealed, err := sealUnder(v.vdk, infoBackupSign, sk, v.hdr.VaultID)
+	if err != nil {
+		rk.Wipe()
+		return nil, err
+	}
+	slots := slices.DeleteFunc(slices.Clone(v.hdr.Slots), func(s slot) bool { return s.Type == slotRecovery })
+	v.hdr.Slots = append(slots, rs)
+	v.hdr.RecoveryPub = pub
+	v.hdr.BackupSignPub = slices.Clone([]byte(sk.Public().(ed25519.PublicKey)))
+	v.backupSignSealed = sealed
+	return rk, nil
+}
+
+func readVault(path string) (*header, []byte, []byte, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return parseFile(b)
+}
+
+// Open unlocks the vault with the device slot: hw secret from be plus the
+// passphrase. A wrong passphrase yields ErrWrongPassphrase and nothing is
+// written.
+func Open(path string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, error) {
+	h, hb, sealed, err := readVault(path)
+	if err != nil {
+		return nil, err
+	}
+	ds := h.deviceSlot()
+	if ds == nil {
+		return nil, fmt.Errorf("%w: vault has no device slot", ErrNoSlot)
+	}
+	if ds.Backend != be.Name() {
+		return nil, fmt.Errorf("%w: device slot belongs to backend %q, not %q", ErrFormat, ds.Backend, be.Name())
+	}
+	kek, err := deviceKEK(be, ds.Handle, pass, h.KDF, "unlock vault")
+	if err != nil {
+		return nil, err
+	}
+	defer secmem.Wipe(kek)
+	vdk, err := ds.openDevice(h.VaultID, kek)
+	if err != nil {
+		return nil, err
+	}
+	v, err := finishOpen(path, h, hb, sealed, vdk, ctr)
+	if err != nil {
+		return nil, err
+	}
+	v.setKEK(kek)
+	v.be = be
+	return v, nil
+}
+
+// OpenWithKEM unlocks the vault with an X-Wing private key, trying the
+// recovery slot and every unexpired transfer slot.
+func OpenWithKEM(path string, priv *xwing.PrivateKey, ctr hw.Counter) (*Vault, error) {
+	h, hb, sealed, err := readVault(path)
+	if err != nil {
+		return nil, err
+	}
+	t := now()
+	for i := range h.Slots {
+		s := &h.Slots[i]
+		if !s.usableKEMSlot(t) {
+			continue
+		}
+		vdk, err := s.openKEM(h.VaultID, priv)
+		if err != nil {
+			continue
+		}
+		return finishOpen(path, h, hb, sealed, vdk, ctr)
+	}
+	return nil, ErrNoSlot
+}
+
+// OpenWithRecovery unlocks the vault with the recovery key (restore path; no
+// device backend needed).
+func OpenWithRecovery(path string, rk *recovery.Key, ctr hw.Counter) (*Vault, error) {
+	return OpenWithKEM(path, rk.KEM(), ctr)
+}
+
+// finishOpen takes ownership of vdk (wiping it on failure), opens and checks
+// the body, enforces the rollback counter, and builds the Vault.
+func finishOpen(path string, h *header, hb, sealed, vdk []byte, ctr hw.Counter) (*Vault, error) {
+	v := newVault(path, ctr)
+	v.hdr = *h
+	copy(v.vdk, vdk)
+	secmem.Wipe(vdk)
+	ok := false
+	defer func() {
+		if !ok {
+			v.Close()
+		}
+	}()
+	pt, err := openUnder(v.vdk, infoBody, sealed, hb)
+	if err != nil {
+		return nil, formatErr("body authentication failed")
+	}
+	defer secmem.Wipe(pt)
+	var b body
+	if err := decodeStrict(pt, &b); err != nil {
+		return nil, formatErr("body: " + err.Error())
+	}
+	if err := b.validate(); err != nil {
+		return nil, err
+	}
+	if b.Generation != h.Generation {
+		return nil, formatErr("generation mismatch between header and body")
+	}
+	lk, err := openUnder(v.vdk, infoLog, b.LogKeySealed, h.VaultID)
+	if err != nil {
+		return nil, formatErr("log key")
+	}
+	copy(v.logKey, lk)
+	n := len(lk)
+	secmem.Wipe(lk)
+	if n != 32 {
+		return nil, formatErr("log key")
+	}
+	if !hmac.Equal(logCheck(v.logKey), b.LogKeyCheck) {
+		return nil, formatErr("log key check")
+	}
+	sk, err := openUnder(v.vdk, infoBackupSign, b.BackupSignPrivSealed, h.VaultID)
+	if err != nil || len(sk) != ed25519.PrivateKeySize ||
+		!bytes.Equal(ed25519.PrivateKey(sk).Public().(ed25519.PublicKey), h.BackupSignPub) {
+		secmem.Wipe(sk)
+		return nil, formatErr("backup signing key")
+	}
+	secmem.Wipe(sk)
+	v.items = b.Items
+	v.backupSignSealed = b.BackupSignPrivSealed
+
+	c, err := ctr.Read(h.VaultID)
+	if err != nil {
+		return nil, fmt.Errorf("vault: read counter: %w", err)
+	}
+	if h.Generation < c {
+		return nil, ErrRollback
+	}
+	if h.Generation > c {
+		// The file is ahead (e.g. a crash between write and Advance, or a
+		// fresh machine): catch the counter up so older copies are refused.
+		if err := ctr.Advance(h.VaultID, h.Generation); err != nil {
+			return nil, fmt.Errorf("vault: advance counter: %w", err)
+		}
+	}
+	ok = true
+	return v, nil
+}
+
+// ---- serialisation ----
+
+// encodeWith serialises the vault with header generation gen and body
+// generation bodyGen (always equal except in tests). Caller holds the lock.
+func (v *Vault) encodeWith(gen, bodyGen uint64) ([]byte, error) {
+	h := v.hdr
+	h.Generation = gen
+	hb, err := json.Marshal(&h)
+	if err != nil {
+		return nil, err
+	}
+	lks, err := sealUnder(v.vdk, infoLog, v.logKey, h.VaultID)
+	if err != nil {
+		return nil, err
+	}
+	items := v.items
+	if items == nil {
+		items = []itemJSON{}
+	}
+	bb, err := json.Marshal(&body{
+		Generation:           bodyGen,
+		Items:                items,
+		LogKeySealed:         lks,
+		LogKeyCheck:          logCheck(v.logKey),
+		BackupSignPrivSealed: v.backupSignSealed,
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer secmem.Wipe(bb)
+	sealed, err := sealUnder(v.vdk, infoBody, bb, hb)
+	if err != nil {
+		return nil, err
+	}
+	return encodeFile(hb, sealed), nil
+}
+
+// Save writes the vault with generation+1 and then advances the rollback
+// counter. (Placeholder plain write; Task 6 makes it atomic and locked.)
+func (v *Vault) Save() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return ErrClosed
+	}
+	gen := v.hdr.Generation + 1
+	data, err := v.encodeWith(gen, gen)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(v.path, data, 0o600); err != nil {
+		return err
+	}
+	v.hdr.Generation = gen
+	if err := v.ctr.Advance(v.hdr.VaultID, gen); err != nil {
+		return fmt.Errorf("vault: advance counter: %w", err)
+	}
+	// Old device handles are only deleted once the file no longer needs them.
+	for _, p := range v.pending {
+		_ = p.be.Delete(p.handle)
+	}
+	v.pending = nil
+	return nil
+}
+
+// ---- items ----
+
+func (it *itemJSON) public() Item {
+	out := Item{
+		ID: it.ID, Name: it.Name, Type: it.Type, Tags: slices.Clone(it.Tags),
+		Policy: it.Policy, Version: it.Version, Created: it.Created, Updated: it.Updated,
+	}
+	if it.Fields != nil {
+		out.Fields = make(map[string]string, len(it.Fields))
+		for k, val := range it.Fields {
+			out.Fields[k] = val
+		}
+	}
+	return out
+}
+
+func (v *Vault) find(nameOrID string) int {
+	for i := range v.items {
+		if v.items[i].ID == nameOrID {
+			return i
+		}
+	}
+	for i := range v.items {
+		if v.items[i].Name == nameOrID {
+			return i
+		}
+	}
+	return -1
+}
+
+func (v *Vault) findID(id string) int {
+	for i := range v.items {
+		if v.items[i].ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
+// Items returns metadata for all items; Secret is nil in every element.
+func (v *Vault) Items() []Item {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	out := make([]Item, 0, len(v.items))
+	for i := range v.items {
+		out = append(out, v.items[i].public())
+	}
+	return out
+}
+
+// Get looks an item up by id, then by name. Secret is nil.
+func (v *Vault) Get(nameOrID string) (Item, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return Item{}, ErrClosed
+	}
+	i := v.find(nameOrID)
+	if i < 0 {
+		return Item{}, ErrNotFound
+	}
+	return v.items[i].public(), nil
+}
+
+// Reveal decrypts an item's secret. The result is a fresh slice that the
+// caller must wipe.
+func (v *Vault) Reveal(id string) ([]byte, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return nil, ErrClosed
+	}
+	i := v.findID(id)
+	if i < 0 {
+		return nil, ErrNotFound
+	}
+	return openItem(v.vdk, v.hdr.VaultID, &v.items[i])
+}
+
+// Put adds an item (empty ID) or updates the item with it.ID, bumping its
+// Version. A nil Secret on update keeps the existing secret. The caller keeps
+// ownership of it.Secret.
+func (v *Vault) Put(it Item) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return ErrClosed
+	}
+	if it.Name == "" || !it.Type.valid() {
+		return errors.New("vault: item needs a name and a valid type")
+	}
+	if it.Policy.Mode == "" {
+		it.Policy.Mode = PolicyConfirm
+	}
+	if err := it.Policy.validate(); err != nil {
+		return fmt.Errorf("vault: %w", err)
+	}
+	idx := -1
+	if it.ID != "" {
+		if idx = v.findID(it.ID); idx < 0 {
+			return ErrNotFound
+		}
+	}
+	for i := range v.items {
+		if i != idx && v.items[i].Name == it.Name {
+			return ErrExists
+		}
+	}
+	t := now().UTC()
+	rec := itemJSON{
+		ID: it.ID, Name: it.Name, Type: it.Type, Tags: slices.Clone(it.Tags),
+		Policy: it.Policy, Version: 1, Created: t, Updated: t,
+	}
+	if len(it.Fields) > 0 {
+		rec.Fields = make(map[string]string, len(it.Fields))
+		for k, val := range it.Fields {
+			rec.Fields[k] = val
+		}
+	}
+	secret := it.Secret
+	if idx >= 0 {
+		old := &v.items[idx]
+		rec.Version = old.Version + 1
+		rec.Created = old.Created
+		if secret == nil {
+			s, err := openItem(v.vdk, v.hdr.VaultID, old)
+			if err != nil {
+				return err
+			}
+			defer secmem.Wipe(s)
+			secret = s
+		}
+	} else {
+		id := make([]byte, 16)
+		if _, err := rand.Read(id); err != nil {
+			return err
+		}
+		rec.ID = hex.EncodeToString(id)
+	}
+	if secret == nil {
+		secret = []byte{}
+	}
+	if err := sealItem(v.vdk, v.hdr.VaultID, &rec, secret); err != nil {
+		return err
+	}
+	if idx >= 0 {
+		v.items[idx] = rec
+	} else {
+		v.items = append(v.items, rec)
+	}
+	return nil
+}
+
+// Delete removes the item with that id.
+func (v *Vault) Delete(id string) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return ErrClosed
+	}
+	i := v.findID(id)
+	if i < 0 {
+		return ErrNotFound
+	}
+	v.items = slices.Delete(v.items, i, i+1)
+	return nil
+}
+
+// ---- key management (in memory; persisted by Save) ----
+
+// ChangePassphrase rewraps the device slot under a new passphrase (fresh
+// salt). The device backend used to open the vault is asked for its secret.
+func (v *Vault) ChangePassphrase(newPass []byte) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return ErrClosed
+	}
+	ds := v.hdr.deviceSlot()
+	if ds == nil || v.be == nil || v.be.Name() != ds.Backend {
+		return errors.New("vault: no device backend for this vault; enroll a device instead")
+	}
+	p := newKDFParams()
+	kdf := kdfJSON{Memory: p.Memory, Time: p.Time, Threads: p.Threads, Salt: p.Salt}
+	kek, err := deviceKEK(v.be, ds.Handle, newPass, kdf, "change passphrase")
+	if err != nil {
+		return err
+	}
+	defer secmem.Wipe(kek)
+	ns := *ds
+	if err := ns.sealDevice(v.hdr.VaultID, kek, v.vdk); err != nil {
+		return err
+	}
+	*ds = ns
+	v.hdr.KDF = kdf
+	v.setKEK(kek)
+	return nil
+}
+
+// EnrollDevice replaces the device slot with one for be/pass. The previous
+// device key is deleted from its backend after the next successful Save.
+func (v *Vault) EnrollDevice(pass []byte, be hw.Backend) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return ErrClosed
+	}
+	ns, kdf, kek, err := newDeviceSlot(v.hdr.VaultID, v.vdk, pass, be, "enroll device")
+	if err != nil {
+		return err
+	}
+	defer secmem.Wipe(kek)
+	if old := v.hdr.deviceSlot(); old != nil {
+		if v.be != nil && v.be.Name() == old.Backend {
+			v.pending = append(v.pending, pendingDelete{be: v.be, handle: old.Handle})
+		}
+		*old = ns
+	} else {
+		v.hdr.Slots = append([]slot{ns}, v.hdr.Slots...)
+	}
+	v.hdr.KDF = kdf
+	v.be = be
+	v.setKEK(kek)
+	return nil
+}
+
+// RotateRecovery replaces the recovery key (and with it the backup-signing
+// key). The old recovery key stops working once the vault is saved.
+func (v *Vault) RotateRecovery() (*recovery.Key, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return nil, ErrClosed
+	}
+	return v.installRecovery()
+}
+
+// Rekey generates a new VDK, re-seals every item secret, the log key and the
+// backup-signing key, and rewraps the device and recovery slots. Transfer
+// slots are dropped (their public keys are not kept). If the vault has a
+// device slot whose KEK is unknown (opened via recovery), Rekey fails:
+// enroll a device first.
+func (v *Vault) Rekey() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return ErrClosed
+	}
+	ds := v.hdr.deviceSlot()
+	if ds != nil && !v.hasKEK {
+		return errors.New("vault: device key unknown (opened with recovery key); enroll a device before rekeying")
+	}
+	nv := make([]byte, 32)
+	defer secmem.Wipe(nv)
+	if _, err := rand.Read(nv); err != nil {
+		return err
+	}
+	id := v.hdr.VaultID
+	items := make([]itemJSON, len(v.items))
+	for i := range v.items {
+		items[i] = v.items[i]
+		s, err := openItem(v.vdk, id, &v.items[i])
+		if err != nil {
+			return err
+		}
+		err = sealItem(nv, id, &items[i], s)
+		secmem.Wipe(s)
+		if err != nil {
+			return err
+		}
+	}
+	sk, err := openUnder(v.vdk, infoBackupSign, v.backupSignSealed, id)
+	if err != nil {
+		return formatErr("backup signing key")
+	}
+	bss, err := sealUnder(nv, infoBackupSign, sk, id)
+	secmem.Wipe(sk)
+	if err != nil {
+		return err
+	}
+	var slots []slot
+	for i := range v.hdr.Slots {
+		s := v.hdr.Slots[i]
+		switch s.Type {
+		case slotDevice:
+			if err := s.sealDevice(id, v.kek, nv); err != nil {
+				return err
+			}
+		case slotRecovery:
+			if s, err = newKEMSlot(slotRecovery, id, v.hdr.RecoveryPub, nv, nil); err != nil {
+				return err
+			}
+		default:
+			continue // transfer slots cannot be rewrapped
+		}
+		slots = append(slots, s)
+	}
+	v.items = items
+	v.backupSignSealed = bss
+	v.hdr.Slots = slots
+	copy(v.vdk, nv)
+	return nil
+}
+
+// Weak reports whether the device slot is passphrase-only (StrengthNone) or
+// there is no device slot.
+func (v *Vault) Weak() bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	ds := v.hdr.deviceSlot()
+	return ds == nil || ds.Strength == strengthNone
+}
+
+// Close wipes all key material. The Vault is unusable afterwards.
+func (v *Vault) Close() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return
+	}
+	v.closed = true
+	secmem.Wipe(v.keys)
+	_ = secmem.Unlock(v.keys)
+	v.hasKEK = false
+	v.items = nil
+	v.backupSignSealed = nil
+	v.pending = nil
+}
