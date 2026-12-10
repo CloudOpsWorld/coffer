@@ -1,0 +1,276 @@
+// Package soft is the software implementation of the hw interfaces, plus test
+// doubles (FakeHardware, DenyingPresence).
+package soft
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+
+	"golang.org/x/term"
+
+	"coffer/internal/crypto/sym"
+	"coffer/internal/hw"
+)
+
+// Default returns the software backend set for the config directory dir.
+// (Lives here rather than in package hw to avoid an import cycle.)
+func Default(dir string) (hw.Backend, hw.Presence, hw.Counter) {
+	return NewNone(), NewPresence(false), NewCounter(dir)
+}
+
+// ---- None backend ----
+
+type none struct{}
+
+// NewNone returns a backend with no device secret (passphrase only).
+func NewNone() hw.Backend { return none{} }
+
+func (none) Name() string                             { return "none" }
+func (none) Strength() hw.Strength                    { return hw.StrengthNone }
+func (none) Enroll([]byte) ([]byte, error)            { return []byte{}, nil }
+func (none) Secret([]byte, hw.Prompt) ([]byte, error) { return []byte{}, nil }
+func (none) Delete([]byte) error                      { return nil }
+
+// ---- Fake hardware (test double) ----
+
+// FakeHardware simulates a hardware key: secrets are deterministic per handle
+// but derived from a per-instance random master key, so they cannot be
+// computed from the handle alone.
+type FakeHardware struct {
+	mu     sync.Mutex
+	master []byte
+	live   map[string]bool
+	calls  []string
+}
+
+// NewFakeHardware returns a new fake with a fresh random master key.
+func NewFakeHardware() *FakeHardware {
+	m := make([]byte, 32)
+	if _, err := rand.Read(m); err != nil {
+		panic(err)
+	}
+	return &FakeHardware{master: m, live: map[string]bool{}}
+}
+
+func (f *FakeHardware) Name() string          { return "fake-hardware" }
+func (f *FakeHardware) Strength() hw.Strength { return hw.StrengthHardware }
+
+func (f *FakeHardware) rec(s string) { f.calls = append(f.calls, s) }
+
+// Calls returns a copy of the recorded call log (never contains secrets).
+func (f *FakeHardware) Calls() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.calls...)
+}
+
+func (f *FakeHardware) Enroll(vaultID []byte) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.rec("Enroll")
+	h := make([]byte, 16)
+	if _, err := rand.Read(h); err != nil {
+		return nil, err
+	}
+	f.live[string(h)] = true
+	return h, nil
+}
+
+func (f *FakeHardware) Secret(handle []byte, p hw.Prompt) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.rec("Secret:" + p.Item)
+	if !f.live[string(handle)] {
+		return nil, errors.New("soft: unknown or deleted handle")
+	}
+	return sym.Derive(f.master, "fake hw", handle), nil
+}
+
+func (f *FakeHardware) Delete(handle []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.rec("Delete")
+	delete(f.live, string(handle))
+	return nil
+}
+
+// ---- Presence ----
+
+type presence struct{ auto bool }
+
+// NewPresence returns a Presence. auto=true approves immediately (tests);
+// otherwise it asks y/N on the controlling terminal.
+func NewPresence(auto bool) hw.Presence { return presence{auto: auto} }
+
+type denying struct{}
+
+// NewDenyingPresence returns a Presence that always denies.
+func NewDenyingPresence() hw.Presence { return denying{} }
+
+func (denying) Confirm(ctx context.Context, _ hw.Prompt) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return hw.ErrDenied
+}
+
+func openTTY() (in, out *os.File, err error) {
+	inName, outName := "/dev/tty", "/dev/tty"
+	if runtime.GOOS == "windows" {
+		inName, outName = "CONIN$", "CONOUT$"
+	}
+	in, err = os.OpenFile(inName, os.O_RDWR, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	out, err = os.OpenFile(outName, os.O_RDWR, 0)
+	if err != nil {
+		in.Close()
+		return nil, nil, err
+	}
+	return in, out, nil
+}
+
+func (p presence) Confirm(ctx context.Context, pr hw.Prompt) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if p.auto {
+		return nil
+	}
+	in, out, err := openTTY()
+	if err != nil || !term.IsTerminal(int(in.Fd())) {
+		if in != nil {
+			in.Close()
+			out.Close()
+		}
+		return hw.ErrUnavailable
+	}
+	fmt.Fprintf(out, "coffer: allow %q for %q (%s)? [y/N] ", pr.Item, pr.Requester, pr.Reason)
+	type res struct {
+		line string
+		err  error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		l, e := bufio.NewReader(in).ReadString('\n')
+		ch <- res{l, e}
+	}()
+	select {
+	case <-ctx.Done():
+		in.Close() // best effort to unblock the reader
+		out.Close()
+		return ctx.Err()
+	case r := <-ch:
+		defer in.Close()
+		defer out.Close()
+		if r.err != nil && r.line == "" {
+			return hw.ErrUnavailable
+		}
+		a := strings.ToLower(strings.TrimSpace(r.line))
+		if a == "y" || a == "yes" {
+			return nil
+		}
+		return hw.ErrDenied
+	}
+}
+
+// ---- Counter ----
+
+type counter struct {
+	mu   sync.Mutex
+	path string
+}
+
+// NewCounter returns a file-backed Counter storing counter.json in dir.
+func NewCounter(dir string) hw.Counter {
+	return &counter{path: filepath.Join(dir, "counter.json")}
+}
+
+func (c *counter) load() (map[string]uint64, error) {
+	m := map[string]uint64{}
+	b, err := os.ReadFile(c.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return m, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, fmt.Errorf("soft: corrupt counter file: %w", err)
+	}
+	return m, nil
+}
+
+func (c *counter) Read(vaultID []byte) (uint64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	m, err := c.load()
+	if err != nil {
+		return 0, err
+	}
+	return m[hex.EncodeToString(vaultID)], nil
+}
+
+func (c *counter) Advance(vaultID []byte, to uint64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	m, err := c.load()
+	if err != nil {
+		return err
+	}
+	k := hex.EncodeToString(vaultID)
+	if to < m[k] {
+		return hw.ErrCounterBackwards
+	}
+	m[k] = to
+	b, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(c.path, b)
+}
+
+func writeAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".counter-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	ok = true
+	return nil
+}
