@@ -2,6 +2,8 @@ package audit
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,6 +11,8 @@ import (
 	"strings"
 	"testing"
 )
+
+var vid = []byte("vault-id-0123456")
 
 var (
 	key1 = bytes.Repeat([]byte{1}, 32)
@@ -23,7 +27,7 @@ func ev(kind string) Event {
 func newLog(t *testing.T) (*Log, string) {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "audit.log")
-	l, err := Open(p)
+	l, err := Open(p, vid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,12 +81,12 @@ func TestAppendVerify(t *testing.T) {
 	if seq != 5 || len(mac) != 32 {
 		t.Fatalf("seq=%d mac=%d", seq, len(mac))
 	}
-	if err := Verify(p, [][]byte{key1}, seq, mac); err != nil {
+	if err := Verify(p, vid, [][]byte{key1}, seq, mac); err != nil {
 		t.Fatal(err)
 	}
 	// reopen continues the chain
 	l.Close()
-	l2, err := Open(p)
+	l2, err := Open(p, vid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,10 +95,10 @@ func TestAppendVerify(t *testing.T) {
 	if err != nil || seq != 6 {
 		t.Fatalf("seq=%d err=%v", seq, err)
 	}
-	if err := Verify(p, [][]byte{key1}, seq, mac); err != nil {
+	if err := Verify(p, vid, [][]byte{key1}, seq, mac); err != nil {
 		t.Fatal(err)
 	}
-	if err := Verify(p, [][]byte{key2}, seq, mac); !errors.Is(err, ErrTampered) {
+	if err := Verify(p, vid, [][]byte{key2}, seq, mac); !errors.Is(err, ErrTampered) {
 		t.Fatalf("wrong key: %v", err)
 	}
 }
@@ -105,7 +109,7 @@ func TestEditMiddleDetected(t *testing.T) {
 	ls := lines(t, p)
 	ls[2] = strings.Replace(ls[2], `"allow"`, `"deny"`, 1)
 	writeLines(t, p, ls)
-	wantTampered(t, Verify(p, [][]byte{key1}, seq, mac), 3)
+	wantTampered(t, Verify(p, vid, [][]byte{key1}, seq, mac), 3)
 }
 
 func TestTruncateTailDetected(t *testing.T) {
@@ -113,16 +117,16 @@ func TestTruncateTailDetected(t *testing.T) {
 	seq, mac := fill(t, l, 5)
 	ls := lines(t, p)
 	writeLines(t, p, ls[:4])
-	err := Verify(p, [][]byte{key1}, seq, mac)
+	err := Verify(p, vid, [][]byte{key1}, seq, mac)
 	if !errors.Is(err, ErrTampered) {
 		t.Fatalf("err = %v", err)
 	}
 	writeLines(t, p, nil)
-	if err := Verify(p, [][]byte{key1}, seq, mac); !errors.Is(err, ErrTampered) {
+	if err := Verify(p, vid, [][]byte{key1}, seq, mac); !errors.Is(err, ErrTampered) {
 		t.Fatalf("empty: %v", err)
 	}
 	os.Remove(p)
-	if err := Verify(p, [][]byte{key1}, seq, mac); !errors.Is(err, ErrTampered) {
+	if err := Verify(p, vid, [][]byte{key1}, seq, mac); !errors.Is(err, ErrTampered) {
 		t.Fatalf("missing: %v", err)
 	}
 }
@@ -132,7 +136,7 @@ func TestRebuiltChainWithoutKeyDetected(t *testing.T) {
 	seq, mac := fill(t, l, 5)
 	// attacker rebuilds the whole log with a key they guessed
 	p2 := filepath.Join(t.TempDir(), "forged.log")
-	f, err := Open(p2)
+	f, err := Open(p2, vid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,23 +146,36 @@ func TestRebuiltChainWithoutKeyDetected(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	b, _ := os.ReadFile(p2)
-	os.WriteFile(p, b, 0o600)
-	if err := Verify(p, [][]byte{key1}, seq, mac); !errors.Is(err, ErrTampered) {
+	b, err := os.ReadFile(p2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Verify(p, vid, [][]byte{key1}, seq, mac); !errors.Is(err, ErrTampered) {
 		t.Fatalf("err = %v", err)
 	}
 	// rebuilt with unkeyed SHA chain only
 	p3 := filepath.Join(t.TempDir(), "unkeyed.log")
-	u, _ := Open(p3)
+	u, err := Open(p3, vid)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer u.Close()
 	for i := 0; i < 5; i++ {
 		if err := u.AppendLocked(ev("reveal")); err != nil {
 			t.Fatal(err)
 		}
 	}
-	b, _ = os.ReadFile(p3)
-	os.WriteFile(p, b, 0o600)
-	if err := Verify(p, [][]byte{key1}, seq, mac); !errors.Is(err, ErrTampered) {
+	b, err = os.ReadFile(p3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Verify(p, vid, [][]byte{key1}, seq, mac); !errors.Is(err, ErrTampered) {
 		t.Fatalf("unkeyed rebuild: %v", err)
 	}
 }
@@ -173,17 +190,17 @@ func TestLockedEventsSealed(t *testing.T) {
 		t.Fatal(err)
 	}
 	// before sealing, the anchored prefix still verifies
-	if err := Verify(p, [][]byte{key1}, seq, mac); err != nil {
+	if err := Verify(p, vid, [][]byte{key1}, seq, mac); err != nil {
 		t.Fatal(err)
 	}
-	seq, mac, err := l.Seal(key1)
+	seq, mac, err := l.Seal([][]byte{key1}, seq, mac)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if seq != 4 {
 		t.Fatalf("seal seq = %d, want 4", seq)
 	}
-	if err := Verify(p, [][]byte{key1}, seq, mac); err != nil {
+	if err := Verify(p, vid, [][]byte{key1}, seq, mac); err != nil {
 		t.Fatal(err)
 	}
 	ls := lines(t, p)
@@ -193,15 +210,14 @@ func TestLockedEventsSealed(t *testing.T) {
 	// editing a sealed unkeyed event is caught
 	ls[1] = strings.Replace(ls[1], `"allow"`, `"deny"`, 1)
 	writeLines(t, p, ls)
-	wantTampered(t, Verify(p, [][]byte{key1}, seq, mac), 2)
+	wantTampered(t, Verify(p, vid, [][]byte{key1}, seq, mac), 2)
 	// Seal with nothing pending is a no-op returning the head
-	l2, p2 := newLog(t)
+	l2, _ := newLog(t)
 	s1, m1 := fill(t, l2, 2)
-	s2, m2, err := l2.Seal(key1)
+	s2, m2, err := l2.Seal([][]byte{key1}, s1, m1)
 	if err != nil || s1 != s2 || !bytes.Equal(m1, m2) {
 		t.Fatalf("idle seal: %d %d %v", s1, s2, err)
 	}
-	_ = p2
 }
 
 func TestNoSecretFieldInEvent(t *testing.T) {
@@ -236,11 +252,11 @@ func TestVerifyAcrossRotation(t *testing.T) {
 	if seq != 5 {
 		t.Fatalf("seq = %d", seq)
 	}
-	if err := Verify(p, [][]byte{key1, key2}, seq, mac); err != nil {
+	if err := Verify(p, vid, [][]byte{key1, key2}, seq, mac); err != nil {
 		t.Fatal(err)
 	}
 	// second rotation
-	l, err := Open(p)
+	l, err := Open(p, vid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +268,7 @@ func TestVerifyAcrossRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Verify(p, [][]byte{key1, key2, key3}, seq, mac); err != nil {
+	if err := Verify(p, vid, [][]byte{key1, key2, key3}, seq, mac); err != nil {
 		t.Fatal(err)
 	}
 	// the entry commits to the new key, never contains it
@@ -261,7 +277,7 @@ func TestVerifyAcrossRotation(t *testing.T) {
 		t.Fatal("raw key in log")
 	}
 	// a rotation that commits to a different key than the one supplied fails
-	if err := Verify(p, [][]byte{key1, key3, key3}, seq, mac); !errors.Is(err, ErrTampered) {
+	if err := Verify(p, vid, [][]byte{key1, key3, key3}, seq, mac); !errors.Is(err, ErrTampered) {
 		t.Fatalf("wrong commit: %v", err)
 	}
 }
@@ -269,11 +285,11 @@ func TestVerifyAcrossRotation(t *testing.T) {
 func TestRotationEntryWithoutOldKeyFails(t *testing.T) {
 	p, seq, mac := rotatedLog(t)
 	// only the current key: the old-key MACs (and the rotation entry) cannot verify
-	if err := Verify(p, [][]byte{key2}, seq, mac); !errors.Is(err, ErrTampered) {
+	if err := Verify(p, vid, [][]byte{key2}, seq, mac); !errors.Is(err, ErrTampered) {
 		t.Fatalf("err = %v", err)
 	}
 	// old key only: rotation has no successor key
-	err := Verify(p, [][]byte{key1}, 0, nil)
+	err := Verify(p, vid, [][]byte{key1}, 0, nil)
 	wantTampered(t, err, 3)
 	// a rotation entry MAC'd under the new key (not the old) is rejected
 	l, p2 := newLog(t)
@@ -281,5 +297,178 @@ func TestRotationEntryWithoutOldKeyFails(t *testing.T) {
 	if _, _, err := l.RotateKey(key2, key2); err != nil { // wrong "old" key
 		t.Fatal(err)
 	}
-	wantTampered(t, Verify(p2, [][]byte{key1, key2}, 0, nil), 2)
+	wantTampered(t, Verify(p2, vid, [][]byte{key1, key2}, 0, nil), 2)
+}
+
+func TestSealRefusesForgedHistory(t *testing.T) {
+	l, p := newLog(t)
+	seq, mac := fill(t, l, 3)
+	l.Close()
+	// attacker replaces the file with a fresh unkeyed chain
+	p3 := filepath.Join(t.TempDir(), "forged.log")
+	u, err := Open(p3, vid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		if err := u.AppendLocked(ev("reveal")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	u.Close()
+	b, err := os.ReadFile(p3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	l2, err := Open(p, vid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l2.Close()
+	if _, _, err := l2.Seal([][]byte{key1}, seq, mac); !errors.Is(err, ErrTampered) {
+		t.Fatalf("Seal over forged history: %v", err)
+	}
+	if got, _ := os.ReadFile(p); !bytes.Equal(got, b) {
+		t.Fatal("Seal wrote to a forged log")
+	}
+}
+
+func TestSealChecksInMemoryTail(t *testing.T) {
+	l, p := newLog(t)
+	seq, mac := fill(t, l, 2)
+	fill(t, l, 2) // keyed events after the persisted head
+	ls := lines(t, p)
+	writeLines(t, p, ls[:3]) // attacker drops the last one; head prefix still fine
+	if _, _, err := l.Seal([][]byte{key1}, seq, mac); !errors.Is(err, ErrTampered) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestTornLastLineRecovered(t *testing.T) {
+	l, p := newLog(t)
+	seq, mac := fill(t, l, 3)
+	l.Close()
+	frag := []byte(`{"seq":4,"time":"2026-01-01T00:0`)
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Write(frag)
+	f.Close()
+	l2, err := Open(p, vid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l2.Close()
+	ls := lines(t, p)
+	if len(ls) != 4 || !strings.Contains(ls[3], `"log-recovered"`) || !strings.Contains(ls[3], "dropped-bytes=32") {
+		t.Fatalf("log = %v", ls)
+	}
+	sum := sha256.Sum256(frag)
+	if !strings.Contains(ls[3], hex.EncodeToString(sum[:])) || strings.Contains(ls[3], `"keyed":true`) {
+		t.Fatal("recovery event wrong")
+	}
+	if err := Verify(p, vid, [][]byte{key1}, seq, mac); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := l2.Append(key1, ev("lock")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMalformedOpenAndQuarantine(t *testing.T) {
+	l, p := newLog(t)
+	fill(t, l, 3)
+	l.Close()
+	ls := lines(t, p)
+	ls[1] = "garbage"
+	writeLines(t, p, ls)
+	before, _ := os.ReadFile(p)
+	if _, err := Open(p, vid); !errors.Is(err, ErrTampered) {
+		t.Fatalf("err = %v", err)
+	}
+	if after, _ := os.ReadFile(p); !bytes.Equal(before, after) {
+		t.Fatal("Open modified a tampered file")
+	}
+	np, err := Quarantine(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(filepath.Base(np), "audit.log.tampered-") {
+		t.Fatalf("name %s", np)
+	}
+	if got, _ := os.ReadFile(np); !bytes.Equal(got, before) {
+		t.Fatal("quarantined file altered")
+	}
+	l2, err := Open(p, vid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l2.Close()
+	nl := lines(t, p)
+	sum := sha256.Sum256(before)
+	if len(nl) != 1 || !strings.Contains(nl[0], `"log-quarantined"`) || !strings.Contains(nl[0], hex.EncodeToString(sum[:])) ||
+		!strings.Contains(nl[0], filepath.Base(np)) {
+		t.Fatalf("fresh log = %v", nl)
+	}
+}
+
+func TestNonCanonicalLineRejected(t *testing.T) {
+	l, p := newLog(t)
+	seq, mac := fill(t, l, 2)
+	ls := lines(t, p)
+	ls[0] = strings.Replace(ls[0], `{"seq"`, `{ "seq"`, 1)
+	writeLines(t, p, ls)
+	wantTampered(t, Verify(p, vid, [][]byte{key1}, seq, mac), 1)
+	ls = lines(t, p)
+	ls[0] = strings.TrimPrefix(strings.Replace(ls[0], `{ "seq"`, `{"seq"`, 1), "")
+	os.WriteFile(p, []byte(strings.Join(ls, "\r\n")+"\r\n"), 0o600)
+	if err := Verify(p, vid, [][]byte{key1}, seq, mac); !errors.Is(err, ErrTampered) {
+		t.Fatalf("CRLF: %v", err)
+	}
+}
+
+func TestLongLineReportsNextSeq(t *testing.T) {
+	l, p := newLog(t)
+	fill(t, l, 2)
+	f, _ := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0o600)
+	f.Write(append(bytes.Repeat([]byte("x"), 2<<20), '\n'))
+	f.Close()
+	wantTampered(t, Verify(p, vid, [][]byte{key1}, 0, nil), 3)
+}
+
+func TestRotationCrashConsistency(t *testing.T) {
+	// crash after RotateKey, before vault Save: vault keys lack the new key
+	l, p := newLog(t)
+	fill(t, l, 2)
+	rs, rm, err := l.RotateKey(key1, key2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = Verify(p, vid, [][]byte{key1}, 0, nil)
+	wantTampered(t, err, 3)
+	if !strings.Contains(err.Error(), "successor") {
+		t.Fatalf("unclear error: %v", err)
+	}
+	// after the vault Save (keys+head = rotation entry) it verifies
+	if err := Verify(p, vid, [][]byte{key1, key2}, rs, rm); err != nil {
+		t.Fatal(err)
+	}
+	// reverse: vault has the new key, log has no rotation entry yet
+	l2, p2 := newLog(t)
+	seq, mac := fill(t, l2, 2)
+	if err := Verify(p2, vid, [][]byte{key1, key2}, seq, mac); err != nil {
+		t.Fatalf("trailing unused key: %v", err)
+	}
+	// more than one unused key is not tolerated
+	if err := Verify(p2, vid, [][]byte{key1, key2, key3}, seq, mac); !errors.Is(err, ErrTampered) {
+		t.Fatalf("two unused keys: %v", err)
+	}
+	// commitment is bound to the vault
+	if err := Verify(p, []byte("another-vault-id"), [][]byte{key1, key2}, rs, rm); !errors.Is(err, ErrTampered) {
+		t.Fatalf("other vault: %v", err)
+	}
 }

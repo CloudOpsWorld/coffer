@@ -15,6 +15,19 @@
 // the new key as hex(HMAC-SHA-256(newKey, "coffer log-key commit v1")); the
 // raw key is never written. Later entries chain under the new key.
 //
+// Integrity scope: the persisted head (seq, MAC in the vault header) anchors
+// the log only up to itself. Events after the head (unkeyed events written
+// while locked, and keyed events appended since the last vault Save) are
+// protected only by the running agent's in-memory tail check (Seal compares
+// the file tail with the Log's own seq/MAC) until the next Save moves the head.
+//
+// Rotation order (crash consistency): RotateKey is written and fsynced FIRST,
+// then the vault is saved with the new key and head = the rotation entry. A
+// crash between the two leaves a log with a rotation entry whose successor key
+// the vault does not yet have: Verify reports that as an error (never a
+// silent pass). The reverse (vault has the new key, no rotation entry yet)
+// verifies, because one trailing unused key is tolerated.
+//
 // Events never carry secret values; Event has no byte-slice fields.
 package audit
 
@@ -29,6 +42,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 )
@@ -51,6 +66,8 @@ const (
 	KindPasswd         = "passwd"
 	KindSeal           = "seal"            // written by Seal
 	KindLogKeyRotated  = "log-key-rotated" // written by RotateKey
+	KindLogRecovered   = "log-recovered"   // torn tail dropped by Open
+	KindLogQuarantined = "log-quarantined" // first entry of a fresh log after Quarantine
 )
 
 const commitLabel = "coffer log-key commit v1"
@@ -93,20 +110,36 @@ type Event struct {
 type Log struct {
 	mu       sync.Mutex
 	f        *os.File
+	path     string
+	vaultID  []byte
 	seq      uint64
 	lastMAC  string
 	lastKeys bool // newest entry is keyed
 }
 
-// Open opens (creating if needed) the log and positions at its tail. A
-// malformed existing file yields an ErrTampered error.
-func Open(path string) (*Log, error) {
-	l := &Log{}
-	if b, err := os.ReadFile(path); err == nil {
-		if err := l.scan(bytes.NewReader(b)); err != nil {
+// Open opens (creating if needed) the log and positions at its tail. vaultID
+// binds key-rotation commitments to the vault. A trailing fragment without
+// "\n" (a torn write) is truncated and an unkeyed log-recovered event records
+// the dropped byte count and the fragment's SHA-256; complete lines are never
+// dropped. Any other malformed content yields an ErrTampered error and the
+// file is left untouched (see Quarantine).
+func Open(path string, vaultID []byte) (*Log, error) {
+	l := &Log{path: path, vaultID: bytes.Clone(vaultID)}
+	var frag []byte
+	b, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		cut := bytes.LastIndexByte(b, '\n') + 1
+		frag = b[cut:]
+		if err := l.scan(bytes.NewReader(b[:cut])); err != nil {
 			return nil, err
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+		if len(frag) > 0 {
+			if err := os.Truncate(path, int64(cut)); err != nil {
+				return nil, err
+			}
+		}
+	case !errors.Is(err, os.ErrNotExist):
 		return nil, err
 	}
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
@@ -114,7 +147,40 @@ func Open(path string) (*Log, error) {
 		return nil, err
 	}
 	l.f = f
+	if len(frag) > 0 {
+		sum := sha256.Sum256(frag)
+		if _, _, err := l.write(nil, Event{Kind: KindLogRecovered, ItemID: hex.EncodeToString(sum[:]), Method: "dropped-bytes=" + strconv.Itoa(len(frag))}); err != nil {
+			f.Close()
+			return nil, err
+		}
+	}
 	return l, nil
+}
+
+// Quarantine moves a log that failed to open aside as
+// <path>.tampered-<UTC timestamp> and starts a fresh log at path whose first
+// (unkeyed) entry is log-quarantined, recording the old file's name and
+// SHA-256. The caller then Opens the new log.
+func Quarantine(path string) (string, error) {
+	old, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(old)
+	np := path + ".tampered-" + time.Now().UTC().Format("20060102T150405.000000000Z")
+	if _, err := os.Lstat(np); err == nil {
+		return "", errors.New("audit: quarantine target exists")
+	}
+	if err := os.Rename(path, np); err != nil {
+		return "", err
+	}
+	l, err := Open(path, nil)
+	if err != nil {
+		return "", err
+	}
+	defer l.Close()
+	_, _, err = l.write(nil, Event{Kind: KindLogQuarantined, Item: filepath.Base(np), ItemID: hex.EncodeToString(sum[:])})
+	return np, err
 }
 
 func (l *Log) scan(r io.Reader) error {
@@ -124,10 +190,26 @@ func (l *Log) scan(r io.Reader) error {
 	}, func() (uint64, string) { return l.seq, l.lastMAC })
 }
 
-// scanEntries decodes lines strictly, checking sequence and Prev linkage.
+var errUnterminated = errors.New("unterminated final line")
+
+// splitLines splits on "\n" only (a stray "\r" stays in the line and fails
+// the canonical check) and rejects an unterminated final line.
+func splitLines(data []byte, atEOF bool) (int, []byte, error) {
+	if i := bytes.IndexByte(data, '\n'); i >= 0 {
+		return i + 1, data[:i], nil
+	}
+	if atEOF && len(data) > 0 {
+		return 0, nil, errUnterminated
+	}
+	return 0, nil, nil
+}
+
+// scanEntries decodes lines strictly (known fields only, canonical bytes),
+// checking sequence and Prev linkage.
 func scanEntries(r io.Reader, fn func(*Event) error, tail func() (uint64, string)) error {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	sc.Split(splitLines)
 	for sc.Scan() {
 		seq, mac := tail()
 		var e Event
@@ -138,6 +220,9 @@ func scanEntries(r io.Reader, fn func(*Event) error, tail func() (uint64, string
 		}
 		if _, err := d.Token(); err != io.EOF {
 			return tampered(seq+1, "trailing data")
+		}
+		if canon, err := json.Marshal(&e); err != nil || !bytes.Equal(canon, sc.Bytes()) {
+			return tampered(seq+1, "non-canonical entry")
 		}
 		if e.Seq != seq+1 {
 			return tampered(seq+1, "sequence gap or reorder")
@@ -150,7 +235,8 @@ func scanEntries(r io.Reader, fn func(*Event) error, tail func() (uint64, string
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return tampered(0, "unreadable: "+err.Error())
+		seq, _ := tail()
+		return tampered(seq+1, "unreadable: "+err.Error())
 	}
 	return nil
 }
@@ -184,10 +270,11 @@ func macOf(key []byte, e Event) ([]byte, error) {
 	return m.Sum(nil), nil
 }
 
-// commit returns hex(HMAC-SHA-256(key, commitLabel)).
-func commit(key []byte) string {
+// commit returns hex(HMAC-SHA-256(key, commitLabel || vaultID)).
+func commit(key, vaultID []byte) string {
 	m := hmac.New(sha256.New, key)
 	m.Write([]byte(commitLabel))
+	m.Write(vaultID)
 	return hex.EncodeToString(m.Sum(nil))
 }
 
@@ -244,50 +331,75 @@ func (l *Log) Append(key []byte, e Event) (uint64, []byte, error) {
 }
 
 // Seal folds pending unkeyed events into the keyed chain by appending a keyed
-// "seal" entry whose MAC covers them via Prev. If the newest entry is already
-// keyed, nothing is written and the current head is returned.
-func (l *Log) Seal(key []byte) (uint64, []byte, error) {
-	if len(key) == 0 {
-		return 0, nil, errors.New("audit: empty key")
-	}
+// "seal" entry whose MAC covers them via Prev. keys (oldest..current) and the
+// vault's persisted head are used to verify the file first: the whole file must
+// verify against the head, and its tail must equal this Log's in-memory
+// seq/MAC. On any failure nothing is written and an ErrTampered error is
+// returned (never seal over unverified history). The seal is MAC'd under the
+// key the file is currently on (call RotateKey first if the vault rekeyed). If
+// the newest entry is already keyed, nothing is written and the head returned.
+func (l *Log) Seal(keys [][]byte, headSeq uint64, headMAC []byte) (uint64, []byte, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.seq > 0 && l.lastKeys {
-		mac, err := hex.DecodeString(l.lastMAC)
-		return l.seq, mac, err
+	if l.f == nil {
+		return 0, nil, errors.New("audit: log closed")
 	}
-	return l.write(key, Event{Kind: KindSeal})
+	if len(keys) == 0 {
+		return 0, nil, errors.New("audit: no keys")
+	}
+	seq, mac, idx, err := verifyFile(l.path, l.vaultID, keys, headSeq, headMAC)
+	if err != nil {
+		return 0, nil, err
+	}
+	if seq != l.seq || mac != l.lastMAC {
+		return 0, nil, tampered(l.seq, "file tail differs from the running log")
+	}
+	if l.seq > 0 && l.lastKeys {
+		m, err := hex.DecodeString(l.lastMAC)
+		return l.seq, m, err
+	}
+	return l.write(keys[idx], Event{Kind: KindSeal})
 }
 
 // RotateKey appends the hand-off entry: kind log-key-rotated, MAC'd under
-// oldKey, committing to newKey. Subsequent Append calls must use newKey. The
-// returned head is MAC'd under oldKey.
+// oldKey, committing to newKey (bound to the vault ID given to Open).
+// Subsequent Append calls must use newKey. Write this BEFORE saving the vault
+// with the new key. The returned head is MAC'd under oldKey.
 func (l *Log) RotateKey(oldKey, newKey []byte) (uint64, []byte, error) {
 	if len(oldKey) == 0 || len(newKey) == 0 {
 		return 0, nil, errors.New("audit: empty key")
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.write(oldKey, Event{Kind: KindLogKeyRotated, Item: commit(newKey)})
+	return l.write(oldKey, Event{Kind: KindLogKeyRotated, Item: commit(newKey, l.vaultID)})
 }
 
-// Verify checks the whole log. keys are the log keys oldest..current; the
-// first keys[0] MACs the first keyed entries and each log-key-rotated entry
-// advances to the next key after checking its commitment. headSeq/headMAC are
-// the anchor stored in the vault header (headSeq 0 means none); the entry at
-// headSeq must exist and carry exactly headMAC, which detects truncation and
-// wholesale rebuilds. Unkeyed entries after the last keyed one are chain-
-// checked only. Failures match ErrTampered and identify the first bad seq.
-func Verify(path string, keys [][]byte, headSeq uint64, headMAC []byte) error {
+// Verify checks the whole log. keys are the log keys oldest..current;
+// keys[0] MACs the first keyed entries and each log-key-rotated entry advances
+// to the next key after checking its commitment (bound to vaultID). After the
+// last entry the key index must be the last key, or the one before it (the
+// vault rekeyed but the rotation entry was not written yet); a rotation entry
+// whose successor key is missing from keys (crash between RotateKey and vault
+// Save) is an error. headSeq/headMAC are the anchor stored in the vault header
+// (headSeq 0 means none); the entry at headSeq must exist and carry exactly
+// headMAC, which detects truncation and wholesale rebuilds. Entries after the
+// head are checked for chain/MAC consistency only. Failures match ErrTampered
+// and identify the first bad seq.
+func Verify(path string, vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte) error {
+	_, _, _, err := verifyFile(path, vaultID, keys, headSeq, headMAC)
+	return err
+}
+
+func verifyFile(path string, vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte) (uint64, string, int, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if headSeq == 0 {
-				return nil
+				return 0, "", 0, nil
 			}
-			return tampered(headSeq, "log file missing")
+			return 0, "", 0, tampered(headSeq, "log file missing")
 		}
-		return err
+		return 0, "", 0, err
 	}
 	defer f.Close()
 	idx := 0
@@ -316,9 +428,9 @@ func Verify(path string, keys [][]byte, headSeq uint64, headMAC []byte) error {
 				return tampered(e.Seq, "unkeyed key rotation")
 			}
 			if idx+1 >= len(keys) {
-				return tampered(e.Seq, "rotation without successor key")
+				return tampered(e.Seq, "rotation entry but no successor key (vault not saved after RotateKey?)")
 			}
-			if !hmac.Equal([]byte(e.Item), []byte(commit(keys[idx+1]))) {
+			if !hmac.Equal([]byte(e.Item), []byte(commit(keys[idx+1], vaultID))) {
 				return tampered(e.Seq, "rotation commitment mismatch")
 			}
 			idx++
@@ -332,10 +444,13 @@ func Verify(path string, keys [][]byte, headSeq uint64, headMAC []byte) error {
 		return nil
 	}, func() (uint64, string) { return seq, last })
 	if err != nil {
-		return err
+		return 0, "", 0, err
 	}
 	if !headOK {
-		return tampered(headSeq, "head entry missing (log truncated)")
+		return 0, "", 0, tampered(headSeq, "head entry missing (log truncated)")
 	}
-	return nil
+	if seq > 0 && idx != len(keys)-1 && idx != len(keys)-2 {
+		return 0, "", 0, tampered(seq, "key list does not match the log's rotations")
+	}
+	return seq, last, idx, nil
 }
