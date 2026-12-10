@@ -345,8 +345,38 @@ func OpenWithRecovery(path string, rk *recovery.Key, ctr hw.Counter) (*Vault, er
 }
 
 // finishOpen takes ownership of vdk (wiping it on failure), opens and checks
-// the body, enforces the rollback counter, and builds the Vault.
+// the body, enforces the rollback counter, and builds the Vault. Every open
+// of a file on disk goes through here; only Restore (an explicit, user-driven
+// rollback) and the in-memory backup check use decryptBody without it.
 func finishOpen(path string, h *header, hb, sealed, vdk []byte, ctr hw.Counter) (*Vault, error) {
+	v, err := decryptBody(path, h, hb, sealed, vdk, ctr)
+	if err != nil {
+		return nil, err
+	}
+	c, err := ctr.Read(h.VaultID)
+	if err != nil {
+		v.Close()
+		return nil, fmt.Errorf("vault: read counter: %w", err)
+	}
+	if h.Generation < c {
+		v.Close()
+		return nil, ErrRollback
+	}
+	if h.Generation > c {
+		// The file is ahead (e.g. a crash between write and Advance, or a
+		// fresh machine): catch the counter up so older copies are refused.
+		if err := ctr.Advance(h.VaultID, h.Generation); err != nil {
+			v.Close()
+			return nil, fmt.Errorf("vault: advance counter: %w", err)
+		}
+	}
+	return v, nil
+}
+
+// decryptBody takes ownership of vdk (wiping it on failure), opens and
+// checks the body and builds the Vault. It does not consult the rollback
+// counter (ctr is only stored for later Saves and may be nil).
+func decryptBody(path string, h *header, hb, sealed, vdk []byte, ctr hw.Counter) (*Vault, error) {
 	v := newVault(path, ctr)
 	v.hdr = *h
 	copy(v.vdk, vdk)
@@ -402,21 +432,6 @@ func finishOpen(path string, h *header, hb, sealed, vdk []byte, ctr hw.Counter) 
 	secmem.Wipe(sk)
 	v.items = b.Items
 	v.backupSignSealed = b.BackupSignPrivSealed
-
-	c, err := ctr.Read(h.VaultID)
-	if err != nil {
-		return nil, fmt.Errorf("vault: read counter: %w", err)
-	}
-	if h.Generation < c {
-		return nil, ErrRollback
-	}
-	if h.Generation > c {
-		// The file is ahead (e.g. a crash between write and Advance, or a
-		// fresh machine): catch the counter up so older copies are refused.
-		if err := ctr.Advance(h.VaultID, h.Generation); err != nil {
-			return nil, fmt.Errorf("vault: advance counter: %w", err)
-		}
-	}
 	ok = true
 	return v, nil
 }
@@ -428,7 +443,13 @@ func finishOpen(path string, h *header, hb, sealed, vdk []byte, ctr hw.Counter) 
 func (v *Vault) encodeWith(gen, bodyGen uint64) ([]byte, error) {
 	h := v.hdr
 	h.Generation = gen
-	hb, err := json.Marshal(&h)
+	return v.encodeHeader(&h, bodyGen)
+}
+
+// encodeHeader serialises the vault under header h (whose bytes become the
+// body AAD) with body generation bodyGen. Caller holds the lock.
+func (v *Vault) encodeHeader(h *header, bodyGen uint64) ([]byte, error) {
+	hb, err := json.Marshal(h)
 	if err != nil {
 		return nil, err
 	}

@@ -1,0 +1,547 @@
+package backup
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"coffer/internal/crypto/recovery"
+	"coffer/internal/hw"
+	"coffer/internal/hw/soft"
+	"coffer/internal/vault"
+)
+
+var (
+	pass    = []byte("correct horse battery staple")
+	newPass = []byte("a different passphrase entirely")
+)
+
+type machine struct {
+	dir string
+	be  *soft.FakeHardware
+	ctr hw.Counter
+}
+
+func newMachine(t *testing.T) *machine {
+	t.Helper()
+	dir := t.TempDir()
+	return &machine{dir: dir, be: soft.NewFakeHardware(), ctr: soft.NewCounter(dir)}
+}
+
+func (m *machine) path(name string) string { return filepath.Join(m.dir, name) }
+
+func sampleItems() []vault.Item {
+	return []vault.Item{
+		{Name: "github", Type: vault.TypePassword, Fields: map[string]string{"username": "alice"}, Secret: []byte("hunter2")},
+		{Name: "deploy-key", Type: vault.TypeSSHKey, Policy: vault.Policy{Mode: vault.PolicyGrace, GraceMinutes: 5}, Secret: []byte("ssh private key bytes")},
+		{Name: "notes", Type: vault.TypeNote, Tags: []string{"misc"}, Secret: []byte("some note")},
+	}
+}
+
+// newVault creates a saved vault with sample items on m.
+func newVault(t *testing.T, m *machine) (*vault.Vault, *recovery.Key, string) {
+	t.Helper()
+	p := m.path("vault.coffer")
+	v, rk, err := vault.Create(p, pass, m.be, m.ctr)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	t.Cleanup(func() { v.Close(); rk.Wipe() })
+	for _, it := range sampleItems() {
+		if err := v.Put(it); err != nil {
+			t.Fatalf("Put: %v", err)
+		}
+	}
+	if err := v.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	return v, rk, p
+}
+
+func writeBackup(t *testing.T, v *vault.Vault, m *machine) string {
+	t.Helper()
+	out := m.path("snap.cofferbak")
+	if err := Write(v, out); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	return out
+}
+
+func fingerprint(pub ed25519.PublicKey) string {
+	s := sha256.Sum256(pub)
+	return hex.EncodeToString(s[:])[:16]
+}
+
+func checkItems(t *testing.T, v *vault.Vault) {
+	t.Helper()
+	want := sampleItems()
+	got := v.Items()
+	if len(got) != len(want) {
+		t.Fatalf("got %d items, want %d", len(got), len(want))
+	}
+	for _, w := range want {
+		it, err := v.Get(w.Name)
+		if err != nil {
+			t.Fatalf("Get %s: %v", w.Name, err)
+		}
+		wp := w.Policy
+		if wp.Mode == "" {
+			wp.Mode = vault.PolicyConfirm
+		}
+		if it.Type != w.Type || len(it.Tags) != len(w.Tags) || (len(w.Tags) > 0 && !slices.Equal(it.Tags, w.Tags)) ||
+			it.Policy != wp || it.Fields["username"] != w.Fields["username"] {
+			t.Fatalf("item %s metadata mismatch: %+v", w.Name, it)
+		}
+		s, err := v.Reveal(it.ID)
+		if err != nil {
+			t.Fatalf("Reveal %s: %v", w.Name, err)
+		}
+		if !bytes.Equal(s, w.Secret) {
+			t.Fatalf("secret of %s mismatch", w.Name)
+		}
+	}
+}
+
+// split parses the container independently of the implementation.
+func splitT(t *testing.T, b []byte) (manifest, vb, sig []byte) {
+	t.Helper()
+	const pre = len(magic) + 1
+	if len(b) < pre+8+ed25519.SignatureSize || string(b[:len(magic)]) != magic {
+		t.Fatal("not a backup container")
+	}
+	ml := int(binary.BigEndian.Uint32(b[pre:]))
+	manifest = b[pre+4 : pre+4+ml]
+	vl := int(binary.BigEndian.Uint32(b[pre+4+ml:]))
+	vb = b[pre+8+ml : pre+8+ml+vl]
+	sig = b[pre+8+ml+vl:]
+	return
+}
+
+func join(manifest, vb, sig []byte) []byte {
+	out := append([]byte(magic), containerVersion)
+	out = binary.BigEndian.AppendUint32(out, uint32(len(manifest)))
+	out = append(out, manifest...)
+	out = binary.BigEndian.AppendUint32(out, uint32(len(vb)))
+	out = append(out, vb...)
+	return append(out, sig...)
+}
+
+func TestBackupVerifyNoRecoveryKey(t *testing.T) {
+	m := newMachine(t)
+	v, _, _ := newVault(t, m)
+	out := writeBackup(t, v, m)
+	if filepath.Ext(out) != Ext {
+		t.Fatalf("extension %q", Ext)
+	}
+
+	man, err := Verify(out, nil)
+	if err != nil {
+		t.Fatalf("Verify(nil): %v", err)
+	}
+	if man.ItemCount != 3 || man.Generation != v.Generation() {
+		t.Fatalf("manifest = %+v, want 3 items at generation %d", man, v.Generation())
+	}
+	if man.Fingerprint != fingerprint(v.BackupSigningPublic()) || len(man.Fingerprint) != 16 {
+		t.Fatalf("fingerprint %q", man.Fingerprint)
+	}
+	if time.Since(man.Created) > time.Minute || man.Created.Location() != time.UTC {
+		t.Fatalf("created %v", man.Created)
+	}
+	if len(man.VaultID) != 32 || len(man.SHA256) != 64 {
+		t.Fatalf("manifest ids: %+v", man)
+	}
+
+	if _, err := Verify(out, v.BackupSigningPublic()); err != nil {
+		t.Fatalf("Verify(expected): %v", err)
+	}
+	other, _, _ := ed25519.GenerateKey(rand.Reader)
+	if _, err := Verify(out, other); !errors.Is(err, ErrSignature) {
+		t.Fatalf("Verify(other key) = %v, want ErrSignature", err)
+	}
+}
+
+func TestBackupTamperedFailsVerify(t *testing.T) {
+	m := newMachine(t)
+	v, rk, _ := newVault(t, m)
+	out := writeBackup(t, v, m)
+	orig, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	man, vb, _ := splitT(t, orig)
+	vaultStart := len(magic) + 1 + 4 + len(man) + 4
+	for _, off := range []int{
+		vaultStart + len(vb) - 10, // sealed body
+		vaultStart + len(vb)/2,    // somewhere in the vault
+		len(magic) + 1 + 4 + 3,    // manifest
+		len(orig) - 1,             // signature
+	} {
+		b := bytes.Clone(orig)
+		b[off] ^= 0x01
+		if err := os.WriteFile(out, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Verify(out, nil); !errors.Is(err, ErrSignature) && !errors.Is(err, ErrFormat) {
+			t.Fatalf("offset %d: Verify = %v, want signature/format error", off, err)
+		}
+		if _, err := VerifyDeep(out, rk); err == nil {
+			t.Fatalf("offset %d: VerifyDeep accepted tampered backup", off)
+		}
+	}
+	// A body flip specifically is a signature failure.
+	b := bytes.Clone(orig)
+	b[vaultStart+len(vb)-10] ^= 0x01
+	os.WriteFile(out, b, 0o600)
+	if _, err := Verify(out, nil); !errors.Is(err, ErrSignature) {
+		t.Fatalf("body flip: Verify = %v, want ErrSignature", err)
+	}
+	// Truncated files are format errors.
+	for _, n := range []int{0, 5, len(magic) + 3, len(orig) - 1} {
+		os.WriteFile(out, orig[:n], 0o600)
+		if _, err := Verify(out, nil); !errors.Is(err, ErrFormat) && !errors.Is(err, ErrSignature) {
+			t.Fatalf("truncated to %d: Verify = %v", n, err)
+		}
+	}
+}
+
+func TestBackupForgedWithRecomputedHash(t *testing.T) {
+	m := newMachine(t)
+	v, _, _ := newVault(t, m)
+	out := writeBackup(t, v, m)
+	orig, _ := os.ReadFile(out)
+	man, vb, sig := splitT(t, orig)
+
+	vb = bytes.Clone(vb)
+	vb[len(vb)-5] ^= 0xff
+	var mm map[string]any
+	if err := json.Unmarshal(man, &mm); err != nil {
+		t.Fatal(err)
+	}
+	h := sha256.Sum256(vb)
+	mm["sha256"] = hex.EncodeToString(h[:])
+	nm, _ := json.Marshal(mm)
+	if err := os.WriteFile(out, join(nm, vb, sig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Verify(out, nil); !errors.Is(err, ErrSignature) {
+		t.Fatalf("Verify = %v, want ErrSignature", err)
+	}
+	// Recompute the hash with the item_count changed too: still a signature failure.
+	mm["item_count"] = 99
+	nm, _ = json.Marshal(mm)
+	os.WriteFile(out, join(nm, vb, sig), 0o600)
+	if _, err := Verify(out, nil); !errors.Is(err, ErrSignature) {
+		t.Fatalf("Verify = %v, want ErrSignature", err)
+	}
+}
+
+// An attacker who re-signs with their own key must also swap backup_sign_pub
+// in the embedded header. Verify(nil) then reports a different fingerprint,
+// and every check that knows the real key fails.
+func TestBackupResignedByAttackerShowsDifferentFingerprint(t *testing.T) {
+	m := newMachine(t)
+	v, rk, _ := newVault(t, m)
+	out := writeBackup(t, v, m)
+	orig, _ := os.ReadFile(out)
+	man, vb, _ := splitT(t, orig)
+
+	apub, apriv, _ := ed25519.GenerateKey(rand.Reader)
+	real := v.BackupSigningPublic()
+	if !bytes.Contains(vb, mustJSON(t, []byte(real))) {
+		t.Fatal("backup_sign_pub not found in header")
+	}
+	nvb := bytes.Replace(vb, mustJSON(t, []byte(real)), mustJSON(t, []byte(apub)), 1)
+	var mm map[string]any
+	json.Unmarshal(man, &mm)
+	h := sha256.Sum256(nvb)
+	mm["sha256"] = hex.EncodeToString(h[:])
+	nm, _ := json.Marshal(mm)
+	unsigned := join(nm, nvb, nil)
+	os.WriteFile(out, append(unsigned, ed25519.Sign(apriv, unsigned)...), 0o600)
+
+	got, err := Verify(out, nil)
+	if err != nil {
+		t.Fatalf("Verify(nil) of self-consistent forgery: %v", err)
+	}
+	if got.Fingerprint == fingerprint(real) || got.Fingerprint != fingerprint(apub) {
+		t.Fatalf("fingerprint %q should be the attacker's", got.Fingerprint)
+	}
+	if _, err := Verify(out, real); !errors.Is(err, ErrSignature) {
+		t.Fatalf("Verify(real) = %v, want ErrSignature", err)
+	}
+	if _, err := VerifyDeep(out, rk); err == nil {
+		t.Fatal("VerifyDeep accepted forgery")
+	}
+	m2 := newMachine(t)
+	if _, err := Restore(out, rk, m2.path("v.coffer"), newPass, m2.be, m2.ctr); err == nil {
+		t.Fatal("Restore accepted forgery")
+	}
+}
+
+func mustJSON(t *testing.T, b []byte) []byte {
+	t.Helper()
+	j, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return j
+}
+
+func TestVerifyDeep(t *testing.T) {
+	m := newMachine(t)
+	v, rk, p := newVault(t, m)
+	out := writeBackup(t, v, m)
+	before, _ := m.ctr.Read(mustInspect(t, p).VaultID)
+
+	man, err := VerifyDeep(out, rk)
+	if err != nil {
+		t.Fatalf("VerifyDeep: %v", err)
+	}
+	if man.ItemCount != 3 || man.Generation != v.Generation() {
+		t.Fatalf("manifest %+v", man)
+	}
+	after, _ := m.ctr.Read(mustInspect(t, p).VaultID)
+	if after != before {
+		t.Fatalf("VerifyDeep moved the counter %d -> %d", before, after)
+	}
+	wrong, _ := recovery.Generate()
+	defer wrong.Wipe()
+	if _, err := VerifyDeep(out, wrong); err == nil {
+		t.Fatal("VerifyDeep with wrong recovery key succeeded")
+	}
+}
+
+func mustInspect(t *testing.T, path string) vault.FileInfo {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi, err := vault.InspectFile(b)
+	if err != nil {
+		t.Fatalf("InspectFile: %v", err)
+	}
+	return fi
+}
+
+func TestRestoreOnNewMachine(t *testing.T) {
+	old := newMachine(t)
+	v, rk, _ := newVault(t, old)
+	out := writeBackup(t, v, old)
+	gen := v.Generation()
+
+	m := newMachine(t) // fresh hardware, fresh counter
+	dest := m.path("vault.coffer")
+	r, err := Restore(out, rk, dest, newPass, m.be, m.ctr)
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	checkItems(t, r)
+	if r.Generation() != gen+1 {
+		t.Fatalf("restored generation %d, want %d", r.Generation(), gen+1)
+	}
+	if c, _ := m.ctr.Read(mustInspect(t, dest).VaultID); c != gen+1 {
+		t.Fatalf("counter %d, want %d", c, gen+1)
+	}
+	if fi := mustInspect(t, dest); !slices.Equal(fi.SlotTypes, []string{"device", "recovery"}) {
+		t.Fatalf("restored slots %v", fi.SlotTypes)
+	}
+	r.Close()
+
+	// Normal open with the new passphrase and backend works after Close.
+	o, err := vault.Open(dest, newPass, m.be, m.ctr)
+	if err != nil {
+		t.Fatalf("Open restored: %v", err)
+	}
+	checkItems(t, o)
+	if err := o.Save(); err != nil {
+		t.Fatalf("Save restored: %v", err)
+	}
+	o.Close()
+	if _, err := vault.Open(dest, pass, m.be, m.ctr); !errors.Is(err, vault.ErrWrongPassphrase) {
+		t.Fatalf("old passphrase: %v", err)
+	}
+	// The recovery slot still works with the same recovery key.
+	rv, err := vault.OpenWithRecovery(dest, rk, m.ctr)
+	if err != nil {
+		t.Fatalf("OpenWithRecovery restored: %v", err)
+	}
+	checkItems(t, rv)
+	rv.Close()
+}
+
+func TestRestoreWrongRecoveryKey(t *testing.T) {
+	old := newMachine(t)
+	v, _, _ := newVault(t, old)
+	out := writeBackup(t, v, old)
+
+	wrong, _ := recovery.Generate()
+	defer wrong.Wipe()
+	m := newMachine(t)
+	dest := m.path("vault.coffer")
+	if _, err := Restore(out, wrong, dest, newPass, m.be, m.ctr); err == nil {
+		t.Fatal("Restore with wrong recovery key succeeded")
+	}
+	if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dest exists after failed restore: %v", err)
+	}
+	if slices.Contains(m.be.Calls(), "Enroll") {
+		t.Fatalf("device enrolled on failed restore: %v", m.be.Calls())
+	}
+}
+
+func TestRestoreRefusesExistingDest(t *testing.T) {
+	old := newMachine(t)
+	v, rk, _ := newVault(t, old)
+	out := writeBackup(t, v, old)
+
+	m := newMachine(t)
+	dest := m.path("vault.coffer")
+	if err := os.WriteFile(dest, []byte("precious"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Restore(out, rk, dest, newPass, m.be, m.ctr); !errors.Is(err, ErrExists) {
+		t.Fatalf("Restore over existing = %v, want ErrExists", err)
+	}
+	if b, _ := os.ReadFile(dest); string(b) != "precious" {
+		t.Fatal("existing dest modified")
+	}
+	r, err := RestoreForce(out, rk, dest, newPass, m.be, m.ctr)
+	if err != nil {
+		t.Fatalf("RestoreForce: %v", err)
+	}
+	checkItems(t, r)
+	r.Close()
+	o, err := vault.Open(dest, newPass, m.be, m.ctr)
+	if err != nil {
+		t.Fatalf("Open after RestoreForce: %v", err)
+	}
+	o.Close()
+}
+
+func TestBackupHasNoDeviceSlot(t *testing.T) {
+	m := newMachine(t)
+	v, _, p := newVault(t, m)
+	if fi := mustInspect(t, p); !slices.Contains(fi.SlotTypes, "device") {
+		t.Fatalf("source vault slots %v", fi.SlotTypes)
+	}
+	out := writeBackup(t, v, m)
+	b, _ := os.ReadFile(out)
+	_, vb, _ := splitT(t, b)
+	fi, err := vault.InspectFile(vb)
+	if err != nil {
+		t.Fatalf("InspectFile(embedded): %v", err)
+	}
+	if !slices.Equal(fi.SlotTypes, []string{"recovery"}) {
+		t.Fatalf("embedded slots %v, want [recovery]", fi.SlotTypes)
+	}
+	if bytes.Contains(vb, []byte(`"device"`)) || bytes.Contains(vb, []byte(m.be.Name())) {
+		t.Fatal("embedded vault mentions the device slot")
+	}
+	if !bytes.Equal(fi.BackupSignPub, v.BackupSigningPublic()) {
+		t.Fatal("embedded backup_sign_pub mismatch")
+	}
+	// Exporting must not disturb the live vault: it still saves and reopens.
+	if err := v.Save(); err != nil {
+		t.Fatalf("Save after backup: %v", err)
+	}
+	if fi := mustInspect(t, p); !slices.Contains(fi.SlotTypes, "device") {
+		t.Fatalf("live vault lost its device slot: %v", fi.SlotTypes)
+	}
+	o, err := vault.Open(p, pass, m.be, m.ctr)
+	if err != nil {
+		t.Fatalf("reopen after backup: %v", err)
+	}
+	o.Close()
+}
+
+// Restoring an older backup on the same machine: the counter is ahead of the
+// backup's generation, restore still succeeds, and writes above the counter.
+func TestRestoreOlderBackupOnSameMachine(t *testing.T) {
+	m := newMachine(t)
+	v, rk, p := newVault(t, m)
+	out := writeBackup(t, v, m)
+	backupGen := v.Generation()
+	for i := 0; i < 3; i++ {
+		if err := v.Save(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id := mustInspect(t, p).VaultID
+	ctrBefore, _ := m.ctr.Read(id)
+	if ctrBefore <= backupGen {
+		t.Fatalf("setup: counter %d not ahead of backup %d", ctrBefore, backupGen)
+	}
+	v.Close()
+
+	dest := m.path("restored.coffer")
+	r, err := Restore(out, rk, dest, newPass, m.be, m.ctr)
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	checkItems(t, r)
+	if r.Generation() <= ctrBefore {
+		t.Fatalf("restored generation %d not above counter %d", r.Generation(), ctrBefore)
+	}
+	if c, _ := m.ctr.Read(id); c != r.Generation() {
+		t.Fatalf("counter %d, want %d", c, r.Generation())
+	}
+	r.Close()
+	o, err := vault.Open(dest, newPass, m.be, m.ctr)
+	if err != nil {
+		t.Fatalf("normal Open after restore: %v", err)
+	}
+	o.Close()
+	// The original file now trails the counter (same vault id): documented.
+	if _, err := vault.Open(p, pass, m.be, m.ctr); !errors.Is(err, vault.ErrRollback) {
+		t.Fatalf("original after restore: %v, want ErrRollback", err)
+	}
+}
+
+func TestNormalOpenStillRejectsRollback(t *testing.T) {
+	m := newMachine(t)
+	v, rk, p := newVault(t, m)
+	old, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	v.Close()
+	if err := os.WriteFile(p, old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vault.Open(p, pass, m.be, m.ctr); !errors.Is(err, vault.ErrRollback) {
+		t.Fatalf("Open = %v, want ErrRollback", err)
+	}
+	if _, err := vault.OpenWithRecovery(p, rk, m.ctr); !errors.Is(err, vault.ErrRollback) {
+		t.Fatalf("OpenWithRecovery = %v, want ErrRollback", err)
+	}
+}
+
+func TestEmbeddedVaultCopiedOutIsRefused(t *testing.T) {
+	m := newMachine(t)
+	v, rk, _ := newVault(t, m)
+	out := writeBackup(t, v, m)
+	if err := v.Save(); err != nil { // counter now ahead of the backup
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(out)
+	_, vb, _ := splitT(t, b)
+	raw := m.path("raw.coffer")
+	os.WriteFile(raw, vb, 0o600)
+	if _, err := vault.OpenWithRecovery(raw, rk, m.ctr); !errors.Is(err, vault.ErrRollback) {
+		t.Fatalf("OpenWithRecovery(raw backup) = %v, want ErrRollback", err)
+	}
+}
