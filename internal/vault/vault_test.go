@@ -16,6 +16,7 @@ import (
 	"coffer/internal/crypto/sym"
 	"coffer/internal/hw"
 	"coffer/internal/hw/soft"
+	"coffer/internal/store"
 )
 
 func TestMain(m *testing.M) {
@@ -899,4 +900,21 @@ func TestEnrollDeviceUnsavedHandlesDeleted(t *testing.T) {
 		t.Fatalf("open with newly enrolled device: %v", err)
 	}
 	x.Close()
+}
+
+func TestSaveBusyWhenLocked(t *testing.T) {
+	e := newEnv(t, soft.NewNone())
+	v, _ := e.create(t)
+	unlock, err := store.Lock(e.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = v.Save()
+	unlock()
+	if !errors.Is(err, store.ErrBusy) {
+		t.Fatalf("want ErrBusy, got %v", err)
+	}
+	if err := v.Save(); err != nil {
+		t.Fatalf("Save after unlock: %v", err)
+	}
 }

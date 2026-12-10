@@ -193,6 +193,10 @@ type counter struct {
 }
 
 // NewCounter returns a file-backed Counter storing counter.json in dir.
+//
+// Precondition: Advance is a read-modify-write of counter.json and is only
+// safe while the caller holds store.Lock on the vault path (vault.Save and
+// vault.Create do).
 func NewCounter(dir string) hw.Counter {
 	return &counter{path: filepath.Join(dir, "counter.json")}
 }

@@ -20,6 +20,7 @@ import (
 	"coffer/internal/crypto/xwing"
 	"coffer/internal/hw"
 	"coffer/internal/secmem"
+	"coffer/internal/store"
 )
 
 // newKDFParams yields KDF parameters for new device slots. Tests replace it
@@ -153,6 +154,11 @@ func writeNew(path string, data []byte) error {
 		os.Remove(path)
 		return err
 	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(path)
+		return err
+	}
 	if err := f.Close(); err != nil {
 		os.Remove(path)
 		return err
@@ -165,7 +171,15 @@ func writeNew(path string, data []byte) error {
 // Create makes a new vault at path (which must not exist) with a device slot
 // for be/pass and a recovery slot. The returned recovery key must be shown to
 // the user once and then wiped by the caller.
+//
+// The create keeps O_EXCL semantics (fail if the file exists) and fsyncs the
+// file; it runs under store.Lock so it cannot race another writer.
 func Create(path string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, *recovery.Key, error) {
+	unlock, err := store.Lock(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("vault: %w", err)
+	}
+	defer unlock()
 	if _, err := os.Lstat(path); err == nil {
 		return nil, nil, fmt.Errorf("vault: %s already exists", path)
 	}
@@ -435,13 +449,20 @@ func (v *Vault) encodeWith(gen, bodyGen uint64) ([]byte, error) {
 }
 
 // Save writes the vault with generation+1 and then advances the rollback
-// counter. (Placeholder plain write; Task 6 makes it atomic and locked.)
+// counter, all while holding store.Lock on the vault path (store.ErrBusy is
+// returned, wrapped, if another process holds it). The file is replaced
+// atomically via store.WriteAtomic.
 func (v *Vault) Save() error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.closed {
 		return ErrClosed
 	}
+	unlock, err := store.Lock(v.path)
+	if err != nil {
+		return fmt.Errorf("vault: %w", err)
+	}
+	defer unlock()
 	c, err := v.ctr.Read(v.hdr.VaultID)
 	if err != nil {
 		return fmt.Errorf("vault: read counter: %w", err)
@@ -454,7 +475,7 @@ func (v *Vault) Save() error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(v.path, data, 0o600); err != nil {
+	if err := store.WriteAtomic(v.path, data); err != nil {
 		return err
 	}
 	v.hdr.Generation = gen
