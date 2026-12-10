@@ -7,12 +7,12 @@
 // entries are chained with plain SHA-256 (Keyed=false); Seal later appends a
 // keyed entry whose MAC covers the unkeyed tail through Prev, authenticating
 // it retroactively. The newest keyed (seq, MAC) pair is stored in the vault
-// header (the "head"), so deleting or rewriting a suffix of the file, or
-// rebuilding the chain without the key, is detected by Verify.
+// header (the "head"), so deleting or rewriting history up to the persisted
+// head, or rebuilding the chain without the key, is detected by Verify.
 //
 // When the vault's log key rotates (Rekey), RotateKey appends an entry of
 // kind "log-key-rotated" MAC'd under the OLD key whose Item field commits to
-// the new key as hex(HMAC-SHA-256(newKey, "coffer log-key commit v1")); the
+// the new key as hex(HMAC-SHA-256(newKey, "coffer log-key commit v1" || vaultID)); the
 // raw key is never written. Later entries chain under the new key.
 //
 // Integrity scope: the persisted head (seq, MAC in the vault header) anchors
@@ -21,12 +21,23 @@
 // protected only by the running agent's in-memory tail check (Seal compares
 // the file tail with the Log's own seq/MAC) until the next Save moves the head.
 //
-// Rotation order (crash consistency): RotateKey is written and fsynced FIRST,
-// then the vault is saved with the new key and head = the rotation entry. A
-// crash between the two leaves a log with a rotation entry whose successor key
-// the vault does not yet have: Verify reports that as an error (never a
-// silent pass). The reverse (vault has the new key, no rotation entry yet)
-// verifies, because one trailing unused key is tolerated.
+// Rotation order (crash consistency), so no key is ever lost:
+//
+//	(a) save the vault holding keys [..,k1,k2] with its current head;
+//	(b) RotateKey(k1,k2) is written and fsynced;
+//	(c) save the vault again with head = the rotation entry.
+//
+// A crash after (a) leaves the vault with k2 and a log lacking the rotation
+// entry: Verify tolerates one trailing unused key and Seal first completes the
+// rotation (entry under k1 committing to k2) and then seals under k2. Nothing
+// is ever MAC'd under a retired key other than that hand-off entry. A log that
+// holds a rotation entry the vault has no successor key for is an error.
+//
+// Quarantine: after Quarantine the vault head points into the old file, so
+// Seal refuses. Rebase writes a keyed log-rebased entry (second entry of the
+// fresh log) committing to the old head and to the quarantined file's name and
+// SHA-256; the caller stores its seq/MAC as the new head. Verify accepts the
+// log-quarantined/log-rebased pair only in that position and only keyed.
 //
 // Events never carry secret values; Event has no byte-slice fields.
 package audit
@@ -44,6 +55,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -68,6 +80,7 @@ const (
 	KindLogKeyRotated  = "log-key-rotated" // written by RotateKey
 	KindLogRecovered   = "log-recovered"   // torn tail dropped by Open
 	KindLogQuarantined = "log-quarantined" // first entry of a fresh log after Quarantine
+	KindLogRebased     = "log-rebased"     // keyed second entry written by Rebase
 )
 
 const commitLabel = "coffer log-key commit v1"
@@ -108,13 +121,14 @@ type Event struct {
 // Log is an append-only audit log file. It is safe for concurrent use by
 // goroutines of one process; the daemon is the only writer.
 type Log struct {
-	mu       sync.Mutex
-	f        *os.File
-	path     string
-	vaultID  []byte
-	seq      uint64
-	lastMAC  string
-	lastKeys bool // newest entry is keyed
+	mu        sync.Mutex
+	f         *os.File
+	path      string
+	vaultID   []byte
+	seq       uint64
+	lastMAC   string
+	lastKeys  bool   // newest entry is keyed
+	firstKind string // kind of entry 1
 }
 
 // Open opens (creating if needed) the log and positions at its tail. vaultID
@@ -186,6 +200,9 @@ func Quarantine(path string) (string, error) {
 func (l *Log) scan(r io.Reader) error {
 	return scanEntries(r, func(e *Event) error {
 		l.seq, l.lastMAC, l.lastKeys = e.Seq, e.MAC, e.Keyed
+		if e.Seq == 1 {
+			l.firstKind = e.Kind
+		}
 		return nil
 	}, func() (uint64, string) { return l.seq, l.lastMAC })
 }
@@ -288,6 +305,10 @@ func (l *Log) write(key []byte, e Event) (uint64, []byte, error) {
 		e.Time = time.Now()
 	}
 	e.Time = e.Time.UTC().Round(0)
+	// Invalid UTF-8 (e.g. exe paths) would not survive a JSON round trip.
+	for _, p := range []*string{&e.Kind, &e.Item, &e.ItemID, &e.Requester, &e.Decision, &e.Method} {
+		*p = strings.ToValidUTF8(*p, "\uFFFD")
+	}
 	e.Seq = l.seq + 1
 	e.Prev = l.lastMAC
 	e.Keyed = key != nil
@@ -307,6 +328,9 @@ func (l *Log) write(key []byte, e Event) (uint64, []byte, error) {
 		return 0, nil, err
 	}
 	l.seq, l.lastMAC, l.lastKeys = e.Seq, e.MAC, e.Keyed
+	if e.Seq == 1 {
+		l.firstKind = e.Kind
+	}
 	return e.Seq, mac, nil
 }
 
@@ -354,11 +378,48 @@ func (l *Log) Seal(keys [][]byte, headSeq uint64, headMAC []byte) (uint64, []byt
 	if seq != l.seq || mac != l.lastMAC {
 		return 0, nil, tampered(l.seq, "file tail differs from the running log")
 	}
-	if l.seq > 0 && l.lastKeys {
+	if idx == len(keys)-2 {
+		// Pending rotation (vault rekeyed, entry not yet written): complete the
+		// hand-off under the old key, then seal under the new one.
+		if _, _, err := l.write(keys[idx], Event{Kind: KindLogKeyRotated, Item: commit(keys[idx+1], l.vaultID)}); err != nil {
+			return 0, nil, err
+		}
+		idx++
+	} else if l.seq > 0 && l.lastKeys {
 		m, err := hex.DecodeString(l.lastMAC)
 		return l.seq, m, err
 	}
 	return l.write(keys[idx], Event{Kind: KindSeal})
+}
+
+// Rebase re-anchors a freshly quarantined log. It is valid only while the log
+// consists solely of the log-quarantined start entry. It appends a KEYED
+// log-rebased entry (Decision = old head seq, Method = hex old head MAC, Item
+// = quarantined file name, ItemID = its SHA-256) and returns the new head for
+// the vault's SetLogHead.
+func (l *Log) Rebase(key []byte, oldHeadSeq uint64, oldHeadMAC []byte, quarantinedName, quarantinedSHA256 string) (uint64, []byte, error) {
+	if len(key) == 0 {
+		return 0, nil, errors.New("audit: empty key")
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.f == nil {
+		return 0, nil, errors.New("audit: log closed")
+	}
+	if l.seq != 1 || l.firstKind != KindLogQuarantined {
+		return 0, nil, errors.New("audit: rebase only valid on a freshly quarantined log")
+	}
+	seq, mac, _, err := verifyFile(l.path, l.vaultID, [][]byte{key}, 0, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	if seq != l.seq || mac != l.lastMAC {
+		return 0, nil, tampered(l.seq, "file tail differs from the running log")
+	}
+	return l.write(key, Event{
+		Kind: KindLogRebased, Item: quarantinedName, ItemID: quarantinedSHA256,
+		Decision: strconv.FormatUint(oldHeadSeq, 10), Method: hex.EncodeToString(oldHeadMAC),
+	})
 }
 
 // RotateKey appends the hand-off entry: kind log-key-rotated, MAC'd under
@@ -404,7 +465,7 @@ func verifyFile(path string, vaultID []byte, keys [][]byte, headSeq uint64, head
 	defer f.Close()
 	idx := 0
 	var seq uint64
-	var last string
+	var last, firstKind string
 	headOK := headSeq == 0
 	err = scanEntries(f, func(e *Event) error {
 		seq, last = e.Seq, e.MAC
@@ -422,6 +483,19 @@ func verifyFile(path string, vaultID []byte, keys [][]byte, headSeq uint64, head
 		got, err := hex.DecodeString(e.MAC)
 		if err != nil || !hmac.Equal(got, want) {
 			return tampered(e.Seq, "MAC mismatch")
+		}
+		switch e.Kind {
+		case KindLogQuarantined:
+			if e.Seq != 1 || e.Keyed {
+				return tampered(e.Seq, "misplaced log-quarantined entry")
+			}
+		case KindLogRebased:
+			if e.Seq != 2 || !e.Keyed || firstKind != KindLogQuarantined {
+				return tampered(e.Seq, "misplaced or unkeyed log-rebased entry")
+			}
+		}
+		if e.Seq == 1 {
+			firstKind = e.Kind
 		}
 		if e.Kind == KindLogKeyRotated {
 			if !e.Keyed {
