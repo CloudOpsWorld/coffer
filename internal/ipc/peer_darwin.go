@@ -3,16 +3,19 @@
 package ipc
 
 import (
-	"bytes"
 	"fmt"
 	"net"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
 
 // Peer reports the connecting process via LOCAL_PEERPID and its executable
-// path via sysctl kern.procargs2 (no cgo; proc_pidpath would need libproc).
-// exe is "" if it cannot be read; err is non-nil only when the pid itself is
+// path via proc_info(PROC_PIDPATHINFO), i.e. what libproc's proc_pidpath
+// does, as a raw syscall (no cgo). The path is kernel-owned state, unlike
+// kern.procargs2 which lives in the target's writable memory and could be
+// forged by the peer. exe is "" if it cannot be read (callers must treat ""
+// as an unidentified peer); err is non-nil only when the pid itself is
 // unknown. Not exercised on a real macOS host yet (cross-compiled only).
 func Peer(c net.Conn) (pid int, exe string, err error) {
 	err = rawFD(c, func(fd int) error {
@@ -26,18 +29,21 @@ func Peer(c net.Conn) (pid int, exe string, err error) {
 	return pid, exePath(pid), nil
 }
 
-// exePath reads the exec path recorded at exec time: kern.procargs2 is an
-// int32 argc followed by the NUL-terminated executable path.
+const (
+	procInfoCallPIDInfo = 2    // PROC_INFO_CALL_PIDINFO
+	procPIDPathInfo     = 11   // PROC_PIDPATHINFO
+	procPIDPathInfoSize = 4096 // PROC_PIDPATHINFO_MAXSIZE = 4*MAXPATHLEN
+)
+
+// exePath returns the executable path of pid from the kernel, or "".
 func exePath(pid int) string {
-	b, err := unix.SysctlRaw("kern.procargs2", pid)
-	if err != nil || len(b) < 5 {
+	buf := make([]byte, procPIDPathInfoSize) // heap: the kernel writes into it
+	_, _, errno := unix.Syscall6(unix.SYS_PROC_INFO, procInfoCallPIDInfo, uintptr(pid), procPIDPathInfo, 0,
+		uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	if errno != 0 { // like libproc, take the NUL-terminated string, not the return value
 		return ""
 	}
-	p := b[4:] // skip argc
-	if i := bytes.IndexByte(p, 0); i >= 0 {
-		p = p[:i]
-	}
-	return string(p)
+	return unix.ByteSliceToString(buf)
 }
 
 // ParentChain returns up to max ancestors of pid (parent first) using
