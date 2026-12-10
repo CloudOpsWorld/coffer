@@ -74,7 +74,7 @@ type slot struct {
 	Expires  *time.Time `json:"expires,omitempty"`
 }
 
-// LogHead anchors the audit log (filled in by Task 7).
+// logHead anchors the audit log: seq and MAC of the newest keyed entry.
 type logHead struct {
 	Seq uint64 `json:"seq"`
 	MAC []byte `json:"mac"`
@@ -98,6 +98,7 @@ type body struct {
 	Items                []itemJSON `json:"items"`
 	LogKeySealed         []byte     `json:"log_key_sealed"`
 	LogKeyCheck          []byte     `json:"log_key_check"`
+	PrevLogKeysSealed    []byte     `json:"prev_log_keys_sealed,omitempty"` // sealed concat of 32-byte keys, oldest first
 	BackupSignPrivSealed []byte     `json:"backup_sign_priv_sealed"`
 }
 

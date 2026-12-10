@@ -918,3 +918,35 @@ func TestSaveBusyWhenLocked(t *testing.T) {
 		t.Fatalf("Save after unlock: %v", err)
 	}
 }
+
+func TestLogHeadAndKeysPersist(t *testing.T) {
+	e := newEnv(t, soft.NewFakeHardware())
+	v, _ := e.create(t)
+	if s, m := v.LogHead(); s != 0 || m != nil {
+		t.Fatal("head before set")
+	}
+	if err := v.SetLogHead(7, make([]byte, 5)); err == nil {
+		t.Fatal("short mac accepted")
+	}
+	k0 := v.LogKey()
+	if err := v.Rekey(); err != nil {
+		t.Fatal(err)
+	}
+	k1 := v.LogKey()
+	mac := bytes.Repeat([]byte{9}, 32)
+	if err := v.SetLogHead(7, mac); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	v.Close()
+	w := e.open(t, pass)
+	if s, m := w.LogHead(); s != 7 || !bytes.Equal(m, mac) {
+		t.Fatal("head not persisted")
+	}
+	ks := w.LogKeys()
+	if len(ks) != 2 || !bytes.Equal(ks[0], k0) || !bytes.Equal(ks[1], k1) {
+		t.Fatal("log key history not persisted oldest..current")
+	}
+}

@@ -39,6 +39,7 @@ const (
 	infoBody       = "coffer body v1"
 	infoItem       = "coffer item v1"
 	infoLog        = "coffer log v1"
+	infoPrevLog    = "coffer prev log keys v1"
 	infoBackupSign = "coffer backup-sign v1"
 	logCheckLabel  = "coffer log key check v1"
 )
@@ -70,6 +71,7 @@ type Vault struct {
 	logKey           []byte // keys[64:96]
 	prevLogKey       []byte // keys[96:128]; valid only if hasPrevLog
 	hasPrevLog       bool
+	oldLogKeys       []byte // concatenated 32-byte log keys retired by Rekey, oldest first; persisted sealed
 	backupSignSealed []byte
 
 	// pending: device handles replaced in this session that the file on
@@ -383,6 +385,14 @@ func finishOpen(path string, h *header, hb, sealed, vdk []byte, ctr hw.Counter) 
 	if !hmac.Equal(logCheck(v.logKey), b.LogKeyCheck) {
 		return nil, formatErr("log key check")
 	}
+	if len(b.PrevLogKeysSealed) > 0 {
+		pk, err := openUnder(v.vdk, infoPrevLog, b.PrevLogKeysSealed, h.VaultID)
+		if err != nil || len(pk) == 0 || len(pk)%32 != 0 {
+			secmem.Wipe(pk)
+			return nil, formatErr("previous log keys")
+		}
+		v.oldLogKeys = pk
+	}
 	sk, err := openUnder(v.vdk, infoBackupSign, b.BackupSignPrivSealed, h.VaultID)
 	if err != nil || len(sk) != ed25519.PrivateKeySize ||
 		!bytes.Equal(ed25519.PrivateKey(sk).Public().(ed25519.PublicKey), h.BackupSignPub) {
@@ -426,11 +436,18 @@ func (v *Vault) encodeWith(gen, bodyGen uint64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	var pks []byte
+	if len(v.oldLogKeys) > 0 {
+		if pks, err = sealUnder(v.vdk, infoPrevLog, v.oldLogKeys, h.VaultID); err != nil {
+			return nil, err
+		}
+	}
 	items := v.items
 	if items == nil {
 		items = []itemJSON{}
 	}
 	bb, err := json.Marshal(&body{
+		PrevLogKeysSealed:    pks,
 		Generation:           bodyGen,
 		Items:                items,
 		LogKeySealed:         lks,
@@ -810,6 +827,7 @@ func (v *Vault) Rekey() error {
 	copy(v.vdk, nv)
 	copy(v.prevLogKey, v.logKey)
 	v.hasPrevLog = true
+	v.oldLogKeys = append(v.oldLogKeys, v.logKey...)
 	copy(v.logKey, nl)
 	return nil
 }
@@ -824,6 +842,56 @@ func (v *Vault) PrevLogKey() []byte {
 		return nil
 	}
 	return bytes.Clone(v.prevLogKey)
+}
+
+// LogKey returns a copy of the current audit-log key. The caller must wipe it.
+func (v *Vault) LogKey() []byte {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return nil
+	}
+	return bytes.Clone(v.logKey)
+}
+
+// LogKeys returns copies of every audit-log key, oldest first, current last
+// (previous keys are persisted in the sealed body). The caller must wipe them.
+func (v *Vault) LogKeys() [][]byte {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return nil
+	}
+	var out [][]byte
+	for i := 0; i+32 <= len(v.oldLogKeys); i += 32 {
+		out = append(out, bytes.Clone(v.oldLogKeys[i:i+32]))
+	}
+	return append(out, bytes.Clone(v.logKey))
+}
+
+// LogHead returns the audit-log anchor stored in the header (0, nil if none).
+func (v *Vault) LogHead() (seq uint64, mac []byte) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed || v.hdr.LogHead == nil {
+		return 0, nil
+	}
+	return v.hdr.LogHead.Seq, bytes.Clone(v.hdr.LogHead.MAC)
+}
+
+// SetLogHead records the audit-log anchor; it is persisted by the next Save
+// (the header is authenticated as the body's AAD). mac must be 32 bytes.
+func (v *Vault) SetLogHead(seq uint64, mac []byte) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return ErrClosed
+	}
+	if len(mac) != 32 {
+		return errors.New("vault: log head mac must be 32 bytes")
+	}
+	v.hdr.LogHead = &logHead{Seq: seq, MAC: bytes.Clone(mac)}
+	return nil
 }
 
 // Weak reports whether the device slot is passphrase-only (StrengthNone) or
@@ -850,6 +918,8 @@ func (v *Vault) Close() {
 	secmem.Wipe(v.keys)
 	_ = secmem.Unlock(v.keys)
 	v.hasKEK, v.hasPrevLog = false, false
+	secmem.Wipe(v.oldLogKeys)
+	v.oldLogKeys = nil
 	v.items = nil
 	v.backupSignSealed = nil
 	v.pending = nil
