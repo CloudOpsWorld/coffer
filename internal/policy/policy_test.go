@@ -3,6 +3,7 @@ package policy
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -75,7 +76,7 @@ func TestGraceSkipsWithinWindow(t *testing.T) {
 func TestGraceExpires(t *testing.T) {
 	g, fp, c := setup(nil)
 	it := sshItem(5)
-	g.Authorize(context.Background(), it, reqA)
+	must(t, g, context.Background(), it, reqA)
 	c.t = c.t.Add(5 * time.Minute)
 	m, _ := g.Authorize(context.Background(), it, reqA)
 	if m != "presence" || fp.n() != 2 {
@@ -86,7 +87,7 @@ func TestGraceExpires(t *testing.T) {
 func TestGraceIsPerExecutable(t *testing.T) {
 	g, fp, _ := setup(nil)
 	it := sshItem(5)
-	g.Authorize(context.Background(), it, reqA)
+	must(t, g, context.Background(), it, reqA)
 	m, _ := g.Authorize(context.Background(), it, Requester{PID: 2, Exe: "/bin/other"})
 	if m != "presence" || fp.n() != 2 {
 		t.Fatalf("%q %d", m, fp.n())
@@ -96,8 +97,8 @@ func TestGraceIsPerExecutable(t *testing.T) {
 func TestGraceIgnoredForToken(t *testing.T) {
 	g, fp, _ := setup(nil)
 	it := vault.Item{ID: "t", Name: "tok", Type: vault.TypeToken, Policy: vault.Policy{Mode: vault.PolicyGrace, GraceMinutes: 5}}
-	g.Authorize(context.Background(), it, reqA)
-	g.Authorize(context.Background(), it, reqA)
+	must(t, g, context.Background(), it, reqA)
+	must(t, g, context.Background(), it, reqA)
 	if fp.n() != 2 {
 		t.Fatalf("prompts=%d", fp.n())
 	}
@@ -106,8 +107,8 @@ func TestGraceIgnoredForToken(t *testing.T) {
 func TestZeroGraceIsConfirm(t *testing.T) {
 	g, fp, _ := setup(nil)
 	it := sshItem(0)
-	g.Authorize(context.Background(), it, reqA)
-	g.Authorize(context.Background(), it, reqA)
+	must(t, g, context.Background(), it, reqA)
+	must(t, g, context.Background(), it, reqA)
 	if fp.n() != 2 {
 		t.Fatal(fp.n())
 	}
@@ -130,9 +131,9 @@ func TestDeniedPropagates(t *testing.T) {
 func TestResetClearsGrace(t *testing.T) {
 	g, fp, _ := setup(nil)
 	it := sshItem(5)
-	g.Authorize(context.Background(), it, reqA)
+	must(t, g, context.Background(), it, reqA)
 	g.Reset()
-	g.Authorize(context.Background(), it, reqA)
+	must(t, g, context.Background(), it, reqA)
 	if fp.n() != 2 {
 		t.Fatal(fp.n())
 	}
@@ -144,5 +145,81 @@ func TestCancelledContext(t *testing.T) {
 	cancel()
 	if _, err := g.Authorize(ctx, sshItem(5), reqA); !errors.Is(err, hw.ErrUnavailable) {
 		t.Fatal(err)
+	}
+}
+
+func must(t *testing.T, g *Gate, ctx context.Context, it vault.Item, r Requester) {
+	t.Helper()
+	if _, err := g.Authorize(ctx, it, r); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type blockPresence struct {
+	started, release chan struct{}
+}
+
+func (b *blockPresence) Confirm(ctx context.Context, p hw.Prompt) error {
+	b.started <- struct{}{}
+	select {
+	case <-b.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestResetDuringPromptDiscardsGrant(t *testing.T) {
+	bp := &blockPresence{make(chan struct{}, 1), make(chan struct{})}
+	g := New(bp, (&clock{t: time.Unix(1000, 0)}).now)
+	it := sshItem(5)
+	done := make(chan error, 1)
+	go func() { _, err := g.Authorize(context.Background(), it, reqA); done <- err }()
+	<-bp.started
+	g.Reset()
+	close(bp.release)
+	if err := <-done; !errors.Is(err, ErrLocked) {
+		t.Fatalf("got %v", err)
+	}
+	go func() { <-bp.started }()
+	m, err := g.Authorize(context.Background(), it, reqA)
+	if err != nil || m != "presence" {
+		t.Fatalf("grant survived reset: %q %v", m, err)
+	}
+}
+
+func TestCancelDuringConfirm(t *testing.T) {
+	bp := &blockPresence{make(chan struct{}, 1), make(chan struct{})}
+	g := New(bp, (&clock{t: time.Unix(1000, 0)}).now)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { _, err := g.Authorize(ctx, sshItem(5), reqA); done <- err }()
+	<-bp.started
+	cancel()
+	if err := <-done; !errors.Is(err, hw.ErrUnavailable) {
+		t.Fatalf("got %v", err)
+	}
+	if len(g.grants) != 0 {
+		t.Fatal("grant recorded")
+	}
+}
+
+func TestRevoke(t *testing.T) {
+	g, fp, _ := setup(nil)
+	it := sshItem(5)
+	must(t, g, context.Background(), it, reqA)
+	g.Revoke(it.ID)
+	must(t, g, context.Background(), it, reqA)
+	if fp.n() != 2 {
+		t.Fatal(fp.n())
+	}
+}
+
+func TestPromptSanitised(t *testing.T) {
+	g, fp, _ := setup(nil)
+	must(t, g, context.Background(), sshItem(0), Requester{Exe: "a" + string(rune(10)) + "b" + string(rune(27)), Chain: []string{strings.Repeat("x", 300)}})
+	got := fp.calls[0].Requester
+	if strings.ContainsAny(got, string(rune(10))+string(rune(27))) || strings.Contains(got, strings.Repeat("x", 257)) || !strings.HasPrefix(got, "a?b?") {
+		t.Fatalf("%q", got)
 	}
 }

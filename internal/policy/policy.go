@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"coffer/internal/hw"
 	"coffer/internal/vault"
@@ -19,6 +20,9 @@ type Requester struct {
 	Exe   string
 	Chain []string // display only
 }
+
+// ErrLocked is returned when the gate was reset while a prompt was in flight.
+var ErrLocked = fmt.Errorf("policy: locked during prompt: %w", hw.ErrUnavailable)
 
 type graceKey struct{ item, exe string }
 
@@ -32,6 +36,7 @@ type Gate struct {
 	now    func() time.Time
 	mu     sync.Mutex
 	grants map[graceKey]time.Time // expiry
+	gen    uint64
 }
 
 // New returns a Gate using p for prompts and now as its clock.
@@ -43,7 +48,32 @@ func New(p hw.Presence, now func() time.Time) *Gate {
 func (g *Gate) Reset() {
 	g.mu.Lock()
 	g.grants = map[graceKey]time.Time{}
+	g.gen++
 	g.mu.Unlock()
+}
+
+// Revoke removes all grants for an item (call on edit/delete).
+func (g *Gate) Revoke(itemID string) {
+	g.mu.Lock()
+	for k := range g.grants {
+		if k.item == itemID {
+			delete(g.grants, k)
+		}
+	}
+	g.mu.Unlock()
+}
+
+func clean(s string) string {
+	r := []rune(s)
+	if len(r) > 256 {
+		r = r[:256]
+	}
+	for i, c := range r {
+		if unicode.IsControl(c) {
+			r[i] = '?'
+		}
+	}
+	return string(r)
 }
 
 func graceWindow(it vault.Item) time.Duration {
@@ -62,6 +92,9 @@ func (g *Gate) Authorize(ctx context.Context, it vault.Item, r Requester) (strin
 	}
 	win := graceWindow(it)
 	key := graceKey{it.ID, r.Exe}
+	g.mu.Lock()
+	gen := g.gen
+	g.mu.Unlock()
 	if win > 0 {
 		g.mu.Lock()
 		exp, ok := g.grants[key]
@@ -75,9 +108,13 @@ func (g *Gate) Authorize(ctx context.Context, it vault.Item, r Requester) (strin
 		}
 	}
 
-	req := r.Exe
-	if len(r.Chain) > 0 {
-		req += " (" + strings.Join(r.Chain, " → ") + ")"
+	req := clean(r.Exe)
+	chain := make([]string, len(r.Chain))
+	for i, c := range r.Chain {
+		chain[i] = clean(c)
+	}
+	if len(chain) > 0 {
+		req += " (" + strings.Join(chain, " → ") + ")"
 	}
 	reason := "reveal secret"
 	if it.Type == vault.TypeSSHKey {
@@ -89,12 +126,15 @@ func (g *Gate) Authorize(ctx context.Context, it vault.Item, r Requester) (strin
 		}
 		return "", err
 	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.gen != gen {
+		return "", ErrLocked
+	}
 	if win > 0 {
-		g.mu.Lock()
 		if exp := g.now().Add(win); exp.After(g.grants[key]) {
 			g.grants[key] = exp
 		}
-		g.mu.Unlock()
 	}
 	return "presence", nil
 }
