@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -55,7 +56,12 @@ func cmdInit(e *Env, args []string) error {
 		fmt.Fprintln(e.Stderr, "WARNING: no hardware key protects this vault: it is protected by the passphrase alone.")
 	}
 	if err := confirmLastGroup(e, display); err != nil {
-		if derr := v.Discard(); derr != nil {
+		derr := v.Discard()
+		if errors.Is(derr, vault.ErrNotFresh) {
+			return fmt.Errorf("%w; the vault at %s was changed in the meantime and was NOT discarded: "+
+				"it is in use, so keep it and run `coffer rotate-recovery` to get a recovery key you can save", err, vp)
+		}
+		if derr != nil {
 			return fmt.Errorf("%w, and discarding the new vault failed: %v. Delete %s (and %s) by hand, "+
 				"then run `coffer init` again", err, derr, vp, vp+".lock")
 		}

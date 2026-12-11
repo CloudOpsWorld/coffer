@@ -82,6 +82,10 @@ type Vault struct {
 	// unsaved: a handle enrolled in this session that no saved file
 	// references yet; deleted if replaced again or on Close before Save.
 	unsaved *pendingDelete
+
+	// fresh: returned by Create and not saved or changed since (dirty is
+	// checked too); the only state in which Discard may destroy the vault.
+	fresh bool
 }
 
 // ---- locked-memory helpers ----
@@ -244,6 +248,7 @@ func Create(path string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, *r
 		return nil, nil, fmt.Errorf("vault: advance counter: %w", err)
 	}
 	ok = true
+	v.fresh = true
 	return v, rk, nil
 }
 
@@ -498,6 +503,7 @@ func (v *Vault) Save() error {
 	if v.closed {
 		return ErrClosed
 	}
+	v.fresh = false // any Save (even a no-op one) ends Discard eligibility
 	unlock, err := store.Lock(v.path)
 	if err != nil {
 		return fmt.Errorf("vault: %w", err)
@@ -937,30 +943,49 @@ func (v *Vault) Weak() bool {
 	return ds == nil || ds.Strength == strengthNone
 }
 
+// ErrNotFresh is returned by Discard for a vault that is not exactly as
+// Create left it.
+var ErrNotFresh = errors.New("vault: only a just-created, unchanged vault can be discarded")
+
 // Discard throws away a vault that was just created and never used (e.g.
-// the user did not confirm the recovery key): it closes v, then under
-// store.Lock removes the file and deletes the device key (be.Delete on the
-// device slot's handle). Errors from both steps are returned; the caller
-// should tell the user what to remove by hand.
+// the user did not confirm the recovery key). It refuses with ErrNotFresh,
+// touching nothing, unless v came from Create and has not been changed or
+// saved since, and the file on disk is still Create's (generation 1, same
+// vault id). Otherwise it closes v, then under store.Lock removes the file
+// and deletes the device key (be.Delete on the device slot's handle).
+// Errors from both steps are returned; the caller should tell the user what
+// to remove by hand.
 func (v *Vault) Discard() error {
 	v.mu.Lock()
 	if v.closed {
 		v.mu.Unlock()
 		return ErrClosed
 	}
-	path, be := v.path, v.be
+	if !v.fresh || v.dirty {
+		v.mu.Unlock()
+		return ErrNotFresh
+	}
+	path, be, id, gen := v.path, v.be, bytes.Clone(v.hdr.VaultID), v.hdr.Generation
 	var handle []byte
 	if ds := v.hdr.deviceSlot(); ds != nil {
 		handle = bytes.Clone(ds.Handle)
 	}
 	v.mu.Unlock()
-	v.Close()
 
 	unlock, err := store.Lock(path)
 	if err != nil {
 		return fmt.Errorf("vault: %w", err)
 	}
 	defer unlock()
+	// Another process (an agent) may have opened and saved the file since.
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("vault: %w", err)
+	}
+	if fi, err := InspectFile(b); err != nil || fi.Generation != gen || !bytes.Equal(fi.VaultID, id) {
+		return ErrNotFresh
+	}
+	v.Close()
 	var errs []error
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		errs = append(errs, fmt.Errorf("vault: remove %s: %w", path, err))
