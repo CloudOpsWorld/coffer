@@ -233,3 +233,27 @@ func TestCleanStripsControlAndFormat(t *testing.T) {
 		t.Fatalf("Clean length %d", n)
 	}
 }
+
+func TestRevokeDuringPromptDiscardsGrant(t *testing.T) {
+	bp := &blockPresence{make(chan struct{}, 1), make(chan struct{})}
+	g := New(bp, (&clock{t: time.Unix(1000, 0)}).now)
+	it := sshItem(5)
+	done := make(chan error, 1)
+	go func() { _, err := g.Authorize(context.Background(), it, reqA); done <- err }()
+	<-bp.started
+	g.Revoke(it.ID)
+	close(bp.release)
+	if err := <-done; !errors.Is(err, ErrRevoked) {
+		t.Fatalf("got %v", err)
+	}
+	if len(g.grants) != 0 {
+		t.Fatal("grant recorded")
+	}
+}
+
+func TestCleanBidiAndZeroWidth(t *testing.T) {
+	in := "a" + string(rune(0x202E)) + "b" + string(rune(0x200B)) + "c" + string(rune(0x2066)) + "d" + string(rune(0xA0)) + "e f"
+	if got := Clean(in); got != "a?b?c?d?e f" {
+		t.Fatalf("%q", got)
+	}
+}

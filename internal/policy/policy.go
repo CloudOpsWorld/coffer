@@ -24,6 +24,9 @@ type Requester struct {
 // ErrLocked is returned when the gate was reset while a prompt was in flight.
 var ErrLocked = fmt.Errorf("policy: locked during prompt: %w", hw.ErrUnavailable)
 
+// ErrRevoked is returned when the item was revoked while a prompt was in flight.
+var ErrRevoked = fmt.Errorf("policy: item revoked during prompt: %w", hw.ErrUnavailable)
+
 type graceKey struct{ item, exe string }
 
 // Gate enforces per-item presence policy. Safe for concurrent use.
@@ -37,11 +40,12 @@ type Gate struct {
 	mu     sync.Mutex
 	grants map[graceKey]time.Time // expiry
 	gen    uint64
+	revGen map[string]uint64 // per-item revoke generation
 }
 
 // New returns a Gate using p for prompts and now as its clock.
 func New(p hw.Presence, now func() time.Time) *Gate {
-	return &Gate{p: p, now: now, grants: map[graceKey]time.Time{}}
+	return &Gate{p: p, now: now, grants: map[graceKey]time.Time{}, revGen: map[string]uint64{}}
 }
 
 // Reset drops all grace grants (call on lock).
@@ -49,12 +53,14 @@ func (g *Gate) Reset() {
 	g.mu.Lock()
 	g.grants = map[graceKey]time.Time{}
 	g.gen++
+	g.revGen = map[string]uint64{}
 	g.mu.Unlock()
 }
 
 // Revoke removes all grants for an item (call on edit/delete).
 func (g *Gate) Revoke(itemID string) {
 	g.mu.Lock()
+	g.revGen[itemID]++
 	for k := range g.grants {
 		if k.item == itemID {
 			delete(g.grants, k)
@@ -68,13 +74,16 @@ func (g *Gate) Revoke(itemID string) {
 // capped at 256 runes.
 func Clean(s string) string {
 	r := []rune(s)
-	if len(r) > 256 {
-		r = r[:256]
-	}
 	for i, c := range r {
-		if unicode.IsControl(c) || unicode.Is(unicode.Cf, c) {
+		if c == ' ' {
+			continue
+		}
+		if unicode.IsControl(c) || unicode.Is(unicode.Cf, c) || !unicode.IsGraphic(c) || unicode.IsSpace(c) {
 			r[i] = '?'
 		}
+	}
+	if len(r) > 256 {
+		r = r[:256]
 	}
 	return string(r)
 }
@@ -98,7 +107,7 @@ func (g *Gate) Authorize(ctx context.Context, it vault.Item, r Requester) (strin
 	win := graceWindow(it)
 	key := graceKey{it.ID, r.Exe}
 	g.mu.Lock()
-	gen := g.gen
+	gen, rev := g.gen, g.revGen[it.ID]
 	g.mu.Unlock()
 	if win > 0 {
 		g.mu.Lock()
@@ -135,6 +144,9 @@ func (g *Gate) Authorize(ctx context.Context, it vault.Item, r Requester) (strin
 	defer g.mu.Unlock()
 	if g.gen != gen {
 		return "", ErrLocked
+	}
+	if g.revGen[it.ID] != rev {
+		return "", ErrRevoked
 	}
 	if win > 0 {
 		if exp := g.now().Add(win); exp.After(g.grants[key]) {
