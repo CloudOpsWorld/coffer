@@ -5,11 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"strconv"
-	"strings"
 
 	"coffer/internal/audit"
-	"coffer/internal/backup"
 	"coffer/internal/hw"
 	"coffer/internal/policy"
 	"coffer/internal/secmem"
@@ -40,16 +37,10 @@ func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Res
 		return s.withVault(r, q, s.opList)
 	case "show":
 		return s.withVault(r, q, s.opShow)
-	case "put":
-		return s.withVault(r, q, s.opPut)
-	case "delete":
-		return s.withVault(r, q, s.opDelete)
-	case "backup":
-		return s.withVault(r, q, s.opBackup)
 	case "audit-verify":
 		return s.withVault(r, q, s.opAuditVerify)
-	case "passwd", "rotate-recovery", "rekey":
-		return s.keyOp(ctx, r, q)
+	case "put", "delete", "backup", "passwd", "rotate-recovery", "rekey":
+		return s.mutate(ctx, r, q)
 	case "enroll-approve":
 		return fail(ErrNotImplemented)
 	}
@@ -91,10 +82,15 @@ func (s *Server) opStatus() Response {
 	return okData(st)
 }
 
+// opUnlock holds unlockMu (not s.mu) across Open, so concurrent unlocks run
+// the KDF once and a loser never sees the winner's counter advance as a
+// rollback; other ops keep running meanwhile.
 func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 	if len(pass) == 0 {
 		return fail(ErrBadRequest)
 	}
+	s.unlockMu.Lock()
+	defer s.unlockMu.Unlock()
 	s.mu.Lock()
 	if s.v != nil {
 		s.mu.Unlock()
@@ -111,7 +107,7 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 		s.appendLocked(e)
 		return fail(err)
 	}
-	if s.v != nil { // another client won the race
+	if s.v != nil { // defensive: only unlock installs a vault
 		v.Close()
 		return okData(UnlockInfo{AlreadyUnlocked: true})
 	}
@@ -129,19 +125,23 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 
 type vaultOp func(v *vault.Vault, r *policy.Requester, q *Request) Response
 
-// withVault runs op with s.mu held and the vault unlocked; vault ops never
-// prompt. Refusals while locked are audited unkeyed.
+// withVault runs a read-only op with s.mu held and the vault unlocked.
+// Refusals while locked are audited unkeyed.
 func (s *Server) withVault(r policy.Requester, q *Request, op vaultOp) Response {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.v == nil {
-		e := event(audit.KindDenied, &r)
-		e.Item, e.Decision, e.Method = q.Args["name"], "locked", q.Op
-		s.appendLocked(e)
+		s.deniedLocked(r, q)
 		return fail(ErrLocked)
 	}
 	s.touchLocked()
 	return op(s.v, &r, q)
+}
+
+func (s *Server) deniedLocked(r policy.Requester, q *Request) {
+	e := event(audit.KindDenied, &r)
+	e.Item, e.Decision, e.Method = q.Args["name"], "locked", q.Op
+	s.appendLocked(e)
 }
 
 func (s *Server) opList(v *vault.Vault, _ *policy.Requester, _ *Request) Response {
@@ -161,109 +161,6 @@ func (s *Server) opShow(v *vault.Vault, _ *policy.Requester, q *Request) Respons
 	return okData(metaOf(it))
 }
 
-func (s *Server) opPut(v *vault.Vault, r *policy.Requester, q *Request) Response {
-	a := q.Args
-	var it vault.Item
-	if id := a["id"]; id != "" {
-		cur, err := v.Get(id)
-		if err != nil || cur.ID != id {
-			return fail(vault.ErrNotFound)
-		}
-		it = cur
-	}
-	if a["name"] != "" {
-		it.Name = a["name"]
-	}
-	if a["type"] != "" {
-		it.Type = vault.ItemType(a["type"])
-	}
-	if t, ok := a["tags"]; ok {
-		it.Tags = nil
-		for _, tag := range strings.Split(t, ",") {
-			if tag = strings.TrimSpace(tag); tag != "" {
-				it.Tags = append(it.Tags, tag)
-			}
-		}
-	}
-	if a["policy"] != "" {
-		it.Policy = vault.Policy{Mode: a["policy"]}
-	}
-	if g := a["grace-minutes"]; g != "" {
-		n, err := strconv.Atoi(g)
-		if err != nil {
-			return fail(ErrBadRequest)
-		}
-		it.Policy.GraceMinutes = n
-	}
-	for k, val := range a {
-		if f, ok := strings.CutPrefix(k, fieldPrefix); ok {
-			if it.Fields == nil {
-				it.Fields = map[string]string{}
-			}
-			if val == "" {
-				delete(it.Fields, f)
-			} else {
-				it.Fields[f] = val
-			}
-		}
-	}
-	it.Secret = q.Secret // nil on update keeps the current secret
-	if err := v.Put(it); err != nil {
-		return fail(err)
-	}
-	saved, err := v.Get(it.Name)
-	if err != nil {
-		return fail(err)
-	}
-	s.gate.Revoke(saved.ID) // policy or secret may have changed
-	e := event(audit.KindPut, r)
-	e.Item, e.ItemID = saved.Name, saved.ID
-	if err := s.appendKeyed(e); err != nil {
-		s.discardLocked("put", r)
-		return fail(err)
-	}
-	return okData(metaOf(saved))
-}
-
-func (s *Server) opDelete(v *vault.Vault, r *policy.Requester, q *Request) Response {
-	it, err := v.Get(q.Args["name"])
-	if err != nil {
-		return fail(err)
-	}
-	if err := v.Delete(it.ID); err != nil {
-		return fail(err)
-	}
-	s.gate.Revoke(it.ID)
-	e := event(audit.KindDelete, r)
-	e.Item, e.ItemID = it.Name, it.ID
-	if err := s.appendKeyed(e); err != nil {
-		s.discardLocked("delete", r)
-		return fail(err)
-	}
-	return Response{OK: true}
-}
-
-func (s *Server) opBackup(v *vault.Vault, r *policy.Requester, q *Request) Response {
-	out := q.Args["out"]
-	if out == "" {
-		return fail(ErrBadRequest)
-	}
-	// Save first: backup.Write refuses unsaved changes; the audit append
-	// comes after the write (it would dirty the vault again).
-	if err := v.Save(); err != nil {
-		return fail(err)
-	}
-	if err := backup.Write(v, out); err != nil {
-		return fail(err)
-	}
-	e := event(audit.KindBackup, r)
-	e.Item = out
-	if err := s.appendKeyed(e); err != nil {
-		return fail(err)
-	}
-	return Response{OK: true}
-}
-
 func (s *Server) opAuditVerify(v *vault.Vault, _ *policy.Requester, _ *Request) Response {
 	keys := v.LogKeys()
 	defer func() {
@@ -277,107 +174,4 @@ func (s *Server) opAuditVerify(v *vault.Vault, _ *policy.Requester, _ *Request) 
 		return fail(err)
 	}
 	return okData(rep)
-}
-
-// keyOp runs passwd / rotate-recovery / rekey: a presence confirmation
-// first (s.mu not held), then the change, Save, and the audit record. If a
-// step fails after the vault was changed in memory, the vault is locked
-// without saving (discardLocked) so the change cannot surface later.
-func (s *Server) keyOp(ctx context.Context, r policy.Requester, q *Request) Response {
-	s.mu.Lock()
-	if s.v == nil {
-		e := event(audit.KindDenied, &r)
-		e.Decision, e.Method = "locked", q.Op
-		s.appendLocked(e)
-		s.mu.Unlock()
-		return fail(ErrLocked)
-	}
-	epoch := s.epoch
-	s.touchLocked()
-	s.mu.Unlock()
-
-	reason := map[string]string{"passwd": "change vault passphrase", "rotate-recovery": "rotate recovery key", "rekey": "rekey vault"}[q.Op]
-	perr := s.Presence.Confirm(ctx, hw.Prompt{Item: "vault", Requester: displayExe(r), Reason: reason})
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.v == nil || s.epoch != epoch {
-		return fail(ErrLocked)
-	}
-	if perr != nil {
-		e := event(audit.KindDenied, &r)
-		e.Decision, e.Method = "denied", q.Op
-		_ = s.appendKeyed(e)
-		return fail(ErrDenied)
-	}
-	v := s.v
-	switch q.Op {
-	case "passwd":
-		if len(q.Secret) == 0 {
-			return fail(ErrBadRequest)
-		}
-		if err := v.ChangePassphrase(q.Secret); err != nil {
-			return fail(err) // nothing changed
-		}
-		if err := v.Save(); err != nil {
-			s.discardLocked(q.Op, &r)
-			return fail(err)
-		}
-		return s.doneAfterSave(event(audit.KindPasswd, &r))
-
-	case "rotate-recovery":
-		rk, err := v.RotateRecovery()
-		if err != nil {
-			return fail(err)
-		}
-		defer rk.Wipe()
-		if err := v.Save(); err != nil {
-			s.discardLocked(q.Op, &r)
-			return fail(err)
-		}
-		// The new key is in effect on disk now: return it even if the
-		// audit record fails (withholding it would lose the key).
-		resp := s.doneAfterSave(event(audit.KindRotateRecovery, &r))
-		resp.Secret = []byte(rk.String())
-		return resp
-
-	case "rekey":
-		// Order (Task 7): Rekey -> Save (keys [..,old,new], head unchanged)
-		// -> RotateKey(old,new) -> SetLogHead -> Save; no Append in between.
-		if err := v.Rekey(); err != nil {
-			return fail(err)
-		}
-		if err := v.Save(); err != nil {
-			s.discardLocked(q.Op, &r)
-			return fail(err)
-		}
-		oldK, newK := v.PrevLogKey(), v.LogKey()
-		seq, mac, err := s.log.RotateKey(oldK, newK)
-		secmem.Wipe(oldK)
-		secmem.Wipe(newK)
-		if err == nil {
-			err = v.SetLogHead(seq, mac)
-		}
-		if err == nil {
-			err = v.Save()
-		}
-		if err != nil {
-			// Disk holds a recoverable state (Seal completes the rotation
-			// at next unlock); in memory we must not append under the new
-			// key before the hand-off entry is anchored.
-			s.discardLocked(q.Op, &r)
-			return fail(err)
-		}
-		return s.doneAfterSave(event(audit.KindRekey, &r))
-	}
-	return fail(ErrBadRequest)
-}
-
-// doneAfterSave records e for a change already saved to disk. The change
-// stands either way, so an audit failure is reported in Data, not as Err.
-func (s *Server) doneAfterSave(e audit.Event) Response {
-	if err := s.appendKeyed(e); err != nil {
-		return okData(map[string]string{"audit_error": err.Error()})
-	}
-	return Response{OK: true}
 }

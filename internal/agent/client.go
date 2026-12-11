@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -129,9 +130,14 @@ func (c *Client) Delete(nameOrID string) error {
 	return err
 }
 
-// Backup makes the agent write a signed backup to out (a path on this machine).
+// Backup makes the agent write a signed backup to out (a path on this
+// machine; made absolute here, since the agent's working directory differs).
 func (c *Client) Backup(out string) error {
-	_, err := c.do("backup", map[string]string{"out": out}, nil, nil)
+	abs, err := filepath.Abs(out)
+	if err != nil {
+		return err
+	}
+	_, err = c.do("backup", map[string]string{"out": abs}, nil, nil)
 	return err
 }
 

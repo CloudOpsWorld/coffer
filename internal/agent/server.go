@@ -48,8 +48,11 @@ type Server struct {
 	gate *policy.Gate
 	idle *time.Timer
 
-	// mu serialises all vault and audit-log mutations. It is never held
-	// across a presence prompt or vault.Open's KDF.
+	// unlockMu serialises unlock attempts (held across vault.Open).
+	unlockMu sync.Mutex
+	// mu serialises all vault and audit-log mutations. It is not held across
+	// presence prompts or unlock's vault.Open; it IS held across passwd's
+	// ChangePassphrase (backend secret + KDF).
 	mu      sync.Mutex
 	v       *vault.Vault // nil while locked
 	vaultID []byte       // authenticated id of the unlocked vault

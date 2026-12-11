@@ -550,6 +550,7 @@ func TestUnknownExeNeverGraced(t *testing.T) {
 	if _, err := c.Put(PutArgs{Name: "deploy", Type: "ssh-key", Policy: "grace", GraceMinutes: 10}, []byte("k")); err != nil {
 		t.Fatal(err)
 	}
+	base := p.count() // the put itself was confirmed
 	ctx := context.Background()
 	use := func(r policy.Requester) {
 		t.Helper()
@@ -562,13 +563,13 @@ func TestUnknownExeNeverGraced(t *testing.T) {
 	unknown := policy.Requester{PID: 4242}
 	use(unknown)
 	use(unknown)
-	if n := p.count(); n != 2 {
+	if n := p.count() - base; n != 2 {
 		t.Fatalf("unknown exe: %d prompts, want 2 (no grace)", n)
 	}
 	known := policy.Requester{PID: 4243, Exe: "/usr/bin/ssh"}
 	use(known)
 	use(known)
-	if n := p.count(); n != 3 {
+	if n := p.count() - base; n != 3 {
 		t.Fatalf("known exe: %d prompts total, want 3 (second use graced)", n)
 	}
 	ev, _ := lastOfKind(e.events(t), audit.KindSSHSign)
@@ -578,3 +579,142 @@ func TestUnknownExeNeverGraced(t *testing.T) {
 }
 
 func secmemWipe(b []byte) { clear(b) }
+
+func TestConcurrentUnlocks(t *testing.T) {
+	e := newEnv(t, soft.NewPresence(true), 0)
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		c := e.client(t)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := c.Unlock(pass)
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent Unlock: %v", err)
+		}
+	}
+	if ev, ok := lastOfKind(e.events(t), audit.KindUnlockFailed); ok {
+		t.Fatalf("spurious unlock-failed: %+v", ev)
+	}
+	if _, err := e.client(t).AuditVerify(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBackupRelativePathRefused(t *testing.T) {
+	e := newEnv(t, soft.NewPresence(true), 0)
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := c.Call(Request{Op: "backup", Args: map[string]string{"out": "rel.cofferbak"}})
+	if err != nil || resp.OK || resp.Err != ErrBadRequest.Error() {
+		t.Fatalf("relative backup path: %+v %v", resp, err)
+	}
+}
+
+// switchPresence approves until deny is set.
+type switchPresence struct {
+	mu      sync.Mutex
+	deny    bool
+	prompts []hw.Prompt
+}
+
+func (p *switchPresence) Confirm(ctx context.Context, pr hw.Prompt) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.prompts = append(p.prompts, pr)
+	if p.deny {
+		return hw.ErrDenied
+	}
+	return nil
+}
+
+func (p *switchPresence) set(deny bool) { p.mu.Lock(); p.deny = deny; p.mu.Unlock() }
+
+func TestMutationsNeedPresence(t *testing.T) {
+	p := &switchPresence{}
+	e := newEnv(t, p, 0)
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Put(PutArgs{Name: "deploy", Type: "ssh-key"}, []byte("key-v1")); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := c.Show("deploy")
+	p.set(true)
+	// Policy downgrade and secret overwrite refused, item unchanged.
+	if _, err := c.Put(PutArgs{ID: before.ID, Policy: "grace", GraceMinutes: 60}, []byte("evil")); !errors.Is(err, ErrDenied) {
+		t.Fatalf("put with denied presence: %v", err)
+	}
+	if err := c.Delete("deploy"); !errors.Is(err, ErrDenied) {
+		t.Fatalf("delete with denied presence: %v", err)
+	}
+	if err := c.Backup(filepath.Join(e.dir, "x.cofferbak")); !errors.Is(err, ErrDenied) {
+		t.Fatalf("backup with denied presence: %v", err)
+	}
+	if err := c.Rekey(); !errors.Is(err, ErrDenied) {
+		t.Fatalf("rekey with denied presence: %v", err)
+	}
+	after, err := c.Show("deploy")
+	if err != nil || after.Version != before.Version || after.Policy != before.Policy {
+		t.Fatalf("item changed despite denial: %+v -> %+v (%v)", before, after, err)
+	}
+	p.set(false)
+	if s, err := c.Get("deploy"); err != nil || string(s) != "key-v1" {
+		t.Fatalf("secret after denied put: %q %v", s, err)
+	}
+	evs := e.events(t)
+	n := 0
+	for _, ev := range evs {
+		if ev.Kind == audit.KindDenied && ev.Keyed && ev.Decision == "denied" {
+			n++
+		}
+	}
+	if n != 4 {
+		t.Fatalf("%d keyed denied events, want 4", n)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, pr := range p.prompts {
+		if pr.Item == "" || pr.Reason == "" || pr.Requester == "" {
+			t.Fatalf("prompt without op/item/requester: %+v", pr)
+		}
+	}
+}
+
+func TestPutPolicyValidation(t *testing.T) {
+	p := &switchPresence{}
+	e := newEnv(t, p, 0)
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range []PutArgs{
+		{Name: "k1", Type: "ssh-key", Policy: "grace", GraceMinutes: 0},
+		{Name: "k2", Type: "ssh-key", Policy: "grace", GraceMinutes: 1441},
+		{Name: "k3", Type: "ssh-key", Policy: "grace", GraceMinutes: -5},
+		{Name: "k4", Type: "ssh-key", Policy: "always"},
+	} {
+		if _, err := c.Put(a, []byte("x")); !errors.Is(err, ErrBadRequest) {
+			t.Fatalf("Put %+v: %v, want ErrBadRequest", a, err)
+		}
+	}
+	p.mu.Lock()
+	n := len(p.prompts)
+	p.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("%d prompts for invalid requests, want 0", n)
+	}
+	if _, err := c.Put(PutArgs{Name: "ok", Type: "ssh-key", Policy: "grace", GraceMinutes: 1440}, []byte("x")); err != nil {
+		t.Fatalf("valid grace put: %v", err)
+	}
+}
