@@ -632,3 +632,16 @@ func TestPendingLocked(t *testing.T) {
 	}
 	req.Wipe()
 }
+
+// PendingStatus (run by every `coffer status`) creates no file when there is
+// no request (the data directory itself is store.Dir's, as before).
+func TestPendingStatusTouchesNothing(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "fresh")
+	t.Setenv("COFFER_HOME", home)
+	if _, _, err := PendingStatus(); !errors.Is(err, ErrNoRequest) {
+		t.Fatalf("PendingStatus: %v", err)
+	}
+	if ents, err := os.ReadDir(home); err == nil && len(ents) != 0 {
+		t.Errorf("files created: %v", ents)
+	}
+}

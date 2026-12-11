@@ -316,6 +316,14 @@ func loadLocked(dataPath, keyPath string) (*Request, error) {
 // fingerprint and expiry, or ErrNoRequest, or ErrExpired after removing an
 // expired request (for `coffer status`).
 func PendingStatus() (fingerprint string, expires time.Time, err error) {
+	// No request: create no lock file.
+	dataPath, _, err := pendingPaths()
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	if _, err := os.Lstat(dataPath); os.IsNotExist(err) {
+		return "", time.Time{}, ErrNoRequest
+	}
 	r, err := LoadRequest()
 	if err != nil {
 		return "", time.Time{}, err
