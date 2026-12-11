@@ -104,6 +104,16 @@ The hardware binding is only on the **device slot**. The vault file always carri
 
   The Recovery Key never leaves the safe.
 
+  **Transfer channel (user requirement, 2026-12-11): end-to-end encrypted, no HTTP, no network code.** *(Designer's call.)*
+  - `coffer` opens **no network connection** for a transfer: no HTTP, no TLS, no listening port, no relay or cloud service. The only things that cross between machines are two files the user carries (USB stick, AirDrop, an internal file share, …): the request code (`--code-file`) and the approved vault copy (`enroll-approve --out`).
+  - Security does not rely on the carrier, because both files are protected end to end:
+    - **The request code** holds only the ephemeral X-Wing *public* key. Reading it gives an attacker nothing.
+    - **The vault copy** holds the VDK only inside the transfer slot. There it is encapsulated with hybrid post-quantum X-Wing (ML-KEM-768 + X25519) to a private key that never leaves the new machine; its seed is sealed on disk and expires after 15 minutes.
+    - **The items** stay AES-256-GCM under the VDK.
+    - An attacker who reads either file in transit learns nothing. To break it they would need to break **both** ML-KEM-768 and X25519, so harvest-now-decrypt-later does not help.
+  - Tampering in transit is detected. The new machine shows the vault fingerprint, which is authenticated by the vault's own keys, and refuses unless the user confirms it matches the old machine's screen. The old machine shows the request fingerprint in its biometric prompt. So a substituted code or a substituted vault is refused.
+  - **Scope:** this is one person moving their own vault between their own machines. Sharing credentials *between different users* (colleagues) is the later team phase (§5 team/admin slots). It will use the same mechanism, encapsulating to the colleague's enrolled public key with a fingerprint check, and also adds no network channel to the local tool.
+
 ## 6. Components
 
 One static binary, `coffer`, with subcommands. The long-running part is `coffer agent`.
