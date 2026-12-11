@@ -16,7 +16,6 @@ import (
 	"coffer/internal/agent"
 	"coffer/internal/backup"
 	"coffer/internal/crypto/recovery"
-	"coffer/internal/ipc"
 	"coffer/internal/secmem"
 	"coffer/internal/store"
 )
@@ -113,6 +112,11 @@ func cmdStatus(e *Env, args []string) error {
 	}
 	fmt.Fprintf(e.Stdout, "agent:  running (pid %d), idle re-lock after %s\n", st.PID, st.IdleTimeout)
 	fmt.Fprintf(e.Stdout, "vault:  %s\n", st.Vault)
+	if st.SSH {
+		fmt.Fprintf(e.Stdout, "ssh:    %s\n", st.SSHEndpoint)
+	} else {
+		fmt.Fprintf(e.Stdout, "ssh:    off (%s; see agent.log)\n", clean(st.SSHOff))
+	}
 	if !st.Unlocked {
 		fmt.Fprintln(e.Stdout, "state:  locked")
 		return nil
@@ -267,7 +271,7 @@ func cmdAudit(e *Env, args []string) error {
 		defer c.Close()
 		rep, err := c.AuditVerify()
 		if err != nil {
-			if strings.Contains(err.Error(), "log tampered") {
+			if errors.Is(err, agent.ErrAuditTampered) {
 				return fmt.Errorf("AUDIT LOG TAMPERED - %v. Entries were altered, removed or reordered after they were written; "+
 					"keep the file for investigation (the next unlock quarantines it)", err)
 			}
@@ -295,16 +299,13 @@ func cmdAgent(e *Env, args []string) error {
 		if err := noArgs(e, "agent stop", args[1:]); err != nil {
 			return err
 		}
-		c, err := e.Running()
+		stopped, err := stopAgent(e)
 		if err != nil {
-			fmt.Fprintln(e.Stderr, "no agent running")
-			return nil
-		}
-		defer c.Close()
-		if err := c.Shutdown(); err != nil {
 			return err
 		}
-		fmt.Fprintln(e.Stderr, "agent stopped")
+		if !stopped {
+			fmt.Fprintln(e.Stderr, "no agent running")
+		}
 		return nil
 	}
 	fs := flags(e, "agent")
@@ -325,20 +326,24 @@ func cmdAgent(e *Env, args []string) error {
 	defer stop()
 	sock, _ := store.SocketPath()
 	fmt.Fprintf(e.Stderr, "coffer agent (pid %d) on %s\n", os.Getpid(), sock)
-	err = serveAgent(ctx, e, dir, *noSSH)
-	if err != nil && !*noSSH && isSSHEndpointErr(err) {
+	reason := ""
+	if *noSSH {
+		reason = "disabled (--no-ssh)"
+	}
+	err = serveAgent(ctx, e, dir, *noSSH, reason)
+	if err != nil && !*noSSH && errors.Is(err, agent.ErrSSHEndpointInUse) {
 		if !*spawned {
-			return fmt.Errorf("%w\nhint: or run `coffer agent --no-ssh` to run without the SSH agent", err)
+			return fmt.Errorf("%w; hint: or run `coffer agent --no-ssh` to run without the SSH agent", err)
 		}
 		// Auto-started: a dead agent would break every command; keep the
-		// vault usable and say why SSH is off (agent.log).
+		// vault usable and say why SSH is off (agent.log, coffer status).
 		fmt.Fprintf(e.Stderr, "WARNING: %v\nWARNING: running WITHOUT the SSH agent\n", err)
-		err = serveAgent(ctx, e, dir, true)
+		err = serveAgent(ctx, e, dir, true, "SSH endpoint held by another process")
 	}
 	return err
 }
 
-func serveAgent(ctx context.Context, e *Env, dir string, noSSH bool) error {
+func serveAgent(ctx context.Context, e *Env, dir string, noSSH bool, noSSHReason string) error {
 	be, pr, ctr := e.Backends(dir)
 	if !noSSH {
 		if ssh, err := store.SSHSocketPath(); err == nil {
@@ -349,15 +354,8 @@ func serveAgent(ctx context.Context, e *Env, dir string, noSSH bool) error {
 			}
 		}
 	}
-	srv := &agent.Server{Backend: be, Presence: pr, Counter: ctr, NoSSH: noSSH}
+	srv := &agent.Server{Backend: be, Presence: pr, Counter: ctr, NoSSH: noSSH, NoSSHReason: noSSHReason}
 	return srv.Serve(ctx)
-}
-
-// isSSHEndpointErr reports whether Serve failed because the SSH agent
-// endpoint is taken (agent.Server.listenSSH wraps ipc.ErrInUse with an
-// "SSH agent" message; the control socket's ErrInUse is returned bare).
-func isSSHEndpointErr(err error) bool {
-	return errors.Is(err, ipc.ErrInUse) && strings.Contains(err.Error(), "SSH agent")
 }
 
 // emptySHA256 is SHA-256 of no bytes: the quarantined "log" of a vault

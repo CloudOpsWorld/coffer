@@ -64,6 +64,7 @@ type Server struct {
 	SSHSocket         string
 	SSHListener       net.Listener
 	NoSSH             bool          // no SSH agent, even with the production defaults
+	NoSSHReason       string        // why SSH is off, reported by status (e.g. "disabled (--no-ssh)")
 	SSHMaxConns       int           // concurrent SSH agent connections; default DefaultSSHMaxConns
 	SSHRequestTimeout time.Duration // max time per SSH request incl. its prompt; default DefaultSSHRequestTimeout
 
@@ -88,7 +89,9 @@ type Server struct {
 
 	refusals map[refusalKey]*refusal // rate limiter for unkeyed SSH refusal events (s.mu)
 
-	stop context.CancelFunc // ends Serve (shutdown op); set before the first Accept
+	stop        context.CancelFunc // ends Serve (shutdown op); set before the first Accept
+	sshEndpoint string             // address of the SSH agent listener; "" when SSH is off
+	stopping    bool               // shutdown requested: the audit log stays closed (s.mu)
 }
 
 // Serve runs the agent until ctx is done, then locks the vault (keyed lock
@@ -110,6 +113,9 @@ func (s *Server) Serve(ctx context.Context) error {
 	if err != nil {
 		l.Close()
 		return err
+	}
+	if sshL != nil {
+		s.sshEndpoint = sshL.Addr().String()
 	}
 	s.gate = policy.New(s.Presence, time.Now)
 	s.conns = map[net.Conn]bool{}
@@ -275,6 +281,10 @@ func (s *Server) appendKeyed(e audit.Event) error {
 // cannot be opened it is left alone (quarantine needs the key: unlock does
 // it) and the event is dropped.
 func (s *Server) appendLocked(e audit.Event) {
+	if s.stopping {
+		auditDropped(e, errors.New("agent shutting down"))
+		return
+	}
 	if s.log == nil {
 		b, err := os.ReadFile(s.Vault)
 		if err != nil {

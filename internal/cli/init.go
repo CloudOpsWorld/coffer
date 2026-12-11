@@ -55,9 +55,11 @@ func cmdInit(e *Env, args []string) error {
 		fmt.Fprintln(e.Stderr, "WARNING: no hardware key protects this vault: it is protected by the passphrase alone.")
 	}
 	if err := confirmLastGroup(e, display); err != nil {
-		v.Close()
-		os.Remove(vp)
-		return fmt.Errorf("%w; the new vault was discarded: run `coffer init` again", err)
+		if derr := v.Discard(); derr != nil {
+			return fmt.Errorf("%w, and discarding the new vault failed: %v. Delete %s (and %s) by hand, "+
+				"then run `coffer init` again", err, derr, vp, vp+".lock")
+		}
+		return fmt.Errorf("%w; the new vault and its device key were discarded: run `coffer init` again", err)
 	}
 	fmt.Fprintln(e.Stdout, "Recovery key confirmed. Run `coffer unlock` to start using the vault.")
 	return nil

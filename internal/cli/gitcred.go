@@ -63,13 +63,17 @@ func cmdGitCredential(e *Env, args []string) error {
 		if user == "" {
 			user = req["username"]
 		}
+		if strings.ContainsAny(user, "\n\x00") {
+			return fmt.Errorf("item %q cannot be used by git: its username contains a newline or NUL", clean(m.Name))
+		}
 		secret, err := c.Get(m.ID)
 		if err != nil {
 			return err
 		}
 		defer secmem.Wipe(secret)
-		if strings.ContainsAny(user, "\n\x00") || bytes.ContainsAny(secret, "\n\x00") {
-			return fmt.Errorf("item %q cannot be used by git: its username or secret contains a newline or NUL", clean(m.Name))
+		if bytes.ContainsAny(secret, "\n\x00") {
+			return fmt.Errorf("item %q: its secret was revealed (and audited) but NOT passed to git: "+
+				"it contains a newline or NUL, which the git credential protocol cannot carry", clean(m.Name))
 		}
 		out := make([]byte, 0, len(user)+len(secret)+32)
 		defer func() { secmem.Wipe(out) }()
@@ -102,8 +106,10 @@ func readCredentialRequest(r io.Reader) (map[string]string, error) {
 }
 
 // credentialMatch reports whether item m answers request req: a token or
-// password item whose url host[:port] equals req's host (case-insensitive),
-// whose url scheme (if any) equals req's protocol (if any), and whose
+// password item whose url host[:port] equals req's host exactly
+// (case-insensitive; no suffix/prefix matching, ports must agree), whose url
+// scheme equals req's protocol (a scheme-less url means https, so a secret
+// is never sent over plain http unless the item says http), and whose
 // username equals req's username (if git sent one).
 func credentialMatch(m agent.ItemMeta, req map[string]string) bool {
 	if m.Type != string(vault.TypeToken) && m.Type != string(vault.TypePassword) {
@@ -113,7 +119,10 @@ func credentialMatch(m agent.ItemMeta, req map[string]string) bool {
 	if host == "" || !strings.EqualFold(host, req["host"]) {
 		return false
 	}
-	if scheme != "" && req["protocol"] != "" && !strings.EqualFold(scheme, req["protocol"]) {
+	if scheme == "" {
+		scheme = "https"
+	}
+	if !strings.EqualFold(scheme, req["protocol"]) {
 		return false
 	}
 	if u := req["username"]; u != "" && u != m.Fields["username"] {

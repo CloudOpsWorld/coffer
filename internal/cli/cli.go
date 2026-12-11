@@ -156,7 +156,7 @@ func report(e *Env, cmd string, err error) int {
 	case errors.Is(err, flag.ErrHelp):
 		return ExitUsage // the FlagSet already printed its usage
 	case errors.As(err, &ue):
-		fmt.Fprintf(e.Stderr, "coffer %s: %s\n", cmd, ue.msg)
+		fmt.Fprintf(e.Stderr, "coffer %s: %s\n", cmd, clean(ue.msg))
 		return ExitUsage
 	case errors.As(err, &xe):
 		return xe.code
@@ -170,7 +170,7 @@ func report(e *Env, cmd string, err error) int {
 		fmt.Fprintf(e.Stderr, "coffer %s: no such item\n", cmd)
 		return ExitError
 	}
-	fmt.Fprintf(e.Stderr, "coffer %s: %v\n", cmd, err)
+	fmt.Fprintf(e.Stderr, "coffer %s: %s\n", cmd, clean(err.Error()))
 	return ExitError
 }
 

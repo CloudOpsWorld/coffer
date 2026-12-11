@@ -104,30 +104,6 @@ func backupErr(err error) error {
 	return err
 }
 
-// stopAgent shuts down a running agent (it locks first) and waits until it
-// is gone: its open vault and audit log would go stale under a restore.
-func stopAgent(e *Env) error {
-	c, err := e.Running()
-	if err != nil {
-		return nil // none running
-	}
-	err = c.Shutdown()
-	c.Close()
-	if err != nil {
-		return fmt.Errorf("cannot stop the running agent: %w", err)
-	}
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
-		c, err := e.Running()
-		if err != nil {
-			fmt.Fprintln(e.Stderr, "stopped the running agent")
-			return nil
-		}
-		c.Close()
-		time.Sleep(50 * time.Millisecond)
-	}
-	return errors.New("the running agent did not stop; stop it before restoring")
-}
-
 // cmdRestore restores the configured vault from a backup, in-process
 // (backup.Restore holds store.Lock on the vault path), after stopping any
 // running agent.
@@ -160,7 +136,7 @@ func cmdRestore(e *Env, args []string) error {
 	if _, err := backup.Verify(pos[0], nil); err != nil {
 		return backupErr(err)
 	}
-	if err := stopAgent(e); err != nil {
+	if _, err := stopAgent(e); err != nil {
 		return err
 	}
 	rk, err := readRecoveryKey(e)
@@ -193,9 +169,7 @@ func cmdRestore(e *Env, args []string) error {
 	fmt.Fprintf(e.Stdout, "Vault restored to %s from %s\n", vp, pos[0])
 	fmt.Fprintf(e.Stdout, "  backup generation %d, restored as generation %d (%d items)\n", m.Generation, v.Generation(), m.ItemCount)
 	fmt.Fprintf(e.Stdout, "  signing key fingerprint: %s\n", m.Fingerprint)
-	if aerr != nil {
-		fmt.Fprintf(e.Stderr, "WARNING: the restore was not recorded in the audit log: %v\n", aerr)
-	} else if q != "" {
+	if aerr == nil && q != "" {
 		fmt.Fprintf(e.Stdout, "  audit log: started anew from the restored vault's anchor (the previous local log, if any, "+
 			"is kept as %s; entries written after the backup stay in the original machine's log)\n", filepath.Base(q))
 	}
@@ -206,6 +180,9 @@ func cmdRestore(e *Env, args []string) error {
 	fmt.Fprintln(e.Stdout, "    coffer unlock && coffer rotate-recovery")
 	fmt.Fprintln(e.Stdout)
 	fmt.Fprintln(e.Stdout, "then make a fresh backup (`coffer backup --out F`).")
+	if aerr != nil {
+		return fmt.Errorf("restore completed but was NOT recorded in the audit log: %w", aerr)
+	}
 	return nil
 }
 

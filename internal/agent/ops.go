@@ -28,9 +28,7 @@ func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Res
 		s.mu.Unlock()
 		return Response{OK: true}
 	case "shutdown": // lock, then end Serve once this answer is written (serveConn)
-		s.mu.Lock()
-		s.lockLocked("shutdown", &r)
-		s.mu.Unlock()
+		s.opShutdown(r)
 		return Response{OK: true}
 	case "get":
 		it, secret, err := s.Use(ctx, q.Args["name"], r, audit.KindReveal)
@@ -68,6 +66,8 @@ func fail(err error) Response {
 		err = ErrExists
 	case errors.Is(err, vault.ErrWrongPassphrase):
 		err = ErrWrongPassphrase
+	case errors.Is(err, audit.ErrTampered):
+		return Response{Err: ErrAuditTampered.Error() + ": " + err.Error()}
 	}
 	return Response{Err: err.Error()}
 }
@@ -88,7 +88,39 @@ func (s *Server) opStatus() Response {
 		st.Weak = s.v.Weak()
 		st.Items = len(s.v.Items())
 	}
+	st.SSH, st.SSHEndpoint = s.sshEndpoint != "", s.sshEndpoint
+	if !st.SSH {
+		switch {
+		case s.NoSSHReason != "":
+			st.SSHOff = s.NoSSHReason
+		case s.NoSSH:
+			st.SSHOff = "disabled (--no-ssh)"
+		default:
+			st.SSHOff = "not configured"
+		}
+	}
 	return okData(st)
+}
+
+// opShutdown locks (keyed lock event) or, if already locked, records an
+// unkeyed shutdown event, then closes the audit log for good, so nothing
+// (e.g. a restore renaming the log aside) finds it open once the agent has
+// answered. Serve ends after the answer is written (serveConn).
+func (s *Server) opShutdown(r policy.Requester) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.v != nil {
+		s.lockLocked("shutdown", &r)
+	} else if _, err := os.Stat(s.Vault); err == nil {
+		e := event(audit.KindLock, &r)
+		e.Method = "shutdown (vault already locked)"
+		s.appendLocked(e)
+	}
+	s.stopping = true
+	if s.log != nil {
+		s.log.Close()
+		s.log = nil
+	}
 }
 
 // opUnlock holds unlockMu (not s.mu) across Open, so concurrent unlocks run
@@ -104,6 +136,10 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 	if s.v != nil {
 		s.mu.Unlock()
 		return okData(UnlockInfo{AlreadyUnlocked: true})
+	}
+	if s.stopping {
+		s.mu.Unlock()
+		return fail(ErrLocked) // shutting down
 	}
 	s.mu.Unlock()
 	v, err := vault.Open(s.Vault, pass, s.Backend, s.Counter) // KDF: s.mu not held
@@ -185,12 +221,18 @@ func (s *Server) opAuditVerify(v *vault.Vault, _ *policy.Requester, _ *Request) 
 	return okData(rep)
 }
 
-// maxAuditShow bounds the entries one audit-show returns.
-const maxAuditShow = 10000
+// maxAuditShow bounds the entries one audit-show returns, and
+// maxAuditShowBytes the log tail it reads, so the answer stays well under
+// the protocol's maxLine.
+const (
+	maxAuditShow      = 1000
+	maxAuditShowBytes = maxLine / 2
+)
 
 // opAuditShow returns the newest entries of the audit log (Args "last", default
-// 20, at most maxAuditShow), oldest first. Read-only: it parses the file
-// without verifying it (audit-verify does that); events hold no secrets.
+// 20, at most maxAuditShow), oldest first. Read-only: it reads only the tail
+// of the file and parses it without verifying it (audit-verify does that);
+// events hold no secrets.
 func (s *Server) opAuditShow(_ *vault.Vault, _ *policy.Requester, q *Request) Response {
 	n := 20
 	if a := q.Args["last"]; a != "" {
@@ -200,16 +242,9 @@ func (s *Server) opAuditShow(_ *vault.Vault, _ *policy.Requester, q *Request) Re
 		}
 		n = min(v, maxAuditShow)
 	}
-	b, err := os.ReadFile(s.Log)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	lines, err := tailLines(s.Log, n, maxAuditShowBytes)
+	if err != nil {
 		return fail(err)
-	}
-	var lines [][]byte
-	if t := bytes.TrimRight(b, "\n"); len(t) > 0 {
-		lines = bytes.Split(t, []byte("\n"))
-	}
-	if len(lines) > n {
-		lines = lines[len(lines)-n:]
 	}
 	out := make([]audit.Event, 0, len(lines))
 	for _, l := range lines {
@@ -220,4 +255,47 @@ func (s *Server) opAuditShow(_ *vault.Vault, _ *policy.Requester, q *Request) Re
 		out = append(out, e)
 	}
 	return okData(out)
+}
+
+// tailLines returns the last n complete lines of the file at path (without
+// their newlines), reading backwards in chunks and at most maxBytes. A
+// missing file has no lines. If the limit cuts a line, that partial line is
+// dropped.
+func tailLines(path string, n, maxBytes int) ([][]byte, error) {
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	const chunk = 32 << 10
+	end := fi.Size()
+	var buf []byte
+	for end > 0 && bytes.Count(buf, []byte{'\n'}) <= n && len(buf) < maxBytes {
+		start := max(end-chunk, 0)
+		c := make([]byte, end-start)
+		if _, err := f.ReadAt(c, start); err != nil {
+			return nil, err
+		}
+		buf = append(c, buf...)
+		end = start
+	}
+	buf = bytes.TrimRight(buf, "\n")
+	if len(buf) == 0 {
+		return nil, nil
+	}
+	lines := bytes.Split(buf, []byte{'\n'})
+	if end > 0 {
+		lines = lines[1:] // first line may be partial
+	}
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return lines, nil
 }

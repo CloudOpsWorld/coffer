@@ -937,6 +937,42 @@ func (v *Vault) Weak() bool {
 	return ds == nil || ds.Strength == strengthNone
 }
 
+// Discard throws away a vault that was just created and never used (e.g.
+// the user did not confirm the recovery key): it closes v, then under
+// store.Lock removes the file and deletes the device key (be.Delete on the
+// device slot's handle). Errors from both steps are returned; the caller
+// should tell the user what to remove by hand.
+func (v *Vault) Discard() error {
+	v.mu.Lock()
+	if v.closed {
+		v.mu.Unlock()
+		return ErrClosed
+	}
+	path, be := v.path, v.be
+	var handle []byte
+	if ds := v.hdr.deviceSlot(); ds != nil {
+		handle = bytes.Clone(ds.Handle)
+	}
+	v.mu.Unlock()
+	v.Close()
+
+	unlock, err := store.Lock(path)
+	if err != nil {
+		return fmt.Errorf("vault: %w", err)
+	}
+	defer unlock()
+	var errs []error
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		errs = append(errs, fmt.Errorf("vault: remove %s: %w", path, err))
+	}
+	if be != nil && len(handle) > 0 {
+		if err := be.Delete(handle); err != nil {
+			errs = append(errs, fmt.Errorf("vault: delete device key (%s): %w", be.Name(), err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // Close wipes all key material. The Vault is unusable afterwards.
 func (v *Vault) Close() {
 	v.mu.Lock()

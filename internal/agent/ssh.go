@@ -42,12 +42,12 @@ func (s *Server) listenSSH() (net.Listener, error) {
 	l, err := ipc.Listen(s.SSHSocket)
 	if errors.Is(err, ipc.ErrInUse) {
 		if runtime.GOOS == "windows" {
-			return nil, fmt.Errorf("agent: SSH agent pipe %s is held by another process, usually the Windows "+
+			return nil, fmt.Errorf("%w: SSH agent pipe %s is held by another process, usually the Windows "+
 				"OpenSSH ssh-agent service (\"OpenSSH Authentication Agent\"), or another signed-in user's agent "+
 				"(fast user switching); to let coffer serve SSH keys, stop it, e.g. for the service in an elevated "+
-				"PowerShell: Stop-Service ssh-agent; Set-Service ssh-agent -StartupType Disabled (%w)", s.SSHSocket, err)
+				"PowerShell: Stop-Service ssh-agent; Set-Service ssh-agent -StartupType Disabled (%w)", ErrSSHEndpointInUse, s.SSHSocket, err)
 		}
-		return nil, fmt.Errorf("agent: SSH agent socket %s is in use by another agent: %w", s.SSHSocket, err)
+		return nil, fmt.Errorf("%w: SSH agent socket %s is in use by another agent (%w)", ErrSSHEndpointInUse, s.SSHSocket, err)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("agent: SSH agent endpoint: %w", err)

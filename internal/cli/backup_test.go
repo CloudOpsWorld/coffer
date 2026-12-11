@@ -118,3 +118,34 @@ func TestAuditVerifyTampered(t *testing.T) {
 		t.Errorf("tampered log: exit %d, stderr %q", code, h.errb.String())
 	}
 }
+
+// TestRestoreAuditFailureIsAnError: a restore that cannot be audited still
+// completes and prints the summary and rotation prompt, but exits 1.
+func TestRestoreAuditFailureIsAnError(t *testing.T) {
+	h := newHarness(t)
+	h.initUnlocked()
+	rk := recoveryRE.FindString(h.firstInitOutput())
+	h.addToken("gh", "tok-123")
+	out := filepath.Join(t.TempDir(), "b.cofferbak")
+	h.mustRun("backup", "--out", out)
+
+	h2 := newHarness(t)
+	lp, _ := store.LogPath()
+	if err := os.Mkdir(lp, 0o700); err != nil { // the log cannot be opened
+		t.Fatal(err)
+	}
+	h2.secrets = []string{rk, testPass, testPass}
+	if code := h2.run("restore", out); code != 1 {
+		t.Fatalf("restore with unwritable audit log: exit %d", code)
+	}
+	if !strings.Contains(h2.errb.String(), "restore completed but was NOT recorded in the audit log") {
+		t.Errorf("stderr: %q", h2.errb.String())
+	}
+	if o := h2.out.String(); !strings.Contains(o, "Vault restored") || !strings.Contains(o, "rotate-recovery") {
+		t.Errorf("summary / rotation prompt missing:\n%s", o)
+	}
+	vp, _ := store.VaultPath()
+	if _, err := os.Stat(vp); err != nil {
+		t.Errorf("restored vault missing: %v", err)
+	}
+}

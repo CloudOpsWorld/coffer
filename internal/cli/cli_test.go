@@ -68,7 +68,9 @@ type harness struct {
 	secrets   []string // queued answers for ReadSecret
 	stdoutTTY bool
 	clip      *fakeClipboard
-	initOut   string // output of init (holds the recovery key)
+	initOut   string              // output of init (holds the recovery key)
+	confirm   *string             // if set, ReadLine answers this instead of the key's last group
+	serverOpt func(*agent.Server) // applied to every agent started
 }
 
 func testEndpoint(dir string) string {
@@ -99,6 +101,9 @@ func (h *harness) startAgent() {
 	vp, _ := store.VaultPath()
 	srv := &agent.Server{Vault: vp, Socket: h.sock, Listener: l, Backend: h.be, Presence: h.presence,
 		Counter: soft.NewCounter(h.home)}
+	if h.serverOpt != nil {
+		h.serverOpt(srv)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ctx) }()
@@ -128,6 +133,9 @@ func (h *harness) env() *Env {
 		},
 		ReadLine: func(prompt string) (string, error) {
 			// Confirmation of the recovery key: echo back its last group.
+			if h.confirm != nil {
+				return *h.confirm, nil
+			}
 			h.mu.Lock()
 			all := h.out.String() + h.errb.String()
 			h.mu.Unlock()

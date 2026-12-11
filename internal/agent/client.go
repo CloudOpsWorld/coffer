@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -70,6 +71,9 @@ func remoteErr(msg string) error {
 	for _, e := range codes {
 		if msg == e.Error() {
 			return e
+		}
+		if detail, ok := strings.CutPrefix(msg, e.Error()+": "); ok {
+			return fmt.Errorf("%w: %s", e, detail)
 		}
 	}
 	return errors.New("agent: " + msg)

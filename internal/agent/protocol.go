@@ -67,9 +67,19 @@ var (
 	ErrNotImplemented  = errors.New("not implemented")
 	ErrBadRequest      = errors.New("bad request")
 	ErrConflict        = errors.New("item changed during confirmation; retry")
+	// ErrAuditTampered: the audit log failed verification. On the wire it
+	// is followed by ": <detail>" (seq and reason; never secret).
+	ErrAuditTampered = errors.New("audit log tampered")
 )
 
-var codes = []error{ErrLocked, ErrDenied, ErrNotFound, ErrExists, ErrWrongPassphrase, ErrNotImplemented, ErrBadRequest, ErrConflict}
+// ErrSSHEndpointInUse is returned by Serve when the SSH agent endpoint is
+// held by another process (not a wire code).
+var ErrSSHEndpointInUse = errors.New("agent: SSH agent endpoint in use")
+
+// codes are the fixed Response.Err values. A code may be followed by
+// ": <detail>"; Client methods return an error matching the code
+// (errors.Is) that carries the detail.
+var codes = []error{ErrLocked, ErrDenied, ErrNotFound, ErrExists, ErrWrongPassphrase, ErrNotImplemented, ErrBadRequest, ErrConflict, ErrAuditTampered}
 
 // Status describes the agent.
 type Status struct {
@@ -79,6 +89,9 @@ type Status struct {
 	Items       int    `json:"items,omitempty"`
 	IdleTimeout string `json:"idle_timeout"`
 	PID         int    `json:"pid"`
+	SSH         bool   `json:"ssh"`                    // the SSH agent endpoint is being served
+	SSHEndpoint string `json:"ssh_endpoint,omitempty"` // its address (SSH_AUTH_SOCK value / pipe)
+	SSHOff      string `json:"ssh_off,omitempty"`      // why SSH is off, if it is
 }
 
 // UnlockInfo is the Data of a successful unlock.

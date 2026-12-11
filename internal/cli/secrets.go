@@ -24,6 +24,9 @@ func cmdGet(e *Env, args []string) error {
 		return usagef("usage: coffer get <name> [--field f] [--reveal]")
 	}
 	tty := e.StdoutTTY()
+	if tty && *field == "" && !*reveal {
+		return errors.New("refusing to print a secret to a terminal: pipe or redirect the output, use `coffer copy`, or add --reveal")
+	}
 	c, err := connect(e)
 	if err != nil {
 		return err
@@ -44,9 +47,6 @@ func cmdGet(e *Env, args []string) error {
 			fmt.Fprint(e.Stdout, v)
 		}
 		return nil
-	}
-	if tty && !*reveal {
-		return errors.New("refusing to print a secret to a terminal: pipe or redirect the output, use `coffer copy`, or add --reveal")
 	}
 	secret, err := c.Get(pos[0])
 	if err != nil {
