@@ -17,6 +17,7 @@ func (h *harness) use() { h.t.Setenv("COFFER_HOME", h.home) }
 var (
 	enrollCodeRE = regexp.MustCompile(`\b[A-Z2-7]{1000}[A-Z2-7]+\b`)
 	enrollFPRE   = regexp.MustCompile(`Fingerprint: ([A-Z2-7]{8})\b`)
+	vaultFPRE    = regexp.MustCompile(`Vault fingerprint: ([0-9a-f]{16})\b`)
 )
 
 const newMachinePass = "new machine passphrase"
@@ -68,16 +69,36 @@ func TestEnrollTwoMachines(t *testing.T) {
 	if strings.Contains(appOut+a.errb.String(), "tok-123") {
 		t.Error("secret in enroll-approve output")
 	}
+	vm := vaultFPRE.FindStringSubmatch(appOut)
+	if vm == nil {
+		t.Fatalf("enroll-approve shows no vault fingerprint:\n%s", appOut)
+	}
+	vaultFP := vm[1]
 	a.mustRun("audit", "verify")
 	a.mustRun("audit", "show", "--last", "5")
 	if !strings.Contains(a.out.String(), "enroll-approve") || !strings.Contains(a.out.String(), fp) {
 		t.Errorf("old machine audit lacks enroll-approve:\n%s", a.out.String())
 	}
 
-	// New machine: complete from the copied file.
+	// New machine: a wrong vault fingerprint aborts before any prompt/write.
 	b.use()
+	wrong := "0123456789abcdef"
+	b.confirm = &wrong
 	b.secrets = []string{newMachinePass, newMachinePass}
+	if c := b.run("enroll-complete", out); c != ExitError || !strings.Contains(b.errb.String(), "fingerprint mismatch") {
+		t.Errorf("wrong vault fingerprint: exit %d, %s", c, b.errb.String())
+	}
+	if len(b.secrets) != 2 {
+		t.Error("passphrase asked despite fingerprint mismatch")
+	}
+	if _, err := os.Stat(filepath.Join(b.home, "vault.coffer")); !os.IsNotExist(err) {
+		t.Error("vault written despite fingerprint mismatch")
+	}
+	// Complete from the copied file, typing the fingerprint A showed.
+	typed := strings.ToUpper(vaultFP[:8]) + " " + vaultFP[8:]
+	b.confirm = &typed
 	b.mustRun("enroll-complete", out)
+	b.confirm = nil
 	compOut := b.out.String() + b.errb.String()
 	if !strings.Contains(b.errb.String(), "stopped the running agent") {
 		t.Errorf("enroll-complete did not stop the running agent: %s", b.errb.String())

@@ -415,7 +415,7 @@ func (s *Server) opEnrollApprove(v *vault.Vault, r *policy.Requester, q *Request
 		s.discardLocked(q.Op, r)
 		return fail(err)
 	}
-	info := EnrollInfo{Fingerprint: fp, Vault: v.Path(), Expires: at.Add(transfer.Lifetime).UTC().Truncate(time.Second)}
+	info := EnrollInfo{Fingerprint: fp, VaultFP: transfer.VaultFingerprint(v.BackupSigningPublic()), Vault: v.Path(), Expires: at.Add(transfer.Lifetime).UTC().Truncate(time.Second)}
 	if out := q.Args["out"]; out != "" {
 		b, err := os.ReadFile(info.Vault)
 		if err == nil {

@@ -72,6 +72,9 @@ func TestEnrollApprove(t *testing.T) {
 	if info.Fingerprint != req.Fingerprint() {
 		t.Errorf("fingerprint %q, want %q", info.Fingerprint, req.Fingerprint())
 	}
+	if len(info.VaultFP) != 16 {
+		t.Errorf("vault fingerprint %q", info.VaultFP)
+	}
 	if info.Vault != e.vaultPath || info.Out != out {
 		t.Errorf("info = %+v", info)
 	}

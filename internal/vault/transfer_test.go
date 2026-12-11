@@ -195,3 +195,46 @@ func (lenientThenFailing) Advance(_ []byte, to uint64) error {
 	}
 	return errors.New("counter store unavailable")
 }
+
+// A vault whose RECOVERY slot is wrapped to the transfer key opens with
+// OpenWithKEM but never with OpenWithTransferKey.
+func TestOpenWithTransferKeyIgnoresRecoverySlot(t *testing.T) {
+	e := newEnv(t, soft.NewNone())
+	v, _ := e.create(t)
+	tk := transferKey(t)
+	pub := tk.KEM().Public()
+	rs, err := newKEMSlot(slotRecovery, v.hdr.VaultID, pub, v.vdk, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range v.hdr.Slots {
+		if v.hdr.Slots[i].Type == slotRecovery {
+			v.hdr.Slots[i] = rs
+		}
+	}
+	v.hdr.RecoveryPub = pub
+	v.dirty = true
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	w, err := OpenWithKEM(e.path, tk.KEM(), e.ctr)
+	if err != nil {
+		t.Fatalf("OpenWithKEM via recovery slot: %v", err)
+	}
+	w.Close()
+	if _, err := OpenWithTransferKey(e.path, tk.KEM(), e.ctr); !errors.Is(err, ErrNoSlot) {
+		t.Fatalf("OpenWithTransferKey via recovery slot: %v", err)
+	}
+	// With a real transfer slot it opens.
+	if err := v.AddTransferSlot(pub, time.Now().Add(15*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	x, err := OpenWithTransferKey(e.path, tk.KEM(), e.ctr)
+	if err != nil {
+		t.Fatalf("OpenWithTransferKey via transfer slot: %v", err)
+	}
+	x.Close()
+}

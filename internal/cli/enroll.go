@@ -44,7 +44,7 @@ func cmdEnrollRequest(e *Env, args []string) error {
 	fmt.Fprintln(w, "On the OLD machine (vault unlocked), run:")
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "    coffer enroll-approve %s --out FILE\n\n", req.Encode())
-	fmt.Fprintln(w, "check that it shows the same fingerprint, copy FILE here, then run:")
+	fmt.Fprintln(w, "check that it shows the same fingerprint, note the VAULT fingerprint it prints, copy FILE here, then run:")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "    coffer enroll-complete FILE")
 	return nil
@@ -81,6 +81,9 @@ func cmdEnrollApprove(e *Env, args []string) error {
 	fmt.Fprintf(w, "Approved new device with fingerprint %s.\n", clean(info.Fingerprint))
 	fmt.Fprintln(w, "Check that it matches the fingerprint shown on the new machine. If it does NOT, do not copy")
 	fmt.Fprintln(w, "the file: someone else's request was approved; its transfer slot expires unused.")
+	fmt.Fprintln(w)
+	fmt.Fprintf(w, "Vault fingerprint: %s\n", clean(info.VaultFP))
+	fmt.Fprintln(w, "(enroll-complete on the new machine asks you to type it: this proves the file it gets is this vault.)")
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "Copy this file to the new machine before %s:\n\n    %s\n\n", info.Expires.Local().Format("15:04:05"), clean(file))
 	fmt.Fprintln(w, "then run there: coffer enroll-complete <copied file>")
@@ -137,6 +140,19 @@ func cmdEnrollComplete(e *Env, args []string) error {
 		return fmt.Errorf("%s has no transfer slot: run `coffer enroll-approve` on the old machine and copy the "+
 			"vault file it names (not a backup)", src)
 	}
+	// The request code is public, so anyone could hand over a vault of their
+	// own wrapped to it: the user must type the vault fingerprint the old
+	// machine showed. Checked here against the (not yet authenticated)
+	// header, and again by transfer.Complete once the vault is open.
+	fileFP := transfer.VaultFingerprint(fi.BackupSignPub)
+	typed, err := e.ReadLine("Vault fingerprint shown by `coffer enroll-approve` on the old machine: ")
+	if err != nil {
+		return err
+	}
+	if !transfer.SameFingerprint(typed, fileFP) {
+		return fmt.Errorf("vault fingerprint mismatch: %s is NOT the vault approved on your old machine (or the "+
+			"fingerprint was mistyped). Do not use this file; copy the file enroll-approve named. Nothing was written", src)
+	}
 	if _, err := stopAgent(e); err != nil {
 		return err
 	}
@@ -146,7 +162,7 @@ func cmdEnrollComplete(e *Env, args []string) error {
 	}
 	defer secmem.Wipe(pass)
 	be, _, ctr := e.Backends(dir)
-	v, err := transfer.Complete(src, req, pass, be, ctr)
+	v, err := transfer.Complete(src, req, fileFP, pass, be, ctr)
 	if errors.Is(err, transfer.ErrExpired) {
 		transfer.ClearPending()
 	}
@@ -159,7 +175,7 @@ func cmdEnrollComplete(e *Env, args []string) error {
 
 	w := e.Stdout
 	fmt.Fprintf(w, "This machine now has its own vault at %s (enrollment %s, items: %d).\n", vp, req.Fingerprint(), len(v.Items()))
-	fmt.Fprintf(w, "  copied from generation %d of the old machine's vault\n", fi.Generation)
+	fmt.Fprintf(w, "  copied from generation %d of the old machine's vault (vault fingerprint %s, confirmed)\n", fi.Generation, fileFP)
 	if aerr == nil && q != "" {
 		fmt.Fprintln(w, "  audit log: started anew on this machine (the old machine keeps its own history)")
 	}

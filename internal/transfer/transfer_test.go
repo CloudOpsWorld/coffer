@@ -131,7 +131,7 @@ func TestTransferHappyPath(t *testing.T) {
 	}
 	srcGen := v.Generation()
 
-	w, err := Complete(copied, req, newPass, newM.be, newM.ctr)
+	w, err := Complete(copied, req, fpOf(v), newPass, newM.be, newM.ctr)
 	if err != nil {
 		t.Fatalf("Complete: %v", err)
 	}
@@ -181,7 +181,7 @@ func TestTransferSlotRemovedAfterComplete(t *testing.T) {
 	defer req.Wipe()
 	oldDeletes := countDeletes(oldM.be)
 
-	w, err := Complete(copied, req, newPass, newM.be, newM.ctr)
+	w, err := Complete(copied, req, fpOf(v), newPass, newM.be, newM.ctr)
 	if err != nil {
 		t.Fatalf("Complete: %v", err)
 	}
@@ -232,7 +232,7 @@ func TestTransferExpired(t *testing.T) {
 			t.Errorf("%s left behind after expiry: %v", f, err)
 		}
 	}
-	if _, err := Complete(copied, req, newPass, newM.be, newM.ctr); !errors.Is(err, ErrExpired) {
+	if _, err := Complete(copied, req, fpOf(v), newPass, newM.be, newM.ctr); !errors.Is(err, ErrExpired) {
 		t.Fatalf("Complete with expired request: %v", err)
 	}
 	if _, err := os.Stat(newM.vaultPath()); !errors.Is(err, os.ErrNotExist) {
@@ -248,7 +248,7 @@ func TestTransferExpired(t *testing.T) {
 	if got := slotTypes(t, copied2); countOf(got, "transfer") != 1 {
 		t.Errorf("expired transfer slot survived Save: %v", got)
 	}
-	if _, err := Complete(copied2, req2, newPass, newM.be, newM.ctr); !errors.Is(err, vault.ErrNoSlot) {
+	if _, err := Complete(copied2, req2, fpOf(v), newPass, newM.be, newM.ctr); !errors.Is(err, vault.ErrNoSlot) {
 		t.Fatalf("Complete with expired slot: %v", err)
 	}
 	if _, err := os.Stat(newM.vaultPath()); !errors.Is(err, os.ErrNotExist) {
@@ -284,7 +284,7 @@ func TestTransferWrongRequestFails(t *testing.T) {
 	if other.Fingerprint() == req.Fingerprint() {
 		t.Fatal("two requests share a fingerprint")
 	}
-	if _, err := Complete(copied, other, newPass, newM.be, newM.ctr); !errors.Is(err, vault.ErrNoSlot) {
+	if _, err := Complete(copied, other, fpOf(v), newPass, newM.be, newM.ctr); !errors.Is(err, vault.ErrNoSlot) {
 		t.Fatalf("Complete with the wrong request: %v", err)
 	}
 	if _, err := os.Stat(newM.vaultPath()); !errors.Is(err, os.ErrNotExist) {
@@ -310,7 +310,7 @@ func TestCompleteRefusesExistingVault(t *testing.T) {
 	if err := os.WriteFile(newM.vaultPath(), []byte("existing"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Complete(copied, req, newPass, newM.be, newM.ctr); !errors.Is(err, ErrVaultExists) {
+	if _, err := Complete(copied, req, fpOf(v), newPass, newM.be, newM.ctr); !errors.Is(err, ErrVaultExists) {
 		t.Fatalf("Complete over an existing vault: %v", err)
 	}
 	if b, _ := os.ReadFile(newM.vaultPath()); string(b) != "existing" {
@@ -431,4 +431,78 @@ func countOf(xs []string, x string) int {
 		}
 	}
 	return n
+}
+
+func fpOf(v *vault.Vault) string { return VaultFingerprint(v.BackupSigningPublic()) }
+
+// The request code is public: an attacker who saw it can build a vault of
+// their own with a transfer slot for it. Complete refuses that file unless
+// the user confirmed the attacker vault's fingerprint (which differs from
+// the one the old machine showed).
+func TestCompleteRejectsAttackerVault(t *testing.T) {
+	oldM, newM, evil := newMachine(t), newMachine(t), newMachine(t)
+	v := oldVault(t, oldM) // the vault the user approved on
+	defer v.Close()
+	newM.use()
+	req, err := NewRequest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer req.Wipe()
+
+	ev, rk, err := vault.Create(evil.vaultPath(), oldPass, evil.be, evil.ctr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rk.Wipe()
+	defer ev.Close()
+	if err := ev.Put(vault.Item{Name: "gh", Type: vault.TypeToken, Secret: []byte("attacker-token")}); err != nil {
+		t.Fatal(err)
+	}
+	pub, _, err := DecodeCode(req.Encode()) // only the public code is needed
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ev.AddTransferSlot(pub, time.Now().Add(Lifetime)); err != nil {
+		t.Fatal(err)
+	}
+	if err := ev.Save(); err != nil {
+		t.Fatal(err)
+	}
+	evilFile := filepath.Join(newM.dir, "handed-over.coffer")
+	copyFile(t, evil.vaultPath(), evilFile)
+
+	if fpOf(ev) == fpOf(v) {
+		t.Fatal("two vaults share a fingerprint")
+	}
+	if _, err := Complete(evilFile, req, fpOf(v), newPass, newM.be, newM.ctr); !errors.Is(err, ErrVaultMismatch) {
+		t.Fatalf("attacker vault with the approved vault's fingerprint: %v", err)
+	}
+	if _, err := os.Stat(newM.vaultPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("attacker vault adopted")
+	}
+	if n := countEnrolls(newM.be); n != 0 {
+		t.Errorf("device enrolled %d times for a rejected vault", n)
+	}
+	for _, typed := range []string{"", "0000000000000000"} {
+		if _, err := Complete(evilFile, req, typed, newPass, newM.be, newM.ctr); !errors.Is(err, ErrVaultMismatch) {
+			t.Errorf("fingerprint %q: %v", typed, err)
+		}
+	}
+}
+
+func TestSameFingerprint(t *testing.T) {
+	for _, c := range []struct {
+		a, b string
+		want bool
+	}{
+		{"a5e7111a73b11f34", "A5E7 111A 73B1 1F34", true},
+		{"a5e7111a73b11f34", " a5e7-111a-73b1-1f34\n", true},
+		{"a5e7111a73b11f34", "a5e7111a73b11f35", false},
+		{"", "", false},
+	} {
+		if got := SameFingerprint(c.a, c.b); got != c.want {
+			t.Errorf("SameFingerprint(%q, %q) = %v", c.a, c.b, got)
+		}
+	}
 }

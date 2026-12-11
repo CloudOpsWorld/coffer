@@ -327,6 +327,18 @@ func Open(path string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, erro
 // OpenWithKEM unlocks the vault with an X-Wing private key, trying the
 // recovery slot and every unexpired transfer slot.
 func OpenWithKEM(path string, priv *xwing.PrivateKey, ctr hw.Counter) (*Vault, error) {
+	return openKEM(path, priv, ctr, false)
+}
+
+// OpenWithTransferKey is OpenWithKEM restricted to unexpired transfer slots:
+// the recovery slot is never tried. Device transfer uses it, so a file whose
+// recovery slot happens to be wrapped to the (public) transfer key is not
+// accepted as an approved transfer.
+func OpenWithTransferKey(path string, priv *xwing.PrivateKey, ctr hw.Counter) (*Vault, error) {
+	return openKEM(path, priv, ctr, true)
+}
+
+func openKEM(path string, priv *xwing.PrivateKey, ctr hw.Counter, transferOnly bool) (*Vault, error) {
 	h, hb, sealed, err := readVault(path)
 	if err != nil {
 		return nil, err
@@ -334,7 +346,7 @@ func OpenWithKEM(path string, priv *xwing.PrivateKey, ctr hw.Counter) (*Vault, e
 	t := now()
 	for i := range h.Slots {
 		s := &h.Slots[i]
-		if !s.usableKEMSlot(t) {
+		if !s.usableKEMSlot(t) || (transferOnly && s.Type != slotTransfer) {
 			continue
 		}
 		vdk, err := s.openKEM(h.VaultID, priv)

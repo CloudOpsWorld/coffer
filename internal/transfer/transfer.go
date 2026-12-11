@@ -16,6 +16,7 @@
 package transfer
 
 import (
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
@@ -26,7 +27,9 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
+	"coffer/internal/backup"
 	"coffer/internal/crypto/sym"
 	"coffer/internal/crypto/xwing"
 	"coffer/internal/hw"
@@ -56,7 +59,34 @@ var (
 	ErrBadCode = errors.New("transfer: not a valid enrollment code")
 	// ErrVaultExists: this machine already has a vault.
 	ErrVaultExists = errors.New("transfer: a vault already exists on this machine")
+	// ErrVaultMismatch: the file is not the vault whose fingerprint the user
+	// confirmed (the one enroll-approve showed on the old machine).
+	ErrVaultMismatch = errors.New("transfer: this file is NOT the vault approved on the old machine " +
+		"(vault fingerprint mismatch); nothing was written")
 )
+
+// VaultFingerprint identifies a vault for the user to compare across
+// machines: the backup-signing fingerprint (backup.Fingerprint of the
+// header's backup_sign_pub), as shown by `coffer init` and `backup verify`.
+// It is authenticated once the vault is open: the body's sealed signing key
+// must match it, and only the real vault's owner has that key.
+func VaultFingerprint(signPub ed25519.PublicKey) string { return backup.Fingerprint(signPub) }
+
+// SameFingerprint compares two vault fingerprints, ignoring case, spaces and
+// dashes (as typed by a user).
+func SameFingerprint(a, b string) bool {
+	norm := func(s string) string {
+		return strings.Map(func(r rune) rune {
+			switch r {
+			case ' ', '\t', '\r', '\n', '-', ':':
+				return -1
+			}
+			return unicode.ToLower(r)
+		}, strings.TrimSpace(s))
+	}
+	na := norm(a)
+	return na != "" && na == norm(b)
+}
 
 // now is the clock for request expiry (overridable in tests).
 var now = time.Now
@@ -299,8 +329,12 @@ func Approve(v *vault.Vault, code string, at time.Time) (fingerprint string, err
 }
 
 // Complete finishes the transfer on the new machine: it opens the vault file
-// at path through its transfer slot for req (unexpired by this machine's
-// clock), enrolls a device slot for be/newPass, removes every transfer slot
+// at path through a transfer slot for req (unexpired by this machine's
+// clock; the recovery slot is never tried), checks that the opened vault's
+// authenticated fingerprint (VaultFingerprint) is vaultFP, the one the user
+// read on the old machine (else ErrVaultMismatch: the request code is
+// public, so anyone could hand over a vault of their own wrapped to it),
+// enrolls a device slot for be/newPass, removes every transfer slot
 // and the old machine's device slot (dropped only: its key lives on the old
 // machine and is never deleted from here), and writes the result to
 // store.VaultPath(), which must not exist. This machine's rollback counter
@@ -308,7 +342,7 @@ func Approve(v *vault.Vault, code string, at time.Time) (fingerprint string, err
 //
 // It does not clear the pending request (the caller does, on success) and
 // does not touch the audit log.
-func Complete(path string, req *Request, newPass []byte, be hw.Backend, ctr hw.Counter) (*vault.Vault, error) {
+func Complete(path string, req *Request, vaultFP string, newPass []byte, be hw.Backend, ctr hw.Counter) (*vault.Vault, error) {
 	if !now().Before(req.expires) {
 		return nil, ErrExpired
 	}
@@ -319,13 +353,17 @@ func Complete(path string, req *Request, newPass []byte, be hw.Backend, ctr hw.C
 	if ok {
 		return nil, fmt.Errorf("%w (%s)", ErrVaultExists, dest)
 	}
-	v, err := vault.OpenWithKEM(path, req.priv, ctr)
+	v, err := vault.OpenWithTransferKey(path, req.priv, ctr)
 	if err != nil {
 		if errors.Is(err, vault.ErrNoSlot) {
 			return nil, fmt.Errorf("%w: the file has no unexpired transfer slot for this request "+
 				"(approve this request on the old machine and copy the vault file it names, not a backup)", err)
 		}
 		return nil, err
+	}
+	if !SameFingerprint(VaultFingerprint(v.BackupSigningPublic()), vaultFP) {
+		v.Close()
+		return nil, ErrVaultMismatch
 	}
 	if err := v.EnrollDevice(newPass, be); err != nil {
 		v.Close()

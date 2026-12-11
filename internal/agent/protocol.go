@@ -105,6 +105,7 @@ type UnlockInfo struct {
 // EnrollInfo is the Data of a successful enroll-approve.
 type EnrollInfo struct {
 	Fingerprint string    `json:"fingerprint"`   // of the approved request (compare with the new machine)
+	VaultFP     string    `json:"vault_fp"`      // vault fingerprint the new machine must confirm
 	Vault       string    `json:"vault"`         // the saved vault file carrying the transfer slot
 	Out         string    `json:"out,omitempty"` // copy of it, if requested
 	Expires     time.Time `json:"expires"`       // transfer slot expiry
