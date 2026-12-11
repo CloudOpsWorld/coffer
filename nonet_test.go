@@ -1,0 +1,239 @@
+package main_test
+
+// Guard for ruling R16: coffer has no network transport. Its only sockets
+// are the local agent endpoints of package internal/ipc (Unix sockets; named
+// pipes via x/sys/windows on Windows).
+//
+//   - TestNoNetworkImports: no package linked into coffer (for windows, linux
+//     and darwin, with and without test hooks) is net/http(/...), crypto/tls,
+//     net/smtp or net/rpc(/...).
+//   - TestNoNetworkCalls: a source scan of every non-test .go file of the
+//     module (all GOOS / build tags: the parser ignores constraints) finds no
+//     such import, no net.Dial* / net.Listen* / net.Dialer / net.ListenConfig
+//     / net.File* outside internal/ipc, only literal "unix" networks inside
+//     it, no raw socket syscalls and no SSH client/server connections.
+//
+// TestNetGuardCatches feeds both checks fixtures that must be flagged, so a
+// broken guard cannot pass silently.
+
+import (
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// forbiddenImport reports whether import path p is a network protocol
+// package coffer must not use.
+func forbiddenImport(p string) bool {
+	for _, f := range []string{"net/http", "crypto/tls", "net/smtp", "net/rpc"} {
+		if hasPathPrefix(p, f) {
+			return true
+		}
+	}
+	return false
+}
+
+// netEndpoint lists the net package identifiers that open or wrap sockets.
+var netEndpoint = map[string]bool{
+	"Dial": true, "DialTimeout": true, "DialTCP": true, "DialUDP": true, "DialIP": true, "DialUnix": true,
+	"Listen": true, "ListenPacket": true, "ListenTCP": true, "ListenUDP": true, "ListenIP": true,
+	"ListenUnix": true, "ListenUnixgram": true, "ListenMulticastUDP": true,
+	"Dialer": true, "ListenConfig": true, "FileConn": true, "FileListener": true, "FilePacketConn": true,
+}
+
+// rawSocket lists socket-creating functions per package path.
+var rawSocket = map[string]map[string]bool{
+	"syscall":                  {"Socket": true, "WSASocket": true},
+	"golang.org/x/sys/unix":    {"Socket": true},
+	"golang.org/x/sys/windows": {"Socket": true, "WSASocket": true},
+	"golang.org/x/crypto/ssh":  {"Dial": true, "NewClient": true, "NewClientConn": true, "NewServerConn": true},
+}
+
+// scanNet reports R16 violations in one Go source file. rel is its
+// slash-separated path relative to the module root.
+func scanNet(rel string, src []byte) ([]string, error) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, rel, src, parser.SkipObjectResolution)
+	if err != nil {
+		return nil, err
+	}
+	inIPC := strings.HasPrefix(rel, "internal/ipc/")
+	var v []string
+	bad := func(n ast.Node, format string, a ...any) {
+		v = append(v, fset.Position(n.Pos()).String()+": "+fmt.Sprintf(format, a...))
+	}
+	names := map[string]string{} // local name -> import path, for net and rawSocket packages
+	for _, im := range f.Imports {
+		p, _ := strconv.Unquote(im.Path.Value)
+		if forbiddenImport(p) {
+			bad(im, "imports %s", p)
+		}
+		if p != "net" && rawSocket[p] == nil {
+			continue
+		}
+		name := p[strings.LastIndexByte(p, '/')+1:]
+		if im.Name != nil {
+			name = im.Name.Name
+		}
+		if name == "." {
+			bad(im, "dot-imports %s (cannot be checked)", p)
+			continue
+		}
+		names[name] = p
+	}
+	// Calls inside internal/ipc whose network is the literal "unix".
+	unixCall := map[*ast.SelectorExpr]bool{}
+	ast.Inspect(f, func(n ast.Node) bool {
+		c, ok := n.(*ast.CallExpr)
+		if !ok || len(c.Args) == 0 {
+			return true
+		}
+		if s, ok := c.Fun.(*ast.SelectorExpr); ok {
+			if lit, ok := c.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING && lit.Value == `"unix"` {
+				unixCall[s] = true
+			}
+		}
+		return true
+	})
+	ast.Inspect(f, func(n ast.Node) bool {
+		s, ok := n.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		id, ok := s.X.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		p, ok := names[id.Name]
+		if !ok {
+			return true
+		}
+		switch {
+		case p == "net" && netEndpoint[s.Sel.Name]:
+			if !inIPC {
+				bad(s, "net.%s outside internal/ipc", s.Sel.Name)
+			} else if !unixCall[s] {
+				bad(s, "net.%s in internal/ipc without the literal network \"unix\"", s.Sel.Name)
+			}
+		case rawSocket[p][s.Sel.Name]:
+			bad(s, "%s.%s", p, s.Sel.Name)
+		}
+		return true
+	})
+	return v, nil
+}
+
+func TestNetGuardCatches(t *testing.T) {
+	cases := []struct {
+		name, rel, src string
+		want           int // violations
+	}{
+		{"http import", "internal/x/x.go", `package x; import _ "net/http"`, 1},
+		{"httputil import", "internal/x/x.go", `package x; import _ "net/http/httputil"`, 1},
+		{"tls import", "internal/agent/a.go", `package a; import "crypto/tls"; var _ = tls.Client`, 1},
+		{"smtp import", "cmd/coffer/m.go", `package main; import _ "net/smtp"`, 1},
+		{"rpc import", "internal/x/x.go", `package x; import _ "net/rpc/jsonrpc"`, 1},
+		{"tcp dial outside ipc", "internal/agent/a.go", `package a; import "net"; func f() { net.Dial("tcp", "h:1") }`, 1},
+		{"aliased dial outside ipc", "internal/x/x.go", `package x; import n "net"; func f() { n.DialTimeout("tcp", "h:1", 0) }`, 1},
+		{"unix dial outside ipc", "internal/x/x.go", `package x; import "net"; func f() { net.Dial("unix", "/s") }`, 1},
+		{"dialer outside ipc", "internal/x/x.go", `package x; import "net"; var d net.Dialer`, 1},
+		{"tcp listen in ipc", "internal/ipc/l.go", `package ipc; import "net"; func f() { net.Listen("tcp", ":1") }`, 1},
+		{"udp packet in ipc", "internal/ipc/l.go", `package ipc; import "net"; func f() { net.ListenPacket("udp", ":1") }`, 1},
+		{"variable network in ipc", "internal/ipc/l.go", `package ipc; import "net"; func f(nw string) { net.Listen(nw, ":1") }`, 1},
+		{"listen config in ipc", "internal/ipc/l.go", `package ipc; import "net"; var lc net.ListenConfig`, 1},
+		{"dot import", "internal/x/x.go", `package x; import . "net"; var _ = Dial`, 1},
+		{"raw socket", "internal/x/x.go", `package x; import "syscall"; func f() { syscall.Socket(2, 1, 0) }`, 1},
+		{"x/sys/unix socket", "internal/ipc/l.go", `package ipc; import u "golang.org/x/sys/unix"; func f() { u.Socket(2, 1, 0) }`, 1},
+		{"ssh client", "internal/sshagent/k.go", `package s; import "golang.org/x/crypto/ssh"; func f() { ssh.Dial("tcp", "h:22", nil) }`, 1},
+		// Allowed.
+		{"unix listen in ipc", "internal/ipc/l.go", `package ipc; import "net"; func f() { net.Listen("unix", "/s"); net.DialTimeout("unix", "/s", 0) }`, 0},
+		{"net types outside ipc", "internal/agent/a.go", `package a; import "net"; var _ net.Conn; var _ = net.ErrClosed`, 0},
+		{"ssh agent protocol", "internal/sshagent/k.go", `package s; import "golang.org/x/crypto/ssh"; var _ = ssh.ParsePublicKey`, 0},
+	}
+	for _, c := range cases {
+		v, err := scanNet(c.rel, []byte(c.src))
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if len(v) != c.want {
+			t.Errorf("%s: %d violations %q, want %d", c.name, len(v), v, c.want)
+		}
+	}
+	for p, want := range map[string]bool{
+		"net/http": true, "net/http/httptest": true, "crypto/tls": true, "net/smtp": true, "net/rpc": true,
+		"net": false, "net/netip": false, "net/httpx": false, "crypto/tlsx": false, "golang.org/x/net/http2": false,
+	} {
+		if got := forbiddenImport(p); got != want {
+			t.Errorf("forbiddenImport(%q) = %v, want %v", p, got, want)
+		}
+	}
+}
+
+func TestNoNetworkCalls(t *testing.T) {
+	n := 0
+	err := filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case "vendor", "testdata", ".git", ".superpowers", "dist":
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		v, err := scanNet(filepath.ToSlash(path), src)
+		if err != nil {
+			return err
+		}
+		n++
+		for _, x := range v {
+			t.Errorf("R16 violation: %s", x)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n < 20 {
+		t.Fatalf("scanned only %d files: wrong directory?", n)
+	}
+	t.Logf("scanned %d non-test source files", n)
+}
+
+func TestNoNetworkImports(t *testing.T) {
+	for _, goos := range []string{"windows", "linux", "darwin"} {
+		for _, tags := range []string{"", "testhooks"} {
+			cmd := exec.Command("go", "list", "-deps", "-tags", tags, "-f", "{{.ImportPath}}", "./...")
+			cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH=amd64", "CGO_ENABLED=0")
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("go list (GOOS=%s tags=%q): %v", goos, tags, err)
+			}
+			pkgs := strings.Fields(string(out))
+			if len(pkgs) < 20 {
+				t.Fatalf("go list (GOOS=%s): only %d packages", goos, len(pkgs))
+			}
+			for _, p := range pkgs {
+				if forbiddenImport(p) {
+					t.Errorf("GOOS=%s tags=%q: coffer links %s (R16: no network transport)", goos, tags, p)
+				}
+			}
+		}
+	}
+}
