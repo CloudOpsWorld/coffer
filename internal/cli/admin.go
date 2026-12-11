@@ -282,7 +282,7 @@ func cmdAudit(e *Env, args []string) error {
 				"verification failure. History before the rebase is in the quarantined file %s (SHA-256 %s).\n",
 				clean(rep.QuarantinedName), clean(rep.QuarantinedSHA256))
 			if rep.QuarantinedSHA256 == emptySHA256 {
-				fmt.Fprintln(e.Stdout, "WARNING: the quarantined file is EMPTY: expected right after `coffer restore` onto a machine "+
+				fmt.Fprintln(e.Stdout, "WARNING: the quarantined file is EMPTY: expected right after `coffer restore` or `coffer enroll-complete` on a machine "+
 					"without the vault's log; otherwise the audit log was deleted or emptied.")
 			}
 		}

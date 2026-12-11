@@ -22,7 +22,8 @@
 //	passwd          Secret=new passphrase
 //	rotate-recovery               Secret: the new recovery key (display form)
 //	rekey
-//	enroll-approve  code          not implemented yet (Task 13)
+//	enroll-approve  code, out     Data: EnrollInfo (transfer slot added and saved;
+//	                              out, if set and absolute, gets a copy of the saved vault)
 //
 // Err is one of the fixed codes below (ErrLocked etc. by their text) or a
 // free-form message that never contains secret material.
@@ -99,6 +100,14 @@ type UnlockInfo struct {
 	AlreadyUnlocked bool   `json:"already_unlocked,omitempty"`
 	Weak            bool   `json:"weak,omitempty"`
 	LogQuarantined  string `json:"log_quarantined,omitempty"` // tampered log moved here and rebased
+}
+
+// EnrollInfo is the Data of a successful enroll-approve.
+type EnrollInfo struct {
+	Fingerprint string    `json:"fingerprint"`   // of the approved request (compare with the new machine)
+	Vault       string    `json:"vault"`         // the saved vault file carrying the transfer slot
+	Out         string    `json:"out,omitempty"` // copy of it, if requested
+	Expires     time.Time `json:"expires"`       // transfer slot expiry
 }
 
 // ItemMeta is an item's non-secret metadata.

@@ -418,7 +418,7 @@ func TestKeyManagementOps(t *testing.T) {
 	}
 }
 
-func TestBackupAndEnrollStub(t *testing.T) {
+func TestBackupAndBadEnrollCode(t *testing.T) {
 	e := newEnv(t, soft.NewPresence(true), 0)
 	c := e.client(t)
 	if err := c.Backup(filepath.Join(e.dir, "b.cofferbak")); !errors.Is(err, ErrLocked) {
@@ -437,8 +437,8 @@ func TestBackupAndEnrollStub(t *testing.T) {
 	if _, ok := lastOfKind(e.events(t), audit.KindBackup); !ok {
 		t.Fatal("no backup event")
 	}
-	if err := c.EnrollApprove("123456"); !errors.Is(err, ErrNotImplemented) {
-		t.Fatalf("EnrollApprove: %v", err)
+	if _, err := c.EnrollApprove("123456", ""); !errors.Is(err, ErrBadRequest) {
+		t.Fatalf("EnrollApprove with a bad code: %v", err)
 	}
 	if resp, _ := c.Call(Request{Op: "frobnicate"}); resp.OK {
 		t.Fatal("unknown op accepted")

@@ -425,12 +425,3 @@ func TestStatusLockUnlock(t *testing.T) {
 		t.Errorf("status after lock:\n%s", h.out.String())
 	}
 }
-
-func TestNotImplementedStubs(t *testing.T) {
-	h := newHarness(t)
-	for _, c := range []string{"enroll-request", "enroll-complete"} {
-		if code := h.run(c); code != 1 || !strings.Contains(h.errb.String(), "not implemented") {
-			t.Errorf("%s: exit %d, stderr %q", c, code, h.errb.String())
-		}
-	}
-}

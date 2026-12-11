@@ -1,6 +1,7 @@
 // Package cli implements the coffer command-line interface.
 //
-// Process split (ruling R8): init, restore and backup verify run in-process;
+// Process split (ruling R8): init, restore, backup verify, enroll-request
+// and enroll-complete run in-process;
 // everything else talks to the agent daemon over its control socket
 // (package agent), which owns the unlocked vault, policy and audit log.
 //
@@ -111,9 +112,9 @@ func init() {
 		{"rekey", "", "rotate the vault data and audit keys", cmdRekey},
 		{"audit", "show [--last N] | verify", "show or verify the audit log", cmdAudit},
 		{"agent", "[--no-ssh]", "run the agent in the foreground", cmdAgent},
-		{"enroll-request", "", "(not implemented yet)", cmdNotImplemented},
-		{"enroll-approve", "<code>", "(not implemented yet)", cmdNotImplemented},
-		{"enroll-complete", "<vault-file>", "(not implemented yet)", cmdNotImplemented},
+		{"enroll-request", "", "new machine: start enrolling from another machine's vault (prints a code)", cmdEnrollRequest},
+		{"enroll-approve", "<code> [--out FILE]", "old machine: approve a new machine's enrollment code", cmdEnrollApprove},
+		{"enroll-complete", "<vault-file>", "new machine: adopt the approved vault file copied from the old machine", cmdEnrollComplete},
 		{"version", "", "print the version", cmdVersion},
 	}
 }
@@ -274,8 +275,4 @@ func cmdVersion(e *Env, args []string) error {
 	}
 	fmt.Fprintln(e.Stdout, "coffer", e.Version)
 	return nil
-}
-
-func cmdNotImplemented(e *Env, args []string) error {
-	return errors.New("not implemented yet (device transfer arrives in a later release)")
 }

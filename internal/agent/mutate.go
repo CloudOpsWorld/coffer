@@ -4,21 +4,25 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"coffer/internal/audit"
 	"coffer/internal/backup"
 	"coffer/internal/hw"
 	"coffer/internal/policy"
 	"coffer/internal/secmem"
+	"coffer/internal/store"
+	"coffer/internal/transfer"
 	"coffer/internal/vault"
 )
 
-// Every mutating op (put, delete, backup, passwd, rotate-recovery, rekey)
-// runs as:
+// Every mutating op (put, delete, backup, passwd, rotate-recovery, rekey,
+// enroll-approve) runs as:
 //  1. validate the arguments (no prompt for a request rejected anyway);
 //  2. under s.mu: resolve the target item and build the exact change (for
 //     put, the final item), so the prompt names the STORED item and lists
@@ -61,6 +65,11 @@ func validArgs(q *Request) bool {
 		return len(q.Secret) > 0
 	case "rotate-recovery", "rekey":
 		return true
+	case "enroll-approve":
+		if _, _, err := transfer.DecodeCode(a["code"]); err != nil {
+			return false
+		}
+		return a["out"] == "" || filepath.IsAbs(a["out"])
 	}
 	return false
 }
@@ -69,6 +78,7 @@ func validArgs(q *Request) bool {
 type change struct {
 	item, reason string
 	id           string // target item ("" for vault-wide ops and new items)
+	fingerprint  string // enroll-approve: the request's fingerprint
 	version      uint64
 	put          vault.Item // final item for put (Secret not set)
 }
@@ -112,6 +122,16 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 		return change{item: "vault", reason: "rotate recovery key"}, nil
 	case "rekey":
 		return change{item: "vault", reason: "rekey vault"}, nil
+	case "enroll-approve":
+		_, fp, err := transfer.DecodeCode(a["code"]) // validated by validArgs
+		if err != nil {
+			return change{}, ErrBadRequest
+		}
+		if out := a["out"]; out != "" && (sameFile(out, s.Vault) || sameFile(out, s.Log)) {
+			return change{}, ErrBadRequest
+		}
+		return change{item: "vault", reason: "Approve enrolling new device " + fp + "? " +
+			"(the fingerprint must match the new machine's screen)", fingerprint: fp}, nil
 	}
 	return change{}, ErrBadRequest
 }
@@ -245,6 +265,8 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 		return s.opDelete(s.v, &r, ch)
 	case "backup":
 		return s.opBackup(s.v, &r, q)
+	case "enroll-approve":
+		return s.opEnrollApprove(s.v, &r, q, ch)
 	}
 	return s.keyOp(s.v, &r, q)
 }
@@ -374,4 +396,49 @@ func (s *Server) doneAfterSave(e audit.Event) Response {
 		return okData(map[string]string{"audit_error": err.Error()})
 	}
 	return Response{OK: true}
+}
+
+// opEnrollApprove (confirmed, s.mu held): add the transfer slot, save and
+// audit it (appendKeyed saves), then copy the saved file to out if asked.
+// The copy is written after the audit save, so it carries the slot and the
+// newest log head. If the save fails the vault is locked unsaved, so the
+// slot never reaches disk.
+func (s *Server) opEnrollApprove(v *vault.Vault, r *policy.Requester, q *Request, ch change) Response {
+	at := time.Now()
+	fp, err := transfer.Approve(v, q.Args["code"], at)
+	if err != nil {
+		return fail(err) // nothing changed
+	}
+	e := event(audit.KindEnrollApprove, r)
+	e.Item, e.Method = "new device "+fp, "enroll-approve"
+	if err := s.appendKeyed(e); err != nil {
+		s.discardLocked(q.Op, r)
+		return fail(err)
+	}
+	info := EnrollInfo{Fingerprint: fp, Vault: v.Path(), Expires: at.Add(transfer.Lifetime).UTC().Truncate(time.Second)}
+	if out := q.Args["out"]; out != "" {
+		b, err := os.ReadFile(info.Vault)
+		if err == nil {
+			err = store.WriteAtomic(out, b)
+		}
+		if err != nil {
+			return Response{Err: "agent: the transfer slot was added and saved, but copying the vault to " + out +
+				" failed (" + err.Error() + "); copy " + info.Vault + " instead"}
+		}
+		info.Out = out
+	}
+	return okData(info)
+}
+
+// sameFile reports whether a and b name the same file: the same existing
+// file, or the same cleaned absolute path (case-insensitively).
+func sameFile(a, b string) bool {
+	if sa, err := os.Stat(a); err == nil {
+		if sb, err := os.Stat(b); err == nil && os.SameFile(sa, sb) {
+			return true
+		}
+	}
+	aa, err1 := filepath.Abs(a)
+	bb, err2 := filepath.Abs(b)
+	return err1 == nil && err2 == nil && strings.EqualFold(filepath.Clean(aa), filepath.Clean(bb))
 }

@@ -46,10 +46,8 @@ func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Res
 		return s.withVault(r, q, s.opAuditVerify)
 	case "audit-show":
 		return s.withVault(r, q, s.opAuditShow)
-	case "put", "delete", "backup", "passwd", "rotate-recovery", "rekey":
+	case "put", "delete", "backup", "passwd", "rotate-recovery", "rekey", "enroll-approve":
 		return s.mutate(ctx, r, q)
-	case "enroll-approve":
-		return fail(ErrNotImplemented)
 	}
 	return fail(ErrBadRequest)
 }

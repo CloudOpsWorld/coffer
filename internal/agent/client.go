@@ -182,9 +182,21 @@ func (c *Client) RotateRecovery() ([]byte, error) { return c.do("rotate-recovery
 
 func (c *Client) Rekey() error { _, err := c.do("rekey", nil, nil, nil); return err }
 
-func (c *Client) EnrollApprove(code string) error {
-	_, err := c.do("enroll-approve", map[string]string{"code": code}, nil, nil)
-	return err
+// EnrollApprove asks the agent to add a transfer slot for the enrollment
+// code (after a presence confirmation showing its fingerprint) and save. If
+// out is not empty, the saved vault file is also copied there (made absolute
+// here, since the agent's working directory differs).
+func (c *Client) EnrollApprove(code, out string) (info EnrollInfo, err error) {
+	args := map[string]string{"code": code}
+	if out != "" {
+		abs, err := filepath.Abs(out)
+		if err != nil {
+			return info, err
+		}
+		args["out"] = abs
+	}
+	_, err = c.do("enroll-approve", args, nil, &info)
+	return info, err
 }
 
 // spawnAgent starts `<this executable> agent --spawned` detached from the caller's

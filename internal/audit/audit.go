@@ -76,6 +76,8 @@ const (
 	KindBackup         = "backup"
 	KindRestore        = "restore"
 	KindEnroll         = "enroll"
+	KindEnrollApprove  = "enroll-approve"  // old machine: transfer slot added (Item: fingerprint)
+	KindEnrollComplete = "enroll-complete" // new machine: vault adopted via a transfer slot
 	KindRotateRecovery = "rotate-recovery"
 	KindRekey          = "rekey"
 	KindPasswd         = "passwd"

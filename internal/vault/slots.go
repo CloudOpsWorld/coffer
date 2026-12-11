@@ -145,8 +145,18 @@ func (h *header) recoverySlot() *slot {
 	return nil
 }
 
-// addTransferSlot wraps the VDK to an ephemeral transfer public key valid
-// until expires. Task 13 exposes this as AddTransferSlot.
+// AddTransferSlot wraps the VDK to an ephemeral X-Wing transfer public key
+// (device-to-device enrollment), valid until expires (stored to the second
+// and bound into the slot's AAD). It is persisted by the next Save; once
+// expired (even if added so) it is ignored by OpenWithKEM and dropped by
+// the next Save.
+func (v *Vault) AddTransferSlot(pub []byte, expires time.Time) error {
+	if len(pub) != xwing.PublicKeySize {
+		return errors.New("vault: transfer public key has the wrong length")
+	}
+	return v.addTransferSlot(pub, expires)
+}
+
 func (v *Vault) addTransferSlot(pub []byte, expires time.Time) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -164,4 +174,40 @@ func (v *Vault) addTransferSlot(pub []byte, expires time.Time) error {
 	v.hdr.Slots = append(v.hdr.Slots, s)
 	v.dirty = true
 	return nil
+}
+
+// RemoveTransferSlots drops every transfer slot (persisted by the next Save).
+func (v *Vault) RemoveTransferSlots() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return
+	}
+	v.dropTransferSlots(func(*slot) bool { return true })
+}
+
+// pruneExpiredTransfers drops transfer slots that are no longer usable at t.
+// Caller holds the lock.
+func (v *Vault) pruneExpiredTransfers(t time.Time) {
+	v.dropTransferSlots(func(s *slot) bool { return !s.usableKEMSlot(t) })
+}
+
+// dropTransferSlots removes the transfer slots for which drop is true,
+// building a fresh slice (Snapshot copies may share the old backing array).
+// Caller holds the lock.
+func (v *Vault) dropTransferSlots(drop func(*slot) bool) {
+	var keep []slot
+	changed := false
+	for i := range v.hdr.Slots {
+		s := &v.hdr.Slots[i]
+		if s.Type == slotTransfer && drop(s) {
+			changed = true
+			continue
+		}
+		keep = append(keep, *s)
+	}
+	if changed {
+		v.hdr.Slots = keep
+		v.dirty = true
+	}
 }

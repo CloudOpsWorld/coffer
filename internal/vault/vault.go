@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"slices"
 	"sync"
@@ -516,6 +517,9 @@ func (v *Vault) Save() error {
 	if c > v.hdr.Generation {
 		return ErrStale
 	}
+	// Expired transfer slots never reach disk again (old-machine hygiene
+	// after an enroll-approve whose transfer was not completed in time).
+	v.pruneExpiredTransfers(now())
 	gen := v.hdr.Generation + 1
 	data, err := v.encodeWith(gen, gen)
 	if err != nil {
@@ -535,6 +539,69 @@ func (v *Vault) Save() error {
 		_ = p.be.Delete(p.handle)
 	}
 	v.pending = nil
+	return nil
+}
+
+// SaveNew writes the vault to dest, which must not exist (an error wrapping
+// fs.ErrExist otherwise), at generation+1 and advances the rollback counter,
+// under store.Lock on dest; afterwards v lives at dest and Save writes there.
+// It is the last step of a device transfer (package transfer): the file v
+// was opened from is left untouched, so device handles queued for deletion
+// (still referenced by that file) are forgotten, not deleted.
+//
+// On failure nothing is left behind: no dest, no lock file created by this
+// call; a device key enrolled since the last write stays pending and is
+// deleted by Close.
+func (v *Vault) SaveNew(dest string) (err error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return ErrClosed
+	}
+	v.fresh = false
+	lockPath := dest + ".lock"
+	_, lerr := os.Lstat(lockPath)
+	createdLock := os.IsNotExist(lerr)
+	defer func() {
+		if err != nil && createdLock {
+			os.Remove(lockPath)
+		}
+	}()
+	unlock, err := store.Lock(dest)
+	if err != nil {
+		return fmt.Errorf("vault: %w", err)
+	}
+	defer unlock()
+	if _, err := os.Lstat(dest); err == nil {
+		return fmt.Errorf("vault: %s: %w", dest, fs.ErrExist)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	c, err := v.ctr.Read(v.hdr.VaultID)
+	if err != nil {
+		return fmt.Errorf("vault: read counter: %w", err)
+	}
+	if c > v.hdr.Generation {
+		return ErrStale
+	}
+	v.pruneExpiredTransfers(now())
+	gen := v.hdr.Generation + 1
+	data, err := v.encodeWith(gen, gen)
+	if err != nil {
+		return err
+	}
+	if err := writeNew(dest, data); err != nil {
+		return err
+	}
+	if err := v.ctr.Advance(v.hdr.VaultID, gen); err != nil {
+		os.Remove(dest)
+		return fmt.Errorf("vault: advance counter: %w", err)
+	}
+	v.hdr.Generation = gen
+	v.path = dest
+	v.unsaved = nil
+	v.pending = nil
+	v.dirty = false
 	return nil
 }
 
