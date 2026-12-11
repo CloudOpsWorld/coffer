@@ -33,6 +33,9 @@ func cmdBackup(e *Env, args []string) error {
 	if len(pos) > 0 || *out == "" {
 		return usagef("usage: coffer backup --out F | coffer backup verify F [--deep]")
 	}
+	if err := outsideDataDir(*out, "the backup"); err != nil {
+		return err
+	}
 	c, err := connect(e)
 	if err != nil {
 		return err

@@ -16,10 +16,7 @@ import (
 // v. It returns the open log and the quarantined file's path, if any. Used by
 // the agent on unlock and by the CLI after an in-process restore.
 func OpenLog(v *vault.Vault, path string) (l *audit.Log, quarantined string, err error) {
-	snap, err := v.Snapshot() // authenticated vault id
-	if err != nil {
-		return nil, "", err
-	}
+	vaultID := v.ID() // authenticated by the open
 	keys := v.LogKeys()
 	defer func() {
 		for _, k := range keys {
@@ -27,9 +24,9 @@ func OpenLog(v *vault.Vault, path string) (l *audit.Log, quarantined string, err
 		}
 	}()
 	hs, hm := v.LogHead()
-	l, err = audit.Open(path, snap.VaultID)
+	l, err = audit.Open(path, vaultID)
 	if errors.Is(err, audit.ErrTampered) {
-		l, quarantined, hs, hm, err = quarantineLog(path, v, keys, hs, hm, snap.VaultID)
+		l, quarantined, hs, hm, err = quarantineLog(path, v, keys, hs, hm, vaultID)
 	}
 	if err != nil {
 		return nil, "", err
@@ -38,7 +35,7 @@ func OpenLog(v *vault.Vault, path string) (l *audit.Log, quarantined string, err
 	if errors.Is(err, audit.ErrTampered) && quarantined == "" {
 		// Well-formed but failing MAC/head verification: same treatment.
 		l.Close()
-		l, quarantined, hs, hm, err = quarantineLog(path, v, keys, hs, hm, snap.VaultID)
+		l, quarantined, hs, hm, err = quarantineLog(path, v, keys, hs, hm, vaultID)
 		if err == nil {
 			seq, mac, err = l.Seal(keys, hs, hm)
 		}

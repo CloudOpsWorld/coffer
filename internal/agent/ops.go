@@ -188,7 +188,7 @@ func (s *Server) withVault(r policy.Requester, q *Request, op vaultOp) Response 
 func (s *Server) deniedLocked(r policy.Requester, q *Request) {
 	e := event(audit.KindDenied, &r)
 	e.Item, e.Decision, e.Method = q.Args["name"], "locked", q.Op
-	s.appendLocked(e)
+	s.lockedRefusal(e)
 }
 
 func (s *Server) opList(v *vault.Vault, _ *policy.Requester, _ *Request) Response {

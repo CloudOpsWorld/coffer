@@ -384,12 +384,7 @@ func (s *Server) attach(v *vault.Vault) (quarantined string, err error) {
 	if err != nil {
 		return "", err
 	}
-	snap, err := v.Snapshot()
-	if err != nil {
-		l.Close()
-		return "", err
-	}
-	s.log, s.v, s.vaultID = l, v, snap.VaultID
+	s.log, s.v, s.vaultID = l, v, v.ID()
 	s.epoch++
 	s.touchLocked()
 	s.idle.Reset(s.IdleTimeout)
@@ -420,7 +415,7 @@ func (s *Server) use(ctx context.Context, nameOrID string, r policy.Requester, k
 	if s.v == nil {
 		e := event(audit.KindDenied, &r)
 		e.Item, e.Decision, e.Method, e.Key = nameOrID, "locked", kind, keyFP
-		s.appendLocked(e)
+		s.lockedRefusal(e)
 		s.mu.Unlock()
 		return vault.Item{}, nil, ErrLocked
 	}

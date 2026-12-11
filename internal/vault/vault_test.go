@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -443,8 +444,9 @@ func TestWholeFileRollbackRefused(t *testing.T) {
 	if err := os.WriteFile(e.path, gen1, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(e.path, pass, e.be, e.ctr); !errors.Is(err, ErrRollback) {
-		t.Fatalf("err = %v, want ErrRollback", err)
+	if _, err := Open(e.path, pass, e.be, e.ctr); !errors.Is(err, ErrRollback) || !strings.Contains(err.Error(), "restore --force") ||
+		!strings.Contains(err.Error(), "generation") {
+		t.Fatalf("err = %v, want ErrRollback with the generations and a remedy", err)
 	}
 }
 

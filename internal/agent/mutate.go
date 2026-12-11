@@ -100,6 +100,11 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 		if fin.Policy.Mode == vault.PolicyGrace && (fin.Policy.GraceMinutes < 1 || fin.Policy.GraceMinutes > maxGraceMinutes) {
 			return change{}, ErrBadRequest
 		}
+		// Refuse before prompting what Put would refuse after the prompt
+		// (e.g. a grace ssh key changed to type password).
+		if err := vault.CheckPolicyType(fin.Policy, fin.Type); err != nil {
+			return change{}, err
+		}
 		if other, err := v.Get(fin.Name); err == nil && other.ID != cur.ID && other.Name == fin.Name {
 			return change{}, vault.ErrExists
 		}
@@ -115,6 +120,11 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 		}
 		return change{item: cur.Name, reason: fmt.Sprintf("delete %s item", cur.Type), id: cur.ID, version: cur.Version}, nil
 	case "backup":
+		// Never into the data directory: a backup written over counter.json,
+		// audit.log or pending-enroll files would break the vault.
+		if s.insideDataDir(a["out"]) {
+			return change{}, ErrBadRequest
+		}
 		return change{item: "vault", reason: "write backup to " + a["out"]}, nil
 	case "passwd":
 		return change{item: "vault", reason: "change vault passphrase"}, nil

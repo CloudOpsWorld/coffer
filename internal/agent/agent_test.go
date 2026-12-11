@@ -428,7 +428,14 @@ func TestBackupAndBadEnrollCode(t *testing.T) {
 	if _, err := c.Unlock(pass); err != nil {
 		t.Fatal(err)
 	}
-	out := filepath.Join(e.dir, "b.cofferbak")
+	// Never into the data directory (it could overwrite counter.json,
+	// audit.log, pending files).
+	for _, o := range []string{filepath.Join(e.dir, "counter.json"), e.logPath, filepath.Join(e.dir, "b.cofferbak")} {
+		if err := c.Backup(o); !errors.Is(err, ErrBadRequest) {
+			t.Fatalf("Backup to %s: %v, want ErrBadRequest", o, err)
+		}
+	}
+	out := filepath.Join(t.TempDir(), "b.cofferbak")
 	if err := c.Backup(out); err != nil {
 		t.Fatalf("Backup: %v", err)
 	}
@@ -438,7 +445,7 @@ func TestBackupAndBadEnrollCode(t *testing.T) {
 	if _, ok := lastOfKind(e.events(t), audit.KindBackup); !ok {
 		t.Fatal("no backup event")
 	}
-	if _, err := c.EnrollApprove("123456", ""); !errors.Is(err, ErrBadRequest) {
+	if _, err := c.EnrollApprove("123456", filepath.Join(t.TempDir(), "x.coffer")); !errors.Is(err, ErrBadRequest) {
 		t.Fatalf("EnrollApprove with a bad code: %v", err)
 	}
 	if resp, _ := c.Call(Request{Op: "frobnicate"}); resp.OK {
@@ -565,6 +572,44 @@ func TestPresenceUnavailableIsNotDenied(t *testing.T) {
 	ev, ok = lastOfKind(e.events(t), audit.KindDenied)
 	if !ok || ev.Method != "delete" || ev.Decision != "unavailable" {
 		t.Fatalf("delete refusal event: %+v (%v)", ev, ok)
+	}
+}
+
+// A change Put would refuse (grace policy on a non-ssh-key type) is refused
+// before the presence prompt.
+func TestPolicyTypeCheckedBeforePrompt(t *testing.T) {
+	p := &countingPresence{}
+	e := newEnv(t, p, 0)
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Put(PutArgs{Name: "deploy", Type: "ssh-key", Policy: "grace", GraceMinutes: 5}, []byte("k")); err != nil {
+		t.Fatal(err)
+	}
+	m, _ := c.Show("deploy")
+	n := p.count()
+	if _, err := c.Put(PutArgs{ID: m.ID, Type: "password"}, nil); err == nil || !strings.Contains(err.Error(), "grace") {
+		t.Fatalf("type change of a grace item: %v", err)
+	}
+	if p.count() != n {
+		t.Fatal("prompted for a change that is refused anyway")
+	}
+}
+
+// Requests refused while locked are audited unkeyed at most once per
+// (requester, item, op) per window, so a local process cannot grow the log
+// without bound.
+func TestLockedRefusalsRateLimited(t *testing.T) {
+	e := newEnv(t, soft.NewPresence(true), 0)
+	c := e.client(t)
+	for i := 0; i < 50; i++ {
+		c.Get("github")
+		c.List()
+	}
+	evs := e.events(t)
+	if n := countKind(evs, audit.KindDenied); n != 2 {
+		t.Fatalf("%d locked refusal events for 100 refused requests, want 2", n)
 	}
 }
 
@@ -738,7 +783,7 @@ func TestMutationsNeedPresence(t *testing.T) {
 	if err := c.Delete("deploy"); !errors.Is(err, ErrDenied) {
 		t.Fatalf("delete with denied presence: %v", err)
 	}
-	if err := c.Backup(filepath.Join(e.dir, "x.cofferbak")); !errors.Is(err, ErrDenied) {
+	if err := c.Backup(filepath.Join(t.TempDir(), "x.cofferbak")); !errors.Is(err, ErrDenied) {
 		t.Fatalf("backup with denied presence: %v", err)
 	}
 	if err := c.Rekey(); !errors.Is(err, ErrDenied) {

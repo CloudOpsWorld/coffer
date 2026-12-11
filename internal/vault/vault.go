@@ -397,6 +397,16 @@ func finishOpen(path string, h *header, hb, sealed, vdk []byte, ctr hw.Counter) 
 	return v, nil
 }
 
+// rollbackErr explains a rollback refusal and what to do about it; it
+// matches ErrRollback.
+func rollbackErr(fileGen, seen uint64) error {
+	return fmt.Errorf("%w: this file is generation %d, but this machine has already seen generation %d of this vault. "+
+		"Either an older copy of the vault is being opened (for example a re-enrollment or adoption of a vault this "+
+		"machine used before, or an old copy put back), or someone rolled the file back. If you meant to replace this "+
+		"machine's copy with an older state, restore it from a backup with `coffer restore --force <backup>`; "+
+		"otherwise investigate before going on", ErrRollback, fileGen, seen)
+}
+
 // enforceCounter applies the rollback check to a just-decrypted vault and
 // catches a lagging counter up; on failure it closes v.
 func enforceCounter(v *Vault, h *header, ctr hw.Counter) error {
@@ -407,7 +417,7 @@ func enforceCounter(v *Vault, h *header, ctr hw.Counter) error {
 	}
 	if h.Generation < c {
 		v.Close()
-		return ErrRollback
+		return rollbackErr(h.Generation, c)
 	}
 	if h.Generation > c {
 		// The file is ahead (e.g. a crash between write and Advance, or a
@@ -1185,6 +1195,11 @@ func (v *Vault) Close() {
 }
 
 // checkPolicyType enforces that grace windows are only allowed on SSH keys.
+// CheckPolicyType reports whether policy p is allowed on items of type t
+// (grace only on ssh-key items), as Put checks; for validating a change
+// before asking the user to confirm it.
+func CheckPolicyType(p Policy, t ItemType) error { return checkPolicyType(p, t) }
+
 func checkPolicyType(p Policy, t ItemType) error {
 	if p.Mode == PolicyGrace && t != TypeSSHKey {
 		return errors.New("vault: grace policy is only allowed on ssh-key items")

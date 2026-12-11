@@ -238,11 +238,35 @@ type refusal struct {
 func (s *Server) SSHRefused(r policy.Requester, fingerprint, reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	write, suppressed := s.limitRefusal(refusalKey{r.Exe, fingerprint, reason})
+	if !write {
+		return
+	}
+	e := event(audit.KindDenied, &r)
+	e.Decision, e.Method, e.Key = reason, audit.KindSSHSign, fingerprint
+	if suppressed > 0 {
+		e.Method = fmt.Sprintf("%s (+%d similar suppressed)", audit.KindSSHSign, suppressed)
+	}
+	if s.log == nil || s.v == nil {
+		s.appendLocked(e)
+		return
+	}
+	if err := s.log.AppendLocked(e); err != nil { // unkeyed; the next keyed entry covers it
+		auditDropped(e, err)
+	}
+}
+
+// limitRefusal applies the refusal rate limit (refusalWindow) to k, with
+// s.mu held: write is false if the event is to be dropped (counted), else
+// suppressed is how many were dropped since the last one written. Used for
+// every unkeyed refusal a same-user process can trigger at will (SSH
+// refusals, control requests while locked), so none can grow audit.log
+// without bound.
+func (s *Server) limitRefusal(k refusalKey) (write bool, suppressed int) {
 	now := time.Now()
 	if s.refusals == nil {
 		s.refusals = map[refusalKey]*refusal{}
 	}
-	k := refusalKey{r.Exe, fingerprint, reason}
 	if _, ok := s.refusals[k]; !ok && len(s.refusals) >= refusalMax {
 		for kk, v := range s.refusals {
 			if !now.Before(v.until) && v.suppressed == 0 {
@@ -250,7 +274,7 @@ func (s *Server) SSHRefused(r policy.Requester, fingerprint, reason string) {
 			}
 		}
 		if len(s.refusals) >= refusalMax {
-			k = refusalKey{"*", "*", reason} // overflow: one shared bucket per reason
+			k = refusalKey{"*", "*", k.reason} // overflow: one shared bucket per reason
 		}
 	}
 	rf := s.refusals[k]
@@ -260,21 +284,24 @@ func (s *Server) SSHRefused(r policy.Requester, fingerprint, reason string) {
 	}
 	if now.Before(rf.until) {
 		rf.suppressed++
-		return
+		return false, 0
 	}
-	e := event(audit.KindDenied, &r)
-	e.Decision, e.Method, e.Key = reason, audit.KindSSHSign, fingerprint
-	if rf.suppressed > 0 {
-		e.Method = fmt.Sprintf("%s (+%d similar suppressed)", audit.KindSSHSign, rf.suppressed)
-	}
+	suppressed = rf.suppressed
 	rf.until, rf.suppressed = now.Add(refusalWindow), 0
-	if s.log == nil || s.v == nil {
-		s.appendLocked(e)
+	return true, suppressed
+}
+
+// lockedRefusal records (rate-limited, unkeyed) a control request refused
+// because the vault is locked; s.mu held.
+func (s *Server) lockedRefusal(e audit.Event) {
+	write, suppressed := s.limitRefusal(refusalKey{e.Requester, e.Item, "locked " + e.Method})
+	if !write {
 		return
 	}
-	if err := s.log.AppendLocked(e); err != nil { // unkeyed; the next keyed entry covers it
-		auditDropped(e, err)
+	if suppressed > 0 {
+		e.Method = fmt.Sprintf("%s (+%d similar suppressed)", e.Method, suppressed)
 	}
+	s.appendLocked(e)
 }
 
 var _ sshagent.Backend = (*Server)(nil)

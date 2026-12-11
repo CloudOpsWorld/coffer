@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -324,6 +325,24 @@ func cmdAgent(e *Env, args []string) error {
 	if err != nil {
 		return err
 	}
+	// One agent per data directory, for its whole life. Two clients that
+	// auto-start an agent at the same moment would otherwise race for the
+	// SSH and control endpoints, and the loser could end up serving the
+	// control socket without SSH. The second one finds the lock taken and
+	// leaves (quietly when auto-started: the first one serves).
+	release, err := store.Lock(filepath.Join(dir, "agent"))
+	if errors.Is(err, store.ErrBusy) {
+		if *spawned {
+			fmt.Fprintln(e.Stderr, "coffer agent: another agent already runs for this data directory; exiting")
+			return nil
+		}
+		return errors.New("another coffer agent already runs for this data directory (see `coffer status`; " +
+			"stop it with `coffer agent stop`)")
+	}
+	if err != nil {
+		return fmt.Errorf("agent lock: %w", err)
+	}
+	defer release()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	sock, _ := store.SocketPath()

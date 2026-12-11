@@ -2,6 +2,7 @@ package cli
 
 import (
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -81,4 +82,25 @@ func TestAgentStopRecordsShutdownWhileLocked(t *testing.T) {
 		t.Errorf("audit log still held open after shutdown: %v", err)
 	}
 	h.mustRun("agent", "stop") // nothing running: still exit 0
+}
+
+// A second agent for the same data directory does not start: an
+// auto-started one leaves quietly (exit 0), a foreground one fails.
+func TestSecondAgentDoesNotStart(t *testing.T) {
+	h := newHarness(t)
+	dir, err := store.Dir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	release, err := store.Lock(filepath.Join(dir, "agent"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if code := h.run("agent", "--spawned"); code != 0 || !strings.Contains(h.errb.String(), "already runs") {
+		t.Fatalf("second spawned agent: exit %d, stderr %q", code, h.errb.String())
+	}
+	if code := h.run("agent"); code != 1 || !strings.Contains(h.errb.String(), "already runs") {
+		t.Fatalf("second foreground agent: exit %d, stderr %q", code, h.errb.String())
+	}
 }
