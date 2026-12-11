@@ -61,6 +61,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"coffer/internal/store"
 )
 
 // Event kinds.
@@ -197,7 +199,7 @@ func Quarantine(path string) (string, error) {
 	if _, err := os.Lstat(np); err == nil {
 		return "", errors.New("audit: quarantine target exists")
 	}
-	if err := os.Rename(path, np); err != nil {
+	if err := store.Rename(path, np); err != nil {
 		return "", err
 	}
 	l, err := Open(path, nil)

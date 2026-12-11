@@ -19,7 +19,8 @@ var beforeRename func()
 // or the new content, never a mix: the data goes to a temp file (os.CreateTemp: mode 0600) in the
 // same directory, is fsynced, then renamed over path (on Windows os.Rename
 // uses MoveFileEx with REPLACE_EXISTING); on Unix the directory is fsynced
-// afterwards. The temp file is removed on any failure.
+// afterwards. A transient Windows sharing failure of the rename is retried
+// briefly (Rename). The temp file is removed on any failure.
 func WriteAtomic(path string, data []byte) (err error) {
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, filepath.Base(path)+".tmp*")
@@ -45,7 +46,7 @@ func WriteAtomic(path string, data []byte) (err error) {
 	if beforeRename != nil {
 		beforeRename()
 	}
-	if err = os.Rename(tmp, path); err != nil {
+	if err = Rename(tmp, path); err != nil {
 		return err
 	}
 	return syncDir(dir)

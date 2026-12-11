@@ -20,6 +20,7 @@ import (
 
 	"coffer/internal/crypto/sym"
 	"coffer/internal/hw"
+	"coffer/internal/store"
 )
 
 // Default returns the software backend set for the config directory dir.
@@ -278,7 +279,7 @@ func writeAtomic(path string, data []byte) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := store.Rename(tmp, path); err != nil {
 		return err
 	}
 	ok = true
