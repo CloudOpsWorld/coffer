@@ -5,7 +5,7 @@
   .\make.ps1 test    # vet + unit tests; -race only if cgo and a C compiler are available
   .\make.ps1 e2e     # end-to-end tests against a testhooks build of the binary
   .\make.ps1 cross   # CGO_ENABLED=0 builds for every release platform, with and without -tags testhooks (dist\)
-  .\make.ps1 build   # release binary for this machine (coffer.exe)
+  .\make.ps1 build   # release binary for this machine (coffer.exe on Windows, coffer elsewhere)
 #>
 param([ValidateSet('test', 'vet', 'e2e', 'cross', 'build', 'clean')][string]$Target = 'test')
 
@@ -64,6 +64,10 @@ switch ($Target) {
             }
         }
     }
-    'build' { Invoke-WithGoEnv (& go env GOHOSTOS).Trim() (& go env GOHOSTARCH).Trim() { Invoke-Go build -trimpath -o coffer.exe ./cmd/coffer } }
-    'clean' { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue dist, coffer.exe }
+    'build' {
+        $hostOs = (& go env GOHOSTOS).Trim()
+        $out = if ($hostOs -eq 'windows') { 'coffer.exe' } else { 'coffer' }
+        Invoke-WithGoEnv $hostOs (& go env GOHOSTARCH).Trim() { Invoke-Go build -trimpath -o $out ./cmd/coffer }
+    }
+    'clean' { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue dist, coffer.exe, coffer }
 }

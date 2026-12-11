@@ -11,7 +11,17 @@ package main_test
 //     module (all GOOS / build tags: the parser ignores constraints) finds no
 //     such import, no net.Dial* / net.Listen* / net.Dialer / net.ListenConfig
 //     / net.File* outside internal/ipc, only literal "unix" networks inside
-//     it, no raw socket syscalls and no SSH client/server connections.
+//     it, no name resolution (net.Lookup*, net.Resolver, net.DefaultResolver:
+//     DNS is network I/O) anywhere, no raw socket syscalls and no SSH
+//     client/server connections.
+//
+// Known limits, by design:
+//   - The binary links golang.org/x/crypto/ssh (key parsing and the agent
+//     protocol), which contains TCP client code (ssh.Dial). It is linked but
+//     unreachable: no coffer source calls it (checked above).
+//   - `coffer run` and the clipboard helpers execute other programs
+//     (os/exec); what those programs do on the network is outside coffer.
+//     The guard covers coffer's own code only.
 //
 // TestNetGuardCatches feeds both checks fixtures that must be flagged, so a
 // broken guard cannot pass silently.
@@ -47,6 +57,12 @@ var netEndpoint = map[string]bool{
 	"Listen": true, "ListenPacket": true, "ListenTCP": true, "ListenUDP": true, "ListenIP": true,
 	"ListenUnix": true, "ListenUnixgram": true, "ListenMulticastUDP": true,
 	"Dialer": true, "ListenConfig": true, "FileConn": true, "FileListener": true, "FilePacketConn": true,
+}
+
+// netResolve reports whether a net package identifier does name resolution
+// (DNS / hosts lookups), which is network I/O: forbidden everywhere.
+func netResolve(sel string) bool {
+	return strings.HasPrefix(sel, "Lookup") || sel == "Resolver" || sel == "DefaultResolver"
 }
 
 // rawSocket lists socket-creating functions per package path.
@@ -117,6 +133,8 @@ func scanNet(rel string, src []byte) ([]string, error) {
 			return true
 		}
 		switch {
+		case p == "net" && netResolve(s.Sel.Name):
+			bad(s, "net.%s (name resolution is network I/O)", s.Sel.Name)
 		case p == "net" && netEndpoint[s.Sel.Name]:
 			if !inIPC {
 				bad(s, "net.%s outside internal/ipc", s.Sel.Name)
@@ -152,6 +170,10 @@ func TestNetGuardCatches(t *testing.T) {
 		{"dot import", "internal/x/x.go", `package x; import . "net"; var _ = Dial`, 1},
 		{"raw socket", "internal/x/x.go", `package x; import "syscall"; func f() { syscall.Socket(2, 1, 0) }`, 1},
 		{"x/sys/unix socket", "internal/ipc/l.go", `package ipc; import u "golang.org/x/sys/unix"; func f() { u.Socket(2, 1, 0) }`, 1},
+		{"dns lookup", "internal/x/x.go", `package x; import "net"; func f() { net.LookupHost("example.com") }`, 1},
+		{"ip lookup in ipc", "internal/ipc/l.go", `package ipc; import "net"; func f() { net.LookupIP("h") }`, 1},
+		{"resolver", "internal/x/x.go", `package x; import "net"; var r net.Resolver`, 1},
+		{"default resolver", "internal/x/x.go", `package x; import "net"; var _ = net.DefaultResolver`, 1},
 		{"ssh client", "internal/sshagent/k.go", `package s; import "golang.org/x/crypto/ssh"; func f() { ssh.Dial("tcp", "h:22", nil) }`, 1},
 		// Allowed.
 		{"unix listen in ipc", "internal/ipc/l.go", `package ipc; import "net"; func f() { net.Listen("unix", "/s"); net.DialTimeout("unix", "/s", 0) }`, 0},
