@@ -1,10 +1,12 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"os"
+	"strconv"
 
 	"coffer/internal/audit"
 	"coffer/internal/hw"
@@ -25,6 +27,11 @@ func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Res
 		s.lockLocked("user", &r)
 		s.mu.Unlock()
 		return Response{OK: true}
+	case "shutdown": // lock, then end Serve once this answer is written (serveConn)
+		s.mu.Lock()
+		s.lockLocked("shutdown", &r)
+		s.mu.Unlock()
+		return Response{OK: true}
 	case "get":
 		it, secret, err := s.Use(ctx, q.Args["name"], r, audit.KindReveal)
 		if err != nil {
@@ -39,6 +46,8 @@ func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Res
 		return s.withVault(r, q, s.opShow)
 	case "audit-verify":
 		return s.withVault(r, q, s.opAuditVerify)
+	case "audit-show":
+		return s.withVault(r, q, s.opAuditShow)
 	case "put", "delete", "backup", "passwd", "rotate-recovery", "rekey":
 		return s.mutate(ctx, r, q)
 	case "enroll-approve":
@@ -174,4 +183,41 @@ func (s *Server) opAuditVerify(v *vault.Vault, _ *policy.Requester, _ *Request) 
 		return fail(err)
 	}
 	return okData(rep)
+}
+
+// maxAuditShow bounds the entries one audit-show returns.
+const maxAuditShow = 10000
+
+// opAuditShow returns the newest entries of the audit log (Args "last", default
+// 20, at most maxAuditShow), oldest first. Read-only: it parses the file
+// without verifying it (audit-verify does that); events hold no secrets.
+func (s *Server) opAuditShow(_ *vault.Vault, _ *policy.Requester, q *Request) Response {
+	n := 20
+	if a := q.Args["last"]; a != "" {
+		v, err := strconv.Atoi(a)
+		if err != nil || v < 1 {
+			return fail(ErrBadRequest)
+		}
+		n = min(v, maxAuditShow)
+	}
+	b, err := os.ReadFile(s.Log)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fail(err)
+	}
+	var lines [][]byte
+	if t := bytes.TrimRight(b, "\n"); len(t) > 0 {
+		lines = bytes.Split(t, []byte("\n"))
+	}
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	out := make([]audit.Event, 0, len(lines))
+	for _, l := range lines {
+		var e audit.Event
+		if err := json.Unmarshal(l, &e); err != nil {
+			e = audit.Event{Kind: "(unparseable entry)"}
+		}
+		out = append(out, e)
+	}
+	return okData(out)
 }

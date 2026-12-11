@@ -88,6 +88,8 @@ type Server struct {
 	sshN   int               // SSH agent connections in conns
 
 	refusals map[refusalKey]*refusal // rate limiter for unkeyed SSH refusal events (s.mu)
+
+	stop context.CancelFunc // ends Serve (shutdown op); set before the first Accept
 }
 
 // Serve runs the agent until ctx is done, then locks the vault (keyed lock
@@ -117,6 +119,7 @@ func (s *Server) Serve(ctx context.Context) error {
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	s.stop = cancel
 	var svcErr error
 	var svcOnce sync.Once
 	var wg sync.WaitGroup
@@ -345,54 +348,21 @@ func (s *Server) closeVault() {
 	s.idle.Stop()
 }
 
-// attach installs a freshly opened vault: (re)opens the audit log, quarantines
-// and rebases it if it fails verification, seals locked-time events, and
-// arms the idle timer. On error the caller closes v.
+// attach installs a freshly opened vault: (re)opens the audit log (see
+// OpenLog) and arms the idle timer. On error the caller closes v.
 func (s *Server) attach(v *vault.Vault) (quarantined string, err error) {
-	snap, err := v.Snapshot() // authenticated vault id
-	if err != nil {
-		return "", err
-	}
 	if s.log != nil {
 		s.log.Close() // reopen: Open re-reads and checks the whole file
 		s.log = nil
 	}
-	keys := v.LogKeys()
-	defer func() {
-		for _, k := range keys {
-			secmem.Wipe(k)
-		}
-	}()
-	hs, hm := v.LogHead()
-	l, err := audit.Open(s.Log, snap.VaultID)
-	if errors.Is(err, audit.ErrTampered) {
-		l, quarantined, hs, hm, err = s.quarantine(v, keys, hs, hm, snap.VaultID)
-	}
+	l, quarantined, err := OpenLog(v, s.Log)
 	if err != nil {
 		return "", err
 	}
-	seq, mac, err := l.Seal(keys, hs, hm)
-	if errors.Is(err, audit.ErrTampered) && quarantined == "" {
-		// Well-formed but failing MAC/head verification: same treatment.
-		l.Close()
-		l, quarantined, hs, hm, err = s.quarantine(v, keys, hs, hm, snap.VaultID)
-		if err == nil {
-			seq, mac, err = l.Seal(keys, hs, hm)
-		}
-	}
+	snap, err := v.Snapshot()
 	if err != nil {
 		l.Close()
 		return "", err
-	}
-	if seq != hs || !bytes.Equal(mac, hm) {
-		if err := v.SetLogHead(seq, mac); err != nil {
-			l.Close()
-			return "", err
-		}
-		if err := v.Save(); err != nil {
-			l.Close()
-			return "", err
-		}
 	}
 	s.log, s.v, s.vaultID = l, v, snap.VaultID
 	s.epoch++
@@ -401,15 +371,67 @@ func (s *Server) attach(v *vault.Vault) (quarantined string, err error) {
 	return quarantined, nil
 }
 
-// quarantine moves the failing log aside, starts a fresh one and rebases it
-// on the vault's head (the log-quarantined / log-rebased entries record what
-// happened), and saves the new head.
-func (s *Server) quarantine(v *vault.Vault, keys [][]byte, hs uint64, hm []byte, vaultID []byte) (*audit.Log, string, uint64, []byte, error) {
-	np, err := audit.Quarantine(s.Log)
+// OpenLog opens the audit log at path for the unlocked vault v: it
+// quarantines and rebases the log if it fails verification, seals
+// locked-time events, and anchors (SetLogHead + Save) the resulting head in
+// v. It returns the open log and the quarantined file's path, if any. Used by
+// the agent on unlock and by the CLI after an in-process restore.
+func OpenLog(v *vault.Vault, path string) (l *audit.Log, quarantined string, err error) {
+	snap, err := v.Snapshot() // authenticated vault id
+	if err != nil {
+		return nil, "", err
+	}
+	keys := v.LogKeys()
+	defer func() {
+		for _, k := range keys {
+			secmem.Wipe(k)
+		}
+	}()
+	hs, hm := v.LogHead()
+	l, err = audit.Open(path, snap.VaultID)
+	if errors.Is(err, audit.ErrTampered) {
+		l, quarantined, hs, hm, err = quarantineLog(path, v, keys, hs, hm, snap.VaultID)
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	seq, mac, err := l.Seal(keys, hs, hm)
+	if errors.Is(err, audit.ErrTampered) && quarantined == "" {
+		// Well-formed but failing MAC/head verification: same treatment.
+		l.Close()
+		l, quarantined, hs, hm, err = quarantineLog(path, v, keys, hs, hm, snap.VaultID)
+		if err == nil {
+			seq, mac, err = l.Seal(keys, hs, hm)
+		}
+	}
+	if err != nil {
+		if l != nil {
+			l.Close()
+		}
+		return nil, "", err
+	}
+	if seq != hs || !bytes.Equal(mac, hm) {
+		if err := v.SetLogHead(seq, mac); err != nil {
+			l.Close()
+			return nil, "", err
+		}
+		if err := v.Save(); err != nil {
+			l.Close()
+			return nil, "", err
+		}
+	}
+	return l, quarantined, nil
+}
+
+// quarantineLog moves the failing log aside, starts a fresh one and rebases
+// it on the vault's head (the log-quarantined / log-rebased entries record
+// what happened), and saves the new head.
+func quarantineLog(path string, v *vault.Vault, keys [][]byte, hs uint64, hm []byte, vaultID []byte) (*audit.Log, string, uint64, []byte, error) {
+	np, err := audit.Quarantine(path)
 	if err != nil {
 		return nil, "", 0, nil, fmt.Errorf("agent: quarantine audit log: %w", err)
 	}
-	l, err := audit.Open(s.Log, vaultID)
+	l, err := audit.Open(path, vaultID)
 	if err != nil {
 		return nil, "", 0, nil, err
 	}

@@ -1,0 +1,268 @@
+// Package cli implements the coffer command-line interface.
+//
+// Process split (ruling R8): init, restore and backup verify run in-process;
+// everything else talks to the agent daemon over its control socket
+// (package agent), which owns the unlocked vault, policy and audit log.
+//
+// Exit codes: 0 ok, 1 error, 2 usage, 3 denied, 4 locked. A command run by
+// `coffer run` exits with the child's code.
+package cli
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"coffer/internal/agent"
+	"coffer/internal/hw"
+	"coffer/internal/policy"
+	"coffer/internal/store"
+)
+
+// Exit codes.
+const (
+	ExitOK     = 0
+	ExitError  = 1
+	ExitUsage  = 2
+	ExitDenied = 3
+	ExitLocked = 4
+)
+
+// Env is everything a command touches outside the process: standard
+// streams, the terminal, device backends, the agent and the clipboard.
+// DefaultEnv returns the production wiring; tests inject their own.
+type Env struct {
+	Version string
+
+	Stdin          io.Reader
+	Stdout, Stderr io.Writer
+	StdinTTY       func() bool
+	StdoutTTY      func() bool
+
+	// ReadSecret asks for a secret without echo (passphrase, recovery key,
+	// item secret). The caller wipes the result.
+	ReadSecret func(prompt string) ([]byte, error)
+	// ReadLine asks for a non-secret line (with echo), without its newline.
+	ReadLine func(prompt string) (string, error)
+
+	// Backends returns the device backend, presence and rollback counter for
+	// the data directory dir (soft.Default in release builds).
+	Backends func(dir string) (hw.Backend, hw.Presence, hw.Counter)
+
+	// Connect returns a client to the agent, starting it if needed.
+	Connect func() (*agent.Client, error)
+	// Running returns a client to an already running agent, or an error if
+	// none is reachable (never starts one).
+	Running func() (*agent.Client, error)
+
+	Clipboard  Clipboard
+	ClearAfter time.Duration // clipboard auto-clear delay
+}
+
+// usageError makes Run exit with ExitUsage.
+type usageError struct{ msg string }
+
+func (e usageError) Error() string { return e.msg }
+
+func usagef(format string, a ...any) error { return usageError{fmt.Sprintf(format, a...)} }
+
+// exitError carries an explicit exit code (e.g. a child's, for run) without
+// a message.
+type exitError struct{ code int }
+
+func (e exitError) Error() string { return fmt.Sprintf("exit status %d", e.code) }
+
+type command struct {
+	name, args, help string
+	run              func(e *Env, args []string) error
+}
+
+var commands []command
+
+// sleep is time.Sleep (a variable for tests).
+var sleep = time.Sleep
+
+func init() {
+	commands = []command{
+		{"init", "", "create a new vault", cmdInit},
+		{"unlock", "", "unlock the vault in the agent", cmdUnlock},
+		{"lock", "", "lock the vault", cmdLock},
+		{"status", "", "show agent and vault state", cmdStatus},
+		{"add", "<name> --type T [--field k=v]... [--tag t]... [--grace N] [--stdin]", "add an item (secret from the terminal, or stdin with --stdin)", cmdAdd},
+		{"edit", "<name> [--name N] [--type T] [--field k=v]... [--tag t]... [--grace N|--confirm] [--secret|--stdin]", "change an item", cmdEdit},
+		{"rm", "<name>", "delete an item", cmdRm},
+		{"ls", "[--type T] [--tag t]", "list items (no secrets)", cmdLs},
+		{"show", "<name>", "show an item's metadata (no secret)", cmdShow},
+		{"gen-ssh-key", "<name> [--kind ed25519|ecdsa-p256|rsa-4096] [--grace N] [--tag t]...", "generate an SSH key in the vault; prints the public key", cmdGenSSHKey},
+		{"import-ssh-key", "<name> <file> [--grace N] [--tag t]...", "import an SSH private key file", cmdImportSSHKey},
+		{"get", "<name> [--field f] [--reveal]", "write a secret (or a metadata field) to stdout", cmdGet},
+		{"copy", "<name> [--no-clear]", "copy a secret to the clipboard (cleared after 30 s)", cmdCopy},
+		{"run", "--env NAME=item[:field]... -- cmd [args]", "run a command with secrets in its environment", cmdRun},
+		{"git-credential", "get|store|erase", "git credential helper", cmdGitCredential},
+		{"backup", "--out F | verify F [--deep]", "write or verify a signed backup", cmdBackup},
+		{"restore", "<file> [--force]", "restore the vault from a backup (needs the recovery key)", cmdRestore},
+		{"passwd", "", "change the vault passphrase", cmdPasswd},
+		{"rotate-recovery", "", "replace the recovery key", cmdRotateRecovery},
+		{"rekey", "", "rotate the vault data and audit keys", cmdRekey},
+		{"audit", "show [--last N] | verify", "show or verify the audit log", cmdAudit},
+		{"agent", "[--no-ssh]", "run the agent in the foreground", cmdAgent},
+		{"enroll-request", "", "(not implemented yet)", cmdNotImplemented},
+		{"enroll-approve", "<code>", "(not implemented yet)", cmdNotImplemented},
+		{"enroll-complete", "<vault-file>", "(not implemented yet)", cmdNotImplemented},
+		{"version", "", "print the version", cmdVersion},
+	}
+}
+
+// Run executes one coffer command and returns its exit code.
+func Run(args []string, e *Env) int {
+	if len(args) == 0 {
+		printUsage(e.Stderr)
+		return ExitUsage
+	}
+	switch args[0] {
+	case "help", "-h", "--help", "-help":
+		printUsage(e.Stdout)
+		return ExitOK
+	}
+	for _, c := range commands {
+		if c.name == args[0] {
+			return report(e, c.name, c.run(e, args[1:]))
+		}
+	}
+	fmt.Fprintf(e.Stderr, "coffer: unknown command %q\n", args[0])
+	printUsage(e.Stderr)
+	return ExitUsage
+}
+
+func printUsage(w io.Writer) {
+	fmt.Fprintln(w, "usage: coffer <command> [arguments]\n\ncommands:")
+	for _, c := range commands {
+		fmt.Fprintf(w, "  %-16s %s\n  %-16s   %s\n", c.name, c.args, "", c.help)
+	}
+}
+
+// report prints err (if any) and maps it to an exit code.
+func report(e *Env, cmd string, err error) int {
+	var ue usageError
+	var xe exitError
+	switch {
+	case err == nil:
+		return ExitOK
+	case errors.Is(err, flag.ErrHelp):
+		return ExitUsage // the FlagSet already printed its usage
+	case errors.As(err, &ue):
+		fmt.Fprintf(e.Stderr, "coffer %s: %s\n", cmd, ue.msg)
+		return ExitUsage
+	case errors.As(err, &xe):
+		return xe.code
+	case errors.Is(err, agent.ErrDenied), errors.Is(err, hw.ErrDenied):
+		fmt.Fprintf(e.Stderr, "coffer %s: denied\n", cmd)
+		return ExitDenied
+	case errors.Is(err, agent.ErrLocked):
+		fmt.Fprintf(e.Stderr, "coffer %s: the vault is locked; run `coffer unlock`\n", cmd)
+		return ExitLocked
+	case errors.Is(err, agent.ErrNotFound):
+		fmt.Fprintf(e.Stderr, "coffer %s: no such item\n", cmd)
+		return ExitError
+	}
+	fmt.Fprintf(e.Stderr, "coffer %s: %v\n", cmd, err)
+	return ExitError
+}
+
+// flags returns a FlagSet for subcommand cmd that reports errors (not exits).
+func flags(e *Env, cmd string) *flag.FlagSet {
+	fs := flag.NewFlagSet("coffer "+cmd, flag.ContinueOnError)
+	fs.SetOutput(e.Stderr)
+	return fs
+}
+
+// parse parses args with interspersed flags and positionals (flag stops at
+// the first positional; we continue after it). "--" ends flag parsing.
+func parse(fs *flag.FlagSet, args []string) ([]string, error) {
+	var pos []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil, err
+			}
+			return nil, usageError{err.Error()}
+		}
+		rest := fs.Args()
+		if len(rest) == 0 {
+			return pos, nil
+		}
+		// Did Parse stop at "--"? Then everything after it is positional.
+		if consumed := len(args) - len(rest); consumed > 0 && args[consumed-1] == "--" {
+			return append(pos, rest...), nil
+		}
+		pos = append(pos, rest[0])
+		args = rest[1:]
+	}
+}
+
+// multi is a repeatable string flag.
+type multi []string
+
+func (m *multi) String() string     { return strings.Join(*m, ",") }
+func (m *multi) Set(v string) error { *m = append(*m, v); return nil }
+
+// keyValues parses k=v pairs (fields). An empty value is allowed (edit uses
+// it to delete a field).
+func keyValues(kvs []string) (map[string]string, error) {
+	if len(kvs) == 0 {
+		return nil, nil
+	}
+	m := map[string]string{}
+	for _, kv := range kvs {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			return nil, usagef("--field wants key=value, got %q", kv)
+		}
+		m[k] = v
+	}
+	return m, nil
+}
+
+// connect returns a client to the agent (starting it if needed).
+func connect(e *Env) (*agent.Client, error) {
+	c, err := e.Connect()
+	if err != nil {
+		if dir, derr := store.Dir(); derr == nil {
+			return nil, fmt.Errorf("cannot reach the agent: %w (see %s)", err, filepath.Join(dir, "agent.log"))
+		}
+		return nil, fmt.Errorf("cannot reach the agent: %w", err)
+	}
+	return c, nil
+}
+
+// clean sanitises vault-originated text for display (policy.Clean).
+func clean(s string) string { return policy.Clean(s) }
+
+func sortedKeys(m map[string]string) []string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	return ks
+}
+
+func cmdVersion(e *Env, args []string) error {
+	fs := flags(e, "version")
+	if pos, err := parse(fs, args); err != nil {
+		return err
+	} else if len(pos) > 0 {
+		return usagef("no arguments expected")
+	}
+	fmt.Fprintln(e.Stdout, "coffer", e.Version)
+	return nil
+}
+
+func cmdNotImplemented(e *Env, args []string) error {
+	return errors.New("not implemented yet (device transfer arrives in a later release)")
+}

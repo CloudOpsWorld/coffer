@@ -1,0 +1,89 @@
+//go:build testhooks
+
+// Test hooks (ruling R7), compiled only with -tags testhooks; release builds
+// do not contain this file (see TestReleaseBuildExcludesTestHooks):
+//
+//	COFFER_TEST_BACKEND=fake   file-backed fake hardware key (below)
+//	COFFER_TEST_PRESENCE=auto  presence prompts approve immediately
+//
+// and passphrases / confirmations may be piped on stdin. COFFER_HOME (data
+// directory) is honoured by every build.
+
+package main
+
+import (
+	"crypto/rand"
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+
+	"coffer/internal/crypto/sym"
+	"coffer/internal/hw"
+	"coffer/internal/hw/soft"
+)
+
+func init() {
+	Version += "+testhooks"
+	pipedSecrets = true
+	release := backends
+	backends = func(dir string) (hw.Backend, hw.Presence, hw.Counter) {
+		be, pr, ctr := release(dir)
+		if os.Getenv("COFFER_TEST_BACKEND") == "fake" {
+			be = fileFake{dir: dir}
+		}
+		if os.Getenv("COFFER_TEST_PRESENCE") == "auto" {
+			pr = soft.NewPresence(true)
+		}
+		return be, pr, ctr
+	}
+}
+
+// fileFake is soft.FakeHardware made usable across processes (`coffer init`
+// enrolls in the CLI process, the agent unlocks in another): its master key
+// lives in <dir>/fakehw.key (0600) instead of process memory, and any handle
+// is accepted. Test use only: anyone who can read the data directory can
+// compute the "hardware" secret.
+type fileFake struct{ dir string }
+
+func (fileFake) Name() string          { return "fake-hardware" }
+func (fileFake) Strength() hw.Strength { return hw.StrengthHardware }
+
+func (fileFake) Enroll([]byte) ([]byte, error) {
+	h := make([]byte, 16)
+	_, err := rand.Read(h)
+	return h, err
+}
+
+func (f fileFake) Secret(handle []byte, _ hw.Prompt) ([]byte, error) {
+	m, err := f.master()
+	if err != nil {
+		return nil, err
+	}
+	return sym.Derive(m, "fake hw", handle), nil
+}
+
+func (fileFake) Delete([]byte) error { return nil }
+
+func (f fileFake) master() ([]byte, error) {
+	p := filepath.Join(f.dir, "fakehw.key")
+	if m, err := os.ReadFile(p); err == nil && len(m) == 32 {
+		return m, nil
+	}
+	m := make([]byte, 32)
+	if _, err := rand.Read(m); err != nil {
+		return nil, err
+	}
+	fh, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, fs.ErrExist) { // created concurrently
+		return os.ReadFile(p)
+	}
+	if err != nil {
+		return nil, err
+	}
+	_, err = fh.Write(m)
+	if cerr := fh.Close(); err == nil {
+		err = cerr
+	}
+	return m, err
+}

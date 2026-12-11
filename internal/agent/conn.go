@@ -94,5 +94,9 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 		if err != nil {
 			return
 		}
+		if q.Op == "shutdown" && resp.OK {
+			s.stop() // after the answer is written
+			return
+		}
 	}
 }

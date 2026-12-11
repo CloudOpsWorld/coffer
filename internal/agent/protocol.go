@@ -10,6 +10,7 @@
 //	status                        Data: Status (does not count as activity)
 //	unlock          Secret=pass   Data: UnlockInfo
 //	lock
+//	shutdown                      lock, then stop the agent (after answering)
 //	list                          Data: []ItemMeta
 //	show            name          Data: ItemMeta (no secret)
 //	get             name          Data: ItemMeta, Secret: the item secret
@@ -17,6 +18,7 @@
 //	delete          name
 //	backup          out           (Save, then signed backup to out)
 //	audit-verify                  Data: audit.Report
+//	audit-show      last          Data: []audit.Event (newest `last`, default 20; unverified)
 //	passwd          Secret=new passphrase
 //	rotate-recovery               Secret: the new recovery key (display form)
 //	rekey

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
@@ -109,6 +110,9 @@ func (c *Client) Unlock(pass []byte) (info UnlockInfo, err error) {
 
 func (c *Client) Lock() error { _, err := c.do("lock", nil, nil, nil); return err }
 
+// Shutdown locks the vault and stops the agent.
+func (c *Client) Shutdown() error { _, err := c.do("shutdown", nil, nil, nil); return err }
+
 func (c *Client) List() (items []ItemMeta, err error) {
 	_, err = c.do("list", nil, nil, &items)
 	return
@@ -151,6 +155,17 @@ func (c *Client) AuditVerify() (rep audit.Report, err error) {
 	return
 }
 
+// AuditShow returns the newest n audit log entries (n <= 0: the agent's
+// default), oldest first. The log is not verified (see AuditVerify).
+func (c *Client) AuditShow(n int) (evs []audit.Event, err error) {
+	var args map[string]string
+	if n > 0 {
+		args = map[string]string{"last": strconv.Itoa(n)}
+	}
+	_, err = c.do("audit-show", args, nil, &evs)
+	return
+}
+
 // Passwd changes the vault passphrase. The caller keeps newPass.
 func (c *Client) Passwd(newPass []byte) error {
 	_, err := c.do("passwd", nil, newPass, nil)
@@ -168,14 +183,25 @@ func (c *Client) EnrollApprove(code string) error {
 	return err
 }
 
-// spawnAgent starts `<this executable> agent` detached from the caller's
-// terminal / console. (The `agent` subcommand is wired up by the CLI task.)
+// spawnAgent starts `<this executable> agent --spawned` detached from the caller's
+// terminal / console, with its stdout and stderr appended to agent.log in
+// store.Dir() (0600), so messages such as dropped audit events are kept.
 var spawnAgent = func() error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(exe, "agent")
+	dir, err := store.Dir()
+	if err != nil {
+		return err
+	}
+	lf, err := os.OpenFile(filepath.Join(dir, "agent.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("agent: open agent.log: %w", err)
+	}
+	defer lf.Close() // the child has its own handle
+	cmd := exec.Command(exe, "agent", "--spawned")
+	cmd.Stdout, cmd.Stderr = lf, lf
 	cmd.SysProcAttr = detached()
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("agent: start: %w", err)

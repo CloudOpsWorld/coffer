@@ -1,0 +1,225 @@
+package cli
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/exec"
+	"os/signal"
+	"strings"
+
+	"coffer/internal/secmem"
+)
+
+func cmdGet(e *Env, args []string) error {
+	fs := flags(e, "get")
+	field := fs.String("field", "", "print this non-secret metadata field instead of the secret")
+	reveal := fs.Bool("reveal", false, "allow printing the secret to a terminal")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return usagef("usage: coffer get <name> [--field f] [--reveal]")
+	}
+	tty := e.StdoutTTY()
+	c, err := connect(e)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	if *field != "" {
+		m, err := c.Show(pos[0])
+		if err != nil {
+			return err
+		}
+		v, ok := m.Fields[*field]
+		if !ok {
+			return fmt.Errorf("item has no field %q", *field)
+		}
+		if tty {
+			fmt.Fprintln(e.Stdout, clean(v))
+		} else {
+			fmt.Fprint(e.Stdout, v)
+		}
+		return nil
+	}
+	if tty && !*reveal {
+		return errors.New("refusing to print a secret to a terminal: pipe or redirect the output, use `coffer copy`, or add --reveal")
+	}
+	secret, err := c.Get(pos[0])
+	if err != nil {
+		return err
+	}
+	defer secmem.Wipe(secret)
+	if _, err := e.Stdout.Write(secret); err != nil {
+		return err
+	}
+	if tty {
+		fmt.Fprintln(e.Stdout)
+	}
+	return nil
+}
+
+// Clipboard is the system clipboard.
+type Clipboard interface {
+	// Write puts secret on the clipboard and returns a token identifying
+	// this content (it must not be or contain the secret).
+	Write(secret []byte) (token any, err error)
+	// Holds reports whether the clipboard still holds the content Write put
+	// there (false if anything else was copied since, or on doubt).
+	Holds(token any) bool
+	// Clear empties the clipboard.
+	Clear() error
+}
+
+func cmdCopy(e *Env, args []string) error {
+	fs := flags(e, "copy")
+	noClear := fs.Bool("no-clear", false, "do not clear the clipboard after 30 s")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return usagef("usage: coffer copy <name> [--no-clear]")
+	}
+	if a, ok := e.Clipboard.(interface{ Available() error }); ok {
+		if err := a.Available(); err != nil {
+			return err // before revealing anything
+		}
+	}
+	c, err := connect(e)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	secret, err := c.Get(pos[0])
+	if err != nil {
+		return err
+	}
+	tok, err := e.Clipboard.Write(secret)
+	secmem.Wipe(secret)
+	if err != nil {
+		return err
+	}
+	if *noClear {
+		fmt.Fprintln(e.Stderr, "copied to the clipboard (it will NOT be cleared automatically)")
+		return nil
+	}
+	fmt.Fprintf(e.Stderr, "copied to the clipboard; clearing in %s (keep this running, Ctrl-C keeps it)\n", e.ClearAfter)
+	sleep(e.ClearAfter)
+	if !e.Clipboard.Holds(tok) {
+		fmt.Fprintln(e.Stderr, "clipboard changed since; left alone")
+		return nil
+	}
+	if err := e.Clipboard.Clear(); err != nil {
+		return fmt.Errorf("clear clipboard: %w", err)
+	}
+	fmt.Fprintln(e.Stderr, "clipboard cleared")
+	return nil
+}
+
+// envSpec is one `--env NAME=item[:field]`.
+type envSpec struct{ name, item, field string }
+
+func parseEnvSpec(s string) (envSpec, error) {
+	name, ref, ok := strings.Cut(s, "=")
+	if !ok || name == "" || ref == "" {
+		return envSpec{}, usagef("--env wants NAME=item[:field], got %q", s)
+	}
+	sp := envSpec{name: name, item: ref}
+	if i := strings.LastIndexByte(ref, ':'); i > 0 && i < len(ref)-1 {
+		sp.item, sp.field = ref[:i], ref[i+1:]
+	}
+	return sp, nil
+}
+
+// cmdRun runs a command with secrets in its environment only. The values
+// are built in buffers that are wiped once the child has started; the child
+// exit code is propagated.
+func cmdRun(e *Env, args []string) error {
+	fs := flags(e, "run")
+	var envs multi
+	fs.Var(&envs, "env", "`NAME=item[:field]`: set NAME to the item's secret (or metadata field); repeatable")
+	if err := fs.Parse(args); err != nil { // stops at the command: its flags are its own
+		if errors.Is(err, flag.ErrHelp) {
+			return err
+		}
+		return usageError{err.Error()}
+	}
+	argv := fs.Args()
+	if len(argv) == 0 || len(envs) == 0 {
+		return usagef("usage: coffer run --env NAME=item[:field]... -- cmd [args]")
+	}
+	specs := make([]envSpec, 0, len(envs))
+	for _, s := range envs {
+		sp, err := parseEnvSpec(s)
+		if err != nil {
+			return err
+		}
+		specs = append(specs, sp)
+	}
+	c, err := connect(e)
+	if err != nil {
+		return err
+	}
+	var bufs [][]byte
+	defer func() {
+		for _, b := range bufs {
+			secmem.Wipe(b)
+		}
+	}()
+	envv := os.Environ()
+	for _, sp := range specs {
+		var val []byte
+		if sp.field != "" {
+			m, err := c.Show(sp.item)
+			if err != nil {
+				c.Close()
+				return err
+			}
+			v, ok := m.Fields[sp.field]
+			if !ok {
+				c.Close()
+				return fmt.Errorf("item %q has no field %q", clean(sp.item), clean(sp.field))
+			}
+			val = []byte(v)
+		} else if val, err = c.Get(sp.item); err != nil {
+			c.Close()
+			return err
+		}
+		b := make([]byte, 0, len(sp.name)+1+len(val))
+		b = append(append(append(b, sp.name...), '='), val...)
+		secmem.Wipe(val)
+		bufs = append(bufs, b)
+		envv = append(envv, aliasString(b)) // aliases b: wiped below
+	}
+	c.Close()
+
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Env = envv
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = e.Stdin, e.Stdout, e.Stderr
+	// Ctrl-C goes to the child (same process group); we wait for it.
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt)
+	defer signal.Stop(sig)
+	err = cmd.Start()
+	for _, b := range bufs {
+		secmem.Wipe(b) // the child has its own copy now
+	}
+	cmd.Env = nil
+	if err != nil {
+		return err
+	}
+	err = cmd.Wait()
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		code := ee.ExitCode()
+		if code < 0 {
+			code = ExitError // killed by a signal
+		}
+		return exitError{code}
+	}
+	return err
+}

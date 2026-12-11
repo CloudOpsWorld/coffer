@@ -1,0 +1,85 @@
+package cli
+
+import (
+	"fmt"
+	"io"
+	"os"
+
+	"coffer/internal/backup"
+	"coffer/internal/crypto/recovery"
+	"coffer/internal/secmem"
+	"coffer/internal/store"
+	"coffer/internal/vault"
+)
+
+// cmdInit creates the vault in-process (vault.Create holds store.Lock on the
+// vault path). The recovery key is printed exactly once.
+func cmdInit(e *Env, args []string) error {
+	fs := flags(e, "init")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return usagef("no arguments expected")
+	}
+	vp, err := store.VaultPath()
+	if err != nil {
+		return err
+	}
+	if _, err := os.Lstat(vp); err == nil {
+		return fmt.Errorf("a vault already exists at %s", vp)
+	}
+	warnSyncFolder(e, vp)
+	pass, err := readNewPassphrase(e, "vault passphrase")
+	if err != nil {
+		return err
+	}
+	defer secmem.Wipe(pass)
+	dir, err := store.Dir()
+	if err != nil {
+		return err
+	}
+	be, _, ctr := e.Backends(dir)
+	v, rk, err := vault.Create(vp, pass, be, ctr)
+	if err != nil {
+		return err
+	}
+	defer v.Close()
+	defer rk.Wipe()
+
+	fmt.Fprintf(e.Stdout, "Vault created: %s\n\n", vp)
+	display := showRecoveryKey(e.Stdout, rk, backup.Fingerprint(v.BackupSigningPublic()))
+	defer secmem.Wipe(display)
+	if v.Weak() {
+		fmt.Fprintln(e.Stderr, "WARNING: no hardware key protects this vault: it is protected by the passphrase alone.")
+	}
+	if err := confirmLastGroup(e, display); err != nil {
+		v.Close()
+		os.Remove(vp)
+		return fmt.Errorf("%w; the new vault was discarded: run `coffer init` again", err)
+	}
+	fmt.Fprintln(e.Stdout, "Recovery key confirmed. Run `coffer unlock` to start using the vault.")
+	return nil
+}
+
+// showRecoveryKey prints the recovery key (the only time it is shown) and
+// the backup-signing fingerprint, returning the display form for
+// confirmation (the caller wipes it).
+func showRecoveryKey(w io.Writer, rk *recovery.Key, fingerprint string) []byte {
+	display := []byte(rk.String())
+	fmt.Fprintln(w, "RECOVERY KEY - shown only this once. Write it down and keep it offline;")
+	fmt.Fprintln(w, "it is the only way to restore a backup or recover a lost device:")
+	fmt.Fprintf(w, "\n    %s\n\n", display)
+	fmt.Fprintf(w, "Backup-signing fingerprint: %s\n", fingerprint)
+	fmt.Fprintln(w, "(`coffer backup verify` shows this fingerprint for backups signed by this vault.)")
+	fmt.Fprintln(w)
+	return display
+}
+
+func warnSyncFolder(e *Env, path string) {
+	if prov, ok := store.InSyncFolder(path); ok {
+		fmt.Fprintf(e.Stderr, "WARNING: %s is inside a %s folder. Syncing the vault file between machines can roll it back "+
+			"or fork it; use `coffer backup` for copies instead, or set COFFER_HOME to a local folder.\n", path, prov)
+	}
+}
