@@ -186,7 +186,7 @@ func cmdRotateRecovery(e *Env, args []string) error {
 	fmt.Fprintln(e.Stdout, "The recovery key was replaced; the old one no longer opens this vault (older backups still need the OLD key).")
 	fmt.Fprintln(e.Stdout)
 	fmt.Fprintln(e.Stdout, "NEW RECOVERY KEY - shown only this once. Write it down and keep it offline:")
-	fmt.Fprintf(e.Stdout, "\n    %s\n\n", display)
+	writeKey(e.Stdout, display)
 	fmt.Fprintf(e.Stdout, "Backup-signing fingerprint: %s (changed: make a fresh backup now)\n\n", fp)
 	if err := confirmLastGroup(e, display); err != nil {
 		return fmt.Errorf("%w. The new key IS in effect: if you did not save it, run `coffer rotate-recovery` again", err)
@@ -236,10 +236,10 @@ func cmdAudit(e *Env, args []string) error {
 			return err
 		}
 		for _, ev := range evs {
-			parts := []string{strconv.FormatUint(ev.Seq, 10), ev.Time.Local().Format(time.RFC3339), ev.Kind}
+			parts := []string{strconv.FormatUint(ev.Seq, 10), ev.Time.Local().Format(time.RFC3339), clean(ev.Kind)}
 			add := func(k, v string) {
 				if v != "" {
-					parts = append(parts, k+"="+strconv.Quote(v))
+					parts = append(parts, k+"="+strconv.Quote(clean(v)))
 				}
 			}
 			add("item", ev.Item)
@@ -253,7 +253,7 @@ func cmdAudit(e *Env, args []string) error {
 			if !ev.Keyed {
 				parts = append(parts, "(unkeyed)")
 			}
-			fmt.Fprintln(e.Stdout, clean(strings.Join(parts, " ")))
+			fmt.Fprintln(e.Stdout, strings.Join(parts, " "))
 		}
 		return nil
 	case "verify":
@@ -273,13 +273,14 @@ func cmdAudit(e *Env, args []string) error {
 			}
 			return err
 		}
-		switch {
-		case rep.Rebased && rep.QuarantinedSHA256 == emptySHA256:
-			fmt.Fprintf(e.Stdout, "NOTE: this log was started fresh from the vault's anchor with no earlier local entries "+
-				"(e.g. the vault was restored on this machine); the empty file %s marks the start.\n", clean(rep.QuarantinedName))
-		case rep.Rebased:
-			fmt.Fprintf(e.Stdout, "WARNING: this log was rebased after an earlier verification failure. History before the "+
-				"rebase is in the quarantined file %s (SHA-256 %s).\n", clean(rep.QuarantinedName), clean(rep.QuarantinedSHA256))
+		if rep.Rebased {
+			fmt.Fprintf(e.Stdout, "WARNING: this log was rebased: it was started anew from the vault's anchor after a "+
+				"verification failure. History before the rebase is in the quarantined file %s (SHA-256 %s).\n",
+				clean(rep.QuarantinedName), clean(rep.QuarantinedSHA256))
+			if rep.QuarantinedSHA256 == emptySHA256 {
+				fmt.Fprintln(e.Stdout, "WARNING: the quarantined file is EMPTY: expected right after `coffer restore` onto a machine "+
+					"without the vault's log; otherwise the audit log was deleted or emptied.")
+			}
 		}
 		fmt.Fprintf(e.Stdout, "audit log OK: %d entries verified, chain anchored in the vault\n", rep.Entries)
 		return nil
@@ -360,5 +361,5 @@ func isSSHEndpointErr(err error) bool {
 }
 
 // emptySHA256 is SHA-256 of no bytes: the quarantined "log" of a vault
-// restored onto a machine without its log.
+// restored onto a machine without its log - or of a deleted / emptied log.
 const emptySHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"

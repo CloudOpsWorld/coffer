@@ -1,0 +1,120 @@
+package cli
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"coffer/internal/store"
+)
+
+func TestBackupVerifyRestoreAudit(t *testing.T) {
+	h := newHarness(t)
+	h.initUnlocked()
+	rk := recoveryRE.FindString(h.firstInitOutput())
+	h.addToken("gh", "tok-123")
+	out := filepath.Join(t.TempDir(), "b.cofferbak")
+	h.mustRun("backup", "--out", out)
+	h.mustRun("backup", "verify", out)
+	if !strings.Contains(h.out.String(), "generation") || !strings.Contains(h.out.String(), "fingerprint") {
+		t.Errorf("backup verify output:\n%s", h.out.String())
+	}
+	// Recovery key with arbitrary whitespace / line breaks.
+	h.secrets = []string{strings.ReplaceAll(rk, "-", " \r\n\t")}
+	h.mustRun("backup", "verify", out, "--deep")
+	h.secrets = []string{rk[:len(rk)-1] + flip(rk[len(rk)-1])}
+	if code := h.run("backup", "verify", out, "--deep"); code != 1 || !strings.Contains(h.errb.String(), "checksum") {
+		t.Errorf("bad checksum: exit %d, stderr %q", code, h.errb.String())
+	}
+	h.secrets = []string{"not a key"}
+	if code := h.run("backup", "verify", out, "--deep"); code != 1 || !strings.Contains(h.errb.String(), "format") {
+		t.Errorf("bad format: exit %d, stderr %q", code, h.errb.String())
+	}
+
+	h.mustRun("audit", "verify")
+	h.mustRun("audit", "show", "--last", "3")
+	if n := strings.Count(strings.TrimSpace(h.out.String()), "\n") + 1; n != 3 {
+		t.Errorf("audit show --last 3 printed %d lines:\n%s", n, h.out.String())
+	}
+	if strings.Contains(h.out.String(), "tok-123") {
+		t.Error("secret in audit show")
+	}
+
+	// Restore on a fresh machine (new home, new agent).
+	h2 := newHarness(t)
+	h2.secrets = []string{rk, testPass, testPass}
+	h2.mustRun("restore", out)
+	if !strings.Contains(h2.out.String()+h2.errb.String(), "rotate-recovery") {
+		t.Errorf("restore does not prompt recovery-key rotation:\n%s%s", h2.out.String(), h2.errb.String())
+	}
+	if !strings.Contains(h2.errb.String(), "stopped the running agent") {
+		t.Errorf("restore did not stop the running agent: %s", h2.errb.String())
+	}
+	h2.startAgent()
+	h2.secrets = []string{testPass}
+	h2.mustRun("unlock")
+	h2.mustRun("get", "gh")
+	if h2.out.String() != "tok-123" {
+		t.Errorf("restored secret = %q", h2.out.String())
+	}
+	h2.mustRun("audit", "verify")
+
+	// Restoring again over the now-known vault needs --force.
+	h2.mustRun("lock")
+	h2.secrets = []string{rk, testPass, testPass}
+	if code := h2.run("restore", out); code != 1 || !strings.Contains(h2.errb.String(), "--force") {
+		t.Errorf("restore over existing vault: exit %d, stderr %q", code, h2.errb.String())
+	}
+	if len(h2.secrets) != 3 {
+		t.Error("restore asked for secrets before refusing an existing vault")
+	}
+	h2.secrets = []string{rk, testPass, testPass}
+	h2.mustRun("restore", out, "--force")
+	h2.startAgent()
+	h2.secrets = []string{testPass}
+	h2.mustRun("unlock")
+	h2.mustRun("audit", "verify")
+
+	// The vault file is gone but this machine knows the vault (counter):
+	// a plain restore would roll it back.
+	vp, _ := store.VaultPath()
+	h2.mustRun("lock")
+	h2.mustRun("agent", "stop")
+	if err := os.Remove(vp); err != nil {
+		t.Fatal(err)
+	}
+	h2.secrets = []string{rk, testPass, testPass}
+	if code := h2.run("restore", out); code != 1 || !strings.Contains(h2.errb.String(), "already uses this vault") {
+		t.Errorf("restore of a known vault: exit %d, stderr %q", code, h2.errb.String())
+	}
+}
+
+func flip(c byte) string {
+	if c == 'A' {
+		return "B"
+	}
+	return "A"
+}
+
+// firstInitOutput returns what init printed (recorded by initUnlocked).
+func (h *harness) firstInitOutput() string { return h.initOut }
+
+func TestAuditVerifyTampered(t *testing.T) {
+	h := newHarness(t)
+	h.initUnlocked()
+	h.addToken("gh", "tok-123")
+	lp, _ := store.LogPath()
+	b, err := os.ReadFile(lp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = bytes.Replace(b, []byte(`"kind":"put"`), []byte(`"kind":"pux"`), 1)
+	if err := os.WriteFile(lp, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := h.run("audit", "verify"); code != 1 || !strings.Contains(strings.ToLower(h.errb.String()), "tamper") {
+		t.Errorf("tampered log: exit %d, stderr %q", code, h.errb.String())
+	}
+}

@@ -70,11 +70,19 @@ func showRecoveryKey(w io.Writer, rk *recovery.Key, fingerprint string) []byte {
 	display := []byte(rk.String())
 	fmt.Fprintln(w, "RECOVERY KEY - shown only this once. Write it down and keep it offline;")
 	fmt.Fprintln(w, "it is the only way to restore a backup or recover a lost device:")
-	fmt.Fprintf(w, "\n    %s\n\n", display)
+	writeKey(w, display)
 	fmt.Fprintf(w, "Backup-signing fingerprint: %s\n", fingerprint)
 	fmt.Fprintln(w, "(`coffer backup verify` shows this fingerprint for backups signed by this vault.)")
 	fmt.Fprintln(w)
 	return display
+}
+
+// writeKey prints a displayed recovery key on its own indented line. The
+// bytes go straight to w, not through fmt's pooled (never wiped) buffers.
+func writeKey(w io.Writer, display []byte) {
+	io.WriteString(w, "\n    ")
+	w.Write(display)
+	io.WriteString(w, "\n\n")
 }
 
 func warnSyncFolder(e *Env, path string) {

@@ -241,7 +241,20 @@ func connect(e *Env) (*agent.Client, error) {
 }
 
 // clean sanitises vault-originated text for display (policy.Clean).
-func clean(s string) string { return policy.Clean(s) }
+// policy.Clean caps its result at 256 runes; clean applies it to each
+// 256-rune chunk, so long values (an RSA public key, audit lines) are shown
+// in full with the same filtering.
+func clean(s string) string {
+	r := []rune(s)
+	if len(r) <= 256 {
+		return policy.Clean(s)
+	}
+	var b strings.Builder
+	for i := 0; i < len(r); i += 256 {
+		b.WriteString(policy.Clean(string(r[i:min(i+256, len(r))])))
+	}
+	return b.String()
+}
 
 func sortedKeys(m map[string]string) []string {
 	ks := make([]string, 0, len(m))
