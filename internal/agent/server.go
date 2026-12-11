@@ -420,6 +420,10 @@ func (s *Server) use(ctx context.Context, nameOrID string, r policy.Requester, k
 		s.mu.Unlock()
 		return vault.Item{}, nil, ErrLocked
 	}
+	if nameOrID == "" { // the SSH agent audits locked attempts with ""; never resolve it
+		s.mu.Unlock()
+		return vault.Item{}, nil, vault.ErrNotFound
+	}
 	v, epoch := s.v, s.epoch
 	s.touchLocked()
 	it, err := v.Get(nameOrID)
