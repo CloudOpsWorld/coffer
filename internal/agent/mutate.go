@@ -127,11 +127,17 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 		if err != nil {
 			return change{}, ErrBadRequest
 		}
-		if out := a["out"]; out != "" && (sameFile(out, s.Vault) || sameFile(out, s.Log)) {
-			return change{}, ErrBadRequest
+		reason := "Approve enrolling new device " + fp
+		if out := a["out"]; out != "" {
+			// Never inside the data directory (vault, audit log, counters,
+			// pending files): the copy is meant to leave the machine.
+			if InsideDir(out, filepath.Dir(s.Vault)) || InsideDir(out, filepath.Dir(s.Log)) {
+				return change{}, ErrBadRequest
+			}
+			reason += " and write a copy of the vault to " + out
 		}
-		return change{item: "vault", reason: "Approve enrolling new device " + fp + "? " +
-			"(the fingerprint must match the new machine's screen)", fingerprint: fp}, nil
+		return change{item: "vault", reason: reason + "? (the fingerprint must match the new machine's screen)",
+			fingerprint: fp}, nil
 	}
 	return change{}, ErrBadRequest
 }
@@ -430,15 +436,29 @@ func (s *Server) opEnrollApprove(v *vault.Vault, r *policy.Requester, q *Request
 	return okData(info)
 }
 
-// sameFile reports whether a and b name the same file: the same existing
-// file, or the same cleaned absolute path (case-insensitively).
-func sameFile(a, b string) bool {
-	if sa, err := os.Stat(a); err == nil {
-		if sb, err := os.Stat(b); err == nil && os.SameFile(sa, sb) {
-			return true
+// InsideDir reports whether path p lies in directory dir (or is dir), by
+// cleaned absolute path and by resolved symlinks, case-insensitively (which
+// at worst over-refuses on case-sensitive file systems).
+func InsideDir(p, dir string) bool {
+	under := func(p, dir string) bool {
+		ap, err1 := filepath.Abs(p)
+		ad, err2 := filepath.Abs(dir)
+		if err1 != nil || err2 != nil {
+			return true // cannot tell: refuse
 		}
+		ap, ad = strings.ToLower(filepath.Clean(ap)), strings.ToLower(filepath.Clean(ad))
+		return ap == ad || strings.HasPrefix(ap, strings.TrimRight(ad, string(filepath.Separator))+string(filepath.Separator))
 	}
-	aa, err1 := filepath.Abs(a)
-	bb, err2 := filepath.Abs(b)
-	return err1 == nil && err2 == nil && strings.EqualFold(filepath.Clean(aa), filepath.Clean(bb))
+	if under(p, dir) {
+		return true
+	}
+	rd, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return false
+	}
+	rp := p
+	if r, err := filepath.EvalSymlinks(filepath.Dir(p)); err == nil {
+		rp = filepath.Join(r, filepath.Base(p))
+	}
+	return under(rp, rd)
 }

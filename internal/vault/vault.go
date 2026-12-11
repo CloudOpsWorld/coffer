@@ -327,18 +327,23 @@ func Open(path string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, erro
 // OpenWithKEM unlocks the vault with an X-Wing private key, trying the
 // recovery slot and every unexpired transfer slot.
 func OpenWithKEM(path string, priv *xwing.PrivateKey, ctr hw.Counter) (*Vault, error) {
-	return openKEM(path, priv, ctr, false)
+	return openKEM(path, priv, ctr, false, nil)
 }
 
 // OpenWithTransferKey is OpenWithKEM restricted to unexpired transfer slots:
 // the recovery slot is never tried. Device transfer uses it, so a file whose
 // recovery slot happens to be wrapped to the (public) transfer key is not
 // accepted as an approved transfer.
-func OpenWithTransferKey(path string, priv *xwing.PrivateKey, ctr hw.Counter) (*Vault, error) {
-	return openKEM(path, priv, ctr, true)
+//
+// verify (if not nil) is called on the opened vault - whose header is then
+// authenticated - BEFORE the rollback counter is read or advanced; if it
+// fails, the vault is closed and its error returned with nothing written
+// anywhere (not even this machine's counter).
+func OpenWithTransferKey(path string, priv *xwing.PrivateKey, ctr hw.Counter, verify func(*Vault) error) (*Vault, error) {
+	return openKEM(path, priv, ctr, true, verify)
 }
 
-func openKEM(path string, priv *xwing.PrivateKey, ctr hw.Counter, transferOnly bool) (*Vault, error) {
+func openKEM(path string, priv *xwing.PrivateKey, ctr hw.Counter, transferOnly bool, verify func(*Vault) error) (*Vault, error) {
 	h, hb, sealed, err := readVault(path)
 	if err != nil {
 		return nil, err
@@ -353,7 +358,20 @@ func openKEM(path string, priv *xwing.PrivateKey, ctr hw.Counter, transferOnly b
 		if err != nil {
 			continue
 		}
-		return finishOpen(path, h, hb, sealed, vdk, ctr)
+		v, err := decryptBody(path, h, hb, sealed, vdk, ctr)
+		if err != nil {
+			return nil, err
+		}
+		if verify != nil {
+			if err := verify(v); err != nil {
+				v.Close()
+				return nil, err
+			}
+		}
+		if err := enforceCounter(v, h, ctr); err != nil {
+			return nil, err
+		}
+		return v, nil
 	}
 	return nil, ErrNoSlot
 }
@@ -373,24 +391,33 @@ func finishOpen(path string, h *header, hb, sealed, vdk []byte, ctr hw.Counter) 
 	if err != nil {
 		return nil, err
 	}
+	if err := enforceCounter(v, h, ctr); err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+// enforceCounter applies the rollback check to a just-decrypted vault and
+// catches a lagging counter up; on failure it closes v.
+func enforceCounter(v *Vault, h *header, ctr hw.Counter) error {
 	c, err := ctr.Read(h.VaultID)
 	if err != nil {
 		v.Close()
-		return nil, fmt.Errorf("vault: read counter: %w", err)
+		return fmt.Errorf("vault: read counter: %w", err)
 	}
 	if h.Generation < c {
 		v.Close()
-		return nil, ErrRollback
+		return ErrRollback
 	}
 	if h.Generation > c {
 		// The file is ahead (e.g. a crash between write and Advance, or a
 		// fresh machine): catch the counter up so older copies are refused.
 		if err := ctr.Advance(h.VaultID, h.Generation); err != nil {
 			v.Close()
-			return nil, fmt.Errorf("vault: advance counter: %w", err)
+			return fmt.Errorf("vault: advance counter: %w", err)
 		}
 	}
-	return v, nil
+	return nil
 }
 
 // decryptBody takes ownership of vdk (wiping it on failure), opens and
@@ -606,7 +633,9 @@ func (v *Vault) SaveNew(dest string) (err error) {
 		return err
 	}
 	if err := v.ctr.Advance(v.hdr.VaultID, gen); err != nil {
-		os.Remove(dest)
+		if rerr := os.Remove(dest); rerr != nil {
+			return fmt.Errorf("vault: advance counter: %w; and removing the new file failed (delete %s by hand): %v", err, dest, rerr)
+		}
 		return fmt.Errorf("vault: advance counter: %w", err)
 	}
 	v.hdr.Generation = gen
@@ -985,6 +1014,42 @@ func (v *Vault) LogKeys() [][]byte {
 		out = append(out, bytes.Clone(v.oldLogKeys[i:i+32]))
 	}
 	return append(out, bytes.Clone(v.logKey))
+}
+
+// StartNewLog gives the vault a fresh audit-log genesis, for a vault adopted
+// on another machine (device transfer) whose log stays behind: it returns
+// the old anchor (for the new log's first entry to reference), clears the
+// anchor, forgets every previous log key and installs a fresh random log
+// key. Persisted by the next Save / SaveNew.
+func (v *Vault) StartNewLog() (srcSeq uint64, srcMAC []byte, err error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return 0, nil, ErrClosed
+	}
+	nk := make([]byte, 32)
+	defer secmem.Wipe(nk)
+	if _, err := rand.Read(nk); err != nil {
+		return 0, nil, err
+	}
+	if v.hdr.LogHead != nil {
+		srcSeq, srcMAC = v.hdr.LogHead.Seq, bytes.Clone(v.hdr.LogHead.MAC)
+	}
+	v.hdr.LogHead = nil
+	secmem.Wipe(v.oldLogKeys)
+	v.oldLogKeys = nil
+	secmem.Wipe(v.prevLogKey)
+	v.hasPrevLog = false
+	copy(v.logKey, nk)
+	v.dirty = true
+	return srcSeq, srcMAC, nil
+}
+
+// ID returns a copy of the vault id (authenticated once the vault is open).
+func (v *Vault) ID() []byte {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return bytes.Clone(v.hdr.VaultID)
 }
 
 // LogHead returns the audit-log anchor stored in the header (0, nil if none).

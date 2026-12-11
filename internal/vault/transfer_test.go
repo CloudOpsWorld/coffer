@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"bytes"
 	"errors"
 	"io/fs"
 	"os"
@@ -222,7 +223,7 @@ func TestOpenWithTransferKeyIgnoresRecoverySlot(t *testing.T) {
 		t.Fatalf("OpenWithKEM via recovery slot: %v", err)
 	}
 	w.Close()
-	if _, err := OpenWithTransferKey(e.path, tk.KEM(), e.ctr); !errors.Is(err, ErrNoSlot) {
+	if _, err := OpenWithTransferKey(e.path, tk.KEM(), e.ctr, nil); !errors.Is(err, ErrNoSlot) {
 		t.Fatalf("OpenWithTransferKey via recovery slot: %v", err)
 	}
 	// With a real transfer slot it opens.
@@ -232,9 +233,89 @@ func TestOpenWithTransferKeyIgnoresRecoverySlot(t *testing.T) {
 	if err := v.Save(); err != nil {
 		t.Fatal(err)
 	}
-	x, err := OpenWithTransferKey(e.path, tk.KEM(), e.ctr)
+	x, err := OpenWithTransferKey(e.path, tk.KEM(), e.ctr, nil)
 	if err != nil {
 		t.Fatalf("OpenWithTransferKey via transfer slot: %v", err)
 	}
 	x.Close()
+}
+
+// A failing verify (wrong vault) leaves this machine's counter untouched.
+func TestOpenWithTransferKeyVerifiesBeforeCounter(t *testing.T) {
+	src := newEnv(t, soft.NewNone())
+	v, _ := src.create(t)
+	tk := transferKey(t)
+	if err := v.AddTransferSlot(tk.KEM().Public(), time.Now().Add(15*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	dst := newEnv(t, soft.NewNone())
+	boom := errors.New("not the approved vault")
+	var seen []byte
+	if _, err := OpenWithTransferKey(src.path, tk.KEM(), dst.ctr, func(w *Vault) error {
+		seen = w.BackupSigningPublic()
+		return boom
+	}); !errors.Is(err, boom) {
+		t.Fatalf("verify error not returned: %v", err)
+	}
+	if !bytes.Equal(seen, v.BackupSigningPublic()) {
+		t.Error("verify did not see the opened vault")
+	}
+	if c, _ := dst.ctr.Read(v.hdr.VaultID); c != 0 {
+		t.Fatalf("counter advanced to %d before verification passed", c)
+	}
+	w, err := OpenWithTransferKey(src.path, tk.KEM(), dst.ctr, func(*Vault) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if c, _ := dst.ctr.Read(v.hdr.VaultID); c != v.Generation() {
+		t.Fatalf("counter %d after a verified open, want %d", c, v.Generation())
+	}
+}
+
+func TestStartNewLog(t *testing.T) {
+	e := newEnv(t, soft.NewNone())
+	v, _ := e.create(t)
+	if err := v.SetLogHead(7, bytes.Repeat([]byte{9}, 32)); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Rekey(); err != nil { // leaves a previous log key behind
+		t.Fatal(err)
+	}
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(v.LogKeys()); n != 2 {
+		t.Fatalf("setup: %d log keys", n)
+	}
+	before := v.LogKey()
+	seq, mac, err := v.StartNewLog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seq != 7 || !bytes.Equal(mac, bytes.Repeat([]byte{9}, 32)) {
+		t.Errorf("old head = %d %x", seq, mac)
+	}
+	if v.PrevLogKey() != nil {
+		t.Error("previous log key kept")
+	}
+	if bytes.Equal(v.LogKey(), before) {
+		t.Error("log key not replaced")
+	}
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	w := e.open(t, pass)
+	if n := len(w.LogKeys()); n != 1 {
+		t.Errorf("LogKeys after StartNewLog+Save: %d, want 1", n)
+	}
+	if s, m := w.LogHead(); s != 0 || m != nil {
+		t.Errorf("LogHead = %d %x, want 0, nil", s, m)
+	}
+	if !bytes.Equal(w.LogKey(), v.LogKey()) {
+		t.Error("new log key not persisted")
+	}
 }

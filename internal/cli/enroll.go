@@ -2,9 +2,12 @@ package cli
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"time"
@@ -21,14 +24,24 @@ import (
 // run in-process on the new machine (R8; it has no vault yet), enroll-approve
 // goes through the old machine's agent (presence confirmation, audit).
 
+// maxCodeFile bounds a --code-file read (a code is about 1950 characters).
+const maxCodeFile = 16 << 10
+
 func cmdEnrollRequest(e *Env, args []string) error {
-	if err := noArgs(e, "enroll-request", args); err != nil {
+	fs := flags(e, "enroll-request")
+	codeFile := fs.String("code-file", "", "also write the enrollment code (public) to this `file`, to carry it to the old machine")
+	pos, err := parse(fs, args)
+	if err != nil {
 		return err
+	}
+	if len(pos) > 0 {
+		return usagef("usage: coffer enroll-request [--code-file FILE]")
 	}
 	vp, err := store.VaultPath()
 	if err != nil {
 		return err
 	}
+	warnExpiredPending(e)
 	req, err := transfer.NewRequest()
 	if errors.Is(err, transfer.ErrVaultExists) {
 		return fmt.Errorf("a vault already exists at %s; enroll-request sets up a machine that has none", vp)
@@ -37,12 +50,22 @@ func cmdEnrollRequest(e *Env, args []string) error {
 		return err
 	}
 	defer req.Wipe()
+	if *codeFile != "" {
+		// The code is the public key: not secret, so world-readable is fine.
+		if err := os.WriteFile(*codeFile, []byte(req.Encode()+"\n"), 0o644); err != nil {
+			return fmt.Errorf("the request was created but writing the code file failed: %w", err)
+		}
+	}
 	w := e.Stdout
 	fmt.Fprintf(w, "Enrollment request created; valid until %s (%d minutes).\n\n", req.Expires().Local().Format("15:04:05"),
 		int(transfer.Lifetime/time.Minute))
 	fmt.Fprintf(w, "Fingerprint: %s\n\n", req.Fingerprint())
 	fmt.Fprintln(w, "On the OLD machine (vault unlocked), run:")
 	fmt.Fprintln(w)
+	if *codeFile != "" {
+		fmt.Fprintf(w, "    coffer enroll-approve --code-file %s --out FILE\n\n", filepath.Base(*codeFile))
+		fmt.Fprintf(w, "(after copying %s there), or paste the code:\n\n", *codeFile)
+	}
 	fmt.Fprintf(w, "    coffer enroll-approve %s --out FILE\n\n", req.Encode())
 	fmt.Fprintln(w, "check that it shows the same fingerprint, note the VAULT fingerprint it prints, copy FILE here, then run:")
 	fmt.Fprintln(w)
@@ -50,26 +73,77 @@ func cmdEnrollRequest(e *Env, args []string) error {
 	return nil
 }
 
+// warnExpiredPending removes an expired pending request (best effort) and
+// says so; problems are warnings only.
+func warnExpiredPending(e *Env) {
+	if _, _, err := transfer.PendingStatus(); err != nil && !errors.Is(err, transfer.ErrNoRequest) {
+		fmt.Fprintln(e.Stderr, pendingProblem(err))
+	}
+}
+
+// pendingProblem describes a PendingStatus error for the user.
+func pendingProblem(err error) string {
+	switch {
+	case err == transfer.ErrExpired: // removed cleanly
+		return "note: removed an expired enrollment request"
+	case errors.Is(err, transfer.ErrExpired):
+		return fmt.Sprintf("WARNING: an expired enrollment request could not be fully removed: %v", err)
+	}
+	return fmt.Sprintf("WARNING: pending enrollment request: %v", err)
+}
+
+// statusPending is `coffer status`'s line about a pending enrollment
+// request (expired ones are removed); "" if there is none.
+func statusPending() string {
+	fp, exp, err := transfer.PendingStatus()
+	switch {
+	case err == nil:
+		return fmt.Sprintf("enroll: pending request %s, valid until %s", fp, exp.Local().Format("15:04:05"))
+	case errors.Is(err, transfer.ErrNoRequest):
+		return ""
+	}
+	return pendingProblem(err)
+}
+
 func cmdEnrollApprove(e *Env, args []string) error {
 	fs := flags(e, "enroll-approve")
 	out := fs.String("out", "", "also copy the vault file (with the transfer slot) to this `file`")
+	codeFile := fs.String("code-file", "", "read the enrollment code from this `file` (- for stdin) instead of the command line")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
 	}
-	if len(pos) != 1 {
-		return usagef("usage: coffer enroll-approve <code> [--out FILE]")
+	const usage = "usage: coffer enroll-approve <code> | --code-file FILE|- [--out FILE]"
+	var code string
+	switch {
+	case len(pos) == 1 && *codeFile == "":
+		code = pos[0]
+	case len(pos) == 0 && *codeFile != "":
+		if code, err = readCodeFile(e, *codeFile); err != nil {
+			return err
+		}
+	default:
+		return usagef("%s (give the code exactly once)", usage)
 	}
-	// Check the code before connecting or prompting.
-	if _, _, err := transfer.DecodeCode(pos[0]); err != nil {
+	// Check everything we can before connecting or prompting.
+	if _, _, err := transfer.DecodeCode(code); err != nil {
 		return errors.New("not a valid enrollment code (copy the whole code `coffer enroll-request` printed on the new machine)")
+	}
+	if *out != "" {
+		dir, err := store.Dir()
+		if err != nil {
+			return err
+		}
+		if agent.InsideDir(*out, dir) {
+			return fmt.Errorf("--out %s is inside coffer's data directory %s; write the copy somewhere you will carry it from", *out, dir)
+		}
 	}
 	c, err := unlockedClient(e)
 	if err != nil {
 		return err
 	}
 	defer c.Close()
-	info, err := c.EnrollApprove(pos[0], *out)
+	info, err := c.EnrollApprove(code, *out)
 	if err != nil {
 		return err
 	}
@@ -91,9 +165,30 @@ func cmdEnrollApprove(e *Env, args []string) error {
 	return nil
 }
 
+// readCodeFile reads an enrollment code from path, or from stdin for "-".
+func readCodeFile(e *Env, path string) (string, error) {
+	var r io.Reader = e.Stdin
+	if path != "-" {
+		f, err := os.Open(path)
+		if err != nil {
+			return "", err
+		}
+		defer f.Close()
+		r = f
+	}
+	b, err := io.ReadAll(io.LimitReader(r, maxCodeFile+1))
+	if err != nil {
+		return "", err
+	}
+	if len(b) > maxCodeFile {
+		return "", fmt.Errorf("%s is too large to be an enrollment code", path)
+	}
+	return string(b), nil
+}
+
 // cmdEnrollComplete adopts the copied vault on the new machine, in-process
 // (vault.SaveNew holds store.Lock on the vault path), after stopping any
-// running agent (its audit log handle would block the log being rebased).
+// running agent (it may hold the audit log open).
 func cmdEnrollComplete(e *Env, args []string) error {
 	pos, err := parse(flags(e, "enroll-complete"), args)
 	if err != nil {
@@ -142,14 +237,13 @@ func cmdEnrollComplete(e *Env, args []string) error {
 	}
 	// The request code is public, so anyone could hand over a vault of their
 	// own wrapped to it: the user must type the vault fingerprint the old
-	// machine showed. Checked here against the (not yet authenticated)
-	// header, and again by transfer.Complete once the vault is open.
-	fileFP := transfer.VaultFingerprint(fi.BackupSignPub)
+	// machine showed. transfer.Complete checks it against the header before
+	// opening and again once the open has authenticated the header.
 	typed, err := e.ReadLine("Vault fingerprint shown by `coffer enroll-approve` on the old machine: ")
 	if err != nil {
 		return err
 	}
-	if !transfer.SameFingerprint(typed, fileFP) {
+	if !transfer.SameFingerprint(typed, transfer.VaultFingerprint(fi.BackupSignPub)) {
 		return fmt.Errorf("vault fingerprint mismatch: %s is NOT the vault approved on your old machine (or the "+
 			"fingerprint was mistyped). Do not use this file; copy the file enroll-approve named. Nothing was written", src)
 	}
@@ -162,22 +256,33 @@ func cmdEnrollComplete(e *Env, args []string) error {
 	}
 	defer secmem.Wipe(pass)
 	be, _, ctr := e.Backends(dir)
-	v, err := transfer.Complete(src, req, fileFP, pass, be, ctr)
-	if errors.Is(err, transfer.ErrExpired) {
-		transfer.ClearPending()
-	}
+	nl := &newLog{path: lp}
+	v, source, err := transfer.Complete(src, req, typed, pass, be, ctr, func(v *vault.Vault, s transfer.Source) error {
+		return nl.start(v, req.Fingerprint(), s)
+	})
 	if err != nil {
+		if uerr := nl.undo(); uerr != nil {
+			fmt.Fprintf(e.Stderr, "WARNING: undoing the new audit log failed: %v\n", uerr)
+		}
+		if errors.Is(err, transfer.ErrExpired) {
+			if cerr := transfer.ClearPending(); cerr != nil {
+				fmt.Fprintf(e.Stderr, "WARNING: could not remove the expired request: %v\n", cerr)
+			}
+		}
 		return err
 	}
 	defer v.Close()
 	cerr := transfer.ClearPending()
-	q, aerr := auditEnrollComplete(v, lp, req.Fingerprint(), fi.Generation)
 
 	w := e.Stdout
 	fmt.Fprintf(w, "This machine now has its own vault at %s (enrollment %s, items: %d).\n", vp, req.Fingerprint(), len(v.Items()))
-	fmt.Fprintf(w, "  copied from generation %d of the old machine's vault (vault fingerprint %s, confirmed)\n", fi.Generation, fileFP)
-	if aerr == nil && q != "" {
-		fmt.Fprintln(w, "  audit log: started anew on this machine (the old machine keeps its own history)")
+	fmt.Fprintf(w, "  copied from generation %d of the old machine's vault (vault fingerprint %s, confirmed)\n",
+		source.Gen, source.VaultFP)
+	fmt.Fprintln(w, "  audit log: a new log starts here; its first entry records the old machine's log head,")
+	fmt.Fprintln(w, "  whose history stays in the old machine's log")
+	if nl.quarantined != "" {
+		fmt.Fprintf(w, "  an audit.log left over from an earlier vault on this machine was moved aside to %s\n",
+			filepath.Base(nl.quarantined))
 	}
 	if v.Weak() {
 		fmt.Fprintln(e.Stderr, "WARNING: no hardware key protects this vault: it is protected by the passphrase alone.")
@@ -189,32 +294,70 @@ func cmdEnrollComplete(e *Env, args []string) error {
 	if cerr != nil {
 		fmt.Fprintf(e.Stderr, "WARNING: could not remove the pending request files: %v\n", cerr)
 	}
-	if aerr != nil {
-		return fmt.Errorf("enrollment completed but was NOT recorded in the audit log: %w", aerr)
-	}
 	return nil
 }
 
-// auditEnrollComplete opens the audit log for the adopted vault (its header
-// anchor points at the old machine's log, so a fresh log is quarantined and
-// rebased on it, as after a restore) and records a keyed enroll-complete
-// event anchored in the vault.
-func auditEnrollComplete(v *vault.Vault, logPath, fingerprint string, srcGen uint64) (quarantined string, err error) {
-	l, quarantined, err := agent.OpenLog(v, logPath)
-	if err != nil {
-		return "", err
+// newLog starts the adopted vault's audit log (clean genesis) before the
+// vault is written, so the vault is written once with the log head in it.
+type newLog struct {
+	path        string
+	quarantined string // a leftover log moved aside
+	created     bool
+}
+
+// start moves a leftover audit.log aside (audit.Quarantine), creates the new
+// log for v's (authenticated) vault id, writes the keyed enroll-complete
+// entry referencing the source vault and its log head, and anchors it in v.
+func (n *newLog) start(v *vault.Vault, requestFP string, s transfer.Source) error {
+	if _, err := os.Lstat(n.path); err == nil {
+		q, err := audit.Quarantine(n.path)
+		if err != nil {
+			return fmt.Errorf("move aside the existing audit log: %w", err)
+		}
+		n.quarantined = q
+	} else if !os.IsNotExist(err) {
+		return err
 	}
+	l, err := audit.Open(n.path, v.ID())
+	if err != nil {
+		return err
+	}
+	n.created = true
 	defer l.Close()
 	key := v.LogKey()
 	defer secmem.Wipe(key)
-	ev := audit.Event{Kind: audit.KindEnrollComplete, Item: "device " + fingerprint,
-		Method: "transfer from generation " + strconv.FormatUint(srcGen, 10)}
-	seq, mac, err := l.Append(key, ev)
-	if err == nil {
-		err = v.SetLogHead(seq, mac)
+	head := "source log head: none"
+	if s.LogSeq != 0 {
+		head = "source log head seq=" + strconv.FormatUint(s.LogSeq, 10) + " mac=" + hex.EncodeToString(s.LogMAC)
 	}
-	if err == nil {
-		err = v.Save()
+	seq, mac, err := l.Append(key, audit.Event{
+		Kind:     audit.KindEnrollComplete,
+		Item:     "device " + requestFP,
+		Key:      "vault " + s.VaultFP,
+		Decision: "source generation " + strconv.FormatUint(s.Gen, 10),
+		Method:   head,
+	})
+	if err != nil {
+		return err
 	}
-	return quarantined, err
+	return v.SetLogHead(seq, mac)
+}
+
+// undo removes a log start created for a vault that was then not written,
+// and puts a moved-aside leftover log back.
+func (n *newLog) undo() error {
+	var errs []error
+	if n.created {
+		if err := os.Remove(n.path); err != nil && !os.IsNotExist(err) {
+			errs = append(errs, err)
+		}
+		n.created = false
+	}
+	if n.quarantined != "" {
+		if err := os.Rename(n.quarantined, n.path); err != nil {
+			errs = append(errs, err)
+		}
+		n.quarantined = ""
+	}
+	return errors.Join(errs...)
 }

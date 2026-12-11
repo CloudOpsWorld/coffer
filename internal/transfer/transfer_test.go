@@ -13,6 +13,7 @@ import (
 
 	"coffer/internal/hw"
 	"coffer/internal/hw/soft"
+	"coffer/internal/store"
 	"coffer/internal/vault"
 )
 
@@ -51,11 +52,22 @@ func oldVault(t *testing.T, m *machine) *vault.Vault {
 	if err := v.Put(vault.Item{Name: "gh", Type: vault.TypeToken, Secret: []byte("tok-123")}); err != nil {
 		t.Fatal(err)
 	}
+	// An audit anchor and a rekey (two log keys), as a used vault has.
+	if err := v.SetLogHead(oldHeadSeq, oldHeadMAC); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Rekey(); err != nil {
+		t.Fatal(err)
+	}
 	if err := v.Save(); err != nil {
 		t.Fatal(err)
 	}
 	return v
 }
+
+const oldHeadSeq = 42
+
+var oldHeadMAC = bytes.Repeat([]byte{0xab}, 32)
 
 func slotTypes(t *testing.T, path string) []string {
 	t.Helper()
@@ -131,7 +143,7 @@ func TestTransferHappyPath(t *testing.T) {
 	}
 	srcGen := v.Generation()
 
-	w, err := Complete(copied, req, fpOf(v), newPass, newM.be, newM.ctr)
+	w, src, err := Complete(copied, req, fpOf(v), newPass, newM.be, newM.ctr, nil)
 	if err != nil {
 		t.Fatalf("Complete: %v", err)
 	}
@@ -143,6 +155,19 @@ func TestTransferHappyPath(t *testing.T) {
 	}
 	if w.Generation() != srcGen+1 {
 		t.Errorf("generation %d, want %d", w.Generation(), srcGen+1)
+	}
+	if src.Gen != srcGen || src.VaultFP != fpOf(v) || src.LogSeq != oldHeadSeq || !bytes.Equal(src.LogMAC, oldHeadMAC) {
+		t.Errorf("Source = %+v", src)
+	}
+	// A clean audit-log genesis: one fresh key, no anchor.
+	if n := len(w.LogKeys()); n != 1 {
+		t.Errorf("new vault has %d log keys, want 1", n)
+	}
+	if s, m := w.LogHead(); s != 0 || m != nil {
+		t.Errorf("new vault log head %d %x, want none", s, m)
+	}
+	if bytes.Equal(w.LogKey(), v.LogKey()) {
+		t.Error("new vault shares the old machine's log key")
 	}
 	w.Close()
 
@@ -181,7 +206,7 @@ func TestTransferSlotRemovedAfterComplete(t *testing.T) {
 	defer req.Wipe()
 	oldDeletes := countDeletes(oldM.be)
 
-	w, err := Complete(copied, req, fpOf(v), newPass, newM.be, newM.ctr)
+	w, _, err := Complete(copied, req, fpOf(v), newPass, newM.be, newM.ctr, nil)
 	if err != nil {
 		t.Fatalf("Complete: %v", err)
 	}
@@ -232,7 +257,7 @@ func TestTransferExpired(t *testing.T) {
 			t.Errorf("%s left behind after expiry: %v", f, err)
 		}
 	}
-	if _, err := Complete(copied, req, fpOf(v), newPass, newM.be, newM.ctr); !errors.Is(err, ErrExpired) {
+	if _, _, err := Complete(copied, req, fpOf(v), newPass, newM.be, newM.ctr, nil); !errors.Is(err, ErrExpired) {
 		t.Fatalf("Complete with expired request: %v", err)
 	}
 	if _, err := os.Stat(newM.vaultPath()); !errors.Is(err, os.ErrNotExist) {
@@ -248,7 +273,7 @@ func TestTransferExpired(t *testing.T) {
 	if got := slotTypes(t, copied2); countOf(got, "transfer") != 1 {
 		t.Errorf("expired transfer slot survived Save: %v", got)
 	}
-	if _, err := Complete(copied2, req2, fpOf(v), newPass, newM.be, newM.ctr); !errors.Is(err, vault.ErrNoSlot) {
+	if _, _, err := Complete(copied2, req2, fpOf(v), newPass, newM.be, newM.ctr, nil); !errors.Is(err, vault.ErrNoSlot) {
 		t.Fatalf("Complete with expired slot: %v", err)
 	}
 	if _, err := os.Stat(newM.vaultPath()); !errors.Is(err, os.ErrNotExist) {
@@ -284,7 +309,7 @@ func TestTransferWrongRequestFails(t *testing.T) {
 	if other.Fingerprint() == req.Fingerprint() {
 		t.Fatal("two requests share a fingerprint")
 	}
-	if _, err := Complete(copied, other, fpOf(v), newPass, newM.be, newM.ctr); !errors.Is(err, vault.ErrNoSlot) {
+	if _, _, err := Complete(copied, other, fpOf(v), newPass, newM.be, newM.ctr, nil); !errors.Is(err, vault.ErrNoSlot) {
 		t.Fatalf("Complete with the wrong request: %v", err)
 	}
 	if _, err := os.Stat(newM.vaultPath()); !errors.Is(err, os.ErrNotExist) {
@@ -310,7 +335,7 @@ func TestCompleteRefusesExistingVault(t *testing.T) {
 	if err := os.WriteFile(newM.vaultPath(), []byte("existing"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Complete(copied, req, fpOf(v), newPass, newM.be, newM.ctr); !errors.Is(err, ErrVaultExists) {
+	if _, _, err := Complete(copied, req, fpOf(v), newPass, newM.be, newM.ctr, nil); !errors.Is(err, ErrVaultExists) {
 		t.Fatalf("Complete over an existing vault: %v", err)
 	}
 	if b, _ := os.ReadFile(newM.vaultPath()); string(b) != "existing" {
@@ -475,7 +500,7 @@ func TestCompleteRejectsAttackerVault(t *testing.T) {
 	if fpOf(ev) == fpOf(v) {
 		t.Fatal("two vaults share a fingerprint")
 	}
-	if _, err := Complete(evilFile, req, fpOf(v), newPass, newM.be, newM.ctr); !errors.Is(err, ErrVaultMismatch) {
+	if _, _, err := Complete(evilFile, req, fpOf(v), newPass, newM.be, newM.ctr, nil); !errors.Is(err, ErrVaultMismatch) {
 		t.Fatalf("attacker vault with the approved vault's fingerprint: %v", err)
 	}
 	if _, err := os.Stat(newM.vaultPath()); !errors.Is(err, os.ErrNotExist) {
@@ -484,8 +509,14 @@ func TestCompleteRejectsAttackerVault(t *testing.T) {
 	if n := countEnrolls(newM.be); n != 0 {
 		t.Errorf("device enrolled %d times for a rejected vault", n)
 	}
+	// Nothing written anywhere: not even this machine's rollback counter.
+	eb, _ := os.ReadFile(evilFile)
+	efi, _ := vault.InspectFile(eb)
+	if c, _ := newM.ctr.Read(efi.VaultID); c != 0 {
+		t.Errorf("counter advanced to %d for a rejected vault", c)
+	}
 	for _, typed := range []string{"", "0000000000000000"} {
-		if _, err := Complete(evilFile, req, typed, newPass, newM.be, newM.ctr); !errors.Is(err, ErrVaultMismatch) {
+		if _, _, err := Complete(evilFile, req, typed, newPass, newM.be, newM.ctr, nil); !errors.Is(err, ErrVaultMismatch) {
 			t.Errorf("fingerprint %q: %v", typed, err)
 		}
 	}
@@ -505,4 +536,99 @@ func TestSameFingerprint(t *testing.T) {
 			t.Errorf("SameFingerprint(%q, %q) = %v", c.a, c.b, got)
 		}
 	}
+}
+
+// beforeWrite runs on the adopted vault (new log genesis in place) before
+// the single vault write; its error aborts with nothing written.
+func TestCompleteBeforeWrite(t *testing.T) {
+	oldM, newM := newMachine(t), newMachine(t)
+	v := oldVault(t, oldM)
+	defer v.Close()
+	req, copied := approveAndCopy(t, oldM, newM, v, time.Now())
+	defer req.Wipe()
+	boom := errors.New("log unavailable")
+	_, _, err := Complete(copied, req, fpOf(v), newPass, newM.be, newM.ctr, func(w *vault.Vault, src Source) error {
+		if src.LogSeq != oldHeadSeq || len(w.LogKeys()) != 1 {
+			t.Errorf("hook sees src %+v, %d log keys", src, len(w.LogKeys()))
+		}
+		if _, err := os.Stat(newM.vaultPath()); !errors.Is(err, os.ErrNotExist) {
+			t.Error("vault written before the hook")
+		}
+		return boom
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("hook error: %v", err)
+	}
+	if _, err := os.Stat(newM.vaultPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("vault written although the hook failed")
+	}
+	if d := countDeletes(newM.be); d != countEnrolls(newM.be) {
+		t.Errorf("enrolled device key not cleaned up: %v", newM.be.Calls())
+	}
+	// The hook's SetLogHead is in the single write.
+	w, _, err := Complete(copied, req, fpOf(v), newPass, newM.be, newM.ctr, func(w *vault.Vault, _ Source) error {
+		return w.SetLogHead(1, bytes.Repeat([]byte{1}, 32))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen := w.Generation()
+	w.Close()
+	x, err := vault.Open(newM.vaultPath(), newPass, newM.be, newM.ctr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer x.Close()
+	if s, _ := x.LogHead(); s != 1 || x.Generation() != gen {
+		t.Errorf("head %d gen %d (want 1, %d)", s, x.Generation(), gen)
+	}
+}
+
+// status uses PendingStatus: it reports a live request and removes an
+// expired one.
+func TestPendingStatus(t *testing.T) {
+	m := newMachine(t)
+	m.use()
+	if _, _, err := PendingStatus(); !errors.Is(err, ErrNoRequest) {
+		t.Fatalf("no request: %v", err)
+	}
+	req, err := NewRequest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer req.Wipe()
+	fp, exp, err := PendingStatus()
+	if err != nil || fp != req.Fingerprint() || !exp.Equal(req.Expires()) {
+		t.Fatalf("PendingStatus = %q %v %v", fp, exp, err)
+	}
+	defer func(f func() time.Time) { now = f }(now)
+	now = func() time.Time { return time.Now().Add(Lifetime + time.Minute) }
+	if _, _, err := PendingStatus(); err != ErrExpired {
+		t.Fatalf("expired: %v (want exactly ErrExpired: removed cleanly)", err)
+	}
+	if _, err := os.Stat(filepath.Join(m.dir, pendingName)); !errors.Is(err, os.ErrNotExist) {
+		t.Error("expired request not removed")
+	}
+}
+
+// The pending files are written and read under store.Lock.
+func TestPendingLocked(t *testing.T) {
+	m := newMachine(t)
+	m.use()
+	unlock, err := store.Lock(filepath.Join(m.dir, pendingName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewRequest(); !errors.Is(err, store.ErrBusy) {
+		t.Errorf("NewRequest while locked: %v", err)
+	}
+	if _, err := LoadRequest(); !errors.Is(err, store.ErrBusy) {
+		t.Errorf("LoadRequest while locked: %v", err)
+	}
+	unlock()
+	req, err := NewRequest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Wipe()
 }

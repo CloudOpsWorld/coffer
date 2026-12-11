@@ -64,7 +64,7 @@ func TestEnrollApprove(t *testing.T) {
 	if _, err := c.Unlock(pass); err != nil {
 		t.Fatal(err)
 	}
-	out := filepath.Join(e.dir, "for-new-machine.coffer")
+	out := filepath.Join(t.TempDir(), "for-new-machine.coffer")
 	info, err := c.EnrollApprove(req.Encode(), out)
 	if err != nil {
 		t.Fatalf("EnrollApprove: %v", err)
@@ -97,7 +97,8 @@ func TestEnrollApprove(t *testing.T) {
 		t.Fatalf("audit verify: %v", err)
 	}
 	// --out must be absolute on the wire and never the vault itself.
-	for _, o := range []string{"rel.coffer", e.vaultPath, e.logPath} {
+	for _, o := range []string{"rel.coffer", e.vaultPath, e.logPath, filepath.Join(e.dir, "copy.coffer"),
+		filepath.Join(e.dir, "sub", "copy.coffer"), strings.ToUpper(filepath.Join(e.dir, "x.coffer"))} {
 		resp, err := c.Call(Request{Op: "enroll-approve", Args: map[string]string{"code": req.Encode(), "out": o}})
 		if err != nil {
 			t.Fatal(err)
@@ -116,7 +117,7 @@ func TestApproveRequiresPresence(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := fileGeneration(t, e.vaultPath)
-	out := filepath.Join(e.dir, "out.coffer")
+	out := filepath.Join(t.TempDir(), "out.coffer")
 	if _, err := c.EnrollApprove(req.Encode(), out); !errors.Is(err, ErrDenied) {
 		t.Fatalf("EnrollApprove with presence denied: %v", err)
 	}
@@ -143,5 +144,31 @@ func TestApproveRequiresPresence(t *testing.T) {
 	}
 	if _, ok := lastOfKind(e.events(t), audit.KindEnrollApprove); ok {
 		t.Error("enroll-approve recorded despite denial")
+	}
+}
+
+// The prompt names the request fingerprint and, with --out, the copy's
+// destination; it never contains the (long, public) code itself.
+func TestEnrollApprovePromptText(t *testing.T) {
+	p := &switchPresence{}
+	e := newEnv(t, p, 0)
+	c := e.client(t)
+	req := newRequest(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "copy.coffer")
+	if _, err := c.EnrollApprove(req.Encode(), out); err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.prompts) == 0 {
+		t.Fatal("no presence prompt")
+	}
+	r := p.prompts[len(p.prompts)-1].Reason
+	if !strings.Contains(r, req.Fingerprint()) || !strings.Contains(r, "write a copy of the vault to") ||
+		!strings.Contains(r, "copy.coffer") || strings.Contains(r, req.Encode()[:40]) {
+		t.Errorf("prompt reason %q", r)
 	}
 }

@@ -94,6 +94,9 @@ type Server struct {
 	stopping    bool               // shutdown requested: the audit log stays closed (s.mu)
 }
 
+// listen opens an ipc endpoint (a variable so tests can observe the order).
+var listen = ipc.Listen
+
 // Serve runs the agent until ctx is done, then locks the vault (keyed lock
 // event) and returns nil. The vault key material lives in a secmem.Lock'ed
 // buffer inside vault.Vault; core dumps are disabled first.
@@ -102,17 +105,22 @@ func (s *Server) Serve(ctx context.Context) error {
 	if err := s.defaults(); err != nil {
 		return err
 	}
-	l := s.Listener
-	if l == nil {
-		var err error
-		if l, err = ipc.Listen(s.Socket); err != nil {
-			return err
-		}
-	}
+	// The SSH endpoint is decided first: if it is taken, Serve fails before
+	// the control endpoint ever exists, so no client can connect to an
+	// agent that is about to go away (an auto-started agent then restarts
+	// without SSH and the client's dial loop reaches that one).
 	sshL, err := s.listenSSH()
 	if err != nil {
-		l.Close()
 		return err
+	}
+	l := s.Listener
+	if l == nil {
+		if l, err = listen(s.Socket); err != nil {
+			if sshL != nil && s.SSHListener == nil {
+				sshL.Close()
+			}
+			return err
+		}
 	}
 	if sshL != nil {
 		s.sshEndpoint = sshL.Addr().String()

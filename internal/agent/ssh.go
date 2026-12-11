@@ -39,7 +39,7 @@ func (s *Server) listenSSH() (net.Listener, error) {
 	if s.SSHSocket == "" {
 		return nil, nil
 	}
-	l, err := ipc.Listen(s.SSHSocket)
+	l, err := listen(s.SSHSocket)
 	if errors.Is(err, ipc.ErrInUse) {
 		if runtime.GOOS == "windows" {
 			return nil, fmt.Errorf("%w: SSH agent pipe %s is held by another process, usually the Windows "+
