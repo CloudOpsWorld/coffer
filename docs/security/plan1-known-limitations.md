@@ -54,9 +54,11 @@ pending request key can open the vault.
 - The user must type the vault fingerprint on the new machine, and the
   approval is confirmed on the old one by fingerprint.
 
-**Residual risk.** The new machine's pending request key is kept next to
-its seed file, protected only by file permissions (see 7). Delete the
-transfer file after `enroll-complete`.
+**Residual risk.** Until `enroll-complete`, the new machine keeps its
+pending request seed (`pending-enroll`) and the key that seals it next to
+each other in the data directory, protected only by file permissions; a
+same-user process could read both. Plan 2 seals the seed with the device's
+hardware secret. Delete the transfer file after `enroll-complete`.
 
 ## 4. Rollback counter is a plain file
 

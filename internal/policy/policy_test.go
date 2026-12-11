@@ -257,3 +257,17 @@ func TestCleanBidiAndZeroWidth(t *testing.T) {
 		t.Fatalf("%q", got)
 	}
 }
+
+// The item name shown in a presence prompt is sanitised (no bidi overrides
+// or zero-width characters to spoof what is being approved).
+func TestPromptItemCleaned(t *testing.T) {
+	g, fp, _ := setup(nil)
+	name := "pw" + string(rune(0x202E)) + "txt.exe" + string(rune(0x200B))
+	it := vault.Item{ID: "p", Name: name, Type: vault.TypePassword, Policy: vault.Policy{Mode: vault.PolicyConfirm}}
+	if _, err := g.Authorize(context.Background(), it, reqA); err != nil {
+		t.Fatal(err)
+	}
+	if got := fp.calls[0].Item; got != Clean(name) || strings.ContainsRune(got, 0x202E) || strings.ContainsRune(got, 0x200B) {
+		t.Fatalf("prompt item %q, want Clean(name) %q", got, Clean(name))
+	}
+}

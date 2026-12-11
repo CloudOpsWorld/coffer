@@ -125,6 +125,20 @@ func TestRestoreForceSameVaultMovesAside(t *testing.T) {
 	if rep := replacedFiles(t, vp); len(rep) != 1 {
 		t.Fatalf("replaced files %v", rep)
 	}
+	// This vault's own log verified against the restored anchor: it is
+	// continued (no genesis, no warning), ending with the restore entry.
+	if strings.Contains(h.out.String(), "a new log starts here") {
+		t.Errorf("own verifying log was not continued:\n%s", h.out.String())
+	}
+	h.startAgent()
+	h.secrets = []string{testPass}
+	h.mustRun("unlock")
+	h.auditVerifyClean()
+	h.mustRun("audit", "show", "--last", "50")
+	all := h.out.String()
+	if !strings.Contains(all, " enroll ") || !strings.Contains(all, " restore ") {
+		t.Errorf("continued log lacks the original enroll or the restore entry:\n%s", all)
+	}
 }
 
 // A restore over this vault's own audit log that was tampered with does not
