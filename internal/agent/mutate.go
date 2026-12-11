@@ -2,7 +2,10 @@ package agent
 
 import (
 	"context"
+	"fmt"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -15,10 +18,15 @@ import (
 )
 
 // Every mutating op (put, delete, backup, passwd, rotate-recovery, rekey)
-// runs as: validate the request (no prompt for a request that would be
-// rejected anyway) -> presence confirmation naming the op and item, with
-// s.mu released -> re-check the lock epoch -> the change, Save and audit
-// record under s.mu. A refused confirmation is audited as denied.
+// runs as:
+//  1. validate the arguments (no prompt for a request rejected anyway);
+//  2. under s.mu: resolve the target item and build the exact change (for
+//     put, the final item), so the prompt names the STORED item and lists
+//     what changes; remember the item's id and version;
+//  3. presence confirmation with s.mu released (all text policy.Clean'ed);
+//  4. under s.mu: re-check the lock epoch and the item's id+version (a
+//     concurrent change aborts with ErrConflict, nothing applied), then
+//     apply, Save and audit. Refusals are audited.
 //
 // Partial failure: if a step fails after the vault changed in memory, the
 // vault is locked without saving (discardLocked), so a change the user was
@@ -27,99 +35,92 @@ import (
 
 const maxGraceMinutes = 1440
 
-// validate checks a mutating request before any prompt and returns the
-// prompt item and reason.
-func validate(q *Request) (item, reason string, ok bool) {
+// validArgs checks a mutating request's arguments before anything else.
+func validArgs(q *Request) bool {
 	a := q.Args
 	switch q.Op {
 	case "put":
 		if p := a["policy"]; p != "" && p != vault.PolicyConfirm && p != vault.PolicyGrace {
-			return "", "", false
+			return false
 		}
-		if g, has := a["grace-minutes"]; has {
+		g, hasG := a["grace-minutes"]
+		if hasG {
 			if n, err := strconv.Atoi(g); err != nil || n < 1 || n > maxGraceMinutes {
-				return "", "", false
+				return false
 			}
 		}
 		if a["id"] == "" && (a["name"] == "" || a["type"] == "") {
-			return "", "", false
+			return false
 		}
-		if _, has := a["grace-minutes"]; a["id"] == "" && a["policy"] == vault.PolicyGrace && !has {
-			return "", "", false // a new grace item needs its window
-		}
-		item = a["name"]
-		if item == "" {
-			item = a["id"]
-		}
-		if a["id"] != "" {
-			return item, "update item", true
-		}
-		return item, "add item", true
+		return a["id"] != "" || a["policy"] != vault.PolicyGrace || hasG // a new grace item needs its window
 	case "delete":
-		return a["name"], "delete item", a["name"] != ""
+		return a["name"] != ""
 	case "backup":
-		out := a["out"]
-		return "vault", "write backup to " + out, out != "" && filepath.IsAbs(out)
+		return a["out"] != "" && filepath.IsAbs(a["out"])
 	case "passwd":
-		return "vault", "change vault passphrase", len(q.Secret) > 0
-	case "rotate-recovery":
-		return "vault", "rotate recovery key", true
-	case "rekey":
-		return "vault", "rekey vault", true
+		return len(q.Secret) > 0
+	case "rotate-recovery", "rekey":
+		return true
 	}
-	return "", "", false
+	return false
 }
 
-func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Response {
-	item, reason, ok := validate(q)
-	if !ok {
-		return fail(ErrBadRequest)
-	}
-	s.mu.Lock()
-	if s.v == nil {
-		s.deniedLocked(r, q)
-		s.mu.Unlock()
-		return fail(ErrLocked)
-	}
-	epoch := s.epoch
-	s.touchLocked()
-	s.mu.Unlock()
+// change is a resolved mutation: what the prompt shows and what to apply.
+type change struct {
+	item, reason string
+	id           string // target item ("" for vault-wide ops and new items)
+	version      uint64
+	put          vault.Item // final item for put (Secret not set)
+}
 
-	perr := s.Presence.Confirm(ctx, hw.Prompt{Item: item, Requester: displayExe(r), Reason: reason})
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.v == nil || s.epoch != epoch {
-		return fail(ErrLocked)
-	}
-	if perr != nil {
-		e := event(audit.KindDenied, &r)
-		e.Item, e.Decision, e.Method = item, "denied", q.Op
-		_ = s.appendKeyed(e)
-		return fail(ErrDenied)
-	}
-	s.touchLocked()
+// plan resolves q against the unlocked vault (s.mu held).
+func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
+	a := q.Args
 	switch q.Op {
 	case "put":
-		return s.opPut(s.v, &r, q)
+		var cur vault.Item
+		if id := a["id"]; id != "" {
+			c, err := v.Get(id)
+			if err != nil || c.ID != id {
+				return change{}, vault.ErrNotFound
+			}
+			cur = c
+		}
+		fin := mergeItem(cur, a)
+		if fin.Policy.Mode == vault.PolicyGrace && (fin.Policy.GraceMinutes < 1 || fin.Policy.GraceMinutes > maxGraceMinutes) {
+			return change{}, ErrBadRequest
+		}
+		if other, err := v.Get(fin.Name); err == nil && other.ID != cur.ID && other.Name == fin.Name {
+			return change{}, vault.ErrExists
+		}
+		if cur.ID == "" {
+			return change{item: fin.Name, reason: fmt.Sprintf("add %s item (policy %s)", fin.Type, policyText(fin.Policy)), put: fin}, nil
+		}
+		return change{item: cur.Name, reason: "update item: " + describe(cur, fin, q.Secret != nil),
+			id: cur.ID, version: cur.Version, put: fin}, nil
 	case "delete":
-		return s.opDelete(s.v, &r, q)
+		cur, err := v.Get(a["name"])
+		if err != nil {
+			return change{}, err
+		}
+		return change{item: cur.Name, reason: fmt.Sprintf("delete %s item", cur.Type), id: cur.ID, version: cur.Version}, nil
 	case "backup":
-		return s.opBackup(s.v, &r, q)
+		return change{item: "vault", reason: "write backup to " + a["out"]}, nil
+	case "passwd":
+		return change{item: "vault", reason: "change vault passphrase"}, nil
+	case "rotate-recovery":
+		return change{item: "vault", reason: "rotate recovery key"}, nil
+	case "rekey":
+		return change{item: "vault", reason: "rekey vault"}, nil
 	}
-	return s.keyOp(s.v, &r, q)
+	return change{}, ErrBadRequest
 }
 
-func (s *Server) opPut(v *vault.Vault, r *policy.Requester, q *Request) Response {
-	a := q.Args
-	var it vault.Item
-	if id := a["id"]; id != "" {
-		cur, err := v.Get(id)
-		if err != nil || cur.ID != id {
-			return fail(vault.ErrNotFound)
-		}
-		it = cur
-	}
+// mergeItem applies put arguments to cur (zero for a new item).
+func mergeItem(cur vault.Item, a map[string]string) vault.Item {
+	it := cur
+	it.Tags = slices.Clone(cur.Tags)
+	it.Fields = maps.Clone(cur.Fields)
 	if a["name"] != "" {
 		it.Name = a["name"]
 	}
@@ -134,16 +135,16 @@ func (s *Server) opPut(v *vault.Vault, r *policy.Requester, q *Request) Response
 			}
 		}
 	}
+	if it.Policy.Mode == "" {
+		it.Policy.Mode = vault.PolicyConfirm
+	}
 	if a["policy"] != "" {
 		it.Policy = vault.Policy{Mode: a["policy"]}
 	}
 	if g := a["grace-minutes"]; g != "" {
-		it.Policy.GraceMinutes, _ = strconv.Atoi(g) // validated before the prompt
+		it.Policy.GraceMinutes, _ = strconv.Atoi(g) // validated by validArgs
 	}
-	switch {
-	case it.Policy.Mode == vault.PolicyGrace && (it.Policy.GraceMinutes < 1 || it.Policy.GraceMinutes > maxGraceMinutes):
-		return fail(ErrBadRequest)
-	case it.Policy.Mode != vault.PolicyGrace:
+	if it.Policy.Mode != vault.PolicyGrace {
 		it.Policy.GraceMinutes = 0
 	}
 	for k, val := range a {
@@ -158,6 +159,98 @@ func (s *Server) opPut(v *vault.Vault, r *policy.Requester, q *Request) Response
 			}
 		}
 	}
+	return it
+}
+
+func policyText(p vault.Policy) string {
+	if p.Mode == vault.PolicyGrace {
+		return fmt.Sprintf("grace %d min", p.GraceMinutes)
+	}
+	return vault.PolicyConfirm
+}
+
+// describe lists what an update changes, for the presence prompt.
+func describe(cur, fin vault.Item, newSecret bool) string {
+	var ch []string
+	if fin.Name != cur.Name {
+		ch = append(ch, "rename to "+fin.Name)
+	}
+	if fin.Type != cur.Type {
+		ch = append(ch, fmt.Sprintf("type %s→%s", cur.Type, fin.Type))
+	}
+	if newSecret {
+		ch = append(ch, "replace secret")
+	}
+	if pc, pf := policyText(cur.Policy), policyText(fin.Policy); pc != pf {
+		ch = append(ch, fmt.Sprintf("policy %s→%s", pc, pf))
+	}
+	if !slices.Equal(cur.Tags, fin.Tags) {
+		ch = append(ch, "tags changed")
+	}
+	if !maps.Equal(cur.Fields, fin.Fields) {
+		ch = append(ch, "fields changed")
+	}
+	if len(ch) == 0 {
+		return "no changes"
+	}
+	return strings.Join(ch, ", ")
+}
+
+func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Response {
+	if !validArgs(q) {
+		return fail(ErrBadRequest)
+	}
+	s.mu.Lock()
+	if s.v == nil {
+		s.deniedLocked(r, q)
+		s.mu.Unlock()
+		return fail(ErrLocked)
+	}
+	ch, err := s.plan(s.v, q)
+	if err != nil {
+		s.mu.Unlock()
+		return fail(err)
+	}
+	epoch := s.epoch
+	s.touchLocked()
+	s.mu.Unlock()
+
+	perr := s.Presence.Confirm(ctx, hw.Prompt{
+		Item: policy.Clean(ch.item), Requester: policy.Clean(displayExe(r)), Reason: policy.Clean(ch.reason)})
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	refuse := func(decision string, err error) Response {
+		e := event(audit.KindDenied, &r)
+		e.Item, e.ItemID, e.Decision, e.Method = ch.item, ch.id, decision, q.Op
+		s.auditBestEffort(e)
+		return fail(err)
+	}
+	if s.v == nil || s.epoch != epoch {
+		return refuse("locked", ErrLocked) // vault locked during the prompt
+	}
+	if perr != nil {
+		return refuse("denied", ErrDenied)
+	}
+	if ch.id != "" {
+		if cur, err := s.v.Get(ch.id); err != nil || cur.ID != ch.id || cur.Version != ch.version {
+			return refuse("conflict", ErrConflict)
+		}
+	}
+	s.touchLocked()
+	switch q.Op {
+	case "put":
+		return s.opPut(s.v, &r, q, ch)
+	case "delete":
+		return s.opDelete(s.v, &r, ch)
+	case "backup":
+		return s.opBackup(s.v, &r, q)
+	}
+	return s.keyOp(s.v, &r, q)
+}
+
+func (s *Server) opPut(v *vault.Vault, r *policy.Requester, q *Request, ch change) Response {
+	it := ch.put
 	it.Secret = q.Secret // nil on update keeps the current secret
 	if err := v.Put(it); err != nil {
 		return fail(err) // Put changes nothing on error
@@ -177,17 +270,13 @@ func (s *Server) opPut(v *vault.Vault, r *policy.Requester, q *Request) Response
 	return okData(metaOf(saved))
 }
 
-func (s *Server) opDelete(v *vault.Vault, r *policy.Requester, q *Request) Response {
-	it, err := v.Get(q.Args["name"])
-	if err != nil {
+func (s *Server) opDelete(v *vault.Vault, r *policy.Requester, ch change) Response {
+	if err := v.Delete(ch.id); err != nil {
 		return fail(err)
 	}
-	if err := v.Delete(it.ID); err != nil {
-		return fail(err)
-	}
-	s.gate.Revoke(it.ID)
+	s.gate.Revoke(ch.id)
 	e := event(audit.KindDelete, r)
-	e.Item, e.ItemID = it.Name, it.ID
+	e.Item, e.ItemID = ch.item, ch.id
 	if err := s.appendKeyed(e); err != nil {
 		s.discardLocked("delete", r)
 		return fail(err)

@@ -45,7 +45,7 @@ func endpoint(t *testing.T, dir string) string {
 
 // newEnv creates a vault with one password item ("github" = "hunter2") and
 // starts a Server on a real ipc listener.
-func newEnv(t *testing.T, p hw.Presence, idle time.Duration) *env {
+func newEnv(t *testing.T, p hw.Presence, idle time.Duration, opts ...func(*Server)) *env {
 	t.Helper()
 	dir := t.TempDir()
 	e := &env{dir: dir, vaultPath: filepath.Join(dir, "vault.coffer"), logPath: filepath.Join(dir, "audit.log"),
@@ -69,6 +69,9 @@ func newEnv(t *testing.T, p hw.Presence, idle time.Duration) *env {
 	}
 	e.srv = &Server{Vault: e.vaultPath, Log: e.logPath, Socket: e.sock, Listener: l,
 		Backend: e.be, Presence: p, Counter: e.ctr, IdleTimeout: idle}
+	for _, o := range opts {
+		o(e.srv)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- e.srv.Serve(ctx) }()
@@ -147,7 +150,7 @@ func TestUnlockGetLock(t *testing.T) {
 	if !ok || rv.PID != os.Getpid() || rv.Item != "github" || !rv.Keyed || rv.Method != "presence" {
 		t.Fatalf("reveal event: %+v (found %v)", rv, ok)
 	}
-	if runtime.GOOS != "darwin" && rv.Requester == "" || strings.Contains(rv.Requester, "evil") {
+	if rv.Requester == "" || strings.Contains(rv.Requester, "evil") {
 		t.Fatalf("reveal requester %q", rv.Requester)
 	}
 	for _, k := range []string{audit.KindUnlock, audit.KindLock} {
@@ -664,6 +667,12 @@ func TestMutationsNeedPresence(t *testing.T) {
 	if err := c.Rekey(); !errors.Is(err, ErrDenied) {
 		t.Fatalf("rekey with denied presence: %v", err)
 	}
+	if err := c.Passwd([]byte("new passphrase here")); !errors.Is(err, ErrDenied) {
+		t.Fatalf("passwd with denied presence: %v", err)
+	}
+	if k, err := c.RotateRecovery(); !errors.Is(err, ErrDenied) || k != nil {
+		t.Fatalf("rotate-recovery with denied presence: %q %v", k, err)
+	}
 	after, err := c.Show("deploy")
 	if err != nil || after.Version != before.Version || after.Policy != before.Policy {
 		t.Fatalf("item changed despite denial: %+v -> %+v (%v)", before, after, err)
@@ -679,8 +688,8 @@ func TestMutationsNeedPresence(t *testing.T) {
 			n++
 		}
 	}
-	if n != 4 {
-		t.Fatalf("%d keyed denied events, want 4", n)
+	if n != 6 {
+		t.Fatalf("%d keyed denied events, want 6", n)
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -716,5 +725,218 @@ func TestPutPolicyValidation(t *testing.T) {
 	}
 	if _, err := c.Put(PutArgs{Name: "ok", Type: "ssh-key", Policy: "grace", GraceMinutes: 1440}, []byte("x")); err != nil {
 		t.Fatalf("valid grace put: %v", err)
+	}
+}
+
+func TestDeniedKeyOpsChangeNothing(t *testing.T) {
+	p := &switchPresence{deny: true}
+	e := newEnv(t, p, 0)
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	c.Passwd([]byte("other passphrase"))
+	c.RotateRecovery()
+	if err := c.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatalf("old passphrase no longer works after denied passwd: %v", err)
+	}
+}
+
+// presenceHook runs hook (once) inside the first Confirm, then approves.
+type presenceHook struct {
+	switchPresence
+	once sync.Once
+	hook func()
+}
+
+func (p *presenceHook) Confirm(ctx context.Context, pr hw.Prompt) error {
+	p.once.Do(p.hook)
+	return p.switchPresence.Confirm(ctx, pr)
+}
+
+func TestUpdatePromptNamesStoredItem(t *testing.T) {
+	p := &switchPresence{}
+	e := newEnv(t, p, 0)
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	m, err := c.Put(PutArgs{Name: "deploy", Type: "ssh-key"}, []byte("k"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Put(PutArgs{ID: m.ID, Name: "github\x1b[2Jx\u202e", Policy: "grace", GraceMinutes: 1440}, []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	pr := p.prompts[len(p.prompts)-1]
+	p.mu.Unlock()
+	if pr.Item != "deploy" {
+		t.Fatalf("prompt item %q, want the stored name \"deploy\"", pr.Item)
+	}
+	for _, want := range []string{"policy confirm→grace 1440 min", "replace secret", "rename to github?[2Jx?"} {
+		if !strings.Contains(pr.Reason, want) {
+			t.Fatalf("prompt reason %q lacks %q", pr.Reason, want)
+		}
+	}
+	if strings.ContainsAny(pr.Reason, "\x1b\u202e") {
+		t.Fatalf("prompt not sanitised: %q", pr.Reason)
+	}
+	// Delete prompts with the stored name too, even when addressed by id.
+	if err := c.Delete(m.ID); err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	pr = p.prompts[len(p.prompts)-1]
+	p.mu.Unlock()
+	if !strings.HasPrefix(pr.Item, "github?") || !strings.Contains(pr.Reason, "delete") {
+		t.Fatalf("delete prompt %+v", pr)
+	}
+}
+
+func TestConcurrentModificationDuringPromptAborts(t *testing.T) {
+	p := &presenceHook{}
+	e := newEnv(t, p, 0)
+	c := e.client(t)
+	p.once.Do(func() {}) // not during unlock/put setup
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	m, err := c.Put(PutArgs{Name: "deploy", Type: "ssh-key"}, []byte("k1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.once = sync.Once{}
+	p.hook = func() { // another change lands while the user looks at the prompt
+		e.srv.mu.Lock()
+		defer e.srv.mu.Unlock()
+		it, _ := e.srv.v.Get(m.ID)
+		it.Fields = map[string]string{"comment": "changed meanwhile"}
+		if err := e.srv.v.Put(it); err != nil {
+			t.Error(err)
+		}
+	}
+	_, err = c.Put(PutArgs{ID: m.ID, Policy: "grace", GraceMinutes: 60}, nil)
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("update during concurrent change: %v, want ErrConflict", err)
+	}
+	sh, _ := c.Show(m.ID)
+	if sh.Policy != "confirm" || sh.Fields["comment"] != "changed meanwhile" {
+		t.Fatalf("item after aborted update: %+v", sh)
+	}
+	if ev, ok := lastOfKind(e.events(t), audit.KindDenied); !ok || ev.Decision != "conflict" {
+		t.Fatalf("conflict not audited: %+v", ev)
+	}
+}
+
+func TestOversizedLineRejected(t *testing.T) {
+	e := newEnv(t, soft.NewPresence(true), 0)
+	conn, err := ipc.Dial(e.sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	go func() {
+		big := bytes.Repeat([]byte("a"), maxLine+10_000)
+		conn.Write(big)
+	}()
+	lr := newLineReader(conn)
+	line, err := lr.readLine()
+	if err != nil {
+		t.Fatalf("no response to oversized line: %v", err)
+	}
+	var resp Response
+	if err := json.Unmarshal(line, &resp); err != nil || resp.Err != ErrBadRequest.Error() {
+		t.Fatalf("response %q (%v)", line, err)
+	}
+	if _, err := lr.readLine(); err == nil {
+		t.Fatal("connection still open after oversized line")
+	}
+}
+
+func TestIdleConnectionClosed(t *testing.T) {
+	e := newEnv(t, soft.NewPresence(true), 0, func(s *Server) { s.ConnTimeout = 100 * time.Millisecond })
+	conn, err := ipc.Dial(e.sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	done := make(chan error, 1)
+	go func() {
+		_, err := conn.Read(make([]byte, 1))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("read data from an idle connection")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("idle connection not closed")
+	}
+}
+
+func TestMaxConns(t *testing.T) {
+	e := newEnv(t, soft.NewPresence(true), 0, func(s *Server) { s.MaxConns = 2 })
+	for i := 0; i < 2; i++ {
+		if _, err := e.client(t).Status(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c3, err := Dial(e.sock)
+	if err != nil {
+		return // refused outright is fine too
+	}
+	defer c3.Close()
+	if _, err := c3.Status(); err == nil {
+		t.Fatal("connection beyond MaxConns was served")
+	}
+}
+
+func TestGetWithholdsSecretWhenAuditFails(t *testing.T) {
+	e := newEnv(t, soft.NewPresence(true), 0)
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(e.vaultPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi, err := vault.InspectFile(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Another writer "advanced" the vault: the agent's Save after the audit
+	// append now fails with ErrStale, so the reveal cannot be anchored.
+	if err := e.ctr.Advance(fi.VaultID, fi.Generation+10); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := c.Call(Request{Op: "get", Args: map[string]string{"name": "github"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.OK || resp.Secret != nil || strings.Contains(string(resp.Data), "hunter2") {
+		t.Fatalf("secret released without an anchored audit record: %+v", resp)
+	}
+}
+
+func TestSecretSplicedEncoding(t *testing.T) {
+	var buf bytes.Buffer
+	if err := writeResponse(&buf, Response{OK: true, Data: json.RawMessage(`{"a":1}`), Secret: []byte("s3cr\"et\n")}); err != nil {
+		t.Fatal(err)
+	}
+	var r Response
+	if err := json.Unmarshal(buf.Bytes(), &r); err != nil || !r.OK || string(r.Secret) != "s3cr\"et\n" || string(r.Data) != `{"a":1}` {
+		t.Fatalf("round trip: %+v %v (%s)", r, err, buf.Bytes())
+	}
+	buf.Reset()
+	writeRequest(&buf, Request{Op: "unlock", Secret: []byte("pw")})
+	var q Request
+	if err := json.Unmarshal(buf.Bytes(), &q); err != nil || string(q.Secret) != "pw" || q.Op != "unlock" {
+		t.Fatalf("request round trip: %+v %v", q, err)
 	}
 }

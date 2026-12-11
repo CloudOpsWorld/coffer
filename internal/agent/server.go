@@ -1,12 +1,11 @@
 package agent
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -22,8 +21,12 @@ import (
 	"coffer/internal/vault"
 )
 
-// DefaultIdleTimeout is the idle re-lock delay when Server.IdleTimeout is 0.
-const DefaultIdleTimeout = 8 * time.Hour
+// Defaults for the zero values of the corresponding Server fields.
+const (
+	DefaultIdleTimeout = 8 * time.Hour
+	DefaultConnTimeout = 2 * time.Minute
+	DefaultMaxConns    = 32
+)
 
 // Service is an additional endpoint run alongside the control socket for
 // the lifetime of Serve (Task 11's SSH agent plugs in here). It uses
@@ -43,6 +46,8 @@ type Server struct {
 	Presence    hw.Presence   // presence prompts (policy gate, key-management ops)
 	Counter     hw.Counter    // rollback counter
 	IdleTimeout time.Duration // idle re-lock; default DefaultIdleTimeout
+	ConnTimeout time.Duration // max wait for a request line / response write; default DefaultConnTimeout
+	MaxConns    int           // concurrent control connections; default DefaultMaxConns
 	Services    []Service
 
 	gate *policy.Gate
@@ -117,6 +122,10 @@ func (s *Server) Serve(ctx context.Context) error {
 			time.Sleep(50 * time.Millisecond) // transient (e.g. pipe instance creation)
 			continue
 		}
+		if !s.track(ctx, c) {
+			c.Close() // over MaxConns or shutting down
+			continue
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -154,61 +163,16 @@ func (s *Server) defaults() error {
 	if s.IdleTimeout <= 0 {
 		s.IdleTimeout = DefaultIdleTimeout
 	}
+	if s.ConnTimeout <= 0 {
+		s.ConnTimeout = DefaultConnTimeout
+	}
+	if s.MaxConns <= 0 {
+		s.MaxConns = DefaultMaxConns
+	}
 	if s.Backend == nil || s.Presence == nil || s.Counter == nil {
 		return errors.New("agent: Backend, Presence and Counter are required")
 	}
 	return nil
-}
-
-// serveConn identifies the peer once from the OS (never from the request)
-// and then answers requests line by line.
-func (s *Server) serveConn(ctx context.Context, c net.Conn) {
-	defer c.Close()
-	s.connMu.Lock()
-	if ctx.Err() != nil {
-		s.connMu.Unlock()
-		return
-	}
-	s.conns[c] = struct{}{}
-	s.connMu.Unlock()
-	defer func() {
-		s.connMu.Lock()
-		delete(s.conns, c)
-		s.connMu.Unlock()
-	}()
-
-	pid, exe, err := ipc.Peer(c)
-	if err != nil {
-		writeJSON(c, Response{Err: "agent: cannot identify client process"})
-		return
-	}
-	// exe stays "" when the OS cannot tell us: Use then refuses grace.
-	r := policy.Requester{PID: pid, Exe: exe, Chain: ipc.ParentChain(pid, 4)}
-	br := bufio.NewReaderSize(c, maxLine)
-	for {
-		line, err := readLine(br)
-		if err != nil {
-			if errors.Is(err, ErrBadRequest) {
-				writeJSON(c, Response{Err: ErrBadRequest.Error()})
-			}
-			return
-		}
-		var q Request
-		err = json.Unmarshal(line, &q)
-		secmem.Wipe(line)
-		var resp Response
-		if err != nil {
-			resp = Response{Err: ErrBadRequest.Error()}
-		} else {
-			resp = s.handle(ctx, r, &q)
-		}
-		secmem.Wipe(q.Secret)
-		err = writeJSON(c, resp)
-		secmem.Wipe(resp.Secret)
-		if err != nil {
-			return
-		}
-	}
 }
 
 // ---- state helpers (callers hold s.mu) ----
@@ -273,10 +237,31 @@ func (s *Server) appendLocked(e audit.Event) {
 		}
 		if s.log, err = audit.Open(s.Log, fi.VaultID); err != nil {
 			s.log = nil
+			auditDropped(e, err)
 			return
 		}
 	}
-	_ = s.log.AppendLocked(e)
+	if err := s.log.AppendLocked(e); err != nil {
+		auditDropped(e, err)
+	}
+}
+
+// auditDropped reports an audit event that could not be written on a path
+// that must go on regardless (refusals, lock). Events have no secret fields.
+func auditDropped(e audit.Event, err error) {
+	log.Printf("coffer agent: audit event %q not recorded: %v", e.Kind, err)
+}
+
+// auditBestEffort records e keyed while unlocked, unkeyed while locked,
+// reporting (not returning) failures. For refusal and lock paths.
+func (s *Server) auditBestEffort(e audit.Event) {
+	if s.v == nil {
+		s.appendLocked(e)
+		return
+	}
+	if err := s.appendKeyed(e); err != nil {
+		auditDropped(e, err)
+	}
 }
 
 // lockLocked writes a keyed lock event (best effort), then wipes the vault
@@ -287,7 +272,7 @@ func (s *Server) lockLocked(reason string, r *policy.Requester) {
 	}
 	e := event(audit.KindLock, r)
 	e.Method = reason
-	_ = s.appendKeyed(e)
+	s.auditBestEffort(e)
 	s.closeVault()
 }
 
@@ -430,11 +415,7 @@ func (s *Server) Use(ctx context.Context, nameOrID string, r policy.Requester, k
 	if s.v == nil || s.epoch != epoch || errors.Is(aerr, policy.ErrLocked) {
 		e := event(audit.KindDenied, &r)
 		e.Item, e.ItemID, e.Decision, e.Method = it.Name, it.ID, "locked", kind
-		if s.v == nil {
-			s.appendLocked(e)
-		} else {
-			_ = s.appendKeyed(e)
-		}
+		s.auditBestEffort(e)
 		return vault.Item{}, nil, ErrLocked
 	}
 	s.touchLocked()
@@ -444,7 +425,7 @@ func (s *Server) Use(ctx context.Context, nameOrID string, r policy.Requester, k
 		if errors.Is(aerr, hw.ErrUnavailable) {
 			e.Decision = "unavailable"
 		}
-		_ = s.appendKeyed(e)
+		s.auditBestEffort(e)
 		return vault.Item{}, nil, ErrDenied
 	}
 	secret, err := v.Reveal(it.ID)

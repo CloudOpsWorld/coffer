@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"bufio"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,7 +22,7 @@ import (
 type Client struct {
 	mu   sync.Mutex
 	conn net.Conn
-	br   *bufio.Reader
+	lr   *lineReader
 }
 
 // Dial connects to the agent at the ipc endpoint name.
@@ -32,11 +31,17 @@ func Dial(name string) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{conn: c, br: bufio.NewReaderSize(c, maxLine)}, nil
+	return &Client{conn: c, lr: newLineReader(c)}, nil
 }
 
 // Close closes the connection.
-func (c *Client) Close() error { return c.conn.Close() }
+func (c *Client) Close() error {
+	err := c.conn.Close()
+	c.mu.Lock()
+	c.lr.wipe()
+	c.mu.Unlock()
+	return err
+}
 
 // Call sends one raw request and returns the raw response. A transport
 // failure is an error; an agent-side refusal is Response.Err. The caller
@@ -44,10 +49,10 @@ func (c *Client) Close() error { return c.conn.Close() }
 func (c *Client) Call(req Request) (Response, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err := writeJSON(c.conn, req); err != nil {
+	if err := writeRequest(c.conn, req); err != nil {
 		return Response{}, err
 	}
-	line, err := readLine(c.br)
+	line, err := c.lr.readLine()
 	if err != nil {
 		return Response{}, err
 	}

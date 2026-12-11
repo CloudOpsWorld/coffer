@@ -27,7 +27,8 @@
 package agent
 
 import (
-	"bufio"
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -63,9 +64,10 @@ var (
 	ErrWrongPassphrase = errors.New("wrong passphrase")
 	ErrNotImplemented  = errors.New("not implemented")
 	ErrBadRequest      = errors.New("bad request")
+	ErrConflict        = errors.New("item changed during confirmation; retry")
 )
 
-var codes = []error{ErrLocked, ErrDenied, ErrNotFound, ErrExists, ErrWrongPassphrase, ErrNotImplemented, ErrBadRequest}
+var codes = []error{ErrLocked, ErrDenied, ErrNotFound, ErrExists, ErrWrongPassphrase, ErrNotImplemented, ErrBadRequest, ErrConflict}
 
 // Status describes the agent.
 type Status struct {
@@ -144,34 +146,109 @@ func (p PutArgs) args() map[string]string {
 // maxLine bounds one protocol line (requests and responses).
 const maxLine = 1 << 20
 
-// readLine reads one line; the returned slice aliases the reader's buffer
-// and must be wiped by the caller once decoded.
-func readLine(r *bufio.Reader) ([]byte, error) {
-	line, err := r.ReadSlice('\n')
-	if errors.Is(err, bufio.ErrBufferFull) {
-		secmem.Wipe(line)
-		return nil, ErrBadRequest
-	}
-	if err != nil {
-		if len(line) > 0 && errors.Is(err, io.EOF) {
-			secmem.Wipe(line)
-			return nil, io.ErrUnexpectedEOF
-		}
-		return nil, err
-	}
-	return line, nil
+// lineReader reads newline-terminated lines of at most maxLine bytes through
+// a small read buffer, accumulating a line in a buffer it owns, so every
+// byte that carried a secret can be wiped (unlike bufio's internal buffer).
+type lineReader struct {
+	src  io.Reader
+	rd   []byte
+	r, w int
+	line []byte
 }
 
-// writeJSON writes v as one line and wipes the encoding (it may hold a
-// base64 secret).
-func writeJSON(w io.Writer, v any) error {
+func newLineReader(src io.Reader) *lineReader {
+	return &lineReader{src: src, rd: make([]byte, 4096)}
+}
+
+func (l *lineReader) add(p []byte) {
+	if len(l.line)+len(p) > cap(l.line) {
+		n := make([]byte, len(l.line), max(2*cap(l.line), len(l.line)+len(p), 256))
+		copy(n, l.line)
+		secmem.Wipe(l.line)
+		l.line = n
+	}
+	l.line = append(l.line, p...)
+}
+
+// readLine returns the next line (with its '\n'), aliasing an internal
+// buffer the caller must wipe once decoded. A line longer than maxLine
+// yields ErrBadRequest.
+func (l *lineReader) readLine() ([]byte, error) {
+	l.line = l.line[:0]
+	for {
+		if l.r < l.w {
+			chunk := l.rd[l.r:l.w]
+			i := bytes.IndexByte(chunk, '\n')
+			if i >= 0 {
+				chunk = chunk[:i+1]
+			}
+			l.add(chunk)
+			secmem.Wipe(chunk)
+			l.r += len(chunk)
+			if len(l.line) > maxLine {
+				secmem.Wipe(l.line)
+				return nil, ErrBadRequest
+			}
+			if i >= 0 {
+				return l.line, nil
+			}
+		}
+		n, err := l.src.Read(l.rd)
+		l.r, l.w = 0, n
+		if n == 0 && err != nil {
+			if len(l.line) > 0 {
+				secmem.Wipe(l.line)
+				return nil, io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+	}
+}
+
+// wipe clears both buffers (call when the connection is done).
+func (l *lineReader) wipe() {
+	secmem.Wipe(l.rd)
+	secmem.Wipe(l.line[:cap(l.line)])
+}
+
+// writeMsg writes v (whose own secret field must be nil) as one JSON line,
+// splicing in "secret":"<base64>" by hand. encoding/json's pooled encode
+// buffers are never wiped, so secret bytes must not pass through them; the
+// line is built in a private buffer that is wiped after the write.
+func writeMsg(w io.Writer, v any, secret []byte) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	line := append(b, '\n') // may reallocate: wipe both
-	_, err = w.Write(line)
-	secmem.Wipe(line)
-	secmem.Wipe(b)
+	enc := base64.StdEncoding
+	buf := make([]byte, 0, len(b)+enc.EncodedLen(len(secret))+16)
+	if len(secret) == 0 {
+		buf = append(buf, b...)
+	} else {
+		buf = append(buf, b[:len(b)-1]...) // drop '}'
+		if len(b) > 2 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `"secret":"`...)
+		n := len(buf)
+		buf = buf[:n+enc.EncodedLen(len(secret))]
+		enc.Encode(buf[n:], secret)
+		buf = append(buf, '"', '}')
+	}
+	buf = append(buf, '\n') // capacity reserved: no reallocation
+	_, err = w.Write(buf)
+	secmem.Wipe(buf)
 	return err
+}
+
+func writeResponse(w io.Writer, r Response) error {
+	sec := r.Secret
+	r.Secret = nil
+	return writeMsg(w, r, sec)
+}
+
+func writeRequest(w io.Writer, q Request) error {
+	sec := q.Secret
+	q.Secret = nil
+	return writeMsg(w, q, sec)
 }
