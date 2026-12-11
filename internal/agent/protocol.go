@@ -23,7 +23,8 @@
 //	rotate-recovery               Secret: the new recovery key (display form)
 //	rekey
 //	enroll-approve  code, out     Data: EnrollInfo (transfer slot added and saved;
-//	                              out, if set and absolute, gets a copy of the saved vault)
+//	                              out (absolute, required) gets the transfer file: an
+//	                              export with only the recovery and transfer slots)
 //
 // Err is one of the fixed codes below (ErrLocked etc. by their text) or a
 // free-form message that never contains secret material.
@@ -115,8 +116,8 @@ type UnlockInfo struct {
 type EnrollInfo struct {
 	Fingerprint string    `json:"fingerprint"`   // of the approved request (compare with the new machine)
 	VaultFP     string    `json:"vault_fp"`      // vault fingerprint the new machine must confirm
-	Vault       string    `json:"vault"`         // the saved vault file carrying the transfer slot
-	Out         string    `json:"out,omitempty"` // copy of it, if requested
+	Vault       string    `json:"vault"`         // the saved vault (not to be copied: it holds the device slot)
+	Out         string    `json:"out,omitempty"` // the transfer file to carry to the new machine
 	Expires     time.Time `json:"expires"`       // transfer slot expiry
 }
 

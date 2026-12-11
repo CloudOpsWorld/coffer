@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -70,7 +69,7 @@ func validArgs(q *Request) bool {
 		if _, _, err := transfer.DecodeCode(a["code"]); err != nil {
 			return false
 		}
-		return a["out"] == "" || filepath.IsAbs(a["out"])
+		return a["out"] != "" && filepath.IsAbs(a["out"])
 	}
 	return false
 }
@@ -128,15 +127,13 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 		if err != nil {
 			return change{}, ErrBadRequest
 		}
-		reason := "Approve enrolling new device " + fp
-		if out := a["out"]; out != "" {
-			// Never inside the data directory (vault, audit log, counters,
-			// pending files): the copy is meant to leave the machine.
-			if InsideDir(out, filepath.Dir(s.Vault)) || InsideDir(out, filepath.Dir(s.Log)) {
-				return change{}, ErrBadRequest
-			}
-			reason += " and write a copy of the vault to " + out
+		// Never inside the data directory (vault, audit log, counters,
+		// pending files): the transfer file is meant to leave the machine.
+		out := a["out"]
+		if s.insideDataDir(out) {
+			return change{}, ErrBadRequest
 		}
+		reason := "Approve enrolling new device " + fp + " and write the transfer file " + out
 		return change{item: "vault", reason: reason + "? (the fingerprint must match the new machine's screen)",
 			fingerprint: fp}, nil
 	}
@@ -412,10 +409,12 @@ func (s *Server) doneAfterSave(e audit.Event) Response {
 }
 
 // opEnrollApprove (confirmed, s.mu held): add the transfer slot, save and
-// audit it (appendKeyed saves), then copy the saved file to out if asked.
-// The copy is written after the audit save, so it carries the slot and the
-// newest log head. If the save fails the vault is locked unsaved, so the
-// slot never reaches disk.
+// audit it (appendKeyed saves), then write the transfer file to out: an
+// export with only the recovery and transfer slots (no device slot, so the
+// file cannot be attacked through this machine's passphrase-only device
+// slot), written after the audit save so it carries the newest log head.
+// If the save fails the vault is locked unsaved, so the slot never reaches
+// disk.
 func (s *Server) opEnrollApprove(v *vault.Vault, r *policy.Requester, q *Request, ch change) Response {
 	at := time.Now()
 	fp, err := transfer.Approve(v, q.Args["code"], at)
@@ -429,18 +428,24 @@ func (s *Server) opEnrollApprove(v *vault.Vault, r *policy.Requester, q *Request
 		return fail(err)
 	}
 	info := EnrollInfo{Fingerprint: fp, VaultFP: transfer.VaultFingerprint(v.BackupSigningPublic()), Vault: v.Path(), Expires: at.Add(transfer.Lifetime).UTC().Truncate(time.Second)}
-	if out := q.Args["out"]; out != "" {
-		b, err := os.ReadFile(info.Vault)
-		if err == nil {
-			err = store.WriteAtomic(out, b)
-		}
-		if err != nil {
-			return Response{Err: "agent: the transfer slot was added and saved, but copying the vault to " + out +
-				" failed (" + err.Error() + "); copy " + info.Vault + " instead"}
-		}
-		info.Out = out
+	out := q.Args["out"]
+	b, err := v.ExportForTransfer()
+	if err == nil {
+		err = store.WriteAtomic(out, b)
 	}
+	if err != nil {
+		return Response{Err: "agent: the transfer slot was added and saved, but writing the transfer file " + out +
+			" failed (" + err.Error() + "); run enroll-approve again with another --out"}
+	}
+	info.Out = out
 	return okData(info)
+}
+
+// insideDataDir reports whether p lies in the agent's data directories (the
+// vault's and the audit log's), where an output file could overwrite the
+// vault, the log, the rollback counter or pending-enrollment files.
+func (s *Server) insideDataDir(p string) bool {
+	return InsideDir(p, filepath.Dir(s.Vault)) || InsideDir(p, filepath.Dir(s.Log))
 }
 
 // InsideDir reports whether path p lies in directory dir (or is dir), by

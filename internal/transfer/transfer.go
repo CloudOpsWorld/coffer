@@ -6,10 +6,11 @@
 //     the public key as a code plus a short fingerprint.
 //  2. Old machine (agent, after a presence confirmation): Approve adds a
 //     transfer slot wrapping the VDK to that public key, valid 15 minutes.
-//  3. The user copies the old machine's vault file across.
-//  4. New machine: Complete opens the copy through the transfer slot, enrolls
+//  3. The agent writes a transfer file (vault.ExportForTransfer: recovery
+//     and transfer slots only, no device slot) that the user carries across.
+//  4. New machine: Complete opens it through the transfer slot, enrolls
 //     this machine's device slot with a new passphrase, drops the transfer
-//     slots and the old machine's device slot, and writes the result as this
+//     slots (and any device slot of an older-style copy), and writes the result as this
 //     machine's vault. The two vaults then drift apart (no sync).
 //
 // The recovery key is never needed.
@@ -458,7 +459,7 @@ func Complete(path string, req *Request, vaultFP string, newPass []byte, be hw.B
 	if err != nil {
 		if errors.Is(err, vault.ErrNoSlot) {
 			return nil, Source{}, fmt.Errorf("%w: the file has no unexpired transfer slot for this request "+
-				"(approve this request on the old machine and copy the vault file it names, not a backup; "+
+				"(approve this request on the old machine and copy the transfer file `enroll-approve --out` wrote, not a backup; "+
 				"or the two machines' clocks differ by more than %d minutes)", err, int(Lifetime/time.Minute))
 		}
 		return nil, Source{}, err

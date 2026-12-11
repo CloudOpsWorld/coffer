@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -58,7 +57,7 @@ func TestEnrollApprove(t *testing.T) {
 	e := newEnv(t, soft.NewPresence(true), 0)
 	c := e.client(t)
 	req := newRequest(t)
-	if _, err := c.EnrollApprove(req.Encode(), ""); !errors.Is(err, ErrLocked) {
+	if _, err := c.EnrollApprove(req.Encode(), filepath.Join(t.TempDir(), "x.coffer")); !errors.Is(err, ErrLocked) {
 		t.Fatalf("approve while locked: %v", err)
 	}
 	if _, err := c.Unlock(pass); err != nil {
@@ -84,11 +83,26 @@ func TestEnrollApprove(t *testing.T) {
 	if got := fileSlotTypes(t, e.vaultPath); !slices.Contains(got, "transfer") {
 		t.Fatalf("vault slots = %v", got)
 	}
-	vb, _ := os.ReadFile(e.vaultPath)
-	ob, err := os.ReadFile(out)
-	if err != nil || !bytes.Equal(vb, ob) {
-		t.Fatalf("--out copy differs from the saved vault (%v)", err)
+	// The transfer file is an export: recovery + transfer slots, no device
+	// slot (so it cannot be attacked through a passphrase-only device slot),
+	// same vault and generation as the saved file.
+	if got := fileSlotTypes(t, out); slices.Contains(got, "device") || !slices.Contains(got, "transfer") ||
+		!slices.Contains(got, "recovery") {
+		t.Fatalf("transfer file slots = %v, want recovery + transfer only", got)
 	}
+	if fileGeneration(t, out) != fileGeneration(t, e.vaultPath) {
+		t.Fatal("transfer file generation differs from the saved vault")
+	}
+	// The new machine (COFFER_HOME set by newRequest) completes from it.
+	nv, _, err := transfer.Complete(out, req, info.VaultFP, []byte("new machine pass"), soft.NewNone(),
+		soft.NewCounter(t.TempDir()), nil)
+	if err != nil {
+		t.Fatalf("complete from the transfer file: %v", err)
+	}
+	if _, err := nv.Get("github"); err != nil {
+		t.Fatalf("item missing after completing: %v", err)
+	}
+	nv.Close()
 	ev, ok := lastOfKind(e.events(t), audit.KindEnrollApprove)
 	if !ok || !ev.Keyed || !strings.Contains(ev.Item, req.Fingerprint()) {
 		t.Fatalf("enroll-approve event: %+v %v", ev, ok)
@@ -96,8 +110,9 @@ func TestEnrollApprove(t *testing.T) {
 	if _, err := c.AuditVerify(); err != nil {
 		t.Fatalf("audit verify: %v", err)
 	}
-	// --out must be absolute on the wire and never the vault itself.
-	for _, o := range []string{"rel.coffer", e.vaultPath, e.logPath, filepath.Join(e.dir, "copy.coffer"),
+	// --out is required, must be absolute on the wire, and never inside the
+	// data directory.
+	for _, o := range []string{"", "rel.coffer", e.vaultPath, e.logPath, filepath.Join(e.dir, "copy.coffer"),
 		filepath.Join(e.dir, "sub", "copy.coffer"), strings.ToUpper(filepath.Join(e.dir, "x.coffer"))} {
 		resp, err := c.Call(Request{Op: "enroll-approve", Args: map[string]string{"code": req.Encode(), "out": o}})
 		if err != nil {
@@ -167,7 +182,7 @@ func TestEnrollApprovePromptText(t *testing.T) {
 		t.Fatal("no presence prompt")
 	}
 	r := p.prompts[len(p.prompts)-1].Reason
-	if !strings.Contains(r, req.Fingerprint()) || !strings.Contains(r, "write a copy of the vault to") ||
+	if !strings.Contains(r, req.Fingerprint()) || !strings.Contains(r, "write the transfer file") ||
 		!strings.Contains(r, "copy.coffer") || strings.Contains(r, req.Encode()[:40]) {
 		t.Errorf("prompt reason %q", r)
 	}

@@ -102,7 +102,7 @@ func TestRestoreForceSameVaultMovesAside(t *testing.T) {
 	h.mustRun("backup", "--out", out)
 	vp, _ := store.VaultPath()
 
-	h.mustRun("agent", "stop") // its lock event would change the file
+	h.mustRun("agent", "stop")        // its lock event would change the file
 	other, err := recovery.Generate() // well-formed, but not this vault's key
 	if err != nil {
 		t.Fatal(err)

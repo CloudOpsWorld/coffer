@@ -120,8 +120,8 @@ func init() {
 		{"audit", "show [--last N] | verify", "show or verify the audit log", cmdAudit},
 		{"agent", "[--no-ssh]", "run the agent in the foreground", cmdAgent},
 		{"enroll-request", "", "new machine: start enrolling from another machine's vault (prints a code)", cmdEnrollRequest},
-		{"enroll-approve", "<code> [--out FILE]", "old machine: approve a new machine's enrollment code", cmdEnrollApprove},
-		{"enroll-complete", "<vault-file>", "new machine: adopt the approved vault file copied from the old machine", cmdEnrollComplete},
+		{"enroll-approve", "<code>|--code-file F --out FILE", "old machine: approve a new machine's enrollment code", cmdEnrollApprove},
+		{"enroll-complete", "<vault-file>", "new machine: adopt the transfer file copied from the old machine", cmdEnrollComplete},
 		{"version", "", "print the version", cmdVersion},
 	}
 }

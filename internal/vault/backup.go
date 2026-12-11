@@ -69,20 +69,7 @@ type BackupSnapshot struct {
 func (v *Vault) Snapshot() (BackupSnapshot, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.closed {
-		return BackupSnapshot{}, ErrClosed
-	}
-	if v.dirty {
-		return BackupSnapshot{}, ErrUnsaved
-	}
-	h := v.hdr
-	h.Slots = nil // fresh slice: never touch v.hdr.Slots' backing array
-	for _, s := range v.hdr.Slots {
-		if s.Type == slotRecovery {
-			h.Slots = append(h.Slots, s)
-		}
-	}
-	data, err := v.encodeHeader(&h, h.Generation)
+	data, h, err := v.exportLocked(func(s *slot) bool { return s.Type == slotRecovery })
 	if err != nil {
 		return BackupSnapshot{}, err
 	}
@@ -93,6 +80,43 @@ func (v *Vault) Snapshot() (BackupSnapshot, error) {
 		ItemCount:  len(v.items),
 		SignPub:    slices.Clone(ed25519.PublicKey(h.BackupSignPub)),
 	}, nil
+}
+
+// exportLocked (v.mu held) re-encodes the saved vault with only the slots
+// keep accepts and re-seals the body under the VDK with the new header bytes
+// as AAD. It refuses with ErrUnsaved if the vault has unsaved changes.
+func (v *Vault) exportLocked(keep func(*slot) bool) ([]byte, header, error) {
+	if v.closed {
+		return nil, header{}, ErrClosed
+	}
+	if v.dirty {
+		return nil, header{}, ErrUnsaved
+	}
+	h := v.hdr
+	h.Slots = nil // fresh slice: never touch v.hdr.Slots' backing array
+	for i := range v.hdr.Slots {
+		if keep(&v.hdr.Slots[i]) {
+			h.Slots = append(h.Slots, v.hdr.Slots[i])
+		}
+	}
+	data, err := v.encodeHeader(&h, h.Generation)
+	if err != nil {
+		return nil, header{}, err
+	}
+	return data, h, nil
+}
+
+// ExportForTransfer exports the saved vault for device transfer: a vault
+// file holding only the recovery slot and the transfer slots, with the body
+// re-sealed for that header. It carries no device slot, so the file cannot
+// be attacked through this machine's (possibly passphrase-only) device
+// slot: opening it needs the transfer private key (or the recovery key).
+// Refuses with ErrUnsaved if the vault has unsaved changes.
+func (v *Vault) ExportForTransfer() ([]byte, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	data, _, err := v.exportLocked(func(s *slot) bool { return s.Type == slotRecovery || s.Type == slotTransfer })
+	return data, err
 }
 
 // ExportForBackup returns Snapshot().Data, or nil if the vault is closed or

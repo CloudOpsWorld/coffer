@@ -107,13 +107,13 @@ func statusPending() string {
 
 func cmdEnrollApprove(e *Env, args []string) error {
 	fs := flags(e, "enroll-approve")
-	out := fs.String("out", "", "also copy the vault file (with the transfer slot) to this `file`")
+	out := fs.String("out", "", "write the transfer file (the vault with the new transfer slot, without this machine's device slot) to this `file` (required)")
 	codeFile := fs.String("code-file", "", "read the enrollment code from this `file` (- for stdin) instead of the command line")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
 	}
-	const usage = "usage: coffer enroll-approve <code> | --code-file FILE|- [--out FILE]"
+	const usage = "usage: coffer enroll-approve <code> | --code-file FILE|- --out FILE"
 	var code string
 	switch {
 	case len(pos) == 1 && *codeFile == "":
@@ -129,14 +129,11 @@ func cmdEnrollApprove(e *Env, args []string) error {
 	if _, _, err := transfer.DecodeCode(code); err != nil {
 		return errors.New("not a valid enrollment code (copy the whole code `coffer enroll-request` printed on the new machine)")
 	}
-	if *out != "" {
-		dir, err := store.Dir()
-		if err != nil {
-			return err
-		}
-		if agent.InsideDir(*out, dir) {
-			return fmt.Errorf("--out %s is inside coffer's data directory %s; write the copy somewhere you will carry it from", *out, dir)
-		}
+	if *out == "" {
+		return usagef("%s (--out is required: the transfer file to carry to the new machine)", usage)
+	}
+	if err := outsideDataDir(*out, "the transfer file"); err != nil {
+		return err
 	}
 	c, err := unlockedClient(e)
 	if err != nil {
@@ -147,10 +144,7 @@ func cmdEnrollApprove(e *Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	file := info.Vault
-	if info.Out != "" {
-		file = info.Out
-	}
+	file := info.Out
 	w := e.Stdout
 	fmt.Fprintf(w, "Approved new device with fingerprint %s.\n", clean(info.Fingerprint))
 	fmt.Fprintln(w, "Check that it matches the fingerprint shown on the new machine. If it does NOT, do not copy")
@@ -161,7 +155,22 @@ func cmdEnrollApprove(e *Env, args []string) error {
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "Copy this file to the new machine before %s:\n\n    %s\n\n", info.Expires.Local().Format("15:04:05"), clean(file))
 	fmt.Fprintln(w, "then run there: coffer enroll-complete <copied file>")
-	fmt.Fprintln(w, "(Copy the vault file, not a backup: backups do not carry the transfer slot.)")
+	fmt.Fprintln(w, "(It holds the recovery and transfer slots only. Do not copy the vault file itself: it also")
+	fmt.Fprintln(w, "holds this machine's device slot. A backup does not work either: it has no transfer slot.)")
+	return nil
+}
+
+// outsideDataDir refuses an output path inside coffer's data directory,
+// where it could overwrite the vault, the audit log, the rollback counter
+// or pending-enrollment files.
+func outsideDataDir(out, what string) error {
+	dir, err := store.Dir()
+	if err != nil {
+		return err
+	}
+	if agent.InsideDir(out, dir) {
+		return fmt.Errorf("%s %s is inside coffer's data directory %s; write it somewhere else", what, out, dir)
+	}
 	return nil
 }
 
@@ -224,16 +233,16 @@ func cmdEnrollComplete(e *Env, args []string) error {
 		return err
 	}
 	if bytes.HasPrefix(b, []byte(vault.BackupMagic)) {
-		return fmt.Errorf("%s is a backup, which carries no transfer slot: copy the vault file "+
-			"`coffer enroll-approve` named instead", src)
+		return fmt.Errorf("%s is a backup, which carries no transfer slot: copy the transfer file "+
+			"`coffer enroll-approve --out` wrote instead", src)
 	}
 	fi, err := vault.InspectFile(b)
 	if err != nil {
 		return fmt.Errorf("%s is not a coffer vault file: %w", src, err)
 	}
 	if !slices.Contains(fi.SlotTypes, "transfer") {
-		return fmt.Errorf("%s has no transfer slot: run `coffer enroll-approve` on the old machine and copy the "+
-			"vault file it names (not a backup)", src)
+		return fmt.Errorf("%s has no transfer slot: run `coffer enroll-approve --out FILE` on the old machine and copy "+
+			"FILE (not a backup)", src)
 	}
 	// The request code is public, so anyone could hand over a vault of their
 	// own wrapped to it: the user must type the vault fingerprint the old
