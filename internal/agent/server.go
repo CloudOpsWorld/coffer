@@ -26,17 +26,28 @@ const (
 	DefaultIdleTimeout = 8 * time.Hour
 	DefaultConnTimeout = 2 * time.Minute
 	DefaultMaxConns    = 32
+
+	DefaultSSHMaxConns       = 64
+	DefaultSSHRequestTimeout = 5 * time.Minute
 )
 
 // Service is an additional endpoint run alongside the control socket for
-// the lifetime of Serve (Task 11's SSH agent plugs in here). It uses
-// Server.Use for every secret it needs, so policy, audit and locking apply.
+// the lifetime of Serve. It must use Server.Use for every secret it needs,
+// so policy, audit and locking apply. (The SSH agent is built in: see the
+// SSH* fields.)
 type Service interface {
 	Serve(ctx context.Context, s *Server) error
 }
 
 // Server is the agent daemon. Exported fields are configuration, set before
 // Serve; zero values take defaults from package store.
+//
+// The daemon also serves the SSH agent protocol from the vault's ssh-key
+// items (package sshagent). It is on by default for the production
+// configuration: when neither Socket nor Listener is set, SSHSocket defaults
+// to store.SSHSocketPath() unless NoSSH is set. A caller that sets Socket or
+// Listener (tests, custom setups) gets an SSH agent only if it sets
+// SSHSocket or SSHListener itself.
 type Server struct {
 	Vault       string        // vault file; default store.VaultPath()
 	Log         string        // audit log; default "audit.log" next to Vault
@@ -47,13 +58,15 @@ type Server struct {
 	Counter     hw.Counter    // rollback counter
 	IdleTimeout time.Duration // idle re-lock; default DefaultIdleTimeout
 	ConnTimeout time.Duration // max wait for a request line / response write; default DefaultConnTimeout
-	MaxConns    int           // concurrent control connections; default DefaultMaxConns
+	MaxConns    int           // concurrent control connections (SSH ones not counted); default DefaultMaxConns
 	Services    []Service
-	// SSH agent endpoint: SSHListener if set (tests), else ipc.Listen(SSHSocket)
-	// if SSHSocket is set (store.SSHSocketPath() for the real agent); neither
-	// set means no SSH agent.
-	SSHSocket   string
-	SSHListener net.Listener
+
+	// SSH agent endpoint: SSHListener if set, else ipc.Listen(SSHSocket).
+	SSHSocket         string
+	SSHListener       net.Listener
+	NoSSH             bool          // no SSH agent, even with the production defaults
+	SSHMaxConns       int           // concurrent SSH agent connections; default DefaultSSHMaxConns
+	SSHRequestTimeout time.Duration // max time per SSH request incl. its prompt; default DefaultSSHRequestTimeout
 
 	gate *policy.Gate
 	idle *time.Timer
@@ -71,7 +84,10 @@ type Server struct {
 	lastUse time.Time
 
 	connMu sync.Mutex
-	conns  map[net.Conn]struct{}
+	conns  map[net.Conn]bool // value: SSH agent connection
+	sshN   int               // SSH agent connections in conns
+
+	refusals map[refusalKey]*refusal // rate limiter for unkeyed SSH refusal events (s.mu)
 }
 
 // Serve runs the agent until ctx is done, then locks the vault (keyed lock
@@ -95,7 +111,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		return err
 	}
 	s.gate = policy.New(s.Presence, time.Now)
-	s.conns = map[net.Conn]struct{}{}
+	s.conns = map[net.Conn]bool{}
 	s.idle = time.AfterFunc(time.Hour, s.idleCheck)
 	s.idle.Stop()
 
@@ -142,7 +158,7 @@ func (s *Server) Serve(ctx context.Context) error {
 			time.Sleep(50 * time.Millisecond) // transient (e.g. pipe instance creation)
 			continue
 		}
-		if !s.track(ctx, c) {
+		if !s.track(ctx, c, false) {
 			c.Close() // over MaxConns or shutting down
 			continue
 		}
@@ -179,6 +195,17 @@ func (s *Server) defaults() error {
 		if s.Socket, err = store.SocketPath(); err != nil {
 			return err
 		}
+		if !s.NoSSH && s.SSHSocket == "" && s.SSHListener == nil {
+			if s.SSHSocket, err = store.SSHSocketPath(); err != nil {
+				return err
+			}
+		}
+	}
+	if s.SSHMaxConns <= 0 {
+		s.SSHMaxConns = DefaultSSHMaxConns
+	}
+	if s.SSHRequestTimeout <= 0 {
+		s.SSHRequestTimeout = DefaultSSHRequestTimeout
 	}
 	if s.IdleTimeout <= 0 {
 		s.IdleTimeout = DefaultIdleTimeout
@@ -406,12 +433,20 @@ func (s *Server) quarantine(v *vault.Vault, keys [][]byte, hs uint64, hm []byte,
 // ErrDenied or vault.ErrNotFound on refusal; nothing is revealed if the
 // audit record cannot be written.
 func (s *Server) Use(ctx context.Context, nameOrID string, r policy.Requester, kind string) (vault.Item, []byte, error) {
-	return s.use(ctx, nameOrID, r, kind, "")
+	return s.use(ctx, nameOrID, r, kind, "", nil)
 }
 
+// SecretCheck consumes a revealed secret before the use is recorded (e.g.
+// parse an SSH key, check it, sign). It must not retain secret. On failure
+// it returns the audit decision to record (e.g. "key-mismatch") and an error.
+type SecretCheck func(secret []byte) (decision string, err error)
+
 // use is Use with keyFP recorded in the audit events (ssh-sign). For
-// audit.KindSSHSign only ssh-key items are eligible.
-func (s *Server) use(ctx context.Context, nameOrID string, r policy.Requester, kind, keyFP string) (vault.Item, []byte, error) {
+// audit.KindSSHSign only ssh-key items are eligible. With check, the secret
+// is handed to check (with s.mu held) and wiped, never returned; the allow
+// event is written only if check succeeds, a denied event with check's
+// decision otherwise.
+func (s *Server) use(ctx context.Context, nameOrID string, r policy.Requester, kind, keyFP string, check SecretCheck) (vault.Item, []byte, error) {
 	s.mu.Lock()
 	if s.v == nil {
 		e := event(audit.KindDenied, &r)
@@ -464,6 +499,17 @@ func (s *Server) use(ctx context.Context, nameOrID string, r policy.Requester, k
 	secret, err := v.Reveal(it.ID)
 	if err != nil {
 		return vault.Item{}, nil, err
+	}
+	if check != nil {
+		dec, cerr := check(secret)
+		secmem.Wipe(secret)
+		secret = nil
+		if cerr != nil {
+			e := event(audit.KindDenied, &r)
+			e.Item, e.ItemID, e.Decision, e.Method, e.Key = it.Name, it.ID, dec, kind, keyFP
+			s.auditBestEffort(e)
+			return vault.Item{}, nil, cerr
+		}
 	}
 	e := event(kind, &r)
 	e.Item, e.ItemID, e.Decision, e.Method, e.Key = it.Name, it.ID, "allow", method, keyFP

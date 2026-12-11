@@ -13,15 +13,32 @@ import (
 )
 
 // track registers c unless the server is shutting down or already serves
-// MaxConns connections.
-func (s *Server) track(ctx context.Context, c net.Conn) bool {
+// MaxConns control (or SSHMaxConns SSH agent) connections.
+func (s *Server) track(ctx context.Context, c net.Conn, ssh bool) bool {
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
-	if ctx.Err() != nil || len(s.conns) >= s.MaxConns {
+	if ctx.Err() != nil {
 		return false
 	}
-	s.conns[c] = struct{}{}
+	if ssh && s.sshN >= s.SSHMaxConns || !ssh && len(s.conns)-s.sshN >= s.MaxConns {
+		return false
+	}
+	s.conns[c] = ssh
+	if ssh {
+		s.sshN++
+	}
 	return true
+}
+
+func (s *Server) untrack(c net.Conn) {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	if ssh, ok := s.conns[c]; ok {
+		delete(s.conns, c)
+		if ssh {
+			s.sshN--
+		}
+	}
 }
 
 // watchdog closes c unless stopped within ConnTimeout. It bounds both the
@@ -37,11 +54,7 @@ func (s *Server) watchdog(c net.Conn) *time.Timer {
 // and then answers requests line by line.
 func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 	defer c.Close()
-	defer func() {
-		s.connMu.Lock()
-		delete(s.conns, c)
-		s.connMu.Unlock()
-	}()
+	defer s.untrack(c)
 
 	pid, exe, err := ipc.Peer(c)
 	if err != nil {

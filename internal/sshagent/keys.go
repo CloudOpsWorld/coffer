@@ -71,6 +71,12 @@ func Generate(kind string) (priv []byte, pub string, err error) {
 // OpenSSH PEM for storage. The caller still owns (and wipes) pemBytes and
 // passphrase; the returned priv must be wiped too.
 func Import(pemBytes []byte, passphrase []byte) (priv []byte, pub string, err error) {
+	if blk, _ := pem.Decode(pemBytes); blk != nil {
+		defer secmem.Wipe(blk.Bytes)
+		if blk.Type == "ENCRYPTED PRIVATE KEY" {
+			return nil, "", fmt.Errorf("%w: encrypted PKCS#8; convert it to an OpenSSH key first with: ssh-keygen -p -f <file>", ErrUnsupportedKey)
+		}
+	}
 	// Unencrypted first, so a passphrase given for a plain key is ignored.
 	raw, err := ssh.ParseRawPrivateKey(pemBytes)
 	var pm *ssh.PassphraseMissingError

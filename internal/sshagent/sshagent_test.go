@@ -36,19 +36,40 @@ import (
 
 var pass = []byte("correct horse battery staple")
 
-// countingPresence approves (or denies) and counts prompts.
+// countingPresence approves (or denies) and counts prompts. With delay it
+// answers after that long; with block it waits for ctx to be cancelled
+// (then closes cancelled). entered, if set, is signalled on each prompt.
 type countingPresence struct {
-	mu      sync.Mutex
-	deny    bool
-	n       int
-	prompts []hw.Prompt
+	mu        sync.Mutex
+	deny      bool
+	delay     time.Duration
+	block     bool
+	entered   chan struct{}
+	cancelled chan struct{}
+	n         int
+	prompts   []hw.Prompt
 }
 
-func (p *countingPresence) Confirm(_ context.Context, pr hw.Prompt) error {
+func (p *countingPresence) Confirm(ctx context.Context, pr hw.Prompt) error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.n++
 	p.prompts = append(p.prompts, pr)
+	p.mu.Unlock()
+	if p.entered != nil {
+		p.entered <- struct{}{}
+	}
+	if p.block {
+		select {
+		case <-ctx.Done():
+			close(p.cancelled)
+			return hw.ErrUnavailable
+		case <-time.After(10 * time.Second):
+			return hw.ErrDenied
+		}
+	}
+	if p.delay > 0 {
+		time.Sleep(p.delay)
+	}
 	if p.deny {
 		return hw.ErrDenied
 	}
@@ -58,6 +79,7 @@ func (p *countingPresence) Confirm(_ context.Context, pr hw.Prompt) error {
 func (p *countingPresence) count() int { p.mu.Lock(); defer p.mu.Unlock(); return p.n }
 
 type env struct {
+	vaultPath      string
 	dir, logPath   string
 	ctrl, sshSock  string
 	edPub, rsaPub  ssh.PublicKey
@@ -85,13 +107,15 @@ func rsaPKCS1(t *testing.T) []byte {
 
 // newEnv creates a vault with a password item, an ed25519 ssh-key item
 // ("ed", generated) and an RSA ssh-key item ("rsa", imported from PKCS#1),
-// and serves it with an SSH agent endpoint. extra may add items.
-func newEnv(t *testing.T, p *countingPresence, extra func(v *vault.Vault)) *env {
+// and serves it with an SSH agent endpoint. extra may add items; it runs
+// before "ed" is stored and gets ed's public key line. opts adjust the Server.
+func newEnv(t *testing.T, p *countingPresence, extra func(v *vault.Vault, edLine string), opts ...func(*agent.Server)) *env {
 	t.Helper()
 	dir := t.TempDir()
 	e := &env{dir: dir, logPath: filepath.Join(dir, "audit.log"), p: p}
 	be, ctr := soft.NewFakeHardware(), soft.NewCounter(dir)
 	vp := filepath.Join(dir, "vault.coffer")
+	e.vaultPath = vp
 	v, rk, err := vault.Create(vp, pass, be, ctr)
 	if err != nil {
 		t.Fatal(err)
@@ -106,13 +130,13 @@ func newEnv(t *testing.T, p *countingPresence, extra func(v *vault.Vault)) *env 
 	must(v.Put(vault.Item{Name: "github", Type: vault.TypePassword, Secret: []byte("hunter2")}))
 	edPriv, edLine, err := sshagent.Generate(sshagent.KindEd25519)
 	must(err)
+	if extra != nil {
+		extra(v, edLine)
+	}
 	must(v.Put(vault.Item{Name: "ed", Type: vault.TypeSSHKey, Fields: map[string]string{"public": edLine}, Secret: edPriv}))
 	rsaPriv, rsaLine, err := sshagent.Import(rsaPKCS1(t), nil)
 	must(err)
 	must(v.Put(vault.Item{Name: "rsa", Type: vault.TypeSSHKey, Fields: map[string]string{"public": rsaLine}, Secret: rsaPriv}))
-	if extra != nil {
-		extra(v)
-	}
 	must(v.Save())
 	v.Close()
 	e.edLine, e.rsaLin = edLine, rsaLine
@@ -126,6 +150,9 @@ func newEnv(t *testing.T, p *countingPresence, extra func(v *vault.Vault)) *env 
 	must(err)
 	srv := &agent.Server{Vault: vp, Log: e.logPath, Listener: l, SSHSocket: e.sshSock,
 		Backend: be, Presence: p, Counter: ctr}
+	for _, o := range opts {
+		o(srv)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ctx) }()
@@ -279,6 +306,62 @@ func TestSignRSASHA1Refused(t *testing.T) {
 	if _, ok := lastOfKind(e.events(t), audit.KindSSHSign); ok {
 		t.Fatal("refused SHA-1 request recorded as a signature")
 	}
+	assertRefusalAudited(t, e, signReq(e.rsaPub, 0), sshagent.RefusedSHA1, e.rsaPub)
+}
+
+func signReq(k ssh.PublicKey, flags xagent.SignatureFlags) func(c xagent.ExtendedAgent) error {
+	return func(c xagent.ExtendedAgent) error {
+		_, err := c.SignWithFlags(k, []byte("x"), flags)
+		return err
+	}
+}
+
+// assertRefusalAudited repeats a refused request and checks it is audited
+// unkeyed, once (rate limit: one per minute), without rewriting the vault.
+func assertRefusalAudited(t *testing.T, e *env, do func(c xagent.ExtendedAgent) error, reason string, k ssh.PublicKey) {
+	t.Helper()
+	before, err := os.ReadFile(e.vaultPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := e.sshClient(t)
+	for i := 0; i < 5; i++ {
+		if err := do(c); err == nil {
+			t.Fatal("refused request succeeded")
+		}
+	}
+	n := 0
+	for _, ev := range e.events(t) {
+		if ev.Kind == audit.KindDenied && ev.Decision == reason {
+			n++
+			if ev.Keyed || ev.Method != audit.KindSSHSign || ev.Key != ssh.FingerprintSHA256(k) || ev.Requester == "" {
+				t.Fatalf("refusal event wrong: %+v", ev)
+			}
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d %q refusal events, want exactly 1 (rate limited)", n, reason)
+	}
+	after, err := os.ReadFile(e.vaultPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("refusals rewrote the vault file")
+	}
+}
+
+func TestSignRSAUnknownFlagRefused(t *testing.T) {
+	e := newEnv(t, &countingPresence{}, nil)
+	e.unlock(t)
+	for _, f := range []xagent.SignatureFlags{xagent.SignatureFlagReserved, 1 << 7} {
+		if _, err := e.sshClient(t).SignWithFlags(e.rsaPub, []byte("x"), f); err == nil {
+			t.Fatalf("RSA signed with only flag %#x (SHA-1)", f)
+		}
+	}
+	if e.p.count() != 0 {
+		t.Fatal("prompted")
+	}
 }
 
 func TestSignDeniedByPresence(t *testing.T) {
@@ -314,35 +397,49 @@ func TestSignWhileLocked(t *testing.T) {
 	if !ok || ev.Decision != "locked" || ev.Method != audit.KindSSHSign || ev.Key != ssh.FingerprintSHA256(e.edPub) {
 		t.Fatalf("locked denial not audited: %+v (found %v)", ev, ok)
 	}
+	assertRefusalAudited(t, e, signReq(e.edPub, 0), sshagent.RefusedLocked, e.edPub)
 }
 
 func TestSignRefusesMismatchedItem(t *testing.T) {
-	// Item "evil" advertises ed's public key but holds a different private key.
-	var e *env
-	e = newEnv(t, &countingPresence{}, func(v *vault.Vault) {
+	// Item "evil" (stored before "ed") advertises ed's public key but holds a
+	// different private key: it must be skipped, never used, and ed must
+	// still sign.
+	e := newEnv(t, &countingPresence{}, func(v *vault.Vault, edLine string) {
 		priv, _, err := sshagent.Generate(sshagent.KindEd25519)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, other, _ := sshagent.Generate(sshagent.KindEd25519)
-		if err := v.Put(vault.Item{Name: "evil", Type: vault.TypeSSHKey, Fields: map[string]string{"public": other}, Secret: priv}); err != nil {
+		if err := v.Put(vault.Item{Name: "evil", Type: vault.TypeSSHKey, Fields: map[string]string{"public": edLine}, Secret: priv}); err != nil {
 			t.Fatal(err)
 		}
 	})
 	e.unlock(t)
-	c := e.sshClient(t)
-	keys, _ := c.List()
-	var evil *xagent.Key
-	for _, k := range keys {
-		if k.Comment == "evil" {
-			evil = k
+	data := []byte("x")
+	sig, err := e.sshClient(t).Sign(e.edPub, data)
+	if err != nil {
+		t.Fatalf("genuine key blocked by a duplicate advertisement: %v", err)
+	}
+	if err := e.edPub.Verify(data, sig); err != nil {
+		t.Fatalf("signature does not verify with the requested key: %v", err)
+	}
+	fp := ssh.FingerprintSHA256(e.edPub)
+	var mismatch, allow []audit.Event
+	for _, ev := range e.events(t) {
+		switch {
+		case ev.Kind == audit.KindDenied && ev.Decision == sshagent.DecisionMismatch:
+			mismatch = append(mismatch, ev)
+		case ev.Kind == audit.KindSSHSign:
+			allow = append(allow, ev)
 		}
 	}
-	if evil == nil {
-		t.Fatal("evil not listed")
+	if len(mismatch) != 1 || mismatch[0].Item != "evil" || mismatch[0].Key != fp || !mismatch[0].Keyed {
+		t.Fatalf("key-mismatch events: %+v", mismatch)
 	}
-	if _, err := c.Sign(evil, []byte("x")); err == nil {
-		t.Fatal("signed with a private key that does not match the requested public key")
+	if len(allow) != 1 || allow[0].Item != "ed" || allow[0].Decision != "allow" || allow[0].Key != fp {
+		t.Fatalf("ssh-sign events: %+v (evil must never be recorded as allowed)", allow)
+	}
+	if e.p.count() != 2 {
+		t.Fatalf("prompts = %d, want 2 (evil, then ed)", e.p.count())
 	}
 }
 
@@ -356,6 +453,98 @@ func TestUnknownKeyRefused(t *testing.T) {
 	}
 	if e.p.count() != 0 {
 		t.Fatal("unknown key prompted")
+	}
+	assertRefusalAudited(t, e, signReq(spk, 0), sshagent.RefusedUnknownKey, spk)
+}
+
+func TestPromptNotCutByWatchdog(t *testing.T) {
+	// ConnTimeout is far shorter than the prompt: the connection must stay
+	// up while the request is being handled.
+	p := &countingPresence{delay: 600 * time.Millisecond}
+	e := newEnv(t, p, nil, func(s *agent.Server) { s.ConnTimeout = 100 * time.Millisecond })
+	e.unlock(t)
+	data := []byte("slow")
+	sig, err := e.sshClient(t).Sign(e.edPub, data)
+	if err != nil {
+		t.Fatalf("Sign during a long prompt: %v", err)
+	}
+	if err := e.edPub.Verify(data, sig); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestIdleSSHConnClosed(t *testing.T) {
+	e := newEnv(t, &countingPresence{}, nil, func(s *agent.Server) { s.ConnTimeout = 100 * time.Millisecond })
+	e.unlock(t)
+	c := e.sshClient(t)
+	time.Sleep(500 * time.Millisecond)
+	if _, err := c.List(); err == nil {
+		t.Fatal("idle connection still served after ConnTimeout")
+	}
+}
+
+func TestDisconnectCancelsPrompt(t *testing.T) {
+	p := &countingPresence{block: true, entered: make(chan struct{}, 1), cancelled: make(chan struct{})}
+	e := newEnv(t, p, nil)
+	e.unlock(t)
+	conn, err := ipc.Dial(e.sshSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go xagent.NewClient(conn).Sign(e.edPub, []byte("x"))
+	select {
+	case <-p.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no prompt")
+	}
+	conn.Close()
+	select {
+	case <-p.cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("prompt not cancelled after the client disconnected")
+	}
+}
+
+func TestSSHRequestDeadline(t *testing.T) {
+	p := &countingPresence{block: true, cancelled: make(chan struct{})}
+	e := newEnv(t, p, nil, func(s *agent.Server) { s.SSHRequestTimeout = 300 * time.Millisecond })
+	e.unlock(t)
+	start := time.Now()
+	if _, err := e.sshClient(t).Sign(e.edPub, []byte("x")); err == nil {
+		t.Fatal("Sign succeeded past the request deadline")
+	}
+	select {
+	case <-p.cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("prompt not cancelled at the request deadline")
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("request took %v", d)
+	}
+}
+
+func TestSSHConnCapSeparate(t *testing.T) {
+	e := newEnv(t, &countingPresence{}, nil, func(s *agent.Server) { s.SSHMaxConns = 2; s.MaxConns = 2 })
+	time.Sleep(200 * time.Millisecond) // let newEnv's readiness probe connection be released
+	e.unlock(t)                        // control connection works regardless of SSH load
+	var held []xagent.ExtendedAgent
+	for i := 0; i < 2; i++ {
+		c := e.sshClient(t)
+		if _, err := c.List(); err != nil {
+			t.Fatalf("ssh conn %d: %v", i, err)
+		}
+		held = append(held, c)
+	}
+	if _, err := e.sshClient(t).List(); err == nil {
+		t.Fatal("third SSH connection served over SSHMaxConns=2")
+	}
+	c, err := agent.Dial(e.ctrl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.Status(); err != nil {
+		t.Fatalf("control connection refused while SSH is at its cap: %v", err)
 	}
 }
 
@@ -432,6 +621,10 @@ func TestImportEncryptedOpenSSHKey(t *testing.T) {
 	}
 	if _, pubP, err := sshagent.Import(priv, []byte("ignored")); err != nil || pubP != pub {
 		t.Fatalf("passphrase for an unencrypted key: %v %q", err, pubP)
+	}
+	encP8 := pem.EncodeToMemory(&pem.Block{Type: "ENCRYPTED PRIVATE KEY", Bytes: []byte{0x30, 0x03, 0x02, 0x01, 0x00}})
+	if _, _, err := sshagent.Import(encP8, []byte("s3cret")); !errors.Is(err, sshagent.ErrUnsupportedKey) || !strings.Contains(err.Error(), "ssh-keygen -p -f") {
+		t.Fatalf("encrypted PKCS#8: err = %v, want ErrUnsupportedKey with conversion hint", err)
 	}
 	if _, _, err := sshagent.Import([]byte("garbage"), nil); err == nil {
 		t.Fatal("garbage imported")
@@ -563,7 +756,9 @@ func TestRealSSHClient(t *testing.T) {
 			t.Fatalf("ssh-keygen -Y sign %s: %v", k.name, err)
 		}
 		allowed := filepath.Join(e.dir, "allowed")
-		os.WriteFile(allowed, []byte("me "+k.line+"\n"), 0o600)
+		if err := os.WriteFile(allowed, []byte("me "+k.line+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		verify := exec.Command(keygen, "-Y", "verify", "-f", allowed, "-I", "me", "-n", "file", "-s", msg+".sig")
 		verify.Stdin = bytes.NewReader([]byte("hello " + k.name))
 		out, err = verify.CombinedOutput()

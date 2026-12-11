@@ -1,9 +1,12 @@
 package agent
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"runtime"
 	"sync"
@@ -18,11 +21,18 @@ import (
 	"coffer/internal/vault"
 )
 
+// sshMaxRequest caps one SSH agent request. Real requests (list, sign of a
+// session hash or ssh-keygen -Y digest) are a few KiB.
+const sshMaxRequest = 256 << 10
+
 // listenSSH opens the SSH agent endpoint, if configured. On Windows the
 // well-known pipe \\.\pipe\openssh-ssh-agent is usually held by the
 // built-in OpenSSH Authentication Agent service; ipc.Listen refuses any
 // existing pipe of that name (FILE_FLAG_FIRST_PIPE_INSTANCE), and we say why.
 func (s *Server) listenSSH() (net.Listener, error) {
+	if s.NoSSH {
+		return nil, nil
+	}
 	if s.SSHListener != nil {
 		return s.SSHListener, nil
 	}
@@ -32,9 +42,10 @@ func (s *Server) listenSSH() (net.Listener, error) {
 	l, err := ipc.Listen(s.SSHSocket)
 	if errors.Is(err, ipc.ErrInUse) {
 		if runtime.GOOS == "windows" {
-			return nil, fmt.Errorf("agent: SSH agent pipe %s is held by another SSH agent, usually the Windows "+
-				"\"OpenSSH Authentication Agent\" service (ssh-agent); to let coffer serve SSH keys, run in an "+
-				"elevated PowerShell: Stop-Service ssh-agent; Set-Service ssh-agent -StartupType Disabled (%w)", s.SSHSocket, err)
+			return nil, fmt.Errorf("agent: SSH agent pipe %s is held by another process, usually the Windows "+
+				"OpenSSH ssh-agent service (\"OpenSSH Authentication Agent\"), or another signed-in user's agent "+
+				"(fast user switching); to let coffer serve SSH keys, stop it, e.g. for the service in an elevated "+
+				"PowerShell: Stop-Service ssh-agent; Set-Service ssh-agent -StartupType Disabled (%w)", s.SSHSocket, err)
 		}
 		return nil, fmt.Errorf("agent: SSH agent socket %s is in use by another agent: %w", s.SSHSocket, err)
 	}
@@ -44,8 +55,8 @@ func (s *Server) listenSSH() (net.Listener, error) {
 	return l, nil
 }
 
-// serveSSH accepts SSH agent connections until l is closed. Connections
-// count towards MaxConns and are closed on shutdown like control ones.
+// serveSSH accepts SSH agent connections until l is closed. They count
+// against SSHMaxConns (not MaxConns) and are closed on shutdown.
 func (s *Server) serveSSH(ctx context.Context, l net.Listener, wg *sync.WaitGroup) {
 	for {
 		c, err := l.Accept()
@@ -56,7 +67,7 @@ func (s *Server) serveSSH(ctx context.Context, l net.Listener, wg *sync.WaitGrou
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
-		if !s.track(ctx, c) {
+		if !s.track(ctx, c, true) {
 			c.Close()
 			continue
 		}
@@ -69,52 +80,125 @@ func (s *Server) serveSSH(ctx context.Context, l net.Listener, wg *sync.WaitGrou
 }
 
 // serveSSHConn identifies the peer from the OS (never from the protocol)
-// and serves the agent protocol, one agent per connection bound to that
-// requester.
-func (s *Server) serveSSHConn(ctx context.Context, c net.Conn) {
-	defer func() {
-		s.connMu.Lock()
-		delete(s.conns, c)
-		s.connMu.Unlock()
-	}()
+// and serves the agent protocol with one agent bound to that requester.
+//
+// A pump goroutine is the only reader of c: when the client goes away it
+// cancels the connection context, which aborts a presence prompt in flight.
+// Between requests the client may stay idle for ConnTimeout; from the first
+// byte of a request until its answer is written, SSHRequestTimeout bounds
+// everything (trickled bytes, the prompt, a client that does not read).
+func (s *Server) serveSSHConn(parent context.Context, c net.Conn) {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	defer s.untrack(c)
 	defer c.Close()
 	pid, exe, err := ipc.Peer(c)
 	if err != nil {
 		return
 	}
 	r := policy.Requester{PID: pid, Exe: exe, Chain: ipc.ParentChain(pid, 4)}
-	xagent.ServeAgent(sshagent.New(ctx, s, r), &watchedConn{Conn: c, s: s})
+	a := sshagent.New(ctx, s, r)
+
+	in := make(chan []byte, 4)
+	go func() {
+		defer close(in)
+		defer cancel()
+		for {
+			buf := make([]byte, 4096)
+			n, err := c.Read(buf)
+			if n > 0 {
+				select {
+				case in <- buf[:n]:
+				case <-ctx.Done():
+					return
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	rd := &chanReader{in: in}
+
+	for {
+		var hdr [4]byte
+		idle := time.AfterFunc(s.ConnTimeout, func() { c.Close() })
+		err := rd.fill(hdr[:1])
+		idle.Stop()
+		if err != nil {
+			return
+		}
+		deadline := time.AfterFunc(s.SSHRequestTimeout, func() { cancel(); c.Close() })
+		reply, ok := s.sshRequest(rd, hdr, a)
+		if ok {
+			_, err = c.Write(reply)
+		}
+		deadline.Stop()
+		if !ok || err != nil || ctx.Err() != nil {
+			return
+		}
+	}
 }
 
-// watchedConn arms the connection watchdog around each Read and Write, so
-// an idle or non-reading client is dropped after ConnTimeout, but a request
-// being handled (between reading it and writing the answer, e.g. during a
-// presence prompt) is never cut off. ssh reconnects per authentication.
-type watchedConn struct {
-	net.Conn
-	s *Server
+// sshRequest reads the rest of one framed request (hdr[0] already read) and
+// answers it with x/crypto's ServeAgent run over that single message.
+func (s *Server) sshRequest(rd *chanReader, hdr [4]byte, a xagent.Agent) ([]byte, bool) {
+	if rd.fill(hdr[1:]) != nil {
+		return nil, false
+	}
+	n := binary.BigEndian.Uint32(hdr[:])
+	if n == 0 || n > sshMaxRequest {
+		return nil, false
+	}
+	body := make([]byte, n)
+	if rd.fill(body) != nil {
+		return nil, false
+	}
+	one := &oneShot{r: io.MultiReader(bytes.NewReader(hdr[:]), bytes.NewReader(body))}
+	xagent.ServeAgent(a, one) // returns at EOF after answering the one request
+	clear(body)
+	return one.w.Bytes(), one.w.Len() > 0
 }
 
-func (c *watchedConn) Read(b []byte) (int, error) {
-	wd := c.s.watchdog(c.Conn)
-	defer wd.Stop()
-	return c.Conn.Read(b)
+// chanReader reads the pump's chunks.
+type chanReader struct {
+	in   <-chan []byte
+	rest []byte
 }
 
-func (c *watchedConn) Write(b []byte) (int, error) {
-	wd := c.s.watchdog(c.Conn)
-	defer wd.Stop()
-	return c.Conn.Write(b)
+func (r *chanReader) fill(p []byte) error {
+	for len(p) > 0 {
+		if len(r.rest) == 0 {
+			b, ok := <-r.in
+			if !ok {
+				return io.EOF
+			}
+			r.rest = b
+		}
+		n := copy(p, r.rest)
+		r.rest, p = r.rest[n:], p[n:]
+	}
+	return nil
 }
 
-// SSHKeys returns the metadata of the vault's ssh-key items, or ErrLocked.
-// Listing public keys needs no presence and is not audited; it does not
-// count as activity for the idle re-lock.
+// oneShot feeds one request to ServeAgent and collects its framed reply.
+type oneShot struct {
+	r io.Reader
+	w bytes.Buffer
+}
+
+func (o *oneShot) Read(p []byte) (int, error)  { return o.r.Read(p) }
+func (o *oneShot) Write(p []byte) (int, error) { return o.w.Write(p) }
+
+// SSHKeys returns the metadata of the vault's ssh-key items, or an error
+// matching both ErrLocked and sshagent.ErrLocked. Listing public keys needs
+// no presence and is not audited; it does not count as activity for the
+// idle re-lock.
 func (s *Server) SSHKeys(_ policy.Requester) ([]vault.Item, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.v == nil {
-		return nil, ErrLocked
+		return nil, fmt.Errorf("%w (%w)", ErrLocked, sshagent.ErrLocked)
 	}
 	var out []vault.Item
 	for _, it := range s.v.Items() {
@@ -126,9 +210,71 @@ func (s *Server) SSHKeys(_ policy.Requester) ([]vault.Item, error) {
 }
 
 // UseSSHKey is Use for an SSH signature: ssh-key items only, audit kind
-// ssh-sign with the key fingerprint recorded.
-func (s *Server) UseSSHKey(ctx context.Context, id, fingerprint string, r policy.Requester) (vault.Item, []byte, error) {
-	return s.use(ctx, id, r, audit.KindSSHSign, fingerprint)
+// ssh-sign with the key fingerprint, and the secret is only lent to sign
+// (see use): the allow event is written only once sign has succeeded.
+func (s *Server) UseSSHKey(ctx context.Context, id, fingerprint string, r policy.Requester, sign func(secret []byte) (string, error)) error {
+	_, _, err := s.use(ctx, id, r, audit.KindSSHSign, fingerprint, sign)
+	return err
+}
+
+// Rate limit for SSH refusals that involve no item (locked, unknown key,
+// SHA-1): such events are written unkeyed (no vault Save, so a same-user
+// process cannot force vault rewrites), at most one per
+// (executable, fingerprint, reason) per refusalWindow; the next one written
+// carries the number suppressed meanwhile.
+const (
+	refusalWindow = time.Minute
+	refusalMax    = 1024
+)
+
+type refusalKey struct{ exe, fp, reason string }
+
+type refusal struct {
+	until      time.Time
+	suppressed int
+}
+
+// SSHRefused records a refused SSH sign request (see refusalWindow).
+func (s *Server) SSHRefused(r policy.Requester, fingerprint, reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	if s.refusals == nil {
+		s.refusals = map[refusalKey]*refusal{}
+	}
+	k := refusalKey{r.Exe, fingerprint, reason}
+	if _, ok := s.refusals[k]; !ok && len(s.refusals) >= refusalMax {
+		for kk, v := range s.refusals {
+			if !now.Before(v.until) && v.suppressed == 0 {
+				delete(s.refusals, kk)
+			}
+		}
+		if len(s.refusals) >= refusalMax {
+			k = refusalKey{"*", "*", reason} // overflow: one shared bucket per reason
+		}
+	}
+	rf := s.refusals[k]
+	if rf == nil {
+		rf = &refusal{}
+		s.refusals[k] = rf
+	}
+	if now.Before(rf.until) {
+		rf.suppressed++
+		return
+	}
+	e := event(audit.KindDenied, &r)
+	e.Decision, e.Method, e.Key = reason, audit.KindSSHSign, fingerprint
+	if rf.suppressed > 0 {
+		e.Method = fmt.Sprintf("%s (+%d similar suppressed)", audit.KindSSHSign, rf.suppressed)
+	}
+	rf.until, rf.suppressed = now.Add(refusalWindow), 0
+	if s.log == nil || s.v == nil {
+		s.appendLocked(e)
+		return
+	}
+	if err := s.log.AppendLocked(e); err != nil { // unkeyed; the next keyed entry covers it
+		auditDropped(e, err)
+	}
 }
 
 var _ sshagent.Backend = (*Server)(nil)
