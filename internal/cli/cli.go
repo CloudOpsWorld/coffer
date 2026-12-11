@@ -113,7 +113,7 @@ func init() {
 		{"run", "--env NAME=item[:field]... -- cmd [args]", "run a command with secrets in its environment", cmdRun},
 		{"git-credential", "get|store|erase", "git credential helper", cmdGitCredential},
 		{"backup", "--out F | verify F [--deep]", "write or verify a signed backup", cmdBackup},
-		{"restore", "<file> [--force]", "restore the vault from a backup (needs the recovery key)", cmdRestore},
+		{"restore", "<file> [--force [--replace-different-vault]]", "restore the vault from a backup (needs the recovery key)", cmdRestore},
 		{"passwd", "", "change the vault passphrase", cmdPasswd},
 		{"rotate-recovery", "", "replace the recovery key", cmdRotateRecovery},
 		{"rekey", "", "rotate the vault data and audit keys", cmdRekey},

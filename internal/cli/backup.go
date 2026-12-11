@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -109,13 +110,14 @@ func backupErr(err error) error {
 // running agent.
 func cmdRestore(e *Env, args []string) error {
 	fs := flags(e, "restore")
-	force := fs.Bool("force", false, "replace this machine's copy of the vault with the backup")
+	force := fs.Bool("force", false, "replace this machine's copy of the vault with the backup (the current file is kept as <vault>.replaced-<time>)")
+	replaceOther := fs.Bool("replace-different-vault", false, "with --force: replace the vault at the configured path even if it is a DIFFERENT vault than the backup's")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
 	}
-	if len(pos) != 1 {
-		return usagef("usage: coffer restore <file> [--force]")
+	if len(pos) != 1 || (*replaceOther && !*force) {
+		return usagef("usage: coffer restore <file> [--force [--replace-different-vault]]")
 	}
 	vp, err := store.VaultPath()
 	if err != nil {
@@ -130,11 +132,17 @@ func cmdRestore(e *Env, args []string) error {
 		return err
 	}
 	// Cheap checks before stopping the agent or asking for secrets.
-	if _, err := os.Lstat(vp); err == nil && !*force {
-		return existsErr(vp, pos[0])
-	}
-	if _, err := backup.Verify(pos[0], nil); err != nil {
+	bm, err := backup.Verify(pos[0], nil)
+	if err != nil {
 		return backupErr(err)
+	}
+	if _, err := os.Lstat(vp); err == nil {
+		if !*force {
+			return existsErr(vp, pos[0])
+		}
+		if err := sameVaultOrAllowed(vp, bm, pos[0], *replaceOther); err != nil {
+			return err
+		}
 	}
 	if _, err := stopAgent(e); err != nil {
 		return err
@@ -154,7 +162,32 @@ func cmdRestore(e *Env, args []string) error {
 	if *force {
 		restoreFn = backup.RestoreForce
 	}
+	// --force never overwrites: the current file is moved aside first (and
+	// put back if the restore fails). Its device key is left alone, so the
+	// moved file stays as openable as it was.
+	replaced := ""
+	if *force {
+		if _, err := os.Lstat(vp); err == nil {
+			replaced = vp + ".replaced-" + time.Now().UTC().Format("20060102T150405.000Z")
+			if _, err := os.Lstat(replaced); err == nil {
+				return fmt.Errorf("%s exists; try again in a second", replaced)
+			}
+			if err := store.Rename(vp, replaced); err != nil {
+				return fmt.Errorf("cannot move the current vault aside: %w", err)
+			}
+		}
+	}
 	v, m, err := restoreFn(pos[0], rk, vp, pass, be, ctr)
+	if err != nil && replaced != "" {
+		if _, serr := os.Lstat(vp); os.IsNotExist(serr) {
+			if rerr := store.Rename(replaced, vp); rerr != nil {
+				fmt.Fprintf(e.Stderr, "WARNING: the restore failed and putting the previous vault back failed too: it is at %s; "+
+					"rename it to %s (%v)\n", replaced, vp, rerr)
+			}
+		} else {
+			fmt.Fprintf(e.Stderr, "WARNING: the previous vault was kept as %s\n", replaced)
+		}
+	}
 	switch {
 	case errors.Is(err, backup.ErrVaultKnownHere):
 		return fmt.Errorf("this machine already uses this vault (%s); restoring would roll it back. "+
@@ -165,18 +198,24 @@ func cmdRestore(e *Env, args []string) error {
 		return backupErr(err)
 	}
 	defer v.Close()
-	aside, genesis, aerr := auditRestore(v, lp, pos[0], m, *force)
+	aside, quarantined, genesis, aerr := auditRestore(v, lp, pos[0], m, *force)
 	fmt.Fprintf(e.Stdout, "Vault restored to %s from %s\n", vp, pos[0])
 	fmt.Fprintf(e.Stdout, "  backup generation %d, restored as generation %d (%d items)\n", m.Generation, v.Generation(), m.ItemCount)
 	fmt.Fprintf(e.Stdout, "  signing key fingerprint: %s\n", m.Fingerprint)
+	if replaced != "" {
+		fmt.Fprintf(e.Stdout, "  the previous vault file was moved aside to %s (not deleted)\n", filepath.Base(replaced))
+	}
 	if aerr == nil && genesis {
 		fmt.Fprintln(e.Stdout, "  audit log: a new log starts here; its first entry records this restore (backup generation,")
 		fmt.Fprintln(e.Stdout, "  fingerprint and the backup's log head). Entries written after the backup stay in the")
 		fmt.Fprintln(e.Stdout, "  original machine's log.")
 	}
 	if aside != nil {
-		fmt.Fprintf(e.Stdout, "  an audit.log that does not belong to the restored vault (another vault's, or one that does not\n"+
-			"  verify against it) was moved aside to %s\n", aside.name)
+		fmt.Fprintf(e.Stdout, "  an audit.log of another vault was moved aside to %s (recorded in the restore entry)\n", aside.name)
+	}
+	if quarantined != "" {
+		fmt.Fprintf(e.Stderr, "WARNING: this vault's audit log failed verification and was moved aside to %s; a new log was "+
+			"started from the vault's anchor. Investigate the quarantined file.\n", quarantined)
 	}
 	fmt.Fprintln(e.Stdout)
 	fmt.Fprintln(e.Stdout, "IMPORTANT: the restored vault still accepts the recovery key you just typed, and any")
@@ -193,26 +232,35 @@ func cmdRestore(e *Env, args []string) error {
 
 // auditRestore records a keyed restore event (backup file, source
 // generation, backup fingerprint, device protection) anchored in the
-// restored vault:
-//   - if the audit log here is this vault's own and verifies against the
-//     restored vault (a same-machine restore), the event is appended to it;
-//   - otherwise (no log: restore onto a new machine; or a log that is
-//     another vault's or does not verify against the restored vault) the log
-//     starts anew (clean genesis, vault.StartNewLog): its first entry is the
-//     restore event, which also records the backup's log head. A log in the
-//     way is moved aside (returned), not quarantined as tampered: restoring
-//     is an explicit user action, so `audit verify` shows no warning.
-func auditRestore(v *vault.Vault, logPath, from string, m backup.Manifest, force bool) (aside *asideLog, genesis bool, err error) {
+// restored vault. What happens to an audit log already here depends on
+// whose it is (audit.KeyedBy: the log file carries no vault id, so a log is
+// this vault's if any keyed entry verifies under the restored vault's log
+// keys):
+//   - no log (restore onto a new machine): clean genesis (vault.StartNewLog);
+//     the restore event is the first entry and records the backup's log head;
+//   - another vault's log (no entry under our keys): moved aside as
+//     audit.log.before-restore-<ts> (name and SHA-256 recorded in the restore
+//     entry), then clean genesis; no tamper warning;
+//   - this vault's log: agent.OpenLog verifies it against the restored
+//     anchor; if it verifies the event is appended (same-machine restore);
+//     if it does not, it is quarantined and rebased as on unlock, so
+//     tampering stays visible (`audit verify` warns). quarantined is then
+//     the quarantined file.
+func auditRestore(v *vault.Vault, logPath, from string, m backup.Manifest, force bool) (aside *asideLog, quarantined string, genesis bool, err error) {
 	ev := audit.Event{Kind: audit.KindRestore, Item: filepath.Base(from),
 		Decision: fmt.Sprintf("source generation %d, backup fingerprint %s", m.Generation, m.Fingerprint),
 		Method:   "restore; " + v.Protection()}
 	if force {
 		ev.Method = "restore --force; " + v.Protection()
 	}
-	if fi, err := os.Lstat(logPath); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 && ownLog(v, logPath) {
-		l, _, err := agent.OpenLog(v, logPath) // verifies: no quarantine
+	own, err := ownLog(v, logPath)
+	if err != nil {
+		return nil, "", false, err
+	}
+	if own {
+		l, q, err := agent.OpenLog(v, logPath)
 		if err != nil {
-			return nil, false, err
+			return nil, "", false, err
 		}
 		defer l.Close()
 		key := v.LogKey()
@@ -224,33 +272,71 @@ func auditRestore(v *vault.Vault, logPath, from string, m backup.Manifest, force
 		if err == nil {
 			err = v.Save()
 		}
-		return nil, false, err
+		return nil, q, false, err
 	}
 	if aside, err = moveAsideLog(logPath, "before-restore"); err != nil {
-		return nil, false, err
+		return nil, "", false, err
 	}
 	if aside != nil {
 		ev.Key = aside.describe()
 	}
 	seq, mac, err := v.StartNewLog()
 	if err != nil {
-		return aside, false, err
+		return aside, "", false, err
 	}
 	ev.Method += "; backup " + logHeadText(seq, mac)
-	return aside, true, startLog(v, logPath, ev)
+	return aside, "", true, startLog(v, logPath, ev)
 }
 
-// ownLog reports whether the log at path verifies against v (its keys and
-// anchor), i.e. is this vault's own log.
-func ownLog(v *vault.Vault, path string) bool {
+// ownLog reports whether the log at path was written by v (audit.KeyedBy
+// under v's log keys). A path that exists but is not a regular file is an
+// error.
+func ownLog(v *vault.Vault, path string) (bool, error) {
+	fi, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !fi.Mode().IsRegular() {
+		return false, fmt.Errorf("the audit log %s is not a regular file", path)
+	}
 	keys := v.LogKeys()
 	defer func() {
 		for _, k := range keys {
 			secmem.Wipe(k)
 		}
 	}()
-	hs, hm := v.LogHead()
-	return audit.Verify(path, v.ID(), keys, hs, hm) == nil
+	return audit.KeyedBy(path, keys)
+}
+
+// sameVaultOrAllowed refuses a --force restore over a vault file that is
+// not the backup's vault (different vault id, or not a readable vault)
+// unless replaceOther (--replace-different-vault) is set.
+func sameVaultOrAllowed(vp string, bm backup.Manifest, from string, replaceOther bool) error {
+	b, err := os.ReadFile(vp)
+	var fi vault.FileInfo
+	if err == nil {
+		fi, err = vault.InspectFile(b)
+	}
+	if err == nil && hex.EncodeToString(fi.VaultID) == bm.VaultID {
+		return nil
+	}
+	if replaceOther {
+		return nil
+	}
+	what := ""
+	if err != nil {
+		what = fmt.Sprintf("is not a readable coffer vault (%v)", err)
+	} else {
+		what = fmt.Sprintf("is a DIFFERENT vault:\n    vault there:  id %s, fingerprint %s\n    the backup:   id %s, fingerprint %s\n",
+			hex.EncodeToString(fi.VaultID), backup.Fingerprint(fi.BackupSignPub), bm.VaultID, bm.Fingerprint)
+	}
+	return fmt.Errorf("the vault at %s %s"+
+		"restoring would replace it (its items are not in this backup). Nothing was changed. If you really want "+
+		"to replace it, run: coffer restore --force --replace-different-vault %s (the current file is kept as %s.replaced-<time>)",
+		vp, what, from, filepath.Base(vp))
 }
 
 func existsErr(vp, from string) error {

@@ -755,3 +755,38 @@ func TestRebaseKeyIDMatchesNoKey(t *testing.T) {
 	// the same key listed twice is ambiguous
 	wantTampered(t, Verify(p, vid, [][]byte{key3, key3}, 0, nil), 2)
 }
+
+func TestKeyedBy(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "audit.log")
+	k1, k2 := bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32)
+	if ok, err := KeyedBy(p, [][]byte{k1}); ok || err != nil {
+		t.Fatalf("missing log: %v %v", ok, err)
+	}
+	l, err := Open(p, []byte("vault-1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.AppendLocked(Event{Kind: KindDenied}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := l.Append(k1, Event{Kind: KindUnlock}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := l.Append(k1, Event{Kind: KindPut, Item: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+	if ok, _ := KeyedBy(p, [][]byte{k2}); ok {
+		t.Fatal("another key's log reported as keyed by it")
+	}
+	if ok, _ := KeyedBy(p, [][]byte{k2, k1}); !ok {
+		t.Fatal("own log not recognised")
+	}
+	// Tampering with one entry still leaves the log recognisably ours.
+	b, _ := os.ReadFile(p)
+	os.WriteFile(p, bytes.Replace(b, []byte(`"kind":"put"`), []byte(`"kind":"pux"`), 1), 0o600)
+	if ok, _ := KeyedBy(p, [][]byte{k1}); !ok {
+		t.Fatal("tampered own log not recognised")
+	}
+}
