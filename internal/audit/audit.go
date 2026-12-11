@@ -110,6 +110,7 @@ func tampered(seq uint64, why string) error { return &TamperError{Seq: seq, Reas
 // Event is one audit record. Seq, Time, Keyed, Prev and MAC are filled in by
 // the log. For kind log-key-rotated, Item holds the new-key commitment; for
 // log-rebased, Requester holds the id (keyID) of the key the entry is MAC'd under.
+// Key is omitempty, so entries written before it existed stay canonical.
 type Event struct {
 	Seq       uint64    `json:"seq"`
 	Time      time.Time `json:"time"`
@@ -120,6 +121,7 @@ type Event struct {
 	PID       int       `json:"pid,omitempty"`
 	Decision  string    `json:"decision,omitempty"`
 	Method    string    `json:"method,omitempty"`
+	Key       string    `json:"key,omitempty"` // ssh-sign: key fingerprint (SHA256:...)
 	Keyed     bool      `json:"keyed"`
 	Prev      string    `json:"prev"`
 	MAC       string    `json:"mac"`
@@ -320,7 +322,7 @@ func (l *Log) write(key []byte, e Event) (uint64, []byte, error) {
 	}
 	e.Time = e.Time.UTC().Round(0)
 	// Invalid UTF-8 (e.g. exe paths) would not survive a JSON round trip.
-	for _, p := range []*string{&e.Kind, &e.Item, &e.ItemID, &e.Requester, &e.Decision, &e.Method} {
+	for _, p := range []*string{&e.Kind, &e.Item, &e.ItemID, &e.Requester, &e.Decision, &e.Method, &e.Key} {
 		*p = strings.ToValidUTF8(*p, "\uFFFD")
 	}
 	e.Seq = l.seq + 1

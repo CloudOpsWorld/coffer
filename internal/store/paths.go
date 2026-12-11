@@ -91,6 +91,16 @@ func SocketPath() (string, error) {
 	return inDir("agent.sock")
 }
 
+// SSHSocketPath is the SSH agent endpoint (the value for SSH_AUTH_SOCK): a
+// Unix socket ssh.sock in Dir() (0700) on Unix, and on Windows the pipe
+// Windows OpenSSH clients use, \\.\pipe\openssh-ssh-agent.
+func SSHSocketPath() (string, error) {
+	if runtime.GOOS == "windows" {
+		return `\\.\pipe\openssh-ssh-agent`, nil
+	}
+	return inDir("ssh.sock")
+}
+
 // InSyncFolder reports whether path lies inside a cloud-sync folder
 // (OneDrive, iCloud Drive / Mobile Documents, Dropbox, Google Drive), judged
 // by path segments and the %OneDrive% family of environment variables.

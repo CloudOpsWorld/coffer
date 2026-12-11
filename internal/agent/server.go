@@ -49,6 +49,11 @@ type Server struct {
 	ConnTimeout time.Duration // max wait for a request line / response write; default DefaultConnTimeout
 	MaxConns    int           // concurrent control connections; default DefaultMaxConns
 	Services    []Service
+	// SSH agent endpoint: SSHListener if set (tests), else ipc.Listen(SSHSocket)
+	// if SSHSocket is set (store.SSHSocketPath() for the real agent); neither
+	// set means no SSH agent.
+	SSHSocket   string
+	SSHListener net.Listener
 
 	gate *policy.Gate
 	idle *time.Timer
@@ -84,6 +89,11 @@ func (s *Server) Serve(ctx context.Context) error {
 			return err
 		}
 	}
+	sshL, err := s.listenSSH()
+	if err != nil {
+		l.Close()
+		return err
+	}
 	s.gate = policy.New(s.Presence, time.Now)
 	s.conns = map[net.Conn]struct{}{}
 	s.idle = time.AfterFunc(time.Hour, s.idleCheck)
@@ -104,9 +114,19 @@ func (s *Server) Serve(ctx context.Context) error {
 			}
 		}()
 	}
+	if sshL != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.serveSSH(ctx, sshL, &wg)
+		}()
+	}
 	go func() {
 		<-ctx.Done()
 		l.Close()
+		if sshL != nil {
+			sshL.Close()
+		}
 		s.connMu.Lock()
 		for c := range s.conns {
 			c.Close()
@@ -386,10 +406,16 @@ func (s *Server) quarantine(v *vault.Vault, keys [][]byte, hs uint64, hm []byte,
 // ErrDenied or vault.ErrNotFound on refusal; nothing is revealed if the
 // audit record cannot be written.
 func (s *Server) Use(ctx context.Context, nameOrID string, r policy.Requester, kind string) (vault.Item, []byte, error) {
+	return s.use(ctx, nameOrID, r, kind, "")
+}
+
+// use is Use with keyFP recorded in the audit events (ssh-sign). For
+// audit.KindSSHSign only ssh-key items are eligible.
+func (s *Server) use(ctx context.Context, nameOrID string, r policy.Requester, kind, keyFP string) (vault.Item, []byte, error) {
 	s.mu.Lock()
 	if s.v == nil {
 		e := event(audit.KindDenied, &r)
-		e.Item, e.Decision, e.Method = nameOrID, "locked", kind
+		e.Item, e.Decision, e.Method, e.Key = nameOrID, "locked", kind, keyFP
 		s.appendLocked(e)
 		s.mu.Unlock()
 		return vault.Item{}, nil, ErrLocked
@@ -398,6 +424,9 @@ func (s *Server) Use(ctx context.Context, nameOrID string, r policy.Requester, k
 	s.touchLocked()
 	it, err := v.Get(nameOrID)
 	s.mu.Unlock()
+	if err == nil && kind == audit.KindSSHSign && it.Type != vault.TypeSSHKey {
+		err = vault.ErrNotFound
+	}
 	if err != nil {
 		return vault.Item{}, nil, err
 	}
@@ -414,14 +443,14 @@ func (s *Server) Use(ctx context.Context, nameOrID string, r policy.Requester, k
 	defer s.mu.Unlock()
 	if s.v == nil || s.epoch != epoch || errors.Is(aerr, policy.ErrLocked) {
 		e := event(audit.KindDenied, &r)
-		e.Item, e.ItemID, e.Decision, e.Method = it.Name, it.ID, "locked", kind
+		e.Item, e.ItemID, e.Decision, e.Method, e.Key = it.Name, it.ID, "locked", kind, keyFP
 		s.auditBestEffort(e)
 		return vault.Item{}, nil, ErrLocked
 	}
 	s.touchLocked()
 	if aerr != nil {
 		e := event(audit.KindDenied, &r)
-		e.Item, e.ItemID, e.Decision, e.Method = it.Name, it.ID, "denied", kind
+		e.Item, e.ItemID, e.Decision, e.Method, e.Key = it.Name, it.ID, "denied", kind, keyFP
 		if errors.Is(aerr, hw.ErrUnavailable) {
 			e.Decision = "unavailable"
 		}
@@ -433,7 +462,7 @@ func (s *Server) Use(ctx context.Context, nameOrID string, r policy.Requester, k
 		return vault.Item{}, nil, err
 	}
 	e := event(kind, &r)
-	e.Item, e.ItemID, e.Decision, e.Method = it.Name, it.ID, "allow", method
+	e.Item, e.ItemID, e.Decision, e.Method, e.Key = it.Name, it.ID, "allow", method, keyFP
 	if err := s.appendKeyed(e); err != nil {
 		secmem.Wipe(secret)
 		return vault.Item{}, nil, err
