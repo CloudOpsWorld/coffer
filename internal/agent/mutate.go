@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -254,6 +255,12 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 	}
 	if s.v == nil || s.epoch != epoch {
 		return refuse("locked", ErrLocked) // vault locked during the prompt
+	}
+	if errors.Is(perr, hw.ErrUnavailable) {
+		if ctx.Err() == nil {
+			presenceUnavailable(perr)
+		}
+		return refuse("unavailable", ErrPresenceUnavailable)
 	}
 	if perr != nil {
 		return refuse("denied", ErrDenied)

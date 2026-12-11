@@ -5,8 +5,9 @@
 // everything else talks to the agent daemon over its control socket
 // (package agent), which owns the unlocked vault, policy and audit log.
 //
-// Exit codes: 0 ok, 1 error, 2 usage, 3 denied, 4 locked. A command run by
-// `coffer run` exits with the child's code.
+// Exit codes: 0 ok, 1 error, 2 usage, 3 denied, 4 locked, 5 no way to ask
+// for confirmation (the agent has no terminal). A command run by `coffer
+// run` exits with the child's code.
 package cli
 
 import (
@@ -32,7 +33,13 @@ const (
 	ExitUsage  = 2
 	ExitDenied = 3
 	ExitLocked = 4
+	// ExitNoPresence: the agent cannot ask for confirmation (no terminal).
+	ExitNoPresence = 5
 )
+
+// noPresenceMsg tells the user how to get presence prompts in Plan 1.
+const noPresenceMsg = "cannot ask for confirmation: the agent has no terminal. Run `coffer agent` in a terminal " +
+	"window and leave it open (Plan 1 has no OS prompt yet)."
 
 // Env is everything a command touches outside the process: standard
 // streams, the terminal, device backends, the agent and the clipboard.
@@ -161,6 +168,9 @@ func report(e *Env, cmd string, err error) int {
 		return ExitUsage
 	case errors.As(err, &xe):
 		return xe.code
+	case errors.Is(err, agent.ErrPresenceUnavailable), errors.Is(err, hw.ErrUnavailable):
+		fmt.Fprintf(e.Stderr, "coffer %s: %s\n", cmd, noPresenceMsg)
+		return ExitNoPresence
 	case errors.Is(err, agent.ErrDenied), errors.Is(err, hw.ErrDenied):
 		fmt.Fprintf(e.Stderr, "coffer %s: denied\n", cmd)
 		return ExitDenied

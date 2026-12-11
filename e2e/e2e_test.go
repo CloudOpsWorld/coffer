@@ -6,6 +6,9 @@
 //
 //	go test -tags e2e,testhooks ./e2e/
 //
+// TestReleasePresence runs the agent with the release presence backend (no
+// COFFER_TEST_PRESENCE) to check the default flow as shipped.
+//
 // The test builds that binary itself, or uses the prebuilt one named by
 // COFFER_E2E_BIN (for running a cross-compiled test binary where no Go
 // toolchain is installed, e.g. WSL). Every test gets its own COFFER_HOME,
@@ -96,6 +99,9 @@ type machine struct {
 	t    *testing.T
 	bin  string
 	home string
+	// release: no COFFER_TEST_PRESENCE, so the agent uses the release
+	// presence backend (a y/N prompt on its own terminal).
+	release bool
 }
 
 // newMachine creates a data directory and registers stopping its agent;
@@ -116,7 +122,11 @@ func (m *machine) env() []string {
 		}
 		env = append(env, kv)
 	}
-	return append(env, "COFFER_HOME="+m.home, "COFFER_TEST_BACKEND=fake", "COFFER_TEST_PRESENCE=auto")
+	env = append(env, "COFFER_HOME="+m.home, "COFFER_TEST_BACKEND=fake")
+	if !m.release {
+		env = append(env, "COFFER_TEST_PRESENCE=auto")
+	}
+	return env
 }
 
 type result struct {
@@ -166,15 +176,37 @@ func (m *machine) ok(stdin string, logOut bool, args ...string) result {
 	return r
 }
 
+var agentPIDRE = regexp.MustCompile(`(?m)^agent:\s+running \(pid (\d+)\)`)
+
+// stopAgent stops the machine's agent with `coffer agent stop`; if that
+// fails, it kills the agent by the pid `coffer status` reported, so no
+// agent outlives the test.
 func (m *machine) stopAgent() {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, m.bin, "agent", "stop")
+	pid := 0
+	if out, err := m.command(10*time.Second, "status").Output(); err == nil {
+		if mm := agentPIDRE.FindSubmatch(out); mm != nil {
+			fmt.Sscan(string(mm[1]), &pid)
+		}
+	}
+	if out, err := m.command(30*time.Second, "agent", "stop").CombinedOutput(); err != nil {
+		m.t.Errorf("coffer agent stop (%s): %v\n%s", m.home, err, out)
+		if pid > 0 {
+			if p, err := os.FindProcess(pid); err == nil {
+				m.t.Logf("killing agent pid %d", pid)
+				p.Kill()
+			}
+		}
+	}
+}
+
+// command returns a coffer command for this machine, bounded by d.
+func (m *machine) command(d time.Duration, args ...string) *exec.Cmd {
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	m.t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, m.bin, args...)
 	cmd.Env = m.env()
 	cmd.WaitDelay = 5 * time.Second
-	if out, err := cmd.CombinedOutput(); err != nil {
-		m.t.Errorf("coffer agent stop (%s): %v\n%s", m.home, err, out)
-	}
+	return cmd
 }
 
 var recoveryKeyRE = regexp.MustCompile(`^\s*([A-Z2-7]{4}(?:-[A-Z2-7]{4}){13})\s*$`)
@@ -440,5 +472,94 @@ func TestDeviceTransfer(t *testing.T) {
 		if !strings.Contains(r.stdout, " "+x.kind+" ") {
 			t.Fatalf("audit show on %s lacks a %s entry:\n%s", filepath.Base(x.m.home), x.kind, r.stdout)
 		}
+	}
+}
+
+// startDetachedAgent starts `coffer agent --no-ssh` with no terminal or
+// console (as a background agent would have), its output going to a file,
+// and waits until it answers. (--no-ssh: on Windows the OpenSSH agent
+// service usually holds the SSH pipe, which a foreground agent refuses.)
+func (m *machine) startDetachedAgent() {
+	m.t.Helper()
+	logPath := filepath.Join(m.t.TempDir(), "agent.out")
+	logf, err := os.Create(logPath)
+	if err != nil {
+		m.t.Fatal(err)
+	}
+	cmd := exec.Command(m.bin, "agent", "--no-ssh")
+	cmd.Env = m.env()
+	cmd.Stdout, cmd.Stderr = logf, logf
+	cmd.SysProcAttr = detached()
+	if err := cmd.Start(); err != nil {
+		logf.Close()
+		m.t.Fatalf("start agent: %v", err)
+	}
+	exited := make(chan struct{})
+	go func() { cmd.Wait(); logf.Close(); close(exited) }()
+	m.t.Cleanup(func() {
+		select {
+		case <-exited:
+			return
+		default:
+		}
+		m.stopAgent()
+		select {
+		case <-exited:
+		case <-time.After(15 * time.Second):
+			m.t.Errorf("the detached agent did not exit after agent stop; killing it")
+			cmd.Process.Kill()
+			<-exited
+		}
+	})
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		if strings.HasPrefix(m.statusLine("agent"), "running") {
+			return
+		}
+		select {
+		case <-exited:
+			b, _ := os.ReadFile(logPath)
+			m.t.Fatalf("the detached agent exited:\n%s", b)
+		default:
+		}
+		if time.Now().After(deadline) {
+			m.t.Fatal("the detached agent did not come up")
+		}
+	}
+}
+
+// TestReleasePresence: with the release presence backend (a y/N prompt on
+// the agent's own terminal), no agent is ever auto-started (it could never
+// ask), and an agent without a terminal reports "cannot ask for
+// confirmation" (exit 5, audit decision "unavailable"), never "denied".
+func TestReleasePresence(t *testing.T) {
+	m := newMachine(t, "home")
+	m.initVault(passA)
+	m.ok(passA+"\n", true, "unlock") // test presence: auto-started agent
+	m.addToken("gh", tokenV)
+	m.ok("", true, "agent", "stop")
+
+	m.release = true
+	const guidance = "Run `coffer agent` in a terminal window"
+	checkNoPresence := func(what string, r result) {
+		t.Helper()
+		if r.code != 5 || !strings.Contains(r.stderr, guidance) || strings.Contains(r.stderr, "denied") {
+			t.Fatalf("%s: exit %d, want 5 with the guidance and no \"denied\"\nstderr:\n%s", what, r.code, r.stderr)
+		}
+		t.Logf("%s: exit 5: %s", what, strings.TrimSpace(r.stderr))
+	}
+
+	// (a) No agent running: none is started.
+	checkNoPresence("get with no agent", m.run("", "get", "gh"))
+	if st := m.statusLine("agent"); st != "not running" {
+		t.Fatalf("after get: agent %q, want not running (nothing may be auto-started)", st)
+	}
+
+	// (b) An agent without a terminal.
+	m.startDetachedAgent()
+	m.ok(passA+"\n", true, "unlock")
+	checkNoPresence("get via an agent with no terminal", m.run("", "get", "gh"))
+	r := m.ok("", true, "audit", "show", "--last", "5")
+	if !strings.Contains(r.stdout, `decision="unavailable"`) || strings.Contains(r.stdout, `decision="denied"`) {
+		t.Fatalf("audit show: want a decision=\"unavailable\" entry and no denied one:\n%s", r.stdout)
 	}
 }

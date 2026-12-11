@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"coffer/internal/audit"
+	"coffer/internal/hw"
 	"coffer/internal/ipc"
 	"coffer/internal/secmem"
 	"coffer/internal/store"
@@ -72,6 +73,8 @@ func remoteErr(msg string) error {
 		if msg == e.Error() {
 			return e
 		}
+	}
+	for _, e := range detailCodes {
 		if detail, ok := strings.CutPrefix(msg, e.Error()+": "); ok {
 			return fmt.Errorf("%w: %s", e, detail)
 		}
@@ -225,19 +228,30 @@ var spawnAgent = func() error {
 	return cmd.Process.Release()
 }
 
+// errNoSpawn is returned by EnsureRunning instead of starting an agent that
+// could never confirm anything.
+var errNoSpawn = fmt.Errorf("%w: no agent is running, and one started in the background would have no terminal "+
+	"to ask for confirmation on", ErrPresenceUnavailable)
+
 // EnsureRunning connects to the agent at store.SocketPath(), starting it
-// detached first if it is not reachable.
-func EnsureRunning() (*Client, error) {
+// detached first if it is not reachable. If the presence backend pr asks on
+// the agent's own terminal (hw.NeedsTerminal), a detached agent could never
+// confirm a secret use or a change, so none is started: the error matches
+// ErrPresenceUnavailable and the user must run `coffer agent` in a terminal.
+func EnsureRunning(pr hw.Presence) (*Client, error) {
 	n, err := store.SocketPath()
 	if err != nil {
 		return nil, err
 	}
-	return ensureRunning(n, spawnAgent, 10*time.Second)
+	return ensureRunning(n, spawnAgent, !hw.NeedsTerminal(pr), 10*time.Second)
 }
 
-func ensureRunning(n string, spawn func() error, wait time.Duration) (*Client, error) {
+func ensureRunning(n string, spawn func() error, allowSpawn bool, wait time.Duration) (*Client, error) {
 	if c, err := Dial(n); err == nil {
 		return c, nil
+	}
+	if !allowSpawn {
+		return nil, errNoSpawn
 	}
 	if err := spawn(); err != nil {
 		return nil, err

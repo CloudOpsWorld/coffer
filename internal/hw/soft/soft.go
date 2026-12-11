@@ -124,7 +124,12 @@ func (denying) Confirm(ctx context.Context, _ hw.Prompt) error {
 	return hw.ErrDenied
 }
 
-func openTTY() (in, out *os.File, err error) {
+// NeedsTerminal: the interactive prompt asks on the agent's own terminal
+// (hw.TerminalPresence); the automatic one (tests) needs none.
+func (p presence) NeedsTerminal() bool { return !p.auto }
+
+// openTTY opens the controlling terminal (a variable for tests).
+var openTTY = func() (in, out *os.File, err error) {
 	inName, outName := "/dev/tty", "/dev/tty"
 	if runtime.GOOS == "windows" {
 		inName, outName = "CONIN$", "CONOUT$"
@@ -149,12 +154,13 @@ func (p presence) Confirm(ctx context.Context, pr hw.Prompt) error {
 		return nil
 	}
 	in, out, err := openTTY()
-	if err != nil || !term.IsTerminal(int(in.Fd())) {
-		if in != nil {
-			in.Close()
-			out.Close()
-		}
-		return hw.ErrUnavailable
+	if err != nil {
+		return fmt.Errorf("%w: no terminal to ask on: %v", hw.ErrUnavailable, err)
+	}
+	if !term.IsTerminal(int(in.Fd())) {
+		in.Close()
+		out.Close()
+		return fmt.Errorf("%w: %s is not a terminal", hw.ErrUnavailable, in.Name())
 	}
 	fmt.Fprintf(out, "coffer: allow %q for %q (%s)? [y/N] ", pr.Item, pr.Requester, pr.Reason)
 	type res struct {
@@ -175,7 +181,7 @@ func (p presence) Confirm(ctx context.Context, pr hw.Prompt) error {
 		defer in.Close()
 		defer out.Close()
 		if r.err != nil && r.line == "" {
-			return hw.ErrUnavailable
+			return fmt.Errorf("%w: reading the answer: %v", hw.ErrUnavailable, r.err)
 		}
 		a := strings.ToLower(strings.TrimSpace(r.line))
 		if a == "y" || a == "yes" {

@@ -319,6 +319,14 @@ func auditDropped(e audit.Event, err error) {
 	log.Printf("coffer agent: audit event %q not recorded: %v", e.Kind, err)
 }
 
+// presenceUnavailable reports why a presence prompt could not be shown (the
+// cause, e.g. no terminal, is not sent to clients; it goes to the agent's
+// stderr: its terminal, or agent.log).
+func presenceUnavailable(err error) {
+	log.Printf("coffer agent: cannot ask for confirmation: %v. Run `coffer agent` in a terminal window "+
+		"and leave it open; prompts appear there", err)
+}
+
 // auditBestEffort records e keyed while unlocked, unkeyed while locked,
 // reporting (not returning) failures. For refusal and lock paths.
 func (s *Server) auditBestEffort(e audit.Event) {
@@ -391,7 +399,7 @@ func (s *Server) attach(v *vault.Vault) (quarantined string, err error) {
 // Use authorises (policy gate, presence) and reveals one item's secret for
 // requester r, writing an audit event of the given kind (audit.KindReveal,
 // audit.KindSSHSign). The caller must wipe the secret. Returns ErrLocked,
-// ErrDenied or vault.ErrNotFound on refusal; nothing is revealed if the
+// ErrDenied, ErrPresenceUnavailable or vault.ErrNotFound on refusal; nothing is revealed if the
 // audit record cannot be written.
 func (s *Server) Use(ctx context.Context, nameOrID string, r policy.Requester, kind string) (vault.Item, []byte, error) {
 	return s.use(ctx, nameOrID, r, kind, "", nil)
@@ -451,11 +459,15 @@ func (s *Server) use(ctx context.Context, nameOrID string, r policy.Requester, k
 	if aerr != nil {
 		e := event(audit.KindDenied, &r)
 		e.Item, e.ItemID, e.Decision, e.Method, e.Key = it.Name, it.ID, "denied", kind, keyFP
+		ret := ErrDenied
 		if errors.Is(aerr, hw.ErrUnavailable) {
-			e.Decision = "unavailable"
+			e.Decision, ret = "unavailable", ErrPresenceUnavailable
+			if ctx.Err() == nil {
+				presenceUnavailable(aerr)
+			}
 		}
 		s.auditBestEffort(e)
-		return vault.Item{}, nil, ErrDenied
+		return vault.Item{}, nil, ret
 	}
 	secret, err := v.Reveal(it.ID)
 	if err != nil {

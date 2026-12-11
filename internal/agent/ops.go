@@ -56,6 +56,8 @@ func fail(err error) Response {
 	switch {
 	case errors.Is(err, ErrLocked), errors.Is(err, policy.ErrLocked), errors.Is(err, vault.ErrClosed):
 		err = ErrLocked
+	case errors.Is(err, hw.ErrUnavailable):
+		err = ErrPresenceUnavailable
 	case errors.Is(err, hw.ErrDenied):
 		err = ErrDenied
 	case errors.Is(err, vault.ErrNotFound):

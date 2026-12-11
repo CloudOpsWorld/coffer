@@ -43,10 +43,13 @@ func TestMain(m *testing.M) {
 
 const testPass = "correct horse battery staple"
 
-// switchPresence approves unless deny is set.
-type switchPresence struct{ deny atomic.Bool }
+// switchPresence approves unless deny (or unavailable: no terminal) is set.
+type switchPresence struct{ deny, unavailable atomic.Bool }
 
 func (p *switchPresence) Confirm(ctx context.Context, _ hw.Prompt) error {
+	if p.unavailable.Load() {
+		return fmt.Errorf("%w: no terminal to ask on: test", hw.ErrUnavailable)
+	}
 	if p.deny.Load() {
 		return hw.ErrDenied
 	}
@@ -368,6 +371,42 @@ func TestExitCodeDenied(t *testing.T) {
 	}
 	if code := h.run("rm", "gh"); code != 3 {
 		t.Errorf("rm denied: exit %d, want 3", code)
+	}
+}
+
+// An agent that cannot ask for confirmation: exit 5 with the guidance, never
+// "denied".
+func TestExitCodeNoPresence(t *testing.T) {
+	h := newHarness(t)
+	h.initUnlocked()
+	h.addToken("gh", "tok-123")
+	h.presence.unavailable.Store(true)
+	for _, args := range [][]string{{"get", "gh"}, {"rm", "gh"}} {
+		code := h.run(args...)
+		if code != ExitNoPresence || !strings.Contains(h.errb.String(), "Run `coffer agent` in a terminal window") ||
+			strings.Contains(h.errb.String(), "denied") {
+			t.Errorf("%v without presence: exit %d, stderr %q; want 5 with the guidance", args, code, h.errb.String())
+		}
+	}
+}
+
+// With the release (terminal) presence, the default Connect never starts a
+// detached agent: it fails with the same guidance (exit 5), and nothing is
+// left running.
+func TestDefaultConnectRefusesDetachedAgent(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("COFFER_HOME", home)
+	e := DefaultEnv("test", func(dir string) (hw.Backend, hw.Presence, hw.Counter) {
+		return soft.NewNone(), soft.NewPresence(false), soft.NewCounter(dir)
+	}, false)
+	var errb bytes.Buffer
+	e.Stderr, e.Stdout = &errb, &bytes.Buffer{}
+	if code := Run([]string{"ls"}, e); code != ExitNoPresence || !strings.Contains(errb.String(), "has no terminal") {
+		t.Fatalf("ls with terminal presence and no agent: exit %d, stderr %q", code, errb.String())
+	}
+	if c, err := e.Running(); err == nil {
+		c.Close()
+		t.Fatal("an agent was started")
 	}
 }
 

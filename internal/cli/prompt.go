@@ -40,7 +40,16 @@ func DefaultEnv(version string, backends func(dir string) (hw.Backend, hw.Presen
 		StdinTTY:  isTTY(os.Stdin),
 		StdoutTTY: isTTY(os.Stdout),
 		Backends:  backends,
-		Connect:   agent.EnsureRunning,
+		Connect: func() (*agent.Client, error) {
+			// Never auto-start an agent whose presence prompts need a
+			// terminal it would not have (agent.EnsureRunning).
+			dir, err := store.Dir()
+			if err != nil {
+				return nil, err
+			}
+			_, pr, _ := backends(dir)
+			return agent.EnsureRunning(pr)
+		},
 		Running: func() (*agent.Client, error) {
 			n, err := store.SocketPath()
 			if err != nil {

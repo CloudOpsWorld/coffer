@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -491,12 +492,12 @@ func TestEnsureRunningSpawnsOnce(t *testing.T) {
 		e = newEnvAt(t, name)
 		return nil
 	}
-	c, err := ensureRunning(name, spawn, 5*time.Second)
+	c, err := ensureRunning(name, spawn, true, 5*time.Second)
 	if err != nil {
 		t.Fatalf("ensureRunning: %v", err)
 	}
 	c.Close()
-	c, err = ensureRunning(name, spawn, 5*time.Second)
+	c, err = ensureRunning(name, spawn, true, 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -506,6 +507,82 @@ func TestEnsureRunningSpawnsOnce(t *testing.T) {
 	}
 	if _, err := c.Status(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A presence backend that needs the agent's terminal must never get a
+// detached agent: no spawn, and the error is ErrPresenceUnavailable. A
+// running agent is still used.
+func TestEnsureRunningNoSpawnForTerminalPresence(t *testing.T) {
+	dir := t.TempDir()
+	name := endpoint(t, dir)
+	spawn := func() error { t.Fatal("spawned an agent for a terminal-only presence"); return nil }
+	if _, err := ensureRunning(name, spawn, false, time.Second); !errors.Is(err, ErrPresenceUnavailable) {
+		t.Fatalf("ensureRunning without spawning = %v, want ErrPresenceUnavailable", err)
+	}
+	newEnvAt(t, name)
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		if c, err := Dial(name); err == nil {
+			c.Close()
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatalf("agent not reachable: %v", err)
+		}
+	}
+	c, err := ensureRunning(name, spawn, false, time.Second)
+	if err != nil {
+		t.Fatalf("ensureRunning with an agent running: %v", err)
+	}
+	c.Close()
+}
+
+type unavailablePresence struct{}
+
+func (unavailablePresence) Confirm(context.Context, hw.Prompt) error {
+	return fmt.Errorf("%w: no terminal to ask on: test", hw.ErrUnavailable)
+}
+
+// A presence that cannot ask (detached agent, no terminal) is reported as
+// ErrPresenceUnavailable with audit decision "unavailable", never as denied,
+// for secret use and for changes alike.
+func TestPresenceUnavailableIsNotDenied(t *testing.T) {
+	e := newEnv(t, unavailablePresence{}, 0)
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	s, err := c.Get("github")
+	if !errors.Is(err, ErrPresenceUnavailable) || errors.Is(err, ErrDenied) || s != nil {
+		t.Fatalf("Get without presence: %q %v", s, err)
+	}
+	ev, ok := lastOfKind(e.events(t), audit.KindDenied)
+	if !ok || ev.Item != "github" || ev.Decision != "unavailable" {
+		t.Fatalf("refusal event: %+v (%v)", ev, ok)
+	}
+	if err := c.Delete("github"); !errors.Is(err, ErrPresenceUnavailable) {
+		t.Fatalf("Delete without presence: %v", err)
+	}
+	ev, ok = lastOfKind(e.events(t), audit.KindDenied)
+	if !ok || ev.Method != "delete" || ev.Decision != "unavailable" {
+		t.Fatalf("delete refusal event: %+v (%v)", ev, ok)
+	}
+}
+
+// Only detail-carrying codes match by prefix; a free-form error starting
+// with a code word stays free-form.
+func TestRemoteErrExactCodes(t *testing.T) {
+	if err := remoteErr("exists: something else"); errors.Is(err, ErrExists) {
+		t.Fatalf("remoteErr matched a free-form error to ErrExists: %v", err)
+	}
+	if err := remoteErr("exists"); err != ErrExists {
+		t.Fatalf("remoteErr(exists) = %v", err)
+	}
+	if err := remoteErr(ErrAuditTampered.Error() + ": seq 3: MAC mismatch"); !errors.Is(err, ErrAuditTampered) ||
+		!strings.Contains(err.Error(), "seq 3") {
+		t.Fatalf("remoteErr(tampered: detail) = %v", err)
+	}
+	if err := remoteErr("presence unavailable"); err != ErrPresenceUnavailable {
+		t.Fatalf("remoteErr(presence unavailable) = %v", err)
 	}
 }
 

@@ -44,6 +44,33 @@ type Presence interface {
 	Confirm(ctx context.Context, p Prompt) error // ErrDenied / ErrUnavailable
 }
 
+// TerminalPresence is implemented by a Presence that asks on the agent
+// process's own terminal (the soft y/N prompt). NeedsTerminal reports
+// whether it does: an agent started detached from any terminal could then
+// never confirm anything, so clients must not auto-start one.
+type TerminalPresence interface {
+	NeedsTerminal() bool
+}
+
+// NeedsTerminal reports whether p can only ask on the agent's own terminal
+// (see TerminalPresence). Presences that do not implement it do not.
+func NeedsTerminal(p Presence) bool {
+	tp, ok := p.(TerminalPresence)
+	return ok && tp.NeedsTerminal()
+}
+
+// StrengthName describes s for the audit log and users: "hardware",
+// "software" or "passphrase-only (weak)".
+func StrengthName(s Strength) string {
+	switch s {
+	case StrengthHardware:
+		return "hardware"
+	case StrengthSoftware:
+		return "software"
+	}
+	return "passphrase-only (weak)"
+}
+
 // Counter is a monotonic per-vault counter used for rollback detection.
 type Counter interface {
 	Read(vaultID []byte) (uint64, error) // 0 if none

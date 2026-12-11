@@ -68,6 +68,10 @@ var (
 	ErrNotImplemented  = errors.New("not implemented")
 	ErrBadRequest      = errors.New("bad request")
 	ErrConflict        = errors.New("item changed during confirmation; retry")
+	// ErrPresenceUnavailable: the agent has no way to ask for confirmation
+	// (the soft presence prompt needs the agent's own terminal). Distinct
+	// from ErrDenied: nobody refused anything.
+	ErrPresenceUnavailable = errors.New("presence unavailable")
 	// ErrAuditTampered: the audit log failed verification. On the wire it
 	// is followed by ": <detail>" (seq and reason; never secret).
 	ErrAuditTampered = errors.New("audit log tampered")
@@ -77,10 +81,15 @@ var (
 // held by another process (not a wire code).
 var ErrSSHEndpointInUse = errors.New("agent: SSH agent endpoint in use")
 
-// codes are the fixed Response.Err values. A code may be followed by
-// ": <detail>"; Client methods return an error matching the code
-// (errors.Is) that carries the detail.
-var codes = []error{ErrLocked, ErrDenied, ErrNotFound, ErrExists, ErrWrongPassphrase, ErrNotImplemented, ErrBadRequest, ErrConflict, ErrAuditTampered}
+// codes are the fixed Response.Err values. A code in detailCodes may be
+// followed by ": <detail>"; Client methods return an error matching the code
+// (errors.Is) that carries the detail. Every other code is matched exactly,
+// so a free-form error that happens to start with a code word is not
+// mistaken for it.
+var codes = []error{ErrLocked, ErrDenied, ErrNotFound, ErrExists, ErrWrongPassphrase, ErrNotImplemented, ErrBadRequest, ErrConflict, ErrPresenceUnavailable, ErrAuditTampered}
+
+// detailCodes are the codes that carry ": <detail>" on the wire.
+var detailCodes = []error{ErrAuditTampered}
 
 // Status describes the agent.
 type Status struct {
