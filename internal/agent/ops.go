@@ -161,7 +161,9 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 		v.Close()
 		return fail(err)
 	}
-	if err := s.appendKeyed(event(audit.KindUnlock, &r)); err != nil {
+	ue := event(audit.KindUnlock, &r)
+	ue.Method = v.Protection() // a weaker configuration is on record at every unlock
+	if err := s.appendKeyed(ue); err != nil {
 		s.discardLocked("unlock", &r)
 		return fail(err)
 	}

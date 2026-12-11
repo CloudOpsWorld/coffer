@@ -165,13 +165,18 @@ func cmdRestore(e *Env, args []string) error {
 		return backupErr(err)
 	}
 	defer v.Close()
-	q, aerr := auditRestore(v, lp, pos[0], *force)
+	aside, genesis, aerr := auditRestore(v, lp, pos[0], m, *force)
 	fmt.Fprintf(e.Stdout, "Vault restored to %s from %s\n", vp, pos[0])
 	fmt.Fprintf(e.Stdout, "  backup generation %d, restored as generation %d (%d items)\n", m.Generation, v.Generation(), m.ItemCount)
 	fmt.Fprintf(e.Stdout, "  signing key fingerprint: %s\n", m.Fingerprint)
-	if aerr == nil && q != "" {
-		fmt.Fprintf(e.Stdout, "  audit log: started anew from the restored vault's anchor (the previous local log, if any, "+
-			"is kept as %s; entries written after the backup stay in the original machine's log)\n", filepath.Base(q))
+	if aerr == nil && genesis {
+		fmt.Fprintln(e.Stdout, "  audit log: a new log starts here; its first entry records this restore (backup generation,")
+		fmt.Fprintln(e.Stdout, "  fingerprint and the backup's log head). Entries written after the backup stay in the")
+		fmt.Fprintln(e.Stdout, "  original machine's log.")
+	}
+	if aside != nil {
+		fmt.Fprintf(e.Stdout, "  an audit.log that does not belong to the restored vault (another vault's, or one that does not\n"+
+			"  verify against it) was moved aside to %s\n", aside.name)
 	}
 	fmt.Fprintln(e.Stdout)
 	fmt.Fprintln(e.Stdout, "IMPORTANT: the restored vault still accepts the recovery key you just typed, and any")
@@ -186,30 +191,66 @@ func cmdRestore(e *Env, args []string) error {
 	return nil
 }
 
-// auditRestore opens (quarantining and rebasing if needed) the audit log for
-// the restored vault and records a keyed restore event anchored in the vault.
-// It returns the quarantined log's path if the log was rebased (always so
-// on a machine that does not have the vault's log).
-func auditRestore(v *vault.Vault, logPath, from string, force bool) (quarantined string, err error) {
-	l, quarantined, err := agent.OpenLog(v, logPath)
-	if err != nil {
-		return "", err
-	}
-	defer l.Close()
-	key := v.LogKey()
-	defer secmem.Wipe(key)
-	ev := audit.Event{Kind: audit.KindRestore, Item: filepath.Base(from), Method: "restore"}
+// auditRestore records a keyed restore event (backup file, source
+// generation, backup fingerprint, device protection) anchored in the
+// restored vault:
+//   - if the audit log here is this vault's own and verifies against the
+//     restored vault (a same-machine restore), the event is appended to it;
+//   - otherwise (no log: restore onto a new machine; or a log that is
+//     another vault's or does not verify against the restored vault) the log
+//     starts anew (clean genesis, vault.StartNewLog): its first entry is the
+//     restore event, which also records the backup's log head. A log in the
+//     way is moved aside (returned), not quarantined as tampered: restoring
+//     is an explicit user action, so `audit verify` shows no warning.
+func auditRestore(v *vault.Vault, logPath, from string, m backup.Manifest, force bool) (aside *asideLog, genesis bool, err error) {
+	ev := audit.Event{Kind: audit.KindRestore, Item: filepath.Base(from),
+		Decision: fmt.Sprintf("source generation %d, backup fingerprint %s", m.Generation, m.Fingerprint),
+		Method:   "restore; " + v.Protection()}
 	if force {
-		ev.Method = "restore --force"
+		ev.Method = "restore --force; " + v.Protection()
 	}
-	seq, mac, err := l.Append(key, ev)
-	if err == nil {
-		err = v.SetLogHead(seq, mac)
+	if fi, err := os.Lstat(logPath); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 && ownLog(v, logPath) {
+		l, _, err := agent.OpenLog(v, logPath) // verifies: no quarantine
+		if err != nil {
+			return nil, false, err
+		}
+		defer l.Close()
+		key := v.LogKey()
+		defer secmem.Wipe(key)
+		seq, mac, err := l.Append(key, ev)
+		if err == nil {
+			err = v.SetLogHead(seq, mac)
+		}
+		if err == nil {
+			err = v.Save()
+		}
+		return nil, false, err
 	}
-	if err == nil {
-		err = v.Save()
+	if aside, err = moveAsideLog(logPath, "before-restore"); err != nil {
+		return nil, false, err
 	}
-	return quarantined, err
+	if aside != nil {
+		ev.Key = aside.describe()
+	}
+	seq, mac, err := v.StartNewLog()
+	if err != nil {
+		return aside, false, err
+	}
+	ev.Method += "; backup " + logHeadText(seq, mac)
+	return aside, true, startLog(v, logPath, ev)
+}
+
+// ownLog reports whether the log at path verifies against v (its keys and
+// anchor), i.e. is this vault's own log.
+func ownLog(v *vault.Vault, path string) bool {
+	keys := v.LogKeys()
+	defer func() {
+		for _, k := range keys {
+			secmem.Wipe(k)
+		}
+	}()
+	hs, hm := v.LogHead()
+	return audit.Verify(path, v.ID(), keys, hs, hm) == nil
 }
 
 func existsErr(vp, from string) error {

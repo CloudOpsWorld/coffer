@@ -285,8 +285,7 @@ func cmdAudit(e *Env, args []string) error {
 				"verification failure. History before the rebase is in the quarantined file %s (SHA-256 %s).\n",
 				clean(rep.QuarantinedName), clean(rep.QuarantinedSHA256))
 			if rep.QuarantinedSHA256 == emptySHA256 {
-				fmt.Fprintln(e.Stdout, "WARNING: the quarantined file is EMPTY: expected right after `coffer restore` onto a machine "+
-					"without the vault's log; otherwise the audit log was deleted or emptied.")
+				fmt.Fprintln(e.Stdout, "WARNING: the quarantined file is EMPTY: the audit log was deleted or emptied.")
 			}
 		}
 		fmt.Fprintf(e.Stdout, "audit log OK: %d entries verified, chain anchored in the vault\n", rep.Entries)
@@ -361,6 +360,7 @@ func serveAgent(ctx context.Context, e *Env, dir string, noSSH bool, noSSHReason
 	return srv.Serve(ctx)
 }
 
-// emptySHA256 is SHA-256 of no bytes: the quarantined "log" of a vault
-// restored onto a machine without its log - or of a deleted / emptied log.
+// emptySHA256 is SHA-256 of no bytes: the quarantined "log" of a deleted /
+// emptied log. (A restore onto a machine without the vault's log starts a
+// clean log instead: see auditRestore.)
 const emptySHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"

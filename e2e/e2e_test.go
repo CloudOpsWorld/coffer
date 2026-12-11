@@ -288,7 +288,7 @@ func (m *machine) getEquals(name, want string) {
 func (m *machine) auditVerifyOK() {
 	m.t.Helper()
 	r := m.ok("", true, "audit", "verify")
-	if !strings.Contains(r.stdout, "audit log OK") {
+	if !strings.Contains(r.stdout, "audit log OK") || strings.Contains(r.stdout, "WARNING") {
 		m.t.Fatalf("audit verify: unexpected output:\n%s", r.stdout)
 	}
 	m.t.Logf("audit verify: %s", lastLine(r.stdout))

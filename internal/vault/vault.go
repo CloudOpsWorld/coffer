@@ -1087,6 +1087,26 @@ func (v *Vault) Weak() bool {
 	return ds == nil || ds.Strength == strengthNone
 }
 
+// Protection describes the device slot for the audit log and users:
+// "<backend> backend, <strength>", e.g. "none backend, passphrase-only
+// (weak)"; "no device slot, passphrase-only (weak)" if there is none.
+func (v *Vault) Protection() string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	ds := v.hdr.deviceSlot()
+	if ds == nil {
+		return "no device slot, " + hw.StrengthName(hw.StrengthNone)
+	}
+	s := hw.StrengthNone
+	switch ds.Strength {
+	case strengthHardware:
+		s = hw.StrengthHardware
+	case strengthSoftware:
+		s = hw.StrengthSoftware
+	}
+	return ds.Backend + " backend, " + hw.StrengthName(s)
+}
+
 // ErrNotFresh is returned by Discard for a vault that is not exactly as
 // Create left it.
 var ErrNotFresh = errors.New("vault: only a just-created, unchanged vault can be discarded")

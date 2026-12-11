@@ -648,12 +648,18 @@ func TestWeakFlagWithNoneBackend(t *testing.T) {
 	if !r.Weak() {
 		t.Fatal("weak flag lost after recovery open")
 	}
+	if p := r.Protection(); p != "none backend, passphrase-only (weak)" {
+		t.Fatalf("Protection (none) = %q", p)
+	}
 	r.Close()
 
 	strong := newEnv(t, soft.NewFakeHardware())
 	s, _ := strong.create(t)
 	if s.Weak() {
 		t.Fatal("hardware backend reported weak")
+	}
+	if p := s.Protection(); p != "fake-hardware backend, hardware" {
+		t.Fatalf("Protection (fake hardware) = %q", p)
 	}
 }
 

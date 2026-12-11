@@ -59,7 +59,14 @@ func TestBackupVerifyRestoreAudit(t *testing.T) {
 	if h2.out.String() != "tok-123" {
 		t.Errorf("restored secret = %q", h2.out.String())
 	}
-	h2.mustRun("audit", "verify")
+	h2.auditVerifyClean()
+	// Clean genesis: the first entry records the restore and its source.
+	h2.mustRun("audit", "show", "--last", "50")
+	first := strings.SplitN(h2.out.String(), "\n", 2)[0]
+	if !strings.Contains(first, " restore ") || !strings.Contains(first, "source generation") ||
+		!strings.Contains(first, "backup fingerprint") || !strings.Contains(first, "fake-hardware backend, hardware") {
+		t.Errorf("first audit entry after restore: %q", first)
+	}
 
 	// Restoring again over the now-known vault needs --force.
 	h2.mustRun("lock")
@@ -75,7 +82,7 @@ func TestBackupVerifyRestoreAudit(t *testing.T) {
 	h2.startAgent()
 	h2.secrets = []string{testPass}
 	h2.mustRun("unlock")
-	h2.mustRun("audit", "verify")
+	h2.auditVerifyClean()
 
 	// The vault file is gone but this machine knows the vault (counter):
 	// a plain restore would roll it back.
@@ -89,6 +96,59 @@ func TestBackupVerifyRestoreAudit(t *testing.T) {
 	if code := h2.run("restore", out); code != 1 || !strings.Contains(h2.errb.String(), "already uses this vault") {
 		t.Errorf("restore of a known vault: exit %d, stderr %q", code, h2.errb.String())
 	}
+}
+
+// auditVerifyClean runs audit verify and requires no warning.
+func (h *harness) auditVerifyClean() {
+	h.t.Helper()
+	h.mustRun("audit", "verify")
+	if o := h.out.String(); strings.Contains(o, "WARNING") || !strings.Contains(o, "audit log OK") {
+		h.t.Errorf("audit verify:\n%s", o)
+	}
+}
+
+// A restore onto a machine whose audit.log belongs to another vault moves
+// that log aside (not quarantined as tampered) and starts a clean log.
+func TestRestoreMovesForeignLogAside(t *testing.T) {
+	h := newHarness(t)
+	h.initUnlocked()
+	rk := recoveryRE.FindString(h.firstInitOutput())
+	out := filepath.Join(t.TempDir(), "b.cofferbak")
+	h.mustRun("backup", "--out", out)
+
+	h2 := newHarness(t)
+	h2.initUnlocked() // another vault's log on this machine...
+	h2.mustRun("agent", "stop")
+	vp, _ := store.VaultPath()
+	if err := os.Remove(vp); err != nil { // ...without that vault
+		t.Fatal(err)
+	}
+	h2.secrets = []string{rk, testPass, testPass}
+	h2.mustRun("restore", out)
+	if !strings.Contains(h2.out.String(), "moved aside to audit.log.before-restore-") {
+		t.Errorf("restore output:\n%s", h2.out.String())
+	}
+	h2.startAgent()
+	h2.secrets = []string{testPass}
+	h2.mustRun("unlock")
+	h2.auditVerifyClean()
+}
+
+// init records the vault's creation with its device protection as the first
+// (keyed) audit entry, and unlock records the protection too.
+func TestInitAuditsEnroll(t *testing.T) {
+	h := newHarness(t)
+	h.initUnlocked()
+	h.mustRun("audit", "show", "--last", "50")
+	lines := strings.Split(strings.TrimSpace(h.out.String()), "\n")
+	if len(lines) < 2 || !strings.Contains(lines[0], " enroll ") || !strings.Contains(lines[0], `method="fake-hardware backend, hardware"`) ||
+		strings.Contains(lines[0], "(unkeyed)") {
+		t.Fatalf("first audit entry: %q", lines[0])
+	}
+	if !strings.Contains(lines[1], " unlock ") || !strings.Contains(lines[1], `method="fake-hardware backend, hardware"`) {
+		t.Fatalf("unlock entry: %q", lines[1])
+	}
+	h.auditVerifyClean()
 }
 
 func flip(c byte) string {

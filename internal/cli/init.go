@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 
+	"coffer/internal/audit"
 	"coffer/internal/backup"
 	"coffer/internal/crypto/recovery"
 	"coffer/internal/secmem"
@@ -67,8 +68,33 @@ func cmdInit(e *Env, args []string) error {
 		}
 		return fmt.Errorf("%w; the new vault and its device key were discarded: run `coffer init` again", err)
 	}
+	if err := auditInit(e, v); err != nil {
+		return fmt.Errorf("the vault was created, but its creation was NOT recorded in the audit log: %w", err)
+	}
 	fmt.Fprintln(e.Stdout, "Recovery key confirmed. Run `coffer unlock` to start using the vault.")
 	return nil
+}
+
+// auditInit starts the new vault's audit log with a keyed enroll entry that
+// records the device backend and its strength (spec: a passphrase-only
+// vault is recorded as a weaker configuration). Written only after the
+// recovery key is confirmed: until then the vault may still be discarded.
+// A log left over from an earlier vault is moved aside.
+func auditInit(e *Env, v *vault.Vault) error {
+	lp, err := store.LogPath()
+	if err != nil {
+		return err
+	}
+	aside, err := moveAsideLog(lp, "previous")
+	if err != nil {
+		return err
+	}
+	ev := audit.Event{Kind: audit.KindEnroll, Item: "vault created", Decision: "init", Method: v.Protection()}
+	if aside != nil {
+		ev.Key = aside.describe()
+		fmt.Fprintf(e.Stdout, "An audit.log left over from an earlier vault was moved aside to %s.\n", aside.name)
+	}
+	return startLog(v, lp, ev)
 }
 
 // showRecoveryKey prints the recovery key (the only time it is shown) and

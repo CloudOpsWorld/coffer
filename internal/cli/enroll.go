@@ -334,7 +334,7 @@ func (n *newLog) start(v *vault.Vault, requestFP string, s transfer.Source) erro
 		Kind:     audit.KindEnrollComplete,
 		Item:     "device " + requestFP,
 		Key:      "vault " + s.VaultFP,
-		Decision: "source generation " + strconv.FormatUint(s.Gen, 10),
+		Decision: "source generation " + strconv.FormatUint(s.Gen, 10) + "; " + v.Protection(),
 		Method:   head,
 	})
 	if err != nil {
