@@ -63,18 +63,23 @@ func (g *Gate) Revoke(itemID string) {
 	g.mu.Unlock()
 }
 
-func clean(s string) string {
+// Clean makes s safe to show in a presence prompt: control and format
+// (unicode.Cf, e.g. bidi overrides) characters become '?', and the result is
+// capped at 256 runes.
+func Clean(s string) string {
 	r := []rune(s)
 	if len(r) > 256 {
 		r = r[:256]
 	}
 	for i, c := range r {
-		if unicode.IsControl(c) {
+		if unicode.IsControl(c) || unicode.Is(unicode.Cf, c) {
 			r[i] = '?'
 		}
 	}
 	return string(r)
 }
+
+func clean(s string) string { return Clean(s) }
 
 func graceWindow(it vault.Item) time.Duration {
 	if it.Type != vault.TypeSSHKey || it.Policy.Mode != vault.PolicyGrace || it.Policy.GraceMinutes <= 0 {

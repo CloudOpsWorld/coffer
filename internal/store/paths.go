@@ -1,6 +1,8 @@
 package store
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -65,17 +67,26 @@ func VaultPath() (string, error) { return inDir("vault.coffer") }
 func LogPath() (string, error) { return inDir("audit.log") }
 
 // SocketPath is the agent endpoint: a Unix socket in Dir() on Unix (note the
-// ~104 byte sun_path limit; keep COFFER_HOME short), a per-user named pipe
-// on Windows.
+// ~104 byte sun_path limit; keep COFFER_HOME short), a named pipe on Windows
+// whose name carries the user name and a hash of the absolute Dir(), so
+// separate data directories (COFFER_HOME) get separate agents.
 func SocketPath() (string, error) {
 	if runtime.GOOS == "windows" {
+		d, err := Dir()
+		if err != nil {
+			return "", err
+		}
+		if d, err = filepath.Abs(d); err != nil {
+			return "", err
+		}
+		sum := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(d))))
 		u := strings.Map(func(r rune) rune {
 			if r == '\\' || r == '/' {
 				return '_'
 			}
 			return r
 		}, os.Getenv("USERNAME"))
-		return `\\.\pipe\coffer-agent-` + u, nil
+		return `\\.\pipe\coffer-agent-` + u + "-" + hex.EncodeToString(sum[:8]), nil
 	}
 	return inDir("agent.sock")
 }

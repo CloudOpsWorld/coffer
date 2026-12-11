@@ -119,3 +119,18 @@ func TestDirHonoursEnv(t *testing.T) {
 		t.Fatalf("vault path %s %v", vp, err)
 	}
 }
+
+func TestSocketPathPerHome(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	t.Setenv("COFFER_HOME", a)
+	pa, err := SocketPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pa2, _ := SocketPath()
+	t.Setenv("COFFER_HOME", b)
+	pb, _ := SocketPath()
+	if pa != pa2 || pa == pb {
+		t.Fatalf("socket paths: %q %q %q", pa, pa2, pb)
+	}
+}

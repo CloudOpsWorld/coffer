@@ -3,8 +3,10 @@
 package ipc
 
 import (
+	"errors"
 	"fmt"
 	"net"
+	"os"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -16,13 +18,24 @@ import (
 // kern.procargs2 which lives in the target's writable memory and could be
 // forged by the peer. exe is "" if it cannot be read (callers must treat ""
 // as an unidentified peer); err is non-nil only when the pid itself is
-// unknown. Not exercised on a real macOS host yet (cross-compiled only).
+// unknown. A peer with a different uid (LOCAL_PEERCRED) yields
+// ErrForeignUser. Not exercised on a real macOS host yet (cross-compiled only).
 func Peer(c net.Conn) (pid int, exe string, err error) {
 	err = rawFD(c, func(fd int) error {
+		cred, err := unix.GetsockoptXucred(fd, unix.SOL_LOCAL, unix.LOCAL_PEERCRED)
+		if err != nil {
+			return err
+		}
+		if int(cred.Uid) != os.Getuid() {
+			return ErrForeignUser
+		}
 		p, err := unix.GetsockoptInt(fd, unix.SOL_LOCAL, unix.LOCAL_PEERPID)
 		pid = p
 		return err
 	})
+	if errors.Is(err, ErrForeignUser) {
+		return 0, "", err
+	}
 	if err != nil {
 		return 0, "", fmt.Errorf("ipc: peer pid: %w", err)
 	}

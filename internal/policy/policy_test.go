@@ -223,3 +223,13 @@ func TestPromptSanitised(t *testing.T) {
 		t.Fatalf("%q", got)
 	}
 }
+
+func TestCleanStripsControlAndFormat(t *testing.T) {
+	got := Clean("a\x1b[31mb\u202ec\u200bd")
+	if got != "a?[31mb?c?d" {
+		t.Fatalf("Clean = %q", got)
+	}
+	if n := len([]rune(Clean(strings.Repeat("x", 300)))); n != 256 {
+		t.Fatalf("Clean length %d", n)
+	}
+}

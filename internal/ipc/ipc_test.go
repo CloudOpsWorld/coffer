@@ -77,9 +77,6 @@ func TestPeerReportsOwnPID(t *testing.T) {
 	if pid != os.Getpid() {
 		t.Fatalf("pid = %d, want %d", pid, os.Getpid())
 	}
-	if runtime.GOOS == "darwin" && exe == "" {
-		t.Skip("darwin exe lookup not implemented (Plan 2)")
-	}
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -160,9 +157,13 @@ func TestCloseUnblocksAcceptAndRead(t *testing.T) {
 
 func TestSecondListenRefused(t *testing.T) {
 	_, name := listen(t)
-	if l2, err := Listen(name); err == nil {
+	l2, err := Listen(name)
+	if err == nil {
 		l2.Close()
 		t.Fatal("second Listen on a live endpoint succeeded")
+	}
+	if !errors.Is(err, ErrInUse) {
+		t.Fatalf("second Listen: %v, want ErrInUse", err)
 	}
 }
 
@@ -207,7 +208,7 @@ func TestParentChain(t *testing.T) {
 	if len(ch) > 4 {
 		t.Fatalf("chain longer than max: %v", ch)
 	}
-	if runtime.GOOS != "darwin" && len(ch) == 0 {
+	if len(ch) == 0 {
 		t.Fatal("empty parent chain for the test process")
 	}
 	t.Logf("chain: %v", ch)

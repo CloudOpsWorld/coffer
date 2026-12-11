@@ -4,6 +4,7 @@ package ipc
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -13,7 +14,7 @@ import (
 )
 
 // Peer reports the connecting process via SO_PEERCRED and its executable
-// via /proc/<pid>/exe. exe is "" if it cannot be read; err is non-nil only
+// via /proc/<pid>/exe. A peer with a different uid yields ErrForeignUser. exe is "" if it cannot be read; err is non-nil only
 // when the pid itself is unknown.
 func Peer(c net.Conn) (pid int, exe string, err error) {
 	err = rawFD(c, func(fd int) error {
@@ -21,10 +22,16 @@ func Peer(c net.Conn) (pid int, exe string, err error) {
 		if err != nil {
 			return err
 		}
+		if int(cred.Uid) != os.Getuid() {
+			return ErrForeignUser
+		}
 		pid = int(cred.Pid)
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, ErrForeignUser) {
+			return 0, "", err
+		}
 		return 0, "", fmt.Errorf("ipc: peer credentials: %w", err)
 	}
 	exe, _ = os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")

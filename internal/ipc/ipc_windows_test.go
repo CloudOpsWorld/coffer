@@ -50,3 +50,27 @@ func checkOnlyCurrentUser(t *testing.T, l net.Listener, _ string) {
 		t.Fatalf("DACL not protected from inheritance (control %#x, %v)", ctl, err)
 	}
 }
+
+func TestOnlyMeRejectsForeignOwnerOrDACL(t *testing.T) {
+	me, err := currentUserSID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sddl := range []string{
+		"O:SYD:P(A;;GA;;;SY)",                                               // owned by SYSTEM (a squatter)
+		"O:" + me.String() + "D:P(A;;GA;;;WD)",                              // ours, but world-accessible
+		"O:" + me.String() + "D:P(A;;GA;;;" + me.String() + ")(A;;GA;;;WD)", // extra ACE
+	} {
+		sd, err := windows.SecurityDescriptorFromString(sddl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if onlyMe(sd, true) == nil {
+			t.Fatalf("onlyMe accepted %s", sddl)
+		}
+	}
+	sd, _ := windows.SecurityDescriptorFromString("O:" + me.String() + "D:P(A;;GA;;;" + me.String() + ")")
+	if err := onlyMe(sd, true); err != nil {
+		t.Fatalf("onlyMe rejected our own descriptor: %v", err)
+	}
+}

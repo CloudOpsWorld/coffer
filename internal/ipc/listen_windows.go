@@ -106,6 +106,52 @@ func (l *pipeListener) create(first bool) (windows.Handle, error) {
 	return windows.CreateNamedPipe(l.p16, flags, pipeMode, windows.PIPE_UNLIMITED_INSTANCES, pipeBuf, pipeBuf, 0, l.sa)
 }
 
+// createNext creates a further instance and checks that it joined OUR pipe:
+// a non-first instance takes the security of the existing pipe object, so
+// owner and DACL are verified like the first instance's.
+func (l *pipeListener) createNext() (windows.Handle, error) {
+	h, err := l.create(false)
+	if err != nil {
+		return windows.InvalidHandle, err
+	}
+	sd, err := windows.GetSecurityInfo(h, windows.SE_KERNEL_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err == nil {
+		err = onlyMe(sd, true)
+	}
+	if err != nil {
+		windows.CloseHandle(h)
+		return windows.InvalidHandle, fmt.Errorf("ipc: pipe instance security: %w", err)
+	}
+	return h, nil
+}
+
+// onlyMe checks that sd is owned by the current user and, if dacl, that its
+// protected DACL holds exactly one ACE: allow for the current user.
+func onlyMe(sd *windows.SECURITY_DESCRIPTOR, dacl bool) error {
+	me, err := currentUserSID()
+	if err != nil {
+		return err
+	}
+	owner, _, err := sd.Owner()
+	if err != nil || owner == nil || !owner.Equals(me) {
+		return errors.New("ipc: pipe is not owned by the current user")
+	}
+	if !dacl {
+		return nil
+	}
+	acl, _, err := sd.DACL()
+	if err != nil || acl == nil || acl.AceCount != 1 {
+		return errors.New("ipc: pipe DACL is not current-user-only")
+	}
+	var ace *windows.ACCESS_ALLOWED_ACE
+	if err := windows.GetAce(acl, 0, &ace); err != nil || ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE ||
+		!(*windows.SID)(unsafe.Pointer(&ace.SidStart)).Equals(me) {
+		return errors.New("ipc: pipe DACL is not current-user-only")
+	}
+	return nil
+}
+
 // Accept waits for a client on the pending instance, then immediately creates
 // the next instance so the pipe name never disappears while serving.
 func (l *pipeListener) Accept() (net.Conn, error) {
@@ -128,7 +174,7 @@ func (l *pipeListener) accept() (net.Conn, bool, error) {
 		return nil, false, errors.New("ipc: concurrent Accept not supported")
 	}
 	if l.h == windows.InvalidHandle {
-		h, err := l.create(false)
+		h, err := l.createNext()
 		if err != nil {
 			l.mu.Unlock()
 			return nil, false, fmt.Errorf("ipc: create pipe instance: %w", err)
@@ -159,16 +205,19 @@ func (l *pipeListener) accept() (net.Conn, bool, error) {
 		l.h = windows.InvalidHandle
 		return nil, false, net.ErrClosed
 	}
+	// Create the replacement instance before closing or handing off h, so
+	// the pipe name never lapses (a lapse would let another user's process
+	// create a fresh pipe of that name).
 	l.h = windows.InvalidHandle
+	if nh, cerr := l.createNext(); cerr == nil {
+		l.h = nh
+	}
 	if err != nil {
 		windows.CloseHandle(h)
 		if errors.Is(err, windows.ERROR_NO_DATA) {
 			return nil, true, nil // client connected and left already
 		}
 		return nil, false, fmt.Errorf("ipc: accept: %w", err)
-	}
-	if nh, cerr := l.create(false); cerr == nil {
-		l.h = nh
 	}
 	c, err := newPipeConn(h, l.path, true)
 	if err != nil {
@@ -234,17 +283,12 @@ func Dial(name string) (net.Conn, error) {
 }
 
 func checkOwner(h windows.Handle) error {
-	me, err := currentUserSID()
-	if err != nil {
-		return err
-	}
 	sd, err := windows.GetSecurityInfo(h, windows.SE_KERNEL_OBJECT, windows.OWNER_SECURITY_INFORMATION)
 	if err != nil {
 		return fmt.Errorf("ipc: pipe owner: %w", err)
 	}
-	owner, _, err := sd.Owner()
-	if err != nil || owner == nil || !owner.Equals(me) {
-		return errors.New("ipc: pipe is not owned by the current user; refusing to connect")
+	if err := onlyMe(sd, false); err != nil {
+		return fmt.Errorf("%w; refusing to connect", err)
 	}
 	return nil
 }

@@ -15,6 +15,10 @@ import "errors"
 // ErrInUse is returned by Listen when a live endpoint with that name exists.
 var ErrInUse = errors.New("ipc: endpoint already in use (is an agent running?)")
 
+// ErrForeignUser is returned by Peer when the connecting process runs as a
+// different user (Unix; on Windows the pipe DACL already excludes them).
+var ErrForeignUser = errors.New("ipc: peer runs as a different user")
+
 // ErrPeerUnknown is returned by Peer when the connection type does not
 // support peer identification.
 var ErrPeerUnknown = errors.New("ipc: cannot identify peer of this connection")
