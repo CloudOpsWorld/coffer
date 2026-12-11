@@ -1,0 +1,210 @@
+# coffer Plan 1: known security limitations
+
+For auditors. This page lists what the Plan 1 release does not protect
+against, or protects only partly. For each item it states the limit, what
+reduces it today, and which later plan fixes it. Plan 1 is the software-only
+core: there is no TPM, Secure Enclave or OS presence prompt yet (Plan 2), and
+no packaging, CI or auditor pack yet (Plan 3).
+
+## 1. Presence prompts need an open terminal
+
+**Limit.** The only presence backend in Plan 1 is a y/N prompt on the
+terminal of the `coffer agent` process. An agent started in the background
+has no terminal and cannot ask.
+
+**Mitigation.** Clients never start a background agent when presence needs a
+terminal. Commands that need confirmation fail with exit code 5 and tell the
+user to run `coffer agent` in a terminal window and leave it open. A refusal
+of this kind is recorded with audit decision `unavailable`, never `denied`.
+
+**Fixed by.** Plan 2: OS prompts (Windows Hello, LocalAuthentication,
+polkit or pinentry).
+
+## 2. Passphrase-only mode
+
+**Limit.** Every Plan 1 vault uses the `none` device backend. The device
+slot key is derived from the passphrase alone (Argon2id, 256 MiB, t=3, p=4).
+Anyone who gets a copy of `vault.coffer` can guess the passphrase offline.
+Argon2id slows guessing but does not stop it.
+
+**Mitigation.**
+- The weaker configuration is on record. `init` writes a keyed `enroll`
+  audit entry whose method is `none backend, passphrase-only (weak)`.
+  Every `unlock`, `restore` and `enroll-complete` entry records the same.
+- `init`, `unlock`, `status` and `enroll-complete` warn the user.
+- Backups and transfer files contain no device slot (see 3).
+
+**Fixed by.** Plan 2 hardware backends (TPM 2.0, Secure Enclave). The
+passphrase-only mode stays as the fallback on machines without such
+hardware, and it is always recorded as weak.
+
+## 3. Device transfer file
+
+**Limit.** `enroll-approve --out FILE` writes a file that the user carries
+to the new machine. Anyone who holds that file and the new machine's
+pending request key can open the vault.
+
+**Mitigation.**
+- The file holds only two slots: the recovery slot and the transfer slot.
+  The body is re-sealed for that header. The old machine's device slot is
+  not in it, so the passphrase cannot be guessed from it. Opening it needs
+  the transfer private key, which never leaves the new machine and is
+  protected by X-Wing (ML-KEM-768 + X25519), or the recovery key.
+- The transfer slot expires 15 minutes after approval.
+- The user must type the vault fingerprint on the new machine, and the
+  approval is confirmed on the old one by fingerprint.
+
+**Residual risk.** The new machine's pending request key is kept next to
+its seed file, protected only by file permissions (see 7). Delete the
+transfer file after `enroll-complete`.
+
+## 4. Rollback counter is a plain file
+
+**Limit.** The soft rollback counter is `counter.json` in the data
+directory. The user can write to it, and so can any process running as that
+user. Malware running as the user can therefore roll back the vault file
+and the counter together. The spec's DPAPI-protected counter is not
+implemented in Plan 1. The counter directory is not fsynced after a write.
+
+**Mitigation.** It does detect accidental rollback, such as a sync client
+or an old copy put back. Restore is an explicit, audited rollback. A
+rollback refusal names both generations and the remedy.
+
+**Fixed by.** Plan 2: a TPM NV counter or Keychain-backed counter.
+
+## 5. Counter advance on every audit event (decision for Plan 2)
+
+**Limit.** Every keyed audit event saves the vault and advances the counter.
+This includes every secret use, every SSH signature and every lock. With a
+TPM NV counter, a burst of SSH signatures would mean a burst of NV writes,
+and NV memory wears out.
+
+**Decision (ruling I6).** This stays as it is in Plan 1, because the file
+counter is cheap. Plan 2 must design for NV wear before it implements the
+hardware counter. One option is to advance the counter only on content
+changes and anchor the log head separately. That has a trade-off: an
+older file with identical content could hide later log entries unless the
+anchor is itself protected against rollback.
+
+## 6. Limits of memory wiping in Go
+
+**Limit.** Secrets are handled as `[]byte` and wiped after use. Vault keys
+sit in one `VirtualLock`/`mlock`ed buffer, and core dumps are disabled.
+Go still cannot guarantee that no copy survives:
+- The garbage collector may move or copy data before it is wiped.
+- `coffer run` passes secrets to the child process as environment
+  variables. These are Go strings that cannot be wiped, and the child and
+  the OS keep their own copies.
+- The recovery key's display form (`recovery.Key.String`) is a string.
+- The X-Wing private key type cannot be wiped.
+- Previous audit-log keys are not in locked memory.
+- Locking works at page granularity and has no reference counting.
+
+**Mitigation.** Exposure windows are kept short. Secrets never go into
+logs, errors or JSON encoder buffers; the wire encoding splices them in by
+hand.
+
+**Fixed by.** Partly by Plan 2, which keeps keys in hardware. The Go
+runtime limits remain.
+
+## 7. Requester identity: PID reuse and borrowed sockets
+
+**Limit.** The agent identifies a requester by the peer PID the OS
+reports, and the executable path of that PID.
+- A process can exit, and its PID can be reused, between the connection
+  and the lookup.
+- On Unix, a same-user process can pass a connected socket to another
+  process (SCM_RIGHTS). The peer credentials stay those of the process
+  that connected.
+
+So the executable shown in a prompt or in the audit log is a best-effort
+label, not proof. Everything runs as the same user, so this is not a
+privilege boundary.
+
+**Mitigation.**
+- An unknown executable is never granted a grace period; every use is
+  confirmed.
+- Changes always need confirmation (R15).
+- Prompts show the parent chain.
+
+**Fixed by.** Not fully fixable while the agent runs as the same user.
+Plan 2 OS prompts can attest the caller better on some platforms.
+
+## 8. Unkeyed audit entries while the vault is locked
+
+**Limit.** The vault keys are not available while the vault is locked.
+Events written then are chained by SHA-256 only, without a MAC: refusals,
+failed unlocks and shutdown. The next keyed entry seals them into the MAC
+chain. Until then, a same-user process can rewrite or remove these tail
+entries without detection. This includes the time across an agent restart.
+
+**Mitigation.**
+- The next unlock seals the tail.
+- Locked refusals are rate-limited: at most one per requester, item and
+  operation per minute, with a count of suppressed events.
+- Entries anchored by a keyed MAC are protected.
+
+## 9. Short enrollment-request fingerprint
+
+**Limit.** The request fingerprint the user compares on both machines is 8
+base32 characters, which is 40 bits. Creating a second request that
+matches a given fingerprint takes about 2^40 work.
+
+**Mitigation.**
+- The attacker also has to get their code approved inside the 15-minute
+  window.
+- The new machine also checks the vault fingerprint.
+- The approval needs presence on the old machine.
+
+**Fixed by.** A possible later change: a longer fingerprint, or a
+word-based display.
+
+## 10. Expiry uses the clocks only
+
+**Limit.**
+- The transfer slot's expiry is set by the old machine's clock and
+  checked against the new machine's clock. Skew between the two shifts
+  the window by up to the skew; 15 minutes of skew can make it unusable.
+- A pending request expires by the new machine's clock only. Nothing
+  enforces it against a user who moves the clock.
+
+**Mitigation.** The lifetime is short. Expired requests are removed.
+
+## 11. Restore and audit-log ownership
+
+**Behaviour to know about.** The log file does not store a vault id. On
+restore, coffer therefore decides whose log it is by checking whether any
+keyed entry verifies under the restored vault's log keys.
+- **Another vault's log.** It is moved aside, and its name and SHA-256 are
+  recorded in the restore entry. A new log starts with no warning.
+- **This vault's log, verifying.** coffer keeps appending to it.
+- **This vault's log, failing verification.** It is quarantined and
+  rebased, and `audit verify` warns.
+
+**Residual risk.** If someone re-MACs every entry of this vault's own log,
+it looks like a foreign log. It is then moved aside: kept, with its
+SHA-256 recorded, but no tamper warning is shown.
+
+`restore --force` never overwrites a file. It moves the existing vault
+aside as `vault.coffer.replaced-<time>`, and it refuses a different vault
+unless `--replace-different-vault` is given.
+
+## 12. No race-detector run yet
+
+**Limit.** The agent is concurrent (locks, gate generations, refusal
+limiter, SSH pumps), and the test suite has never run under `-race`. Ruling
+R11: the Windows build machine has no cgo toolchain.
+
+**Fixed by.** Plan 3 CI must run `go test -race ./...` (for example on
+Linux with gcc).
+
+## 13. Windows file locking
+
+**Limit.** Antivirus scanners, indexers and sync clients briefly open files
+that coffer has just written.
+
+**Mitigation.** Renames are retried for up to about 2 seconds on
+`ERROR_ACCESS_DENIED` and `ERROR_SHARING_VIOLATION`. A longer hold still
+fails the save. The secret is then withheld, or the vault locks without
+saving, so a failure never loses audit data. Windows has no directory
+fsync, so durability rests on `MoveFileEx` replace semantics.
