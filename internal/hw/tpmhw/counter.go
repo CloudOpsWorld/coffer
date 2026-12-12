@@ -97,8 +97,13 @@ func (b sessionNV) Read(pub tpm2.NVPublic) (uint64, error) {
 // (controller ruling on the Task 6 TOCTOU). An index swapped in between
 // the check and the use (say an ordinary index holding a lower value) has
 // another name, so the TPM refuses the command; that is reported as
-// tpm2.ErrForeignIndex. The index is NO_DA, so the refusal never counts
-// toward the dictionary-attack lockout.
+// tpm2.ErrForeignIndex. coffer's index is NO_DA, but the TPM decides
+// whether a failed authorization counts toward the dictionary-attack
+// lockout from the index it holds when the command runs (reference
+// IncrementLockout / IsDAExempted), not from the one coffer checked: a
+// DA-protected index swapped in by someone who can undefine and define
+// NV indices (empty owner auth) makes the refusal count one chip-wide DA
+// failure (audit D-04). The error says so.
 type NVCounter struct {
 	mu        sync.Mutex
 	tp        nvTPM
@@ -185,7 +190,9 @@ func (c *NVCounter) boundErr(op string, err error) error {
 	case isHandle(err):
 		return gone(c.idx, err)
 	case errors.As(err, &rc) && rc.IsAuthFail():
-		return fmt.Errorf("%w (index 0x%08X changed between the check and the %s: %v)", tpm2.ErrForeignIndex, uint32(c.idx), op, err)
+		return fmt.Errorf("%w (index 0x%08X changed between the check and the %s: %v; if the index swapped in is "+
+			"dictionary-attack protected, this refusal counted toward the TPM's dictionary-attack lockout)",
+			tpm2.ErrForeignIndex, uint32(c.idx), op, err)
 	}
 	return fmt.Errorf("tpmhw: NV counter %s: %w", op, err)
 }
