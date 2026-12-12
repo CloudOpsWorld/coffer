@@ -6,6 +6,7 @@ import (
 	"os"
 	"strconv"
 	"testing"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -115,7 +116,10 @@ func TestServerPID(t *testing.T) {
 // ERROR_NO_DATA) is still handed over, with its request readable and its
 // pid known (it used to be dropped: the agent's flaky
 // TestShutdownStopsEvenIfClientGone).
-func TestClientGoneBeforeAcceptIsServed(t *testing.T) {
+// A client that wrote and left before Accept is dropped (it can no longer
+// be identified safely), and the listener goes on to the next client
+// instead of hanging.
+func TestClientGoneBeforeAcceptIsDropped(t *testing.T) {
 	name := testName(t)
 	l, err := Listen(name)
 	if err != nil {
@@ -130,6 +134,17 @@ func TestClientGoneBeforeAcceptIsServed(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.Close()
+	next := make(chan error, 1)
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		c2, err := Dial(name)
+		if err == nil {
+			_, err = c2.Write([]byte("second\n"))
+			defer c2.Close()
+			time.Sleep(2 * time.Second) // stay until the server has read
+		}
+		next <- err
+	}()
 	s, err := l.Accept()
 	if err != nil {
 		t.Fatalf("Accept: %v", err)
@@ -138,8 +153,11 @@ func TestClientGoneBeforeAcceptIsServed(t *testing.T) {
 	if pid, _, err := Peer(s); err != nil || pid != os.Getpid() {
 		t.Fatalf("Peer = %d, %v; want %d", pid, err, os.Getpid())
 	}
-	b, err := io.ReadAll(s)
-	if err != nil || string(b) != "request\n" {
-		t.Fatalf("read %q, %v; want the request", b, err)
+	b := make([]byte, 7)
+	if _, err := io.ReadFull(s, b); err != nil || string(b) != "second\n" {
+		t.Fatalf("read %q, %v; want the second client's request", b, err)
+	}
+	if err := <-next; err != nil {
+		t.Fatal(err)
 	}
 }

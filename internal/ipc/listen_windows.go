@@ -195,16 +195,6 @@ func (l *pipeListener) accept() (net.Conn, bool, error) {
 	if errors.Is(err, windows.ERROR_PIPE_CONNECTED) {
 		err = nil // client connected between create and ConnectNamedPipe
 	}
-	if errors.Is(err, windows.ERROR_NO_DATA) {
-		// The client connected and has already closed its end. What it
-		// wrote before closing is still buffered in this instance and is
-		// readable (then EOF), and its pid is still known, so it is served
-		// like any other connection: a request from a client that writes
-		// and disconnects at once (a `coffer agent stop` that gives up
-		// waiting, a crashed client) must not be dropped silently. Its
-		// answer is lost, as for any client that leaves early.
-		err = nil
-	}
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -224,6 +214,14 @@ func (l *pipeListener) accept() (net.Conn, bool, error) {
 	}
 	if err != nil {
 		windows.CloseHandle(h)
+		if errors.Is(err, windows.ERROR_NO_DATA) {
+			// The client connected and left already. Its request is
+			// dropped on purpose: it can no longer be identified safely
+			// (its pid may already belong to another process), and it
+			// cannot receive the answer. Real clients wait for the answer
+			// (`coffer agent stop` included).
+			return nil, true, nil
+		}
 		return nil, false, fmt.Errorf("ipc: accept: %w", err)
 	}
 	c, err := newPipeConn(h, l.path, true)
