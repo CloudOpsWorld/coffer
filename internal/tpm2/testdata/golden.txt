@@ -1,0 +1,18 @@
+# Golden TPM 2.0 encodings (hex), one "name hex" pair per line.
+#
+# Provenance: produced by the marshalling code of cmd/cofferprobe/tpm2.go
+# (Plan 2 Task 1 spike), run once outside the repository. The real Windows
+# TPM of the target machine accepted the CreatePrimary command (and the
+# Create/Load/Unseal flow using sealed_template) built from these bytes with
+# TPM_RC_SUCCESS; see docs/superpowers/research/2026-12-12-windows-hw-spike.md.
+# NV_DefineSpace was blocked by TBS there, so nv_public / nvdefine_cmd are
+# checked against TCG TPM 2.0 Part 2 TPMS_NV_PUBLIC by hand only (layout
+# comments in marshal_test.go). swtpm/tpm2-tools were not available when
+# these were recorded.
+srk_template 0023000b00030472000000060080004300100003001000000000
+sealed_template 0008000b00000452000000100000
+nv_public_01AC0FFE 01ac0ffe000b0204001400000008
+createprimary_cmd_owner 800200000043000001314000000100000009400000090000000000000400000000001a0023000b00030472000000060080004300100003001000000000000000000000
+nvdefine_cmd 80020000002d0000012a40000001000000094000000900000000000000000e01ac0ffe000b0204001400000008
+getcap_cmd 8001000000160000017a000000060000010000000040
+unseal_cmd 80020000001b0000015e8000000100000009400000090000000000

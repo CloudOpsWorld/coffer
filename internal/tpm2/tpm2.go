@@ -1,0 +1,415 @@
+// Package tpm2 is a minimal, hand-written TPM 2.0 client: command framing,
+// the few commands coffer needs, and the OS transports (/dev/tpmrm0 on
+// Linux, TBS on Windows). It exists instead of a third-party TPM library so
+// that every byte coffer sends to the TPM can be audited in one place.
+//
+// References: TCG TPM 2.0 Library Part 1 (architecture), Part 2
+// (structures) and Part 3 (commands).
+package tpm2
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+)
+
+// Handle is a TPM_HANDLE.
+type Handle uint32
+
+// Permanent handles and coffer's NV index.
+const (
+	RHOwner       Handle = 0x40000001 // TPM_RH_OWNER
+	RHNull        Handle = 0x40000007 // TPM_RH_NULL
+	rsPW          Handle = 0x40000009 // TPM_RS_PW (password session)
+	RHLockout     Handle = 0x4000000A // TPM_RH_LOCKOUT
+	RHEndorsement Handle = 0x4000000B // TPM_RH_ENDORSEMENT
+	RHPlatform    Handle = 0x4000000C // TPM_RH_PLATFORM
+
+	// CofferNVIndex is coffer's per-machine NV counter (ruling R19): TCG
+	// owner range 0x01800000-0x01BFFFFF, outside Microsoft's block.
+	CofferNVIndex Handle = 0x01AC0FFE
+)
+
+// Structure tags and command codes (Part 2 §6.5, §6.9).
+const (
+	stNoSessions = 0x8001
+	stSessions   = 0x8002
+
+	ccNVUndefineSpace = 0x00000122
+	ccNVDefineSpace   = 0x0000012A
+	ccCreatePrimary   = 0x00000131
+	ccNVIncrement     = 0x00000134
+	ccNVRead          = 0x0000014E
+	ccCreate          = 0x00000153
+	ccLoad            = 0x00000157
+	ccUnseal          = 0x0000015E
+	ccFlushContext    = 0x00000165
+	ccNVReadPublic    = 0x00000169
+	ccGetCapability   = 0x0000017A
+	ccGetRandom       = 0x0000017B
+
+	capTPMProperties = 0x00000006
+	ptFixed          = 0x00000100
+	ptVar            = 0x00000200
+)
+
+// ErrNoTPM: this platform or machine has no usable TPM 2.0.
+var ErrNoTPM = errors.New("tpm2: no TPM 2.0 available")
+
+// ErrForeignIndex: an NV index exists at the handle but its public area is
+// not the one expected, so coffer did not create it and must not touch it.
+var ErrForeignIndex = errors.New("tpm2: NV index public area does not match coffer's; refusing to touch it")
+
+// Transport sends one complete TPM command and returns the complete
+// response. Implementations need not be safe for concurrent use: TPM
+// serializes calls.
+type Transport interface {
+	Send(cmd []byte) ([]byte, error)
+	Close() error
+}
+
+// TPM is a client over one transport. Its methods are safe for concurrent
+// use (each command runs under a mutex).
+type TPM struct {
+	mu    sync.Mutex
+	tr    Transport
+	names map[Handle][]byte // names of transient objects this client loaded
+}
+
+// New wraps a transport.
+func New(t Transport) *TPM { return &TPM{tr: t, names: map[Handle][]byte{}} }
+
+// Close closes the transport. Loaded objects are not flushed; callers flush
+// what they load (the Linux resource manager and TBS also flush a closed
+// connection's objects).
+func (t *TPM) Close() error { return t.tr.Close() }
+
+// RCError is a non-success TPM response code (Part 2 §6.6), or on Windows
+// an HRESULT that TBS placed in the response code field.
+type RCError struct{ Code uint32 }
+
+const (
+	rcFmt1       = 0x080
+	rcHandleBase = 0x08B // TPM_RC_HANDLE
+	rcAuthFail   = 0x08E // TPM_RC_AUTH_FAIL
+	rcBadAuth    = 0x0A2 // TPM_RC_BAD_AUTH
+	rcNVUninit   = 0x14A // TPM_RC_NV_UNINITIALIZED
+	rcNVDefined  = 0x14C // TPM_RC_NV_DEFINED
+	rcLockout    = 0x921 // TPM_RC_LOCKOUT
+	rcYielded    = 0x908
+	rcTesting    = 0x90A
+	rcRetry      = 0x922
+
+	// TPM_E_COMMAND_BLOCKED (winerror.h): TBS refused the command.
+	hrCommandBlocked = 0x80280400
+)
+
+func (e *RCError) isTPM() bool  { return e.Code&0xFFFFF000 == 0 }
+func (e *RCError) isFmt1() bool { return e.isTPM() && e.Code&rcFmt1 != 0 }
+
+// fmt1Base is the format-one error number with the parameter/handle/
+// session position bits removed.
+func (e *RCError) fmt1Base() uint32 { return rcFmt1 | e.Code&0x3F }
+
+// IsLockout: TPM_RC_LOCKOUT, the TPM is in dictionary-attack lockout.
+func (e *RCError) IsLockout() bool { return e.isTPM() && e.Code == rcLockout }
+
+// IsAuthFail: the authorization value was wrong. This is TPM_RC_AUTH_FAIL
+// (DA-protected object; counts toward lockout) or TPM_RC_BAD_AUTH (noDA
+// object, or a policy session's authValue check).
+func (e *RCError) IsAuthFail() bool {
+	return e.isFmt1() && (e.fmt1Base() == rcAuthFail || e.fmt1Base() == rcBadAuth)
+}
+
+// IsHandle: TPM_RC_HANDLE at any position. NV_ReadPublic returns it for an
+// index that is not defined, Load/Unseal for an object that is gone.
+func (e *RCError) IsHandle() bool { return e.isFmt1() && e.fmt1Base() == rcHandleBase }
+
+// IsNVDefined: TPM_RC_NV_DEFINED, the index already exists.
+func (e *RCError) IsNVDefined() bool { return e.isTPM() && e.Code == rcNVDefined }
+
+// IsNVUninitialized: TPM_RC_NV_UNINITIALIZED, the index was never written
+// (for a counter: never incremented).
+func (e *RCError) IsNVUninitialized() bool { return e.isTPM() && e.Code == rcNVUninit }
+
+// IsCommandBlocked: Windows TBS refused to forward the command.
+func (e *RCError) IsCommandBlocked() bool { return e.Code == hrCommandBlocked }
+
+func (e *RCError) isRetry() bool {
+	return e.isTPM() && (e.Code == rcYielded || e.Code == rcTesting || e.Code == rcRetry)
+}
+
+func (e *RCError) Error() string { return fmt.Sprintf("tpm2: 0x%X %s", e.Code, rcString(e.Code)) }
+
+var fmt1Names = map[uint32]string{
+	0x081: "ASYMMETRIC", 0x082: "ATTRIBUTES", 0x083: "HASH", 0x084: "VALUE", 0x085: "HIERARCHY",
+	0x087: "KEY_SIZE", 0x088: "MGF", 0x089: "MODE", 0x08A: "TYPE", 0x08B: "HANDLE", 0x08C: "KDF",
+	0x08D: "RANGE", 0x08E: "AUTH_FAIL", 0x08F: "NONCE", 0x090: "PP", 0x092: "SCHEME", 0x095: "SIZE",
+	0x096: "SYMMETRIC", 0x097: "TAG", 0x098: "SELECTOR", 0x09A: "INSUFFICIENT", 0x09B: "SIGNATURE",
+	0x09C: "KEY", 0x09D: "POLICY_FAIL", 0x09F: "INTEGRITY", 0x0A0: "TICKET", 0x0A1: "RESERVED_BITS",
+	0x0A2: "BAD_AUTH", 0x0A3: "EXPIRED", 0x0A4: "POLICY_CC", 0x0A5: "BINDING", 0x0A6: "CURVE",
+	0x0A7: "ECC_POINT",
+}
+
+var fmt0Names = map[uint32]string{
+	0x100: "INITIALIZE", 0x101: "FAILURE", 0x103: "SEQUENCE", 0x10B: "PRIVATE", 0x119: "HMAC",
+	0x120: "DISABLED", 0x121: "EXCLUSIVE", 0x124: "AUTH_TYPE", 0x125: "AUTH_MISSING", 0x126: "POLICY",
+	0x127: "PCR", 0x128: "PCR_CHANGED", 0x12D: "UPGRADE", 0x12E: "TOO_MANY_CONTEXTS",
+	0x12F: "AUTH_UNAVAILABLE", 0x130: "REBOOT", 0x131: "UNBALANCED", 0x142: "COMMAND_SIZE",
+	0x143: "COMMAND_CODE", 0x144: "AUTHSIZE", 0x145: "AUTH_CONTEXT", 0x146: "NV_RANGE",
+	0x147: "NV_SIZE", 0x148: "NV_LOCKED", 0x149: "NV_AUTHORIZATION", 0x14A: "NV_UNINITIALIZED",
+	0x14B: "NV_SPACE", 0x14C: "NV_DEFINED", 0x150: "BAD_CONTEXT", 0x151: "CPHASH", 0x152: "PARENT",
+	0x153: "NEEDS_TEST", 0x154: "NO_RESULT", 0x155: "SENSITIVE",
+	0x901: "CONTEXT_GAP", 0x902: "OBJECT_MEMORY", 0x903: "SESSION_MEMORY", 0x904: "MEMORY",
+	0x905: "SESSION_HANDLES", 0x906: "OBJECT_HANDLES", 0x907: "LOCALITY", 0x908: "YIELDED",
+	0x909: "CANCELED", 0x90A: "TESTING", 0x921: "LOCKOUT", 0x922: "RETRY", 0x923: "NV_UNAVAILABLE",
+}
+
+// rcString names a response code (taken from the Task 1 probe).
+func rcString(rc uint32) string {
+	switch {
+	case rc == 0:
+		return "TPM_RC_SUCCESS"
+	case rc == hrCommandBlocked:
+		return "TPM_E_COMMAND_BLOCKED (blocked by Windows TBS)"
+	case rc&0xFFFFF000 != 0:
+		return fmt.Sprintf("HRESULT 0x%08X (not a TPM_RC)", rc)
+	case rc&rcFmt1 != 0:
+		base := rcFmt1 | rc&0x3F
+		name := fmt1Names[base]
+		if name == "" {
+			name = fmt.Sprintf("fmt1 0x%03X", base)
+		}
+		n := (rc >> 8) & 0xF
+		switch {
+		case rc&0x40 != 0:
+			return fmt.Sprintf("TPM_RC_%s (parameter %d)", name, n)
+		case rc&0x800 != 0:
+			return fmt.Sprintf("TPM_RC_%s (session %d)", name, n&7)
+		case n != 0:
+			return fmt.Sprintf("TPM_RC_%s (handle %d)", name, n&7)
+		}
+		return "TPM_RC_" + name
+	case rc&0x100 != 0 && rc&0x400 != 0:
+		return fmt.Sprintf("vendor-defined 0x%X", rc)
+	}
+	if name := fmt0Names[rc&0xFFF]; name != "" {
+		return "TPM_RC_" + name
+	}
+	return "unknown response code"
+}
+
+// Session authorizes a handle in a command. Implementations live in this
+// package: PasswordSession here, salted HMAC sessions in session.go.
+//
+// authCommand returns the TPMS_AUTH_COMMAND for one command and the
+// parameter area to send (an encrypting session rewrites the first
+// parameter). names are the names of the command's handles, filled only
+// when needsNames reports true. authResponse checks the TPMS_AUTH_RESPONSE
+// and returns the response parameters (decrypted if needed).
+type Session interface {
+	needsNames() bool
+	authCommand(cc uint32, names [][]byte, params []byte) (area, outParams []byte, err error)
+	authResponse(cc uint32, params, area []byte) (outParams []byte, err error)
+}
+
+type passwordSession struct{ auth []byte }
+
+// PasswordSession authorizes with a plaintext authValue (TPM_RS_PW). The
+// value crosses the bus in clear; use a salted session (Task 5) for
+// secrets.
+func PasswordSession(auth []byte) Session {
+	return passwordSession{auth: append([]byte(nil), auth...)}
+}
+
+func (passwordSession) needsNames() bool { return false }
+
+func (s passwordSession) authCommand(_ uint32, _ [][]byte, params []byte) ([]byte, []byte, error) {
+	if len(s.auth) > maxDigest {
+		return nil, nil, fmt.Errorf("tpm2: authValue of %d bytes over the %d-byte limit", len(s.auth), maxDigest)
+	}
+	var b buf
+	b.u32(uint32(rsPW))
+	b.u16(0) // nonceCaller: empty
+	b.u8(0)  // sessionAttributes
+	b.tpm2b(s.auth)
+	return b, params, nil
+}
+
+func (passwordSession) authResponse(_ uint32, params, area []byte) ([]byte, error) {
+	// TPMS_AUTH_RESPONSE for TPM_RS_PW: empty nonce, attributes, empty hmac.
+	r := reader{p: area}
+	nonce := r.tpm2b(maxDigest)
+	_ = r.u8()
+	hmac := r.tpm2b(maxDigest)
+	if err := r.end(); err != nil {
+		return nil, err
+	}
+	if len(nonce) != 0 || len(hmac) != 0 {
+		return nil, errors.New("tpm2: password session response carries a nonce or HMAC")
+	}
+	return params, nil
+}
+
+// cmdSpec describes one command.
+type cmdSpec struct {
+	cc       uint32
+	handles  []Handle
+	sessions []Session // one per authorized handle, in handle order
+	params   []byte
+	nOutH    int // handles in the response
+}
+
+// run sends a command and returns the response handles and parameters.
+// TPM warnings meaning "try again" are retried a few times. The command
+// buffer (which may hold secrets) is cleared after sending.
+func (t *TPM) run(c cmdSpec) ([]Handle, []byte, error) {
+	if len(c.sessions) > 3 || len(c.sessions) > len(c.handles) {
+		return nil, nil, errors.New("tpm2: bad session count")
+	}
+	var names [][]byte
+	for _, s := range c.sessions {
+		if s.needsNames() {
+			names = t.handleNames(c.handles)
+			break
+		}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for attempt := 0; ; attempt++ {
+		params := c.params
+		var auth buf
+		for _, s := range c.sessions {
+			area, p, err := s.authCommand(c.cc, names, params)
+			if err != nil {
+				return nil, nil, err
+			}
+			params = p
+			auth = append(auth, area...)
+		}
+		var b buf
+		if len(c.sessions) > 0 {
+			b.u16(stSessions)
+		} else {
+			b.u16(stNoSessions)
+		}
+		b.u32(0)
+		b.u32(c.cc)
+		for _, h := range c.handles {
+			b.u32(uint32(h))
+		}
+		if len(c.sessions) > 0 {
+			b.u32(uint32(len(auth)))
+			b = append(b, auth...)
+		}
+		b = append(b, params...)
+		if len(b) > maxResponse {
+			clear(b)
+			return nil, nil, fmt.Errorf("tpm2: command of %d bytes too large", len(b))
+		}
+		binary.BigEndian.PutUint32(b[2:6], uint32(len(b)))
+		raw, err := t.tr.Send(b)
+		clear(b)
+		if err != nil {
+			return nil, nil, err
+		}
+		hs, rp, areas, err := parseResponse(raw, c.nOutH, len(c.sessions))
+		var rc *RCError
+		if errors.As(err, &rc) && rc.isRetry() && attempt < 4 {
+			time.Sleep(time.Duration(attempt+1) * 20 * time.Millisecond)
+			continue
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		for i, s := range c.sessions {
+			if rp, err = s.authResponse(c.cc, rp, areas[i]); err != nil {
+				return nil, nil, err
+			}
+		}
+		return hs, rp, nil
+	}
+}
+
+// handleNames returns the names of handles for HMAC computation: a
+// permanent handle's name is the handle itself; a transient object's is
+// the name recorded when it was created or loaded; an NV index's is read
+// from the TPM. Unknown names are nil (the session then fails).
+func (t *TPM) handleNames(hs []Handle) [][]byte {
+	out := make([][]byte, len(hs))
+	for i, h := range hs {
+		switch h >> 24 {
+		case 0x40:
+			out[i] = binary.BigEndian.AppendUint32(nil, uint32(h))
+		case 0x01:
+			if p, err := t.NVReadPublic(h); err == nil {
+				out[i] = p.Name()
+			}
+		default:
+			t.mu.Lock()
+			out[i] = t.names[h]
+			t.mu.Unlock()
+		}
+	}
+	return out
+}
+
+// parseResponse validates the response header and splits the response
+// into handles, parameters and one auth area per session. A non-success
+// response code is returned as *RCError.
+func parseResponse(raw []byte, nHandles, nSessions int) ([]Handle, []byte, [][]byte, error) {
+	if len(raw) > maxResponse {
+		return nil, nil, nil, fmt.Errorf("tpm2: response of %d bytes over the limit", len(raw))
+	}
+	r := reader{p: raw}
+	tag := r.u16()
+	size := r.u32()
+	rc := r.u32()
+	if r.err != nil {
+		return nil, nil, nil, fmt.Errorf("tpm2: short response (%d bytes)", len(raw))
+	}
+	if int64(size) != int64(len(raw)) {
+		return nil, nil, nil, fmt.Errorf("tpm2: response size field %d != %d bytes received", size, len(raw))
+	}
+	if tag != stNoSessions && tag != stSessions {
+		return nil, nil, nil, fmt.Errorf("tpm2: bad response tag 0x%04X", tag)
+	}
+	if rc != 0 {
+		return nil, nil, nil, &RCError{Code: rc}
+	}
+	if (nSessions > 0) != (tag == stSessions) {
+		return nil, nil, nil, fmt.Errorf("tpm2: response tag 0x%04X does not match the command's sessions", tag)
+	}
+	hs := make([]Handle, 0, nHandles)
+	for i := 0; i < nHandles; i++ {
+		hs = append(hs, Handle(r.u32()))
+	}
+	if r.err != nil {
+		return nil, nil, nil, errors.New("tpm2: response truncated in the handle area")
+	}
+	if nSessions == 0 {
+		return hs, r.p, nil, nil
+	}
+	n := r.u32()
+	if r.err != nil || int64(n) > int64(len(r.p)) {
+		return nil, nil, nil, errors.New("tpm2: response parameterSize beyond the response")
+	}
+	params := r.take(int(n))
+	areas := make([][]byte, 0, nSessions)
+	for i := 0; i < nSessions; i++ {
+		start := r.p
+		_ = r.tpm2b(maxDigest) // nonceTPM
+		_ = r.u8()             // sessionAttributes
+		_ = r.tpm2b(maxDigest) // hmac
+		if r.err != nil {
+			return nil, nil, nil, errors.New("tpm2: response truncated in the authorization area")
+		}
+		areas = append(areas, start[:len(start)-len(r.p)])
+	}
+	if err := r.end(); err != nil {
+		return nil, nil, nil, err
+	}
+	return hs, params, areas, nil
+}

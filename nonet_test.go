@@ -2,7 +2,8 @@ package main_test
 
 // Guard for ruling R16: coffer has no network transport. Its only sockets
 // are the local agent endpoints of package internal/ipc (Unix sockets; named
-// pipes via x/sys/windows on Windows).
+// pipes via x/sys/windows on Windows), plus the swtpm simulator socket of
+// the test harness in internal/tpm2 (a file built only with tag swtpm).
 //
 //   - TestNoNetworkImports: no package linked into coffer (for windows, linux
 //     and darwin, with and without test hooks) is net/http(/...), crypto/tls,
@@ -11,7 +12,8 @@ package main_test
 //     module (all GOOS / build tags: the parser ignores constraints) finds no
 //     such import, no net.Dial* / net.Listen* / net.Dialer / net.ListenConfig
 //     / net.File* outside internal/ipc, only literal "unix" networks inside
-//     it, no name resolution (net.Lookup*, net.Resolver, net.DefaultResolver:
+//     it (and inside internal/tpm2 files whose build constraint requires
+//     the swtpm tag: the test-only simulator harness), no name resolution (net.Lookup*, net.Resolver, net.DefaultResolver:
 //     DNS is network I/O) anywhere, no raw socket syscalls and no SSH
 //     client/server connections.
 //
@@ -29,6 +31,7 @@ package main_test
 import (
 	"fmt"
 	"go/ast"
+	"go/build/constraint"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -77,11 +80,14 @@ var rawSocket = map[string]map[string]bool{
 // slash-separated path relative to the module root.
 func scanNet(rel string, src []byte) ([]string, error) {
 	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, rel, src, parser.SkipObjectResolution)
+	f, err := parser.ParseFile(fset, rel, src, parser.SkipObjectResolution|parser.ParseComments)
 	if err != nil {
 		return nil, err
 	}
-	inIPC := strings.HasPrefix(rel, "internal/ipc/")
+	// Unix-socket dials are allowed in internal/ipc, and in internal/tpm2
+	// files that can only be built with the swtpm (test harness) tag.
+	inIPC := strings.HasPrefix(rel, "internal/ipc/") ||
+		(strings.HasPrefix(rel, "internal/tpm2/") && requiresTag(f, "swtpm"))
 	var v []string
 	bad := func(n ast.Node, format string, a ...any) {
 		v = append(v, fset.Position(n.Pos()).String()+": "+fmt.Sprintf(format, a...))
@@ -149,6 +155,65 @@ func scanNet(rel string, src []byte) ([]string, error) {
 	return v, nil
 }
 
+// requiresTag reports whether file f's //go:build constraint can only be
+// satisfied with tag set: every assignment of the other tags it mentions
+// evaluates false when tag is false. A file without a constraint, or with
+// too many tags to enumerate, does not require it.
+func requiresTag(f *ast.File, tag string) bool {
+	var expr constraint.Expr
+	for _, cg := range f.Comments {
+		if cg.Pos() > f.Package {
+			break
+		}
+		for _, c := range cg.List {
+			if constraint.IsGoBuild(c.Text) {
+				e, err := constraint.Parse(c.Text)
+				if err != nil {
+					return false
+				}
+				expr = e
+			}
+		}
+	}
+	if expr == nil {
+		return false
+	}
+	var others []string
+	seen := map[string]bool{tag: true}
+	var walk func(constraint.Expr)
+	walk = func(e constraint.Expr) {
+		switch e := e.(type) {
+		case *constraint.AndExpr:
+			walk(e.X)
+			walk(e.Y)
+		case *constraint.OrExpr:
+			walk(e.X)
+			walk(e.Y)
+		case *constraint.NotExpr:
+			walk(e.X)
+		case *constraint.TagExpr:
+			if !seen[e.Tag] {
+				seen[e.Tag] = true
+				others = append(others, e.Tag)
+			}
+		}
+	}
+	walk(expr)
+	if len(others) > 16 {
+		return false
+	}
+	for mask := 0; mask < 1<<len(others); mask++ {
+		on := map[string]bool{}
+		for i, o := range others {
+			on[o] = mask&(1<<i) != 0
+		}
+		if expr.Eval(func(t string) bool { return t != tag && on[t] }) {
+			return false
+		}
+	}
+	return true
+}
+
 func TestNetGuardCatches(t *testing.T) {
 	cases := []struct {
 		name, rel, src string
@@ -175,7 +240,14 @@ func TestNetGuardCatches(t *testing.T) {
 		{"resolver", "internal/x/x.go", `package x; import "net"; var r net.Resolver`, 1},
 		{"default resolver", "internal/x/x.go", `package x; import "net"; var _ = net.DefaultResolver`, 1},
 		{"ssh client", "internal/sshagent/k.go", `package s; import "golang.org/x/crypto/ssh"; func f() { ssh.Dial("tcp", "h:22", nil) }`, 1},
+		{"untagged unix dial in tpm2", "internal/tpm2/t.go", `package tpm2; import "net"; func f() { net.Dial("unix", "/s") }`, 1},
+		{"tcp dial in swtpm tpm2 file", "internal/tpm2/t.go", "//go:build swtpm && linux\n\npackage tpm2; import \"net\"; func f() { net.Dial(\"tcp\", \"h:1\") }", 1},
+		{"unix dial in swtpm-or-linux tpm2 file", "internal/tpm2/t.go", "//go:build swtpm || linux\n\npackage tpm2; import \"net\"; func f() { net.Dial(\"unix\", \"/s\") }", 1},
+		{"unix dial in !linux tpm2 file", "internal/tpm2/t.go", "//go:build !linux\n\npackage tpm2; import \"net\"; func f() { net.Dial(\"unix\", \"/s\") }", 1},
+		{"unix dial in swtpm file outside tpm2", "internal/x/t.go", "//go:build swtpm\n\npackage x; import \"net\"; func f() { net.Dial(\"unix\", \"/s\") }", 1},
+		{"swtpm tag in a non-constraint comment", "internal/tpm2/t.go", "// go:build swtpm\n\npackage tpm2; import \"net\"; func f() { net.Dial(\"unix\", \"/s\") }", 1},
 		// Allowed.
+		{"unix dial in swtpm tpm2 file", "internal/tpm2/t.go", "//go:build swtpm && linux\n\npackage tpm2; import \"net\"; func f() { net.Dial(\"unix\", \"/s\") }", 0},
 		{"unix listen in ipc", "internal/ipc/l.go", `package ipc; import "net"; func f() { net.Listen("unix", "/s"); net.DialTimeout("unix", "/s", 0) }`, 0},
 		{"net types outside ipc", "internal/agent/a.go", `package a; import "net"; var _ net.Conn; var _ = net.ErrClosed`, 0},
 		{"ssh agent protocol", "internal/sshagent/k.go", `package s; import "golang.org/x/crypto/ssh"; var _ = ssh.ParsePublicKey`, 0},
