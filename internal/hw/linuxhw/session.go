@@ -151,10 +151,12 @@ const (
 //     D-01 ruling);
 //   - the session being removed (logout; audit D-03).
 //
-// The session is not resolved once for good (audit D-03): on every
-// SessionNew and SessionRemoved it is resolved again (see ownSession), and
-// when it changes the session subscriptions move to the new one; if that
-// one is already locked, that is reported at once.
+// The session is not resolved once for good (audit D-03): on a SessionNew
+// of coffer's own user, and on the SessionRemoved of the watched session,
+// it is resolved again (see ownSession). It fails closed: moving off a
+// watched session (to another or to none) is a lock, so is a new session
+// that is already locked, and a resolution that fails while a session is
+// watched is a lock that keeps the old subscriptions.
 //
 // Any bus peer can send look-alike signals, and a unicast signal reaches
 // coffer whatever its match rules say. So the subscriptions name logind's
@@ -299,24 +301,50 @@ func (w *lockWatch) lockedNow() bool {
 }
 
 // resolve resolves coffer's session again and, if it changed, moves the
-// session subscriptions to it. It reports whether the new session is
-// locked already; an error means its signals cannot be subscribed.
-func (w *lockWatch) resolve() (locked bool, err error) {
+// session subscriptions to it. It fails closed (controller ruling on the
+// D-03 fix): lock is true whenever the watcher moves away from a session
+// it was watching (to another session, or to none), when the new session
+// is locked already, and when the resolution fails while a session is
+// watched; a failed resolution keeps the old subscriptions unless that
+// session is gone (removed). err means the new session's signals cannot
+// be subscribed.
+func (w *lockWatch) resolve(gone bool) (lock bool, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), dbus.DefaultTimeout)
 	sess, rerr := ownSession(ctx, w.sys, w.owner)
 	cancel()
 	if rerr != nil {
+		if w.sess != "" && !gone {
+			return true, nil // keep watching the live session; re-lock
+		}
 		sess = "" // as at start: no session, only sleep and new sessions
 	}
 	if sess == w.sess {
 		return false, nil
 	}
+	lock = w.sess != "" && !gone // a removal was already reported as a lock
 	w.unsubscribeSession()
 	w.sess = sess
 	if err := w.subscribeSession(); err != nil {
 		return false, err
 	}
-	return w.lockedNow(), nil
+	return lock || w.lockedNow(), nil
+}
+
+// ownUser reports whether session path belongs to coffer's user
+// (Session.User, (uo)). A session that cannot be read is not.
+func (w *lockWatch) ownUser(path dbus.ObjectPath) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), dbus.DefaultTimeout)
+	defer cancel()
+	v, err := getProp(ctx, w.sys, w.owner, path, login1Session, "User")
+	if err != nil || v.Sig != "(uo)" {
+		return false
+	}
+	st, ok := v.Value.([]any)
+	if !ok || len(st) != 2 {
+		return false
+	}
+	uid, ok := st[0].(uint32)
+	return ok && int64(uid) == int64(os.Getuid())
 }
 
 // propsLock reports whether a PropertiesChanged of the session interface
@@ -413,15 +441,20 @@ func (w *lockWatch) run(owners <-chan *dbus.Signal, out chan<- string) {
 			if !ok {
 				return
 			}
-			if !fromOwner(s, login1Path) {
+			if !fromOwner(s, login1Path) || len(s.Body) != 2 {
 				continue
 			}
-			locked, err := w.resolve()
+			// Only a new session of coffer's own user can change its
+			// display session.
+			if p, _ := s.Body[1].(dbus.ObjectPath); p == "" || !w.ownUser(p) {
+				continue
+			}
+			lock, err := w.resolve(false)
+			if lock {
+				emit(EventScreenLock)
+			}
 			if err != nil {
 				return
-			}
-			if locked {
-				emit(EventScreenLock)
 			}
 		case s, ok := <-w.sessRemoved:
 			if !ok {
@@ -430,15 +463,17 @@ func (w *lockWatch) run(owners <-chan *dbus.Signal, out chan<- string) {
 			if !fromOwner(s, login1Path) || len(s.Body) != 2 {
 				continue
 			}
-			if p, _ := s.Body[1].(dbus.ObjectPath); p != "" && p == w.sess {
-				emit(EventScreenLock) // coffer's session ended: fail closed
+			// Only the removal of the watched session matters.
+			if p, _ := s.Body[1].(dbus.ObjectPath); p == "" || p != w.sess {
+				continue
 			}
-			locked, err := w.resolve()
+			emit(EventScreenLock) // coffer's session ended: fail closed
+			lock, err := w.resolve(true)
+			if lock {
+				emit(EventScreenLock)
+			}
 			if err != nil {
 				return
-			}
-			if locked {
-				emit(EventScreenLock)
 			}
 		}
 	}

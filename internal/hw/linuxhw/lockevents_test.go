@@ -174,3 +174,69 @@ func waitMatchN(t *testing.T, b *dbustest.Bus, sub string, want int) {
 	}
 	t.Fatalf("fewer than %d match rules with %q: %q", want, sub, b.Matches())
 }
+
+// Controller ruling on the D-03 fix (fail closed): moving the watcher from
+// one session to another is a lock, then the new session is watched; a
+// new session of another user changes nothing.
+func TestLockEventsSwitchLocks(t *testing.T) {
+	f := local()
+	f.byPID = false
+	f.otherUser = true
+	sys := newFakeSystem(t, f)
+	ev, err := LockEvents(sys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.display = fakeSession2 // would be picked if the new session counted
+	f.mu.Unlock()
+	f.bus.Emit(fakeLogind, "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "SessionNew", "2", fakeSession2)
+	noEvent(t, ev)
+	for _, m := range f.bus.Matches() {
+		if strings.Contains(m, string(fakeSession2)) {
+			t.Fatalf("another user's session watched: %q", f.bus.Matches())
+		}
+	}
+
+	f.mu.Lock()
+	f.otherUser = false
+	f.mu.Unlock()
+	f.bus.Emit(fakeLogind, "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "SessionNew", "2", fakeSession2)
+	if got := next(t, ev); got != EventScreenLock {
+		t.Fatal(got)
+	}
+	waitMatchN(t, f.bus, "path='"+string(fakeSession2)+"'", 2)
+	noEvent(t, ev)
+	f.bus.Emit(fakeLogind, fakeSession2, sessIface, "Lock")
+	if got := next(t, ev); got != EventScreenLock {
+		t.Fatal(got)
+	}
+}
+
+// Controller ruling on the D-03 fix: a session that cannot be resolved
+// again while one is watched re-locks and keeps the watched session's
+// subscriptions (never drops to "no session").
+func TestLockEventsResolveErrorLocksAndKeeps(t *testing.T) {
+	f := local()
+	f.byPID = false
+	sys := newFakeSystem(t, f)
+	ev, err := LockEvents(sys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.noUser = true
+	f.mu.Unlock()
+	f.bus.Emit(fakeLogind, "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "SessionNew", "2", fakeSession2)
+	if got := next(t, ev); got != EventScreenLock {
+		t.Fatal(got)
+	}
+	noEvent(t, ev)
+	if m := f.bus.Matches(); len(m) != 6 {
+		t.Fatalf("subscriptions changed: %q", m)
+	}
+	f.bus.Emit(fakeLogind, fakeSession, sessIface, "Lock")
+	if got := next(t, ev); got != EventScreenLock {
+		t.Fatal(got)
+	}
+}
