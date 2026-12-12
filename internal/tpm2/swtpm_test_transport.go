@@ -149,7 +149,9 @@ func (s *Swtpm) Restart(wipe bool) {
 	}
 }
 
-// Open dials the swtpm data socket.
+// Open dials the swtpm data socket. swtpm serves one data connection at a
+// time (a second one waits until the first closes), so share a single
+// transport / *TPM per Swtpm.
 func (s *Swtpm) Open() (Transport, error) {
 	var lastErr error
 	for i := 0; i < 50; i++ {
@@ -165,7 +167,8 @@ func (s *Swtpm) Open() (Transport, error) {
 	return nil, fmt.Errorf("dial swtpm: %w", lastErr)
 }
 
-// TPM opens a connection and wraps it; it fails the test on error.
+// TPM opens a connection and wraps it; it fails the test on error. Call it
+// once per Swtpm (and again after Restart) and share the result: see Open.
 func (s *Swtpm) TPM() *TPM {
 	s.tb.Helper()
 	tr, err := s.Open()
@@ -199,3 +202,10 @@ func (c *swtpmConn) Send(cmd []byte) ([]byte, error) {
 }
 
 func (c *swtpmConn) Close() error { return c.c.Close() }
+
+// DefineNVSpaceForTest defines an NV index with an arbitrary public area and
+// an empty index authValue, so swtpm tests (here and in other packages) can
+// plant a foreign index at a handle. swtpm builds only.
+func (t *TPM) DefineNVSpaceForTest(pub NVPublic, ownerAuth []byte) error {
+	return t.nvDefineSpace(pub, ownerAuth)
+}
