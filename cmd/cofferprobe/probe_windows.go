@@ -15,12 +15,14 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// probeNVIndex is the test NV index the probe defines and removes. It sits
-// next to (never on) the index recommended for coffer's counter (R19,
-// 0x01AC0FFE) so the probe can never touch a real coffer counter. Both are
-// in the TCG owner range 0x01800000-0x01BFFFFF, outside the 0x0182xxxx-
-// 0x0188xxxx block the registry lists for Microsoft.
-const probeNVIndex = 0x01AC0FFF
+// probeNVIndex is the test NV index the probe defines and removes. It lies
+// just above coffer's per-user counter block 0x01AC0000-0x01AC0FFF
+// (controller rulings, which superseded R19's single index 0x01AC0FFE), so
+// the probe never touches a user's counter and a leftover never takes a
+// user's slot (audit C-18; TestProbeNVIndexOutsideCofferBlock). It is in the
+// TCG owner range 0x01800000-0x01BFFFFF, outside the 0x0182xxxx-0x0188xxxx
+// block the registry lists for Microsoft.
+const probeNVIndex = 0x01AC1000
 
 var (
 	tbsDLL                = windows.NewLazySystemDLL("tbs.dll")
