@@ -70,18 +70,51 @@ func CleanText(s string) string {
 	return string(r)
 }
 
-// cleanRunes is CleanText without the length cap.
+// cleanRunes is CleanText without the length cap. Besides control, format
+// and non-graphic runes it replaces (audit C-15):
+//   - "letters" that render as blank space (Hangul fillers, the braille
+//     blank), which could pad an item name so the real requester looks
+//     like trailing noise;
+//   - enclosing marks (Me), and combining marks (Mn, Mc) that do not follow
+//     a letter or digit or are the third or later in a row: those overlay
+//     or hide neighbouring text, while real scripts need one or two.
 func cleanRunes(s string) string {
 	r := []rune(s)
+	marks := -1 // marks in a row after a letter or digit; -1: none allowed
 	for i, c := range r {
-		if c == ' ' {
-			continue
-		}
-		if unicode.IsControl(c) || unicode.Is(unicode.Cf, c) || !unicode.IsGraphic(c) || unicode.IsSpace(c) {
+		switch {
+		case c == ' ':
+			marks = -1
+		case unicode.IsControl(c) || unicode.Is(unicode.Cf, c) || !unicode.IsGraphic(c) || unicode.IsSpace(c),
+			invisibleLetter(c), unicode.Is(unicode.Me, c):
 			r[i] = '?'
+			marks = -1
+		case unicode.Is(unicode.Mn, c) || unicode.Is(unicode.Mc, c):
+			if marks < 0 || marks >= maxMarks {
+				r[i] = '?'
+				marks = -1
+			} else {
+				marks++
+			}
+		case unicode.IsLetter(c) || unicode.IsDigit(c):
+			marks = 0
+		default:
+			marks = -1
 		}
 	}
 	return string(r)
+}
+
+// maxMarks is the most combining marks kept after one letter or digit.
+const maxMarks = 2
+
+// invisibleLetter reports letters that render as blank space.
+func invisibleLetter(c rune) bool {
+	switch c {
+	case 0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800, 0x17B4, 0x17B5:
+		return true
+	}
+	return false
 }
 
 // Backend manages a device-bound key.
