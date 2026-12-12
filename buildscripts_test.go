@@ -82,3 +82,25 @@ func TestReleaseBuildsStampVersionOffline(t *testing.T) {
 		}
 	}
 }
+
+// Security review: a tag name (or VERSION=...) can hold shell
+// metacharacters. Both scripts use only a version of [A-Za-z0-9._+-]
+// (else "dev"), and the Makefile quotes it in LDFLAGS.
+func TestReleaseVersionValidated(t *testing.T) {
+	mk, ps := readFile(t, "Makefile"), readFile(t, "make.ps1")
+	for _, want := range []string{
+		"LDFLAGS   := -ldflags '-X main.Version=$(SAFE_VERSION)'",
+		"ifeq ($(strip $(version_rest))$(words $(VERSION)),1)",
+		"SAFE_VERSION := dev",
+	} {
+		if !strings.Contains(mk, want) {
+			t.Errorf("Makefile lacks %q", want)
+		}
+	}
+	if strings.Contains(mk, `main.Version=$(VERSION)`) {
+		t.Error("Makefile passes the unvalidated $(VERSION) to the linker")
+	}
+	if !strings.Contains(ps, `-cnotmatch '^[A-Za-z0-9._+-]+$'`) {
+		t.Error("make.ps1 does not validate the version")
+	}
+}

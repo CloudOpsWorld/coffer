@@ -47,12 +47,19 @@ function Invoke-WithGoEnv([string]$Os, [string]$Arch, [scriptblock]$Body) {
     }
 }
 
-# The release version: git describe, else "dev".
+# The release version: git describe, else "dev". A tag name may hold
+# characters a command line would interpret: only [A-Za-z0-9._+-] is used,
+# anything else becomes "dev" with a warning.
 function Get-CofferVersion {
     $v = $null
     try { $v = & git describe --tags --always --dirty 2>$null } catch { $v = $null }
     if ($LASTEXITCODE -ne 0 -or -not $v) { return 'dev' }
-    return "$v".Trim()
+    $v = "$v".Trim()
+    if ($v -cnotmatch '^[A-Za-z0-9._+-]+$') {
+        Write-Warning "git describe gave a version with characters outside [A-Za-z0-9._+-]; using 'dev'"
+        return 'dev'
+    }
+    return $v
 }
 
 # A release build of ./cmd/coffer to $Out, stamped with the version (run it

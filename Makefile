@@ -22,7 +22,21 @@ SWTPM_PKGS := ./internal/tpm2 ./internal/hw/tpmhw ./internal/hw/linuxhw
 # Release builds: the version from git, modules only from vendor/, never the
 # network or another toolchain (audit C-19).
 VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
-LDFLAGS   := -ldflags "-X main.Version=$(VERSION)"
+# A tag name (or VERSION=...) may hold shell metacharacters: only a single
+# word of [A-Za-z0-9._+-] is used, anything else becomes "dev" with a
+# warning. The check strips the allowed characters with make functions (the
+# value never reaches a shell or $(eval) unexpanded) and must leave nothing.
+VERSION_CHARS := A B C D E F G H I J K L M N O P Q R S T U V W X Y Z \
+	a b c d e f g h i j k l m n o p q r s t u v w x y z 0 1 2 3 4 5 6 7 8 9 . _ + -
+version_rest := $(VERSION)
+$(foreach c,$(VERSION_CHARS),$(eval version_rest := $$(subst $(c),,$$(version_rest))))
+ifeq ($(strip $(version_rest))$(words $(VERSION)),1)
+SAFE_VERSION := $(VERSION)
+else
+$(warning VERSION has characters outside [A-Za-z0-9._+-] (or is not one word); using "dev")
+SAFE_VERSION := dev
+endif
+LDFLAGS   := -ldflags '-X main.Version=$(SAFE_VERSION)'
 RELEASE_ENV := CGO_ENABLED=0 GOFLAGS=-mod=vendor GOPROXY=off GOTOOLCHAIN=local
 
 .PHONY: all build test vet e2e swtpm-test cross testhooks-cross clean
