@@ -1,9 +1,15 @@
 package transfer
 
 import (
+	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"coffer/internal/hw"
@@ -87,28 +93,166 @@ func TestPendingKeyBackendNameValidated(t *testing.T) {
 	}
 }
 
-// A-12: overwrite zero-fills only the file it was given: a file swapped in
-// after the Lstat (a rename here; a symlink in the attack) is left alone.
-func TestOverwriteRefusesSwappedFile(t *testing.T) {
-	d := t.TempDir()
-	p, other := filepath.Join(d, "pending-enroll"), filepath.Join(d, "victim")
-	if err := os.WriteFile(p, []byte("seed seed seed"), 0o600); err != nil {
-		t.Fatal(err)
+// aliasHW is a hardware backend whose handles carry a variant byte before
+// the key id: two different handles can name one key (like Windows Hello
+// handles with another padding byte or ciphertext). KeyID names the key.
+type aliasHW struct {
+	mu      sync.Mutex
+	live    map[string]bool
+	deleted []string
+}
+
+func newAliasHW() *aliasHW { return &aliasHW{live: map[string]bool{}} }
+
+func (a *aliasHW) Name() string          { return "alias-hardware" }
+func (a *aliasHW) Strength() hw.Strength { return hw.StrengthHardware }
+func (a *aliasHW) Enroll([]byte) ([]byte, error) {
+	h := make([]byte, 17)
+	h[0] = 1
+	if _, err := rand.Read(h[1:]); err != nil {
+		return nil, err
 	}
-	fi, err := lstatPinned(p)
+	a.mu.Lock()
+	a.live[string(h[1:])] = true
+	a.mu.Unlock()
+	return h, nil
+}
+func (a *aliasHW) KeyID(h []byte) (string, error) {
+	if len(h) != 17 || h[0] == 0 {
+		return "", errors.New("alias: bad handle")
+	}
+	return hex.EncodeToString(h[1:]), nil
+}
+func (a *aliasHW) Secret(h []byte, _ hw.Prompt) ([]byte, error) {
+	id, err := a.KeyID(h)
+	if err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.live[string(h[1:])] {
+		return nil, errors.New("alias: deleted")
+	}
+	s := sha256.Sum256([]byte("alias" + id))
+	return s[:], nil
+}
+func (a *aliasHW) Delete(h []byte) error {
+	if _, err := a.KeyID(h); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	delete(a.live, string(h[1:]))
+	a.deleted = append(a.deleted, hex.EncodeToString(h[1:]))
+	return nil
+}
+
+// A-02 (security review): the guard compares key identities (KeyID), not
+// handle bytes; it fails closed when a handle cannot be identified or the
+// vault file cannot be read.
+func TestPlantedAliasHandleCannotDeleteVaultKey(t *testing.T) {
+	m := newMachine(t)
+	m.use()
+	be := newAliasHW()
+	hw.Register(be.Name(), func(string) (hw.Backend, error) { return be, nil })
+	v, rk, err := vault.Create(m.vaultPath(), oldPass, be, m.ctr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(other, []byte("precious data!"), 0o600); err != nil {
+	rk.Wipe()
+	v.Close()
+	handle := deviceHandle(t, m.vaultPath())
+	alias := bytes.Clone(handle)
+	alias[0] = 2 // another encoding of the same key
+	short := handle[:5]
+	plant := func(h []byte) {
+		kf, _ := json.Marshal(map[string]any{"backend": be.Name(), "handle": h, "fingerprint": "AAAAAAAA", "expires": 1})
+		if err := os.WriteFile(filepath.Join(m.dir, pendingKeyName), kf, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(m.dir, pendingName), []byte("junk"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, h := range map[string][]byte{"alias": alias, "unparsable": short} {
+		plant(h)
+		if err := ClearPendingWith(be); err == nil {
+			t.Fatalf("%s: ClearPending reported no refusal", name)
+		}
+		if len(be.deleted) != 0 {
+			t.Fatalf("%s: deleted %q", name, be.deleted)
+		}
+	}
+	// A vault file that cannot be inspected: refuse too (fail closed).
+	vb := mustReadFile(t, m.vaultPath())
+	if err := os.WriteFile(m.vaultPath(), []byte("garbage"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename(other, p); err != nil {
+	other := make([]byte, 17)
+	other[0] = 1
+	plant(other)
+	if err := ClearPendingWith(be); err == nil || len(be.deleted) != 0 {
+		t.Fatalf("unreadable vault: err %v, deleted %q", err, be.deleted)
+	}
+	if err := os.WriteFile(m.vaultPath(), vb, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := overwrite(p, fi); err == nil {
-		t.Fatal("overwrite of a swapped file succeeded")
+	// A real, different request key is still deleted.
+	plant(other)
+	if err := ClearPendingWith(be); err != nil || len(be.deleted) != 1 {
+		t.Fatalf("other key: err %v, deleted %q", err, be.deleted)
 	}
-	if b, _ := os.ReadFile(p); string(b) != "precious data!" {
-		t.Fatalf("swapped-in file was changed: %q", b)
+	w, err := vault.Open(m.vaultPath(), oldPass, be, m.ctr)
+	if err != nil {
+		t.Fatalf("vault no longer opens: %v", err)
+	}
+	w.Close()
+}
+
+func mustReadFile(t *testing.T, p string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// A-12: removing a pending file that is a symlink removes the link and
+// never writes through it.
+func TestShredDoesNotFollowSymlink(t *testing.T) {
+	d := t.TempDir()
+	p, victim := filepath.Join(d, "pending-enroll"), filepath.Join(d, "victim")
+	if err := os.WriteFile(victim, []byte("precious data!"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, p); err != nil {
+		t.Skipf("cannot create a symlink here: %v", err)
+	}
+	if err := shredFile(p); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(victim); string(b) != "precious data!" {
+		t.Fatalf("symlink target was changed: %q", b)
+	}
+	if _, err := os.Lstat(p); !os.IsNotExist(err) {
+		t.Fatalf("link not removed: %v", err)
+	}
+}
+
+// shredFile zero-fills and removes a regular file.
+func TestShredRegularFile(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "pending-enroll")
+	if err := os.WriteFile(p, []byte("seed seed seed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := shredFile(p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(p); !os.IsNotExist(err) {
+		t.Fatalf("file not removed: %v", err)
+	}
+	if err := shredFile(p); !os.IsNotExist(err) {
+		t.Fatalf("shred of a missing file = %v, want not-exist", err)
 	}
 }

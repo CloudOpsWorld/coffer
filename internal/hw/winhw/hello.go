@@ -246,6 +246,18 @@ func (b *Hello) Secret(handle []byte, p hw.Prompt) ([]byte, error) {
 	return hkdf.Key(sha256.New, pt, hd.vaultID, secretInfo, 32)
 }
 
+// KeyID names the Windows Hello key handle refers to: its key domain, the
+// name Delete deletes. Handles with another padding byte or ciphertext can
+// name the same key, so callers compare keys by KeyID, never by handle
+// bytes (transfer's guard for the vault's own key, audit finding A-02).
+func (b *Hello) KeyID(handle []byte) (string, error) {
+	hd, err := parseHandle(handle, b.prefix)
+	if err != nil {
+		return "", err
+	}
+	return hd.dom, nil
+}
+
 // Delete deletes the vault's Hello key, only after checking that the
 // handle and the key's own Name carry this user's SID and a domain that
 // starts with "coffer-vault-". A missing key gives hw.ErrHardwareGone.

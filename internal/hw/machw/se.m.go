@@ -588,6 +588,18 @@ func (b *SecureEnclave) Secret(handle []byte, p hw.Prompt) ([]byte, error) {
 // Delete deletes the vault's SE key: only a key whose label carries the
 // coffer prefix (checked on the handle) and whose public key is the
 // handle's (checked on the key). A missing key gives hw.ErrHardwareGone.
+// KeyID names the Secure Enclave key handle refers to: its label, the key
+// Delete deletes. Handles with another peer point or public key can name
+// the same key, so callers compare keys by KeyID, never by handle bytes
+// (transfer's guard for the vault's own key, audit finding A-02).
+func (b *SecureEnclave) KeyID(handle []byte) (string, error) {
+	h, err := parseHandle(handle, b.prefix)
+	if err != nil {
+		return "", err
+	}
+	return h.label, nil
+}
+
 func (b *SecureEnclave) Delete(handle []byte) error {
 	h, err := parseHandle(handle, b.prefix)
 	if err != nil {

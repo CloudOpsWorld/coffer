@@ -383,30 +383,81 @@ func backendFor(known hw.Backend, name string) (hw.Backend, error) {
 var errVaultHandle = errors.New("transfer: the pending enrollment request's key file names this machine's vault " +
 	"device key (it was tampered with); that key was NOT deleted")
 
+// keyIdentifier is implemented by backends whose keys outlive the process
+// (Windows Hello, Secure Enclave, the fake): KeyID names the key handle
+// refers to, the one Delete would delete. Different handle bytes can name
+// the same key (another encoding, padding byte or ciphertext), so handles
+// are compared by it, never by their bytes.
+type keyIdentifier interface {
+	KeyID(handle []byte) (string, error)
+}
+
 // deleteHWKey deletes a request's hardware key (its backend is resolved by
 // name, preferring known; the backend checks the handle is one of
 // coffer's). pending-enroll.key is not authenticated, and the request key
-// is enrolled by the same backend as the vault's device key, so a handle
-// equal to the device handle of the vault at store.VaultPath() is never
-// deleted (audit finding A-02): coffer must not destroy the vault's
-// non-exportable key because of a planted file.
+// is enrolled by the same backend as the vault's device key, so it refuses
+// (audit finding A-02, fail closed) to delete a key that is, or might be,
+// the device key of the vault at store.VaultPath(): see guardVaultKey.
 func deleteHWKey(known hw.Backend, hk hwKeyFile) error {
-	if vp, err := store.VaultPath(); err != nil {
-		return err
-	} else if b, err := os.ReadFile(vp); err == nil {
-		if fi, err := vault.InspectFile(b); err == nil && fi.DeviceBackend == hk.Backend &&
-			bytes.Equal(fi.DeviceHandle, hk.Handle) {
-			return errVaultHandle
-		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("transfer: check the request key against the vault: %w", err)
-	}
 	be, err := backendFor(known, hk.Backend)
 	if err != nil {
 		return fmt.Errorf("transfer: delete the request's %s key: %w", hk.Backend, err)
 	}
+	if err := guardVaultKey(be, hk); err != nil {
+		return err
+	}
 	if err := be.Delete(hk.Handle); err != nil {
 		return fmt.Errorf("transfer: delete the request's %s key: %w", hk.Backend, err)
+	}
+	return nil
+}
+
+// guardVaultKey returns an error if deleting hk.Handle on be could delete
+// the device key of the vault at store.VaultPath(): the vault's device slot
+// is on be and both handles name the same key (KeyID), or either handle
+// cannot be identified, or the vault file exists but cannot be read or
+// parsed. A backend without KeyID keeps no key beyond the handle itself
+// (tpm2-linux's Delete only parses it; none): byte equality is then the
+// identity.
+func guardVaultKey(be hw.Backend, hk hwKeyFile) error {
+	refuse := func(why string) error {
+		return fmt.Errorf("transfer: the request's %s key was NOT deleted: %s", hk.Backend, why)
+	}
+	vp, err := store.VaultPath()
+	if err != nil {
+		return err
+	}
+	b, err := os.ReadFile(vp)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return refuse("the vault file cannot be read to check it is not the vault's key (" + err.Error() + ")")
+	}
+	fi, err := vault.InspectFile(b)
+	if err != nil {
+		return refuse("the vault file cannot be parsed to check it is not the vault's key")
+	}
+	if fi.DeviceBackend != be.Name() || len(fi.DeviceHandle) == 0 {
+		return nil
+	}
+	ki, ok := be.(keyIdentifier)
+	if !ok {
+		if bytes.Equal(fi.DeviceHandle, hk.Handle) {
+			return errVaultHandle
+		}
+		return nil
+	}
+	vid, err := ki.KeyID(fi.DeviceHandle)
+	if err != nil {
+		return refuse("the vault's device handle cannot be identified")
+	}
+	rid, err := ki.KeyID(hk.Handle)
+	if err != nil {
+		return refuse("its handle cannot be identified")
+	}
+	if vid == rid {
+		return errVaultHandle
 	}
 	return nil
 }
@@ -563,55 +614,11 @@ func clearFiles(be hw.Backend, paths ...string) error {
 		}
 	}
 	for _, p := range paths {
-		fi, err := lstatPinned(p)
-		if os.IsNotExist(err) {
-			continue
-		}
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		if fi.Mode().IsRegular() {
-			errs = append(errs, overwrite(p, fi))
-		}
-		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+		if err := shredFile(p); err != nil && !os.IsNotExist(err) {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
-}
-
-// lstatPinned is os.Lstat with the file's identity fixed at once: on
-// Windows os.SameFile reads the file id lazily, by path, which would
-// compare a swapped-in file with itself.
-func lstatPinned(p string) (os.FileInfo, error) {
-	fi, err := os.Lstat(p)
-	if err == nil {
-		_ = os.SameFile(fi, fi)
-	}
-	return fi, err
-}
-
-// overwrite zeroes the file in place (best effort against later recovery
-// of the deleted blocks) and reports any failure. fi is the file's Lstat
-// result: the opened file must be that same file, so a symlink or another
-// file swapped in after the Lstat is never written (audit finding A-12).
-func overwrite(p string, fi os.FileInfo) error {
-	f, err := os.OpenFile(p, os.O_WRONLY|oNoFollow, 0)
-	if err != nil {
-		return fmt.Errorf("transfer: overwrite %s: %w", filepath.Base(p), err)
-	}
-	if ofi, err := f.Stat(); err != nil || !os.SameFile(fi, ofi) {
-		f.Close()
-		return fmt.Errorf("transfer: overwrite %s: the file changed while it was being removed; not overwritten", filepath.Base(p))
-	}
-	_, werr := f.Write(make([]byte, fi.Size()))
-	serr := f.Sync()
-	cerr := f.Close()
-	if err := errors.Join(werr, serr, cerr); err != nil {
-		return fmt.Errorf("transfer: overwrite %s: %w", filepath.Base(p), err)
-	}
-	return nil
 }
 
 // Approve adds a transfer slot for the request encoded as code to the

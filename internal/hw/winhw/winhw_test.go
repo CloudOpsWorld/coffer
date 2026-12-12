@@ -662,6 +662,19 @@ func TestHandleBounds(t *testing.T) {
 		hd.pad != padOAEPSHA256 || !bytes.Equal(hd.ct, ct) {
 		t.Fatalf("good handle: %+v %v", hd, err)
 	}
+	// KeyID (A-02): handles that differ in padding byte or ciphertext name
+	// the same key; a bad handle has no identity.
+	hb := newHello(newFake().table(), VaultKeyPrefix)
+	other := bytes.Clone(ct)
+	other[0] ^= 0xff
+	for _, h := range []string{good, v(2, 2, dom, ct), v(2, 1, dom, other)} {
+		if id, err := hb.KeyID([]byte(h)); err != nil || id != dom {
+			t.Fatalf("KeyID = %q %v, want %q", id, err, dom)
+		}
+	}
+	if _, err := hb.KeyID([]byte(dom)); err == nil {
+		t.Fatal("KeyID accepted a bad handle")
+	}
 	// Enroll refuses a vault id of the wrong length.
 	for _, n := range []int{0, 15, 17, 64} {
 		if _, err := newHello(newFake().table(), VaultKeyPrefix).Enroll(make([]byte, n)); err == nil {

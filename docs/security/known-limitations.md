@@ -185,8 +185,15 @@ file after `enroll-complete`.
 coffer deletes when a request expires or is replaced (audit finding A-02).
 The request key is enrolled by the same backend as the vault's device key,
 so a planted file could name the vault's own key. coffer therefore never
-deletes a handle equal to the device handle of the vault in the data
-directory, and the backend name must be well formed. A planted file can
+deletes a key that is the device key of the vault in the data directory,
+compared by the key the backend would delete (`KeyID`: the Windows Hello
+key name, the Secure Enclave label), not by handle bytes; it also refuses
+(and leaves the request key behind) when either handle cannot be
+identified or the vault file cannot be read. The backend name must be well
+formed. The pending files are wiped and removed through one handle opened
+without following links (Windows: no reparse-point following; Unix:
+`O_NOFOLLOW` and `fstat`), so a link planted there is removed, never
+written through (A-12). A planted file can
 still name some other key of that backend that carries coffer's prefix
 (another data directory's vault key, for example); distinct request-key
 names that the backends can check are a backend change, not made yet. The

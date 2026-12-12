@@ -106,6 +106,15 @@ func (f *FakeHardware) Secret(handle []byte, p hw.Prompt) ([]byte, error) {
 	return sym.Derive(f.master, "fake hw", handle), nil
 }
 
+// KeyID names the key handle refers to (the one Delete deletes): the
+// handle itself for the fake.
+func (f *FakeHardware) KeyID(handle []byte) (string, error) {
+	if len(handle) == 0 {
+		return "", errors.New("soft: empty handle")
+	}
+	return string(handle), nil
+}
+
 func (f *FakeHardware) Delete(handle []byte) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
