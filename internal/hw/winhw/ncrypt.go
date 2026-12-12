@@ -90,8 +90,13 @@ func mapStatus(op string, err error, gone error) error {
 		return fmt.Errorf("%w (%s: %v)", gone, op, st)
 	case tpm20Lockout, tpmDefendLockRunning:
 		return fmt.Errorf("winhw: %s: %v: %w", op, st, &hw.LockoutError{})
+	case nteSilentContext:
+		// Not "no Hello": the provider would not show UI in a silent
+		// context. A coffer bug (a signing handle opened silently), not a
+		// reason for the R17 fallback.
+		return fmt.Errorf("%w: Windows Hello refused to prompt in a silent context, a coffer bug (%s: %v)", hw.ErrUnavailable, op, st)
 	case nteDeviceNotReady, nteDeviceNotFound, nteNotSupported, nteProviderDLLFail,
-		nteProvDLLNotFound, nteSilentContext, ntePasswordChangeReq:
+		nteProvDLLNotFound, ntePasswordChangeReq:
 		return fmt.Errorf("%w: Windows Hello is not usable (%s: %v)", hw.ErrUnavailable, op, st)
 	}
 	return fmt.Errorf("winhw: %s: %w", op, st)
@@ -102,15 +107,22 @@ func mapStatus(op string, err error, gone error) error {
 type ncrypt struct {
 	openProvider func() (handle, error)
 	createKey    func(prov handle, name string) (handle, error) // RSA, persisted, no overwrite
-	openKey      func(prov handle, name string) (handle, error) // silent
-	setProperty  func(h handle, name string, val []byte) error
-	getProperty  func(h handle, name string) ([]byte, error) // silent
-	finalize     func(key handle) error
-	signPKCS1    func(key handle, digest []byte) ([]byte, error) // SHA-256 PKCS#1 v1.5
-	deleteKey    func(key handle) error                          // frees key on success only
-	free         func(h handle)
-	userSID      func() (string, error)
-	tpm20        func() bool
+	// openKey opens a persisted key; silent adds NCRYPT_SILENT_FLAG. Only
+	// handles used for metadata reads and deletes are opened silently: a
+	// handle that will sign is opened with flags 0 (as KeePassWinHello
+	// does; the Task 1 probe only ever signed on the creating handle, and
+	// whether a silent open's context carries over to NCryptSignHash is
+	// undocumented). Opening never prompts; the gesture is forced by
+	// PinCacheIsGestureRequired before each signature.
+	openKey     func(prov handle, name string, silent bool) (handle, error)
+	setProperty func(h handle, name string, val []byte) error
+	getProperty func(h handle, name string) ([]byte, error) // silent
+	finalize    func(key handle) error
+	signPKCS1   func(key handle, digest []byte) ([]byte, error) // SHA-256 PKCS#1 v1.5
+	deleteKey   func(key handle) error                          // frees key on success only
+	free        func(h handle)
+	userSID     func() (string, error)
+	tpm20       func() bool
 	// window returns the prompt's parent HWND and a release func.
 	window func() (uintptr, func(), error)
 }
@@ -172,13 +184,17 @@ var realNCrypt = &ncrypt{
 			uintptr(unsafe.Pointer(alg)), uintptr(unsafe.Pointer(n)), 0, 0)
 		return h, err
 	},
-	openKey: func(prov handle, name string) (handle, error) {
+	openKey: func(prov handle, name string, silent bool) (handle, error) {
 		n, err := utf16z(name)
 		if err != nil {
 			return 0, err
 		}
+		var flags uintptr
+		if silent {
+			flags = ncryptSilentFlag
+		}
 		var h handle
-		_, err = callProc(procOpenKey, uintptr(prov), uintptr(unsafe.Pointer(&h)), uintptr(unsafe.Pointer(n)), 0, ncryptSilentFlag)
+		_, err = callProc(procOpenKey, uintptr(prov), uintptr(unsafe.Pointer(&h)), uintptr(unsafe.Pointer(n)), 0, flags)
 		return h, err
 	},
 	setProperty: func(h handle, name string, val []byte) error {

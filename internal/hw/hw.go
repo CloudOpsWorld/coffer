@@ -63,6 +63,15 @@ func SanitizePrompt(p Prompt, clean func(string) string) Prompt {
 // capped at 256 runes. policy.Clean is this function; it lives here so the
 // vault (which policy imports) can use it too.
 func CleanText(s string) string {
+	r := []rune(cleanRunes(s))
+	if len(r) > 256 {
+		r = r[:256]
+	}
+	return string(r)
+}
+
+// cleanRunes is CleanText without the length cap.
+func cleanRunes(s string) string {
 	r := []rune(s)
 	for i, c := range r {
 		if c == ' ' {
@@ -71,9 +80,6 @@ func CleanText(s string) string {
 		if unicode.IsControl(c) || unicode.Is(unicode.Cf, c) || !unicode.IsGraphic(c) || unicode.IsSpace(c) {
 			r[i] = '?'
 		}
-	}
-	if len(r) > 256 {
-		r = r[:256]
 	}
 	return string(r)
 }

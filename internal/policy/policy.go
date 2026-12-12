@@ -5,7 +5,6 @@ package policy
 import (
 	"context"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -108,14 +107,9 @@ func (g *Gate) Authorize(ctx context.Context, it vault.Item, r Requester) (strin
 		}
 	}
 
-	req := clean(r.Exe)
-	chain := make([]string, len(r.Chain))
-	for i, c := range r.Chain {
-		chain[i] = clean(c)
-	}
-	if len(chain) > 0 {
-		req += " (" + strings.Join(chain, " → ") + ")"
-	}
+	// The exe's and parents' base names always stay visible (the path is
+	// requester-chosen); see hw.RequesterText.
+	req := hw.RequesterText(r.Exe, r.Chain, hw.PromptRequesterMax)
 	reason := "reveal secret"
 	if it.Type == vault.TypeSSHKey {
 		reason = "use ssh key"

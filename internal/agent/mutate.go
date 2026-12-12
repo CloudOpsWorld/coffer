@@ -254,7 +254,7 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 	s.mu.Unlock()
 
 	perr := s.Presence.Confirm(ctx, hw.SanitizePrompt(hw.Prompt{
-		Item: ch.item, Requester: displayExe(r), Reason: ch.reason}, policy.Clean))
+		Item: ch.item, Requester: hw.RequesterText(displayExe(r), r.Chain, hw.PromptRequesterMax), Reason: ch.reason}, policy.Clean))
 	var pc *vault.PassphraseChange
 	var pcErr error
 	if perr == nil && q.Op == "passwd" {

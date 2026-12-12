@@ -114,7 +114,7 @@ func (p *HelloPresence) sign(text string) error {
 // Hello prompt) if it does not exist yet.
 func openOrCreatePresence(t *ncrypt, prov handle, sid, dom, text string) (handle, error) {
 	name := keyName(sid, dom)
-	key, err := t.openKey(prov, name)
+	key, err := t.openKey(prov, name, false) // will sign
 	if err == nil {
 		return key, nil
 	}
@@ -125,7 +125,7 @@ func openOrCreatePresence(t *ncrypt, prov handle, sid, dom, text string) (handle
 		return 0, err
 	}
 	// Created now, or by a concurrent coffer process (NTE_EXISTS).
-	key, err = t.openKey(prov, name)
+	key, err = t.openKey(prov, name, false) // will sign
 	if err != nil {
 		return 0, mapStatus("open the presence key", err, hw.ErrUnavailable)
 	}

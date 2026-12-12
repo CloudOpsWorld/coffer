@@ -36,6 +36,7 @@ type fakeNCrypt struct {
 	mu      sync.Mutex
 	keys    map[string]*fakeKey // by name
 	handles map[handle]*fakeKey
+	silent  map[handle]bool // opened with NCRYPT_SILENT_FLAG
 	next    handle
 	calls   []string
 
@@ -49,7 +50,7 @@ type fakeNCrypt struct {
 }
 
 func newFake() *fakeNCrypt {
-	return &fakeNCrypt{keys: map[string]*fakeKey{}, handles: map[handle]*fakeKey{}, next: 100}
+	return &fakeNCrypt{keys: map[string]*fakeKey{}, handles: map[handle]*fakeKey{}, silent: map[handle]bool{}, next: 100}
 }
 
 func (f *fakeNCrypt) call(s string) {
@@ -104,7 +105,7 @@ func (f *fakeNCrypt) table() *ncrypt {
 			f.handles[f.next] = k
 			return f.next, nil
 		},
-		openKey: func(prov handle, name string) (handle, error) {
+		openKey: func(prov handle, name string, silent bool) (handle, error) {
 			f.call("openKey " + name)
 			if f.openErr != nil {
 				return 0, f.openErr
@@ -117,6 +118,9 @@ func (f *fakeNCrypt) table() *ncrypt {
 			}
 			f.next++
 			f.handles[f.next] = k
+			if silent {
+				f.silent[f.next] = true
+			}
 			return f.next, nil
 		},
 		setProperty: func(h handle, name string, val []byte) error {
@@ -188,8 +192,11 @@ func (f *fakeNCrypt) table() *ncrypt {
 				return nil, f.signErr
 			}
 			f.mu.Lock()
-			k := f.handles[key]
+			k, silent := f.handles[key], f.silent[key]
 			f.mu.Unlock()
+			if silent {
+				return nil, nteSilentContext // a silently opened handle cannot prompt
+			}
 			if !bytes.Equal(k.props[propGestureRequired], dword(1)) {
 				return nil, errors.New("fake: sign without PinCacheIsGestureRequired=1")
 			}
@@ -487,7 +494,7 @@ func TestPromptTextSanitisedAndTruncated(t *testing.T) {
 	got = f.useCtx[len(f.useCtx)-1]
 	units := utf16.Encode([]rune(got))
 	if len(units) > 256 || len(units) < 254 || !strings.HasPrefix(got, "coffer: unlock 😀") ||
-		!strings.HasSuffix(got, "😀… for "+strings.Repeat("r", 95)+"…") {
+		!strings.HasSuffix(got, "😀… for "+strings.Repeat("r", 47)+"…"+strings.Repeat("r", 48)) {
 		t.Fatalf("truncated prompt: %d UTF-16 units, %q", len(units), got)
 	}
 	for _, r := range got {
@@ -603,4 +610,43 @@ func TestStatusMapping(t *testing.T) {
 		t.Fatal("0x80280082 code lost from the message")
 	}
 	_ = binary.LittleEndian
+}
+
+// TestSigningHandlesNotSilent: every handle that signs is opened with
+// flags 0; a silent open is only for delete.
+func TestSigningHandlesNotSilent(t *testing.T) {
+	f := newFake()
+	tb := f.table()
+	var opens []bool
+	open := tb.openKey
+	tb.openKey = func(prov handle, name string, silent bool) (handle, error) {
+		opens = append(opens, silent)
+		return open(prov, name, silent)
+	}
+	b := newHello(tb, VaultKeyPrefix)
+	h, err := b.Enroll(vid(7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Secret(h, hw.Prompt{Reason: "unlock"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := newPresence(tb, presenceKeyName).Confirm(context.Background(), hw.Prompt{}); err != nil {
+		t.Fatal(err)
+	}
+	for i, s := range opens {
+		if s {
+			t.Fatalf("open %d before a signature used NCRYPT_SILENT_FLAG", i)
+		}
+	}
+	if err := b.Delete(h); err != nil || !opens[len(opens)-1] {
+		t.Fatalf("delete: %v, silent open %v", err, opens[len(opens)-1])
+	}
+	// NTE_SILENT_CONTEXT on a sign is reported as a coffer bug, not "no Hello".
+	f.signErr = nteSilentContext
+	h2, _ := b.Enroll(vid(8))
+	_, err = b.Secret(h2, hw.Prompt{})
+	if !errors.Is(err, hw.ErrUnavailable) || !strings.Contains(err.Error(), "silent context") || !strings.Contains(err.Error(), "0x80090022") {
+		t.Fatalf("silent-context sign: %v", err)
+	}
 }

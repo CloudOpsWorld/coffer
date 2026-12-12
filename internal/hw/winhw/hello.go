@@ -156,7 +156,7 @@ func (b *Hello) Secret(handle []byte, p hw.Prompt) ([]byte, error) {
 		return nil, mapStatus("open the Windows Hello provider", err, hw.ErrUnavailable)
 	}
 	defer t.free(prov)
-	key, err := t.openKey(prov, keyName(sid, dom))
+	key, err := t.openKey(prov, keyName(sid, dom), false) // will sign
 	if err != nil {
 		return nil, mapStatus("open the vault's Windows Hello key", err, hw.ErrHardwareGone)
 	}
@@ -218,7 +218,7 @@ func deleteChecked(t *ncrypt, dom string) error {
 		return mapStatus("open the Windows Hello provider", err, hw.ErrUnavailable)
 	}
 	defer t.free(prov)
-	key, err := t.openKey(prov, keyName(sid, dom))
+	key, err := t.openKey(prov, keyName(sid, dom), true) // delete only
 	if err != nil {
 		return mapStatus("open the Windows Hello key to delete", err, hw.ErrHardwareGone)
 	}
