@@ -1,9 +1,6 @@
 package store
 
-import (
-	"os"
-	"time"
-)
+import "time"
 
 // renameBudget bounds how long Rename keeps retrying a transient failure.
 const renameBudget = 2 * time.Second
@@ -14,8 +11,14 @@ const renameBudget = 2 * time.Second
 // sync client, and MoveFileEx then fails with ERROR_ACCESS_DENIED or
 // ERROR_SHARING_VIOLATION; those two errors are retried. Elsewhere it is
 // os.Rename (nothing is retried).
+//
+// On Windows the rename is MoveFileEx with MOVEFILE_REPLACE_EXISTING and
+// MOVEFILE_WRITE_THROUGH, so it is on disk when Rename returns (the
+// Windows counterpart of the directory fsync WriteAtomic does on Unix): a
+// vault file or rollback counter that a power loss could otherwise put
+// back to its previous content after the other was already written.
 func Rename(oldpath, newpath string) error {
-	return renameRetry(os.Rename, time.Sleep, transientRenameErr, oldpath, newpath)
+	return renameRetry(osRename, time.Sleep, transientRenameErr, oldpath, newpath)
 }
 
 func renameRetry(rename func(string, string) error, sleep func(time.Duration), transient func(error) bool,
