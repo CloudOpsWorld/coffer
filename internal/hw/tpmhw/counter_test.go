@@ -2,6 +2,7 @@ package tpmhw
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"coffer/internal/hw"
@@ -232,6 +233,11 @@ func TestNVCounterSwapBetweenCheckAndUse(t *testing.T) {
 		}
 		if !errors.Is(err, tpm2.ErrForeignIndex) {
 			t.Fatalf("%s after swap: %v, want ErrForeignIndex", op, err)
+		}
+		// Audit D-04: the TPM decides DA counting from the index it holds,
+		// not the one coffer checked, so a refusal may have counted.
+		if !strings.Contains(err.Error(), "dictionary-attack") {
+			t.Fatalf("%s after swap: %v does not say the refusal may count toward DA", op, err)
 		}
 		if f.value != 3 {
 			t.Fatalf("%s changed the swapped index", op)

@@ -139,7 +139,10 @@ func (t *TPM) NVUndefine(idx Handle, s Session, expect NVPublic) error {
 // read again from the TPM. With a salted HMAC session
 // (HMACSession.WithAuth(indexAuth)) the TPM then refuses the command
 // (TPM_RC_BAD_AUTH / AUTH_FAIL) if the index it holds at that handle is not
-// exactly pub: an index swapped in after the check has another name.
+// exactly pub: an index swapped in after the check has another name. The
+// refusal is judged against the swapped-in index: if that one lacks
+// TPMA_NV_NO_DA, the failure counts toward the chip-wide dictionary-attack
+// lockout even though pub is NO_DA (audit D-04).
 func (t *TPM) nvBound(cc uint32, pub NVPublic, s Session, params []byte) ([]byte, error) {
 	if pub.Index>>24 != 0x01 {
 		return nil, fmt.Errorf("tpm2: 0x%08X is not an NV index handle", uint32(pub.Index))
