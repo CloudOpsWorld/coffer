@@ -7,9 +7,11 @@
 #
 # Needs: Xcode Command Line Tools (xcode-select --install), Go >= 1.25.
 # No network access (GOPROXY=off, GOTOOLCHAIN=local, vendored modules) and
-# no sudo. Step 5 raises Touch ID / password dialogs: answer them as the
-# test log says (PROMPT n/m lines). Set SKIP_REALHW=1 to skip that step,
-# COFFER_MANUAL_LOCK=1 to also check screen-lock events by hand.
+# no sudo. Step 5 raises Touch ID / password dialogs and shows its output
+# live: answer each dialog as the "PROMPT n/m" line just printed says.
+# Set SKIP_REALHW=1 to skip that step. Set COFFER_MANUAL_LOCK=1 to also
+# check screen-lock events by hand: when "LOCK THE SCREEN NOW" appears,
+# press Ctrl-Cmd-Q within 60 s, then unlock.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -46,6 +48,28 @@ step() {
 	fi
 }
 
+# step_tee name logfile cmd...: like step, but also shows the output live
+# (the realhw step prints the PROMPT instructions the user must follow).
+# POSIX sh has no pipefail, so cmd's exit status goes through a file.
+step_tee() {
+	name=$1
+	log=$LOGDIR/$2
+	rcfile=$LOGDIR/$2.rc
+	shift 2
+	printf '==> %s\n' "$name"
+	echo 1 >"$rcfile"
+	{
+		rc=0
+		"$@" 2>&1 || rc=$?
+		echo "$rc" >"$rcfile"
+	} | tee "$log"
+	if [ "$(cat "$rcfile")" = "0" ]; then
+		record "$name" "PASS"
+	else
+		record "$name" "FAIL"
+	fi
+}
+
 # 0. Environment.
 OS_VER=$(sw_vers -productVersion 2>/dev/null || echo unknown)
 ARCH=$(uname -m)
@@ -69,7 +93,8 @@ esac
 # 1. Formatting and the cgo-free build (must fall back to soft).
 step "gofmt -l (clean)" gofmt.log sh -c 'out=$(gofmt -l internal/hw/machw cmd internal); echo "$out"; [ -z "$out" ]'
 step "CGO_ENABLED=0 go build ./..." build-nocgo.log env CGO_ENABLED=0 go build ./...
-step "CGO_ENABLED=0: machw excluded" nocgo-list.log sh -c '[ -z "$(CGO_ENABLED=0 go list -f "{{.GoFiles}}{{.CgoFiles}}" ./internal/hw/machw 2>/dev/null | tr -d "[] ")" ]'
+# Without cgo only the pure-Go point.go remains (no backend registered).
+step "CGO_ENABLED=0: machw cgo excluded" nocgo-list.log sh -c 'out=$(CGO_ENABLED=0 go list -f "{{.GoFiles}}{{.CgoFiles}}" ./internal/hw/machw); echo "$out"; [ "$out" = "[point.go][]" ]'
 
 # 2. cgo build and vet.
 step "CGO_ENABLED=1 go vet ./..." vet.log env CGO_ENABLED=1 go vet ./...
@@ -93,8 +118,10 @@ else
     TestSERoundTrip: approve 2. TestSECancel: CANCEL 1.
     TestLAPresence: approve 1, CANCEL 1, leave the 3rd alone (it closes itself).
     TestRealKeychainCounter: may ask once for Keychain access (Allow).
+    TestRealLockEvents (only with COFFER_MANUAL_LOCK=1): on "LOCK THE SCREEN NOW",
+    press Ctrl-Cmd-Q within 60 s, then unlock.
 EOF
-	step "realhw machw (prompts)" realhw.log env CGO_ENABLED=1 COFFER_REAL_HW=1 go test -tags realhw -count=1 -v -timeout 15m ./internal/hw/machw/
+	step_tee "realhw machw (prompts)" realhw.log env CGO_ENABLED=1 COFFER_REAL_HW=1 go test -tags realhw -count=1 -v -timeout 15m ./internal/hw/machw/
 fi
 PERSIST=$(sed -n 's/.*MACHW_PERSISTENT_SE=\([a-z]*\).*/\1/p' "$LOGDIR/realhw.log" 2>/dev/null | head -n 1)
 SEAVAIL=$(sed -n 's/.*MACHW_SE_AVAILABLE=\([a-z]*\).*/\1/p' "$LOGDIR/realhw.log" 2>/dev/null | head -n 1)

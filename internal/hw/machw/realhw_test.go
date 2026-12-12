@@ -15,6 +15,7 @@ package machw
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
 	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
@@ -42,11 +43,17 @@ func TestSERoundTrip(t *testing.T) {
 	b := newSecureEnclave(VaultKeyPrefix + "test-")
 	id := make([]byte, vaultIDLen)
 	rand.Read(id)
-	h, eph, err := b.enroll(id)
+	// Test-only: a peer point whose scalar the test knows, so it can
+	// check the SE's ECDH. Production Enroll uses newPeerPoint (no scalar).
+	eph, err := ecdh.P256().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := b.enroll(id, eph.PublicKey().Bytes())
 	if errors.Is(err, errMissingEntitlement) {
 		t.Logf("MACHW_PERSISTENT_SE=refused (%v); continuing with a process-lifetime SE key", err)
 		b.allowEphemeral = true
-		h, eph, err = b.enroll(id)
+		h, err = b.enroll(id, eph.PublicKey().Bytes())
 	} else if err == nil {
 		t.Log("MACHW_PERSISTENT_SE=ok")
 	}

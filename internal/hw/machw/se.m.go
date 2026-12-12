@@ -42,9 +42,10 @@ package machw
 // random; it is the SE key's kSecAttrApplicationTag and kSecAttrLabel.
 // kind is 'p' (a permanent keychain key) or 'e' (a process-lifetime key,
 // only ever created by tests; a later process sees hw.ErrHardwareGone).
-// The peer point is the per-vault ephemeral P-256 public key whose private
-// half was discarded at Enroll; the SE public key pins which SE key is the
-// vault's: a lookup by tag only accepts a key whose public key matches, so
+// The peer point is a per-vault P-256 point with no known discrete log
+// (newPeerPoint: random x, y from the curve equation), so no software
+// scalar exists that could reproduce the ECDH without the Secure Enclave.
+// The SE public key pins which SE key is the vault's: a lookup by tag only accepts a key whose public key matches, so
 // a same-tag key planted by another process is refused, and Delete never
 // removes a key that is not the enrolled one. Both points are uncompressed
 // X9.63 (0x04 ‖ X ‖ Y) and validated as P-256 points in Go before any of
@@ -472,32 +473,32 @@ func SecureEnclaveAvailable() bool {
 }
 
 // Enroll creates the vault's Secure Enclave key (no prompt) and a
-// per-vault ephemeral P-256 key pair whose private half is discarded; the
-// handle carries the key's label, the ephemeral public point and the SE
-// public key.
+// per-vault peer point with no known discrete log (newPeerPoint); the
+// handle carries the key's label, the peer point and the SE public key.
+// Since nobody knows the peer point's scalar, ECDH(SE key, peer) can only
+// be computed by the Secure Enclave.
 func (b *SecureEnclave) Enroll(vaultID []byte) ([]byte, error) {
-	h, _, err := b.enroll(vaultID)
-	return h, err
+	peer, err := newPeerPoint(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	return b.enroll(vaultID, peer)
 }
 
-// enroll is Enroll, also returning the ephemeral private key for the
-// round-trip test (ECDH(eph, SE pub) must equal the SE's ECDH). Production
-// drops it. crypto/ecdh cannot wipe a private key; it stays in the Go heap
-// until collected, which exposes no more than the hw_secret the vault
-// derives and holds right after Enroll.
-func (b *SecureEnclave) enroll(vaultID []byte) ([]byte, *ecdh.PrivateKey, error) {
+// enroll is Enroll with the peer point given. Only the round-trip test
+// passes a point whose scalar it knows (to check the SE's ECDH).
+func (b *SecureEnclave) enroll(vaultID, peer []byte) ([]byte, error) {
 	if len(vaultID) != vaultIDLen {
-		return nil, nil, fmt.Errorf("machw: enroll: vault id is %d bytes, want %d", len(vaultID), vaultIDLen)
+		return nil, fmt.Errorf("machw: enroll: vault id is %d bytes, want %d", len(vaultID), vaultIDLen)
+	}
+	if _, err := ecdh.P256().NewPublicKey(peer); err != nil {
+		return nil, fmt.Errorf("machw: enroll: bad peer point: %w", err)
 	}
 	rnd := make([]byte, enrollIDLen)
 	if _, err := rand.Read(rnd); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	label := b.prefix + hex.EncodeToString(vaultID) + "-" + hex.EncodeToString(rnd)
-	eph, err := ecdh.P256().GenerateKey(rand.Reader)
-	if err != nil {
-		return nil, nil, err
-	}
 	seSem <- struct{}{}
 	defer func() { <-seSem }()
 
@@ -508,7 +509,7 @@ func (b *SecureEnclave) enroll(vaultID []byte) ([]byte, *ecdh.PrivateKey, error)
 		sePub, ref, err = seCreate(label, false)
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if kind == kindEphemeral {
 		b.mu.Lock()
@@ -517,8 +518,8 @@ func (b *SecureEnclave) enroll(vaultID []byte) ([]byte, *ecdh.PrivateKey, error)
 	} else {
 		C.coffer_se_release(ref)
 	}
-	h := seHandle{label: label, vaultID: bytes.Clone(vaultID), kind: kind, peer: eph.PublicKey().Bytes(), sePub: sePub}
-	return h.encode(), eph, nil
+	h := seHandle{label: label, vaultID: bytes.Clone(vaultID), kind: kind, peer: bytes.Clone(peer), sePub: sePub}
+	return h.encode(), nil
 }
 
 // seCreate creates an SE key with coffer's access control.
