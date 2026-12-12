@@ -2,7 +2,8 @@ package main_test
 
 // Guard for ruling R16: coffer has no network transport. Its only sockets
 // are the local agent endpoints of package internal/ipc (Unix sockets; named
-// pipes via x/sys/windows on Windows), plus the swtpm simulator socket of
+// pipes via x/sys/windows on Windows), the D-Bus bus sockets of package
+// internal/dbus (Unix sockets only), plus the swtpm simulator socket of
 // the test harness in internal/tpm2 (a file built only with tag swtpm).
 //
 //   - TestNoNetworkImports: no package linked into coffer (for windows, linux
@@ -11,8 +12,9 @@ package main_test
 //   - TestNoNetworkCalls: a source scan of every non-test .go file of the
 //     module (all GOOS / build tags: the parser ignores constraints) finds no
 //     such import, no net.Dial* / net.Listen* / net.Dialer / net.ListenConfig
-//     / net.File* outside internal/ipc, only literal "unix" networks inside
-//     it (and inside internal/tpm2 files whose build constraint requires
+//     / net.File* outside internal/ipc and internal/dbus, only literal "unix"
+//     networks inside them (internal/dbus: Dial and DialTimeout only; and
+//     inside internal/tpm2 files whose build constraint requires
 //     the swtpm tag: the test-only simulator harness), no name resolution (net.Lookup*, net.Resolver, net.DefaultResolver:
 //     DNS is network I/O) anywhere, no raw socket syscalls and no SSH
 //     client/server connections.
@@ -84,9 +86,10 @@ func scanNet(rel string, src []byte) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Unix-socket dials are allowed in internal/ipc, and in internal/tpm2
-	// files that can only be built with the swtpm (test harness) tag.
-	inIPC := strings.HasPrefix(rel, "internal/ipc/") ||
+	// Unix-socket dials are allowed in internal/ipc, in internal/dbus (the
+	// D-Bus client: unix bus sockets only), and in internal/tpm2 files that
+	// can only be built with the swtpm (test harness) tag.
+	inIPC := strings.HasPrefix(rel, "internal/ipc/") || strings.HasPrefix(rel, "internal/dbus/") ||
 		(strings.HasPrefix(rel, "internal/tpm2/") && requiresTag(f, "swtpm"))
 	var v []string
 	bad := func(n ast.Node, format string, a ...any) {
@@ -146,6 +149,8 @@ func scanNet(rel string, src []byte) ([]string, error) {
 				bad(s, "net.%s outside internal/ipc", s.Sel.Name)
 			} else if !unixCall[s] {
 				bad(s, "net.%s in internal/ipc without the literal network \"unix\"", s.Sel.Name)
+			} else if strings.HasPrefix(rel, "internal/dbus/") && s.Sel.Name != "Dial" && s.Sel.Name != "DialTimeout" {
+				bad(s, "net.%s in internal/dbus (a bus client only dials)", s.Sel.Name)
 			}
 		case rawSocket[p][s.Sel.Name]:
 			bad(s, "%s.%s", p, s.Sel.Name)
@@ -246,9 +251,17 @@ func TestNetGuardCatches(t *testing.T) {
 		{"unix dial in !linux tpm2 file", "internal/tpm2/t.go", "//go:build !linux\n\npackage tpm2; import \"net\"; func f() { net.Dial(\"unix\", \"/s\") }", 1},
 		{"unix dial in swtpm file outside tpm2", "internal/x/t.go", "//go:build swtpm\n\npackage x; import \"net\"; func f() { net.Dial(\"unix\", \"/s\") }", 1},
 		{"swtpm tag in a non-constraint comment", "internal/tpm2/t.go", "// go:build swtpm\n\npackage tpm2; import \"net\"; func f() { net.Dial(\"unix\", \"/s\") }", 1},
+		{"tcp dial in dbus", "internal/dbus/conn.go", `package dbus; import "net"; func f() { net.Dial("tcp", "h:1") }`, 1},
+		{"tcp dialtimeout in dbus", "internal/dbus/conn.go", `package dbus; import "net"; func f() { net.DialTimeout("tcp", "h:1", 0) }`, 1},
+		{"variable network in dbus", "internal/dbus/conn.go", `package dbus; import "net"; func f(nw string) { net.Dial(nw, "/s") }`, 1},
+		{"unix dial in a dbus look-alike path", "internal/dbusx/c.go", `package dbusx; import "net"; func f() { net.Dial("unix", "/s") }`, 1},
+		{"dns lookup in dbus", "internal/dbus/conn.go", `package dbus; import "net"; func f() { net.LookupHost("h") }`, 1},
+		{"unix listen in dbus", "internal/dbus/conn.go", `package dbus; import "net"; func f() { net.Listen("unix", "/s") }`, 1},
+		{"unix file conn in dbus", "internal/dbus/conn.go", `package dbus; import "net"; func f() { net.FileConn(nil) }`, 1},
 		// Allowed.
 		{"unix dial in swtpm tpm2 file", "internal/tpm2/t.go", "//go:build swtpm && linux\n\npackage tpm2; import \"net\"; func f() { net.Dial(\"unix\", \"/s\") }", 0},
 		{"unix listen in ipc", "internal/ipc/l.go", `package ipc; import "net"; func f() { net.Listen("unix", "/s"); net.DialTimeout("unix", "/s", 0) }`, 0},
+		{"unix dial in dbus", "internal/dbus/conn.go", `package dbus; import "net"; func f() { net.DialTimeout("unix", "/run/dbus/system_bus_socket", 0) }`, 0},
 		{"net types outside ipc", "internal/agent/a.go", `package a; import "net"; var _ net.Conn; var _ = net.ErrClosed`, 0},
 		{"ssh agent protocol", "internal/sshagent/k.go", `package s; import "golang.org/x/crypto/ssh"; var _ = ssh.ParsePublicKey`, 0},
 	}
