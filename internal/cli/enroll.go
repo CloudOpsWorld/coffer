@@ -43,6 +43,20 @@ func cmdEnrollRequest(e *Env, args []string) error {
 	if err != nil {
 		return err
 	}
+	if *codeFile != "" {
+		// Checked before the request exists (audit C-13): outside the
+		// data directory, and a new file (written O_EXCL below).
+		abs, err := filepath.Abs(*codeFile)
+		if err != nil {
+			return err
+		}
+		if err := outsideDataDir(abs, "the code file"); err != nil {
+			return err
+		}
+		if _, err := os.Lstat(abs); err == nil {
+			return fmt.Errorf("%s already exists: --code-file wants a new file", *codeFile)
+		}
+	}
 	warnExpiredPending(e)
 	dir, err := store.Dir()
 	if err != nil {
@@ -66,7 +80,7 @@ func cmdEnrollRequest(e *Env, args []string) error {
 	defer req.Wipe()
 	if *codeFile != "" {
 		// The code is the public key: not secret, so world-readable is fine.
-		if err := os.WriteFile(*codeFile, []byte(req.Encode()+"\n"), 0o644); err != nil {
+		if err := writeNewFile(*codeFile, []byte(req.Encode()+"\n"), 0o644); err != nil {
 			return fmt.Errorf("the request was created but writing the code file failed: %w", err)
 		}
 	}
@@ -85,6 +99,23 @@ func cmdEnrollRequest(e *Env, args []string) error {
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "    coffer enroll-complete FILE")
 	return nil
+}
+
+// writeNewFile creates path (never an existing file or a planted link:
+// O_EXCL) with perm and writes b.
+func writeNewFile(path string, b []byte, perm os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(path)
+	}
+	return err
 }
 
 // warnExpiredPending removes an expired pending request (best effort) and

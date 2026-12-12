@@ -3,6 +3,7 @@ package cli
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"coffer/internal/hw"
 	"coffer/internal/hw/soft"
 	"coffer/internal/store"
+	"coffer/internal/transfer"
 )
 
 // C-03 / B-02: passwd needs the current passphrase, checked by the agent;
@@ -265,5 +267,30 @@ func TestWeakFallbackNeedsConsent(t *testing.T) {
 		if !strings.Contains(h.errb.String(), "-allow-weak") {
 			t.Errorf("%s has no --allow-weak", cmd)
 		}
+	}
+}
+
+// C-13: --code-file is checked before the request is created: never in
+// the data directory, never an existing file (or a planted link).
+func TestEnrollRequestCodeFileChecked(t *testing.T) {
+	h := newHarness(t)
+	counter := filepath.Join(h.home, "counter2.json")
+	exists := filepath.Join(t.TempDir(), "code.txt")
+	os.WriteFile(exists, []byte("keep"), 0o600)
+	for _, bad := range []string{counter, filepath.Join(h.home, "pending-enroll"), exists} {
+		if code := h.run("enroll-request", "--code-file", bad); code != 1 {
+			t.Fatalf("enroll-request --code-file %s: exit %d", bad, code)
+		}
+		if _, _, err := transfer.PendingStatus(); !errors.Is(err, transfer.ErrNoRequest) {
+			t.Fatalf("a request was created for the refused code file %s: %v", bad, err)
+		}
+	}
+	if b, _ := os.ReadFile(exists); string(b) != "keep" {
+		t.Fatal("existing file overwritten")
+	}
+	good := filepath.Join(t.TempDir(), "code.txt")
+	h.mustRun("enroll-request", "--code-file", good)
+	if b, err := os.ReadFile(good); err != nil || len(b) < 20 {
+		t.Fatalf("code file %q %v", b, err)
 	}
 }
