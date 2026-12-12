@@ -100,6 +100,7 @@ type aliasHW struct {
 	mu      sync.Mutex
 	live    map[string]bool
 	deleted []string
+	secrets [][]byte // every slice Secret returned (A-08)
 }
 
 func newAliasHW() *aliasHW { return &aliasHW{live: map[string]bool{}} }
@@ -134,7 +135,9 @@ func (a *aliasHW) Secret(h []byte, _ hw.Prompt) ([]byte, error) {
 		return nil, errors.New("alias: deleted")
 	}
 	s := sha256.Sum256([]byte("alias" + id))
-	return s[:], nil
+	out := s[:]
+	a.secrets = append(a.secrets, out)
+	return out, nil
 }
 func (a *aliasHW) Delete(h []byte) error {
 	if _, err := a.KeyID(h); err != nil {
@@ -216,6 +219,31 @@ func mustReadFile(t *testing.T, p string) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+// A-08: loading a hardware-sealed request wipes the seed key the backend
+// returned (the deferred wipe once captured only the key file's bytes).
+func TestLoadRequestWipesHardwareSeedKey(t *testing.T) {
+	m := newMachine(t)
+	m.use()
+	be := newAliasHW()
+	req, err := NewRequestWith(be)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Wipe()
+	be.secrets = nil
+	r, err := LoadRequestWith(be)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Wipe()
+	if len(be.secrets) != 1 {
+		t.Fatalf("%d Secret calls, want 1", len(be.secrets))
+	}
+	if !bytes.Equal(be.secrets[0], make([]byte, len(be.secrets[0]))) {
+		t.Fatal("the hardware seed key was not wiped")
+	}
 }
 
 // A-12: removing a pending file that is a symlink removes the link and
