@@ -1109,3 +1109,31 @@ B-15), but `ssh.exe` does not check it itself.
 - **Unix socket replacement** (B-13). Fixed with a lock file next to the
   socket (`<socket>.lock`, flock); on Unix systems without flock
   (Solaris, AIX) the liveness check alone decides, with its race.
+
+## 28. Clipboard history, sync and managers
+
+**Status: new in audit F-C** (finding C-02).
+
+`coffer copy` puts the secret on the system clipboard and clears it after
+30 seconds (sooner on Ctrl-C or when the terminal closes; §29). What else
+can keep a copy depends on the OS:
+- **Windows: fixed.** In the same clipboard session as the text, coffer
+  places the registered formats `ExcludeClipboardContentFromMonitorProcessing`,
+  `CanIncludeInClipboardHistory` (DWORD 0) and `CanUploadToCloudClipboard`
+  (DWORD 0) (Microsoft Learn, "Clipboard Formats"). Windows clipboard
+  history (Win+V) and Cloud Clipboard then skip the item. If a marker
+  cannot be set, nothing is copied. Third-party clipboard tools honour
+  these formats only if they choose to.
+- **macOS: open.** coffer uses `pbcopy`, which cannot mark the item
+  `org.nspasteboard.ConcealedType` or `TransientType`, or keep it off
+  Universal Clipboard. A clipboard manager may record the secret, and with
+  Handoff on, it reaches the user's other Apple devices. Doing this needs
+  `NSPasteboard` from a cgo build (Plan 3); until then, prefer `coffer get`
+  or `coffer run`, or turn Handoff off.
+- **Linux: open.** `xclip` and `wl-copy` offer one MIME type per call, so
+  coffer cannot add `x-kde-passwordManagerHint=secret` next to the text.
+  Klipper, GPaste and similar managers may record the secret. Exclude
+  coffer in the manager's settings or prefer `coffer get` / `coffer run`.
+
+Everywhere, every program of the user can read the clipboard while the
+secret is on it.
