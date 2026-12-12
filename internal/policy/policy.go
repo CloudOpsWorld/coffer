@@ -120,7 +120,7 @@ func (g *Gate) Authorize(ctx context.Context, it vault.Item, r Requester) (strin
 	if it.Type == vault.TypeSSHKey {
 		reason = "use ssh key"
 	}
-	if err := g.p.Confirm(ctx, hw.Prompt{Item: clean(it.Name), Requester: req, Reason: reason}); err != nil {
+	if err := g.p.Confirm(ctx, hw.SanitizePrompt(hw.Prompt{Item: it.Name, Requester: req, Reason: reason}, clean)); err != nil {
 		if ctx.Err() != nil {
 			return "", fmt.Errorf("policy: %w: %v", hw.ErrUnavailable, ctx.Err())
 		}

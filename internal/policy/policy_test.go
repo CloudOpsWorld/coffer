@@ -271,3 +271,21 @@ func TestPromptItemCleaned(t *testing.T) {
 		t.Fatalf("prompt item %q, want Clean(name) %q", got, Clean(name))
 	}
 }
+
+func TestAuthorizePromptCapped(t *testing.T) {
+	var got hw.Prompt
+	p := presenceFunc(func(_ context.Context, pr hw.Prompt) error { got = pr; return nil })
+	g := New(p, time.Now)
+	chain := []string{strings.Repeat("a", 200), strings.Repeat("b", 200)}
+	if _, err := g.Authorize(context.Background(), vault.Item{ID: "i", Name: "n", Type: vault.TypePassword},
+		Requester{Exe: strings.Repeat("e", 200), Chain: chain}); err != nil {
+		t.Fatal(err)
+	}
+	if n := len([]rune(got.Requester)); n > 256 {
+		t.Fatalf("requester shown with %d runes", n)
+	}
+}
+
+type presenceFunc func(context.Context, hw.Prompt) error
+
+func (f presenceFunc) Confirm(ctx context.Context, p hw.Prompt) error { return f(ctx, p) }

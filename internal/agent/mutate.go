@@ -286,7 +286,12 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 			return refuse("conflict", ErrConflict)
 		}
 	}
-	if pcErr != nil {
+	switch {
+	case errors.Is(pcErr, hw.ErrDenied): // the backend's own prompt was declined
+		return refuse("denied", ErrDenied)
+	case errors.Is(pcErr, hw.ErrUnavailable):
+		return refuse("unavailable", ErrPresenceUnavailable)
+	case pcErr != nil:
 		return fail(pcErr) // nothing changed
 	}
 	s.touchLocked()

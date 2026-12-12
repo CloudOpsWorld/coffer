@@ -171,3 +171,46 @@ func TestPasswdAbortsWhenLockedMeanwhile(t *testing.T) {
 		t.Fatalf("aborted passwd not audited: %+v", ev)
 	}
 }
+
+// denyingBackend fails Secret with hw.ErrDenied while armed (a declined
+// OS prompt on a hardware backend).
+type denyingBackend struct {
+	hw.Backend
+	armed atomic.Bool
+}
+
+func (b *denyingBackend) Secret(h []byte, p hw.Prompt) ([]byte, error) {
+	if b.armed.Load() {
+		return nil, hw.ErrDenied
+	}
+	return b.Backend.Secret(h, p)
+}
+
+// A passwd whose backend prompt is declined is a denial, audited as such,
+// and changes nothing.
+func TestPasswdBackendDeniedAudited(t *testing.T) {
+	db := &denyingBackend{}
+	e := newEnv(t, soft.NewPresence(true), 0, func(s *Server) {
+		db.Backend = s.Backend
+		s.Backend = db
+	})
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	db.armed.Store(true)
+	if err := c.Passwd([]byte("another long passphrase")); !errors.Is(err, ErrDenied) {
+		t.Fatalf("passwd with the backend prompt declined: %v, want ErrDenied", err)
+	}
+	db.armed.Store(false)
+	ev, ok := lastOfKind(e.events(t), audit.KindDenied)
+	if !ok || ev.Decision != "denied" || ev.Method != "passwd" {
+		t.Fatalf("declined passwd not audited: %+v", ev)
+	}
+	if err := c.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatalf("old passphrase must still work: %v", err)
+	}
+}
