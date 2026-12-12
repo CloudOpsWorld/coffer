@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -278,13 +279,28 @@ func (s *Server) UseSSHKey(ctx context.Context, id, fingerprint string, r policy
 // and every bucket's suppressed count (with the number of distinct items
 // or keys refused) is written as an entry at the end of the window, on
 // lock and on shutdown (flushRefusals).
+//
+// The state is bounded too: at most refusalGlobalMax buckets per window;
+// refusals of further (executable, reason) pairs share one overflow
+// bucket, flushed as one summary entry (total suppressed, distinct
+// requesters). Subjects and overflow requesters are counted as truncated
+// SHA-256 hashes (8 bytes), never stored as the requester-chosen text.
 const (
 	refusalWindow    = time.Minute
-	refusalMax       = 1024 // buckets kept
 	refusalExeMax    = 10
-	refusalGlobalMax = 60
-	refusalDistinct  = 256 // distinct subjects counted per bucket
+	refusalGlobalMax = 60  // entries written, and buckets kept, per window
+	refusalDistinct  = 256 // distinct subjects (requesters) counted per bucket
 )
+
+// refusalOverflow is the bucket shared by the requesters beyond the bucket cap.
+var refusalOverflow = refusalKey{"*", "*"}
+
+type subjectHash [8]byte
+
+func hashSubject(s string) subjectHash {
+	sum := sha256.Sum256([]byte(s))
+	return subjectHash(sum[:8])
+}
 
 // decisionSuppressed is the Decision of the entries recording suppressed
 // refusals.
@@ -295,8 +311,10 @@ type refusalKey struct{ exe, reason string }
 type refusal struct {
 	until      time.Time
 	suppressed int
-	subjects   map[string]struct{} // distinct items/fingerprints suppressed (at most refusalDistinct)
-	more       bool                // more distinct subjects than counted
+	subjects   map[subjectHash]struct{} // distinct items/fingerprints suppressed (at most refusalDistinct)
+	more       bool                     // more distinct subjects than counted
+	exes       map[subjectHash]struct{} // overflow bucket: distinct requesters suppressed
+	moreExes   bool
 }
 
 // refusalState is the limiter's state (s.mu).
@@ -358,20 +376,17 @@ func (s *Server) limitRefusal(k refusalKey, subject string) (write bool, suppres
 		s.flushRefusals() // the previous window's suppressed counts
 		rs.start = now
 	}
-	if _, ok := rs.buckets[k]; !ok && len(rs.buckets) >= refusalMax {
-		for kk, v := range rs.buckets {
-			if !now.Before(v.until) && v.suppressed == 0 {
-				delete(rs.buckets, kk)
-			}
-		}
-		if len(rs.buckets) >= refusalMax {
-			k = refusalKey{"*", k.reason} // overflow: one shared bucket per reason
-		}
+	exe := k.exe
+	if _, ok := rs.buckets[k]; !ok && len(rs.buckets) >= refusalGlobalMax {
+		k = refusalOverflow
 	}
 	rf := rs.buckets[k]
 	if rf == nil {
 		rf = &refusal{}
 		rs.buckets[k] = rf
+	}
+	if k == refusalOverflow {
+		countDistinct(&rf.exes, &rf.moreExes, exe)
 	}
 	if now.Before(rf.until) {
 		s.suppressRefusal(rf, subject, "")
@@ -395,16 +410,7 @@ func (s *Server) limitRefusal(k refusalKey, subject string) (write bool, suppres
 func (s *Server) suppressRefusal(rf *refusal, subject, capExe string) {
 	rs := &s.refusals
 	rf.suppressed++
-	if _, ok := rf.subjects[subject]; !ok {
-		if len(rf.subjects) < refusalDistinct {
-			if rf.subjects == nil {
-				rf.subjects = map[string]struct{}{}
-			}
-			rf.subjects[subject] = struct{}{}
-		} else {
-			rf.more = true
-		}
-	}
+	countDistinct(&rf.subjects, &rf.more, subject)
 	if capExe != "" && !rs.noticed {
 		rs.noticed = true
 		log.Printf("coffer agent: refusal rate limit reached (%s); further refusals this window are recorded in aggregate", capExe)
@@ -421,6 +427,30 @@ func (s *Server) suppressRefusal(rf *refusal, subject, capExe string) {
 			s.flushRefusals()
 		})
 	}
+}
+
+// countDistinct adds the hash of v to *set (at most refusalDistinct
+// entries; *more records any beyond).
+func countDistinct(set *map[subjectHash]struct{}, more *bool, v string) {
+	h := hashSubject(v)
+	if _, ok := (*set)[h]; ok {
+		return
+	}
+	if len(*set) >= refusalDistinct {
+		*more = true
+		return
+	}
+	if *set == nil {
+		*set = map[subjectHash]struct{}{}
+	}
+	(*set)[h] = struct{}{}
+}
+
+func distinctText(n int, more bool) string {
+	if more {
+		return fmt.Sprintf("over %d", n)
+	}
+	return fmt.Sprint(n)
 }
 
 // flushRefusals writes one entry per bucket with suppressed refusals (its
@@ -442,15 +472,19 @@ func (s *Server) flushRefusals() {
 	slices.SortFunc(keys, func(a, b refusalKey) int { return strings.Compare(a.exe+"\x00"+a.reason, b.exe+"\x00"+b.reason) })
 	for _, k := range keys {
 		rf := rs.buckets[k]
-		d := fmt.Sprint(len(rf.subjects))
-		if rf.more {
-			d = "over " + d
-		}
 		e := audit.Event{Kind: audit.KindDenied, Requester: k.exe, Decision: decisionSuppressed,
-			Method: fmt.Sprintf("%s: %d refusals not recorded individually (%s distinct items/keys)", k.reason, rf.suppressed, d)}
+			Method: fmt.Sprintf("%s: %d refusals not recorded individually (%s distinct items/keys)", k.reason, rf.suppressed,
+				distinctText(len(rf.subjects), rf.more))}
+		if k == refusalOverflow {
+			e.Requester = "(other requesters)"
+			e.Method = fmt.Sprintf("%d refusals of %s other requesters not recorded individually (%s distinct items/keys)",
+				rf.suppressed, distinctText(len(rf.exes), rf.moreExes), distinctText(len(rf.subjects), rf.more))
+		}
 		s.appendRefusal(e)
-		rf.suppressed, rf.subjects, rf.more = 0, nil, false
 	}
+	// A new window starts with no buckets: at most refusalGlobalMax + 1
+	// per window, so the state and the flush stay bounded.
+	rs.buckets = map[refusalKey]*refusal{}
 	rs.start, rs.n, rs.perExe, rs.noticed = s.refusalNow(), 0, map[string]int{}, false
 }
 

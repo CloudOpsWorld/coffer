@@ -489,3 +489,56 @@ func TestFailuresAudited(t *testing.T) {
 		t.Fatal("get of an unknown item not audited")
 	}
 }
+
+// B-05 (controller ruling 2): requesters cycling executable names cannot
+// grow the limiter state or the flush: at most refusalGlobalMax buckets
+// per window, the rest summarised in one entry; subjects are kept as
+// fixed-size hashes, however large.
+func TestRefusalStateBounded(t *testing.T) {
+	e := newEnv(t, soft.NewPresence(true), 0)
+	huge := strings.Repeat("F", 10<<10)
+	for i := 0; i < 500; i++ {
+		r := policy.Requester{PID: i + 1, Exe: fmt.Sprintf("/tmp/cycle-%d", i)}
+		e.srv.SSHRefused(r, "SHA256:a", "unknown-key")
+		e.srv.SSHRefused(r, fmt.Sprintf("%s%d", huge, i), "unknown-key")
+	}
+	e.srv.mu.Lock()
+	nb := len(e.srv.refusals.buckets)
+	var subjects int
+	for _, rf := range e.srv.refusals.buckets {
+		subjects += len(rf.subjects)
+		if len(rf.subjects) > refusalDistinct || len(rf.exes) > refusalDistinct {
+			t.Errorf("bucket counts %d subjects, %d requesters", len(rf.subjects), len(rf.exes))
+		}
+	}
+	e.srv.mu.Unlock()
+	if nb > refusalGlobalMax+1 {
+		t.Fatalf("%d buckets, want at most %d", nb, refusalGlobalMax+1)
+	}
+	c := e.client(t)
+	if err := c.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	evs := e.events(t)
+	fl, summary := 0, 0
+	for _, ev := range evs {
+		if ev.Decision == decisionSuppressed && ev.Method != "" && strings.Contains(ev.Method, "not recorded individually") {
+			fl++
+			if ev.Requester == "(other requesters)" {
+				summary++
+				if !strings.Contains(ev.Method, "other requesters") {
+					t.Errorf("summary %q", ev.Method)
+				}
+			}
+		}
+		if strings.Contains(ev.Method+ev.Key+ev.Item, huge[:100]) {
+			t.Fatal("a huge subject reached the log")
+		}
+	}
+	if summary != 1 || fl > refusalGlobalMax+1 {
+		t.Fatalf("%d flush entries (%d summaries), want at most %d and one summary", fl, summary, refusalGlobalMax+1)
+	}
+	if len(evs) > 2*refusalGlobalMax+3 {
+		t.Fatalf("%d entries for 1000 refusals", len(evs))
+	}
+}
