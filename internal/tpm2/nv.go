@@ -127,3 +127,57 @@ func (t *TPM) NVUndefine(idx Handle, s Session, expect NVPublic) error {
 	})
 	return err
 }
+
+// nvBound runs an NV command on pub.Index authorized (authHandle and
+// nvIndex both being the index, i.e. AUTHREAD/AUTHWRITE) by s over the
+// name of pub, the public area the caller verified, instead of a name
+// read again from the TPM. With a salted HMAC session
+// (HMACSession.WithAuth(indexAuth)) the TPM then refuses the command
+// (TPM_RC_BAD_AUTH / AUTH_FAIL) if the index it holds at that handle is not
+// exactly pub: an index swapped in after the check has another name.
+func (t *TPM) nvBound(cc uint32, pub NVPublic, s Session, params []byte) ([]byte, error) {
+	if pub.Index>>24 != 0x01 {
+		return nil, fmt.Errorf("tpm2: 0x%08X is not an NV index handle", uint32(pub.Index))
+	}
+	name := pub.Name()
+	if name == nil {
+		return nil, errors.New("tpm2: NV public area has no SHA-256 name to bind the authorization to")
+	}
+	_, rp, err := t.run(cmdSpec{
+		cc: cc, handles: []Handle{pub.Index, pub.Index},
+		sessions: []Session{s}, params: params,
+		names: [][]byte{name, name},
+	})
+	return rp, err
+}
+
+// NVIncrementAuth is NVIncrement authorized by s over the name of pub (the
+// verified public area; see nvBound). Incrementing a never-written counter
+// sets TPMA_NV_WRITTEN and so changes its name: re-read the public area
+// before the next bound command.
+func (t *TPM) NVIncrementAuth(pub NVPublic, s Session) error {
+	_, err := t.nvBound(ccNVIncrement, pub, s, nil)
+	return err
+}
+
+// NVReadCounterAuth is NVReadCounter authorized by s over the name of pub
+// (the verified public area; see nvBound). With a salted session the value
+// crosses the bus encrypted.
+func (t *TPM) NVReadCounterAuth(pub NVPublic, s Session) (uint64, error) {
+	var p buf
+	p.u16(8) // size
+	p.u16(0) // offset
+	rp, err := t.nvBound(ccNVRead, pub, s, p)
+	if err != nil {
+		return 0, err
+	}
+	r := reader{p: rp}
+	d := r.tpm2b(maxBuffer)
+	if err := r.end(); err != nil {
+		return 0, fmt.Errorf("tpm2: NV_Read response: %w", err)
+	}
+	if len(d) != 8 {
+		return 0, fmt.Errorf("tpm2: NV_Read returned %d bytes, want 8", len(d))
+	}
+	return binary.BigEndian.Uint64(d), nil
+}

@@ -610,3 +610,78 @@ func TestLockoutStatus(t *testing.T) {
 		t.Fatalf("locked %v retry %v", st.LockedOut(), st.RetryAfter())
 	}
 }
+
+// TestNVCounterHMACBindsCheckedName: NVReadCounterAuth / NVIncrementAuth
+// authorize over the name of the public area the caller verified (not one
+// read again), so a TPM holding any other index at the handle refuses.
+func TestNVCounterHMACBindsCheckedName(t *testing.T) {
+	f, tp := newSessionTPM(t)
+	f.nHandles[ccNVIncrement] = 2
+	ours := CounterPublic(CofferNVIndex)
+	ours.Attributes |= NVWritten
+	f.names[uint32(CofferNVIndex)] = ours.Name()
+	f.auths[uint32(CofferNVIndex)] = nil
+	value := uint64(41)
+	f.handler = func(cc uint32, hs []uint32, p []byte) ([]byte, uint32) {
+		if hs[0] != uint32(CofferNVIndex) || hs[1] != uint32(CofferNVIndex) {
+			t.Errorf("handles %x", hs)
+		}
+		switch cc {
+		case ccNVIncrement:
+			if len(p) != 0 {
+				t.Errorf("increment params %x", p)
+			}
+			value++
+			return nil, 0
+		case ccNVRead:
+			if !bytes.Equal(p, []byte{0, 8, 0, 0}) {
+				t.Errorf("read params %x", p)
+			}
+			var b buf
+			b.tpm2b(binary.BigEndian.AppendUint64(nil, value))
+			return b, 0
+		}
+		t.Errorf("unexpected cc 0x%X", cc)
+		return nil, 0x101
+	}
+	s, err := tp.StartSaltedSession(fakeSRK, f.srkPub, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tp.NVIncrementAuth(ours, s.WithAuth(nil)); err != nil {
+		t.Fatal(err)
+	}
+	v, err := tp.NVReadCounterAuth(ours, s.WithAuth(nil))
+	if err != nil || v != 42 {
+		t.Fatalf("read %d, %v", v, err)
+	}
+	// The read's response parameter is encrypted on the wire.
+	if f.lastAttrs&0x40 == 0 {
+		t.Fatalf("NV_Read attributes 0x%02X: response not encrypted", f.lastAttrs)
+	}
+	last := f.rsps[len(f.rsps)-1]
+	if bytes.Contains(last, binary.BigEndian.AppendUint64(nil, 42)) {
+		t.Fatal("counter value visible in the response")
+	}
+	// The TPM now holds another index at the handle (its name differs):
+	// the caller's checked name no longer matches and the HMAC fails.
+	f.names[uint32(CofferNVIndex)] = CounterPublic(CofferNVIndex).Name() // unwritten
+	var rc *RCError
+	if _, err := tp.NVReadCounterAuth(ours, s.WithAuth(nil)); !errors.As(err, &rc) || !rc.IsAuthFail() {
+		t.Fatalf("swapped index, read: %v", err)
+	}
+	if err := tp.NVIncrementAuth(ours, s.WithAuth(nil)); !errors.As(err, &rc) || !rc.IsAuthFail() {
+		t.Fatalf("swapped index, increment: %v", err)
+	}
+	if value != 42 {
+		t.Fatalf("swapped index was incremented (%d)", value)
+	}
+	// A public area without a SHA-256 name (nothing to bind) is refused
+	// before anything is sent.
+	n := len(f.cmds)
+	other := ours
+	other.NameAlg = 0x0004
+	if _, err := tp.NVReadCounterAuth(other, s.WithAuth(nil)); err == nil || len(f.cmds) != n {
+		t.Fatalf("non-coffer pub: %v, %d commands sent", err, len(f.cmds)-n)
+	}
+}

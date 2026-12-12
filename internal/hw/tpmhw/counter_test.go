@@ -13,6 +13,7 @@ const testIdx = tpm2.CofferNVIndex
 var (
 	rcHandle1 = &tpm2.RCError{Code: 0x18B} // TPM_RC_HANDLE (handle 1)
 	rcUninit  = &tpm2.RCError{Code: 0x14A} // TPM_RC_NV_UNINITIALIZED
+	rcBadAuth = &tpm2.RCError{Code: 0x9A2} // TPM_RC_BAD_AUTH (session 1)
 )
 
 // fakeNV models one NV counter index the way a TPM does: undefined until
@@ -23,6 +24,7 @@ type fakeNV struct {
 	value   uint64
 	maxEver uint64
 	calls   []string
+	onBound func()
 }
 
 func (f *fakeNV) NVReadPublic(idx tpm2.Handle) (tpm2.NVPublic, error) {
@@ -43,10 +45,32 @@ func (f *fakeNV) NVDefineCounter(idx tpm2.Handle, ownerAuth []byte) error {
 	return nil
 }
 
-func (f *fakeNV) NVIncrement(idx tpm2.Handle) error {
-	f.calls = append(f.calls, "Increment")
-	if f.pub == nil {
+// boundNV models the bound session: commands are refused (BAD_AUTH, as
+// for a NO_DA index) unless the index the fake holds is exactly the public
+// area the caller verified. onBound runs first (to swap the index between
+// check and use).
+func (f *fakeNV) boundNV() (nvBound, func(), error) {
+	f.calls = append(f.calls, "Session")
+	if f.onBound != nil {
+		f.onBound()
+	}
+	return f, func() {}, nil
+}
+
+func (f *fakeNV) bindCheck(pub tpm2.NVPublic) error {
+	if f.pub == nil || f.pub.Index != pub.Index {
 		return rcHandle1
+	}
+	if !f.pub.Equal(pub) {
+		return rcBadAuth
+	}
+	return nil
+}
+
+func (f *fakeNV) Increment(pub tpm2.NVPublic) error {
+	f.calls = append(f.calls, "Increment")
+	if err := f.bindCheck(pub); err != nil {
+		return err
 	}
 	if !f.pub.Written() {
 		f.pub.Attributes |= tpm2.NVWritten
@@ -59,10 +83,10 @@ func (f *fakeNV) NVIncrement(idx tpm2.Handle) error {
 	return nil
 }
 
-func (f *fakeNV) NVReadCounter(idx tpm2.Handle) (uint64, error) {
+func (f *fakeNV) Read(pub tpm2.NVPublic) (uint64, error) {
 	f.calls = append(f.calls, "Read")
-	if f.pub == nil {
-		return 0, rcHandle1
+	if err := f.bindCheck(pub); err != nil {
+		return 0, err
 	}
 	if !f.pub.Written() {
 		return 0, rcUninit
@@ -183,5 +207,47 @@ func TestNVCounterIsNotLegacy(t *testing.T) {
 	var c hw.Counter = newNVCounter(&fakeNV{}, testIdx, true)
 	if _, ok := c.(hw.LegacyCounter); ok {
 		t.Fatal("the NV counter must not implement hw.LegacyCounter")
+	}
+}
+
+// TestNVCounterSwapBetweenCheckAndUse: an index swapped after the public
+// area check (an ordinary index holding a lower value) is refused by the
+// bound session, for Read and Increment alike.
+func TestNVCounterSwapBetweenCheckAndUse(t *testing.T) {
+	for _, op := range []string{"Read", "Increment"} {
+		f := &fakeNV{maxEver: 100}
+		c := newNVCounter(f, testIdx, true)
+		if _, err := c.Read(); err != nil {
+			t.Fatal(err)
+		}
+		f.onBound = func() {
+			p := tpm2.NVPublic{Index: testIdx, NameAlg: tpm2.AlgSHA256,
+				Attributes: tpm2.NVAuthRead | tpm2.NVAuthWrite | tpm2.NVNoDA | tpm2.NVWritten, DataSize: 8}
+			f.pub, f.value = &p, 3
+		}
+		var err error
+		if op == "Read" {
+			_, err = c.Read()
+		} else {
+			_, err = c.Increment()
+		}
+		if !errors.Is(err, tpm2.ErrForeignIndex) {
+			t.Fatalf("%s after swap: %v, want ErrForeignIndex", op, err)
+		}
+		if f.value != 3 {
+			t.Fatalf("%s changed the swapped index", op)
+		}
+	}
+}
+
+func TestNVCounterForeignSendsNoSession(t *testing.T) {
+	p := tpm2.CounterPublic(testIdx)
+	p.DataSize = 16
+	f := &fakeNV{pub: &p}
+	if _, err := newNVCounter(f, testIdx, true).Read(); !errors.Is(err, tpm2.ErrForeignIndex) {
+		t.Fatal(err)
+	}
+	if f.has("Session") {
+		t.Fatal("opened a session for a foreign index")
 	}
 }
