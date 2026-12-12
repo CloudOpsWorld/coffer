@@ -1,7 +1,7 @@
 package main_test
 
 import (
-	"os/exec"
+	"os"
 	"strings"
 	"testing"
 )
@@ -58,15 +58,43 @@ func TestAllowedPkg(t *testing.T) {
 	}
 }
 
+// TestOnlyAllowedDeps lists the test and non-test imports of every
+// package for each GOOS and build-tag set (and darwin with cgo), so an
+// import added only in a linux, darwin, cgo or tagged file is checked too
+// (audit C-16).
 func TestOnlyAllowedDeps(t *testing.T) {
-	out, err := exec.Command("go", "list", "-test", "-deps", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", "./...").CombinedOutput()
-	if err != nil {
-		t.Fatalf("go list: %v\n%s", err, out)
+	for _, c := range buildConfigs() {
+		t.Run(c.goos+"/"+c.tags+"/cgo"+c.cgo, func(t *testing.T) {
+			t.Parallel()
+			for _, p := range goList(t, c.goos, c.tags, c.cgo, "-test", "-deps", "-f",
+				"{{if not .Standard}}{{.ImportPath}}{{end}}", "./...") {
+				if !allowedPkg(p) {
+					t.Errorf("GOOS=%s tags=%q cgo=%s: disallowed dependency: %s", c.goos, c.tags, c.cgo, p)
+				}
+			}
+		})
 	}
-	for _, line := range strings.Split(string(out), "\n") {
-		p := strings.TrimSpace(line)
-		if p != "" && !allowedPkg(p) {
-			t.Errorf("disallowed dependency: %s", p)
+}
+
+// TestVendoredModulesAllowed: vendor/modules.txt names only the allowed
+// modules (a vendored module nothing imports yet is still a dependency).
+func TestVendoredModulesAllowed(t *testing.T) {
+	b, err := os.ReadFile("vendor/modules.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 || f[0] != "#" {
+			continue
 		}
+		n++
+		if !allowedPkg(f[1]) || inModule(f[1]) {
+			t.Errorf("vendor/modules.txt: module %s is not allowed", f[1])
+		}
+	}
+	if n == 0 {
+		t.Fatal("vendor/modules.txt lists no module")
 	}
 }

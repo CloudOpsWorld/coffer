@@ -17,7 +17,14 @@ package main_test
 //     inside internal/tpm2 files whose build constraint requires
 //     the swtpm tag: the test-only simulator harness), no name resolution (net.Lookup*, net.Resolver, net.DefaultResolver:
 //     DNS is network I/O) anywhere, no raw socket syscalls and no SSH
-//     client/server connections.
+//     client/server connections. It also flags string literals naming a
+//     Windows network DLL (ws2_32, winhttp, wininet, ...) or network
+//     function (WSAStartup, InternetOpenW, ...), socket syscall numbers and
+//     connect calls, and network APIs or headers in cgo preambles and C /
+//     Objective-C files (audit C-17).
+//   - TestNoNetworkImports runs for windows, linux and darwin with the tag
+//     sets "", testhooks, realhw, e2e+testhooks and swtpm, and for darwin
+//     with cgo (the machw build).
 //
 // Known limits, by design:
 //   - The binary links golang.org/x/crypto/ssh (key parsing and the agent
@@ -72,10 +79,75 @@ func netResolve(sel string) bool {
 
 // rawSocket lists socket-creating functions per package path.
 var rawSocket = map[string]map[string]bool{
-	"syscall":                  {"Socket": true, "WSASocket": true},
-	"golang.org/x/sys/unix":    {"Socket": true},
-	"golang.org/x/sys/windows": {"Socket": true, "WSASocket": true},
+	"syscall": {"Socket": true, "WSASocket": true, "Connect": true, "SYS_SOCKET": true, "SYS_CONNECT": true,
+		"SYS_SOCKETCALL": true},
+	"golang.org/x/sys/unix": {"Socket": true, "Connect": true, "SYS_SOCKET": true, "SYS_CONNECT": true,
+		"SYS_SOCKETCALL": true},
+	"golang.org/x/sys/windows": {"Socket": true, "WSASocket": true, "Connect": true},
 	"golang.org/x/crypto/ssh":  {"Dial": true, "NewClient": true, "NewClientConn": true, "NewServerConn": true},
+}
+
+// netDLLs are Windows DLLs that do network I/O; a string literal naming one
+// (NewLazySystemDLL, LoadLibrary) is a violation (audit C-17).
+var netDLLs = map[string]bool{"ws2_32": true, "wsock32": true, "mswsock": true, "winhttp": true, "wininet": true,
+	"webio": true, "urlmon": true, "dnsapi": true, "iphlpapi": true, "httpapi": true, "websocket": true}
+
+// netProcs are network functions looked up by name (NewProc, GetProcAddress).
+var netProcs = map[string]bool{"WSAStartup": true, "WSASocketW": true, "WSASocketA": true, "getaddrinfo": true, "GetAddrInfoW": true, "gethostbyname": true, "WinHttpOpen": true,
+	"WinHttpConnect": true, "InternetOpenW": true, "InternetOpenA": true, "InternetConnectW": true,
+	"URLDownloadToFileW": true, "DnsQuery_W": true}
+
+// cgoNet are network APIs and headers that must not appear in a cgo
+// preamble (C, Objective-C).
+var cgoNet = []string{"NSURL", "NSStream", "CFNetwork", "CFSocket", "CFStream", "CFHTTP", "nw_connection",
+	"nw_endpoint", "<Network/", "<sys/socket.h>", "<netdb.h>", "socket(", "connect(", "getaddrinfo(",
+	"gethostbyname"}
+
+// scanNetLiterals reports string literals naming a network DLL or
+// function, and network APIs in cgo preambles (audit C-17).
+func scanNetLiterals(f *ast.File, bad func(ast.Node, string, ...any)) {
+	for _, d := range f.Decls {
+		g, ok := d.(*ast.GenDecl)
+		if !ok || g.Tok != token.IMPORT {
+			continue
+		}
+		for _, sp := range g.Specs {
+			im := sp.(*ast.ImportSpec)
+			if im.Path.Value != `"C"` {
+				continue
+			}
+			pre := ""
+			if g.Doc != nil {
+				pre += g.Doc.Text()
+			}
+			if im.Doc != nil {
+				pre += im.Doc.Text()
+			}
+			for _, w := range cgoNet {
+				if strings.Contains(pre, w) {
+					bad(im, "cgo preamble uses %s (network API)", w)
+					break
+				}
+			}
+		}
+	}
+	ast.Inspect(f, func(n ast.Node) bool {
+		lit, ok := n.(*ast.BasicLit)
+		if !ok || lit.Kind != token.STRING {
+			return true
+		}
+		v, err := strconv.Unquote(lit.Value)
+		if err != nil {
+			return true
+		}
+		if base, ok := strings.CutSuffix(strings.ToLower(v), ".dll"); ok && netDLLs[base] {
+			bad(lit, "names network DLL %q", v)
+		}
+		if netProcs[v] {
+			bad(lit, "names network function %q", v)
+		}
+		return true
+	})
 }
 
 // scanNet reports R16 violations in one Go source file. rel is its
@@ -114,6 +186,7 @@ func scanNet(rel string, src []byte) ([]string, error) {
 		}
 		names[name] = p
 	}
+	scanNetLiterals(f, bad)
 	// Calls inside internal/ipc whose network is the literal "unix".
 	unixCall := map[*ast.SelectorExpr]bool{}
 	ast.Inspect(f, func(n ast.Node) bool {
@@ -258,6 +331,20 @@ func TestNetGuardCatches(t *testing.T) {
 		{"dns lookup in dbus", "internal/dbus/conn.go", `package dbus; import "net"; func f() { net.LookupHost("h") }`, 1},
 		{"unix listen in dbus", "internal/dbus/conn.go", `package dbus; import "net"; func f() { net.Listen("unix", "/s") }`, 1},
 		{"unix file conn in dbus", "internal/dbus/conn.go", `package dbus; import "net"; func f() { net.FileConn(nil) }`, 1},
+		// C-17: Windows network DLLs, raw socket syscall numbers, connect,
+		// and network APIs in cgo preambles.
+		{"ws2_32 via LazySystemDLL", "internal/hw/winhw/x.go", `package winhw; import "golang.org/x/sys/windows"; var d = windows.NewLazySystemDLL("WS2_32.dll")`, 1},
+		{"winhttp via LoadLibrary", "internal/x/x.go", `package x; import "syscall"; var d, _ = syscall.LoadLibrary("winhttp.dll")`, 1},
+		{"wininet proc name", "internal/x/x.go", `package x; var p = dll.NewProc("InternetOpenW")`, 1},
+		{"winsock proc name", "internal/x/x.go", `package x; var p = dll.NewProc("WSAStartup")`, 1},
+		{"SYS_SOCKET", "internal/x/x.go", `package x; import "syscall"; func f() { syscall.Syscall(syscall.SYS_SOCKET, 2, 1, 0) }`, 1},
+		{"unix.Connect", "internal/x/x.go", `package x; import "golang.org/x/sys/unix"; func f() { unix.Connect(3, nil) }`, 1},
+		{"syscall.Connect", "internal/x/x.go", `package x; import "syscall"; func f() { syscall.Connect(3, nil) }`, 1},
+		{"NSURLSession in cgo", "internal/hw/machw/m.go", "package machw\n\n/*\n#import <Foundation/Foundation.h>\nstatic void f(void) { [NSURLSession sharedSession]; }\n*/\nimport \"C\"\n", 1},
+		{"socket() in cgo", "internal/hw/machw/m.go", "package machw\n\n/*\n#include <sys/socket.h>\nstatic int f(void) { return socket(2, 1, 0); }\n*/\nimport \"C\"\n", 1},
+		{"connect in Go code is fine", "internal/cli/c.go", `package cli; func connect() {}; func f() { connect() }`, 0},
+		{"plain dll", "internal/hw/winhw/x.go", `package winhw; import "golang.org/x/sys/windows"; var d = windows.NewLazySystemDLL("ncrypt.dll")`, 0},
+		{"benign cgo", "internal/hw/machw/m.go", "package machw\n\n/*\n#import <LocalAuthentication/LocalAuthentication.h>\n*/\nimport \"C\"\n", 0},
 		// Allowed.
 		{"unix dial in swtpm tpm2 file", "internal/tpm2/t.go", "//go:build swtpm && linux\n\npackage tpm2; import \"net\"; func f() { net.Dial(\"unix\", \"/s\") }", 0},
 		{"unix listen in ipc", "internal/ipc/l.go", `package ipc; import "net"; func f() { net.Listen("unix", "/s"); net.DialTimeout("unix", "/s", 0) }`, 0},
@@ -297,6 +384,20 @@ func TestNoNetworkCalls(t *testing.T) {
 			}
 			return nil
 		}
+		switch filepath.Ext(path) {
+		case ".c", ".h", ".m", ".mm", ".cc", ".cpp":
+			// C / Objective-C sources compiled by cgo (audit C-17).
+			src, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			for _, w := range cgoNet {
+				if strings.Contains(string(src), w) {
+					t.Errorf("R16 violation: %s uses %s (network API)", path, w)
+				}
+			}
+			return nil
+		}
 		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return nil
 		}
@@ -323,24 +424,49 @@ func TestNoNetworkCalls(t *testing.T) {
 	t.Logf("scanned %d non-test source files", n)
 }
 
-func TestNoNetworkImports(t *testing.T) {
+// buildConfigs are the GOOS x tag sets (and darwin with cgo, the machw
+// build) whose import graphs the guards list (audit C-16, C-17).
+func buildConfigs() []struct{ goos, tags, cgo string } {
+	var cs []struct{ goos, tags, cgo string }
 	for _, goos := range []string{"windows", "linux", "darwin"} {
-		for _, tags := range []string{"", "testhooks"} {
-			cmd := exec.Command("go", "list", "-deps", "-tags", tags, "-f", "{{.ImportPath}}", "./...")
-			cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH=amd64", "CGO_ENABLED=0")
-			out, err := cmd.Output()
-			if err != nil {
-				t.Fatalf("go list (GOOS=%s tags=%q): %v", goos, tags, err)
-			}
-			pkgs := strings.Fields(string(out))
-			if len(pkgs) < 20 {
-				t.Fatalf("go list (GOOS=%s): only %d packages", goos, len(pkgs))
-			}
-			for _, p := range pkgs {
+		for _, tags := range []string{"", "testhooks", "realhw", "e2e,testhooks", "swtpm", "e2e,testhooks,swtpm"} {
+			cs = append(cs, struct{ goos, tags, cgo string }{goos, tags, "0"})
+		}
+	}
+	return append(cs, struct{ goos, tags, cgo string }{"darwin", "", "1"},
+		struct{ goos, tags, cgo string }{"darwin", "realhw", "1"})
+}
+
+// goList runs go list for one build configuration.
+func goList(t *testing.T, goos, tags, cgo string, args ...string) []string {
+	t.Helper()
+	cmd := exec.Command("go", append([]string{"list", "-tags", tags}, args...)...)
+	cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH=amd64", "CGO_ENABLED="+cgo)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("go list (GOOS=%s tags=%q CGO_ENABLED=%s): %v", goos, tags, cgo, err)
+	}
+	var pkgs []string // one per line: "-test" entries look like "p [p.test]"
+	for _, l := range strings.Split(string(out), "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			pkgs = append(pkgs, l)
+		}
+	}
+	if len(pkgs) < 3 {
+		t.Fatalf("go list (GOOS=%s tags=%q): only %d packages", goos, tags, len(pkgs))
+	}
+	return pkgs
+}
+
+func TestNoNetworkImports(t *testing.T) {
+	for _, c := range buildConfigs() {
+		t.Run(c.goos+"/"+c.tags+"/cgo"+c.cgo, func(t *testing.T) {
+			t.Parallel()
+			for _, p := range goList(t, c.goos, c.tags, c.cgo, "-deps", "-f", "{{.ImportPath}}", "./...") {
 				if forbiddenImport(p) {
-					t.Errorf("GOOS=%s tags=%q: coffer links %s (R16: no network transport)", goos, tags, p)
+					t.Errorf("GOOS=%s tags=%q cgo=%s: coffer links %s (R16: no network transport)", c.goos, c.tags, c.cgo, p)
 				}
 			}
-		}
+		})
 	}
 }
