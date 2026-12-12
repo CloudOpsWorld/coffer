@@ -14,6 +14,7 @@ import (
 
 	"coffer/internal/audit"
 	"coffer/internal/hw"
+	"coffer/internal/hw/soft"
 	"coffer/internal/ipc"
 	"coffer/internal/policy"
 	"coffer/internal/secmem"
@@ -403,6 +404,38 @@ func auditDropped(e audit.Event, err error) {
 	log.Printf("coffer agent: audit event %q not recorded: %v", e.Kind, err)
 }
 
+// presenceCtx is ctx for a presence prompt: it carries the passphrase
+// verifier the terminal presence needs (soft.WithPassphraseVerifier; C-01,
+// P3). OS presences ignore it.
+func (s *Server) presenceCtx(ctx context.Context) context.Context {
+	return soft.WithPassphraseVerifier(ctx, s.verifyPresencePassphrase)
+}
+
+// verifyPresencePassphrase checks pass against the open vault for the
+// terminal presence. s.mu is taken only to read s.v; the check (KDF,
+// device backend) runs without it. Locked or closed meanwhile:
+// hw.ErrUnavailable. A wrong passphrase is vault.ErrWrongPassphrase;
+// lockout, denial and unavailability pass through; any other failure is
+// hw.ErrUnavailable (the prompt cannot be answered).
+func (s *Server) verifyPresencePassphrase(pass []byte) error {
+	s.mu.Lock()
+	v := s.v
+	s.mu.Unlock()
+	if v == nil {
+		return fmt.Errorf("%w: the vault is locked", hw.ErrUnavailable)
+	}
+	err := v.VerifyPassphrase(pass)
+	var le *hw.LockoutError
+	switch {
+	case err == nil, errors.Is(err, vault.ErrWrongPassphrase), errors.As(err, &le),
+		errors.Is(err, hw.ErrUnavailable), errors.Is(err, hw.ErrDenied):
+		return err
+	case errors.Is(err, vault.ErrClosed):
+		return fmt.Errorf("%w: the vault was locked", hw.ErrUnavailable)
+	}
+	return fmt.Errorf("%w: cannot check the passphrase: %v", hw.ErrUnavailable, err)
+}
+
 // presenceUnavailable reports why a presence prompt could not be shown (the
 // cause, e.g. no terminal, is not sent to clients; it goes to the agent's
 // stderr: its terminal, or agent.log).
@@ -557,7 +590,7 @@ func (s *Server) use(ctx context.Context, nameOrID string, r policy.Requester, k
 		u.Graceable = false
 		r.Exe = displayExe(r)
 	}
-	method, aerr := s.gate.Authorize(ctx, it, r, u) // may prompt: s.mu not held
+	method, aerr := s.gate.Authorize(s.presenceCtx(ctx), it, r, u) // may prompt: s.mu not held
 	if s.afterAuthorize != nil {
 		s.afterAuthorize()
 	}

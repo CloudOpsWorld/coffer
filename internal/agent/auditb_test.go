@@ -10,8 +10,10 @@ import (
 
 	"coffer/internal/audit"
 	"coffer/internal/hw"
+	"coffer/internal/hw/soft"
 	"coffer/internal/policy"
 	"coffer/internal/sshagent"
+	"coffer/internal/vault"
 )
 
 // recPresence approves and records every prompt.
@@ -187,5 +189,61 @@ func TestKeyOpsRequireCurrentPassphrase(t *testing.T) {
 	}
 	if _, err := c.Unlock(newPass); err != nil {
 		t.Fatalf("unlock with the new passphrase: %v", err)
+	}
+}
+
+// verifierPresence calls the passphrase verifier the agent puts on the
+// Confirm context (P3) with each of tries, recording the results, and
+// approves if the last one was accepted.
+type verifierPresence struct {
+	mu      sync.Mutex
+	tries   [][]byte
+	results []error
+	verify  func([]byte) error
+}
+
+func (p *verifierPresence) Confirm(ctx context.Context, _ hw.Prompt) error {
+	v := soft.PassphraseVerifier(ctx)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.verify = v
+	if v == nil {
+		return hw.ErrUnavailable
+	}
+	var err error
+	for _, t := range p.tries {
+		err = v(append([]byte(nil), t...))
+		p.results = append(p.results, err)
+	}
+	return err
+}
+
+// P3 / C-01: every presence prompt of the agent (uses and changes) carries
+// a verifier bound to the open vault: the right passphrase passes, a wrong
+// one is vault.ErrWrongPassphrase, and once locked it is ErrUnavailable.
+func TestPresenceGetsPassphraseVerifier(t *testing.T) {
+	p := &verifierPresence{tries: [][]byte{[]byte("wrong"), pass}}
+	e := newEnv(t, p, 0)
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := c.Get("github"); err != nil || string(s) != "hunter2" {
+		t.Fatalf("get: %q %v", s, err)
+	}
+	if err := c.Delete("github"); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
+	p.mu.Lock()
+	res, verify := p.results, p.verify
+	p.mu.Unlock()
+	if len(res) != 4 || !errors.Is(res[0], vault.ErrWrongPassphrase) || res[1] != nil || res[3] != nil {
+		t.Fatalf("verifier results %v", res)
+	}
+	if err := c.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	if err := verify(pass); !errors.Is(err, hw.ErrUnavailable) {
+		t.Fatalf("verifier while locked: %v", err)
 	}
 }

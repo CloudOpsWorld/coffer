@@ -3,7 +3,6 @@
 package soft
 
 import (
-	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -14,13 +13,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 
 	"golang.org/x/term"
 
 	"coffer/internal/crypto/sym"
 	"coffer/internal/hw"
+	"coffer/internal/secmem"
 	"coffer/internal/store"
 )
 
@@ -128,7 +127,11 @@ func (f *FakeHardware) Delete(handle []byte) error {
 type presence struct{ auto bool }
 
 // NewPresence returns a Presence. auto=true approves immediately (tests);
-// otherwise it asks y/N on the controlling terminal.
+// otherwise it is the terminal presence: it asks for the vault passphrase
+// on the agent's controlling terminal (see NewPassphrasePresence), checked
+// by the verifier the agent puts on the Confirm context
+// (WithPassphraseVerifier). Without a verifier it refuses with
+// ErrUnavailable: a bare y/N keystroke is never an approval (C-01).
 func NewPresence(auto bool) hw.Presence { return presence{auto: auto} }
 
 type denying struct{}
@@ -146,6 +149,58 @@ func (denying) Confirm(ctx context.Context, _ hw.Prompt) error {
 // NeedsTerminal: the interactive prompt asks on the agent's own terminal
 // (hw.TerminalPresence); the automatic one (tests) needs none.
 func (p presence) NeedsTerminal() bool { return !p.auto }
+
+func (p presence) Confirm(ctx context.Context, pr hw.Prompt) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if p.auto {
+		return nil
+	}
+	verify := PassphraseVerifier(ctx)
+	if verify == nil {
+		return fmt.Errorf("%w: the terminal prompt needs the vault passphrase check, which only the agent provides", hw.ErrUnavailable)
+	}
+	return NewPassphrasePresence(verify).Confirm(ctx, pr)
+}
+
+type verifierKey struct{}
+
+// WithPassphraseVerifier returns ctx carrying verify, which the terminal
+// presence (NewPresence(false)) uses to check the passphrase typed as the
+// approval. The agent binds it to its open vault (P3): this is how a
+// presence chosen before any vault was open gets the passphrase check.
+func WithPassphraseVerifier(ctx context.Context, verify func(pass []byte) error) context.Context {
+	return context.WithValue(ctx, verifierKey{}, verify)
+}
+
+// PassphraseVerifier returns the verifier on ctx, or nil.
+func PassphraseVerifier(ctx context.Context) func(pass []byte) error {
+	v, _ := ctx.Value(verifierKey{}).(func(pass []byte) error)
+	return v
+}
+
+// maxPassphraseAttempts bounds the attempts within one prompt.
+const maxPassphraseAttempts = 3
+
+type passphrasePresence struct{ verify func(pass []byte) error }
+
+// NewPassphrasePresence returns a terminal presence that approves only when
+// the vault passphrase is typed (echo off) on the controlling terminal and
+// verify accepts it (C-01, P3). At most maxPassphraseAttempts per prompt;
+// every input is wiped after the check. Empty input or end of input
+// denies; three wrong passphrases are ErrDenied ("wrong passphrase").
+//
+// verify returns nil for the right passphrase. An error matching
+// hw.ErrUnavailable, hw.ErrDenied or *hw.LockoutError ends the prompt with
+// that error (vault locked, backend refused, lockout); any other error
+// counts as a wrong passphrase.
+func NewPassphrasePresence(verify func(pass []byte) error) hw.Presence {
+	return passphrasePresence{verify: verify}
+}
+
+// NeedsTerminal: always (it reads the agent's own terminal).
+func (passphrasePresence) NeedsTerminal() bool { return true }
 
 // openTTY opens the controlling terminal (a variable for tests).
 var openTTY = func() (in, out *os.File, err error) {
@@ -165,53 +220,80 @@ var openTTY = func() (in, out *os.File, err error) {
 	return in, out, nil
 }
 
-func (p presence) Confirm(ctx context.Context, pr hw.Prompt) error {
+// isTerminal and readPassword are variables for tests. readPassword reads
+// one line with echo off; the caller wipes the result.
+var (
+	isTerminal   = func(f *os.File) bool { return term.IsTerminal(int(f.Fd())) }
+	readPassword = func(f *os.File) ([]byte, error) { return term.ReadPassword(int(f.Fd())) }
+)
+
+func (p passphrasePresence) Confirm(ctx context.Context, pr hw.Prompt) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if p.auto {
-		return nil
+	if p.verify == nil {
+		return fmt.Errorf("%w: no passphrase verifier", hw.ErrUnavailable)
 	}
 	in, out, err := openTTY()
 	if err != nil {
 		return fmt.Errorf("%w: no terminal to ask on: %v", hw.ErrUnavailable, err)
 	}
-	if !term.IsTerminal(int(in.Fd())) {
-		in.Close()
-		out.Close()
+	defer out.Close()
+	defer in.Close()
+	if !isTerminal(in) {
 		return fmt.Errorf("%w: %s is not a terminal", hw.ErrUnavailable, in.Name())
 	}
-	fmt.Fprintf(out, "coffer: allow %q for %q (%s)? [y/N] ", pr.Item, pr.Requester, pr.Reason)
-	ch := make(chan error, 1)
-	go func() { ch <- readAnswer(in) }()
+	fmt.Fprintf(out, "coffer: allow %q for %q (%s)?\n", pr.Item, pr.Requester, pr.Reason)
+	for i := 0; i < maxPassphraseAttempts; i++ {
+		fmt.Fprint(out, "Type the vault passphrase to approve (empty input denies): ")
+		pass, err := readTTYPassword(ctx, in)
+		fmt.Fprintln(out)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if errors.Is(err, io.EOF) {
+				return fmt.Errorf("%w: no answer (end of input)", hw.ErrDenied)
+			}
+			return fmt.Errorf("%w: reading the passphrase: %v", hw.ErrUnavailable, err)
+		}
+		if len(pass) == 0 {
+			return fmt.Errorf("%w: no passphrase given", hw.ErrDenied)
+		}
+		verr := p.verify(pass)
+		secmem.Wipe(pass)
+		var le *hw.LockoutError
+		switch {
+		case verr == nil:
+			return nil
+		case errors.Is(verr, hw.ErrUnavailable), errors.Is(verr, hw.ErrDenied), errors.As(verr, &le):
+			return verr
+		}
+		fmt.Fprintln(out, "coffer: wrong passphrase")
+	}
+	return fmt.Errorf("%w: wrong passphrase", hw.ErrDenied)
+}
+
+// readTTYPassword reads one passphrase from in, giving up when ctx ends
+// (in is closed to unblock the read; a late answer is wiped).
+func readTTYPassword(ctx context.Context, in *os.File) ([]byte, error) {
+	type res struct {
+		b   []byte
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		b, err := readPassword(in)
+		ch <- res{b, err}
+	}()
 	select {
 	case <-ctx.Done():
 		in.Close() // best effort to unblock the reader
-		out.Close()
-		return ctx.Err()
-	case err := <-ch:
-		in.Close()
-		out.Close()
-		return err
+		go func() { secmem.Wipe((<-ch).b) }()
+		return nil, ctx.Err()
+	case r := <-ch:
+		return r.b, r.err
 	}
-}
-
-// readAnswer reads one y/N answer: "y"/"yes" approves; anything else,
-// including end of input with nothing typed (Ctrl-D, terminal closed), is
-// ErrDenied. Only a read error is ErrUnavailable.
-func readAnswer(in io.Reader) error {
-	line, err := bufio.NewReader(in).ReadString('\n')
-	if err != nil && line == "" {
-		if errors.Is(err, io.EOF) {
-			return fmt.Errorf("%w: no answer (end of input)", hw.ErrDenied)
-		}
-		return fmt.Errorf("%w: reading the answer: %v", hw.ErrUnavailable, err)
-	}
-	a := strings.ToLower(strings.TrimSpace(line))
-	if a == "y" || a == "yes" {
-		return nil
-	}
-	return hw.ErrDenied
 }
 
 // ---- Counter ----
