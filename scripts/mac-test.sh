@@ -58,11 +58,13 @@ step_tee() {
 	shift 2
 	printf '==> %s\n' "$name"
 	echo 1 >"$rcfile"
+	# A tee failure (e.g. a full disk) must not end the script under set -e
+	# before the summary: the step's own status is in rcfile.
 	{
 		rc=0
 		"$@" 2>&1 || rc=$?
 		echo "$rc" >"$rcfile"
-	} | tee "$log"
+	} | tee "$log" || printf '    (tee failed; the log may be incomplete)\n'
 	if [ "$(cat "$rcfile")" = "0" ]; then
 		record "$name" "PASS"
 	else
@@ -84,7 +86,8 @@ if ! command -v go >/dev/null 2>&1; then
 	echo "go is not on PATH; install Go 1.25 or newer." >&2
 	exit 2
 fi
-GO_VER=$(go env GOVERSION)
+# Under set -e a failing `go env` would end the script before the summary.
+GO_VER=$(go env GOVERSION 2>/dev/null) || GO_VER="unknown (go env failed)"
 case "$GO_VER" in
 go1.2[5-9]* | go1.[3-9][0-9]* | go[2-9]*) record "Go version ($GO_VER)" "PASS" ;;
 *) record "Go version ($GO_VER, need >= 1.25)" "FAIL" ;;
@@ -94,7 +97,8 @@ esac
 step "gofmt -l (clean)" gofmt.log sh -c 'out=$(gofmt -l internal/hw/machw cmd internal); echo "$out"; [ -z "$out" ]'
 step "CGO_ENABLED=0 go build ./..." build-nocgo.log env CGO_ENABLED=0 go build ./...
 # Without cgo only the pure-Go point.go remains (no backend registered).
-step "CGO_ENABLED=0: machw cgo excluded" nocgo-list.log sh -c 'out=$(CGO_ENABLED=0 go list -f "{{.GoFiles}}{{.CgoFiles}}" ./internal/hw/machw); echo "$out"; [ "$out" = "[point.go][]" ]'
+# A go list error fails the step even when the file lists still print.
+step "CGO_ENABLED=0: machw cgo excluded" nocgo-list.log sh -c 'out=$(CGO_ENABLED=0 go list -f "{{.GoFiles}}{{.CgoFiles}}" ./internal/hw/machw) || { echo "$out"; exit 1; }; echo "$out"; [ "$out" = "[point.go][]" ]'
 
 # 2. cgo build and vet.
 step "CGO_ENABLED=1 go vet ./..." vet.log env CGO_ENABLED=1 go vet ./...

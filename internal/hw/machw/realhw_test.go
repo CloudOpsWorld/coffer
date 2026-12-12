@@ -197,6 +197,29 @@ func TestRealKeychainCounter(t *testing.T) {
 
 // TestRealLockEvents (manual, COFFER_MANUAL_LOCK=1): lock the screen
 // (Ctrl-Cmd-Q) within 60 s, then unlock.
+// TestWatchStartClose registers and unregisters the sources (IOKit power,
+// the observers); nothing prompts. It runs only here (realhw, with the
+// user at the Mac): registering the AppKit observers from a test
+// goroutine is off the main thread, which AppKit does not support, so it
+// must never run in a plain `go test` (final-review Mac item).
+func TestWatchStartClose(t *testing.T) {
+	needRealHW(t)
+	w, err := WatchLockEvents()
+	if err != nil {
+		t.Fatalf("WatchLockEvents: %v", err)
+	}
+	done := make(chan struct{})
+	go func() { w.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close hung")
+	}
+	for range w.C() { // closed after Close
+	}
+	w.Close() // idempotent
+}
+
 func TestRealLockEvents(t *testing.T) {
 	needRealHW(t)
 	if os.Getenv("COFFER_MANUAL_LOCK") != "1" {

@@ -17,7 +17,6 @@ import (
 	"errors"
 	"strings"
 	"testing"
-	"time"
 	"unicode/utf16"
 
 	"coffer/internal/hw"
@@ -265,23 +264,4 @@ func TestDecodeEvent(t *testing.T) {
 	if decodeEvent('L') != EventScreenLock || decodeEvent('S') != EventSleep || decodeEvent('x') != "" {
 		t.Fatal("decodeEvent mapping")
 	}
-}
-
-// TestWatchStartClose registers and unregisters the sources (IOKit power,
-// the observers); nothing prompts.
-func TestWatchStartClose(t *testing.T) {
-	w, err := WatchLockEvents()
-	if err != nil {
-		t.Fatalf("WatchLockEvents: %v", err)
-	}
-	done := make(chan struct{})
-	go func() { w.Close(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("Close hung")
-	}
-	for range w.C() { // closed after Close
-	}
-	w.Close() // idempotent
 }
