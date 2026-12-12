@@ -85,7 +85,7 @@ The user asked for the strongest option; **B** was picked by the designer on tha
   - **No TPM present:** the device slot falls back to passphrase only. This is flagged at enrollment and recorded in the audit log as a weaker configuration.
 - **Recovery slot:** VDK encapsulated to the **Recovery Public Key** with a hybrid KEM (ML-KEM-768 from `crypto/mlkem` + X25519 from `crypto/ecdh`), combined via HKDF over both shared secrets, both ciphertexts and both public keys (X-Wing-style). If the pinned Go version ships `crypto/hpke` with an ML-KEM-768+X25519 suite, use that instead of hand-combining.
 - **Recovery Key:** 32 random bytes shown once at vault creation, as grouped base32 with a checksum, for printing or storing offline (safe or sealed envelope). The ML-KEM seed and the X25519 private key are derived from it with HKDF. Only its public half is stored in the vault.
-- **Passphrase change:** rewrap the device slot only. **Recovery key rotation:** generate a new one and rewrap the recovery slot. **VDK rotation:** re-encrypt all items (`coffer rekey`).
+- **Passphrase change:** rewrap the device slot only. **Recovery key rotation:** generate a new one and rekey (a new VDK and audit-log key, every item re-sealed, the device and recovery slots wrapped anew), so the old key, even with an older backup or transfer file, reads nothing written afterwards (audit finding A-01). **VDK rotation:** re-encrypt all items (`coffer rekey`).
 
 ### Answer to "how do we back up or move a hardware-bound vault?"
 

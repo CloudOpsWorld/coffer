@@ -493,9 +493,18 @@ func (s *Server) keyOp(v *vault.Vault, r *policy.Requester, q *Request, pc *vaul
 			s.discardLocked(q.Op, r)
 			return fail(err)
 		}
-		// The new key is in effect on disk now: return it even if the
-		// audit record fails (withholding it would lose the key).
-		resp := s.doneAfterSave(event(audit.KindRotateRecovery, r))
+		// RotateRecovery also rekeyed (A-01): hand the audit log over to
+		// the new log key exactly as rekey does. The new key is in effect
+		// on disk now: return it even if this or the audit record fails
+		// (withholding it would lose the key; Seal completes a missing
+		// hand-off at the next unlock).
+		var resp Response
+		if err := s.rotateLogKey(v); err != nil {
+			s.discardLocked(q.Op, r)
+			resp = okData(map[string]string{"audit_error": err.Error()})
+		} else {
+			resp = s.doneAfterSave(event(audit.KindRotateRecovery, r))
+		}
 		resp.Secret = []byte(rk.String())
 		return resp
 
@@ -509,17 +518,7 @@ func (s *Server) keyOp(v *vault.Vault, r *policy.Requester, q *Request, pc *vaul
 			s.discardLocked(q.Op, r)
 			return fail(err)
 		}
-		oldK, newK := v.PrevLogKey(), v.LogKey()
-		seq, mac, err := s.log.RotateKey(oldK, newK)
-		secmem.Wipe(oldK)
-		secmem.Wipe(newK)
-		if err == nil {
-			err = v.SetLogHead(seq, mac)
-		}
-		if err == nil {
-			err = v.Save()
-		}
-		if err != nil {
+		if err := s.rotateLogKey(v); err != nil {
 			// Disk holds a recoverable state (Seal completes the rotation
 			// at next unlock); in memory we must not append under the new
 			// key before the hand-off entry is anchored.
@@ -529,6 +528,25 @@ func (s *Server) keyOp(v *vault.Vault, r *policy.Requester, q *Request, pc *vaul
 		return s.doneAfterSave(event(audit.KindRekey, r))
 	}
 	return fail(ErrBadRequest)
+}
+
+// rotateLogKey hands the audit log over to the log key a Rekey or
+// RotateRecovery installed, once the vault holding it is saved:
+// RotateKey(old, new) -> SetLogHead -> Save, with no Append in between. On
+// error the caller discards the vault (no append under the new key before
+// the hand-off entry is anchored).
+func (s *Server) rotateLogKey(v *vault.Vault) error {
+	oldK, newK := v.PrevLogKey(), v.LogKey()
+	seq, mac, err := s.log.RotateKey(oldK, newK)
+	secmem.Wipe(oldK)
+	secmem.Wipe(newK)
+	if err == nil {
+		err = v.SetLogHead(seq, mac)
+	}
+	if err == nil {
+		err = v.Save()
+	}
+	return err
 }
 
 // upgrades reports what `coffer device upgrade` would move (v's own lock

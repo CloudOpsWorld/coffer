@@ -417,6 +417,16 @@ func TestKeyManagementOps(t *testing.T) {
 			t.Fatalf("missing %s event", k)
 		}
 	}
+	// rotate-recovery rekeys too (A-01): a second log-key hand-off.
+	n := 0
+	for _, ev := range evs {
+		if ev.Kind == audit.KindLogKeyRotated {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Fatalf("%d log-key-rotated entries, want 2 (rekey, rotate-recovery)", n)
+	}
 }
 
 func TestBackupAndBadEnrollCode(t *testing.T) {

@@ -300,34 +300,59 @@ func Create(path string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, *r
 	return v, rk, nil
 }
 
-// installRecovery generates a recovery key, (re)places the recovery slot,
-// recovery_pub, backup_sign_pub and the sealed backup-signing key. Caller
-// holds the lock (or owns v exclusively).
-func (v *Vault) installRecovery() (*recovery.Key, error) {
+// recoveryParts is a fresh recovery key with everything the vault keeps of
+// it: the recovery slot wrapping vdk, recovery_pub, backup_sign_pub and the
+// backup-signing private key sealed under vdk.
+type recoveryParts struct {
+	rk         *recovery.Key
+	slot       slot
+	pub        []byte
+	signPub    []byte
+	signSealed []byte
+}
+
+// newRecovery generates a recovery key for the vault vaultID whose VDK is
+// vdk. On error nothing needs wiping.
+func newRecovery(vaultID, vdk []byte) (*recoveryParts, error) {
 	rk, err := recovery.Generate()
 	if err != nil {
 		return nil, err
 	}
-	kem := rk.KEM()
-	pub := kem.Public()
-	rs, err := newKEMSlot(slotRecovery, v.hdr.VaultID, pub, v.vdk, nil)
+	pub := rk.KEM().Public()
+	rs, err := newKEMSlot(slotRecovery, vaultID, pub, vdk, nil)
 	if err != nil {
 		rk.Wipe()
 		return nil, err
 	}
 	sk := rk.SigningKey()
 	defer secmem.Wipe(sk)
-	sealed, err := sealUnder(v.vdk, infoBackupSign, sk, v.hdr.VaultID)
+	sealed, err := sealUnder(vdk, infoBackupSign, sk, vaultID)
 	if err != nil {
 		rk.Wipe()
 		return nil, err
 	}
+	return &recoveryParts{
+		rk: rk, slot: rs, pub: pub, signSealed: sealed,
+		signPub: slices.Clone([]byte(sk.Public().(ed25519.PublicKey))),
+	}, nil
+}
+
+// installRecovery generates a recovery key, (re)places the recovery slot,
+// recovery_pub, backup_sign_pub and the sealed backup-signing key under the
+// current VDK. Only Create uses it (a new vault: nothing was ever wrapped
+// to an earlier key); RotateRecovery also rekeys. Caller holds the lock
+// (or owns v exclusively).
+func (v *Vault) installRecovery() (*recovery.Key, error) {
+	rp, err := newRecovery(v.hdr.VaultID, v.vdk)
+	if err != nil {
+		return nil, err
+	}
 	slots := slices.DeleteFunc(slices.Clone(v.hdr.Slots), func(s slot) bool { return s.Type == slotRecovery })
-	v.hdr.Slots = append(slots, rs)
-	v.hdr.RecoveryPub = pub
-	v.hdr.BackupSignPub = slices.Clone([]byte(sk.Public().(ed25519.PublicKey)))
-	v.backupSignSealed = sealed
-	return rk, nil
+	v.hdr.Slots = append(slots, rp.slot)
+	v.hdr.RecoveryPub = rp.pub
+	v.hdr.BackupSignPub = rp.signPub
+	v.backupSignSealed = rp.signSealed
+	return rp.rk, nil
 }
 
 func readVault(path string) (*header, []byte, []byte, error) {
@@ -1512,20 +1537,28 @@ func (v *Vault) EnrollDevice(pass []byte, be hw.Backend) error {
 }
 
 // RotateRecovery replaces the recovery key (and with it the backup-signing
-// key). The old recovery key stops working once the vault is saved. The
-// caller must show the new key to the user only after Save succeeds: until
-// then the file on disk still needs the old key.
+// key) and rekeys the vault like Rekey: a new VDK and a new audit-log key
+// (the previous one stays available from PrevLogKey until Close), every
+// item secret re-sealed, and the device and recovery slots wrapped anew
+// (transfer slots are dropped). So the old recovery key, even together with
+// a backup or transfer file made before the rotation (which hold the old
+// VDK), opens nothing written after it; it still opens those older files.
+// It is a structural change (a rollback-counter checkpoint at the next
+// Save). Like Rekey it fails, changing nothing, if the device KEK is
+// unknown (the vault was opened with a recovery or transfer key): enroll a
+// device first.
+//
+// The caller must show the new key to the user only after Save succeeds:
+// until then the file on disk still needs the old key. The caller rotates
+// the audit log exactly as for Rekey (Save, then audit.Log.RotateKey with
+// PrevLogKey and LogKey, SetLogHead, Save).
 func (v *Vault) RotateRecovery() (*recovery.Key, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.closed {
 		return nil, ErrClosed
 	}
-	rk, err := v.installRecovery()
-	if err == nil {
-		v.dirty, v.structural = true, true
-	}
-	return rk, err
+	return v.rekeyLocked(true)
 }
 
 // Rekey generates a new VDK and a new audit-log key (the previous log key
@@ -1540,19 +1573,27 @@ func (v *Vault) Rekey() error {
 	if v.closed {
 		return ErrClosed
 	}
+	_, err := v.rekeyLocked(false)
+	return err
+}
+
+// rekeyLocked is Rekey, with a new recovery key (returned) if rotateRecovery.
+// Everything is built aside first: on error v is unchanged. Caller holds
+// the lock.
+func (v *Vault) rekeyLocked(rotateRecovery bool) (rk *recovery.Key, err error) {
 	ds := v.hdr.deviceSlot()
 	if ds != nil && !v.hasKEK {
-		return errors.New("vault: device key unknown (opened with recovery key); enroll a device before rekeying")
+		return nil, errors.New("vault: device key unknown (opened with recovery key); enroll a device before rekeying")
 	}
 	nv := make([]byte, 32)
 	defer secmem.Wipe(nv)
 	if _, err := rand.Read(nv); err != nil {
-		return err
+		return nil, err
 	}
 	nl := make([]byte, 32)
 	defer secmem.Wipe(nl)
 	if _, err := rand.Read(nl); err != nil {
-		return err
+		return nil, err
 	}
 	id := v.hdr.VaultID
 	items := make([]itemJSON, len(v.items))
@@ -1560,34 +1601,49 @@ func (v *Vault) Rekey() error {
 		items[i] = v.items[i]
 		s, err := openItem(v.vdk, id, &v.items[i])
 		if err != nil {
-			return err
+			return nil, err
 		}
 		err = sealItem(nv, id, &items[i], s)
 		secmem.Wipe(s)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
-	sk, err := openUnder(v.vdk, infoBackupSign, v.backupSignSealed, id)
-	if err != nil {
-		return formatErr("backup signing key")
-	}
-	bss, err := sealUnder(nv, infoBackupSign, sk, id)
-	secmem.Wipe(sk)
-	if err != nil {
-		return err
+	var rp *recoveryParts
+	if rotateRecovery {
+		if rp, err = newRecovery(id, nv); err != nil {
+			return nil, err
+		}
+		defer func() {
+			if err != nil {
+				rp.rk.Wipe()
+			}
+		}()
+	} else {
+		sk, err := openUnder(v.vdk, infoBackupSign, v.backupSignSealed, id)
+		if err != nil {
+			return nil, formatErr("backup signing key")
+		}
+		bss, err := sealUnder(nv, infoBackupSign, sk, id)
+		secmem.Wipe(sk)
+		if err != nil {
+			return nil, err
+		}
+		rp = &recoveryParts{pub: v.hdr.RecoveryPub, signPub: v.hdr.BackupSignPub, signSealed: bss}
 	}
 	var slots []slot
 	for i := range v.hdr.Slots {
 		s := v.hdr.Slots[i]
 		switch s.Type {
 		case slotDevice:
-			if err := s.sealDevice(id, v.kek, nv); err != nil {
-				return err
+			if err = s.sealDevice(id, v.kek, nv); err != nil {
+				return nil, err
 			}
 		case slotRecovery:
-			if s, err = newKEMSlot(slotRecovery, id, v.hdr.RecoveryPub, nv, nil); err != nil {
-				return err
+			if rotateRecovery {
+				s = rp.slot
+			} else if s, err = newKEMSlot(slotRecovery, id, v.hdr.RecoveryPub, nv, nil); err != nil {
+				return nil, err
 			}
 		default:
 			continue // transfer slots cannot be rewrapped
@@ -1595,15 +1651,16 @@ func (v *Vault) Rekey() error {
 		slots = append(slots, s)
 	}
 	v.items = items
-	v.backupSignSealed = bss
+	v.backupSignSealed = rp.signSealed
 	v.hdr.Slots = slots
+	v.hdr.RecoveryPub, v.hdr.BackupSignPub = rp.pub, rp.signPub
 	copy(v.vdk, nv)
 	copy(v.prevLogKey, v.logKey)
 	v.hasPrevLog = true
 	v.oldLogKeys = append(v.oldLogKeys, v.logKey...)
 	copy(v.logKey, nl)
 	v.dirty, v.structural = true, true
-	return nil
+	return rp.rk, nil
 }
 
 // PrevLogKey returns a copy of the audit-log key that was in effect before

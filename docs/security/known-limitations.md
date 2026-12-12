@@ -57,6 +57,7 @@ numbers (code comments cite them); Plan 2 items start at §14.
 | 22 | Smaller gaps in messages and audit | new in Plan 2 |
 | 23 | Linux "hardware" means any TPM, including a virtual one | new in Plan 2 |
 | 24 | Interrupted counter move | new in Plan 2 |
+| 25 | Recovery-key rotation and older backups | new in Plan 2 (behaviour to know) |
 
 ## 1. Presence prompts need an open terminal
 
@@ -785,3 +786,27 @@ and its counter untouched.
   leaves a soft-guarded file without a record. Because the new counter
   exists, that file is refused as an older copy, as in §21. `coffer restore
   --force` recovers.
+
+## 25. Recovery-key rotation and older backups
+
+**Status: behaviour to know** (audit finding A-01).
+
+**What rotation does.** `coffer rotate-recovery` makes a new recovery key
+and also rekeys the vault, as `coffer rekey` does: a new vault data key
+(VDK) and a new audit-log key, every item secret re-sealed, the device and
+recovery slots wrapped anew, pending transfer slots dropped, and a
+rollback-counter checkpoint. The audit log is handed over to the new log
+key as for `rekey` (a `log-key-rotated` entry under the old key).
+
+**Why.** A backup (and a transfer file) is the vault body sealed under the
+VDK, with the VDK wrapped to the recovery key's public key and the file
+signed with a key derived from the recovery key. Before this fix, rotation
+only re-wrapped the same VDK: the old recovery key plus any older backup
+gave the VDK, and with it every later vault file and backup.
+
+**Residual risk.** Rotation cannot reach files that already exist.
+Backups made before this rotation still open with the old recovery key
+only, and expose the secrets as they were at that time, so destroy them or
+guard them like the old key; the new key cannot restore them, and nothing
+saved from now on can be read with the old key.
+
