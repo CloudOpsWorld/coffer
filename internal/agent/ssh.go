@@ -65,19 +65,22 @@ func (s *Server) listenSSH() (net.Listener, error) {
 }
 
 // sshOwnerWarning returns a warning if the existing SSH endpoint name is
-// held by another user's process (B-15: on Windows, the well-known pipe is
-// not checked by ssh.exe, which then sends every SSH request there), or
-// if its owner cannot be read; "" if it is the user's own or the OpenSSH
-// service's.
+// held by another identity (B-15: on Windows, the well-known pipe is not
+// checked by ssh.exe, which then sends every SSH request there), is owned
+// by Administrators, or its owner cannot be read; "" if it is the user's
+// own, LocalSystem's or the OpenSSH ssh-agent service's.
 func sshOwnerWarning(name string) string {
-	owner, foreign, err := ipc.EndpointOwner(name)
+	owner, class, err := ipc.EndpointOwner(name)
 	switch {
 	case err != nil:
-		return fmt.Sprintf("the owner of SSH agent pipe %s could not be checked (%v); if it is not the OpenSSH "+
-			"Authentication Agent service, ssh sends your SSH requests to whoever holds it", name, err)
-	case foreign:
-		return fmt.Sprintf("SECURITY WARNING: SSH agent pipe %s is held by a process of ANOTHER user (owner %s), "+
-			"not by you or the OpenSSH service; ssh sends your SSH requests to that process: find and stop it "+
+		return fmt.Sprintf("SECURITY WARNING: the owner of SSH agent pipe %s could not be checked (%v); if it is "+
+			"not the OpenSSH Authentication Agent service, ssh sends your SSH requests to whoever holds it", name, err)
+	case class == ipc.OwnerAdministrators:
+		return fmt.Sprintf("SECURITY WARNING: SSH agent pipe %s is owned by Administrators (%s): likely the Windows "+
+			"OpenSSH agent service, but any elevated process gets this owner; check which process holds it", name, owner)
+	case class == ipc.OwnerForeign:
+		return fmt.Sprintf("SECURITY WARNING: SSH agent pipe %s is held by ANOTHER identity (owner %s), not by you "+
+			"or the OpenSSH agent service; ssh sends your SSH requests to that process: find and stop it "+
 			"before using ssh", name, owner)
 	}
 	return ""

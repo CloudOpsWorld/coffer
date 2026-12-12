@@ -22,3 +22,18 @@ var ErrForeignUser = errors.New("ipc: peer runs as a different user")
 // ErrPeerUnknown is returned by Peer when the connection type does not
 // support peer identification.
 var ErrPeerUnknown = errors.New("ipc: cannot identify peer of this connection")
+
+// OwnerClass classifies the owner of an existing endpoint (EndpointOwner;
+// meaningful on Windows only).
+type OwnerClass int
+
+const (
+	// OwnerExpected: the current user, LocalSystem, or the OpenSSH
+	// ssh-agent service SID.
+	OwnerExpected OwnerClass = iota
+	// OwnerAdministrators: the Administrators group, as for objects the
+	// OpenSSH agent service creates but also for any elevated process.
+	OwnerAdministrators
+	// OwnerForeign: any other identity, including other services.
+	OwnerForeign
+)

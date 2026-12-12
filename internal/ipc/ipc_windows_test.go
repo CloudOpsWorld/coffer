@@ -1,12 +1,16 @@
 package ipc
 
 import (
+	"crypto/sha1"
+	"encoding/binary"
 	"io"
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -162,8 +166,10 @@ func TestClientGoneBeforeAcceptIsDropped(t *testing.T) {
 	}
 }
 
-// B-15: the owner of an existing pipe is reported, and classified as
-// foreign unless it is the current user, LocalSystem or Administrators.
+// B-15: the owner of an existing pipe is reported and classified: only
+// the current user, LocalSystem and the OpenSSH agent service SID are
+// expected; Administrators is its own (warned) class; everything else,
+// other services included, is foreign.
 func TestEndpointOwner(t *testing.T) {
 	name := "coffer-owner-test-" + strconv.Itoa(os.Getpid())
 	l, err := Listen(name)
@@ -172,19 +178,42 @@ func TestEndpointOwner(t *testing.T) {
 	}
 	defer l.Close()
 	me, _ := currentUserSID()
-	owner, foreign, err := EndpointOwner(name)
-	if err != nil || foreign || owner != me.String() {
-		t.Fatalf("own pipe: %q %v %v", owner, foreign, err)
+	owner, class, err := EndpointOwner(name)
+	if err != nil || class != OwnerExpected || owner != me.String() {
+		t.Fatalf("own pipe: %q %v %v", owner, class, err)
 	}
-	for sid, want := range map[string]bool{
-		me.String():           false,
-		"S-1-5-18":            false, // LocalSystem (the OpenSSH service)
-		"S-1-5-32-544":        false, // Administrators (a service's default owner)
-		"S-1-5-21-1-2-3-1001": true,
-		"S-1-5-21-9-9-9-500":  true,
+	for sid, want := range map[string]OwnerClass{
+		me.String():           OwnerExpected,
+		"S-1-5-18":            OwnerExpected, // LocalSystem
+		sidSSHAgentService:    OwnerExpected, // the ssh-agent service
+		"S-1-5-32-544":        OwnerAdministrators,
+		"S-1-5-19":            OwnerForeign, // LocalService
+		"S-1-5-20":            OwnerForeign, // NetworkService
+		"S-1-5-80-1-2-3-4-5":  OwnerForeign, // another service
+		"S-1-5-21-1-2-3-1001": OwnerForeign,
+		"S-1-5-21-9-9-9-500":  OwnerForeign,
 	} {
-		if got := foreignOwner(sid, me.String()); got != want {
-			t.Errorf("foreignOwner(%s) = %v, want %v", sid, got, want)
+		if got := classifyOwner(sid, me.String()); got != want {
+			t.Errorf("classifyOwner(%s) = %v, want %v", sid, got, want)
 		}
+	}
+}
+
+// The pinned ssh-agent service SID is the service-SID algorithm's value
+// for "ssh-agent": SHA-1 of the UTF-16LE upper-case name, as five
+// little-endian sub-authorities.
+func TestSSHAgentServiceSID(t *testing.T) {
+	u := utf16.Encode([]rune(strings.ToUpper("ssh-agent")))
+	b := make([]byte, 2*len(u))
+	for i, c := range u {
+		binary.LittleEndian.PutUint16(b[2*i:], c)
+	}
+	h := sha1.Sum(b)
+	got := "S-1-5-80"
+	for i := 0; i < 5; i++ {
+		got += "-" + strconv.FormatUint(uint64(binary.LittleEndian.Uint32(h[4*i:])), 10)
+	}
+	if got != sidSSHAgentService {
+		t.Fatalf("service SID %s, pinned %s", got, sidSSHAgentService)
 	}
 }

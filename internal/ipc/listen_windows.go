@@ -422,40 +422,48 @@ func (c *pipeConn) SetDeadline(time.Time) error      { return errNoDeadline }
 func (c *pipeConn) SetReadDeadline(time.Time) error  { return errNoDeadline }
 func (c *pipeConn) SetWriteDeadline(time.Time) error { return errNoDeadline }
 
-// foreignOwner: owners of the well-known SSH agent pipe that are not
-// foreign are the current user and service identities: the OpenSSH
-// Authentication Agent service runs as LocalSystem, whose objects are
-// owned by LocalSystem or (its default owner) Administrators; LocalService,
-// NetworkService and per-service SIDs (S-1-5-80-...) are accepted too.
-// Residual: an elevated process of another administrator also gets the
-// Administrators owner and is not reported.
-func foreignOwner(owner, me string) bool {
-	switch {
-	case owner == me, owner == "S-1-5-18", owner == "S-1-5-19", owner == "S-1-5-20", owner == "S-1-5-32-544",
-		strings.HasPrefix(owner, "S-1-5-80-"):
-		return false
+// sidSSHAgentService is the service SID of the Windows OpenSSH
+// Authentication Agent service: S-1-5-80- followed by the SHA-1 of the
+// upper-case service name "SSH-AGENT" (UTF-16LE) as five little-endian
+// 32-bit sub-authorities (as `sc showsid ssh-agent` prints it).
+const sidSSHAgentService = "S-1-5-80-2277354432-2697620045-1656008878-1855416240-261295475"
+
+const (
+	sidLocalSystem    = "S-1-5-18"
+	sidAdministrators = "S-1-5-32-544"
+)
+
+// classifyOwner: only the current user, LocalSystem and the OpenSSH agent
+// service SID are expected owners of the SSH agent pipe. Administrators
+// (the default owner of objects a LocalSystem service creates, but also of
+// any elevated process) is reported, never silently accepted; any other
+// owner, including other services, is foreign.
+func classifyOwner(owner, me string) OwnerClass {
+	switch owner {
+	case me, sidLocalSystem, sidSSHAgentService:
+		return OwnerExpected
+	case sidAdministrators:
+		return OwnerAdministrators
 	}
-	return true
+	return OwnerForeign
 }
 
-// EndpointOwner reports the owner SID of the existing pipe name and
-// whether it is foreign: neither the current user nor LocalSystem or
-// Administrators (B-15). A foreign owner means another user's process
-// holds the pipe, and clients that do not check the owner (ssh.exe) send
-// their requests to it. Opening the pipe's security information may count
-// as a client connection on the server side.
-func EndpointOwner(name string) (owner string, foreign bool, err error) {
+// EndpointOwner reports the owner SID of the existing pipe name and its
+// class (B-15). A foreign owner means another identity's process holds
+// the pipe, and clients that do not check the owner (ssh.exe) send their
+// requests to it.
+func EndpointOwner(name string) (owner string, class OwnerClass, err error) {
 	sd, err := windows.GetNamedSecurityInfo(pipePath(name), windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
 	if err != nil {
-		return "", false, fmt.Errorf("ipc: pipe owner: %w", err)
+		return "", OwnerForeign, fmt.Errorf("ipc: pipe owner: %w", err)
 	}
 	o, _, err := sd.Owner()
 	if err != nil || o == nil {
-		return "", false, errors.New("ipc: pipe has no owner")
+		return "", OwnerForeign, errors.New("ipc: pipe has no owner")
 	}
 	me, err := currentUserSID()
 	if err != nil {
-		return "", false, err
+		return "", OwnerForeign, err
 	}
-	return o.String(), foreignOwner(o.String(), me.String()), nil
+	return o.String(), classifyOwner(o.String(), me.String()), nil
 }
