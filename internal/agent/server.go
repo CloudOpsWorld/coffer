@@ -111,9 +111,8 @@ type Server struct {
 	conns  map[net.Conn]bool // value: SSH agent connection
 	sshN   int               // SSH agent connections in conns
 
-	refusals     map[refusalKey]*refusal // rate limiter for unkeyed refusal events (s.mu)
-	refusalStart time.Time               // start of the global refusal window (s.mu)
-	refusalN     int                     // refusals written in that window (s.mu)
+	refusals     refusalState     // rate limiter for unkeyed refusal events (s.mu)
+	refusalClock func() time.Time // tests; nil: wall clock
 
 	stop        context.CancelFunc // ends Serve (shutdown op); set before the first Accept
 	sshEndpoint string             // address of the SSH agent listener; "" when SSH is off
@@ -225,6 +224,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	wg.Wait()
 	s.idle.Stop()
 	s.mu.Lock()
+	s.flushRefusals()
 	s.lockLocked("shutdown", nil)
 	if s.log != nil {
 		s.log.Close()
@@ -468,6 +468,7 @@ func (s *Server) lockLocked(reason string, r *policy.Requester) {
 	if s.v == nil {
 		return
 	}
+	s.flushRefusals()
 	e := event(audit.KindLock, r)
 	e.Method = reason
 	s.auditBestEffort(e)

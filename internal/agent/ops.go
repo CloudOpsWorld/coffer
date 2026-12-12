@@ -154,6 +154,7 @@ func (s *Server) opStatus() Response {
 func (s *Server) opShutdown(r policy.Requester) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.flushRefusals()
 	if s.v != nil {
 		s.lockLocked("shutdown", &r)
 	} else if _, err := os.Stat(s.Vault); err == nil {

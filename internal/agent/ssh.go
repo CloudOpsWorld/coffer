@@ -10,6 +10,8 @@ import (
 	"log"
 	"net"
 	"runtime"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -261,32 +263,64 @@ func (s *Server) UseSSHKey(ctx context.Context, id, fingerprint string, r policy
 }
 
 // Rate limit for refusals that involve no item use (SSH: locked, unknown
-// key, SHA-1, bad session-bind; control requests while locked): such
+// key, SHA-1, bad session-bind; control requests while locked). Such
 // events are written unkeyed (no vault Save, so a same-user process cannot
-// force vault rewrites), at most one per (executable, reason) per
-// refusalWindow, and at most refusalGlobalMax of all of them per window;
-// the next one written for a bucket carries the number suppressed
-// meanwhile. The requester-chosen item name and key fingerprint are not
-// part of the key (B-05: varying them would multiply the entries); the
-// entry written records the first one.
+// force vault rewrites) and are bounded (B-05):
+//   - at most one entry per bucket (executable, reason) per refusalWindow;
+//     the requester-chosen item name or key fingerprint is not part of the
+//     bucket (varying it would multiply the entries), only counted;
+//   - at most refusalExeMax entries per executable, then refusalGlobalMax
+//     in all, per window, so one noisy requester cannot use up the budget
+//     of the others.
+//
+// Nothing goes unrecorded in aggregate: the first time a cap is hit in a
+// window one "refusals-suppressed" entry says so (keyed while unlocked),
+// and every bucket's suppressed count (with the number of distinct items
+// or keys refused) is written as an entry at the end of the window, on
+// lock and on shutdown (flushRefusals).
 const (
 	refusalWindow    = time.Minute
-	refusalMax       = 1024
+	refusalMax       = 1024 // buckets kept
+	refusalExeMax    = 10
 	refusalGlobalMax = 60
+	refusalDistinct  = 256 // distinct subjects counted per bucket
 )
 
-type refusalKey struct{ exe, fp, reason string }
+// decisionSuppressed is the Decision of the entries recording suppressed
+// refusals.
+const decisionSuppressed = "refusals-suppressed"
+
+type refusalKey struct{ exe, reason string }
 
 type refusal struct {
 	until      time.Time
 	suppressed int
+	subjects   map[string]struct{} // distinct items/fingerprints suppressed (at most refusalDistinct)
+	more       bool                // more distinct subjects than counted
+}
+
+// refusalState is the limiter's state (s.mu).
+type refusalState struct {
+	buckets map[refusalKey]*refusal
+	start   time.Time      // start of the current window
+	n       int            // entries written in the window
+	perExe  map[string]int // entries written per executable in the window
+	noticed bool           // the cap notice was written in the window
+	timer   *time.Timer    // flushes at the end of a window with suppressions
+}
+
+func (s *Server) refusalNow() time.Time {
+	if s.refusalClock != nil {
+		return s.refusalClock()
+	}
+	return time.Now().Round(0)
 }
 
 // SSHRefused records a refused SSH sign request (see refusalWindow).
 func (s *Server) SSHRefused(r policy.Requester, fingerprint, reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	write, suppressed := s.limitRefusal(refusalKey{r.Exe, "", reason})
+	write, suppressed := s.limitRefusal(refusalKey{displayExe(r), reason}, fingerprint)
 	if !write {
 		return
 	}
@@ -295,67 +329,135 @@ func (s *Server) SSHRefused(r policy.Requester, fingerprint, reason string) {
 	if suppressed > 0 {
 		e.Method = fmt.Sprintf("%s (+%d similar suppressed)", audit.KindSSHSign, suppressed)
 	}
+	s.appendRefusal(e)
+}
+
+// appendRefusal writes a refusal entry unkeyed (the next keyed entry
+// covers it); s.mu held.
+func (s *Server) appendRefusal(e audit.Event) {
 	if s.log == nil || s.v == nil {
 		s.appendLocked(e)
 		return
 	}
-	if err := s.log.AppendLocked(e); err != nil { // unkeyed; the next keyed entry covers it
+	if err := s.log.AppendLocked(e); err != nil {
 		auditDropped(e, err)
 	}
 }
 
-// limitRefusal applies the refusal rate limit (refusalWindow) to k, with
-// s.mu held: write is false if the event is to be dropped (counted), else
-// suppressed is how many were dropped since the last one written. Used for
-// every unkeyed refusal a same-user process can trigger at will (SSH
-// refusals, control requests while locked), so none can grow audit.log
-// without bound.
-func (s *Server) limitRefusal(k refusalKey) (write bool, suppressed int) {
-	now := time.Now()
-	if s.refusals == nil {
-		s.refusals = map[refusalKey]*refusal{}
+// limitRefusal applies the refusal rate limit to bucket k with s.mu held;
+// subject is the refused item name or key fingerprint (counted, not
+// keyed). write is false if the event is to be dropped (counted), else
+// suppressed is how many were dropped in that bucket since its last entry.
+func (s *Server) limitRefusal(k refusalKey, subject string) (write bool, suppressed int) {
+	rs := &s.refusals
+	now := s.refusalNow()
+	if rs.buckets == nil {
+		rs.buckets, rs.perExe = map[refusalKey]*refusal{}, map[string]int{}
 	}
-	if _, ok := s.refusals[k]; !ok && len(s.refusals) >= refusalMax {
-		for kk, v := range s.refusals {
+	if now.Sub(rs.start) >= refusalWindow || now.Before(rs.start) {
+		s.flushRefusals() // the previous window's suppressed counts
+		rs.start = now
+	}
+	if _, ok := rs.buckets[k]; !ok && len(rs.buckets) >= refusalMax {
+		for kk, v := range rs.buckets {
 			if !now.Before(v.until) && v.suppressed == 0 {
-				delete(s.refusals, kk)
+				delete(rs.buckets, kk)
 			}
 		}
-		if len(s.refusals) >= refusalMax {
-			k = refusalKey{"*", "*", k.reason} // overflow: one shared bucket per reason
+		if len(rs.buckets) >= refusalMax {
+			k = refusalKey{"*", k.reason} // overflow: one shared bucket per reason
 		}
 	}
-	rf := s.refusals[k]
+	rf := rs.buckets[k]
 	if rf == nil {
 		rf = &refusal{}
-		s.refusals[k] = rf
+		rs.buckets[k] = rf
 	}
 	if now.Before(rf.until) {
-		rf.suppressed++
+		s.suppressRefusal(rf, subject, "")
 		return false, 0
 	}
-	if now.Sub(s.refusalStart) >= refusalWindow || now.Before(s.refusalStart) {
-		s.refusalStart, s.refusalN = now, 0
-	}
-	if s.refusalN >= refusalGlobalMax {
-		if s.refusalN == refusalGlobalMax {
-			log.Printf("coffer agent: more than %d refusals in %v; further ones are counted, not recorded, until the window ends",
-				refusalGlobalMax, refusalWindow)
-			s.refusalN++
-		}
-		rf.suppressed++
+	if rs.perExe[k.exe] >= refusalExeMax || rs.n >= refusalGlobalMax {
+		s.suppressRefusal(rf, subject, k.exe)
 		return false, 0
 	}
-	s.refusalN++
+	rs.n++
+	rs.perExe[k.exe]++
 	suppressed = rf.suppressed
-	rf.until, rf.suppressed = now.Add(refusalWindow), 0
+	rf.until, rf.suppressed, rf.subjects, rf.more = now.Add(refusalWindow), 0, nil, false
 	return true, suppressed
+}
+
+// suppressRefusal counts a dropped refusal in rf. capExe is set when a
+// per-executable or global cap (not the bucket's own window) dropped it:
+// the first such drop in a window writes one notice entry. A flush is
+// scheduled for the end of the window.
+func (s *Server) suppressRefusal(rf *refusal, subject, capExe string) {
+	rs := &s.refusals
+	rf.suppressed++
+	if _, ok := rf.subjects[subject]; !ok {
+		if len(rf.subjects) < refusalDistinct {
+			if rf.subjects == nil {
+				rf.subjects = map[string]struct{}{}
+			}
+			rf.subjects[subject] = struct{}{}
+		} else {
+			rf.more = true
+		}
+	}
+	if capExe != "" && !rs.noticed {
+		rs.noticed = true
+		log.Printf("coffer agent: refusal rate limit reached (%s); further refusals this window are recorded in aggregate", capExe)
+		e := audit.Event{Kind: audit.KindDenied, Requester: capExe, Decision: decisionSuppressed,
+			Method: "refusal rate limit reached; further refusals in this window are recorded in aggregate at its end"}
+		s.auditBestEffort(e) // keyed while unlocked
+	}
+	if rs.timer == nil && !s.stopping {
+		left := refusalWindow - s.refusalNow().Sub(rs.start)
+		rs.timer = time.AfterFunc(max(left, 0), func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			s.refusals.timer = nil
+			s.flushRefusals()
+		})
+	}
+}
+
+// flushRefusals writes one entry per bucket with suppressed refusals (its
+// requester, reason, count and distinct items/keys) and starts a new
+// window; s.mu held. Called at the end of a window, on lock and on
+// shutdown.
+func (s *Server) flushRefusals() {
+	rs := &s.refusals
+	if rs.timer != nil {
+		rs.timer.Stop()
+		rs.timer = nil
+	}
+	keys := make([]refusalKey, 0, len(rs.buckets))
+	for k, rf := range rs.buckets {
+		if rf.suppressed > 0 {
+			keys = append(keys, k)
+		}
+	}
+	slices.SortFunc(keys, func(a, b refusalKey) int { return strings.Compare(a.exe+"\x00"+a.reason, b.exe+"\x00"+b.reason) })
+	for _, k := range keys {
+		rf := rs.buckets[k]
+		d := fmt.Sprint(len(rf.subjects))
+		if rf.more {
+			d = "over " + d
+		}
+		e := audit.Event{Kind: audit.KindDenied, Requester: k.exe, Decision: decisionSuppressed,
+			Method: fmt.Sprintf("%s: %d refusals not recorded individually (%s distinct items/keys)", k.reason, rf.suppressed, d)}
+		s.appendRefusal(e)
+		rf.suppressed, rf.subjects, rf.more = 0, nil, false
+	}
+	rs.start, rs.n, rs.perExe, rs.noticed = s.refusalNow(), 0, map[string]int{}, false
 }
 
 // lockedRefusal records (rate-limited, unkeyed) a control request refused
 // because the vault is locked; s.mu held.
 func (s *Server) lockedRefusal(e audit.Event) {
-	write, suppressed := s.limitRefusal(refusalKey{e.Requester, "", "locked " + e.Method})
+	write, suppressed := s.limitRefusal(refusalKey{e.Requester, "locked " + e.Method}, e.Item)
 	if !write {
 		return
 	}

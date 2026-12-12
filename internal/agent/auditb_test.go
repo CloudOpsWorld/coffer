@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"coffer/internal/audit"
 	"coffer/internal/hw"
@@ -317,8 +318,8 @@ func TestLockedRefusalsBounded(t *testing.T) {
 		e.srv.SSHRefused(r, fmt.Sprintf("SHA256:%d", i), "unknown-key")
 		e.srv.SSHRefused(policy.Requester{PID: 2, Exe: fmt.Sprintf("/tmp/copy-%d", i)}, "SHA256:x", "locked")
 	}
-	if n := countKind(e.events(t), audit.KindDenied); n > refusalGlobalMax {
-		t.Fatalf("%d refusal entries for 4500 refusals, want at most %d", n, refusalGlobalMax)
+	if n := countKind(e.events(t), audit.KindDenied); n > refusalGlobalMax+1 {
+		t.Fatalf("%d refusal entries for 4500 refusals, want at most %d", n, refusalGlobalMax+1)
 	}
 	st, err := os.Stat(e.logPath)
 	if err != nil || st.Size() > 256<<10 {
@@ -360,5 +361,92 @@ func TestPutNameEqualsOtherID(t *testing.T) {
 	ev, _ := lastOfKind(e.events(t), audit.KindPut)
 	if ev.ItemID != other.ID || ev.Item != "other2" {
 		t.Fatalf("put entry %+v", ev)
+	}
+}
+
+func suppressedEntries(evs []audit.Event, requester string) []audit.Event {
+	var out []audit.Event
+	for _, ev := range evs {
+		if ev.Kind == audit.KindDenied && ev.Decision == decisionSuppressed && ev.Requester == requester {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+// B-05 (controller ruling): one noisy requester cannot use up the refusal
+// budget of another; hitting a cap writes one notice entry.
+func TestNoisyRequesterCannotHideOthers(t *testing.T) {
+	e := newEnv(t, soft.NewPresence(true), 0)
+	a := policy.Requester{PID: 1, Exe: "/bin/noisy"}
+	for i := 0; i < 200; i++ {
+		e.srv.SSHRefused(a, fmt.Sprintf("SHA256:%d", i), fmt.Sprintf("reason-%d", i%40))
+	}
+	b := policy.Requester{PID: 2, Exe: "/bin/quiet"}
+	e.srv.SSHRefused(b, "SHA256:b", "unknown-key")
+	evs := e.events(t)
+	nA, nB := 0, 0
+	for _, ev := range evs {
+		switch {
+		case ev.Requester == "/bin/noisy" && ev.Decision != decisionSuppressed:
+			nA++
+		case ev.Requester == "/bin/quiet":
+			nB++
+		}
+	}
+	if nA > refusalExeMax || nB != 1 {
+		t.Fatalf("noisy wrote %d entries (cap %d), quiet %d (want 1)", nA, refusalExeMax, nB)
+	}
+	if n := len(suppressedEntries(evs, "/bin/noisy")); n != 1 {
+		t.Fatalf("%d cap notices, want 1", n)
+	}
+}
+
+// B-05 (controller ruling): suppressed refusals are recorded in aggregate
+// (requester, count, distinct keys) when the window rolls over, on lock
+// and on shutdown.
+func TestSuppressedRefusalsFlushed(t *testing.T) {
+	e := newEnv(t, soft.NewPresence(true), 0)
+	now := time.Now().Round(0)
+	var mu sync.Mutex
+	e.srv.mu.Lock()
+	e.srv.refusalClock = func() time.Time { mu.Lock(); defer mu.Unlock(); return now }
+	e.srv.mu.Unlock()
+	advance := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
+	a := policy.Requester{PID: 1, Exe: "/bin/a"}
+	refuse := func(n int, tag string) {
+		for i := 0; i < n; i++ {
+			e.srv.SSHRefused(a, fmt.Sprintf("SHA256:%s%d", tag, i%3), "unknown-key")
+		}
+	}
+	// Rollover: 1 written, 4 suppressed (3 distinct keys), flushed when
+	// the next window starts.
+	refuse(5, "x")
+	advance(refusalWindow + time.Second)
+	refuse(1, "y")
+	fl := suppressedEntries(e.events(t), "/bin/a")
+	if len(fl) != 1 || !strings.Contains(fl[0].Method, "unknown-key: 4 refusals") || !strings.Contains(fl[0].Method, "(3 distinct") {
+		t.Fatalf("rollover flush %+v", fl)
+	}
+	// Lock (unlocked vault): pending counts are flushed before the lock.
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	refuse(3, "z")
+	if err := c.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	if fl = suppressedEntries(e.events(t), "/bin/a"); len(fl) != 2 || !strings.Contains(fl[1].Method, ": 3 refusals") {
+		t.Fatalf("lock flush %+v", fl)
+	}
+	// Shutdown (locked): flushed before the log closes.
+	advance(refusalWindow + time.Second)
+	refuse(4, "w")
+	if err := c.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	if fl = suppressedEntries(e.events(t), "/bin/a"); len(fl) != 3 || !strings.Contains(fl[2].Method, ": 3 refusals") {
+		t.Fatalf("shutdown flush %+v", fl)
 	}
 }
