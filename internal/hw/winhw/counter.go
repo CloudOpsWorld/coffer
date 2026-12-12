@@ -114,12 +114,21 @@ func (d dpapiStore) Get() ([]byte, bool, error) {
 	return p, true, nil
 }
 
-func (d dpapiStore) Put(data []byte, _ bool) error {
+// Put writes the store. Creating it (exists false: Get found none) never
+// replaces a file: the counter is one per machine, but store.Lock only
+// serialises users of one vault path, so two coffer processes on different
+// vaults could both create a store, and the last rename would silently
+// replace the first one's store id (audit E-10). The second creator fails
+// instead, and a retry reads the store the first one made.
+func (d dpapiStore) Put(data []byte, exists bool) error {
 	blob, err := dpapiProtect(data, []byte(counterEntropy))
 	if err != nil {
 		return fmt.Errorf("winhw: protecting the counter: %w", err)
 	}
-	if err := writeAtomic(d.path, blob); err != nil {
+	if err := writeAtomic(d.path, blob, exists); err != nil {
+		if !exists && errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("winhw: creating the counter: another coffer process created %s at the same time; try again: %w", d.path, err)
+		}
 		return fmt.Errorf("winhw: writing the counter: %w", err)
 	}
 	return nil
@@ -196,10 +205,12 @@ func dpapiUnprotect(blob, entropy []byte) ([]byte, error) {
 	return takeBlob(&out), nil
 }
 
-// writeAtomic replaces path with data durably: temp file in the same
-// directory, fsync, close, store.Rename (retried on Windows sharing
-// violations). It mirrors the soft counter's writer.
-func writeAtomic(path string, data []byte) error {
+// writeAtomic writes path durably: temp file in the same directory, fsync,
+// close, then store.Rename (retried on Windows sharing violations) when
+// replace is set, else a MoveFileEx without MOVEFILE_REPLACE_EXISTING,
+// which fails (os.ErrExist) if path exists. It mirrors the soft counter's
+// writer.
+func writeAtomic(path string, data []byte, replace bool) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -226,9 +237,30 @@ func writeAtomic(path string, data []byte) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := store.Rename(tmp, path); err != nil {
+	if replace {
+		err = store.Rename(tmp, path)
+	} else {
+		err = moveNoReplace(tmp, path)
+	}
+	if err != nil {
 		return err
 	}
 	ok = true
+	return nil
+}
+
+// moveNoReplace renames from to to, failing if to exists.
+func moveNoReplace(from, to string) error {
+	f, err := windows.UTF16PtrFromString(from)
+	if err != nil {
+		return err
+	}
+	t, err := windows.UTF16PtrFromString(to)
+	if err != nil {
+		return err
+	}
+	if err := windows.MoveFileEx(f, t, windows.MOVEFILE_WRITE_THROUGH); err != nil {
+		return &os.LinkError{Op: "rename", Old: from, New: to, Err: err}
+	}
 	return nil
 }

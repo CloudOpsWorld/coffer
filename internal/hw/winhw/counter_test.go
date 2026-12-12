@@ -243,3 +243,33 @@ func TestCounterReadsPlan1Legacy(t *testing.T) {
 		t.Fatalf("counter.json changed: %s", b)
 	}
 }
+
+// Audit E-10: creating the store (Get found none) never replaces a store
+// another coffer process created in the meantime; the second creator
+// fails and the first store, and its id, stay.
+func TestCounterCreateIsExclusive(t *testing.T) {
+	dir := t.TempDir()
+	st := dpapiStore{path: filepath.Join(dir, counterFileName)}
+	if err := st.Put([]byte("first"), false); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Put([]byte("second"), false); err == nil {
+		t.Fatal("a second create replaced the store")
+	}
+	got, found, err := st.Get()
+	if err != nil || !found || string(got) != "first" {
+		t.Fatalf("store after a racing create: %q, %v, %v", got, found, err)
+	}
+	// An update of an existing store still replaces it.
+	if err := st.Put([]byte("third"), true); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, _ := st.Get(); string(got) != "third" {
+		t.Fatalf("update: %q", got)
+	}
+	// No temporary file is left behind by the refused create.
+	ents, _ := os.ReadDir(dir)
+	if len(ents) != 1 {
+		t.Fatalf("directory holds %d entries, want 1", len(ents))
+	}
+}
