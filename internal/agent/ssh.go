@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"runtime"
 	"sync"
@@ -259,14 +260,19 @@ func (s *Server) UseSSHKey(ctx context.Context, id, fingerprint string, r policy
 	return err
 }
 
-// Rate limit for SSH refusals that involve no item (locked, unknown key,
-// SHA-1): such events are written unkeyed (no vault Save, so a same-user
-// process cannot force vault rewrites), at most one per
-// (executable, fingerprint, reason) per refusalWindow; the next one written
-// carries the number suppressed meanwhile.
+// Rate limit for refusals that involve no item use (SSH: locked, unknown
+// key, SHA-1, bad session-bind; control requests while locked): such
+// events are written unkeyed (no vault Save, so a same-user process cannot
+// force vault rewrites), at most one per (executable, reason) per
+// refusalWindow, and at most refusalGlobalMax of all of them per window;
+// the next one written for a bucket carries the number suppressed
+// meanwhile. The requester-chosen item name and key fingerprint are not
+// part of the key (B-05: varying them would multiply the entries); the
+// entry written records the first one.
 const (
-	refusalWindow = time.Minute
-	refusalMax    = 1024
+	refusalWindow    = time.Minute
+	refusalMax       = 1024
+	refusalGlobalMax = 60
 )
 
 type refusalKey struct{ exe, fp, reason string }
@@ -280,7 +286,7 @@ type refusal struct {
 func (s *Server) SSHRefused(r policy.Requester, fingerprint, reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	write, suppressed := s.limitRefusal(refusalKey{r.Exe, fingerprint, reason})
+	write, suppressed := s.limitRefusal(refusalKey{r.Exe, "", reason})
 	if !write {
 		return
 	}
@@ -328,6 +334,19 @@ func (s *Server) limitRefusal(k refusalKey) (write bool, suppressed int) {
 		rf.suppressed++
 		return false, 0
 	}
+	if now.Sub(s.refusalStart) >= refusalWindow || now.Before(s.refusalStart) {
+		s.refusalStart, s.refusalN = now, 0
+	}
+	if s.refusalN >= refusalGlobalMax {
+		if s.refusalN == refusalGlobalMax {
+			log.Printf("coffer agent: more than %d refusals in %v; further ones are counted, not recorded, until the window ends",
+				refusalGlobalMax, refusalWindow)
+			s.refusalN++
+		}
+		rf.suppressed++
+		return false, 0
+	}
+	s.refusalN++
 	suppressed = rf.suppressed
 	rf.until, rf.suppressed = now.Add(refusalWindow), 0
 	return true, suppressed
@@ -336,7 +355,7 @@ func (s *Server) limitRefusal(k refusalKey) (write bool, suppressed int) {
 // lockedRefusal records (rate-limited, unkeyed) a control request refused
 // because the vault is locked; s.mu held.
 func (s *Server) lockedRefusal(e audit.Event) {
-	write, suppressed := s.limitRefusal(refusalKey{e.Requester, e.Item, "locked " + e.Method})
+	write, suppressed := s.limitRefusal(refusalKey{e.Requester, "", "locked " + e.Method})
 	if !write {
 		return
 	}

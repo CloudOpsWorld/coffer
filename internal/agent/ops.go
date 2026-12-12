@@ -17,8 +17,37 @@ import (
 	"coffer/internal/vault"
 )
 
+// Bounds on request arguments (B-05), checked before anything else, so
+// no requester-chosen text of unbounded size reaches a prompt, the audit
+// log or a vault lookup. Item names and ids are bounded by the vault's
+// own name limit.
+const (
+	maxArgs     = 256
+	maxArgKey   = 128
+	maxArgValue = 16 << 10
+)
+
+// argsBounded reports whether q's arguments are within the bounds.
+func argsBounded(q *Request) bool {
+	if len(q.Args) > maxArgs || len(q.Op) > maxArgKey {
+		return false
+	}
+	for k, v := range q.Args {
+		if len(k) > maxArgKey || len(v) > maxArgValue {
+			return false
+		}
+		if (k == "name" || k == "id") && len(v) > vault.MaxNameLen {
+			return false
+		}
+	}
+	return true
+}
+
 // handle dispatches one request. Requester identity r comes from the OS.
 func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Response {
+	if !argsBounded(q) {
+		return fail(ErrBadRequest)
+	}
 	switch q.Op {
 	case "status":
 		return s.opStatus()

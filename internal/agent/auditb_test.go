@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -287,5 +288,47 @@ func TestPromptKeepsSecurityChangesVisible(t *testing.T) {
 	shown = hw.ComposePrompt(ps[len(ps)-1], 256)
 	if !strings.HasPrefix(shown, "coffer: write backup to ") || !strings.Contains(shown, " for ") {
 		t.Fatalf("backup prompt %q", shown)
+	}
+}
+
+// B-05: request argument values are bounded before anything is recorded,
+// and locked refusals cannot be multiplied by varying the requester-chosen
+// item name or key fingerprint: the log stays small and readable.
+func TestLockedRefusalsBounded(t *testing.T) {
+	e := newEnv(t, soft.NewPresence(true), 0)
+	c := e.client(t)
+	for _, a := range []map[string]string{
+		{"name": strings.Repeat("<", 300)},
+		{"out": strings.Repeat("a", 20<<10)},
+	} {
+		resp, err := c.Call(Request{Op: "get", Args: a})
+		if err != nil || resp.Err != ErrBadRequest.Error() {
+			t.Fatalf("oversized argument: %+v %v", resp, err)
+		}
+	}
+	if _, err := os.Stat(e.logPath); err == nil {
+		t.Fatalf("oversized requests recorded: %+v", e.events(t))
+	}
+	for i := 0; i < 1500; i++ {
+		c.Get(fmt.Sprintf("name-%d", i))
+	}
+	r := policy.Requester{PID: 1, Exe: "/bin/x"}
+	for i := 0; i < 1500; i++ {
+		e.srv.SSHRefused(r, fmt.Sprintf("SHA256:%d", i), "unknown-key")
+		e.srv.SSHRefused(policy.Requester{PID: 2, Exe: fmt.Sprintf("/tmp/copy-%d", i)}, "SHA256:x", "locked")
+	}
+	if n := countKind(e.events(t), audit.KindDenied); n > refusalGlobalMax {
+		t.Fatalf("%d refusal entries for 4500 refusals, want at most %d", n, refusalGlobalMax)
+	}
+	st, err := os.Stat(e.logPath)
+	if err != nil || st.Size() > 256<<10 {
+		t.Fatalf("audit log size %v %v", st.Size(), err)
+	}
+	// The log still verifies after an unlock.
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.AuditVerify(); err != nil {
+		t.Fatalf("audit verify: %v", err)
 	}
 }

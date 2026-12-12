@@ -111,7 +111,9 @@ type Server struct {
 	conns  map[net.Conn]bool // value: SSH agent connection
 	sshN   int               // SSH agent connections in conns
 
-	refusals map[refusalKey]*refusal // rate limiter for unkeyed SSH refusal events (s.mu)
+	refusals     map[refusalKey]*refusal // rate limiter for unkeyed refusal events (s.mu)
+	refusalStart time.Time               // start of the global refusal window (s.mu)
+	refusalN     int                     // refusals written in that window (s.mu)
 
 	stop        context.CancelFunc // ends Serve (shutdown op); set before the first Accept
 	sshEndpoint string             // address of the SSH agent listener; "" when SSH is off
@@ -123,7 +125,11 @@ var listen = ipc.Listen
 
 // Serve runs the agent until ctx is done, then locks the vault (keyed lock
 // event) and returns nil. The vault key material lives in a secmem.Lock'ed
-// buffer inside vault.Vault; core dumps are disabled first.
+// buffer inside vault.Vault. secmem.DisableCoreDumps runs first; what it
+// achieves differs per OS (known-limitations §6): Linux marks the process
+// non-dumpable, macOS sets the core size limit to 0, and Windows only
+// suppresses the crash dialog (locked buffers are excluded from WER dumps;
+// a debugger or a dump taken by the same user still sees all memory).
 func (s *Server) Serve(ctx context.Context) error {
 	secmem.DisableCoreDumps()
 	if err := s.defaults(); err != nil {
