@@ -38,12 +38,14 @@ func NewHelloPresence() (hw.Presence, error) {
 func newPresence(t *ncrypt, dom string) *HelloPresence { return &HelloPresence{t: t, dom: dom} }
 
 // Confirm raises a Windows Hello prompt showing "coffer: <Reason> <Item>
-// for <Requester>". A cancelled (or unanswered, see mapStatus) prompt gives
-// hw.ErrDenied; no usable Windows Hello, or any other failure,
-// hw.ErrUnavailable. NCrypt calls cannot be cancelled: if ctx ends first,
-// Confirm returns ctx.Err() and the prompt stays up until the user answers
-// it or Windows times it out; its result is discarded, and later prompts
-// wait for it (each still bounded by its own ctx).
+// for <Requester>". A cancelled prompt gives hw.ErrDenied; no usable
+// Windows Hello, or any other failure, hw.ErrUnavailable. NCrypt calls
+// cannot be cancelled: if ctx ends first, Confirm returns ctx.Err() and
+// destroys the prompt's owner window (Windows may then dismiss the
+// prompt), but NCryptDecrypt returns only when the user answers or Windows
+// times the prompt out. Its result is discarded. Until then later prompts
+// wait for it: a Confirm as long as its own ctx allows, a device-key
+// operation (Hello.Secret, Enroll, Delete) for promptWait (audit E-04).
 func (p *HelloPresence) Confirm(ctx context.Context, pr hw.Prompt) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -55,20 +57,22 @@ func (p *HelloPresence) Confirm(ctx context.Context, pr hw.Prompt) error {
 		return ctx.Err()
 	}
 	done := make(chan error, 1)
+	abandon := make(chan struct{})
 	go func() {
-		defer func() { <-promptSem }()
-		done <- p.confirm(text)
+		defer releasePrompt()
+		done <- p.confirm(text, abandon)
 	}()
 	select {
 	case err := <-done:
 		return err
 	case <-ctx.Done():
+		close(abandon)
 		return ctx.Err()
 	}
 }
 
-func (p *HelloPresence) confirm(text string) error {
-	err := p.decryptChallenge(text)
+func (p *HelloPresence) confirm(text string, abandon <-chan struct{}) error {
+	err := p.decryptChallenge(text, abandon)
 	var le *hw.LockoutError
 	if err == nil || errors.As(err, &le) || errors.Is(err, hw.ErrDenied) || errors.Is(err, hw.ErrUnavailable) {
 		return err // a lockout passes through as itself (not "unavailable")
@@ -76,7 +80,7 @@ func (p *HelloPresence) confirm(text string) error {
 	return fmt.Errorf("%w: %w", hw.ErrUnavailable, err)
 }
 
-func (p *HelloPresence) decryptChallenge(text string) error {
+func (p *HelloPresence) decryptChallenge(text string, abandon <-chan struct{}) error {
 	t := p.t
 	sid, err := t.userSID()
 	if err != nil {
@@ -87,7 +91,7 @@ func (p *HelloPresence) decryptChallenge(text string) error {
 		return mapStatus("open the Windows Hello provider", err, hw.ErrUnavailable)
 	}
 	defer t.free(prov)
-	key, err := openOrCreatePresence(t, prov, sid, p.dom, text)
+	key, err := openOrCreatePresence(t, prov, sid, p.dom, text, abandon)
 	if err != nil {
 		return err
 	}
@@ -108,7 +112,7 @@ func (p *HelloPresence) decryptChallenge(text string) error {
 		return err
 	}
 	var pt []byte
-	err = withPrompt(t, key, text, true, func() error {
+	err = withPrompt(t, key, text, true, abandon, func() error {
 		var err error
 		pt, err = t.decrypt(key, ct, usePadding)
 		return err
@@ -125,7 +129,7 @@ func (p *HelloPresence) decryptChallenge(text string) error {
 
 // openOrCreatePresence opens the presence key, creating it (a Windows
 // Hello prompt) if it does not exist yet.
-func openOrCreatePresence(t *ncrypt, prov handle, sid, dom, text string) (handle, error) {
+func openOrCreatePresence(t *ncrypt, prov handle, sid, dom, text string, abandon <-chan struct{}) (handle, error) {
 	name := keyName(sid, dom)
 	key, err := t.openKey(prov, name, false) // will decrypt
 	if err == nil {
@@ -134,7 +138,7 @@ func openOrCreatePresence(t *ncrypt, prov handle, sid, dom, text string) (handle
 	if !isMissing(err) {
 		return 0, mapStatus("open the presence key", err, hw.ErrUnavailable)
 	}
-	if _, err := createKey(t, dom, text); err != nil && !errors.Is(err, nteExists) {
+	if _, err := createKey(t, dom, text, abandon); err != nil && !errors.Is(err, nteExists) {
 		return 0, err
 	}
 	// Created now, or by a concurrent coffer process (NTE_EXISTS).

@@ -126,7 +126,7 @@ func probePKCS1(t *testing.T, dom string) {
 			return err
 		}
 		var pt []byte
-		err = withPrompt(tb, key, "coffer: PKCS#1 v1.5 probe for realhw test", true, func() error {
+		err = withPrompt(tb, key, "coffer: PKCS#1 v1.5 probe for realhw test", true, nil, func() error {
 			var err error
 			pt, err = tb.decrypt(key, ct, padPKCS1v15)
 			return err

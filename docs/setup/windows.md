@@ -105,7 +105,12 @@ when needed; it is brought to the front. **Cancel** is a refusal: the
 command fails with "denied" and the audit log records `denied`. What
 Windows reports for a prompt left unanswered until it gives up has not been
 measured since the backend changed from signing to decryption; it may show
-as an error instead of "denied". Too many wrong
+as an error instead of "denied". The agent shows one Windows Hello prompt
+at a time. When a command gives up waiting for a confirmation, the agent
+closes that prompt's owner window, but Windows may keep the prompt open
+until it is answered or times out; meanwhile an unlock or enrollment waits
+at most 60 seconds and then fails with "another Windows Hello prompt of the
+coffer agent is still open". Too many wrong
 Windows Hello PINs lock Windows Hello for a while (TPM lockout); coffer
 then reports the lockout.
 

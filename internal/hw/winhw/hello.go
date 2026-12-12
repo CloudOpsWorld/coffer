@@ -28,6 +28,7 @@ import (
 	"math/big"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"coffer/internal/hw"
@@ -103,6 +104,32 @@ func init() {
 // prompt at a time.
 var promptSem = make(chan struct{}, 1)
 
+// promptWait bounds how long a device-key operation waits for promptSem
+// (audit E-04). A presence prompt whose caller gave up keeps the semaphore
+// until NCryptDecrypt returns, which Windows may take hours to do; the
+// next unlock then fails with a clear error instead of hanging.
+var promptWait = 60 * time.Second
+
+// acquirePrompt takes promptSem, waiting at most promptWait.
+func acquirePrompt() error {
+	select {
+	case promptSem <- struct{}{}:
+		return nil
+	default:
+	}
+	t := time.NewTimer(promptWait)
+	defer t.Stop()
+	select {
+	case promptSem <- struct{}{}:
+		return nil
+	case <-t.C:
+		return errors.New("winhw: another Windows Hello prompt of the coffer agent is still open (perhaps one whose " +
+			"request was given up); answer or cancel it, or wait for Windows to close it, then try again")
+	}
+}
+
+func releasePrompt() { <-promptSem }
+
 // Hello is the Windows Hello device-key backend (hw.Backend).
 //
 // Key name: each Enroll creates a fresh key whose domain component is
@@ -177,9 +204,11 @@ func (b *Hello) Enroll(vaultID []byte) ([]byte, error) {
 		return nil, err
 	}
 	dom := b.prefix + hex.EncodeToString(vaultID) + "-" + hex.EncodeToString(rnd)
-	promptSem <- struct{}{}
-	defer func() { <-promptSem }()
-	pub, err := createKey(b.t, dom, "coffer: create the Windows Hello key for this vault")
+	if err := acquirePrompt(); err != nil {
+		return nil, err
+	}
+	defer releasePrompt()
+	pub, err := createKey(b.t, dom, "coffer: create the Windows Hello key for this vault", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -220,8 +249,10 @@ func (b *Hello) Secret(handle []byte, p hw.Prompt) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	promptSem <- struct{}{}
-	defer func() { <-promptSem }()
+	if err := acquirePrompt(); err != nil {
+		return nil, err
+	}
+	defer releasePrompt()
 	t := b.t
 	sid, err := t.userSID()
 	if err != nil {
@@ -241,7 +272,7 @@ func (b *Hello) Secret(handle []byte, p hw.Prompt) ([]byte, error) {
 		return nil, err
 	}
 	var pt []byte
-	err = withPrompt(t, key, promptText(p), true, func() error {
+	err = withPrompt(t, key, promptText(p), true, nil, func() error {
 		var err error
 		pt, err = t.decrypt(key, hd.ct, hd.pad)
 		return err
@@ -280,6 +311,11 @@ func (b *Hello) Delete(handle []byte) error {
 	if !strings.HasPrefix(dom, VaultKeyPrefix) { // parseHandle guarantees it; belt and braces
 		return fmt.Errorf("winhw: refusing to delete key %q: not a coffer vault key", dom)
 	}
+	// Like every NCrypt use of a Hello key, not concurrently with a prompt.
+	if err := acquirePrompt(); err != nil {
+		return err
+	}
+	defer releasePrompt()
 	return deleteChecked(b.t, dom)
 }
 
@@ -448,8 +484,9 @@ func verifyKey(t *ncrypt, key handle, sid, dom string, gesture bool) error {
 
 // createKey creates and finalizes an RSA-2048 key named <SID>//dom//dom
 // with usage decrypt|sign and NgcCacheType AUTH_MANDATORY, then exports its
-// public key from the same handle (silently). Finalizing prompts.
-func createKey(t *ncrypt, dom, text string) (*rsa.PublicKey, error) {
+// public key from the same handle (silently). Finalizing prompts; abandon
+// is as for withPrompt. The caller holds promptSem.
+func createKey(t *ncrypt, dom, text string, abandon <-chan struct{}) (*rsa.PublicKey, error) {
 	sid, err := t.userSID()
 	if err != nil {
 		return nil, err
@@ -473,7 +510,7 @@ func createKey(t *ncrypt, dom, text string) (*rsa.PublicKey, error) {
 		}
 	}
 	// As in the Task 1 probe: no PinCacheIsGestureRequired before finalize.
-	if err := withPrompt(t, key, text, false, func() error { return t.finalize(key) }); err != nil {
+	if err := withPrompt(t, key, text, false, abandon, func() error { return t.finalize(key) }); err != nil {
 		return nil, mapStatus("finalize the Windows Hello key", err, hw.ErrUnavailable)
 	}
 	pub, err := publicKey(t, key)
@@ -536,15 +573,30 @@ func parseRSAPublicBlob(b []byte) (*rsa.PublicKey, error) {
 // use of a finalized key, the per-use gesture requirement
 // PinCacheIsGestureRequired=1, set before each use as KeePassWinHello and
 // the Task 1 probe do), then runs op (which may raise a Hello prompt) while
-// the owner window exists.
-func withPrompt(t *ncrypt, key handle, text string, gesture bool, op func() error) error {
-	hwnd, release, err := t.window()
+// the owner window exists. If abandon (may be nil) is closed first, the
+// owner window is destroyed at once, while op still runs: the caller gave
+// up on the prompt, and Windows may then dismiss it (audit E-04).
+func withPrompt(t *ncrypt, key handle, text string, gesture bool, abandon <-chan struct{}, op func() error) error {
+	hwnd, rel, err := t.window()
 	if err != nil {
 		// A fault, not "no Hello" (audit E-03): another process on the
 		// desktop can make window creation fail.
 		return fmt.Errorf("winhw: no window to own the Windows Hello prompt: %w", err)
 	}
+	var once sync.Once
+	release := func() { once.Do(rel) }
 	defer release()
+	if abandon != nil {
+		stop := make(chan struct{})
+		defer close(stop) // runs before release
+		go func() {
+			select {
+			case <-abandon:
+				release()
+			case <-stop:
+			}
+		}()
+	}
 	hb := unsafe.Slice((*byte)(unsafe.Pointer(&hwnd)), unsafe.Sizeof(hwnd))
 	if err := t.setProperty(key, propHWND, bytes.Clone(hb)); err != nil {
 		return err
