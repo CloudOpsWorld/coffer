@@ -380,7 +380,7 @@ func TestKeyManagementOps(t *testing.T) {
 		t.Fatal("no log-key-rotated entry")
 	}
 	// rotate-recovery returns a key that opens the vault.
-	rs, err := c.RotateRecovery()
+	rs, err := c.RotateRecovery(pass)
 	if err != nil {
 		t.Fatalf("RotateRecovery: %v", err)
 	}
@@ -390,7 +390,7 @@ func TestKeyManagementOps(t *testing.T) {
 	}
 	// passwd
 	newPass := []byte("another long passphrase")
-	if err := c.Passwd(newPass); err != nil {
+	if err := c.Passwd(pass, newPass); err != nil {
 		t.Fatalf("Passwd: %v", err)
 	}
 	if err := c.Lock(); err != nil {
@@ -802,10 +802,10 @@ func TestMutationsNeedPresence(t *testing.T) {
 	if err := c.Rekey(); !errors.Is(err, ErrDenied) {
 		t.Fatalf("rekey with denied presence: %v", err)
 	}
-	if err := c.Passwd([]byte("new passphrase here")); !errors.Is(err, ErrDenied) {
+	if err := c.Passwd(pass, []byte("new passphrase here")); !errors.Is(err, ErrDenied) {
 		t.Fatalf("passwd with denied presence: %v", err)
 	}
-	if k, err := c.RotateRecovery(); !errors.Is(err, ErrDenied) || k != nil {
+	if k, err := c.RotateRecovery(pass); !errors.Is(err, ErrDenied) || k != nil {
 		t.Fatalf("rotate-recovery with denied presence: %q %v", k, err)
 	}
 	after, err := c.Show("deploy")
@@ -870,8 +870,8 @@ func TestDeniedKeyOpsChangeNothing(t *testing.T) {
 	if _, err := c.Unlock(pass); err != nil {
 		t.Fatal(err)
 	}
-	c.Passwd([]byte("other passphrase"))
-	c.RotateRecovery()
+	c.Passwd(pass, []byte("other passphrase"))
+	c.RotateRecovery(pass)
 	if err := c.Lock(); err != nil {
 		t.Fatal(err)
 	}

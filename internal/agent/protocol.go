@@ -2,8 +2,9 @@
 //
 // Wire format: one JSON Request per line from the client, answered by one
 // JSON Response per line, over the user-only ipc endpoint. Secrets travel
-// only in Request.Secret (unlock / passwd passphrase, put value) and
-// Response.Secret (get, rotate-recovery); never in Args, Data or Err.
+// only in Request.Secret (unlock / passwd / rotate-recovery passphrases,
+// put value) and Response.Secret (get, rotate-recovery); never in Args,
+// Data or Err.
 //
 // Ops and their Args:
 //
@@ -19,10 +20,11 @@
 //	backup          out           (Save, then signed backup to out)
 //	audit-verify                  Data: audit.Report
 //	audit-show      last          Data: []audit.Event (newest `last`, default 20; unverified)
-//	passwd          Secret=new passphrase
-//	rotate-recovery               Secret: the new recovery key (display form)
+//	passwd          Secret=len16(current)|current|new (encodePair)
+//	rotate-recovery Secret=current passphrase
+//	                              Secret: the new recovery key (display form)
 //	rekey
-//	device-pin      Secret=len16(pass)|pass|pin (encodePIN)
+//	device-pin      Secret=len16(pass)|pass|pin (encodePair)
 //	                              enroll/change the presence PIN (Linux TPM)
 //	device-upgrade  Secret=current passphrase
 //	                              move the device slot to the agent's (hardware) backend

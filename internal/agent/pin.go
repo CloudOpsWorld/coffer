@@ -8,17 +8,19 @@ const (
 	MaxPINLen = 64
 )
 
-// encodePIN packs the device-pin request's Secret: 2-byte big-endian
-// length of pass, pass, pin.
-func encodePIN(pass, pin []byte) []byte {
-	b := make([]byte, 0, 2+len(pass)+len(pin))
-	b = binary.BigEndian.AppendUint16(b, uint16(len(pass)))
-	b = append(b, pass...)
-	return append(b, pin...)
+// encodePair packs two secrets into one request Secret: 2-byte
+// big-endian length of a, a, b. Used by device-pin (passphrase, PIN) and
+// passwd (current passphrase, new passphrase).
+func encodePair(a, b []byte) []byte {
+	out := make([]byte, 0, 2+len(a)+len(b))
+	out = binary.BigEndian.AppendUint16(out, uint16(len(a)))
+	out = append(out, a...)
+	return append(out, b...)
 }
 
-// decodePIN splits a device-pin Secret (slices of sec; not copies).
-func decodePIN(sec []byte) (pass, pin []byte, ok bool) {
+// decodePair splits a Secret made by encodePair (slices of sec; not
+// copies).
+func decodePair(sec []byte) (a, b []byte, ok bool) {
 	if len(sec) < 2 {
 		return nil, nil, false
 	}

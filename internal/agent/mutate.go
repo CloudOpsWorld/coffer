@@ -72,12 +72,15 @@ func validArgs(q *Request) bool {
 		return a["name"] != ""
 	case "backup":
 		return a["out"] != "" && filepath.IsAbs(a["out"])
-	case "passwd", "device-upgrade":
+	case "passwd":
+		cur, next, ok := decodePair(q.Secret) // current, new (P2)
+		return ok && len(cur) > 0 && len(next) > 0
+	case "device-upgrade", "rotate-recovery": // Secret: the current passphrase (P2)
 		return len(q.Secret) > 0
 	case "device-pin":
-		pass, pin, ok := decodePIN(q.Secret)
+		pass, pin, ok := decodePair(q.Secret)
 		return ok && len(pass) > 0 && len(pin) >= MinPINLen && len(pin) <= MaxPINLen
-	case "rotate-recovery", "rekey":
+	case "rekey":
 		return true
 	case "enroll-approve":
 		if _, _, err := transfer.DecodeCode(a["code"]); err != nil {
@@ -142,9 +145,10 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 		}
 		return change{item: "vault", reason: "write backup to " + a["out"]}, nil
 	case "passwd":
-		return change{item: "vault", reason: "change vault passphrase"}, nil
+		return change{item: "vault", reason: "SET NEW vault passphrase"}, nil
 	case "rotate-recovery":
-		return change{item: "vault", reason: "rotate recovery key"}, nil
+		// The new key leaves the agent for the requester (B-02).
+		return change{item: "vault", reason: "show NEW recovery key (old key stops working)"}, nil
 	case "device-pin":
 		if s.EnrollPIN == nil {
 			return change{}, errors.New("this machine has no presence PIN (it needs Linux with a TPM)")
@@ -295,7 +299,15 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 	var pcErr error
 	switch {
 	case perr == nil && q.Op == "passwd":
-		pc, pcErr = v.PreparePassphrase(q.Secret) // s.mu not held
+		// s.mu not held: check the current passphrase (KDF, backend), then
+		// prepare the new one (B-02: the requester must know the current
+		// passphrase, as for device-pin and device-upgrade).
+		cur, next, _ := decodePair(q.Secret)
+		if pcErr = v.VerifyPassphrase(cur); pcErr == nil {
+			pc, pcErr = v.PreparePassphrase(next)
+		}
+	case perr == nil && q.Op == "rotate-recovery":
+		pcErr = v.VerifyPassphrase(q.Secret) // s.mu not held (B-02)
 	case perr == nil && q.Op == "device-upgrade":
 		// s.mu not held; may prompt. A counter-only move still checks the
 		// passphrase.
@@ -308,7 +320,7 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 		// s.mu not held: the passphrase check (KDF, backend). The PIN is
 		// only enrolled below, under s.mu, after the vault state is
 		// re-checked.
-		pass, _, _ := decodePIN(q.Secret)
+		pass, _, _ := decodePair(q.Secret)
 		pcErr = v.VerifyPassphrase(pass)
 		if s.afterPINVerify != nil {
 			s.afterPINVerify()
@@ -389,7 +401,7 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 // may have been replaced: also when the enrollment reports an error after
 // writing it, or the audit append fails.
 func (s *Server) opDevicePIN(r *policy.Requester, q *Request, ch change) Response {
-	_, pin, _ := decodePIN(q.Secret)
+	_, pin, _ := decodePair(q.Secret)
 	enrollErr := s.EnrollPIN(pin)
 	e := event(audit.KindDevicePIN, r)
 	e.Item = ch.item
@@ -481,7 +493,9 @@ func (s *Server) keyOp(v *vault.Vault, r *policy.Requester, q *Request, pc *vaul
 			s.discardLocked(q.Op, r)
 			return fail(err)
 		}
-		return s.doneAfterSave(event(audit.KindPasswd, r))
+		e := event(audit.KindPasswd, r)
+		e.Method = "current passphrase verified; new passphrase set by the requester"
+		return s.doneAfterSave(e)
 
 	case "rotate-recovery":
 		rk, err := v.RotateRecovery()
@@ -503,7 +517,9 @@ func (s *Server) keyOp(v *vault.Vault, r *policy.Requester, q *Request, pc *vaul
 			s.discardLocked(q.Op, r)
 			resp = okData(map[string]string{"audit_error": err.Error()})
 		} else {
-			resp = s.doneAfterSave(event(audit.KindRotateRecovery, r))
+			e := event(audit.KindRotateRecovery, r)
+			e.Method = "new recovery key released to the requester"
+			resp = s.doneAfterSave(e)
 		}
 		resp.Secret = []byte(rk.String())
 		return resp

@@ -78,7 +78,7 @@ func TestPasswdDoesNotHoldServerLock(t *testing.T) {
 	newPass := []byte("another long passphrase")
 	done := make(chan error, 1)
 	c2 := e.client(t)
-	go func() { done <- c2.Passwd(newPass) }()
+	go func() { done <- c2.Passwd(pass, newPass) }()
 	select {
 	case <-bb.entered:
 	case err := <-done:
@@ -143,7 +143,7 @@ func TestPasswdAbortsWhenLockedMeanwhile(t *testing.T) {
 	bb.armed.Store(true)
 	done := make(chan error, 1)
 	c2 := e.client(t)
-	go func() { done <- c2.Passwd([]byte("another long passphrase")) }()
+	go func() { done <- c2.Passwd(pass, []byte("another long passphrase")) }()
 	select {
 	case <-bb.entered:
 	case <-time.After(10 * time.Second):
@@ -201,7 +201,7 @@ func TestPasswdBackendDeniedAudited(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.armed.Store(true)
-	if err := c.Passwd([]byte("another long passphrase")); !errors.Is(err, ErrDenied) {
+	if err := c.Passwd(pass, []byte("another long passphrase")); !errors.Is(err, ErrDenied) {
 		t.Fatalf("passwd with the backend prompt declined: %v, want ErrDenied", err)
 	}
 	db.armed.Store(false)
@@ -236,7 +236,7 @@ func TestPromptEOFIsDenied(t *testing.T) {
 	if !errors.Is(err, ErrDenied) || errors.Is(err, ErrPresenceUnavailable) || strings.Contains(err.Error(), "terminal") {
 		t.Fatalf("get with EOF at the prompt: %v, want ErrDenied", err)
 	}
-	if err := c.Passwd([]byte("another long passphrase")); !errors.Is(err, ErrDenied) {
+	if err := c.Passwd(pass, []byte("another long passphrase")); !errors.Is(err, ErrDenied) {
 		t.Fatalf("passwd with EOF at the prompt: %v, want ErrDenied", err)
 	}
 	evs := e.events(t)

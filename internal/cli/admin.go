@@ -299,16 +299,34 @@ func cmdPasswd(e *Env, args []string) error {
 		return err
 	}
 	defer c.Close()
+	cur, err := readCurrentPassphrase(e)
+	if err != nil {
+		return err
+	}
+	defer secmem.Wipe(cur)
 	pass, err := readNewPassphrase(e, "vault passphrase")
 	if err != nil {
 		return err
 	}
 	defer secmem.Wipe(pass)
-	if err := c.Passwd(pass); err != nil {
+	if err := c.Passwd(cur, pass); err != nil {
 		return err
 	}
 	fmt.Fprintln(e.Stderr, "passphrase changed")
 	return nil
+}
+
+// readCurrentPassphrase asks for the current vault passphrase (the agent
+// checks it for passwd and rotate-recovery). The caller wipes it.
+func readCurrentPassphrase(e *Env) ([]byte, error) {
+	pass, err := e.ReadSecret("Current vault passphrase: ")
+	if err != nil {
+		return nil, err
+	}
+	if len(pass) == 0 {
+		return nil, errors.New("empty passphrase")
+	}
+	return pass, nil
 }
 
 func cmdRotateRecovery(e *Env, args []string) error {
@@ -320,7 +338,12 @@ func cmdRotateRecovery(e *Env, args []string) error {
 		return err
 	}
 	defer c.Close()
-	display, err := c.RotateRecovery()
+	cur, err := readCurrentPassphrase(e)
+	if err != nil {
+		return err
+	}
+	display, err := c.RotateRecovery(cur)
+	secmem.Wipe(cur)
 	if err != nil {
 		return err
 	}

@@ -88,7 +88,7 @@ func TestUseLockoutAndPasswdErrorsAudited(t *testing.T) {
 	if d, _ := lastOfKind(e.events(t), audit.KindDenied); d.Decision != "lockout" {
 		t.Fatalf("denied entry %+v", d)
 	}
-	if err := c.Passwd([]byte("another long passphrase")); !errors.Is(err, ErrLockedOut) {
+	if err := c.Passwd(pass, []byte("another long passphrase")); !errors.Is(err, ErrLockedOut) {
 		t.Fatalf("passwd: %v", err)
 	}
 	if d, _ := lastOfKind(e.events(t), audit.KindDenied); d.Decision != "lockout" || d.Method != "passwd" {
@@ -114,7 +114,7 @@ func TestUseLockoutAndPasswdErrorsAudited(t *testing.T) {
 		{errors.New("tpm: transient failure (test)"), "error"},
 	} {
 		be.err = tc.err
-		if err := c.Passwd([]byte("another long passphrase")); err == nil {
+		if err := c.Passwd(pass, []byte("another long passphrase")); err == nil {
 			t.Fatal("passwd succeeded with a failing device")
 		}
 		if d, _ := lastOfKind(e.events(t), audit.KindDenied); d.Decision != tc.decision || d.Method != "passwd" {

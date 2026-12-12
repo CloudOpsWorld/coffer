@@ -174,15 +174,24 @@ func (c *Client) AuditShow(n int) (evs []audit.Event, err error) {
 	return
 }
 
-// Passwd changes the vault passphrase. The caller keeps newPass.
-func (c *Client) Passwd(newPass []byte) error {
-	_, err := c.do("passwd", nil, newPass, nil)
+// Passwd changes the vault passphrase from current (checked by the
+// agent) to newPass. The caller keeps both.
+func (c *Client) Passwd(current, newPass []byte) error {
+	if len(current) > 0xFFFF {
+		return errors.New("agent: passphrase too long")
+	}
+	sec := encodePair(current, newPass)
+	defer secmem.Wipe(sec)
+	_, err := c.do("passwd", nil, sec, nil)
 	return err
 }
 
-// RotateRecovery returns the new recovery key (display form); the caller
-// must show it once and wipe it.
-func (c *Client) RotateRecovery() ([]byte, error) { return c.do("rotate-recovery", nil, nil, nil) }
+// RotateRecovery replaces the recovery key (current: the vault passphrase,
+// checked by the agent; the caller keeps it) and returns the new key
+// (display form); the caller must show it once and wipe it.
+func (c *Client) RotateRecovery(current []byte) ([]byte, error) {
+	return c.do("rotate-recovery", nil, current, nil)
+}
 
 func (c *Client) Rekey() error { _, err := c.do("rekey", nil, nil, nil); return err }
 
@@ -192,7 +201,7 @@ func (c *Client) DevicePIN(pass, pin []byte) error {
 	if len(pass) > 0xFFFF {
 		return errors.New("agent: passphrase too long")
 	}
-	sec := encodePIN(pass, pin)
+	sec := encodePair(pass, pin)
 	defer secmem.Wipe(sec)
 	_, err := c.do("device-pin", nil, sec, nil)
 	return err

@@ -71,8 +71,14 @@ type recAgent struct {
 	calls []string
 }
 
-func (a *recAgent) Add(xagent.AddedKey) error    { a.calls = append(a.calls, "Add"); return errors.New("no") }
-func (a *recAgent) Remove(ssh.PublicKey) error   { a.calls = append(a.calls, "Remove"); return errors.New("no") }
+func (a *recAgent) Add(xagent.AddedKey) error {
+	a.calls = append(a.calls, "Add")
+	return errors.New("no")
+}
+func (a *recAgent) Remove(ssh.PublicKey) error {
+	a.calls = append(a.calls, "Remove")
+	return errors.New("no")
+}
 func (a *recAgent) RemoveAll() error             { a.calls = append(a.calls, "RemoveAll"); return errors.New("no") }
 func (a *recAgent) Lock([]byte) error            { a.calls = append(a.calls, "Lock"); return errors.New("no") }
 func (a *recAgent) Unlock([]byte) error          { a.calls = append(a.calls, "Unlock"); return errors.New("no") }

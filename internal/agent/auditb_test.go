@@ -128,3 +128,64 @@ func mustShow(t *testing.T, c *Client, name string) ItemMeta {
 	}
 	return m
 }
+
+// B-02 / P2: passwd and rotate-recovery need the current passphrase,
+// checked by the agent after the presence confirmation; a wrong one
+// changes nothing, releases nothing and is audited "wrong-passphrase".
+// The rotate-recovery prompt says a new key is shown to the requester.
+func TestKeyOpsRequireCurrentPassphrase(t *testing.T) {
+	p := &recPresence{}
+	e := newEnv(t, p, 0)
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	wrong := []byte("not the passphrase")
+	newPass := []byte("another long passphrase")
+	// The old wire forms are refused before any prompt.
+	if resp, _ := c.Call(Request{Op: "passwd", Secret: newPass}); resp.OK {
+		t.Fatal("passwd without the current passphrase accepted")
+	}
+	if resp, _ := c.Call(Request{Op: "rotate-recovery"}); resp.OK || resp.Err != ErrBadRequest.Error() {
+		t.Fatalf("rotate-recovery without a passphrase: %+v", resp)
+	}
+	n0 := len(p.all())
+	if err := c.Passwd(wrong, newPass); !errors.Is(err, ErrWrongPassphrase) {
+		t.Fatalf("passwd with a wrong current passphrase: %v", err)
+	}
+	if k, err := c.RotateRecovery(wrong); !errors.Is(err, ErrWrongPassphrase) || k != nil {
+		t.Fatalf("rotate-recovery with a wrong passphrase: %q %v", k, err)
+	}
+	evs := e.events(t)
+	n := 0
+	for _, ev := range evs {
+		if ev.Kind == audit.KindDenied && ev.Decision == "wrong-passphrase" && (ev.Method == "passwd" || ev.Method == "rotate-recovery") {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Fatalf("%d wrong-passphrase entries, want 2", n)
+	}
+	ps := p.all()[n0:]
+	if len(ps) != 2 || !strings.Contains(ps[1].Reason, "NEW recovery key") {
+		t.Fatalf("prompts %+v", ps)
+	}
+	// Right passphrase: both work.
+	k, err := c.RotateRecovery(pass)
+	if err != nil || len(k) == 0 {
+		t.Fatalf("rotate-recovery: %v", err)
+	}
+	ev, _ := lastOfKind(e.events(t), audit.KindRotateRecovery)
+	if !strings.Contains(ev.Method, "new recovery key released") {
+		t.Fatalf("rotate-recovery entry method %q", ev.Method)
+	}
+	if err := c.Passwd(pass, newPass); err != nil {
+		t.Fatalf("passwd: %v", err)
+	}
+	if err := c.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Unlock(newPass); err != nil {
+		t.Fatalf("unlock with the new passphrase: %v", err)
+	}
+}
