@@ -113,14 +113,14 @@ func TestAskPIN(t *testing.T) {
 }
 
 func TestLockoutWaitText(t *testing.T) {
-	err := lockoutErr(&hw.LockoutError{RetryAfter: 7200 * time.Second})
+	err := lockoutError(tpm2.LockoutStatus{Counter: 3, MaxTries: 3, Interval: 7200 * time.Second}, true)
 	if !strings.Contains(err.Error(), "wait 120 min") || !errors.As(err, new(*hw.LockoutError)) {
 		t.Fatalf("%v", err)
 	}
-	if err := lockoutErr(&hw.LockoutError{RetryAfter: 61 * time.Second}); !strings.Contains(err.Error(), "wait 2 min") {
+	if err := lockoutError(tpm2.LockoutStatus{Counter: 3, MaxTries: 3, Interval: 61 * time.Second}, true); !strings.Contains(err.Error(), "wait 2 min") {
 		t.Fatalf("%v", err)
 	}
-	if err := lockoutErr(&hw.LockoutError{}); !strings.Contains(err.Error(), "wait") {
+	if err := lockoutError(tpm2.LockoutStatus{}, false); !strings.Contains(err.Error(), "wait") {
 		t.Fatalf("%v", err)
 	}
 }

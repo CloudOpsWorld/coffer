@@ -268,15 +268,33 @@ type LockoutStatus struct {
 	Recovery time.Duration // TPM_PT_LOCKOUT_RECOVERY: lockoutAuth retry delay
 }
 
-// LockedOut: the counter has reached the threshold, so DA-protected
-// objects refuse authorization (TPM_RC_LOCKOUT).
-func (l LockoutStatus) LockedOut() bool { return l.Counter >= l.MaxTries }
+// LockedOut: DA-protected objects refuse authorization (TPM_RC_LOCKOUT),
+// by the TPM's own rules (TCG reference CheckLockedOut, IncrementLockout,
+// DASelfHeal; audit D-08): failedTries >= maxTries locks out. A
+// LOCKOUT_INTERVAL of 0 disables dictionary-attack protection (failures
+// are not counted and the counter is cleared), so a leftover counter is
+// no lockout then; but MAX_AUTH_FAIL 0 locks out whatever the interval
+// (0 >= 0), see Permanent.
+func (l LockoutStatus) LockedOut() bool {
+	switch {
+	case l.MaxTries == 0:
+		return true
+	case l.Interval == 0:
+		return false
+	}
+	return l.Counter >= l.MaxTries
+}
+
+// Permanent: locked out with MAX_AUTH_FAIL 0. No wait ends it; only a
+// change of the dictionary-attack parameters (TPM2_DictionaryAttackParameters,
+// lockout authorization) does.
+func (l LockoutStatus) Permanent() bool { return l.MaxTries == 0 }
 
 // RetryAfter is how long until one more attempt is allowed when locked
 // out: at most one LOCKOUT_INTERVAL, after which the counter drops by one.
-// It is 0 when not locked out.
+// It is 0 when not locked out, and when the lockout is Permanent.
 func (l LockoutStatus) RetryAfter() time.Duration {
-	if !l.LockedOut() {
+	if !l.LockedOut() || l.Permanent() {
 		return 0
 	}
 	return l.Interval

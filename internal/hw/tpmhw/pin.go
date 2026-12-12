@@ -81,8 +81,8 @@ func (p *PINPresence) Confirm(ctx context.Context, pr hw.Prompt) error {
 	}
 	st, err := tp.LockoutStatus()
 	release()
-	if err == nil && st.MaxTries > 0 && st.LockedOut() {
-		return lockoutErr(&hw.LockoutError{RetryAfter: st.Interval})
+	if err == nil && st.LockedOut() {
+		return fmt.Errorf("presence PIN: %w", lockoutError(st, true))
 	}
 	pin, err := askPIN(ctx, p.ask, promptText(pr))
 	if err != nil {
@@ -93,14 +93,13 @@ func (p *PINPresence) Confirm(ctx context.Context, pr hw.Prompt) error {
 	defer secmem.Wipe(auth)
 	sec, err := unseal(p.open, h, auth)
 	secmem.Wipe(sec)
-	var le *hw.LockoutError
 	switch {
 	case err == nil:
 		return nil
 	case errors.Is(err, hw.ErrAuthFail):
 		return fmt.Errorf("%w: wrong PIN", hw.ErrDenied)
-	case errors.As(err, &le):
-		return lockoutErr(le)
+	case errors.As(err, new(*hw.LockoutError)):
+		return fmt.Errorf("presence PIN: %w", err)
 	case errors.Is(err, hw.ErrHardwareGone):
 		return fmt.Errorf("%w: the presence PIN object no longer exists on this TPM; enroll the PIN again (%w)", hw.ErrUnavailable, err)
 	}
@@ -174,15 +173,6 @@ func askPIN(ctx context.Context, ask func(string) ([]byte, error), prompt string
 	}
 	secmem.Wipe(r.pin)
 	return nil, fmt.Errorf("%w: asking for the PIN: %v", hw.ErrUnavailable, r.err)
-}
-
-// lockoutErr wraps a lockout with the wait in whole minutes (rounded up).
-func lockoutErr(le *hw.LockoutError) error {
-	if le.RetryAfter <= 0 {
-		return fmt.Errorf("presence PIN: the TPM is locked out after too many wrong PINs; wait and try again later: %w", le)
-	}
-	m := int64((le.RetryAfter + 59_999_999_999) / 60_000_000_000)
-	return fmt.Errorf("presence PIN: the TPM is locked out after too many wrong PINs; wait %d min: %w", m, le)
 }
 
 // writeFileAtomic writes data to path (mode 0600) through a temporary file

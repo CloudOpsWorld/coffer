@@ -14,6 +14,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"time"
 
 	"coffer/internal/hw"
 	"coffer/internal/secmem"
@@ -261,12 +262,33 @@ func mapUnsealErr(err error, status func() (tpm2.LockoutStatus, error)) error {
 	return fmt.Errorf("tpmhw: unseal: %w", err)
 }
 
-// lockoutFrom builds a *hw.LockoutError; RetryAfter is one lockout
-// interval (after which one more attempt is allowed), 0 if unknown.
-func lockoutFrom(status func() (tpm2.LockoutStatus, error)) *hw.LockoutError {
+// lockoutFrom describes a TPM_RC_LOCKOUT from the TPM's status; the
+// error wraps a *hw.LockoutError whose RetryAfter is one lockout interval
+// (after which one more attempt is allowed), 0 if unknown or if no wait
+// helps.
+func lockoutFrom(status func() (tpm2.LockoutStatus, error)) error {
+	st, err := status()
+	return lockoutError(st, err == nil)
+}
+
+// lockoutError describes a dictionary-attack lockout (audit D-08). The
+// counter is chip-wide: wrong presence PINs, wrong vault passphrases (the
+// device object is DA-protected) and other TPM users' failures all count,
+// so the text never blames one of them. known is false if st could not be
+// read.
+func lockoutError(st tpm2.LockoutStatus, known bool) error {
 	le := &hw.LockoutError{}
-	if st, err := status(); err == nil {
+	const what = "the TPM is in dictionary-attack lockout (wrong presence PINs and wrong vault passphrases on this TPM, " +
+		"and other programs' failed TPM authorizations, all count toward it)"
+	switch {
+	case known && st.Permanent():
+		return fmt.Errorf("the TPM's dictionary-attack protection allows no authorization attempts at all "+
+			"(TPM_PT_MAX_AUTH_FAIL is 0); waiting does not help: a TPM administrator must change its "+
+			"dictionary-attack parameters with the lockout authorization: %w", le)
+	case known && st.Interval > 0:
 		le.RetryAfter = st.Interval
+		m := int64((le.RetryAfter + time.Minute - 1) / time.Minute)
+		return fmt.Errorf("%s; wait %d min: %w", what, m, le)
 	}
-	return le
+	return fmt.Errorf("%s; wait and try again later: %w", what, le)
 }
