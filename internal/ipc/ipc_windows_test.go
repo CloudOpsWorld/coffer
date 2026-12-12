@@ -1,6 +1,7 @@
 package ipc
 
 import (
+	"io"
 	"net"
 	"os"
 	"strconv"
@@ -106,5 +107,39 @@ func TestServerPID(t *testing.T) {
 	defer b.Close()
 	if _, err := ServerPID(a); err != ErrPeerUnknown {
 		t.Fatalf("ServerPID(net.Pipe) = %v", err)
+	}
+}
+
+// TestClientGoneBeforeAcceptIsServed: a client that connects, writes and
+// closes before the server's Accept (ConnectNamedPipe then reports
+// ERROR_NO_DATA) is still handed over, with its request readable and its
+// pid known (it used to be dropped: the agent's flaky
+// TestShutdownStopsEvenIfClientGone).
+func TestClientGoneBeforeAcceptIsServed(t *testing.T) {
+	name := testName(t)
+	l, err := Listen(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	c, err := Dial(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Write([]byte("request\n")); err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	s, err := l.Accept()
+	if err != nil {
+		t.Fatalf("Accept: %v", err)
+	}
+	defer s.Close()
+	if pid, _, err := Peer(s); err != nil || pid != os.Getpid() {
+		t.Fatalf("Peer = %d, %v; want %d", pid, err, os.Getpid())
+	}
+	b, err := io.ReadAll(s)
+	if err != nil || string(b) != "request\n" {
+		t.Fatalf("read %q, %v; want the request", b, err)
 	}
 }
