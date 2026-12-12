@@ -310,11 +310,26 @@ func cmdPasswd(e *Env, args []string) error {
 	}
 	defer secmem.Wipe(pass)
 	if err := c.Passwd(cur, pass); err != nil {
-		return err
+		return wrongPassphrase(err)
 	}
 	fmt.Fprintln(e.Stderr, "passphrase changed")
 	return nil
 }
+
+// wrongPassphrase turns the agent's wrong-passphrase refusal of a key
+// operation into a message saying nothing changed.
+func wrongPassphrase(err error) error {
+	if errors.Is(err, agent.ErrWrongPassphrase) {
+		return errors.New("wrong passphrase; nothing was changed")
+	}
+	return err
+}
+
+// oldBackupsNote is audit F-A's statement about backups made before a
+// recovery-key rotation (known limitations §25), verbatim.
+const oldBackupsNote = "Backups made before this rotation still open with the old recovery key only, and expose the " +
+	"secrets as they were at that time, so destroy them or guard them like the old key, and make a new backup " +
+	"now; the new key cannot restore them, and nothing saved from now on can be read with the old key."
 
 // readCurrentPassphrase asks for the current vault passphrase (the agent
 // checks it for passwd and rotate-recovery). The caller wipes it.
@@ -345,7 +360,7 @@ func cmdRotateRecovery(e *Env, args []string) error {
 	display, err := c.RotateRecovery(cur)
 	secmem.Wipe(cur)
 	if err != nil {
-		return err
+		return wrongPassphrase(err)
 	}
 	defer secmem.Wipe(display)
 	fp := "(unavailable)"
@@ -355,7 +370,8 @@ func cmdRotateRecovery(e *Env, args []string) error {
 		secmem.Wipe(sk)
 		rk.Wipe()
 	}
-	fmt.Fprintln(e.Stdout, "The recovery key was replaced; the old one no longer opens this vault (older backups still need the OLD key).")
+	fmt.Fprintln(e.Stdout, "The recovery key was replaced and the vault rekeyed; the old key no longer opens this vault.")
+	fmt.Fprintln(e.Stdout, oldBackupsNote)
 	fmt.Fprintln(e.Stdout)
 	fmt.Fprintln(e.Stdout, "NEW RECOVERY KEY - shown only this once. Write it down and keep it offline:")
 	writeKey(e.Stdout, display)
