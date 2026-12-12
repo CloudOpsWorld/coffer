@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 
 	"golang.org/x/term"
@@ -193,7 +194,14 @@ func readAllSecret(r io.Reader) ([]byte, error) {
 	return buf, nil
 }
 
-// readNewPassphrase asks twice for a new passphrase. The caller wipes it.
+// MinPassphraseLen is the minimum length of a new vault passphrase, in
+// characters (audit C-04). On a passphrase-only vault (known limitations
+// §2) the passphrase alone protects a copied vault file against offline
+// guessing; Argon2id slows each guess but cannot rescue a short one.
+const MinPassphraseLen = 12
+
+// readNewPassphrase asks twice for a new passphrase (at least
+// MinPassphraseLen characters). The caller wipes it.
 func readNewPassphrase(e *Env, what string) ([]byte, error) {
 	p1, err := e.ReadSecret(fmt.Sprintf("New %s: ", what))
 	if err != nil {
@@ -201,6 +209,12 @@ func readNewPassphrase(e *Env, what string) ([]byte, error) {
 	}
 	if len(p1) == 0 {
 		return nil, errors.New("empty passphrase")
+	}
+	if n := utf8.RuneCount(p1); n < MinPassphraseLen {
+		secmem.Wipe(p1)
+		return nil, fmt.Errorf("the passphrase is too short (%d characters): use at least %d characters, "+
+			"for example several random words; where no hardware key protects the vault it is all that "+
+			"protects a copy of the vault file", n, MinPassphraseLen)
 	}
 	p2, err := e.ReadSecret(fmt.Sprintf("Repeat %s: ", what))
 	if err != nil {

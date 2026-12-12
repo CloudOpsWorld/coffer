@@ -46,3 +46,22 @@ func TestRotateRecoveryMessage(t *testing.T) {
 		t.Fatalf("rotate-recovery output:\n%s", h.out.String())
 	}
 }
+
+// C-04: a new passphrase needs at least MinPassphraseLen characters
+// (counted as characters, not bytes), for init and passwd alike.
+func TestNewPassphraseMinimumLength(t *testing.T) {
+	h := newHarness(t)
+	short := strings.Repeat("é", MinPassphraseLen-1) // 22 bytes, 11 characters
+	h.secrets = []string{short, short}
+	if code := h.run("init"); code != 1 || !strings.Contains(h.errb.String(), "at least 12 characters") {
+		t.Fatalf("init with an 11-character passphrase: exit %d, stderr %q", code, h.errb.String())
+	}
+	h.initUnlocked()
+	h.secrets = []string{testPass, "1234", "1234"}
+	if code := h.run("passwd"); code != 1 || !strings.Contains(h.errb.String(), "at least 12 characters") {
+		t.Fatalf("passwd to 1234: exit %d, stderr %q", code, h.errb.String())
+	}
+	ok := strings.Repeat("é", MinPassphraseLen)
+	h.secrets = []string{testPass, ok, ok}
+	h.mustRun("passwd")
+}

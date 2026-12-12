@@ -233,6 +233,14 @@ Passphrase-only remains in use:
 - `init`, `unlock`, `status` and `enroll-complete` warn the user.
 - Backups and transfer files contain no device slot (see 3).
 
+**Passphrase policy** (audit C-04). A new vault passphrase (`init`,
+`restore`, `enroll-complete`, `passwd`) must have at least 12 characters.
+coffer does not estimate strength beyond length (no dictionary or
+zxcvbn-style check: it would need a new dependency or a word list), and
+the same minimum applies with and without a hardware key. Twelve
+characters of a dictionary phrase is still guessable offline on a
+passphrase-only vault: choose several random words.
+
 ## 3. Device transfer file
 
 **Status: partly fixed in Plan 2** (the pending seed); the transfer file
