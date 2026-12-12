@@ -13,10 +13,10 @@ import (
 func TestLockoutStatusRules(t *testing.T) {
 	const h = time.Hour
 	for _, c := range []struct {
-		name               string
-		st                 LockoutStatus
-		locked, permanent  bool
-		retry              time.Duration
+		name              string
+		st                LockoutStatus
+		locked, permanent bool
+		retry             time.Duration
 	}{
 		{"below", LockoutStatus{Counter: 2, MaxTries: 3, Interval: h}, false, false, 0},
 		{"at max", LockoutStatus{Counter: 3, MaxTries: 3, Interval: h}, true, false, h},
