@@ -3,6 +3,7 @@ package tpm2
 import (
 	"errors"
 	"fmt"
+	"time"
 )
 
 // GetRandom returns n random bytes from the TPM (1 <= n <= 1024). The TPM
@@ -148,15 +149,25 @@ func (t *TPM) Create(parent Handle, sealed []byte, objAuth []byte, s Session) (P
 	return t.CreateSealed(parent, sealed, objAuth, len(objAuth) == 0, s)
 }
 
-// CreateSealed is Create with an explicit noDA choice.
+// CreateSealed is Create with an explicit noDA choice. With a salted
+// session (HMACSession.WithAuth) the sensitive area (objAuth and sealed)
+// and the returned private blob cross the bus encrypted.
 func (t *TPM) CreateSealed(parent Handle, sealed, objAuth []byte, noDA bool, s Session) (Private, Public, error) {
+	return t.createSealed(parent, sealed, objAuth, noDA, nil, s)
+}
+
+// createSealed is CreateSealed with an authPolicy (nil for none).
+func (t *TPM) createSealed(parent Handle, sealed, objAuth []byte, noDA bool, policy []byte, s Session) (Private, Public, error) {
 	if len(sealed) == 0 || len(sealed) > 128 {
 		return nil, Public{}, fmt.Errorf("tpm2: sealed data of %d bytes: want 1..128", len(sealed))
 	}
 	if len(objAuth) > 32 {
 		return nil, Public{}, fmt.Errorf("tpm2: object auth of %d bytes: want at most 32 (SHA-256 digest size)", len(objAuth))
 	}
-	params := createParams(objAuth, sealed, sealedTemplate(noDA))
+	if len(policy) != 0 && len(policy) != 32 {
+		return nil, Public{}, fmt.Errorf("tpm2: auth policy of %d bytes: want a SHA-256 digest", len(policy))
+	}
+	params := createParams(objAuth, sealed, sealedPolicyTemplate(noDA, policy))
 	defer clear(params)
 	_, rp, err := t.run(cmdSpec{
 		cc: ccCreate, handles: []Handle{parent}, sessions: []Session{s}, params: params,
@@ -213,8 +224,9 @@ func (t *TPM) Load(parent Handle, priv Private, pub Public, s Session) (Handle, 
 	return hs[0], nil
 }
 
-// Unseal returns the data of a loaded sealed object; s authorizes it. The
-// response buffer is cleared after the data is copied out.
+// Unseal returns the data of a loaded sealed object; s authorizes it. With
+// a salted session (HMACSession.WithAuth) the data crosses the bus
+// encrypted. The response buffer is cleared after the data is copied out.
 func (t *TPM) Unseal(obj Handle, s Session) ([]byte, error) {
 	_, rp, err := t.run(cmdSpec{cc: ccUnseal, handles: []Handle{obj}, sessions: []Session{s}})
 	if err != nil {
@@ -246,4 +258,46 @@ func (t *TPM) setName(h Handle, name []byte) {
 	t.mu.Lock()
 	t.names[h] = name
 	t.mu.Unlock()
+}
+
+// LockoutStatus is the TPM's dictionary-attack state (TPM_PT_LOCKOUT_*).
+type LockoutStatus struct {
+	Counter  uint32        // TPM_PT_LOCKOUT_COUNTER: failures counted now
+	MaxTries uint32        // TPM_PT_MAX_AUTH_FAIL: failures that lock it out
+	Interval time.Duration // TPM_PT_LOCKOUT_INTERVAL: one failure forgotten per interval
+	Recovery time.Duration // TPM_PT_LOCKOUT_RECOVERY: lockoutAuth retry delay
+}
+
+// LockedOut: the counter has reached the threshold, so DA-protected
+// objects refuse authorization (TPM_RC_LOCKOUT).
+func (l LockoutStatus) LockedOut() bool { return l.Counter >= l.MaxTries }
+
+// RetryAfter is how long until one more attempt is allowed when locked
+// out: at most one LOCKOUT_INTERVAL, after which the counter drops by one.
+// It is 0 when not locked out.
+func (l LockoutStatus) RetryAfter() time.Duration {
+	if !l.LockedOut() {
+		return 0
+	}
+	return l.Interval
+}
+
+// LockoutStatus reads the dictionary-attack properties. Read-only, needs
+// no authorization, and works while the TPM is locked out.
+func (t *TPM) LockoutStatus() (LockoutStatus, error) {
+	m, err := t.GetCapabilityProperties()
+	if err != nil {
+		return LockoutStatus{}, err
+	}
+	for _, p := range []uint32{ptLockoutCounter, ptMaxAuthFail, ptLockoutInterval, ptLockoutRecovery} {
+		if _, ok := m[p]; !ok {
+			return LockoutStatus{}, fmt.Errorf("tpm2: TPM did not report property 0x%X", p)
+		}
+	}
+	return LockoutStatus{
+		Counter:  m[ptLockoutCounter],
+		MaxTries: m[ptMaxAuthFail],
+		Interval: time.Duration(m[ptLockoutInterval]) * time.Second,
+		Recovery: time.Duration(m[ptLockoutRecovery]) * time.Second,
+	}, nil
 }

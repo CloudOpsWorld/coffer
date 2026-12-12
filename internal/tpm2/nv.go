@@ -97,16 +97,18 @@ func (t *TPM) NVReadPublic(idx Handle) (NVPublic, error) {
 	return pub, nil
 }
 
-// NVUndefine removes idx, authorized by the owner auth value, but only if
-// its current public area matches expect (ignoring TPMA_NV_WRITTEN); any
-// other index is left alone and ErrForeignIndex returned. Nothing but
-// NV_ReadPublic is sent unless the check passes.
+// NVUndefine removes idx, authorized for the owner hierarchy by s, but
+// only if its current public area matches expect (ignoring
+// TPMA_NV_WRITTEN); any other index is left alone and ErrForeignIndex
+// returned. Nothing but NV_ReadPublic is sent unless the check passes.
 //
-// The check and the undefine are two commands; with an empty owner auth
-// and a password session another process could swap the index in between.
-// A salted HMAC session (Task 5) binds the index name into the
-// authorization and closes that window.
-func (t *TPM) NVUndefine(idx Handle, ownerAuth []byte, expect NVPublic) error {
+// The check and the undefine are two commands. With a password session
+// (PasswordSession(ownerAuth)) another process could swap the index in
+// between. With a salted HMAC session (hmacSession.WithAuth(ownerAuth))
+// the authorization HMAC covers the name of the public area that passed
+// the check (it is not read again), so the TPM refuses the undefine if the
+// index it holds is any other. Use the HMAC session on real hardware.
+func (t *TPM) NVUndefine(idx Handle, s Session, expect NVPublic) error {
 	if expect.Index != idx {
 		return fmt.Errorf("%w (expected public area names 0x%08X, not 0x%08X)", ErrForeignIndex, uint32(expect.Index), uint32(idx))
 	}
@@ -120,7 +122,8 @@ func (t *TPM) NVUndefine(idx Handle, ownerAuth []byte, expect NVPublic) error {
 	}
 	_, _, err = t.run(cmdSpec{
 		cc: ccNVUndefineSpace, handles: []Handle{RHOwner, idx},
-		sessions: []Session{PasswordSession(ownerAuth)},
+		sessions: []Session{s},
+		names:    [][]byte{binary.BigEndian.AppendUint32(nil, uint32(RHOwner)), cur.Name()},
 	})
 	return err
 }

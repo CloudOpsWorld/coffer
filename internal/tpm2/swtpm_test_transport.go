@@ -209,3 +209,25 @@ func (c *swtpmConn) Close() error { return c.c.Close() }
 func (t *TPM) DefineNVSpaceForTest(pub NVPublic, ownerAuth []byte) error {
 	return t.nvDefineSpace(pub, ownerAuth)
 }
+
+// ccDictionaryAttackParameters is TPM_CC_DictionaryAttackParameters (Part
+// 2 Table 12). Defined only in this swtpm-tagged file: production code
+// never changes DA parameters.
+const ccDictionaryAttackParameters = 0x0000013A
+
+// SetDAParametersForTest sends TPM2_DictionaryAttackParameters on the
+// lockout hierarchy (empty lockoutAuth, as on fresh swtpm state): maxTries
+// failures lock DA-protected objects out, one failure is forgotten every
+// recovery seconds, and lockoutAuth may be retried after lockoutRecovery
+// seconds. swtpm builds only: never send this to a real TPM.
+func (t *TPM) SetDAParametersForTest(maxTries, recovery, lockoutRecovery uint32) error {
+	var p buf
+	p.u32(maxTries)
+	p.u32(recovery)
+	p.u32(lockoutRecovery)
+	_, _, err := t.run(cmdSpec{
+		cc: ccDictionaryAttackParameters, handles: []Handle{RHLockout},
+		sessions: []Session{PasswordSession(nil)}, params: p,
+	})
+	return err
+}

@@ -1,0 +1,479 @@
+{
+ "_source": "github.com/google/go-tpm commit d88acdb2077207b23d3b5dacc2873169283cf11c, tpm2/test/testvectors/{kdfa,kdfe,ecc_labeled_encaps}.json (Apache-2.0), which states the vectors come from github.com/chrisfenner/tpm-test-vectors and were validated against the TCG TPM 2.0 Reference Implementation. Subset: every SHA-256 KDFa/KDFe case, and the restricted P-256/SHA-256 SECRET (TPM2_StartAuthSession salt) cases; HashAlg (always 0x000B) and the ECC PrivateKey field dropped.",
+ "kdfa": [
+  {
+   "Name": "27_SHA256_116",
+   "Key": "aff14e568afc0ea51eea748c8915df067c7700",
+   "Label": "IDENTITY",
+   "ContextU": "ce4edfb881540700e300",
+   "ContextV": "68ddb4a0e59d74cd34dfe631d91e1ea3fbc95865440adedff7e9d011890fba",
+   "Bits": 116,
+   "Result": "019ed5e0956338ddda4413ecee5cf2"
+  },
+  {
+   "Name": "28_SHA256_17",
+   "Key": "ff5625623188b99180b53e96108e3e01d19c18db598631d56c",
+   "Label": "STORAGE",
+   "ContextU": "ef12916d91f3ed8355f100ef7d3553ff69eb63edd59a0048eeda77",
+   "ContextV": "800bce408c34f800",
+   "Bits": 17,
+   "Result": "0051bb"
+  },
+  {
+   "Name": "29_SHA256_175",
+   "Key": "ff29ff21930d6a35ae4a",
+   "Label": "STORAGE",
+   "ContextU": "00f0fe886c43cb9c67a79b2d8a70585c2a7fbf8d3fc4e101f1c7",
+   "ContextV": "2d",
+   "Bits": 175,
+   "Result": "438e1b194c52951d00d003410a51a95a936e036eb28f"
+  },
+  {
+   "Name": "30_SHA256_200",
+   "Key": "",
+   "Label": "SECRET",
+   "ContextU": "fbf51f160255018bbc8efea4c36ac4fb4cbba34e9eff",
+   "ContextV": "3cea0fdc2600",
+   "Bits": 200,
+   "Result": "a26c73dca13a265e09eec4b0abc4ecb2bf8d26db04e8823ee6"
+  },
+  {
+   "Name": "31_SHA256_261",
+   "Key": "2eff",
+   "Label": "CFB",
+   "ContextU": "ff2427af98c60f2bbc5480e24c64459dbe66a754f3",
+   "ContextV": "69b182c92e3f79304513027c388100",
+   "Bits": 261,
+   "Result": "18bef37aae51edc4c229e179e7b401b98fc88eabd608262b41730d2d7c54927549"
+  },
+  {
+   "Name": "32_SHA256_262",
+   "Key": "4113736dc1998ae1f0ac8ac0fd234b309a9fa4bcb165ff",
+   "Label": "CFB",
+   "ContextU": "b292bd16f9cc08dbd873e9d7d2",
+   "ContextV": "f4668d45b28d3af2c912c9978c58f6c10c60572700",
+   "Bits": 262,
+   "Result": "21007b1ff5cd9102f48a79fd53df169f8cd4792ecd7e2ec2cde339d518141e5979"
+  },
+  {
+   "Name": "33_SHA256_315",
+   "Key": "e66e91fe6ed04bb200",
+   "Label": "STORAGE",
+   "ContextU": "9af570f533830c1cff511f65b9",
+   "ContextV": "004612",
+   "Bits": 315,
+   "Result": "0234a472981ff43f076da4659d44006b704968f05a314558a9d52b466d395de8cbeab4c8becf413d"
+  },
+  {
+   "Name": "34_SHA256_329",
+   "Key": "3428e6b28713297adac61248df818ecaff",
+   "Label": "STORAGE",
+   "ContextU": "5a50",
+   "ContextV": "ff00887a01ecdc09ed046501cfda011bd900",
+   "Bits": 329,
+   "Result": "00b9432f98866351d1e5d19a0004ef8e6130c9ede081f6aba43aced8d104d160035d7f70b37851030c97"
+  },
+  {
+   "Name": "35_SHA256_394",
+   "Key": "8c9484fbda6231d9dcaff59d0c0029ce9a7a14edc868a1",
+   "Label": "DUPLICATE",
+   "ContextU": "ffc39a9894705474150e59a7ff299d9c1498dfc67016d40295c3c1",
+   "ContextV": "2e3c4087185c623abfeafb797d60a12fc701734a0cf4",
+   "Bits": 394,
+   "Result": "03652df20ffe2e17de6df27f9673b7365e98a428578c66e409747531fc8a4055b1dc193632985225d1c5c6a8f81cb16e0b12"
+  },
+  {
+   "Name": "36_SHA256_535",
+   "Key": "00",
+   "Label": "IDENTITY",
+   "ContextU": "4a9e5bd0e8",
+   "ContextV": "006316d04e3f3b8148fc9e58de5f8dbe595648ac",
+   "Bits": 535,
+   "Result": "41cde5fccf6b0b050ee7b13de3403f4249a43ed848c3be944183b20d0e6976614639751df9912e9952201bd7c1eb88453ca00fc642df1c491668a1bb09b912b5a51653"
+  },
+  {
+   "Name": "37_SHA256_54",
+   "Key": "8d623f4e95bfb5029d231b265cffe400",
+   "Label": "ATH",
+   "ContextU": "59c425e2a53045feb889dca9f444e4d271f787d4964af8c4c500",
+   "ContextV": "de8b18c078218015789b9667472dd0cd579300",
+   "Bits": 54,
+   "Result": "2f65e1381b6e5b"
+  },
+  {
+   "Name": "38_SHA256_552",
+   "Key": "e38573d849a5cfc9973f58b4535e42b7c08ef28b1b3e775375b5c66b9644be",
+   "Label": "STORAGE",
+   "ContextU": "00586dccbebc998087e4",
+   "ContextV": "",
+   "Bits": 552,
+   "Result": "968f349b066ed26be3bd4e78333eb5c5b51c26ea376efe5dfaf061a2cf7f5eb82e4fcc2a30736e30f12b48ab17efd10576a4cf33450324b3f20011628df7a07c411f8c0f6c"
+  },
+  {
+   "Name": "39_SHA256_585",
+   "Key": "0045a75785e18651a6ff622715d0fc735a03fa862ec1e4d15b970d108c409586",
+   "Label": "STORAGE",
+   "ContextU": "ff5a1b187aa54012ebc31a0ac468e0c9",
+   "ContextV": "b733e852ff",
+   "Bits": 585,
+   "Result": "00b5b3c718916c66377234f4176abab442b69697edb414f9fc5c7e4e967512875360b4b5b3245ad798ff2fa33645c5856de5983fc7519a60f0d7124e8b8b7472839379d249ee5031b875"
+  },
+  {
+   "Name": "40_SHA256_611",
+   "Key": "001a6b3ad671f4cefce5f6931cfdfec3cd80a1313c23a2e173c22a",
+   "Label": "OBFUSCATE",
+   "ContextU": "856a981a949942c982439c3c185d81fd5c4997bbdad587417e7ca134ff",
+   "ContextV": "",
+   "Bits": 611,
+   "Result": "058e252cf2123267f9ba964dbc173f9ae67500b065420dd514bd2b10b72669adb873ed1a86bd8415497e64cc65079dad59ff9ba778777831fff42f7e815786eac5f361b37c278af96600afa26e"
+  },
+  {
+   "Name": "41_SHA256_619",
+   "Key": "3fe2de1a96c5bd22f659f41d4b8ee39f7650820a00",
+   "Label": "STORAGE",
+   "ContextU": "c06666637f9365e223cd0d",
+   "ContextV": "ff45ad2f1e0586",
+   "Bits": 619,
+   "Result": "05634fb3567aa522cbb70f01eb74ca4cad7b75f7414b2759de5eee609ac4bc7049dda89e64f8da3702af43f608f1d1d24df1451fd0b58ce8dc612f3ef01b577169d3b8bc16d55f4188ec1dbc1491"
+  },
+  {
+   "Name": "42_SHA256_634",
+   "Key": "ff1af865cd5e025871d18f284ba7c56864718ed0fae930",
+   "Label": "DUPLICATE",
+   "ContextU": "35f947b9e6a80a1bb4298696ba527d9baeb4c5e9f100",
+   "ContextV": "787794d9ff3ace",
+   "Bits": 634,
+   "Result": "02562fc8e05f3804de27332750a55928ba3e10d65fe697ae257540879a6d5b03ac60e5c1d0539c5d307b5826c20e71f475a41ee3a6e2c2e8954c52bcddc43faf63b076f195f60c374c769cd6b02c7e1a"
+  },
+  {
+   "Name": "43_SHA256_665",
+   "Key": "ff81aff787883f5bb68967bc2c4216",
+   "Label": "STORAGE",
+   "ContextU": "1ba9c965ca8f88b9e52a5eeee916ff",
+   "ContextV": "ff3efc78debd6bb48ac8a2691f71b8c50e0bfa3749d6b7602d",
+   "Bits": 665,
+   "Result": "01975c7a279926e42ebc602e70091e5a67c6c22e9b8825f67738a0a5ba1a6098bcc18e6d43c399089702797c7dd926bccc7f9211a6d63fbf382743f5eaaefd36635647113ce8aa0896d153253e0119848a7adc37"
+  },
+  {
+   "Name": "44_SHA256_674",
+   "Key": "c1f8ce35be5478339a865d4f38aa64593a215b5c257b403ec6e41e69d864ff",
+   "Label": "OBFUSCATE",
+   "ContextU": "c0e2920df7a5bc74b08b8d0ad21ce0f97ba800",
+   "ContextV": "f1bcaca21dff",
+   "Bits": 674,
+   "Result": "02aaefdb156895981e47cea598a3388c7883e4d9dda8d8930d05b443b3f19eeae6b91b449f7d71791bea8187ece3beb80d763483f4ad6c507cc1ab1646ca0b783be3d67233c1fe74e55c897eef849ea83624c1ab51"
+  },
+  {
+   "Name": "45_SHA256_707",
+   "Key": "80996c9a9c46e17ea2ed00",
+   "Label": "SECRET",
+   "ContextU": "82d8b7ccc5cd8dcb65fda1951a693a2ae800",
+   "ContextV": "",
+   "Bits": 707,
+   "Result": "07cb13574f71d0c44932f5b06be4c49fb422422db2542d2970047b17834e03ce5c3587655927a165eb033db564982df35a39dabd61993b50ce56b5477094c878ac28dffea75dbabbfabef0f97746f058fe678c5d89baaa7d4c"
+  },
+  {
+   "Name": "46_SHA256_740",
+   "Key": "6958559d883bac212a6a39cdae3641ff",
+   "Label": "XOR",
+   "ContextU": "ff99933f2fbc7839f8ead8e8dd9e2d9380e61fb25f1e5d76",
+   "ContextV": "fff63008f40a74790353",
+   "Bits": 740,
+   "Result": "06fe3af2f1248b15b4b01fab46175c893e9e2006ecd4a9e9e08a83adf90f4346e7b2582f7538f7a7a1fe6a8316b1455c5d3e3d1a65ac0bdd90412f53820054f42596a6bbfe56898c33750f2c85c7d6500eaeaa704c33d658d87e394949"
+  },
+  {
+   "Name": "47_SHA256_751",
+   "Key": "e2489b7f02e26372cfd43d487fd90560966025cb0f5de682f8c209ff",
+   "Label": "OBFUSCATE",
+   "ContextU": "2b1e0808d07cedb247f9061c55e288b755cd7eebabff",
+   "ContextV": "ea5c5c476bc4d3ff",
+   "Bits": 751,
+   "Result": "2a2236b3eec558db02fbc787c7a05995f3db00dbdbb45512961a3922e4342d1fee60ed1069db54eebe0a6308c904c5821acc656e57458634ce58d1bfa205062768724265d4551ac6bbeb440ad15c1d26b6480510e4ebfead2017fd8926e5"
+  },
+  {
+   "Name": "48_SHA256_753",
+   "Key": "570cdb5589cd7e13ba0000a97cfc3509a1f1eb42fd53afb6ff",
+   "Label": "OBFUSCATE",
+   "ContextU": "68ad73aaffb175",
+   "ContextV": "6c93793500",
+   "Bits": 753,
+   "Result": "002fee56f7bc9445cc0170f2091582041832855676cc80c009ecf8d4575262c9efd26bb147b297194681cf233eae420fb6d53e51309aa668004507c337e5b7dac1f4de08f08697935ae0a5d0bd9f53b48e7b4d5093d5b507d090ea3ac3d802"
+  },
+  {
+   "Name": "49_SHA256_781",
+   "Key": "2a42cc37f4e07a094de7d1fa3acdd3b2230203fe2be55e25f2b5ce1700",
+   "Label": "INTEGRITY",
+   "ContextU": "5b2cbd6f1764ff",
+   "ContextV": "1381b89a37653d2e028723922b98948c4a6c6cc9dc296848e2380052434700",
+   "Bits": 781,
+   "Result": "0ced07eeb97dca927d485e45ff29badfdad0b8244dc77edee5a7704947f537c65a9b06eeb20b3cbc6fd02fa0cc55c35f6f4e87063cd3bfe4c9ae1525085b1e8ed6941739f24a7f5c91b93920a20b60ede760dd23d0bc629235f2b6e6ce6ea5bee61b"
+  },
+  {
+   "Name": "50_SHA256_855",
+   "Key": "62f3bb08ec4e35ea03da00",
+   "Label": "CFB",
+   "ContextU": "005489",
+   "ContextV": "e86c875bf574675c44f03b31747e28928630a6b2d453aba4ecc866782300",
+   "Bits": 855,
+   "Result": "55c821beafe4d3d41bde3c1410700b83840081ada88b8afe04a6e1271f0e3db062bb38675b226cf728234c80efc1b440bd9425a394eceddf91b60e566b7da1da3531bd60576e88a7d6bb879e3c1e6a5e415d5c57e01fb73192d79161b3e3ef8eb27c408335d0934033580e"
+  },
+  {
+   "Name": "51_SHA256_90",
+   "Key": "",
+   "Label": "INTEGRITY",
+   "ContextU": "ff84394f0c76ba386d4239",
+   "ContextV": "a8ea61c975214cc4afafc557464d56db34fa00",
+   "Bits": 90,
+   "Result": "01375165ff1f4e7ab263071f"
+  },
+  {
+   "Name": "52_SHA256_936",
+   "Key": "ff2d0870fe8b86cbea",
+   "Label": "CFB",
+   "ContextU": "f2dd2e3f861541ff",
+   "ContextV": "e3911d492333cc64b838a788e9cf0289f2",
+   "Bits": 936,
+   "Result": "f8b0ab7ea70d1e7a261307bd1cf4565d2323336edd257bc5fcaac584305db17140d036c5e5a442f32b1d838560a22fd5d157eef337fa4378b18d64483037d08a40d75b43031491a64b568311992e53ccf139edc7423319facc9085ef193a3fa511afbd12799825c455d99f8843a65fc47233b00ddb"
+  },
+  {
+   "Name": "53_SHA256_976",
+   "Key": "3b12a6b38672109f30df6cf587db498d777d",
+   "Label": "CFB",
+   "ContextU": "c162bbbff1366f9cd641d398a8c977ec1ab2c7977208151f9f65e600",
+   "ContextV": "ff45f0",
+   "Bits": 976,
+   "Result": "d1a85a656db2de3f27c9d949f0f897861564095fc90b41e34a65dd53402b87b3e0a532d6ad1a8368be00a939813b02a7d728b8949a42225eada4c59260ebfd8e591cce73419b47e2bea8a465f15827bf74b7eaf95a825927883a71496f962544be5a54f542ad3edadc943a29777c408d3797a195c0789a2455df"
+  }
+ ],
+ "kdfe": [
+  {
+   "Name": "22_SHA256_131",
+   "Z": "ff8478dcf4469b9679a8e640408ae9bfb8fe02d4ee24aada",
+   "Label": "ATH",
+   "ContextU": "00928a02c2f93ecaca0c",
+   "ContextV": "69c45f0a7e92b5ceb1cb2f33b35966",
+   "Bits": 131,
+   "Result": "03d034219d95fb3de7b5535d6922af9693"
+  },
+  {
+   "Name": "23_SHA256_149",
+   "Z": "0bc3d9ff",
+   "Label": "ATH",
+   "ContextU": "80261d5c2bb400d22241556d1637cdc6164a7f2b051ab1baff",
+   "ContextV": "00c01b2ff972b2a5753e438d1e13f3c7b0ebe5e11841",
+   "Bits": 149,
+   "Result": "04816878c23cf1b3f46c74ec4c584c0f486564"
+  },
+  {
+   "Name": "24_SHA256_228",
+   "Z": "001e629d6c796167055b96b7cc5accbbaf",
+   "Label": "DUPLICATE",
+   "ContextU": "1d29515f55a1a0bf0d252200",
+   "ContextV": "00",
+   "Bits": 228,
+   "Result": "0450ecb7bdc31f9c59cc87f43a479a25dc6591368e2475f9babf41f6c7"
+  },
+  {
+   "Name": "25_SHA256_241",
+   "Z": "abfeed98891b58d2f881537fba2c215653f8b91b8a131b61f0b72de7ccd07a",
+   "Label": "IDENTITY",
+   "ContextU": "71a10284e793bd38f61e6aef1cbfa131c3ad546e72421fe4a3ff",
+   "ContextV": "64cc0fac59f45b9b2ace75856f409ac830ccc64f2fff",
+   "Bits": 241,
+   "Result": "00f17279fc5b8f842d30fbe5a7afc109468671e6da33fec996d6a7c170e37f"
+  },
+  {
+   "Name": "26_SHA256_243",
+   "Z": "ff2eedae675949118e6ddb242edb",
+   "Label": "CFB",
+   "ContextU": "327ad7f3340273e992ff",
+   "ContextV": "00",
+   "Bits": 243,
+   "Result": "050eb07afc226592e08f6e8cbf7856969d565b7bccb4bc6caa5292eaf6eeb9"
+  },
+  {
+   "Name": "27_SHA256_250",
+   "Z": "ff739afe0f",
+   "Label": "STORAGE",
+   "ContextU": "a2c096d007a0ba160cb38065cc11205b2b433e53e8320a44c34907b15bff",
+   "ContextV": "ff85d3c6e10a7cd01e864680c30b",
+   "Bits": 250,
+   "Result": "0377bc98e95ee8e36d2ff9346c3f1ca9988f8044623845be4c6a0763c6045ab7"
+  },
+  {
+   "Name": "28_SHA256_3",
+   "Z": "ace0b616d2536451ca1fe0d9744107b88e5500",
+   "Label": "IDENTITY",
+   "ContextU": "e5aeb5370365c400",
+   "ContextV": "2e3345f6e9cca8341eb82e4098fe",
+   "Bits": 3,
+   "Result": "07"
+  },
+  {
+   "Name": "29_SHA256_350",
+   "Z": "00238368a5",
+   "Label": "STORAGE",
+   "ContextU": "33b6eb7d2af74f89510b96562341e0c2d360f4ff",
+   "ContextV": "2446",
+   "Bits": 350,
+   "Result": "2c9459c415d257ffe9d5a95dd4ceecab9d5a5e9b825080a4a05a0504e73db63784d39279600fa3a6aa5bc019"
+  },
+  {
+   "Name": "30_SHA256_475",
+   "Z": "2b418b9f09962bff",
+   "Label": "SECRET",
+   "ContextU": "ffed8a9f771bcc6b11e0e036d832f9b9c910a63277fd",
+   "ContextV": "01394db684834375e79357d836c0b3a19298018fa9f99deaf61737b0c35403ff",
+   "Bits": 475,
+   "Result": "01ae04951e969a70b08f5e5bf0ba7218a60593160d1c4282e013967c1fb577323582d81aaff3ce11b074cec39e75bfc958d7b8bc6c6bab3b0a1ce415"
+  },
+  {
+   "Name": "31_SHA256_491",
+   "Z": "c7f03a7fede39dff",
+   "Label": "CFB",
+   "ContextU": "",
+   "ContextV": "ff1302f28891ef4df39bb8a82e9f5aa0226f598bc994a07836af",
+   "Bits": 491,
+   "Result": "002d3433684fadcd03ac89b589a5e02bdb39f77732d6797a7c29949cfa974ef7174a85696f23a488e61cf4597083c06a5941534072a0188e5b51935bad34"
+  },
+  {
+   "Name": "32_SHA256_585",
+   "Z": "ff9b2bcf5791db655fe705c3",
+   "Label": "INTEGRITY",
+   "ContextU": "d32c78c8dd9a31b22fbd2f3f05f16ed1133534ff",
+   "ContextV": "7ae503834e15e6a80b422a118023ddee20fa9f31fa00",
+   "Bits": 585,
+   "Result": "00f2607c7f2115ebfa789e9e0ce1dbf79ee94ee846641597655f59f5b327a5020c0b65c603f7e07d414a8ad2d53a3cb71fe478f37c3d701b743437023f6c56b31613e0e8704d22c5a4f5"
+  },
+  {
+   "Name": "33_SHA256_6",
+   "Z": "00",
+   "Label": "IDENTITY",
+   "ContextU": "9829e2f54b5aeb6e73a154b17de184876400",
+   "ContextV": "00",
+   "Bits": 6,
+   "Result": "31"
+  },
+  {
+   "Name": "34_SHA256_671",
+   "Z": "ff3e265fe983dc67f4ce7c1e3f6dfc495862d821a6cb4aa23d37",
+   "Label": "ATH",
+   "ContextU": "00bcbb",
+   "ContextV": "ff8f508dfbbf046104e7b89031507e75b61fcb1560445e37488b2f",
+   "Bits": 671,
+   "Result": "1351c8626658afaa70ef235a4ef4407a1b16fb38416a713d688b93e9e37c9fb9f4be0f0fcd29378991e548644ba348960b6640c6b42b8bd473fd69265619007834ec4f91f09b6bb8d410eb9bbe82efe39ca67558"
+  },
+  {
+   "Name": "35_SHA256_68",
+   "Z": "00709341f36de43ce1746a775f9d4e5899dddf95c0ec19adf1a71e978bda",
+   "Label": "OBFUSCATE",
+   "ContextU": "f0284923777eeb45abfb2524ff",
+   "ContextV": "4ce39c8225d563063d3fc9374600cce7f506b4c5918704393943613fa1e2ec00",
+   "Bits": 68,
+   "Result": "0b2417baf532cd7242"
+  },
+  {
+   "Name": "36_SHA256_697",
+   "Z": "009c20a94bd12571ea34ddb0a9b34b9c97be89299f663559",
+   "Label": "ATH",
+   "ContextU": "00fa",
+   "ContextV": "00edb2be52273344d10906d0aebb18af4aa1096d225bf5c04d44d254",
+   "Bits": 697,
+   "Result": "017ff554d347f0f8a70f6ed4329d3ab9342f05919e6e351ad8b895985f66589a6480ff006f751fb701cb8db9f4c06c99b23c6c7850ec63f71e05b1a502141c6bd159c4c444b23da781b452bd71e93913b73c3d0626b35395"
+  },
+  {
+   "Name": "37_SHA256_728",
+   "Z": "6cbfdee9e66367b676",
+   "Label": "STORAGE",
+   "ContextU": "c303fe79ff",
+   "ContextV": "79e34519a8a32f13d400",
+   "Bits": 728,
+   "Result": "e59560660988b3d66e3a76bcc96110cc199bfa0418dca315f7070619e04fa0b6cdb2912db3786aaa34f2cad7dcee560eed2b4c3f7566e533e4a3bba9c9364397dd2ce45a0b85dde5c83fea27b4fb20bb0125346d24e5d9321f81b2"
+  },
+  {
+   "Name": "38_SHA256_790",
+   "Z": "0a4feeba73a500",
+   "Label": "XOR",
+   "ContextU": "009159d1f82def43cae0447c",
+   "ContextV": "3c7c181583c200",
+   "Bits": 790,
+   "Result": "15a5af54d99740c4c338ce659359bdbd75ed09a068c34b6ad7a0768b3a9d1f2fece92a66089b3cc7000039626a2f38e471ce0048853377ad6dc48b5b9b1f74a00681c8bbc37f0030ceff14d42899a1e66326b682943dc5a20bc78059178555f1800982"
+  },
+  {
+   "Name": "39_SHA256_795",
+   "Z": "ff2b9cb6e16fcc79a4f65236efad97cd7d56f080b98a2a74",
+   "Label": "ATH",
+   "ContextU": "3bff",
+   "ContextV": "00ef",
+   "Bits": 795,
+   "Result": "0565eaefb4080bfc495d13992a6b504cb65d7196e3c7842af030be0ce9a0a22a52ea44a5fcafd4271b360e60523f9123fb2a13b5fd4601eced5714247525545361c1fb0118318ce7d813c372c86a30bd15d3ac25f2e951852b23dc5739c14914426796ca"
+  },
+  {
+   "Name": "40_SHA256_804",
+   "Z": "",
+   "Label": "STORAGE",
+   "ContextU": "aa615764151a479c62e5314b2feabf7769420ebd2501cbfa904000",
+   "ContextV": "00a7",
+   "Bits": 804,
+   "Result": "022b54469ef48d6cc12a3f68289f239db1e5b5bbd77853f2038495d306bc2a67e23cfda762332c22694e03ee1a392a19874132de600d8e00d16a3b4b5c61297bea526f1849ceeb4ea0f650a84763ca685397fe3c6b32816153c04232c7b8764f234a8b2af6"
+  },
+  {
+   "Name": "41_SHA256_887",
+   "Z": "a91be985b1bf00",
+   "Label": "XOR",
+   "ContextU": "ff44e6962e1dc3b9c9d5c7450757",
+   "ContextV": "9b733abc00",
+   "Bits": 887,
+   "Result": "32d531e69a0825c7dc0d7a2b5c3eb545b67166cb99530cd455369378b8efb8a874f558f3fc2b39460bf3067b02b0a4aae6550cdb5b2cf4d6dcb7f0f4d9904e355ab1f4ff21652d5a9a7a0d96a1c0f02ffc8d2f1966cf862f0b8abfcf02c1f47cdee6388116aeeab2c416d39517f967"
+  },
+  {
+   "Name": "42_SHA256_953",
+   "Z": "00f6c4776ac43e",
+   "Label": "IDENTITY",
+   "ContextU": "a4c0309f00dcbced4e2a2e4cfc97ae5b01b925785b81d0bfbefca0ff",
+   "ContextV": "eb1aad24d55ee702c6c405e5eabaa3ba02f49ff1ff",
+   "Bits": 953,
+   "Result": "00702a8f95ab6178935864f2fce7b4863e09956888687eb3e4b1ba6793e4772e0cc5f91854a8ac3b035acf6b6a3f8d8ca7bab3ffc340ea19603ce5e484467dda51c62963791961309337cf1e67be8e1ef330d559b60171b4b89e6386acac0324db3341a8649b52bc7f7fb4f67095c16e88ef1ea4b442a9da"
+  },
+  {
+   "Name": "43_SHA256_963",
+   "Z": "1fcfe2e3e5c8b8a295245c3625ffdbf029bc82edff",
+   "Label": "OBFUSCATE",
+   "ContextU": "ff59f8dfeb42ffaff209da4467c98a42",
+   "ContextV": "fc3c5c37034a74826f2b030928ce91992a4641e9b55f0ad8a529e79f428dff",
+   "Bits": 963,
+   "Result": "058f9b32634064f8b75b23443cc4e18281404c673c846a36b0a27557b45fabababd8083ad41020154be21d0b8fa996d1b929e79612be5f5411e520534e34fe25dcd281814651ac8a434a682b05f893dce3ceed7c7e6d180d6d9a3006ddc9c8cb015f861afd5a0e19f6ab9eb84c2e5576632f8412c2fab75be3"
+  },
+  {
+   "Name": "44_SHA256_972",
+   "Z": "5cc9e7aef6abfaad17c3513b56ff9fa6bcb0",
+   "Label": "INTEGRITY",
+   "ContextU": "ff0609a803c9e0db44b26a8fae0ef6b507d6181737f649b03bf815d9ad80ab",
+   "ContextV": "ffc52b27f5",
+   "Bits": 972,
+   "Result": "02365e000fe61d05e4598569b058268dfbf756e180674d97b9d809649e3ae59bd55f7ef6d44bdbccbaa8ee859991c7f8e134b9dd839ca35b89e8ef0ab58e5513e290dc09118338863d1b7df5386b5297e6034f7a9ab852cd2f2aade951df1197849c6c4360831fae68cdfc77c86e1258e2cc7e7e62222d5b0ea2"
+  }
+ ],
+ "ecc_secret": [
+  {
+   "Name": "04_R_P256_SHA256_128",
+   "Description": "restricted ECC-P256 key using name alg SHA256, with symmetric scheme AES-CFB-128",
+   "Validated": "TPM2_StartAuthSession",
+   "Label": "SECRET",
+   "EphemeralPrivate": "5cea796303c5b3aba6c42334c0211c2b3ae62397740e97c9c3ade39756f4a71d",
+   "PublicKey": "0023000b000304600020bef56b8c1cc84e11edd717528d2cd99356bd2bbf8f015209c3f84aeeaba8e8a20006008000430010000300100020f126562cedff2fa344c6234085de4250112ecf72d0714336970de012ba977da9002017436ee1160921fdd2ed033e11ba04ed0cedf2ca462246118a359f8eb469b531",
+   "Secret": "cabb2edd36e5253664b558de2ddf8ac9deea99168ab0edb6c2d06a1d90c62c4e",
+   "Ciphertext": "0020544e4be9da6b7060a90307ed83cad6a9b45502f9e400bf0c3cb99f9a1dbe733b0020f1186daa24d1e57d0dc7b6700d2693068c6a5cef84c57fa7cbe5c04950b024f3"
+  },
+  {
+   "Name": "06_R_P256_SHA256_128",
+   "Description": "restricted ECC-P256 key using name alg SHA256, with symmetric scheme AES-CFB-128",
+   "Validated": "TPM2_StartAuthSession",
+   "Label": "SECRET",
+   "EphemeralPrivate": "a698ab4cd824ec0fe3399f6391d5aa8e6dd121293340b350060aed189c6e578a",
+   "PublicKey": "0023000b000304600020bef56b8c1cc84e11edd717528d2cd99356bd2bbf8f015209c3f84aeeaba8e8a20006008000430010000300100020f126562cedff2fa344c6234085de4250112ecf72d0714336970de012ba977da9002017436ee1160921fdd2ed033e11ba04ed0cedf2ca462246118a359f8eb469b531",
+   "Secret": "6ac958ce92952c481e26b81d82f56a719e26b353189d39f6892e8b9b749e4a61",
+   "Ciphertext": "0020ff6403c98b11b76e7b0d8ec42302e503f54a156ad07d2e374312606ad1e5e03c0020c47aad0374d0e18928b83a4aea79fae7bc097385eedc7006f2e5c21ef8765303"
+  }
+ ]
+}

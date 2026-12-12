@@ -16,6 +16,7 @@ import (
 // malformed or hostile response from making the parser misbehave.
 const (
 	maxResponse = 4096 // whole response; kernel TPM_BUFSIZE and TBS both use 4096
+	maxCommand  = 4096 // whole command; same limit
 	maxBuffer   = 1024 // TPM2B_MAX_BUFFER / sensitive data / NV data
 	maxDigest   = 64   // TPM2B_DIGEST, TPM2B_NONCE, TPM2B_AUTH
 	maxName     = 2 + maxDigest
@@ -247,7 +248,11 @@ func srkTemplate() []byte {
 // dictionary-attack protection (wrong auth returns TPM_RC_BAD_AUTH and never
 // counts toward lockout); without it, wrong auth returns TPM_RC_AUTH_FAIL
 // and counts toward the chip-wide lockout.
-func sealedTemplate(noDA bool) []byte {
+func sealedTemplate(noDA bool) []byte { return sealedPolicyTemplate(noDA, nil) }
+
+// sealedPolicyTemplate is sealedTemplate with an authPolicy digest (the
+// object then also accepts a policy session satisfying it).
+func sealedPolicyTemplate(noDA bool, policy []byte) []byte {
 	attrs := uint32(objFixedTPM | objFixedParent | objUserWithAuth)
 	if noDA {
 		attrs |= objNoDA
@@ -256,9 +261,9 @@ func sealedTemplate(noDA bool) []byte {
 	t.u16(AlgKeyedHash)
 	t.u16(AlgSHA256)
 	t.u32(attrs)
-	t.u16(0)       // authPolicy
-	t.u16(AlgNull) // scheme
-	t.u16(0)       // unique
+	t.tpm2b(policy) // authPolicy
+	t.u16(AlgNull)  // scheme
+	t.u16(0)        // unique
 	return t
 }
 

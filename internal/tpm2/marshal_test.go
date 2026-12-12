@@ -346,7 +346,7 @@ func TestNVUndefineRefusesMismatch(t *testing.T) {
 	foreign := CounterPublic(CofferNVIndex)
 	foreign.DataSize = 16 // someone else's index at our handle
 	ft := &fakeTransport{replies: [][]byte{nvReadPublicResp(foreign)}}
-	err := New(ft).NVUndefine(CofferNVIndex, nil, CounterPublic(CofferNVIndex))
+	err := New(ft).NVUndefine(CofferNVIndex, PasswordSession(nil), CounterPublic(CofferNVIndex))
 	if !errors.Is(err, ErrForeignIndex) {
 		t.Fatalf("err = %v, want ErrForeignIndex", err)
 	}
@@ -357,7 +357,7 @@ func TestNVUndefineRefusesMismatch(t *testing.T) {
 	ours := CounterPublic(CofferNVIndex)
 	ours.Attributes |= NVWritten
 	ft = &fakeTransport{replies: [][]byte{nvReadPublicResp(ours), okResp(true, nil, nil)}}
-	if err := New(ft).NVUndefine(CofferNVIndex, nil, CounterPublic(CofferNVIndex)); err != nil {
+	if err := New(ft).NVUndefine(CofferNVIndex, PasswordSession(nil), CounterPublic(CofferNVIndex)); err != nil {
 		t.Fatal(err)
 	}
 	if len(ft.sent) != 2 || binary.BigEndian.Uint32(ft.sent[1][6:]) != ccNVUndefineSpace {
@@ -365,7 +365,7 @@ func TestNVUndefineRefusesMismatch(t *testing.T) {
 	}
 	// The expected public must itself name the index being undefined.
 	ft = &fakeTransport{}
-	if err := New(ft).NVUndefine(CofferNVIndex, nil, CounterPublic(CofferNVIndex+1)); !errors.Is(err, ErrForeignIndex) || len(ft.sent) != 0 {
+	if err := New(ft).NVUndefine(CofferNVIndex, PasswordSession(nil), CounterPublic(CofferNVIndex+1)); !errors.Is(err, ErrForeignIndex) || len(ft.sent) != 0 {
 		t.Fatalf("mismatched expect: %v, %d sent", err, len(ft.sent))
 	}
 }

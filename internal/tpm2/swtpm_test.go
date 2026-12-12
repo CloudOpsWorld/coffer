@@ -82,7 +82,7 @@ func TestSwtpmNVCounter(t *testing.T) {
 	if err := tp.NVDefineCounter(testNVIndex, nil); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = tp.NVUndefine(testNVIndex, nil, CounterPublic(testNVIndex)) })
+	t.Cleanup(func() { _ = tp.NVUndefine(testNVIndex, PasswordSession(nil), CounterPublic(testNVIndex)) })
 	var rc *RCError
 	if err := tp.NVDefineCounter(testNVIndex, nil); !errors.As(err, &rc) || !rc.IsNVDefined() {
 		t.Fatalf("second define: %v", err)
@@ -115,7 +115,7 @@ func TestSwtpmNVCounter(t *testing.T) {
 	if err != nil || !pub.Written() || !pub.MatchesTemplate(CounterPublic(testNVIndex)) {
 		t.Fatalf("public after increment %+v %v", pub, err)
 	}
-	if err := tp.NVUndefine(testNVIndex, nil, CounterPublic(testNVIndex)); err != nil {
+	if err := tp.NVUndefine(testNVIndex, PasswordSession(nil), CounterPublic(testNVIndex)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := tp.NVReadPublic(testNVIndex); !isHandleErr(err) {
@@ -130,8 +130,8 @@ func TestNVUndefineRefusesForeignIndex(t *testing.T) {
 	if err := tp.nvDefineSpace(foreign, nil); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = tp.NVUndefine(testNVIndex, nil, foreign) })
-	if err := tp.NVUndefine(testNVIndex, nil, CounterPublic(testNVIndex)); !errors.Is(err, ErrForeignIndex) {
+	t.Cleanup(func() { _ = tp.NVUndefine(testNVIndex, PasswordSession(nil), foreign) })
+	if err := tp.NVUndefine(testNVIndex, PasswordSession(nil), CounterPublic(testNVIndex)); !errors.Is(err, ErrForeignIndex) {
 		t.Fatalf("err = %v, want ErrForeignIndex", err)
 	}
 	if pub, err := tp.NVReadPublic(testNVIndex); err != nil || !pub.Equal(foreign) {

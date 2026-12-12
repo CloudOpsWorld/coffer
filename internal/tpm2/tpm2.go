@@ -37,22 +37,29 @@ const (
 	stNoSessions = 0x8001
 	stSessions   = 0x8002
 
-	ccNVUndefineSpace = 0x00000122
-	ccNVDefineSpace   = 0x0000012A
-	ccCreatePrimary   = 0x00000131
-	ccNVIncrement     = 0x00000134
-	ccNVRead          = 0x0000014E
-	ccCreate          = 0x00000153
-	ccLoad            = 0x00000157
-	ccUnseal          = 0x0000015E
-	ccFlushContext    = 0x00000165
-	ccNVReadPublic    = 0x00000169
-	ccGetCapability   = 0x0000017A
-	ccGetRandom       = 0x0000017B
+	ccNVUndefineSpace  = 0x00000122
+	ccNVDefineSpace    = 0x0000012A
+	ccCreatePrimary    = 0x00000131
+	ccNVIncrement      = 0x00000134
+	ccNVRead           = 0x0000014E
+	ccCreate           = 0x00000153
+	ccLoad             = 0x00000157
+	ccUnseal           = 0x0000015E
+	ccFlushContext     = 0x00000165
+	ccPolicyAuthValue  = 0x0000016B
+	ccNVReadPublic     = 0x00000169
+	ccStartAuthSession = 0x00000176
+	ccGetCapability    = 0x0000017A
+	ccGetRandom        = 0x0000017B
 
 	capTPMProperties = 0x00000006
 	ptFixed          = 0x00000100
 	ptVar            = 0x00000200
+
+	ptLockoutCounter  = 0x0000020E // TPM_PT_LOCKOUT_COUNTER
+	ptMaxAuthFail     = 0x0000020F // TPM_PT_MAX_AUTH_FAIL
+	ptLockoutInterval = 0x00000210 // TPM_PT_LOCKOUT_INTERVAL (seconds)
+	ptLockoutRecovery = 0x00000211 // TPM_PT_LOCKOUT_RECOVERY (seconds)
 )
 
 // ErrNoTPM: this platform or machine has no usable TPM 2.0.
@@ -201,56 +208,110 @@ func rcString(rc uint32) string {
 	return "unknown response code"
 }
 
-// Session authorizes a handle in a command. Implementations live in this
-// package: PasswordSession here, salted HMAC sessions in session.go.
+// Session authorizes one handle of a command. Implementations live in
+// this package: PasswordSession here, salted HMAC and policy sessions in
+// session.go. The interface is sealed (unexported methods).
 //
-// authCommand returns the TPMS_AUTH_COMMAND for one command and the
-// parameter area to send (an encrypting session rewrites the first
-// parameter). names are the names of the command's handles, filled only
-// when needsNames reports true. authResponse checks the TPMS_AUTH_RESPONSE
-// and returns the response parameters (decrypted if needed).
+// run drives a command's sessions in this order (TCG TPM 2.0 Part 1 §19.6
+// and §21):
+//
+//  1. begin, per session: start a command attempt (fresh nonceCaller) and
+//     say whether this session encrypts the first command parameter and/or
+//     decrypts the first response parameter. run offers parameter
+//     encryption only to the first session and only where the command's
+//     first parameter is a TPM2B (paramEncFor); the TPM rejects the
+//     decrypt/encrypt attribute anywhere else.
+//  2. encrypt: the first command parameter's data bytes, in place.
+//  3. authCommand, per session: the TPMS_AUTH_COMMAND, whose HMAC covers
+//     the on-wire (encrypted) parameters.
+//  4. authResponse, per session: check the TPMS_AUTH_RESPONSE over the
+//     on-wire response parameters and take the new nonceTPM.
+//  5. decrypt: the first response parameter, only after every check.
+//
+// names are the names of all the command's handles, filled only when a
+// session's needsNames reports true.
 type Session interface {
 	needsNames() bool
-	authCommand(cc uint32, names [][]byte, params []byte) (area, outParams []byte, err error)
-	authResponse(cc uint32, params, area []byte) (outParams []byte, err error)
+	begin(allowCmd, allowRsp bool) (encCmd, decRsp bool, err error)
+	encrypt(p []byte) error
+	authCommand(cc uint32, names [][]byte, params []byte) (area []byte, err error)
+	authResponse(cc uint32, params, area []byte) error
+	decrypt(p []byte) error
 }
 
 type passwordSession struct{ auth []byte }
 
 // PasswordSession authorizes with a plaintext authValue (TPM_RS_PW). The
-// value crosses the bus in clear; use a salted session (Task 5) for
-// secrets.
+// value crosses the bus in clear; use a salted session (StartSaltedSession)
+// for secrets.
 func PasswordSession(auth []byte) Session {
 	return passwordSession{auth: append([]byte(nil), auth...)}
 }
 
-func (passwordSession) needsNames() bool { return false }
+func (passwordSession) needsNames() bool                     { return false }
+func (passwordSession) begin(bool, bool) (bool, bool, error) { return false, false, nil }
+func (passwordSession) encrypt([]byte) error {
+	return errors.New("tpm2: password session cannot encrypt")
+}
+func (passwordSession) decrypt([]byte) error {
+	return errors.New("tpm2: password session cannot decrypt")
+}
 
-func (s passwordSession) authCommand(_ uint32, _ [][]byte, params []byte) ([]byte, []byte, error) {
+func (s passwordSession) authCommand(uint32, [][]byte, []byte) ([]byte, error) {
 	if len(s.auth) > maxDigest {
-		return nil, nil, fmt.Errorf("tpm2: authValue of %d bytes over the %d-byte limit", len(s.auth), maxDigest)
+		return nil, fmt.Errorf("tpm2: authValue of %d bytes over the %d-byte limit", len(s.auth), maxDigest)
 	}
 	var b buf
 	b.u32(uint32(rsPW))
 	b.u16(0) // nonceCaller: empty
 	b.u8(0)  // sessionAttributes
 	b.tpm2b(s.auth)
-	return b, params, nil
+	return b, nil
 }
 
-func (passwordSession) authResponse(_ uint32, params, area []byte) ([]byte, error) {
+func (passwordSession) authResponse(_ uint32, _, area []byte) error {
 	// TPMS_AUTH_RESPONSE for TPM_RS_PW: empty nonce, attributes, empty hmac.
 	r := reader{p: area}
 	nonce := r.tpm2b(maxDigest)
 	_ = r.u8()
 	hmac := r.tpm2b(maxDigest)
 	if err := r.end(); err != nil {
-		return nil, err
+		return err
 	}
 	if len(nonce) != 0 || len(hmac) != 0 {
-		return nil, errors.New("tpm2: password session response carries a nonce or HMAC")
+		return errors.New("tpm2: password session response carries a nonce or HMAC")
 	}
-	return params, nil
+	return nil
+}
+
+// paramEnc says whether a command's first command / response parameter is
+// a TPM2B, i.e. whether a session may set decrypt / encrypt on it (Part 3,
+// each command's parameter table). Commands not listed allow neither.
+type paramEnc struct{ cmd, rsp bool }
+
+var paramEncTable = map[uint32]paramEnc{
+	ccCreatePrimary:   {cmd: true, rsp: true},  // inSensitive / outPublic
+	ccCreate:          {cmd: true, rsp: true},  // inSensitive / outPrivate
+	ccLoad:            {cmd: true, rsp: true},  // inPrivate / name
+	ccUnseal:          {cmd: false, rsp: true}, // (no parameters) / outData
+	ccNVDefineSpace:   {cmd: true, rsp: false}, // auth / (none)
+	ccNVRead:          {cmd: false, rsp: true}, // size (UINT16) / data
+	ccNVUndefineSpace: {},                      // no parameters either way
+	ccNVIncrement:     {},
+}
+
+func paramEncFor(cc uint32) paramEnc { return paramEncTable[cc] }
+
+// firstTPM2B returns the data bytes of the TPM2B at the start of p.
+func firstTPM2B(p []byte) ([]byte, error) {
+	if len(p) < 2 {
+		return nil, errors.New("tpm2: first parameter is not a TPM2B")
+	}
+	n := int(binary.BigEndian.Uint16(p))
+	if n > len(p)-2 {
+		return nil, errors.New("tpm2: first parameter TPM2B overruns the parameters")
+	}
+	return p[2 : 2+n], nil
 }
 
 // cmdSpec describes one command.
@@ -259,34 +320,65 @@ type cmdSpec struct {
 	handles  []Handle
 	sessions []Session // one per authorized handle, in handle order
 	params   []byte
-	nOutH    int // handles in the response
+	nOutH    int      // handles in the response
+	names    [][]byte // handle names to authorize over; nil: look them up
 }
 
 // run sends a command and returns the response handles and parameters.
 // TPM warnings meaning "try again" are retried a few times. The command
-// buffer (which may hold secrets) is cleared after sending.
+// buffer (which may hold secrets) is cleared after sending; c.params is
+// never modified (encryption works on a copy, since a retry reuses it).
 func (t *TPM) run(c cmdSpec) ([]Handle, []byte, error) {
 	if len(c.sessions) > 3 || len(c.sessions) > len(c.handles) {
 		return nil, nil, errors.New("tpm2: bad session count")
 	}
-	var names [][]byte
-	for _, s := range c.sessions {
-		if s.needsNames() {
-			names = t.handleNames(c.handles)
-			break
+	names := c.names
+	if names == nil {
+		for _, s := range c.sessions {
+			if s.needsNames() {
+				names = t.handleNames(c.handles)
+				break
+			}
 		}
+	} else if len(names) != len(c.handles) {
+		return nil, nil, errors.New("tpm2: names do not match the handles")
 	}
+	pe := paramEncFor(c.cc)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for attempt := 0; ; attempt++ {
-		params := c.params
-		var auth buf
-		for _, s := range c.sessions {
-			area, p, err := s.authCommand(c.cc, names, params)
+		params := append([]byte(nil), c.params...)
+		encIdx, decIdx := -1, -1
+		for i, s := range c.sessions {
+			e, d, err := s.begin(i == 0 && pe.cmd, i == 0 && pe.rsp)
 			if err != nil {
+				clear(params)
 				return nil, nil, err
 			}
-			params = p
+			if e {
+				encIdx = i
+			}
+			if d {
+				decIdx = i
+			}
+		}
+		if encIdx >= 0 {
+			p, err := firstTPM2B(params)
+			if err == nil {
+				err = c.sessions[encIdx].encrypt(p)
+			}
+			if err != nil {
+				clear(params)
+				return nil, nil, err
+			}
+		}
+		var auth buf
+		for _, s := range c.sessions {
+			area, err := s.authCommand(c.cc, names, params)
+			if err != nil {
+				clear(params)
+				return nil, nil, err
+			}
 			auth = append(auth, area...)
 		}
 		var b buf
@@ -305,7 +397,8 @@ func (t *TPM) run(c cmdSpec) ([]Handle, []byte, error) {
 			b = append(b, auth...)
 		}
 		b = append(b, params...)
-		if len(b) > maxResponse {
+		clear(params)
+		if len(b) > maxCommand {
 			clear(b)
 			return nil, nil, fmt.Errorf("tpm2: command of %d bytes too large", len(b))
 		}
@@ -325,9 +418,23 @@ func (t *TPM) run(c cmdSpec) ([]Handle, []byte, error) {
 			return nil, nil, err
 		}
 		for i, s := range c.sessions {
-			if rp, err = s.authResponse(c.cc, rp, areas[i]); err != nil {
+			if err := s.authResponse(c.cc, rp, areas[i]); err != nil {
+				clear(raw)
 				return nil, nil, err
 			}
+		}
+		if decIdx >= 0 {
+			out := append([]byte(nil), rp...)
+			clear(raw)
+			p, err := firstTPM2B(out)
+			if err == nil {
+				err = c.sessions[decIdx].decrypt(p)
+			}
+			if err != nil {
+				clear(out)
+				return nil, nil, err
+			}
+			rp = out
 		}
 		return hs, rp, nil
 	}
