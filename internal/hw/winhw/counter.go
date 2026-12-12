@@ -35,8 +35,9 @@ import (
 // the file or putting back an older copy (DPAPI is keyed to the user, not
 // to a monotonic hardware state), so the counter reports StrengthSoftware:
 // it is the accepted R18 trade-off, the same rollback bound as the soft
-// counter, plus confidentiality/integrity against other users and offline
-// edits that do not hold the user's DPAPI master key.
+// counter (an older blob can be replayed). DPAPI only stops forging a new
+// value without the user's DPAPI master key; other users are kept out by
+// the profile's inherited ACL on the data directory, not by DPAPI.
 const (
 	counterFileName = "counter2.dpapi"
 	counterMagic    = "coffer-ctr-v1\x00"
