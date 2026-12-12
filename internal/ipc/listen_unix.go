@@ -140,3 +140,7 @@ func rawFD(c net.Conn, f func(fd int) error) error {
 	}
 	return ferr
 }
+
+// EndpointOwner is meaningful on Windows only (B-15): a Unix socket lives
+// in the current user's 0700 directory, so it is never foreign.
+func EndpointOwner(string) (owner string, foreign bool, err error) { return "", false, nil }

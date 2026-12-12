@@ -161,3 +161,30 @@ func TestClientGoneBeforeAcceptIsDropped(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// B-15: the owner of an existing pipe is reported, and classified as
+// foreign unless it is the current user, LocalSystem or Administrators.
+func TestEndpointOwner(t *testing.T) {
+	name := "coffer-owner-test-" + strconv.Itoa(os.Getpid())
+	l, err := Listen(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	me, _ := currentUserSID()
+	owner, foreign, err := EndpointOwner(name)
+	if err != nil || foreign || owner != me.String() {
+		t.Fatalf("own pipe: %q %v %v", owner, foreign, err)
+	}
+	for sid, want := range map[string]bool{
+		me.String():           false,
+		"S-1-5-18":            false, // LocalSystem (the OpenSSH service)
+		"S-1-5-32-544":        false, // Administrators (a service's default owner)
+		"S-1-5-21-1-2-3-1001": true,
+		"S-1-5-21-9-9-9-500":  true,
+	} {
+		if got := foreignOwner(sid, me.String()); got != want {
+			t.Errorf("foreignOwner(%s) = %v, want %v", sid, got, want)
+		}
+	}
+}

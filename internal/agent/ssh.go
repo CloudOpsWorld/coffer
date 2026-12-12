@@ -22,6 +22,7 @@ import (
 	"coffer/internal/ipc"
 	"coffer/internal/policy"
 	"coffer/internal/sshagent"
+	"coffer/internal/store"
 	"coffer/internal/vault"
 )
 
@@ -46,6 +47,10 @@ func (s *Server) listenSSH() (net.Listener, error) {
 	l, err := listen(s.SSHSocket)
 	if errors.Is(err, ipc.ErrInUse) {
 		if runtime.GOOS == "windows" {
+			if w := sshOwnerWarning(s.SSHSocket); w != "" {
+				log.Printf("coffer agent: %s", w)
+				return nil, fmt.Errorf("%w: %s (%w)", ErrSSHEndpointInUse, w, err)
+			}
 			return nil, fmt.Errorf("%w: SSH agent pipe %s is held by another process, usually the Windows "+
 				"OpenSSH ssh-agent service (\"OpenSSH Authentication Agent\"), or another signed-in user's agent "+
 				"(fast user switching); to let coffer serve SSH keys, stop it, e.g. for the service in an elevated "+
@@ -57,6 +62,39 @@ func (s *Server) listenSSH() (net.Listener, error) {
 		return nil, fmt.Errorf("agent: SSH agent endpoint: %w", err)
 	}
 	return l, nil
+}
+
+// sshOwnerWarning returns a warning if the existing SSH endpoint name is
+// held by another user's process (B-15: on Windows, the well-known pipe is
+// not checked by ssh.exe, which then sends every SSH request there), or
+// if its owner cannot be read; "" if it is the user's own or the OpenSSH
+// service's.
+func sshOwnerWarning(name string) string {
+	owner, foreign, err := ipc.EndpointOwner(name)
+	switch {
+	case err != nil:
+		return fmt.Sprintf("the owner of SSH agent pipe %s could not be checked (%v); if it is not the OpenSSH "+
+			"Authentication Agent service, ssh sends your SSH requests to whoever holds it", name, err)
+	case foreign:
+		return fmt.Sprintf("SECURITY WARNING: SSH agent pipe %s is held by a process of ANOTHER user (owner %s), "+
+			"not by you or the OpenSSH service; ssh sends your SSH requests to that process: find and stop it "+
+			"before using ssh", name, owner)
+	}
+	return ""
+}
+
+// SSHEndpointWarning is the B-15 owner check of the production SSH
+// endpoint (store.SSHSocketPath) for an agent that runs without SSH
+// because the endpoint is held: "" when it is fine or not applicable.
+func SSHEndpointWarning() string {
+	if runtime.GOOS != "windows" {
+		return ""
+	}
+	p, err := store.SSHSocketPath()
+	if err != nil {
+		return ""
+	}
+	return sshOwnerWarning(p)
 }
 
 // serveSSH accepts SSH agent connections until l is closed. They count

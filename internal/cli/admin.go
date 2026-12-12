@@ -523,13 +523,20 @@ func cmdAgent(e *Env, args []string) error {
 		// Auto-started: a dead agent would break every command; keep the
 		// vault usable and say why SSH is off (agent.log, coffer status).
 		fmt.Fprintf(e.Stderr, "WARNING: %v\nWARNING: running WITHOUT the SSH agent\n", err)
-		err = serveAgent(ctx, e, dir, true, "SSH endpoint held by another process")
+		reason := "SSH endpoint held by another process"
+		var notes []string
+		if w := agent.SSHEndpointWarning(); w != "" { // B-15: in status and every unlock entry
+			reason += "; " + w
+			notes = append(notes, w)
+		}
+		err = serveAgent(ctx, e, dir, true, reason, notes...)
 	}
 	return err
 }
 
-func serveAgent(ctx context.Context, e *Env, dir string, noSSH bool, noSSHReason string) error {
+func serveAgent(ctx context.Context, e *Env, dir string, noSSH bool, noSSHReason string, notes ...string) error {
 	sel := e.Backends(dir)
+	sel.Notes = append(sel.Notes, notes...)
 	if sel.Hint != "" {
 		fmt.Fprintln(e.Stderr, "hint: "+sel.Hint)
 	}
