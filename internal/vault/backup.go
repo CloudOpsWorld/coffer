@@ -148,6 +148,10 @@ type FileInfo struct {
 	Generation    uint64
 	BackupSignPub ed25519.PublicKey
 	SlotTypes     []string // in header order: "device", "recovery", "transfer"
+	// The device slot's backend and handle ("", nil if none); like
+	// everything here, not authenticated.
+	DeviceBackend string
+	DeviceHandle  []byte
 }
 
 // InspectFile validates a vault file's layout and header (nothing is
@@ -164,6 +168,9 @@ func InspectFile(b []byte) (FileInfo, error) {
 	}
 	for _, s := range h.Slots {
 		fi.SlotTypes = append(fi.SlotTypes, s.Type)
+	}
+	if ds := h.deviceSlot(); ds != nil {
+		fi.DeviceBackend, fi.DeviceHandle = ds.Backend, slices.Clone(ds.Handle)
 	}
 	return fi, nil
 }

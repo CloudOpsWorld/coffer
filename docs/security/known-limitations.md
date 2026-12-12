@@ -177,6 +177,18 @@ temporary key is deleted on completion, replacement or expiry. With the
 passphrase-only fallback the Plan 1 behaviour remains. Delete the transfer
 file after `enroll-complete`.
 
+`pending-enroll.key` is not authenticated, yet it names the hardware key
+coffer deletes when a request expires or is replaced (audit finding A-02).
+The request key is enrolled by the same backend as the vault's device key,
+so a planted file could name the vault's own key. coffer therefore never
+deletes a handle equal to the device handle of the vault in the data
+directory, and the backend name must be well formed. A planted file can
+still name some other key of that backend that carries coffer's prefix
+(another data directory's vault key, for example); distinct request-key
+names that the backends can check are a backend change, not made yet. The
+attacker needs write access to the data directory, which same-user code
+has anyway.
+
 ## 4. Rollback counter is a plain file
 
 **Status: fixed in Plan 2 on Linux when the TPM is accessible** (TPM NV

@@ -292,7 +292,12 @@ func validCounterKind(k string) bool {
 // validBackendName bounds a device slot's backend name (unauthenticated
 // header data that reaches error text and the audit log, final-review
 // M5): 1 to 64 characters of [a-z0-9-], like every backend coffer has.
-func validBackendName(b string) bool {
+func validBackendName(b string) bool { return ValidBackendName(b) }
+
+// ValidBackendName reports whether b is a well-formed device backend name
+// (1 to 64 characters of [a-z0-9-]); for other unauthenticated files that
+// name a backend (transfer's pending-enroll.key).
+func ValidBackendName(b string) bool {
 	if len(b) == 0 || len(b) > 64 {
 		return false
 	}

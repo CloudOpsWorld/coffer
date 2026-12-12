@@ -359,7 +359,8 @@ func parseHWKey(b []byte) (hwKeyFile, bool) {
 	if len(b) == 32 || len(b) == 0 || b[0] != '{' || len(b) > 2*hw.MaxHandleLen {
 		return hk, false
 	}
-	if err := json.Unmarshal(b, &hk); err != nil || hk.Backend == "" || len(hk.Handle) == 0 || len(hk.Handle) > hw.MaxHandleLen {
+	if err := json.Unmarshal(b, &hk); err != nil || !vault.ValidBackendName(hk.Backend) || len(hk.Handle) == 0 ||
+		len(hk.Handle) > hw.MaxHandleLen {
 		return hk, false
 	}
 	return hk, true
@@ -378,10 +379,28 @@ func backendFor(known hw.Backend, name string) (hw.Backend, error) {
 	return hw.Lookup(name, d)
 }
 
+// errVaultHandle: pending-enroll.key names the vault's own device key.
+var errVaultHandle = errors.New("transfer: the pending enrollment request's key file names this machine's vault " +
+	"device key (it was tampered with); that key was NOT deleted")
+
 // deleteHWKey deletes a request's hardware key (its backend is resolved by
 // name, preferring known; the backend checks the handle is one of
-// coffer's).
+// coffer's). pending-enroll.key is not authenticated, and the request key
+// is enrolled by the same backend as the vault's device key, so a handle
+// equal to the device handle of the vault at store.VaultPath() is never
+// deleted (audit finding A-02): coffer must not destroy the vault's
+// non-exportable key because of a planted file.
 func deleteHWKey(known hw.Backend, hk hwKeyFile) error {
+	if vp, err := store.VaultPath(); err != nil {
+		return err
+	} else if b, err := os.ReadFile(vp); err == nil {
+		if fi, err := vault.InspectFile(b); err == nil && fi.DeviceBackend == hk.Backend &&
+			bytes.Equal(fi.DeviceHandle, hk.Handle) {
+			return errVaultHandle
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("transfer: check the request key against the vault: %w", err)
+	}
 	be, err := backendFor(known, hk.Backend)
 	if err != nil {
 		return fmt.Errorf("transfer: delete the request's %s key: %w", hk.Backend, err)
@@ -424,7 +443,9 @@ func loadLocked(known hw.Backend, dataPath, keyPath string) (*Request, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer secmem.Wipe(fileKey)
+	// A closure: fileKey is replaced by the hardware seed key below, which
+	// must be wiped too (audit finding A-08).
+	defer func() { secmem.Wipe(fileKey) }()
 	if hk, ok := parseHWKey(fileKey); ok {
 		// Expired: removed without asking the device.
 		if !now().Before(time.Unix(hk.Expires, 0)) {
@@ -542,7 +563,7 @@ func clearFiles(be hw.Backend, paths ...string) error {
 		}
 	}
 	for _, p := range paths {
-		fi, err := os.Lstat(p)
+		fi, err := lstatPinned(p)
 		if os.IsNotExist(err) {
 			continue
 		}
@@ -551,7 +572,7 @@ func clearFiles(be hw.Backend, paths ...string) error {
 			continue
 		}
 		if fi.Mode().IsRegular() {
-			errs = append(errs, overwrite(p, fi.Size()))
+			errs = append(errs, overwrite(p, fi))
 		}
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 			errs = append(errs, err)
@@ -560,14 +581,31 @@ func clearFiles(be hw.Backend, paths ...string) error {
 	return errors.Join(errs...)
 }
 
+// lstatPinned is os.Lstat with the file's identity fixed at once: on
+// Windows os.SameFile reads the file id lazily, by path, which would
+// compare a swapped-in file with itself.
+func lstatPinned(p string) (os.FileInfo, error) {
+	fi, err := os.Lstat(p)
+	if err == nil {
+		_ = os.SameFile(fi, fi)
+	}
+	return fi, err
+}
+
 // overwrite zeroes the file in place (best effort against later recovery
-// of the deleted blocks) and reports any failure.
-func overwrite(p string, size int64) error {
-	f, err := os.OpenFile(p, os.O_WRONLY, 0)
+// of the deleted blocks) and reports any failure. fi is the file's Lstat
+// result: the opened file must be that same file, so a symlink or another
+// file swapped in after the Lstat is never written (audit finding A-12).
+func overwrite(p string, fi os.FileInfo) error {
+	f, err := os.OpenFile(p, os.O_WRONLY|oNoFollow, 0)
 	if err != nil {
 		return fmt.Errorf("transfer: overwrite %s: %w", filepath.Base(p), err)
 	}
-	_, werr := f.Write(make([]byte, size))
+	if ofi, err := f.Stat(); err != nil || !os.SameFile(fi, ofi) {
+		f.Close()
+		return fmt.Errorf("transfer: overwrite %s: the file changed while it was being removed; not overwritten", filepath.Base(p))
+	}
+	_, werr := f.Write(make([]byte, fi.Size()))
 	serr := f.Sync()
 	cerr := f.Close()
 	if err := errors.Join(werr, serr, cerr); err != nil {
