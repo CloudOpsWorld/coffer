@@ -302,6 +302,9 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 	}
 	ch, err := s.plan(s.v, q)
 	if err != nil {
+		// Refused before any prompt: on record, rate-limited and unkeyed
+		// like other refusals a requester can trigger at will (B-08).
+		s.refusedUnprompted(r, "refused", q.Op, q.Args["name"], err)
 		s.mu.Unlock()
 		return fail(err)
 	}
@@ -402,7 +405,7 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 	case "delete":
 		return s.opDelete(s.v, &r, ch)
 	case "backup":
-		return s.opBackup(s.v, &r, q)
+		return s.opBackup(s.v, &r, q, ch)
 	case "enroll-approve":
 		return s.opEnrollApprove(s.v, &r, q, ch)
 	case "device-upgrade":
@@ -410,7 +413,7 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 	case "device-pin":
 		return s.opDevicePIN(&r, q, ch)
 	}
-	return s.keyOp(s.v, &r, q, pc)
+	return s.keyOp(s.v, &r, q, ch, pc)
 }
 
 // opDevicePIN enrolls the presence PIN (outside the vault; s.mu held, the
@@ -439,7 +442,7 @@ func (s *Server) opPut(v *vault.Vault, r *policy.Requester, q *Request, ch chang
 	it := ch.put
 	it.Secret = q.Secret // nil on update keeps the current secret
 	if err := v.Put(it); err != nil {
-		return fail(err) // Put changes nothing on error
+		return s.failApproved(r, "put", ch, err) // Put changes nothing on error
 	}
 	// Resolve the saved item by id (an update) or by exact name (a new
 	// item), never through Get's id-first lookup (B-06).
@@ -477,7 +480,7 @@ func savedItem(v *vault.Vault, id, name string) (vault.Item, error) {
 
 func (s *Server) opDelete(v *vault.Vault, r *policy.Requester, ch change) Response {
 	if err := v.Delete(ch.id); err != nil {
-		return fail(err)
+		return s.failApproved(r, "delete", ch, err)
 	}
 	s.gate.Revoke(ch.id)
 	e := event(audit.KindDelete, r)
@@ -492,13 +495,13 @@ func (s *Server) opDelete(v *vault.Vault, r *policy.Requester, ch change) Respon
 // opBackup: out must be absolute (the agent's working directory is not the
 // client's). Save first: backup.Write refuses unsaved changes; the audit
 // append comes after the write (it would dirty the vault again).
-func (s *Server) opBackup(v *vault.Vault, r *policy.Requester, q *Request) Response {
+func (s *Server) opBackup(v *vault.Vault, r *policy.Requester, q *Request, ch change) Response {
 	out := q.Args["out"]
 	if err := v.Save(); err != nil {
-		return fail(err)
+		return s.failApproved(r, "backup", ch, err)
 	}
 	if err := backup.Write(v, out); err != nil {
-		return fail(err)
+		return s.failApproved(r, "backup", ch, err)
 	}
 	e := event(audit.KindBackup, r)
 	e.Item = out
@@ -512,7 +515,7 @@ func (s *Server) opBackup(v *vault.Vault, r *policy.Requester, q *Request) Respo
 //
 // passwd applies pc, prepared by mutate without s.mu (KDF and device
 // backend call); the lock epoch was re-checked since.
-func (s *Server) keyOp(v *vault.Vault, r *policy.Requester, q *Request, pc *vault.PassphraseChange) Response {
+func (s *Server) keyOp(v *vault.Vault, r *policy.Requester, q *Request, ch change, pc *vault.PassphraseChange) Response {
 	switch q.Op {
 	case "passwd":
 		if err := v.ApplyPassphrase(pc); err != nil {
@@ -536,7 +539,7 @@ func (s *Server) keyOp(v *vault.Vault, r *policy.Requester, q *Request, pc *vaul
 	case "rotate-recovery":
 		rk, err := v.RotateRecovery()
 		if err != nil {
-			return fail(err)
+			return s.failApproved(r, q.Op, ch, err) // nothing changed
 		}
 		defer rk.Wipe()
 		if err := v.Save(); err != nil {
@@ -564,7 +567,7 @@ func (s *Server) keyOp(v *vault.Vault, r *policy.Requester, q *Request, pc *vaul
 		// Order (Task 7): Rekey -> Save (keys [..,old,new], head unchanged)
 		// -> RotateKey(old,new) -> SetLogHead -> Save; no Append in between.
 		if err := v.Rekey(); err != nil {
-			return fail(err)
+			return s.failApproved(r, q.Op, ch, err) // nothing changed
 		}
 		if err := v.Save(); err != nil {
 			s.discardLocked(q.Op, r)
@@ -619,15 +622,15 @@ func (s *Server) upgrades(v *vault.Vault) (slotMove bool, ctrMove string) {
 func (s *Server) opDeviceUpgrade(v *vault.Vault, r *policy.Requester, ch change, dc *vault.DeviceChange) Response {
 	slotMove, ctrMove := s.upgrades(v)
 	if slotMove != (dc != nil) {
-		return fail(ErrConflict) // changed since the confirmation
+		return s.failApproved(r, "device-upgrade", ch, ErrConflict) // changed since the confirmation
 	}
 	from := v.Protection()
 	if dc != nil {
 		if err := v.ApplyDevice(dc); err != nil {
 			if errors.Is(err, vault.ErrSlotChanged) {
-				return fail(ErrConflict)
+				err = ErrConflict
 			}
-			return fail(err) // nothing changed
+			return s.failApproved(r, "device-upgrade", ch, err) // nothing changed
 		}
 	}
 	if ctrMove != "" {
@@ -681,6 +684,38 @@ func (s *Server) opDeviceUpgrade(v *vault.Vault, r *policy.Requester, ch change,
 	return s.doneAfterSave(e)
 }
 
+// failApproved records (keyed while unlocked) a change that was approved
+// but failed without changing anything, with decision "error" (or
+// "conflict") and the cleaned error text, and returns the error (B-08).
+func (s *Server) failApproved(r *policy.Requester, op string, ch change, err error) Response {
+	e := event(audit.KindDenied, r)
+	e.Item, e.ItemID, e.Decision, e.Method = ch.item, ch.id, "error", op+": "+hw.CleanText(err.Error())
+	if errors.Is(err, ErrConflict) {
+		e.Decision = "conflict"
+	}
+	s.auditBestEffort(e)
+	return fail(err)
+}
+
+// refusedUnprompted records a request refused before any prompt (an
+// unknown item, a plan-stage refusal): rate-limited and unkeyed (see
+// refusalWindow), as a requester can trigger it at will; s.mu held.
+func (s *Server) refusedUnprompted(r policy.Requester, decision, op, item string, err error) {
+	write, suppressed := s.limitRefusal(refusalKey{displayExe(r), decision + " " + op}, item)
+	if !write {
+		return
+	}
+	e := event(audit.KindDenied, &r)
+	e.Item, e.Decision, e.Method = item, decision, op
+	if err != nil {
+		e.Method += ": " + hw.CleanText(err.Error())
+	}
+	if suppressed > 0 {
+		e.Method += fmt.Sprintf(" (+%d similar suppressed)", suppressed)
+	}
+	s.appendRefusal(e)
+}
+
 // doneAfterSave records e for a change already saved to disk. The change
 // stands either way, so an audit failure is reported in Data, not as Err.
 func (s *Server) doneAfterSave(e audit.Event) Response {
@@ -701,7 +736,7 @@ func (s *Server) opEnrollApprove(v *vault.Vault, r *policy.Requester, q *Request
 	at := time.Now()
 	fp, err := transfer.Approve(v, q.Args["code"], at)
 	if err != nil {
-		return fail(err) // nothing changed
+		return s.failApproved(r, q.Op, ch, err) // nothing changed
 	}
 	e := event(audit.KindEnrollApprove, r)
 	e.Item, e.Method = "new device "+fp, "enroll-approve"

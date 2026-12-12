@@ -291,9 +291,12 @@ func (s *Server) opList(v *vault.Vault, _ *policy.Requester, _ *Request) Respons
 	return okData(out)
 }
 
-func (s *Server) opShow(v *vault.Vault, _ *policy.Requester, q *Request) Response {
+func (s *Server) opShow(v *vault.Vault, r *policy.Requester, q *Request) Response {
 	it, err := v.Get(q.Args["name"])
 	if err != nil {
+		if errors.Is(err, vault.ErrNotFound) {
+			s.refusedUnprompted(*r, "not-found", q.Op, q.Args["name"], nil)
+		}
 		return fail(err)
 	}
 	return okData(metaOf(it))

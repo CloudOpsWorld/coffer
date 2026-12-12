@@ -450,3 +450,42 @@ func TestSuppressedRefusalsFlushed(t *testing.T) {
 		t.Fatalf("shutdown flush %+v", fl)
 	}
 }
+
+// B-08: a change that was approved but then failed, a plan-stage refusal
+// and a get of an unknown item are all on record.
+func TestFailuresAudited(t *testing.T) {
+	e := newEnv(t, soft.NewPresence(true), 0)
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	find := func(decision, method string) bool {
+		for _, ev := range e.events(t) {
+			if ev.Kind == audit.KindDenied && ev.Decision == decision && strings.Contains(ev.Method, method) {
+				return true
+			}
+		}
+		return false
+	}
+	// Plan stage: a backup into the data directory.
+	if err := c.Backup(e.dir + "/x.cofferbak"); err == nil {
+		t.Fatal("backup into the data dir accepted")
+	}
+	if !find("refused", "backup") {
+		t.Fatal("plan-stage refusal not audited")
+	}
+	// After approval: the backup cannot be written.
+	if err := c.Backup(t.TempDir() + "/missing/dir/x.cofferbak"); err == nil {
+		t.Fatal("backup into a missing directory succeeded")
+	}
+	if !find("error", "backup") {
+		t.Fatal("approved-then-failed backup not audited")
+	}
+	// An unknown item.
+	if _, err := c.Get("no-such-item"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("get unknown: %v", err)
+	}
+	if !find("not-found", audit.KindReveal) {
+		t.Fatal("get of an unknown item not audited")
+	}
+}

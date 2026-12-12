@@ -581,6 +581,9 @@ func (s *Server) use(ctx context.Context, nameOrID string, r policy.Requester, k
 		err = vault.ErrNotFound
 	}
 	if err != nil {
+		if errors.Is(err, vault.ErrNotFound) {
+			s.refusedUnprompted(r, "not-found", kind, nameOrID, nil) // probing is on record (B-08)
+		}
 		s.mu.Unlock()
 		return vault.Item{}, nil, err
 	}
@@ -645,6 +648,10 @@ func (s *Server) use(ctx context.Context, nameOrID string, r policy.Requester, k
 	}
 	secret, err := v.Reveal(it.ID)
 	if err != nil {
+		e := event(audit.KindDenied, &r)
+		e.Item, e.ItemID, e.Decision, e.Key = it.Name, it.ID, "error", keyFP
+		e.Method = kind + ": " + hw.CleanText(err.Error())
+		s.auditBestEffort(e)
 		return vault.Item{}, nil, err
 	}
 	if check != nil {
