@@ -179,3 +179,55 @@ func TestLockEventDuringUnlock(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// B-09: a user `lock` or a `shutdown` that arrives while an unlock is
+// opening the vault makes that unlock fail; after shutdown nothing
+// reopens the audit log.
+func TestLockOrShutdownDuringUnlock(t *testing.T) {
+	for _, op := range []string{"lock", "shutdown"} {
+		t.Run(op, func(t *testing.T) {
+			be := &hookBackend{}
+			e := newEnv(t, soft.NewPresence(true), 0, func(s *Server) {
+				be.FakeHardware = s.Backend.(*soft.FakeHardware)
+				s.Backend = be
+			})
+			c := e.client(t)
+			during := func() {
+				c2, err := Dial(e.sock)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer c2.Close()
+				if resp, err := c2.Call(Request{Op: op}); err != nil || !resp.OK {
+					t.Errorf("%s: %+v %v", op, resp, err)
+				}
+			}
+			be.during.Store(&during)
+			_, err := c.Unlock(pass)
+			if op == "shutdown" {
+				// The connection may close before the answer: the unlock
+				// must not have succeeded nor reopened the audit log.
+				if err == nil {
+					t.Fatal("unlock during shutdown succeeded")
+				}
+				e.srv.mu.Lock()
+				open, unlocked := e.srv.log != nil, e.srv.v != nil
+				e.srv.mu.Unlock()
+				if open || unlocked {
+					t.Fatalf("after shutdown: log open %v, vault unlocked %v", open, unlocked)
+				}
+				return
+			}
+			if !errors.Is(err, ErrLocked) {
+				t.Fatalf("unlock during %s: %v, want ErrLocked", op, err)
+			}
+			if st, _ := c.Status(); st.Unlocked {
+				t.Fatal("unlocked although locked during the unlock")
+			}
+			if uf, _ := lastOfKind(e.events(t), audit.KindUnlockFailed); uf.Decision != "locked" {
+				t.Fatalf("unlock-failed entry %+v", uf)
+			}
+		})
+	}
+}

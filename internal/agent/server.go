@@ -102,8 +102,8 @@ type Server struct {
 	log     *audit.Log   // nil until first needed
 	epoch   uint64       // bumped on every unlock and lock
 	// lockEvents counts OS lock events (and the loss of their stream),
-	// locked or not: an unlock that was under way when one arrived is
-	// refused (final-review M2).
+	// user lock and shutdown requests, locked or not: an unlock that was
+	// under way when one arrived is refused (final-review M2, B-09).
 	lockEvents uint64
 	lastUse    time.Time
 

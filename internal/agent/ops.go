@@ -55,6 +55,7 @@ func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Res
 		return s.opUnlock(r, q.Secret)
 	case "lock":
 		s.mu.Lock()
+		s.lockEvents++ // an unlock under way is refused (B-09)
 		s.lockLocked("user", &r)
 		s.mu.Unlock()
 		return Response{OK: true}
@@ -154,6 +155,7 @@ func (s *Server) opStatus() Response {
 func (s *Server) opShutdown(r policy.Requester) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.lockEvents++ // an unlock under way is refused (B-09)
 	s.flushRefusals()
 	if s.v != nil {
 		s.lockLocked("shutdown", &r)
@@ -193,12 +195,14 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err == nil && s.lockEvents != lockEvents {
-		// The screen locked or the machine went to sleep while the vault
-		// was being opened (KDF, a device prompt): do not install it.
+	if err == nil && (s.lockEvents != lockEvents || s.stopping) {
+		// The screen locked, the machine went to sleep, or a lock or
+		// shutdown was requested while the vault was being opened (KDF, a
+		// device prompt): do not install it. After shutdown appendLocked
+		// drops the entry (the log stays closed).
 		v.Close()
 		e := event(audit.KindUnlockFailed, &r)
-		e.Decision, e.Method = "locked", "an OS lock event arrived during the unlock"
+		e.Decision, e.Method = "locked", "a lock event, lock or shutdown arrived during the unlock"
 		s.appendLocked(e)
 		return fail(ErrLocked)
 	}
