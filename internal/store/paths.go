@@ -15,7 +15,10 @@ import (
 // ~/Library/Application Support/coffer on macOS, and
 // $XDG_DATA_HOME/coffer (default ~/.local/share/coffer) elsewhere.
 //
-// On Unix the directory is created 0700. On Windows no DACL is set here: the
+// On Unix the directory is created 0700, and an existing one is checked
+// (checkDir): a symlink or a directory owned by another user is refused,
+// and group/other permissions are removed (audit finding A-13). On
+// Windows no DACL is set here: the
 // default ACL inherited from %APPDATA% already restricts access to the user
 // (and SYSTEM/Administrators); the agent pipe DACL is handled separately.
 func Dir() (string, error) {
@@ -47,6 +50,9 @@ func Dir() (string, error) {
 		}
 	}
 	if err := os.MkdirAll(d, 0o700); err != nil {
+		return "", err
+	}
+	if err := checkDir(d); err != nil {
 		return "", err
 	}
 	return d, nil

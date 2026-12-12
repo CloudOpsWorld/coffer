@@ -11,9 +11,11 @@ import (
 
 // Lock takes an exclusive, non-blocking advisory lock on path+".lock"
 // (flock LOCK_EX|LOCK_NB). It returns ErrBusy if another holder has it. The
-// returned func releases and closes; it is safe to call more than once.
+// returned func releases and closes; it is safe to call more than once. The
+// lock file is opened with O_NOFOLLOW: a symlink planted there is refused,
+// not followed (audit finding A-13).
 func Lock(path string) (unlock func(), err error) {
-	f, err := os.OpenFile(path+".lock", os.O_RDWR|os.O_CREATE, 0o600)
+	f, err := os.OpenFile(path+".lock", os.O_RDWR|os.O_CREATE|unix.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, err
 	}
