@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"crypto/ecdh"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"strings"
 	"testing"
@@ -150,10 +151,16 @@ func TestPromptTruncate(t *testing.T) {
 	if promptText(hw.Prompt{}) == "" {
 		t.Fatal("empty prompt: evaluatePolicy would raise an exception")
 	}
-	if got := promptText(hw.Prompt{Reason: "a‮b", Item: "x\ny"}); strings.ContainsAny(got, "‮\n") {
+	if got := promptText(hw.Prompt{Reason: "a\u202eb", Item: "x\ny"}); strings.ContainsAny(got, "\u202e\n") {
 		t.Fatalf("prompt %q kept control/format characters", got)
 	}
 }
+
+// counterMagic is the item content's prefix before store ids (storectr
+// format v1: magic, value), still read and migrated.
+const counterMagic = "coffer-ctr-v1\x00"
+
+func encodeCounter(v uint64) []byte { return binary.BigEndian.AppendUint64([]byte(counterMagic), v) }
 
 type memStore struct {
 	v      []byte
@@ -161,8 +168,12 @@ type memStore struct {
 	putErr error
 }
 
-func (m *memStore) get() ([]byte, bool, error) { return bytes.Clone(m.v), m.found, nil }
-func (m *memStore) put(v []byte, exists bool) error {
+func (m *memStore) Get() ([]byte, bool, error) { return bytes.Clone(m.v), m.found, nil }
+func (m *memStore) MoveAside() (string, error) {
+	m.v, m.found = nil, false
+	return "aside", nil
+}
+func (m *memStore) Put(v []byte, exists bool) error {
 	if m.putErr != nil {
 		return m.putErr
 	}
@@ -195,6 +206,7 @@ func TestCounter(t *testing.T) {
 		"empty":     {},
 		"short":     []byte(counterMagic),
 		"magic":     append([]byte("coffer-ctr-v2\x00"), 0, 0, 0, 0, 0, 0, 0, 9),
+		"v3":        append([]byte("coffer-ctr-v3\x00"), 0, 0, 0, 0, 0, 0, 0, 9),
 		"long":      append(encodeCounter(5), 0),
 		"plaintext": []byte("12345"),
 	} {

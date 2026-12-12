@@ -556,9 +556,31 @@ func (s *Server) opDeviceUpgrade(v *vault.Vault, r *policy.Requester, ch change,
 			return fail(err)
 		}
 	}
+	gen := v.Generation()
 	if err := v.Save(); err != nil {
-		s.discardLocked("device-upgrade", r)
-		return fail(err)
+		if v.Generation() == gen {
+			// Nothing reached disk (the file still opens as before: a counter
+			// is only set up once the move is recorded in it): drop the
+			// change unsaved.
+			s.discardLocked("device-upgrade", r)
+			return fail(err)
+		}
+		// The counter move was recorded in the file (with the new device
+		// slot, if it moved) but not completed. That file opens as it is
+		// (vault.Save, final-review I2), so the vault stays unlocked, on the
+		// earlier counter, and `coffer device upgrade` can be run again.
+		v.AbortRebase()
+		e := event(audit.KindDeviceUpgrade, r)
+		e.Item, e.Decision = ch.item, "incomplete"
+		e.Method = "from " + from + " to " + v.Protection() + "; rollback counter move to " + ctrMove +
+			" not completed: " + err.Error()
+		s.auditBestEffort(e)
+		msg := "the move to the " + ctrMove + " rollback counter did not complete (" + err.Error() + "); the vault " +
+			"is unchanged otherwise and still opens; run `coffer device upgrade` again"
+		if dc != nil {
+			msg = "the vault was moved to the " + s.Backend.Name() + " device key, but " + msg
+		}
+		return Response{Err: msg}
 	}
 	e := event(audit.KindDeviceUpgrade, r)
 	e.Item, e.Method = ch.item, "from "+from+" to "+v.Protection()

@@ -187,7 +187,7 @@ func TestRealKeychainCounter(t *testing.T) {
 		t.Fatalf("Read from a new instance = %d, %v", v, err)
 	}
 	// Tampered content is refused.
-	if err := kv.put([]byte("not a counter"), true); err != nil {
+	if err := kv.Put([]byte("not a counter"), true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.Read(); err == nil {

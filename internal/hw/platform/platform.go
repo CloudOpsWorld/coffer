@@ -121,10 +121,9 @@ func (m *machineCounter) ReadLegacy(vaultID []byte) (uint64, error) {
 	return 0, nil
 }
 
-// InUse: the inner counter's own answer (TPM NV: the user's index
-// exists). The DPAPI and Keychain counters are set up by Provision's first
-// increment before any vault file names them, so for them a counter at 0
-// (store missing or deleted) is not set up: ErrHardwareGone.
+// InUse: the inner counter's own answer (TPM NV: the user's index exists;
+// DPAPI and Keychain, package storectr: the store exists). For any other
+// counter, one at 0 is not set up: ErrHardwareGone.
 func (m *machineCounter) InUse() (bool, error) {
 	if p, ok := m.Counter.(hw.ProvisionedCounter); ok {
 		return p.InUse()
@@ -147,8 +146,8 @@ func (m *machineCounter) Provision() (hw.Counter, error) {
 		}
 		return &machineCounter{Counter: c, kind: m.kind, prev: m.prev}, nil
 	}
-	// DPAPI / Keychain: create the store durably (first increment) before
-	// any vault file names the counter (ruling T11 I2), so that a crash
+	// A counter without its own setup: create its data durably (first
+	// increment) before any vault file names it (ruling T11 I2), so that a crash
 	// between a vault write and its increment is a catch-up (h == c+1),
 	// never "counter gone".
 	v, err := m.Counter.Read()
@@ -161,6 +160,16 @@ func (m *machineCounter) Provision() (hw.Counter, error) {
 		}
 	}
 	return m, nil
+}
+
+// ReplaceStore moves the inner counter's store aside
+// (hw.ReplaceableCounter: the DPAPI and Keychain counters); counters
+// without a replaceable store refuse.
+func (m *machineCounter) ReplaceStore() (string, error) {
+	if r, ok := m.Counter.(hw.ReplaceableCounter); ok {
+		return r.ReplaceStore()
+	}
+	return "", fmt.Errorf("the %s counter cannot be replaced by coffer", m.kind)
 }
 
 // Bind binds an inner counter family (hw.BindableCounter) to the instance

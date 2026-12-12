@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
+	"strings"
 	"time"
 
 	"coffer/internal/crypto/xwing"
@@ -90,7 +92,15 @@ type header struct {
 	// CounterKind names the machine counter Counter belongs to
 	// (hw.CounterKind; "" = the soft counter, as in every file written
 	// before Task 11). A file is checked only against that counter.
-	CounterKind   string   `json:"counter_kind,omitempty"`
+	CounterKind string `json:"counter_kind,omitempty"`
+	// CounterMove records an explicit counter rebase (`coffer device
+	// upgrade`) in progress on a soft-guarded file (final-review I2): the
+	// successor's family ("dpapi", "tpm-nv") while it is being set up, then
+	// "<its kind>@<its value once set up>". Such a file is still accepted
+	// while that counter has not moved past that value, so a failed or
+	// interrupted rebase never strands the current vault. Only on files
+	// with CounterKind "" (the soft counter).
+	CounterMove   string   `json:"counter_move,omitempty"`
 	KDF           kdfJSON  `json:"kdf"`
 	Slots         []slot   `json:"slots"`
 	RecoveryPub   []byte   `json:"recovery_pub"`
@@ -205,6 +215,9 @@ func (h *header) validate() error {
 	if !validCounterKind(h.CounterKind) {
 		return formatErr("counter kind")
 	}
+	if !validCounterMove(h.CounterMove) || h.CounterMove != "" && h.CounterKind != "" {
+		return formatErr("counter move")
+	}
 	if err := h.KDF.validate(); err != nil {
 		return err
 	}
@@ -268,6 +281,29 @@ func validCounterKind(k string) bool {
 		}
 	}
 	return true
+}
+
+// validCounterMove bounds the (unauthenticated until the body opens)
+// counter move: "" , a counter kind, or a kind, "@" and a decimal value.
+func validCounterMove(m string) bool {
+	k, val, hasVal := strings.Cut(m, "@")
+	if !validCounterKind(k) || hasVal && (k == "" || !validDecimal(val)) {
+		return false
+	}
+	return true
+}
+
+func validDecimal(s string) bool {
+	if len(s) == 0 || len(s) > 20 || len(s) > 1 && s[0] == '0' {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	_, err := strconv.ParseUint(s, 10, 64)
+	return err == nil
 }
 
 // validate checks body structure after decryption.

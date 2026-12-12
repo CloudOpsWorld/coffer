@@ -8,8 +8,14 @@ package machw
 // The macOS machine rollback counter (hw.Counter v2, ruling R20).
 //
 // It is a generic-password Keychain item, service "coffer-counter",
-// account "machine", whose data is counterMagic ‖ uint64 big-endian.
-// Anything else stored there is refused, not reset.
+// account "machine", whose data is a package storectr counter store: the
+// value and a random store id that vault headers name
+// ("keychain:<16 hex>"; items written before store ids hold magic ‖
+// uint64 and are migrated). Anything else stored there is refused, not
+// reset; a recovery-key restore (`coffer restore --force`) may move an
+// unreadable item aside (renaming its account to
+// "machine.unreadable-<time>", never deleting it) and start a new store
+// (final-review C1).
 //
 // Keychain. The item lives in the user's login (file-based) keychain:
 // no kSecUseDataProtectionKeychain, because the data protection keychain
@@ -99,6 +105,15 @@ static int coffer_kc_put(const char *svc, const char *acct, const uint8_t *val, 
 	}
 }
 
+// coffer_kc_rename moves the item to account newAcct (SecItemUpdate of
+// kSecAttrAccount; the data is left as it is).
+static int coffer_kc_rename(const char *svc, const char *acct, const char *newAcct) {
+	@autoreleasepool {
+		return (int)SecItemUpdate((__bridge CFDictionaryRef)coffer_kc_base(svc, acct),
+		                          (__bridge CFDictionaryRef) @{(__bridge id)kSecAttrAccount : [NSString stringWithUTF8String:newAcct]});
+	}
+}
+
 // coffer_kc_delete deletes the item (tests clean up their own item).
 static int coffer_kc_delete(const char *svc, const char *acct) {
 	@autoreleasepool {
@@ -109,35 +124,29 @@ static int coffer_kc_delete(const char *svc, const char *acct) {
 import "C"
 
 import (
-	"bytes"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"sync"
+	"time"
 	"unsafe"
 
 	"coffer/internal/hw"
+	"coffer/internal/hw/storectr"
 )
 
 const (
 	counterService = "coffer-counter"
 	counterAccount = "machine"
-	counterMagic   = "coffer-ctr-v1\x00"
-	counterLen     = len(counterMagic) + 8
 	maxCounterItem = 256 // anything larger is not ours
 )
 
-// kvStore is the counter's storage: the Keychain item, or a map in tests.
-type kvStore interface {
-	// get returns the stored bytes; found is false if there is no item.
-	get() (v []byte, found bool, err error)
-	// put stores v, updating the item if exists, else adding it.
-	put(v []byte, exists bool) error
-}
-
+// keychainStore is the storectr.Store of the Keychain counter item.
 type keychainStore struct{ service, account string }
 
-func (k keychainStore) get() ([]byte, bool, error) {
+// Get returns the item's data (found false if there is no item). An item
+// that is too large or holds no data is unreadable for good
+// (storectr.UnreadableError, matching hw.ErrHardwareGone); another
+// Keychain error is returned as it is.
+func (k keychainStore) Get() ([]byte, bool, error) {
 	svc, acct := C.CString(k.service), C.CString(k.account)
 	defer C.free(unsafe.Pointer(svc))
 	defer C.free(unsafe.Pointer(acct))
@@ -152,13 +161,16 @@ func (k keychainStore) get() ([]byte, bool, error) {
 		}
 		return nil, false, osErr("read the Keychain counter", domOSStatus, int64(st), nil)
 	case 3:
-		return nil, false, fmt.Errorf("machw: the Keychain counter item holds %d bytes; not a coffer counter, refusing it", int(n))
+		return nil, false, &storectr.UnreadableError{Family: "keychain", Why: fmt.Sprintf("the item holds %d bytes; not a coffer counter", int(n))}
 	default:
-		return nil, false, errors.New("machw: the Keychain counter item holds no data; refusing it")
+		return nil, false, &storectr.UnreadableError{Family: "keychain", Why: "the item holds no data"}
 	}
 }
 
-func (k keychainStore) put(v []byte, exists bool) error {
+func (k keychainStore) Put(v []byte, exists bool) error {
+	if len(v) == 0 {
+		return errors.New("machw: refusing to store an empty Keychain counter")
+	}
 	svc, acct := C.CString(k.service), C.CString(k.account)
 	defer C.free(unsafe.Pointer(svc))
 	defer C.free(unsafe.Pointer(acct))
@@ -172,6 +184,23 @@ func (k keychainStore) put(v []byte, exists bool) error {
 	return nil
 }
 
+// MoveAside renames the item's account to "<account>.unreadable-<UTC
+// time>" (kept, never deleted) and returns a description of it.
+func (k keychainStore) MoveAside() (string, error) {
+	newAcct := k.account + ".unreadable-" + time.Now().UTC().Format("20060102T150405Z")
+	svc, acct, na := C.CString(k.service), C.CString(k.account), C.CString(newAcct)
+	defer C.free(unsafe.Pointer(svc))
+	defer C.free(unsafe.Pointer(acct))
+	defer C.free(unsafe.Pointer(na))
+	switch st := C.coffer_kc_rename(svc, acct, na); {
+	case st == errSecItemNotFound:
+		return "", nil
+	case st != 0:
+		return "", osErr("move the Keychain counter aside", domOSStatus, int64(st), nil)
+	}
+	return fmt.Sprintf("Keychain item %q account %q", k.service, newAcct), nil
+}
+
 func (k keychainStore) delete() error {
 	svc, acct := C.CString(k.service), C.CString(k.account)
 	defer C.free(unsafe.Pointer(svc))
@@ -182,68 +211,18 @@ func (k keychainStore) delete() error {
 	return nil
 }
 
-type keychainCounter struct {
-	mu sync.Mutex
-	kv kvStore
-}
-
 // NewKeychainCounter returns the macOS machine counter: the generic-password
 // item "coffer-counter" in the login keychain, StrengthSoftware (see the
-// file comment). Creating it touches nothing.
+// file comment), a storectr counter family of kind "keychain". Creating it
+// touches nothing.
 //
 // Precondition (as for the soft and DPAPI counters): Increment is a
 // read-modify-write and is only safe while the caller holds store.Lock on
-// the vault path (the vault does on every save); the mutex covers only
-// callers sharing this instance.
+// the vault path (the vault does on every save).
 func NewKeychainCounter() hw.Counter {
 	return newCounter(keychainStore{service: counterService, account: counterAccount})
 }
 
-func newCounter(kv kvStore) *keychainCounter { return &keychainCounter{kv: kv} }
-
-func (c *keychainCounter) Strength() hw.Strength { return hw.StrengthSoftware }
-
-func (c *keychainCounter) Read() (uint64, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	v, _, err := c.load()
-	return v, err
-}
-
-func (c *keychainCounter) Increment() (uint64, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	v, exists, err := c.load()
-	if err != nil {
-		return 0, err
-	}
-	if v == ^uint64(0) {
-		return 0, errors.New("machw: counter exhausted")
-	}
-	if err := c.kv.put(encodeCounter(v+1), exists); err != nil {
-		return 0, err
-	}
-	return v + 1, nil
-}
-
-// load reads the counter: 0 (not existing) if there is no item, an error
-// for anything that is not exactly a coffer counter value.
-func (c *keychainCounter) load() (uint64, bool, error) {
-	b, found, err := c.kv.get()
-	if err != nil || !found {
-		return 0, false, err
-	}
-	v, err := decodeCounter(b)
-	return v, true, err
-}
-
-func encodeCounter(v uint64) []byte {
-	return binary.BigEndian.AppendUint64([]byte(counterMagic), v)
-}
-
-func decodeCounter(b []byte) (uint64, error) {
-	if len(b) != counterLen || !bytes.HasPrefix(b, []byte(counterMagic)) {
-		return 0, fmt.Errorf("machw: the Keychain counter item holds unexpected content (%d bytes); refusing it", len(b))
-	}
-	return binary.BigEndian.Uint64(b[len(counterMagic):]), nil
+func newCounter(st storectr.Store) *storectr.Counter {
+	return storectr.New("keychain", st, hw.StrengthSoftware)
 }

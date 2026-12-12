@@ -195,6 +195,9 @@ func (s *Server) unlockMethod(v *vault.Vault) string {
 		// moves it (never automatic: see vault.RebaseCounter).
 		m += "; guarded by the soft counter, " + k + " counter available"
 	}
+	if k := v.CounterMovePending(); k != "" {
+		m += "; an earlier move to the " + k + " counter did not complete (run `coffer device upgrade`)"
+	}
 	if len(s.Notes) > 0 {
 		m += "; fallbacks: " + strings.Join(s.Notes, " | ")
 	}

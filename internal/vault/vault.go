@@ -15,6 +15,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 
 	"coffer/internal/crypto/recovery"
@@ -101,6 +103,14 @@ type Vault struct {
 	retireErr   error
 	needRebase  bool
 	rebasedFrom string
+	// rebaseTo: the counter RebaseCounter moved to, for AbortRebase.
+	rebaseTo hw.Counter
+	// afterMove (tests): runs in a rebasing Save between recording the
+	// move and the rebasing write; an error fails the Save there.
+	afterMove func() error
+	// counterAside: where a recovery-key restore moved this machine's
+	// unreadable counter store (hw.ReplaceableCounter), "" if it did not.
+	counterAside string
 
 	// pending: device handles replaced in this session that the file on
 	// disk still references; deleted after the next successful Save.
@@ -222,14 +232,6 @@ func Create(path string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, *r
 	if _, err := rand.Read(vaultID); err != nil {
 		return nil, nil, err
 	}
-	ctr, err = hw.PrepareCounter(ctr)
-	if err != nil {
-		return nil, nil, fmt.Errorf("vault: set up the rollback counter: %w", err)
-	}
-	c, err := ctr.Read()
-	if err != nil {
-		return nil, nil, fmt.Errorf("vault: read counter: %w", err)
-	}
 	v := newVault(path, ctr)
 	v.be = be
 	var ok bool
@@ -245,6 +247,9 @@ func Create(path string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, *r
 		return nil, nil, err
 	}
 	v.hdr.VaultID = vaultID
+	// The device key first (it may prompt, and the prompt may be
+	// cancelled), the counter after it (final-review I2): a cancelled or
+	// failed enrollment then never leaves a counter set up for nothing.
 	dev, kdf, kek, err := newDeviceSlot(vaultID, v.vdk, pass, be, "create vault")
 	if err != nil {
 		return nil, nil, err
@@ -257,6 +262,19 @@ func Create(path string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, *r
 	if err != nil {
 		be.Delete(dev.Handle)
 		return nil, nil, err
+	}
+	ctr, err = hw.PrepareCounter(ctr)
+	if err != nil {
+		rk.Wipe()
+		be.Delete(dev.Handle)
+		return nil, nil, fmt.Errorf("vault: set up the rollback counter: %w", err)
+	}
+	v.ctr = ctr
+	c, err := ctr.Read()
+	if err != nil {
+		rk.Wipe()
+		be.Delete(dev.Handle)
+		return nil, nil, fmt.Errorf("vault: read counter: %w", err)
 	}
 	data, err := v.encodeAt(1, c+1)
 	if err == nil {
@@ -559,6 +577,15 @@ func enforceCounter(v *Vault, h *header, ctr hw.Counter) error {
 // or reset (hw.ErrHardwareGone). coffer never re-creates it on an open:
 // whoever can delete it could otherwise reset the rollback protection.
 func counterGone(h *header, cause error) error {
+	if errors.Is(cause, hw.ErrCounterReplaced) {
+		// The store was replaced (a recovery-key restore moved an
+		// unreadable one aside), or the file names another machine's.
+		return fmt.Errorf("%w (%w): this file (generation %d) is guarded by a %s rollback counter store that this "+
+			"machine no longer has (%v): the store was replaced, normally by a `coffer restore --force` after the old one "+
+			"became unreadable, so this file is a copy from before that restore. %s", ErrRollback, hw.ErrCounterReplaced,
+			h.Generation,
+			hw.CounterKindName(hw.CounterFamily(h.CounterKind)), cause, rollbackRemedy)
+	}
 	why := "it is missing or was reset"
 	if cause != nil {
 		why = cause.Error()
@@ -576,11 +603,18 @@ func counterGone(h *header, cause error) error {
 // file guarded by the predecessor while ctr is already in use was written
 // before this machine switched counters: an older copy (rollback).
 func resolveCounter(h *header, ctr hw.Counter) (use, upgrade hw.Counter, err error) {
-	// A counter family (one TPM NV index per user) is used at the instance
-	// the authenticated header names, never another one.
-	ctr = hw.BindCounter(ctr, h.CounterKind)
+	// A counter family (one TPM NV index per user; a DPAPI or Keychain
+	// store with its id) is used at the instance the authenticated header
+	// names, never another one; an instance that is not this machine's
+	// refuses to be read (ErrHardwareGone, ErrCounterReplaced).
+	bound := false
+	if b, ok := ctr.(hw.BindableCounter); ok && h.CounterKind != "" {
+		if bc, ok := b.Bind(h.CounterKind); ok {
+			ctr, bound = bc, true
+		}
+	}
 	want := hw.CounterKind(ctr)
-	if h.CounterKind == want {
+	if bound || h.CounterKind == want {
 		if want != "" {
 			// A file of this kind exists only once the counter was set up
 			// and incremented: missing, unset or at 0 means gone.
@@ -609,9 +643,24 @@ func resolveCounter(h *header, ctr hw.Counter) (use, upgrade hw.Counter, err err
 			case err != nil:
 				return nil, nil, fmt.Errorf("vault: read counter: %w", err)
 			case used:
+				if h.CounterMove != "" {
+					ok, err := moveAccepts(ctr, h.CounterMove)
+					if err != nil {
+						return nil, nil, err
+					}
+					if ok {
+						// This file recorded a move to ctr that did not
+						// finish (it is still the current vault): it stays
+						// on the earlier counter until `coffer device
+						// upgrade` completes the move.
+						return p, ctr, nil
+					}
+				}
 				return nil, nil, fmt.Errorf("%w: this file (generation %d) is guarded by the %s rollback counter, but this "+
-					"machine has moved its vault to the %s counter since, so this is an older copy. %s", ErrRollback,
-					h.Generation, hw.CounterKindName(h.CounterKind), hw.CounterKindName(want), rollbackRemedy)
+					"machine's vault has been moved to the %s counter since (`coffer device upgrade`, a restore, a new or "+
+					"transferred vault), so this file is most likely an older copy. %s. (If it is the copy you last used, "+
+					"see \"interrupted counter move\" in docs/security/known-limitations.md.)", ErrRollback,
+					h.Generation, hw.CounterKindName(h.CounterKind), hw.CounterKindName(hw.CounterFamily(want)), rollbackRemedy)
 			}
 			// Stays on the earlier counter until an explicit RebaseCounter.
 			return p, ctr, nil
@@ -625,14 +674,54 @@ func resolveCounter(h *header, ctr hw.Counter) (use, upgrade hw.Counter, err err
 		// restored file would be soft-guarded, and refused once the
 		// hardware counter is back. Not hw.ErrHardwareGone.
 		return nil, nil, fmt.Errorf("vault: this vault is guarded by the %s rollback counter, which is not reachable "+
-			"now (this coffer fell back to the software counter; `coffer status` says why). Fix that and try again; "+
-			"do NOT restore from a backup unless that hardware is gone for good",
+			"now (this coffer fell back to the software counter; `coffer status` says why). Fix that, restart the agent "+
+			"(`coffer agent stop`; it chose its counter when it started) and try again; do NOT restore from a backup "+
+			"unless that hardware is gone for good",
 			hw.CounterKindName(h.CounterKind))
 	}
 	return nil, nil, fmt.Errorf("vault: this vault is guarded by the %s rollback counter, which this coffer does not use "+
 		"on this machine (it uses the %s counter): if that counter is only unavailable at the moment, fix that first; "+
 		"otherwise restore the vault from a backup with `coffer restore --force` and the recovery key",
 		hw.CounterKindName(h.CounterKind), hw.CounterKindName(want))
+}
+
+// moveAccepts reports whether a soft-guarded file recording the counter
+// move m (header CounterMove) is still the current vault although its
+// successor ctr is in use: the move has not completed. "<kind>@<value>":
+// ctr's instance kind is at exactly value, the value it had once set up
+// (a completed move writes value+1 and increments). A bare family: the
+// move was interrupted while the counter was being set up; accepted
+// (residual, known-limitations "interrupted counter move").
+func moveAccepts(ctr hw.Counter, m string) (bool, error) {
+	kind, val, hasVal := strings.Cut(m, "@")
+	if hw.CounterFamily(kind) != hw.CounterFamily(hw.CounterKind(ctr)) {
+		return false, nil
+	}
+	if !hasVal {
+		return true, nil
+	}
+	want, err := strconv.ParseUint(val, 10, 64)
+	if err != nil {
+		return false, nil
+	}
+	inst := ctr
+	if b, ok := ctr.(hw.BindableCounter); ok {
+		bc, ok := b.Bind(kind)
+		if !ok {
+			return false, nil
+		}
+		inst = bc
+	} else if hw.CounterKind(ctr) != kind {
+		return false, nil
+	}
+	c, err := inst.Read()
+	if errors.Is(err, hw.ErrHardwareGone) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("vault: read counter: %w", err)
+	}
+	return c == want, nil
 }
 
 // decryptBody takes ownership of vdk (wiping it on failure), opens and
@@ -713,6 +802,9 @@ func (v *Vault) encodeWith(gen, bodyGen uint64) ([]byte, error) {
 func (v *Vault) encodeAt(gen, ctr uint64) ([]byte, error) {
 	h := v.hdr
 	h.Generation, h.Counter, h.CounterKind = gen, ctr, hw.CounterKind(v.ctr)
+	if h.CounterKind != "" {
+		h.CounterMove = "" // the move is done: the file is on the new counter
+	}
 	return v.encodeHeader(&h, gen)
 }
 
@@ -720,6 +812,9 @@ func (v *Vault) encodeAt(gen, ctr uint64) ([]byte, error) {
 // of v.ctr. Caller holds the lock.
 func (v *Vault) setWritten(gen, c uint64) {
 	v.hdr.Generation, v.hdr.Counter, v.hdr.CounterKind = gen, c, hw.CounterKind(v.ctr)
+	if v.hdr.CounterKind != "" {
+		v.hdr.CounterMove = ""
+	}
 }
 
 // encodeHeader serialises the vault under header h (whose bytes become the
@@ -779,6 +874,13 @@ func (v *Vault) encodeHeaderBytes(hb, vaultID []byte, bodyGen uint64) ([]byte, e
 // c and the counter is not touched. If the file on disk is not the one this
 // instance last read or wrote, or the counter moved past it, Save returns
 // ErrStale and writes nothing.
+//
+// A counter rebase (RebaseCounter) whose new counter needs setting up
+// first records the move in the file (recordMoveLocked) before it sets
+// the counter up, so a rebase that fails or is interrupted never leaves
+// the current vault refused as an older copy (final-review I2). If Save
+// fails after such a record was written, Generation has moved; the
+// rebase stays pending (Save again, or AbortRebase).
 func (v *Vault) Save() error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -794,6 +896,22 @@ func (v *Vault) Save() error {
 	if err := v.checkOnDiskLocked(); err != nil {
 		return err
 	}
+	if v.needRebase {
+		if err := v.recordMoveLocked(); err != nil {
+			return err
+		}
+		if v.afterMove != nil {
+			if err := v.afterMove(); err != nil {
+				return err
+			}
+		}
+	}
+	return v.saveLocked()
+}
+
+// saveLocked is Save once the lock is held and the file checked. Caller
+// holds v.mu and store.Lock.
+func (v *Vault) saveLocked() error {
 	c, err := v.syncCounterLocked()
 	if err != nil {
 		return err
@@ -838,6 +956,62 @@ func (v *Vault) Save() error {
 	}
 	v.pending = nil
 	return nil
+}
+
+// recordMoveLocked prepares a rebase onto a counter that needs setting up
+// (hw.ProvisionedCounter): if it is not set up yet, a structural save
+// under the earlier counter records the move to its family (CounterMove)
+// first; then the counter is set up (Provision) and, at the value s it has
+// then, a second such save records "<kind>@<s>". The rebasing write that
+// follows (at s+1, then Increment) supersedes both. A file carrying the
+// record opens under the earlier counter while the new one is still at s
+// (moveAccepts), so a failed write, a crash or a cancelled step leaves an
+// openable vault. Caller holds v.mu and store.Lock.
+func (v *Vault) recordMoveLocked() error {
+	p, ok := v.ctr.(hw.ProvisionedCounter)
+	if !ok {
+		return nil // nothing changes on the new counter before the write
+	}
+	used, err := p.InUse()
+	if err != nil && !errors.Is(err, hw.ErrHardwareGone) {
+		return fmt.Errorf("vault: read counter: %w", err)
+	}
+	if !used && v.hdr.CounterMove == "" {
+		if err := v.markMoveLocked(hw.CounterFamily(hw.CounterKind(v.ctr))); err != nil {
+			return err
+		}
+	}
+	pc, err := p.Provision()
+	if err != nil {
+		return fmt.Errorf("vault: set up the rollback counter: %w", err)
+	}
+	s, err := pc.Read()
+	if err != nil {
+		return fmt.Errorf("vault: read counter: %w", err)
+	}
+	if m := hw.CounterKind(pc) + "@" + strconv.FormatUint(s, 10); v.hdr.CounterMove != m {
+		if err := v.markMoveLocked(m); err != nil {
+			return err
+		}
+	}
+	v.ctr = pc
+	return nil
+}
+
+// markMoveLocked writes the file under the earlier counter (a structural
+// save, like any other: c+1, then Increment) with CounterMove m. On
+// failure before the write, CounterMove is as it was. Caller holds v.mu
+// and store.Lock; v.needRebase is set.
+func (v *Vault) markMoveLocked(m string) error {
+	ctr, gen, old := v.ctr, v.hdr.Generation, v.hdr.CounterMove
+	v.ctr, v.needRebase, v.structural = v.prevCtr, false, true
+	v.hdr.CounterMove = m
+	err := v.saveLocked()
+	v.ctr, v.needRebase = ctr, true
+	if err != nil && v.hdr.Generation == gen {
+		v.hdr.CounterMove = old
+	}
+	return err
 }
 
 // checkOnDiskLocked refuses with ErrStale if the file at v.path is a
@@ -898,8 +1072,9 @@ func (v *Vault) syncCounterLocked() (uint64, error) {
 
 // rebaseCounterLocked returns the counter for the Save that moves the file
 // from v.prevCtr onto v.ctr (ruling: header counter := ctr.Read()+1, write,
-// Increment), setting v.ctr up first if it needs it. A Plan 1 file still
-// expects the earlier counter at 0. Caller holds v.mu and store.Lock.
+// Increment); recordMoveLocked has set v.ctr up already if it needs it. A
+// Plan 1 file still expects the earlier counter at 0. Caller holds v.mu
+// and store.Lock.
 func (v *Vault) rebaseCounterLocked() (uint64, error) {
 	if v.needMigrate {
 		pc, err := v.prevCtr.Read()
@@ -910,11 +1085,6 @@ func (v *Vault) rebaseCounterLocked() (uint64, error) {
 			return 0, ErrStale
 		}
 	}
-	pc, err := hw.PrepareCounter(v.ctr)
-	if err != nil {
-		return 0, fmt.Errorf("vault: set up the rollback counter: %w", err)
-	}
-	v.ctr = pc
 	c, err := v.ctr.Read()
 	if err != nil {
 		return 0, fmt.Errorf("vault: read counter: %w", err)
@@ -976,6 +1146,7 @@ func (v *Vault) SaveNew(dest string) (err error) {
 		return fmt.Errorf("vault: read counter: %w", err)
 	}
 	v.pruneExpiredTransfers(now())
+	v.hdr.CounterMove = "" // another machine's counter move means nothing here
 	gen := v.hdr.Generation + 1
 	data, err := v.encodeAt(gen, c+1)
 	if err != nil {
@@ -1595,9 +1766,38 @@ func (v *Vault) RebaseCounter() error {
 		return errors.New("vault: no rollback counter to move to")
 	}
 	v.rebasedFrom = hw.CounterKindName(hw.CounterKind(v.ctr))
+	v.rebaseTo = v.upgradeCtr
 	v.prevCtr, v.ctr, v.upgradeCtr = v.ctr, v.upgradeCtr, nil
 	v.needRebase, v.dirty = true, true
 	return nil
+}
+
+// AbortRebase cancels a RebaseCounter whose Save failed: the vault stays
+// on the earlier counter (and CounterUpgrade offers the move again). What
+// the failed Save already wrote stays: a file recording the move opens
+// under the earlier counter until a later rebase completes it. A no-op if
+// no rebase is pending.
+func (v *Vault) AbortRebase() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if !v.needRebase {
+		return
+	}
+	v.ctr, v.upgradeCtr, v.prevCtr = v.prevCtr, v.rebaseTo, nil
+	v.needRebase, v.rebasedFrom, v.rebaseTo = false, "", nil
+}
+
+// CounterMovePending names the counter an earlier, unfinished rebase of
+// this file was moving it to ("" if none): the file records the move
+// (CounterMove) and is still on the earlier counter.
+func (v *Vault) CounterMovePending() string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.hdr.CounterMove == "" || v.hdr.CounterKind != "" {
+		return ""
+	}
+	k, _, _ := strings.Cut(v.hdr.CounterMove, "@")
+	return hw.CounterKindName(hw.CounterFamily(k))
 }
 
 // CounterRebased names the counter move ("soft → dpapi") done by this

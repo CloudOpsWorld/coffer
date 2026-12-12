@@ -21,6 +21,10 @@ import (
 	"coffer/internal/hw"
 )
 
+// counterMagic is the plaintext prefix of a store written before store
+// ids (storectr format v1: magic, value), still read and migrated.
+const counterMagic = "coffer-ctr-v1\x00"
+
 func TestCounterIncrementPersist(t *testing.T) {
 	dir := t.TempDir()
 	c, err := NewCounter(dir)
@@ -52,7 +56,7 @@ func TestCounterIncrementPersist(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Contains(b, []byte(counterMagic)) {
+	if bytes.Contains(b, []byte("coffer-ctr-v")) {
 		t.Fatal("counter2.dpapi holds the plaintext magic; not DPAPI-protected")
 	}
 	// No temp files left behind (atomic write).

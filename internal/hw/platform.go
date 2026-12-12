@@ -1,7 +1,9 @@
 package hw
 
 import (
+	"errors"
 	"fmt"
+	"strings"
 )
 
 // Lock events: an OS lock-event source (Task 11; winhw, linuxhw and machw
@@ -161,4 +163,29 @@ func PrepareCounter(c Counter) (Counter, error) {
 		return p.Provision()
 	}
 	return c, nil
+}
+
+// ErrCounterReplaced: the counter store a vault header names is no longer
+// this machine's store (a recovery-key restore replaced an unreadable
+// store, or the file comes from another machine's store). Such a file is
+// an older copy and is refused. Errors carrying it also match
+// ErrHardwareGone.
+var ErrCounterReplaced = errors.New("hw: the rollback counter store this vault names was replaced")
+
+// ReplaceableCounter is implemented by machine counters kept in a per-user
+// store with an identity (the DPAPI and Keychain counters, package
+// storectr). ReplaceStore moves the store aside, never deleting it, and
+// returns where it went; the next PrepareCounter creates a new store with
+// a new identity, and files naming the old one are refused from then on.
+// Only a recovery-key restore (`coffer restore --force`) calls it, and
+// only for a store that cannot be read.
+type ReplaceableCounter interface {
+	ReplaceStore() (aside string, err error)
+}
+
+// CounterFamily is kind without its instance part: "dpapi:0123…" and
+// "dpapi" are both "dpapi", "tpm-nv:0x01ac1234" is "tpm-nv".
+func CounterFamily(kind string) string {
+	f, _, _ := strings.Cut(kind, ":")
+	return f
 }

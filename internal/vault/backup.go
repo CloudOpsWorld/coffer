@@ -314,15 +314,6 @@ func restore(data []byte, rk *recovery.Key, dest string, pass []byte, be hw.Back
 		return nil, fmt.Errorf("vault: %w", err)
 	}
 	defer unlock()
-	ctr, err = hw.PrepareCounter(ctr)
-	if err != nil {
-		return nil, fmt.Errorf("vault: set up the rollback counter: %w", err)
-	}
-	v.ctr = ctr
-	c, err := ctr.Read()
-	if err != nil {
-		return nil, fmt.Errorf("vault: read counter: %w", err)
-	}
 	var oldHandle []byte
 	if _, err := os.Lstat(dest); err == nil {
 		if !force {
@@ -333,15 +324,31 @@ func restore(data []byte, rk *recovery.Key, dest string, pass []byte, be hw.Back
 		return nil, err
 	}
 	gen := v.hdr.Generation + 1
+	// The device key first (it may prompt, and the prompt may be
+	// cancelled), the counter after it (final-review I2): a cancelled
+	// enrollment then sets up no counter, so the vault at dest, if any,
+	// still opens as before.
 	dev, kdf, kek, err := newDeviceSlot(id, v.vdk, pass, be, "restore vault")
 	if err != nil {
 		return nil, err
 	}
 	defer secmem.Wipe(kek)
+	ctr, err = prepareRestoreCounter(v, ctr, force)
+	if err != nil {
+		be.Delete(dev.Handle)
+		return nil, err
+	}
+	v.ctr = ctr
+	c, err := ctr.Read()
+	if err != nil {
+		be.Delete(dev.Handle)
+		return nil, fmt.Errorf("vault: read counter: %w", err)
+	}
 	v.setKEK(kek)
 	v.be = be
 	v.hdr.KDF = kdf
 	v.hdr.Slots = []slot{dev, *rs}
+	v.hdr.CounterMove = "" // a move recorded in the backup is not this machine's
 	out, err := v.encodeAt(gen, c+1)
 	if err == nil {
 		if force {
@@ -367,6 +374,41 @@ func restore(data []byte, rk *recovery.Key, dest string, pass []byte, be hw.Back
 	}
 	ok = true
 	return v, nil
+}
+
+// prepareRestoreCounter sets up the counter a restore writes under. Only a
+// forced restore (the recovery key, an explicit replacement of the vault)
+// may replace this machine's counter store when it cannot be read
+// (hw.ReplaceableCounter: its DPAPI key lost, the file or Keychain item
+// replaced; final-review C1): the store is moved aside, never deleted,
+// and a new one with a new id is set up, so every file guarded by the old
+// store is refused from then on. A readable store is always reused.
+func prepareRestoreCounter(v *Vault, ctr hw.Counter, force bool) (hw.Counter, error) {
+	pc, err := hw.PrepareCounter(ctr)
+	if err == nil {
+		return pc, nil
+	}
+	rc, ok := ctr.(hw.ReplaceableCounter)
+	if !force || !ok || !errors.Is(err, hw.ErrHardwareGone) {
+		return nil, fmt.Errorf("vault: set up the rollback counter: %w", err)
+	}
+	aside, rerr := rc.ReplaceStore()
+	if rerr != nil {
+		return nil, fmt.Errorf("vault: set up the rollback counter: %w; moving the unreadable counter aside failed: %v", err, rerr)
+	}
+	v.counterAside = aside
+	if pc, err = hw.PrepareCounter(ctr); err != nil {
+		return nil, fmt.Errorf("vault: set up a new rollback counter (the unreadable one was moved to %s): %w", aside, err)
+	}
+	return pc, nil
+}
+
+// CounterReplaced says where a forced restore moved this machine's
+// unreadable counter store ("" if it did not).
+func (v *Vault) CounterReplaced() string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.counterAside
 }
 
 // knownHere is the non-force restore refusal for an existing dest.

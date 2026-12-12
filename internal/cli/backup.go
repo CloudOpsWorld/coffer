@@ -216,6 +216,10 @@ func cmdRestore(e *Env, args []string) error {
 		// was this vault or another): it is evidence, not a usable vault.
 		fmt.Fprintf(e.Stdout, "  the previous vault file was moved aside to %s: kept for inspection; this machine will refuse to open it again\n", filepath.Base(replaced))
 	}
+	if a := v.CounterReplaced(); a != "" {
+		fmt.Fprintf(e.Stdout, "  this machine's rollback counter could not be read: it was moved aside to %s (kept as\n", a)
+		fmt.Fprintln(e.Stdout, "  evidence) and a new counter started; copies of the vault from before this restore are refused")
+	}
 	if aerr == nil && genesis {
 		fmt.Fprintln(e.Stdout, "  audit log: a new log starts here; its first entry records this restore (backup generation,")
 		fmt.Fprintln(e.Stdout, "  fingerprint and the backup's log head). Entries written after the backup stay in the")
@@ -263,6 +267,9 @@ func auditRestore(v *vault.Vault, logPath, from string, m backup.Manifest, force
 		Method:   "restore; " + v.Protection()}
 	if force {
 		ev.Method = "restore --force; " + v.Protection()
+	}
+	if a := v.CounterReplaced(); a != "" {
+		ev.Method += "; the unreadable rollback counter was moved aside to " + a + " and a new counter store started"
 	}
 	own, err := ownLog(v, logPath)
 	if err != nil {
