@@ -973,7 +973,12 @@ func (v *Vault) recordMoveLocked() error {
 	if !ok {
 		return nil // nothing changes on the new counter before the write
 	}
-	used, _ := p.InUse()
+	// used decides below whether a failure may move a just-created store
+	// aside again: a read error must not count as "not in use".
+	used, err := p.InUse()
+	if err != nil && !errors.Is(err, hw.ErrHardwareGone) {
+		return fmt.Errorf("vault: read counter: %w", err)
+	}
 	pc, err := p.Provision()
 	if err != nil {
 		return fmt.Errorf("vault: set up the rollback counter: %w", err)

@@ -3,6 +3,8 @@
 package platform
 
 import (
+	"log"
+
 	"coffer/internal/hw"
 	"coffer/internal/hw/winhw"
 )
@@ -36,7 +38,11 @@ func windowsProbe(dir string) probe {
 			if err != nil {
 				return nil, nil, err
 			}
-			return w.C(), func() { w.Close() }, nil
+			return w.C(), func() {
+				if err := w.Close(); err != nil {
+					log.Printf("coffer agent: stopping the lock-event watcher: %v", err)
+				}
+			}, nil
 		},
 	}
 }

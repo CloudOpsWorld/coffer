@@ -22,6 +22,7 @@ type testStore struct {
 	found   bool
 	bad     bool
 	failPut int
+	failGet int // the next reads fail transiently (not "unreadable")
 	aside   int
 	puts    int
 }
@@ -31,6 +32,10 @@ func (s *testStore) Get() ([]byte, bool, error) {
 	defer s.mu.Unlock()
 	if s.bad {
 		return nil, false, &storectr.UnreadableError{Family: "dpapi", Why: "its DPAPI key is lost (test)"}
+	}
+	if s.failGet > 0 {
+		s.failGet--
+		return nil, false, errors.New("device not ready (test)")
 	}
 	return append([]byte(nil), s.data...), s.found, nil
 }
@@ -308,6 +313,35 @@ func TestInterruptedRebaseStaysOpenable(t *testing.T) {
 			}
 			y.Close()
 		})
+	}
+}
+
+// A transient read error while checking whether the new counter is in use
+// stops the move before anything is set up or moved aside (a read error
+// is never taken for "not in use").
+func TestRebaseInUseErrorTouchesNothing(t *testing.T) {
+	e := newEnv(t, soft.NewNone())
+	v, _ := e.create(t)
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	v.Close()
+	st := &testStore{}
+	fam := storeCounter{Counter: storectr.New("dpapi", st, hw.StrengthSoftware), prev: e.ctr}
+	w, err := Open(e.path, pass, e.be, fam)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err := w.RebaseCounter(); err != nil {
+		t.Fatal(err)
+	}
+	st.failGet = 1
+	if err := w.Save(); err == nil || !strings.Contains(err.Error(), "read counter") {
+		t.Fatalf("save with a failing counter read: %v", err)
+	}
+	if st.puts != 0 || st.aside != 0 || headerOf(t, e.path).CounterMove != "" {
+		t.Fatalf("puts %d, moved aside %d, record %q: want nothing touched", st.puts, st.aside, headerOf(t, e.path).CounterMove)
 	}
 }
 
