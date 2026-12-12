@@ -229,7 +229,11 @@ func rcString(rc uint32) string {
 //  5. decrypt: the first response parameter, only after every check.
 //
 // names are the names of all the command's handles, filled only when a
-// session's needsNames reports true.
+// session's needsNames reports true. abandon is called when the outcome of
+// a command is unknown (transport error, unparsable response): the TPM may
+// have run it and rolled its nonce, so the session must not be reused (a
+// stale nonce would fail the next HMAC, which a DA-protected object counts
+// as a wrong-auth attempt).
 type Session interface {
 	needsNames() bool
 	begin(allowCmd, allowRsp bool) (encCmd, decRsp bool, err error)
@@ -237,6 +241,7 @@ type Session interface {
 	authCommand(cc uint32, names [][]byte, params []byte) (area []byte, err error)
 	authResponse(cc uint32, params, area []byte) error
 	decrypt(p []byte) error
+	abandon(err error)
 }
 
 type passwordSession struct{ auth []byte }
@@ -253,6 +258,8 @@ func (passwordSession) begin(bool, bool) (bool, bool, error) { return false, fal
 func (passwordSession) encrypt([]byte) error {
 	return errors.New("tpm2: password session cannot encrypt")
 }
+func (passwordSession) abandon(error) {}
+
 func (passwordSession) decrypt([]byte) error {
 	return errors.New("tpm2: password session cannot decrypt")
 }
@@ -406,6 +413,7 @@ func (t *TPM) run(c cmdSpec) ([]Handle, []byte, error) {
 		raw, err := t.tr.Send(b)
 		clear(b)
 		if err != nil {
+			abandonAll(c.sessions, err)
 			return nil, nil, err
 		}
 		hs, rp, areas, err := parseResponse(raw, c.nOutH, len(c.sessions))
@@ -415,6 +423,9 @@ func (t *TPM) run(c cmdSpec) ([]Handle, []byte, error) {
 			continue
 		}
 		if err != nil {
+			if rc == nil { // not a TPM response code: outcome unknown
+				abandonAll(c.sessions, err)
+			}
 			return nil, nil, err
 		}
 		for i, s := range c.sessions {
@@ -437,6 +448,12 @@ func (t *TPM) run(c cmdSpec) ([]Handle, []byte, error) {
 			rp = out
 		}
 		return hs, rp, nil
+	}
+}
+
+func abandonAll(ss []Session, err error) {
+	for _, s := range ss {
+		s.abandon(err)
 	}
 }
 

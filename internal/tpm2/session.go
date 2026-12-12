@@ -319,6 +319,12 @@ func (a *authSession) cfb(p, newer, older []byte, enc bool) error {
 	return nil
 }
 
+func (a *authSession) abandon(err error) {
+	if a.s.broken == nil {
+		a.s.broken = fmt.Errorf("tpm2: session state unknown after a failed exchange (%v); start a new session", err)
+	}
+}
+
 func (a *authSession) encrypt(p []byte) error {
 	return a.cfb(p, a.s.nonceCaller, a.s.nonceTPM, true)
 }

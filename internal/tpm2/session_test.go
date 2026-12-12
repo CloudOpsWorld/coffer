@@ -51,6 +51,7 @@ type sessionTPM struct {
 	nHandles  map[uint32]int
 	lastAttrs byte
 	tamper    bool // corrupt the next response HMAC
+	garble    bool // corrupt the next response's size field
 	cmds      [][]byte
 	rsps      [][]byte
 }
@@ -139,6 +140,11 @@ func mac(key []byte, parts ...[]byte) []byte {
 func (f *sessionTPM) Send(cmd []byte) ([]byte, error) {
 	f.cmds = append(f.cmds, append([]byte(nil), cmd...))
 	rsp := f.serve(cmd)
+	if f.garble {
+		f.garble = false
+		rsp = append([]byte(nil), rsp...)
+		rsp[5]++
+	}
 	f.rsps = append(f.rsps, append([]byte(nil), rsp...))
 	return rsp, nil
 }
@@ -365,6 +371,44 @@ func TestSaltedSessionUnsealFake(t *testing.T) {
 	n := len(f.cmds)
 	if _, err := tp.Unseal(fakeObj, s.WithAuth(auth)); err == nil || len(f.cmds) != n {
 		t.Fatalf("broken session used again: %v", err)
+	}
+}
+
+// TestSessionAbandonedAfterLostResponse: when a response cannot be parsed
+// the TPM may have rolled its nonce, so the session refuses further use
+// instead of sending a stale HMAC (which a DA-protected object would count
+// as a wrong-auth attempt).
+func TestSessionAbandonedAfterLostResponse(t *testing.T) {
+	f, tp := newSessionTPM(t)
+	auth := []byte("auth")
+	f.auths[uint32(fakeObj)] = auth
+	f.handler = func(uint32, []uint32, []byte) ([]byte, uint32) {
+		var b buf
+		b.tpm2b([]byte("data"))
+		return b, 0
+	}
+	s, err := tp.StartSaltedSession(fakeSRK, f.srkPub, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.garble = true
+	if _, err := tp.Unseal(fakeObj, s.WithAuth(auth)); err == nil {
+		t.Fatal("garbled response accepted")
+	}
+	n := len(f.cmds)
+	if _, err := tp.Unseal(fakeObj, s.WithAuth(auth)); err == nil || !strings.Contains(err.Error(), "start a new session") || len(f.cmds) != n {
+		t.Fatalf("session reused after a lost response: %v (%d commands sent)", err, len(f.cmds)-n)
+	}
+	// A TPM error response is a known outcome: the session survives.
+	s2, err := tp.StartSaltedSession(fakeSRK, f.srkPub, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tp.Unseal(fakeObj, s2.WithAuth([]byte("wrong"))); err == nil {
+		t.Fatal("wrong auth accepted")
+	}
+	if _, err := tp.Unseal(fakeObj, s2.WithAuth(auth)); err != nil {
+		t.Fatal(err)
 	}
 }
 
