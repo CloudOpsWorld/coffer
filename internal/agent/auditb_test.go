@@ -588,3 +588,40 @@ func TestControlDisconnectCancelsPrompt(t *testing.T) {
 		}
 	}
 }
+
+// B-16: answers larger than a request line still reach the client (list
+// of large items), and audit-show stays within one request line however
+// much its entries grow when re-encoded.
+func TestLargeResponses(t *testing.T) {
+	e := newEnv(t, soft.NewPresence(true), 0)
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	big := strings.Repeat("<", 15<<10) // JSON-escaped to 6x
+	for i := 0; i < 20; i++ {
+		if _, err := c.Put(PutArgs{Name: fmt.Sprintf("big-%d", i), Type: "note", Fields: map[string]string{"notes": big}}, []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	items, err := c.List()
+	if err != nil || len(items) != 21 {
+		t.Fatalf("list of large items: %d %v", len(items), err)
+	}
+	// Grow the log tail with entries that re-encode to 6x their size.
+	f, err := os.OpenFile(e.logPath, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 200; i++ {
+		fmt.Fprintf(f, "{\"kind\":\"x\",\"item\":\"%s\"}\n", strings.Repeat("<", 2500))
+	}
+	f.Close()
+	resp, err := c.Call(Request{Op: "audit-show", Args: map[string]string{"last": "1000"}})
+	if err != nil || !resp.OK {
+		t.Fatalf("audit-show: %+v %v", resp.Err, err)
+	}
+	if len(resp.Data) > maxLine {
+		t.Fatalf("audit-show answer %d bytes, over %d", len(resp.Data), maxLine)
+	}
+}

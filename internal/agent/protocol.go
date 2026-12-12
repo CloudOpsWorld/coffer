@@ -204,8 +204,13 @@ func (p PutArgs) args() map[string]string {
 	return a
 }
 
-// maxLine bounds one protocol line (requests and responses).
-const maxLine = 1 << 20
+// maxLine bounds one request line (and what the agent reads). Responses
+// may be up to maxResponse (B-16: a list of many large items, an
+// audit-show tail of escaped entries); the agent refuses to send more.
+const (
+	maxLine     = 1 << 20
+	maxResponse = 16 << 20
+)
 
 // lineReader reads newline-terminated lines of at most maxLine bytes through
 // a small read buffer, accumulating a line in a buffer it owns, so every
@@ -215,10 +220,13 @@ type lineReader struct {
 	rd   []byte
 	r, w int
 	line []byte
+	max  int
 }
 
-func newLineReader(src io.Reader) *lineReader {
-	return &lineReader{src: src, rd: make([]byte, 4096)}
+func newLineReader(src io.Reader) *lineReader { return newLineReaderMax(src, maxLine) }
+
+func newLineReaderMax(src io.Reader, max int) *lineReader {
+	return &lineReader{src: src, rd: make([]byte, 4096), max: max}
 }
 
 func (l *lineReader) add(p []byte) {
@@ -232,8 +240,8 @@ func (l *lineReader) add(p []byte) {
 }
 
 // readLine returns the next line (with its '\n'), aliasing an internal
-// buffer the caller must wipe once decoded. A line longer than maxLine
-// yields ErrBadRequest.
+// buffer the caller must wipe once decoded. A line longer than the
+// reader's limit yields ErrBadRequest.
 func (l *lineReader) readLine() ([]byte, error) {
 	l.line = l.line[:0]
 	for {
@@ -246,7 +254,7 @@ func (l *lineReader) readLine() ([]byte, error) {
 			l.add(chunk)
 			secmem.Wipe(chunk)
 			l.r += len(chunk)
-			if len(l.line) > maxLine {
+			if len(l.line) > l.max {
 				secmem.Wipe(l.line)
 				return nil, ErrBadRequest
 			}

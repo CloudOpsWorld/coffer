@@ -120,6 +120,10 @@ func (s *Server) serveConn(parent context.Context, c net.Conn) {
 			resp = s.handle(ctx, r, &q)
 		}
 		secmem.Wipe(q.Secret)
+		if responseSize(resp) > maxResponse {
+			secmem.Wipe(resp.Secret)
+			resp = Response{Err: "agent: the answer is too large to send (over 16 MiB)"}
+		}
 		wd = s.watchdog(c)
 		err = writeResponse(c, resp)
 		wd.Stop()
@@ -165,4 +169,9 @@ func (p *pumpReader) drain() {
 			clear(c)
 		}
 	}()
+}
+
+// responseSize is an upper estimate of resp's encoded line length.
+func responseSize(resp Response) int {
+	return len(resp.Data) + 6*len(resp.Err) + (len(resp.Secret)+2)/3*4 + 64
 }

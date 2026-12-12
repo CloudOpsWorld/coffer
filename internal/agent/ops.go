@@ -354,6 +354,16 @@ func (s *Server) opAuditShow(_ *vault.Vault, _ *policy.Requester, q *Request) Re
 		}
 		out = append(out, e)
 	}
+	// Re-encoding escapes characters (up to 6x): drop the oldest entries
+	// until the answer fits in one request line, so older clients and
+	// the CLI's limits are never exceeded (B-16).
+	for len(out) > 0 {
+		b, err := json.Marshal(out)
+		if err == nil && len(b) <= maxLine-1024 {
+			break
+		}
+		out = out[len(out)/8+1:]
+	}
 	return okData(out)
 }
 

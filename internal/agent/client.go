@@ -34,7 +34,7 @@ func Dial(name string) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{conn: c, lr: newLineReader(c)}, nil
+	return &Client{conn: c, lr: newLineReaderMax(c, maxResponse)}, nil
 }
 
 // Close closes the connection.
