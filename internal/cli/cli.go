@@ -81,6 +81,11 @@ type Env struct {
 
 	Clipboard  Clipboard
 	ClearAfter time.Duration // clipboard auto-clear delay
+
+	// RecoveryKeyToPipe lets init and rotate-recovery print the recovery
+	// key to a stdout that is not a terminal. Only test-hook builds set it;
+	// otherwise the key goes to a terminal or to --recovery-key-out (C-07).
+	RecoveryKeyToPipe bool
 }
 
 // usageError makes Run exit with ExitUsage.
@@ -103,10 +108,9 @@ type command struct {
 
 var commands []command
 
-
 func init() {
 	commands = []command{
-		{"init", "", "create a new vault", cmdInit},
+		{"init", "[--recovery-key-out FILE]", "create a new vault (the recovery key is shown on the terminal, or written to FILE)", cmdInit},
 		{"unlock", "", "unlock the vault in the agent", cmdUnlock},
 		{"lock", "", "lock the vault", cmdLock},
 		{"status", "", "show agent and vault state", cmdStatus},
@@ -124,7 +128,7 @@ func init() {
 		{"backup", "--out F | verify F [--deep]", "write or verify a signed backup", cmdBackup},
 		{"restore", "<file> [--force [--replace-different-vault]]", "restore the vault from a backup (needs the recovery key)", cmdRestore},
 		{"passwd", "", "change the vault passphrase (asks for the current one first)", cmdPasswd},
-		{"rotate-recovery", "", "replace the recovery key and rekey the vault (asks for the passphrase; older backups keep the old key)", cmdRotateRecovery},
+		{"rotate-recovery", "[--recovery-key-out FILE]", "replace the recovery key and rekey the vault (asks for the passphrase; older backups keep the old key)", cmdRotateRecovery},
 		{"rekey", "", "rotate the vault data and audit keys", cmdRekey},
 		{"device", "upgrade|pin", "upgrade: move the vault to this machine's hardware key and counter; pin: set the presence PIN (Linux)", cmdDevice},
 		{"audit", "show [--last N] | verify", "show or verify the audit log", cmdAudit},

@@ -2,9 +2,13 @@ package cli
 
 import (
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
+
+	"coffer/internal/store"
 )
 
 // C-03 / B-02: passwd needs the current passphrase, checked by the agent;
@@ -96,5 +100,62 @@ func TestCopyClearsOnSignal(t *testing.T) {
 	h.clip.overwriteAfterWrite = true
 	if code := h.run("copy", "gh"); code != 130 || h.clip.cleared != 1 || string(h.clip.data) != "other" {
 		t.Fatalf("interrupted copy after a change: exit %d cleared=%d data=%q", code, h.clip.cleared, h.clip.data)
+	}
+}
+
+// C-07: like a release build, the recovery key is never written to a
+// non-terminal stdout (log, pipe, CI); --recovery-key-out FILE writes it
+// to a new 0600 file outside the data directory instead. Refusals happen
+// before anything is created or rotated.
+func TestRecoveryKeyNotToPipe(t *testing.T) {
+	h := newHarness(t)
+	h.noPipedKey = true
+	h.secrets = []string{testPass, testPass}
+	if code := h.run("init"); code != 1 || !strings.Contains(h.errb.String(), "--recovery-key-out") ||
+		recoveryRE.MatchString(h.out.String()+h.errb.String()) {
+		t.Fatalf("init to a pipe: exit %d\nstdout %q\nstderr %q", code, h.out.String(), h.errb.String())
+	}
+	vp, _ := store.VaultPath()
+	if _, err := os.Stat(vp); !os.IsNotExist(err) {
+		t.Fatalf("vault created although the key could not be shown: %v", err)
+	}
+	// Refused targets: an existing file, a file in the data directory.
+	exists := filepath.Join(t.TempDir(), "exists.txt")
+	os.WriteFile(exists, []byte("x"), 0o600)
+	for _, bad := range []string{exists, filepath.Join(h.home, "key.txt")} {
+		h.secrets = []string{testPass, testPass}
+		if code := h.run("init", "--recovery-key-out", bad); code != 1 {
+			t.Fatalf("init --recovery-key-out %s: exit %d", bad, code)
+		}
+		if _, err := os.Stat(vp); !os.IsNotExist(err) {
+			t.Fatalf("vault created with a refused key file %s", bad)
+		}
+	}
+	h.keyFile = filepath.Join(t.TempDir(), "recovery.txt")
+	h.secrets = []string{testPass, testPass}
+	h.mustRun("init", "--recovery-key-out", h.keyFile)
+	b, err := os.ReadFile(h.keyFile)
+	if err != nil || !recoveryRE.Match(b) || recoveryRE.MatchString(h.out.String()+h.errb.String()) {
+		t.Fatalf("key file %q (%v); output %q", b, err, h.out.String())
+	}
+	if runtime.GOOS != "windows" {
+		if fi, _ := os.Stat(h.keyFile); fi.Mode().Perm() != 0o600 {
+			t.Fatalf("key file mode %v", fi.Mode().Perm())
+		}
+	}
+	h.secrets = []string{testPass}
+	h.mustRun("unlock")
+	// rotate-recovery: refused before the agent rotates anything.
+	h.secrets = []string{testPass}
+	if code := h.run("rotate-recovery"); code != 1 || !strings.Contains(h.errb.String(), "--recovery-key-out") {
+		t.Fatalf("rotate-recovery to a pipe: exit %d, stderr %q", code, h.errb.String())
+	}
+	if len(h.secrets) != 1 {
+		t.Fatal("rotate-recovery asked for the passphrase before refusing")
+	}
+	h.keyFile = filepath.Join(t.TempDir(), "recovery2.txt")
+	h.mustRun("rotate-recovery", "--recovery-key-out", h.keyFile)
+	if b2, _ := os.ReadFile(h.keyFile); !recoveryRE.Match(b2) || string(b2) == string(b) {
+		t.Fatalf("rotated key file %q", b2)
 	}
 }

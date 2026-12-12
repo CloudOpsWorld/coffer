@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"coffer/internal/audit"
@@ -20,12 +21,16 @@ import (
 // vault path). The recovery key is printed exactly once.
 func cmdInit(e *Env, args []string) error {
 	fs := flags(e, "init")
+	keyOut := fs.String("recovery-key-out", "", "write the recovery key to this new `file` (mode 0600, outside the data directory) instead of the terminal")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) > 0 {
 		return usagef("no arguments expected")
+	}
+	if err := recoveryKeyDest(e, *keyOut); err != nil {
+		return err // before anything is created
 	}
 	vp, err := store.VaultPath()
 	if err != nil {
@@ -62,8 +67,15 @@ func cmdInit(e *Env, args []string) error {
 	defer rk.Wipe()
 
 	fmt.Fprintf(e.Stdout, "Vault created: %s\n\n", vp)
-	display := showRecoveryKey(e.Stdout, rk, backup.Fingerprint(v.BackupSigningPublic()))
+	display, err := showRecoveryKey(e.Stdout, rk, backup.Fingerprint(v.BackupSigningPublic()), *keyOut)
 	defer secmem.Wipe(display)
+	if err != nil {
+		if derr := v.Discard(); derr != nil {
+			return fmt.Errorf("%w; discarding the new vault also failed: %v. Delete %s by hand, then run `coffer init` again",
+				err, derr, vp)
+		}
+		return fmt.Errorf("%w; the new vault was discarded: run `coffer init` again", err)
+	}
 	if v.Weak() {
 		fmt.Fprintln(e.Stderr, "WARNING: no hardware key protects this vault: it is protected by the passphrase alone.")
 	}
@@ -137,18 +149,75 @@ func enrollWith(e *Env, sel *hw.Selection, op func(hw.Backend) error) error {
 	return op(sel.Backend)
 }
 
-// showRecoveryKey prints the recovery key (the only time it is shown) and
-// the backup-signing fingerprint, returning the display form for
-// confirmation (the caller wipes it).
-func showRecoveryKey(w io.Writer, rk *recovery.Key, fingerprint string) []byte {
+// showRecoveryKey prints the recovery key (the only time it is shown), or
+// writes it to the new file keyOut, and the backup-signing fingerprint,
+// returning the display form for confirmation (the caller wipes it, also
+// on error).
+func showRecoveryKey(w io.Writer, rk *recovery.Key, fingerprint, keyOut string) ([]byte, error) {
 	display := []byte(rk.String())
-	fmt.Fprintln(w, "RECOVERY KEY - shown only this once. Write it down and keep it offline;")
-	fmt.Fprintln(w, "it is the only way to restore a backup or recover a lost device:")
-	writeKey(w, display)
+	if keyOut != "" {
+		if err := writeKeyFile(keyOut, display); err != nil {
+			return display, err
+		}
+		fmt.Fprintf(w, "RECOVERY KEY written to %s (readable only by you). Write it down, keep it offline\n", keyOut)
+		fmt.Fprintln(w, "and then delete that file; it is the only way to restore a backup or recover a lost device.")
+		fmt.Fprintln(w)
+	} else {
+		fmt.Fprintln(w, "RECOVERY KEY - shown only this once. Write it down and keep it offline;")
+		fmt.Fprintln(w, "it is the only way to restore a backup or recover a lost device:")
+		writeKey(w, display)
+	}
 	fmt.Fprintf(w, "Backup-signing fingerprint: %s\n", fingerprint)
 	fmt.Fprintln(w, "(`coffer backup verify` shows this fingerprint for backups signed by this vault.)")
 	fmt.Fprintln(w)
-	return display
+	return display, nil
+}
+
+// recoveryKeyDest checks, before anything is created or rotated, that the
+// recovery key will go somewhere safe (audit C-07): the new file keyOut
+// (outside the data directory, not existing yet), or a terminal on stdout.
+// A log, pipe or file on stdout would keep the only master key.
+func recoveryKeyDest(e *Env, keyOut string) error {
+	if keyOut != "" {
+		abs, err := filepath.Abs(keyOut)
+		if err != nil {
+			return err
+		}
+		if err := outsideDataDir(abs, "the recovery key file"); err != nil {
+			return err
+		}
+		if _, err := os.Lstat(abs); err == nil {
+			return fmt.Errorf("%s already exists: --recovery-key-out wants a new file", keyOut)
+		}
+		return nil
+	}
+	if e.StdoutTTY() || e.RecoveryKeyToPipe {
+		return nil
+	}
+	return errors.New("refusing to write the recovery key to standard output, which is not a terminal " +
+		"(a log, pipe or file would keep the only master key): run this in a terminal, or use " +
+		"--recovery-key-out FILE (a new file, readable only by you, outside the data directory)")
+}
+
+// writeKeyFile writes the displayed recovery key to the new file path
+// (O_EXCL: never an existing file or a planted link; mode 0600).
+func writeKeyFile(path string, display []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("cannot create the recovery key file: %w", err)
+	}
+	_, err = f.Write(append(display[:len(display):len(display)], '\n'))
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(path)
+		return fmt.Errorf("cannot write the recovery key file: %w", err)
+	}
+	return nil
 }
 
 // writeKey prints a displayed recovery key on its own indented line. The

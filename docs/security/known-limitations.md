@@ -1152,3 +1152,21 @@ depends on the OS:
 
 Everywhere, every program of the user can read the clipboard while the
 secret is on it.
+
+## 29. Recovery key output
+
+**Status: new in audit F-C** (finding C-07).
+
+`coffer init` and `coffer rotate-recovery` print the recovery key only to
+a terminal. When standard output is not a terminal (`> file`, `| tee`,
+CI logs), they refuse before anything is created or rotated, unless
+`--recovery-key-out FILE` names a new file outside the data directory;
+the key is then written there with mode 0600 (created exclusively, never
+over an existing file or link) and not printed. Delete that file once the
+key is written down.
+
+**Residual.** A terminal that records its output (`script(1)`, terminal
+session logging, a scroll-back buffer saved to disk, screen sharing) still
+keeps the key; coffer cannot detect that. On Windows the file gets the
+default ACL of its directory (mode 0600 has no effect there): put it in
+a folder only you can read.

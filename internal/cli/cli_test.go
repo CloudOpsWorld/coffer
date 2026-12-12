@@ -75,6 +75,11 @@ type harness struct {
 	initOut   string              // output of init (holds the recovery key)
 	confirm   *string             // if set, ReadLine answers this instead of the key's last group
 	serverOpt func(*agent.Server) // applied to every agent started
+	// noPipedKey: like a release build, refuse to print the recovery key
+	// to a non-terminal stdout (C-07); keyFile: where --recovery-key-out
+	// wrote it (ReadLine confirms from there).
+	noPipedKey bool
+	keyFile    string
 }
 
 func testEndpoint(dir string) string {
@@ -150,6 +155,10 @@ func (h *harness) env() *Env {
 			h.mu.Lock()
 			all := h.out.String() + h.errb.String()
 			h.mu.Unlock()
+			if h.keyFile != "" {
+				b, _ := os.ReadFile(h.keyFile)
+				all = string(b)
+			}
 			keys := recoveryRE.FindAllString(all, -1)
 			if len(keys) == 0 {
 				return "", errors.New("test: no recovery key shown")
@@ -165,10 +174,11 @@ func (h *harness) env() *Env {
 			}
 			return sel
 		},
-		Connect:    func() (*agent.Client, error) { return agent.Dial(h.sock) },
-		Running:    func() (*agent.Client, error) { return agent.Dial(h.sock) },
-		Clipboard:  h.clip,
-		ClearAfter: 50 * time.Millisecond,
+		Connect:           func() (*agent.Client, error) { return agent.Dial(h.sock) },
+		Running:           func() (*agent.Client, error) { return agent.Dial(h.sock) },
+		Clipboard:         h.clip,
+		ClearAfter:        50 * time.Millisecond,
+		RecoveryKeyToPipe: !h.noPipedKey,
 	}
 }
 

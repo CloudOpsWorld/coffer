@@ -345,8 +345,17 @@ func readCurrentPassphrase(e *Env) ([]byte, error) {
 }
 
 func cmdRotateRecovery(e *Env, args []string) error {
-	if err := noArgs(e, "rotate-recovery", args); err != nil {
+	fs := flags(e, "rotate-recovery")
+	keyOut := fs.String("recovery-key-out", "", "write the new recovery key to this new `file` (mode 0600, outside the data directory) instead of the terminal")
+	pos, err := parse(fs, args)
+	if err != nil {
 		return err
+	}
+	if len(pos) > 0 {
+		return usagef("no arguments expected")
+	}
+	if err := recoveryKeyDest(e, *keyOut); err != nil {
+		return err // before the agent rotates anything
 	}
 	c, err := unlockedClient(e)
 	if err != nil {
@@ -373,8 +382,15 @@ func cmdRotateRecovery(e *Env, args []string) error {
 	fmt.Fprintln(e.Stdout, "The recovery key was replaced and the vault rekeyed; the old key no longer opens this vault.")
 	fmt.Fprintln(e.Stdout, oldBackupsNote)
 	fmt.Fprintln(e.Stdout)
-	fmt.Fprintln(e.Stdout, "NEW RECOVERY KEY - shown only this once. Write it down and keep it offline:")
-	writeKey(e.Stdout, display)
+	if *keyOut != "" {
+		if err := writeKeyFile(*keyOut, display); err != nil {
+			return fmt.Errorf("%w. The new key IS in effect but was not saved: run `coffer rotate-recovery` again", err)
+		}
+		fmt.Fprintf(e.Stdout, "NEW RECOVERY KEY written to %s (readable only by you). Write it down, keep it offline and then delete that file.\n\n", *keyOut)
+	} else {
+		fmt.Fprintln(e.Stdout, "NEW RECOVERY KEY - shown only this once. Write it down and keep it offline:")
+		writeKey(e.Stdout, display)
+	}
 	fmt.Fprintf(e.Stdout, "Backup-signing fingerprint: %s (changed: make a fresh backup now)\n\n", fp)
 	if err := confirmLastGroup(e, display); err != nil {
 		return fmt.Errorf("%w. The new key IS in effect: if you did not save it, run `coffer rotate-recovery` again", err)

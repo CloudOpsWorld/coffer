@@ -60,8 +60,9 @@ func DefaultEnv(version string, backends func(dir string) hw.Selection, pipedSec
 			}
 			return agent.Dial(n)
 		},
-		Clipboard:  systemClipboard{},
-		ClearAfter: 30 * time.Second,
+		Clipboard:         systemClipboard{},
+		ClearAfter:        30 * time.Second,
+		RecoveryKeyToPipe: pipedSecrets,
 	}
 	e.AskPIN = defaultAskPIN
 	e.ReadSecret = func(prompt string) ([]byte, error) {
