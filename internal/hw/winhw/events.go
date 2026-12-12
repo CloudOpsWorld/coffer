@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -144,16 +145,39 @@ func (w *EventWatch) Err() error {
 	return nil
 }
 
+// closeWait bounds how long Close waits for the window thread.
+const closeWait = 5 * time.Second
+
 // Close unregisters the notifications, destroys the window, ends the
 // window thread and closes the channel. It is idempotent.
+//
+// PostThreadMessageW fails while the thread's posted-message queue is
+// full (any process on the desktop can flood it), so the WM_QUIT is
+// retried, and Close gives up after closeWait with an error rather than
+// hang the agent's exit (the thread then ends with the process).
 func (w *EventWatch) Close() error {
-	w.once.Do(func() {
-		w.closing.Store(true)
-		// Fails only if the thread is already gone; done is then closed.
-		procPostThreadMessageW.Call(uintptr(w.tid), wmQuit, 0, 0)
-	})
-	<-w.done
-	return nil
+	w.once.Do(func() { w.closing.Store(true) })
+	deadline := time.Now().Add(closeWait)
+	for {
+		if r, _, _ := procPostThreadMessageW.Call(uintptr(w.tid), wmQuit, 0, 0); r != 0 {
+			break
+		}
+		// Failed: the thread is gone (done is closed) or its queue is full.
+		select {
+		case <-w.done:
+			return nil
+		case <-time.After(20 * time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			return errors.New("winhw: the lock-event window thread does not take WM_QUIT (its message queue stays full)")
+		}
+	}
+	select {
+	case <-w.done:
+		return nil
+	case <-time.After(time.Until(deadline) + time.Second):
+		return errors.New("winhw: the lock-event window thread did not stop")
+	}
 }
 
 // InjectForTest delivers a synthetic window message to the watcher window

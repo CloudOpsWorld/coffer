@@ -36,8 +36,10 @@ func waitLocked(t *testing.T, c *Client) {
 }
 
 // An OS lock event (screen lock, sleep) locks the vault with a keyed lock
-// event naming it; other strings are ignored, and a closed source stops
-// the watcher without locking.
+// event naming it; other strings are ignored. A source that closes while
+// the agent runs fails closed (final-review I1): the vault is locked with
+// a keyed "lock-events-lost" entry, and status and later unlock entries
+// say lock events are not watched any more.
 func TestRelockOnEvent(t *testing.T) {
 	ev := make(chan string, 4)
 	e := newEnv(t, soft.NewPresence(true), 0, func(s *Server) { s.Events = ev })
@@ -58,9 +60,52 @@ func TestRelockOnEvent(t *testing.T) {
 		t.Fatal(err)
 	}
 	close(ev)
-	time.Sleep(50 * time.Millisecond)
-	if st, _ := c.Status(); !st.Unlocked {
-		t.Fatal("closing the event source locked the vault")
+	waitLocked(t, c)
+	lk, ok := lastOfKind(e.events(t), audit.KindLock)
+	if !ok || lk.Method != "lock-events-lost" || !lk.Keyed {
+		t.Fatalf("lock entry after the event source closed: %+v", lk)
+	}
+	st, err := c.Status()
+	if err != nil || !strings.Contains(strings.Join(st.Notes, "|"), "lock events: not watched any more") {
+		t.Fatalf("status after the event source closed: %+v, %v", st, err)
+	}
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	if ue, _ := lastOfKind(e.events(t), audit.KindUnlock); !strings.Contains(ue.Method, "lock events: not watched any more") {
+		t.Fatalf("unlock entry %q does not record the lost lock events", ue.Method)
+	}
+}
+
+// A lock-event source that closes while the vault is locked records an
+// unkeyed entry (nothing to lock).
+func TestEventsLostWhileLocked(t *testing.T) {
+	ev := make(chan string)
+	e := newEnv(t, soft.NewPresence(true), 0, func(s *Server) { s.Events = ev })
+	c := e.client(t)
+	close(ev)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(e.logPath); err != nil {
+			if time.Now().After(deadline) {
+				t.Fatal("no audit log written for the lost lock events")
+			}
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		if lk, ok := lastOfKind(e.events(t), audit.KindLock); ok {
+			if lk.Method != "lock-events-lost (vault already locked)" || lk.Keyed {
+				t.Fatalf("entry %+v", lk)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no entry for the lost lock events")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st, _ := c.Status(); st.Unlocked || len(st.Notes) != 1 {
+		t.Fatalf("status %+v", st)
 	}
 }
 

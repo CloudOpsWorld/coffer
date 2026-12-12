@@ -31,6 +31,7 @@ type Bus struct {
 	owners  map[string]string // well-known name -> unique name
 	calls   []*dbus.Message
 	matches []string
+	refuse  string // AddMatch fails for rules containing it ("" = none)
 	later   []func()
 	changed chan struct{}
 	Err     error // first serving error
@@ -46,6 +47,14 @@ func Serve(rwc io.ReadWriteCloser, owners map[string]string, h Handler) *Bus {
 	b := &Bus{rwc: rwc, handler: h, owners: owners, changed: make(chan struct{}, 1)}
 	go b.serve()
 	return b
+}
+
+// RefuseMatches makes AddMatch fail for every rule containing sub (as a
+// bus over its match-rule limit would); "" accepts all again.
+func (b *Bus) RefuseMatches(sub string) {
+	b.mu.Lock()
+	b.refuse = sub
+	b.mu.Unlock()
 }
 
 // Later queues f to run after the reply to the call being handled has been
@@ -192,8 +201,11 @@ func (b *Bus) driver(m *dbus.Message) ([]any, *dbus.Error) {
 		return []any{ClientName}, nil
 	case "AddMatch":
 		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.refuse != "" && strings.Contains(arg, b.refuse) {
+			return nil, &dbus.Error{Name: "org.freedesktop.DBus.Error.LimitsExceeded", Body: []any{"match refused (test)"}}
+		}
 		b.matches = append(b.matches, arg)
-		b.mu.Unlock()
 		return nil, nil
 	case "RemoveMatch":
 		b.mu.Lock()

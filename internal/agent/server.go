@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -261,7 +262,9 @@ func (s *Server) defaults() error {
 }
 
 // watchEvents locks the vault on every OS lock event until ctx ends or
-// the event source closes.
+// the event source closes. A source that closes while the agent runs
+// (its watcher failed, or another process on the desktop closed the
+// Windows watcher window) fails closed: see eventsLost.
 func (s *Server) watchEvents(ctx context.Context) {
 	for {
 		select {
@@ -269,7 +272,9 @@ func (s *Server) watchEvents(ctx context.Context) {
 			return
 		case ev, ok := <-s.Events:
 			if !ok {
-				log.Printf("coffer agent: the OS lock-event watcher stopped; the vault is no longer locked on screen lock or sleep")
+				if ctx.Err() == nil {
+					s.eventsLost()
+				}
 				return
 			}
 			if ev != hw.EventScreenLock && ev != hw.EventSleep {
@@ -279,6 +284,32 @@ func (s *Server) watchEvents(ctx context.Context) {
 			s.lockLocked(ev, nil)
 			s.mu.Unlock()
 		}
+	}
+}
+
+// eventsLostNote is the status note and unlock-entry fallback once the
+// lock-event watcher has stopped.
+const eventsLostNote = "lock events: not watched any more (the OS lock-event watcher stopped); the vault is not " +
+	"locked on screen lock or sleep until the agent is restarted (`coffer agent stop`)"
+
+// eventsLost handles the end of the lock-event stream while the agent
+// runs (final-review I1): the vault is locked with a keyed lock entry
+// "lock-events-lost" (an unkeyed one if it is locked already), and the
+// loss is noted for `coffer status` and every later unlock entry, so
+// screen lock and sleep never silently stop locking the vault.
+func (s *Server) eventsLost() {
+	log.Printf("coffer agent: the OS lock-event watcher stopped; locking the vault. %s", eventsLostNote)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Notes = append(slices.Clip(s.Notes), eventsLostNote)
+	if s.v != nil {
+		s.lockLocked("lock-events-lost", nil)
+		return
+	}
+	if _, err := os.Stat(s.Vault); err == nil {
+		e := event(audit.KindLock, nil)
+		e.Method = "lock-events-lost (vault already locked)"
+		s.appendLocked(e)
 	}
 }
 

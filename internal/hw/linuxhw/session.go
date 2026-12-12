@@ -150,8 +150,12 @@ const (
 // moves the subscriptions to the new owner.
 //
 // If coffer has no session (see ownSession) only sleep is watched. The
-// channel is closed when sys closes. At most a few events are queued; a
-// lock that is already pending is enough.
+// channel is closed when sys closes, and whenever the watcher cannot go
+// on delivering events: a subscription that ends, or one that cannot be
+// renewed after logind restarted. The agent then locks the vault and
+// records that lock events are no longer watched (final-review I1: fail
+// closed, never a silent watcher without events). At most a few events
+// are queued; a lock that is already pending is enough.
 func LockEvents(sys *dbus.Conn) (<-chan string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), dbus.DefaultTimeout)
 	defer cancel()
@@ -243,20 +247,19 @@ func (w *lockWatch) run(owners <-chan *dbus.Signal, out chan<- string) {
 			}
 			w.unsubscribe()
 			w.owner = n
-			// On failure the connection is going away; owners closes.
-			w.subscribe()
+			if err := w.subscribe(); err != nil {
+				return // no events from the new logind: stop visibly
+			}
 		case s, ok := <-w.sleep:
 			if !ok {
-				w.sleep = nil
-				continue
+				return // the subscription ended: stop visibly
 			}
 			if b, ok := one[bool](s.Body); ok && b && s.Sender == w.owner && s.Path == login1Path {
 				emit(EventSleep)
 			}
 		case s, ok := <-w.lock:
 			if !ok {
-				w.lock = nil
-				continue
+				return // the subscription ended: stop visibly
 			}
 			if s.Sender == w.owner && s.Path == w.sess {
 				emit(EventScreenLock)

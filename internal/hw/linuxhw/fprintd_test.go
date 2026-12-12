@@ -405,3 +405,26 @@ func waitMatch(t *testing.T, b *dbustest.Bus, sub string) {
 	}
 	t.Fatalf("no match rules with %q: %q", sub, b.Matches())
 }
+
+// Final-review I1: when the subscriptions cannot be renewed for a
+// restarted logind, the watcher stops and closes its channel (the agent
+// then locks), rather than going on without events.
+func TestLockEventsResubscribeFailureCloses(t *testing.T) {
+	f := local()
+	sys := newFakeSystem(t, f)
+	ev, err := LockEvents(sys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.bus.RefuseMatches("sender=':1.77'")
+	f.bus.SetOwner("org.freedesktop.login1", ":1.77")
+	f.bus.Emit(dbus.BusName, dbus.BusPath, dbus.BusInterface, "NameOwnerChanged", "org.freedesktop.login1", fakeLogind, ":1.77")
+	select {
+	case e, ok := <-ev:
+		if ok {
+			t.Fatalf("event %q, want the channel closed", e)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the watcher went on without its subscriptions")
+	}
+}
