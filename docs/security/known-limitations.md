@@ -58,6 +58,8 @@ numbers (code comments cite them); Plan 2 items start at §14.
 | 23 | Linux "hardware" means any TPM, including a virtual one | new in Plan 2 |
 | 24 | Interrupted counter move | new in Plan 2 |
 | 25 | Recovery-key rotation and older backups | new in Plan 2 (behaviour to know) |
+| 26 | SSH session binding, forwarding and grace | new in audit F-B |
+| 27 | Agent findings declined or partly fixed (audit B) | new in audit F-B |
 
 ## 1. Presence prompts need an open terminal
 
@@ -352,6 +354,15 @@ Go still cannot guarantee that no copy survives:
   P-256 key of a macOS Secure Enclave enrollment (`crypto/ecdh`).
 - Previous audit-log keys are not in locked memory.
 - Locking works at page granularity and has no reference counting.
+- Parsed SSH private keys (audit B-12). A stored key is parsed from a PEM
+  decode coffer owns and wipes after every parse (its own openssh-key-v1
+  parser), and the parsed key is wiped after each signature, but the
+  standard library keeps copies coffer cannot reach: `crypto/rsa`'s
+  precomputed key (its internal FIPS module values: primes, CRT
+  exponents, Montgomery forms) and `crypto/ecdsa`'s internal FIPS
+  private key. The `big.Int` words of an RSA key are wiped best-effort
+  (a `big.Int` may have been reallocated). The ed25519 key is a plain
+  byte slice and is wiped.
 - coffer's TPM client does wipe its own copies: the authValue copies a
   TPM session keeps are cleared when the command is done, and the command
   buffers holding the sealed device secret and the authValue are built at
@@ -403,9 +414,23 @@ So the executable shown in a prompt or in the audit log is a best-effort
 label, not proof. Everything runs as the same user, so this is not a
 privilege boundary.
 
+**Grace identity is the executable path** (audit P4). A grace grant is
+keyed on (item, executable path, action), and only an SSH signature may
+create or use one: a grant from `ssh` signing never covers revealing,
+copying, using or exporting the key or any secret. A different program of
+the same user that runs as that executable can still use the grant. On
+Linux a same-user process can start `/usr/bin/ssh` with `LD_PRELOAD` (or
+attach with ptrace where `ptrace_scope` allows) and make it ask for
+signatures inside an open grace window without a prompt; the executable
+path is the same. Signatures are limited to the keys the user put on a
+grace policy, and every graced signature is a keyed audit entry
+(`grace; ...`). Use `confirm-every-use` for keys where this matters.
+
 **Mitigation.**
 - An unknown executable is never granted a grace period; every use is
   confirmed.
+- Grace applies to SSH signing only, and only on a connection with a
+  valid, non-forwarded session binding (§26).
 - Changes always need confirmation (R15).
 - Prompts show the parent chain.
 
@@ -426,8 +451,18 @@ entries without detection. This includes the time across an agent restart.
 
 **Mitigation.**
 - The next unlock seals the tail.
-- Locked refusals are rate-limited: at most one per requester, item and
-  operation per minute, with a count of suppressed events.
+- Refusals that need no prompt (locked vault, item not found, refused
+  SSH keys, invalid changes) are rate-limited per (requester, reason):
+  at most 10 entries per requester and 60 in all per minute, with at most
+  60 requester buckets per minute (later requesters share one
+  "other requesters" bucket), so a noisy requester cannot use up the
+  budget of another (audit B-08). When a cap is hit, one
+  `refusals-suppressed` entry says so. At the end of the minute, and on
+  lock or shutdown, every bucket's suppressed count is written as one
+  entry: requester, reason, number suppressed and the number of distinct
+  items or keys (counted by an 8-byte hash, at most 256 per bucket, so
+  memory stays bounded). Individual suppressed refusals are not on
+  record; their totals are.
 - Entries anchored by a keyed MAC are protected.
 - Since Plan 2, a re-lock caused by screen lock or sleep is a keyed entry
   (method `screen-lock` or `sleep`), written before the keys are dropped.
@@ -461,6 +496,13 @@ word-based display.
   enforces it against a user who moves the clock.
 
 **Mitigation.** The lifetime is short. Expired requests are removed.
+
+**Idle timeout and grace windows** (audit B-14). The agent's idle
+re-lock and the grace windows compare wall-clock times, and every request
+that uses the vault first locks it if the idle timeout has passed, so time
+spent suspended counts (Go's monotonic clock stops during suspend on
+Linux and macOS, and a timer can fire late). Consequence: a user who sets
+the clock back extends both; moving it forward ends them early.
 
 ## 11. Restore and audit-log ownership
 
@@ -830,6 +872,19 @@ occurred.
   passphrase", and every such attempt counts toward the chip-wide
   dictionary-attack lockout (below). The edit needs write access to the
   vault file; restoring the file from a backup undoes it.
+- **Key operations need the current passphrase** (audit B-02). `passwd`
+  and `rotate-recovery` send the current vault passphrase, which the
+  agent checks before the presence prompt (a wrong one is `denied` and
+  counts toward the passphrase lockout). On `tpm2-linux` this check is a
+  TPM authorization, so wrong entries also count toward the chip-wide
+  dictionary-attack lockout. `passwd` therefore asks the device backend
+  once more (one more Windows Hello or Secure Enclave dialog). `enroll-
+  approve`'s wire format is unchanged: it is confirmed by presence and
+  the device fingerprint the user compares.
+- **Passphrase presence** (audit P3). Where no OS presence method is
+  available, the agent's terminal fallback asks for the vault passphrase
+  (echo off, at most 3 attempts, then `denied`) instead of a y/N answer;
+  it fails closed (`unavailable`) when the vault is locked.
 - **Several dialogs for one change.** `passwd` and `coffer device upgrade`
   show the named presence confirmation and then the backend's own key
   prompts (Windows Hello, Secure Enclave: creating the new key and using
@@ -933,3 +988,55 @@ only, and expose the secrets as they were at that time, so destroy them or
 guard them like the old key, and make a new backup now; the new key cannot
 restore them, and nothing saved from now on can be read with the old key.
 
+## 26. SSH session binding, forwarding and grace
+
+**Status: new in audit F-B (P5).**
+
+The SSH agent implements OpenSSH's `session-bind@openssh.com` extension
+(OpenSSH 8.9 and later send it on every connection). The agent checks the
+host key's signature over the session id and records, per connection,
+the host key and whether the connection is forwarded.
+
+- **Grace is fail-closed.** A grace window applies only to a connection
+  with at least one valid session binding where no binding is forwarded.
+  An unbound connection (an older `ssh`, `ssh-add`, any other client) is
+  never graced: every signature is confirmed.
+- **Forwarded use always prompts**, and the prompt and audit entry name
+  the destination host key fingerprint (`FORWARDED ssh sign to host
+  SHA256:...`).
+- **An invalid binding** (bad signature, a second binding after an
+  authentication binding, a session id bound to another key, more than 16
+  bindings) refuses every later signature on that connection, audited as
+  `bad-session-bind`.
+- **Destination restrictions are refused.** Keys cannot be added to the
+  agent at all, and the `restrict-destination-v00@openssh.com` constraint
+  is answered with SSH_AGENT_FAILURE, so a user who relies on `ssh-add -h`
+  is told it is not supported rather than getting an unrestricted key.
+- **Only signing reaches the protocol library.** Requests other than
+  listing keys, signing and extensions are answered with failure before
+  they are parsed (audit B-11).
+
+**Residual.** The binding proves which server a connection is
+authenticating to, not which local program sent the request (§7). A
+forwarding chain shows only the last hop's host key. On Windows the
+well-known pipe owner is checked when the agent cannot take it (audit
+B-15), but `ssh.exe` does not check it itself.
+
+## 27. Agent findings declined or partly fixed (audit B)
+
+**Status: new in audit F-B.**
+
+- **Windows SSH pipe squatting** (B-15, partly fixed). If another
+  process holds `\\.\pipe\openssh-ssh-agent`, coffer cannot take it
+  (an auto-started agent then runs without SSH). The agent now reads the
+  pipe's owner. Only the user, LocalSystem and the OpenSSH agent
+  service's own SID (`S-1-5-80-2277354432-...`) are expected. An owner
+  of Administrators (the default for objects the OpenSSH service creates,
+  but also for any elevated process) is reported as a warning naming it;
+  any other owner (another user, LocalService, NetworkService, any other
+  service) or an unreadable owner is reported as foreign. The warning
+  goes to `agent.log`, `coffer status` and every unlock entry.
+  coffer cannot stop `ssh.exe` from using a squatted pipe.
+- **Unix socket replacement** (B-13). Fixed with a lock file next to the
+  socket (`<socket>.lock`, flock); on Unix systems without flock
+  (Solaris, AIX) the liveness check alone decides, with its race.
