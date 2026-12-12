@@ -30,9 +30,15 @@ const (
 
 	vaultIDLen = 16
 	saltLen    = 16
-	minMemKiB  = 8 * 1024        // 8 MiB
-	maxMemKiB  = 4 * 1024 * 1024 // 4 GiB
-	maxTime    = 64
+	// Argon2id bounds. The parameters run before anything is
+	// authenticated (they derive the key), so they are capped near what
+	// coffer writes (256 MiB, t=3, p=4: sym.DefaultKDFParams): an edited
+	// header cannot make an unlock allocate gigabytes or run for minutes
+	// (audit finding A-04).
+	minMemKiB  = 8 * 1024    // 8 MiB
+	maxMemKiB  = 1024 * 1024 // 1 GiB
+	maxTime    = 8
+	maxThreads = 16
 	maxSlots   = 16
 
 	gcmOverhead   = 12 + 16 // nonce + tag (sym.Seal)
@@ -195,7 +201,7 @@ func (k kdfJSON) validate() error {
 	switch {
 	case k.Time < 1 || k.Time > maxTime:
 		return formatErr("kdf time out of range")
-	case k.Threads < 1:
+	case k.Threads < 1 || k.Threads > maxThreads:
 		return formatErr("kdf threads out of range")
 	case k.Memory < minMemKiB || k.Memory > maxMemKiB:
 		return formatErr("kdf memory out of range")

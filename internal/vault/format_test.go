@@ -126,6 +126,11 @@ func TestHeaderValidation(t *testing.T) {
 		"threads 0":        kdf("threads", 0),
 		"memory too small": kdf("memory", 1024),
 		"memory too big":   kdf("memory", 8*1024*1024),
+		// A-04: an edited header must not make every unlock allocate
+		// gigabytes or run for minutes before anything is authenticated.
+		"memory over 1 GiB": kdf("memory", 1024*1024+1),
+		"time over 8":       kdf("time", 9),
+		"threads over 16":   kdf("threads", 17),
 		"short salt":       kdf("salt", "AAAA"),
 		"unknown field": func(m map[string]any) []byte {
 			m["evil"] = true

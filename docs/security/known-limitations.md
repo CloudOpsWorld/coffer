@@ -716,6 +716,17 @@ occurred.
   handle comes from the unauthenticated header. A modified handle and a
   really cleared TPM give the same "hardware gone" error and restore
   advice; coffer never deletes or re-enrolls anything because of it.
+- **Tampered passphrase-KDF parameters** (audit finding A-04). The
+  Argon2id parameters and salt in the header are used before anything is
+  authenticated, because they derive the key. They are bounded to at most
+  1 GiB of memory, 8 passes and 16 lanes (coffer writes 256 MiB, 3, 4), so
+  an edit cannot make an unlock allocate gigabytes or run for minutes; it
+  can still make an unlock slower, up to those bounds. On `tpm2-linux` a
+  changed salt (or any parameter) makes the correct passphrase derive a
+  wrong authValue: the TPM refuses it, the user is told "wrong
+  passphrase", and every such attempt counts toward the chip-wide
+  dictionary-attack lockout (below). The edit needs write access to the
+  vault file; restoring the file from a backup undoes it.
 - **Several dialogs for one change.** `passwd` and `coffer device upgrade`
   show the named presence confirmation and then the backend's own key
   prompts (Windows Hello, Secure Enclave: creating the new key and using
