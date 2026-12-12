@@ -286,6 +286,13 @@ func recordAttempt(ok bool) {
 	backoff.until = now().Add(min(d, maxBackoff))
 }
 
+// promptSem lets one passphrase prompt run at a time, process-wide, from
+// its first backoff check through the recording of its last attempt
+// (security review, TOCTOU): concurrent prompts would otherwise each pass
+// the backoff check and verify in parallel. A waiting prompt honours its
+// context. It also keeps two prompts from sharing the terminal.
+var promptSem = make(chan struct{}, 1)
+
 func backoffError(d time.Duration) error {
 	return fmt.Errorf("%w: too many wrong passphrases at the terminal prompt; try again in %s", hw.ErrDenied,
 		d.Round(time.Second))
@@ -301,6 +308,12 @@ func (p passphrasePresence) Confirm(ctx context.Context, pr hw.Prompt) error {
 	if p.verify == nil {
 		return fmt.Errorf("%w: no passphrase verifier", hw.ErrUnavailable)
 	}
+	select {
+	case promptSem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-promptSem }()
 	in, out, err := openTTY()
 	if err != nil {
 		return fmt.Errorf("%w: no terminal to ask on: %v", hw.ErrUnavailable, err)

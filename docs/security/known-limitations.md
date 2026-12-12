@@ -122,6 +122,9 @@ The prompt now works like this:
   passphrase resets the count. Restarting the agent resets it too (the
   vault's own passphrase limits, and on `tpm2-linux` the TPM's
   dictionary-attack lockout, still apply).
+- One prompt runs at a time (a second request waits, or gives up when its
+  client goes away), so concurrent requests cannot each get the full
+  number of attempts.
 - Ctrl-C on the agent during the prompt puts the terminal back as it was
   (echo on).
 

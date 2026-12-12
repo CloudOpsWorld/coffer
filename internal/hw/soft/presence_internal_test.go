@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -262,5 +263,57 @@ func TestPassphraseBackoffAcrossPrompts(t *testing.T) {
 	}
 	if err, n := confirm("a", "secret"); err != nil || n != 2 {
 		t.Fatalf("after a success the count restarts: %v, %d checks", err, n)
+	}
+}
+
+// Security review (TOCTOU): concurrent prompts cannot each pass the
+// backoff check and verify in parallel. One prompt runs at a time; within
+// a backoff window the verifier sees at most maxPassphraseAttempts wrong
+// passphrases however many prompts are in flight. A waiting prompt
+// honours its context.
+func TestConcurrentPromptsShareTheAttemptLimit(t *testing.T) {
+	fakeTTY(t)
+	clock := time.Unix(2_000_000, 0)
+	oldNow := now
+	t.Cleanup(func() { now = oldNow })
+	now = func() time.Time { return clock }
+	readPassword = func(*os.File) ([]byte, error) { return []byte("wrong"), nil }
+	var mu sync.Mutex
+	calls, inVerify, maxIn := 0, 0, 0
+	verify := func([]byte) error {
+		mu.Lock()
+		calls++
+		inVerify++
+		maxIn = max(maxIn, inVerify)
+		mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+		mu.Lock()
+		inVerify--
+		mu.Unlock()
+		return errWrong
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := NewPassphrasePresence(verify).Confirm(context.Background(), hw.Prompt{Item: "x"}); !errors.Is(err, hw.ErrDenied) {
+				t.Errorf("concurrent wrong prompt: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if calls > maxPassphraseAttempts || maxIn > 1 {
+		t.Fatalf("%d verifications (%d at once) by 8 concurrent prompts; want at most %d, one at a time",
+			calls, maxIn, maxPassphraseAttempts)
+	}
+	// A prompt waiting for another one gives up when its context ends.
+	promptSem <- struct{}{}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	err := NewPassphrasePresence(verify).Confirm(ctx, hw.Prompt{Item: "x"})
+	<-promptSem
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiting prompt: %v, want its context's error", err)
 	}
 }
