@@ -1,6 +1,7 @@
 package sshagent
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -133,11 +134,42 @@ func encode(k crypto.PrivateKey) ([]byte, string, error) {
 	return priv, pub, nil
 }
 
+// afterParse (tests) sees the PEM-decoded bytes parsePrivate wiped.
+var afterParse func(decoded []byte)
+
 // parsePrivate parses a stored (unencrypted OpenSSH PEM) private key.
+//
+// It decodes the PEM itself and parses the openssh-key-v1 blob in place
+// (parseOpenSSH), then wipes the decoded bytes (B-12): ssh.ParseRawPrivateKey
+// would decode the PEM into a buffer of its own, holding the whole raw
+// private key, that is never wiped, on every signature. Other PEM types
+// (never written by coffer) fall back to x/crypto. The parsed key's own
+// copies (big.Int words, crypto/rsa's precomputed FIPS key) remain
+// best-effort wiped by wipeKey (known-limitations §6).
 func parsePrivate(pemBytes []byte) (crypto.PrivateKey, error) {
-	raw, err := ssh.ParseRawPrivateKey(pemBytes)
-	if err != nil {
+	blk, _ := pem.Decode(pemBytes)
+	if blk == nil {
 		return nil, ErrBadKey
+	}
+	defer func() {
+		secmem.Wipe(blk.Bytes)
+		if afterParse != nil {
+			afterParse(blk.Bytes)
+		}
+	}()
+	var raw any
+	if blk.Type == "OPENSSH PRIVATE KEY" {
+		k, err := parseOpenSSH(blk.Bytes)
+		if err != nil {
+			return nil, ErrBadKey
+		}
+		raw = k
+	} else {
+		k, err := ssh.ParseRawPrivateKey(pemBytes)
+		if err != nil {
+			return nil, ErrBadKey
+		}
+		raw = k
 	}
 	k, err := normalize(raw)
 	if err != nil {
@@ -145,6 +177,104 @@ func parsePrivate(pemBytes []byte) (crypto.PrivateKey, error) {
 		return nil, err
 	}
 	return k, nil
+}
+
+const opensshMagic = "openssh-key-v1\x00"
+
+// parseOpenSSH parses an unencrypted openssh-key-v1 blob (PROTOCOL.key)
+// holding one ed25519, ecdsa (P-256/384/521) or RSA key. Slices of b are
+// only read; every value kept is a copy (the caller wipes b).
+func parseOpenSSH(b []byte) (crypto.PrivateKey, error) {
+	if len(b) < len(opensshMagic) || string(b[:len(opensshMagic)]) != opensshMagic {
+		return nil, ErrBadKey
+	}
+	var w struct {
+		CipherName   string
+		KdfName      string
+		KdfOpts      string
+		NumKeys      uint32
+		PubKey       []byte
+		PrivKeyBlock []byte
+	}
+	if err := ssh.Unmarshal(b[len(opensshMagic):], &w); err != nil {
+		return nil, ErrBadKey
+	}
+	if w.CipherName != "none" || w.KdfName != "none" || w.NumKeys != 1 {
+		return nil, ErrBadKey
+	}
+	var pk struct {
+		Check1, Check2 uint32
+		Keytype        string
+		Rest           []byte `ssh:"rest"`
+	}
+	if err := ssh.Unmarshal(w.PrivKeyBlock, &pk); err != nil || pk.Check1 != pk.Check2 {
+		return nil, ErrBadKey
+	}
+	switch pk.Keytype {
+	case ssh.KeyAlgoED25519:
+		var k struct {
+			Pub     []byte
+			Priv    []byte
+			Comment string
+			Pad     []byte `ssh:"rest"`
+		}
+		if err := ssh.Unmarshal(pk.Rest, &k); err != nil || len(k.Priv) != ed25519.PrivateKeySize {
+			return nil, ErrBadKey
+		}
+		return ed25519.PrivateKey(bytes.Clone(k.Priv)), nil
+	case ssh.KeyAlgoRSA:
+		var k struct {
+			N, E, D, Iqmp, P, Q *big.Int
+			Comment             string
+			Pad                 []byte `ssh:"rest"`
+		}
+		if err := ssh.Unmarshal(pk.Rest, &k); err != nil || !k.E.IsInt64() || k.E.Int64() > 1<<31-1 {
+			return nil, ErrBadKey
+		}
+		key := &rsa.PrivateKey{PublicKey: rsa.PublicKey{N: k.N, E: int(k.E.Int64())}, D: k.D, Primes: []*big.Int{k.P, k.Q}}
+		wipeInt(k.Iqmp)
+		if err := key.Validate(); err != nil {
+			wipeKey(key)
+			return nil, ErrBadKey
+		}
+		key.Precompute()
+		return key, nil
+	case ssh.KeyAlgoECDSA256, ssh.KeyAlgoECDSA384, ssh.KeyAlgoECDSA521:
+		var k struct {
+			Curve   string
+			Pub     []byte
+			D       *big.Int
+			Comment string
+			Pad     []byte `ssh:"rest"`
+		}
+		if err := ssh.Unmarshal(pk.Rest, &k); err != nil {
+			return nil, ErrBadKey
+		}
+		defer wipeInt(k.D)
+		var c elliptic.Curve
+		switch k.Curve {
+		case "nistp256":
+			c = elliptic.P256()
+		case "nistp384":
+			c = elliptic.P384()
+		case "nistp521":
+			c = elliptic.P521()
+		default:
+			return nil, ErrBadKey
+		}
+		size := (c.Params().BitSize + 7) / 8
+		if k.D.Sign() <= 0 || k.D.BitLen() > c.Params().BitSize {
+			return nil, ErrBadKey
+		}
+		d := k.D.FillBytes(make([]byte, size))
+		defer secmem.Wipe(d)
+		key, err := ecdsa.ParseRawPrivateKey(c, d)
+		if err != nil {
+			return nil, ErrBadKey
+		}
+		return key, nil
+	}
+	return nil, ErrUnsupportedKey
 }
 
 // ParsePublic parses an authorized_keys line (as stored in Fields["public"]).
