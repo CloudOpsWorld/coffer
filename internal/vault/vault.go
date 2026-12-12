@@ -451,15 +451,17 @@ func increment(ctr hw.Counter, want uint64) error {
 	return nil
 }
 
-// checkCounter applies the open rule (R20) to an authenticated header h,
-// with c the machine counter: h == c opens; h == c+1 is a save that crashed
-// before its increment, so the counter catches up; anything else is a
+// checkCounter applies the open rule (R20) to an authenticated header h of
+// the file at path, with c the machine counter: h == c opens; h == c+1 is a
+// save that crashed before its increment, so the counter catches up (under
+// store.Lock on path, re-checked there: Increment is not idempotent, and two
+// openers catching up at once would otherwise overshoot); anything else is a
 // rollback. A Plan 1 header (no counter) opens only while the machine
 // counter is still 0 (nothing on this machine has been migrated yet: an
 // older Plan 1 copy put back after the migration is refused) and the Plan 1
 // per-vault counter is not past its generation (the Plan 1 check). It
 // reports whether h is a Plan 1 header.
-func checkCounter(h *header, ctr hw.Counter) (plan1 bool, err error) {
+func checkCounter(h *header, path string, ctr hw.Counter) (plan1 bool, err error) {
 	c, err := ctr.Read()
 	if err != nil {
 		return false, fmt.Errorf("vault: read counter: %w", err)
@@ -490,15 +492,36 @@ func checkCounter(h *header, ctr hw.Counter) (plan1 bool, err error) {
 		return false, nil
 	case c != ^uint64(0) && h.Counter == c+1:
 		// Written, then a crash before the increment: catch up.
-		return false, increment(ctr, h.Counter)
+		return false, catchUp(h, path, ctr)
 	}
 	return false, rollbackErr(h.Generation, h.Counter, c)
+}
+
+// catchUp increments the counter to h.Counter under store.Lock on path,
+// unless another opener already did.
+func catchUp(h *header, path string, ctr hw.Counter) error {
+	unlock, err := store.Lock(path)
+	if err != nil {
+		return fmt.Errorf("vault: %w", err)
+	}
+	defer unlock()
+	c, err := ctr.Read()
+	if err != nil {
+		return fmt.Errorf("vault: read counter: %w", err)
+	}
+	switch {
+	case h.Counter == c:
+		return nil // caught up meanwhile
+	case c != ^uint64(0) && h.Counter == c+1:
+		return increment(ctr, h.Counter)
+	}
+	return rollbackErr(h.Generation, h.Counter, c)
 }
 
 // enforceCounter applies checkCounter to a just-decrypted vault; on failure
 // it closes v.
 func enforceCounter(v *Vault, h *header, ctr hw.Counter) error {
-	plan1, err := checkCounter(h, ctr)
+	plan1, err := checkCounter(h, v.path, ctr)
 	if err != nil {
 		v.Close()
 		return err

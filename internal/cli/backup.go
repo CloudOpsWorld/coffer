@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -205,13 +204,10 @@ func cmdRestore(e *Env, args []string) error {
 	fmt.Fprintf(e.Stdout, "  backup generation %d, restored as generation %d (%d items)\n", m.Generation, v.Generation(), m.ItemCount)
 	fmt.Fprintf(e.Stdout, "  signing key fingerprint: %s\n", m.Fingerprint)
 	if replaced != "" {
-		if sameVaultFile(replaced, v.ID()) {
-			// The rollback counter is now past the moved file's counter
-			// (M-new-2): it is evidence, not a usable vault.
-			fmt.Fprintf(e.Stdout, "  the previous vault file was moved aside to %s: kept for inspection; this machine will refuse to open it again\n", filepath.Base(replaced))
-		} else {
-			fmt.Fprintf(e.Stdout, "  the previous vault file was moved aside to %s (not deleted)\n", filepath.Base(replaced))
-		}
+		// The machine rollback counter is now past the moved file's counter
+		// (M-new-2; R20: one counter per machine, so this holds whether it
+		// was this vault or another): it is evidence, not a usable vault.
+		fmt.Fprintf(e.Stdout, "  the previous vault file was moved aside to %s: kept for inspection; this machine will refuse to open it again\n", filepath.Base(replaced))
 	}
 	if aerr == nil && genesis {
 		fmt.Fprintln(e.Stdout, "  audit log: a new log starts here; its first entry records this restore (backup generation,")
@@ -317,16 +313,6 @@ func ownLog(v *vault.Vault, path string) (bool, error) {
 		}
 	}()
 	return audit.KeyedBy(path, keys)
-}
-
-// sameVaultFile reports whether the vault file at p has vault id id.
-func sameVaultFile(p string, id []byte) bool {
-	b, err := os.ReadFile(p)
-	if err != nil {
-		return false
-	}
-	fi, err := vault.InspectFile(b)
-	return err == nil && bytes.Equal(fi.VaultID, id)
 }
 
 // sameVaultOrAllowed refuses a --force restore over a vault file that is

@@ -17,6 +17,7 @@ import (
 
 	"coffer/internal/hw"
 	"coffer/internal/hw/soft"
+	"coffer/internal/store"
 )
 
 func machineCount(t *testing.T, c hw.Counter) uint64 {
@@ -197,6 +198,44 @@ func TestCounterCrashCatchUp(t *testing.T) {
 	if _, err := Open(e.path, pass, e.be, e.ctr); !errors.Is(err, ErrRollback) {
 		t.Fatalf("older copy after catch-up: %v, want ErrRollback", err)
 	}
+}
+
+// The catch-up increment at open runs under store.Lock on the vault path:
+// a held lock makes the open fail without touching the counter (two
+// openers can never both increment).
+func TestCounterCatchUpTakesLock(t *testing.T) {
+	e := newEnv(t, soft.NewNone())
+	v, _ := e.create(t)
+	v.Close()
+	w, err := Open(e.path, pass, e.be, crashCounter{e.ctr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	putAll(t, w, sampleItems()[:1])
+	if err := w.Save(); err == nil {
+		t.Fatal("Save succeeded although Increment failed")
+	}
+	w.Close()
+	c := machineCount(t, e.ctr) // file is at c+1
+	unlock, err := store.Lock(e.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(e.path, pass, e.be, e.ctr); !errors.Is(err, store.ErrBusy) {
+		unlock()
+		t.Fatalf("catch-up open under a held lock: %v, want store.ErrBusy", err)
+	}
+	if got := machineCount(t, e.ctr); got != c {
+		unlock()
+		t.Fatalf("counter moved to %d under a held lock", got)
+	}
+	unlock()
+	x := e.open(t, pass)
+	x.Close()
+	expectStep(t, e, c+1, "catch-up after the lock is released")
+	// Already caught up: a second open neither increments nor needs to.
+	e.open(t, pass).Close()
+	expectStep(t, e, c+1, "second open")
 }
 
 // A Save whose increment failed leaves v ahead of the counter by one; the

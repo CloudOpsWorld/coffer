@@ -66,8 +66,11 @@ func TestRestoreForceDifferentVault(t *testing.T) {
 	if len(rep) != 1 || !strings.Contains(h2.out.String(), "moved aside to "+filepath.Base(rep[0])) {
 		t.Fatalf("replaced files %v; output:\n%s", rep, h2.out.String())
 	}
-	if strings.Contains(h2.out.String(), "refuse to open it again") {
-		t.Errorf("a different moved-aside vault stays openable, but the output says otherwise:\n%s", h2.out.String())
+	// R20: one counter per machine, so the moved-aside file of the other
+	// vault is one step behind and refused here too; the output says so.
+	if !strings.Contains(h2.out.String(), "kept for inspection; this machine will refuse to open it again") ||
+		strings.Contains(h2.out.String(), "(not deleted)") {
+		t.Errorf("moved-aside vault message:\n%s", h2.out.String())
 	}
 	if fileVaultID(t, rep[0]) != fileVaultID(t, vp+".orig-check") {
 		t.Fatal("the moved-aside file is not the previous vault")
