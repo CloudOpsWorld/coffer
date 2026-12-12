@@ -40,6 +40,7 @@ var (
 	procGetConsoleWindow    = kernel32.NewProc("GetConsoleWindow")
 	user32                  = windows.NewLazySystemDLL("user32.dll")
 	procGetForegroundWindow = user32.NewProc("GetForegroundWindow")
+	procIsWindowVisible     = user32.NewProc("IsWindowVisible")
 )
 
 const (
@@ -120,12 +121,27 @@ func getProp(h uintptr, what, name string) []byte {
 	return v
 }
 
-func promptWindow() uintptr {
-	if h, _, _ := procGetConsoleWindow.Call(); h != 0 {
-		return h
+// promptWindow picks the Hello prompt's parent. Under Windows Terminal,
+// GetConsoleWindow returns a hidden pseudo-console window, so the default
+// is the foreground window (the terminal the user just typed into).
+func promptWindow(which string) uintptr {
+	fg, _, _ := procGetForegroundWindow.Call()
+	con, _, _ := procGetConsoleWindow.Call()
+	vis := func(h uintptr) uintptr {
+		if h == 0 {
+			return 0
+		}
+		v, _, _ := procIsWindowVisible.Call(h)
+		return v
 	}
-	h, _, _ := procGetForegroundWindow.Call()
-	return h
+	fmt.Printf("  GetForegroundWindow = 0x%X (visible=%d), GetConsoleWindow = 0x%X (visible=%d), -hwnd=%s\n", fg, vis(fg), con, vis(con), which)
+	if which == "console" && con != 0 {
+		return con
+	}
+	if fg != 0 {
+		return fg
+	}
+	return con
 }
 
 func probeNGC(o options) error {
@@ -191,7 +207,7 @@ func probeNGC(o options) error {
 	if setProp(key, "NgcCacheType", dword(1)) != 0 {
 		setProp(key, "NgcCacheTypeProperty", dword(1))
 	}
-	hwnd := promptWindow()
+	hwnd := promptWindow(o.hwnd)
 	fmt.Printf("  prompt parent HWND = 0x%X\n", hwnd)
 	setProp(key, "HWND Handle", unsafe.Slice((*byte)(unsafe.Pointer(&hwnd)), unsafe.Sizeof(hwnd)))
 	setPropString(key, "Use Context", "coffer: create probe key for cofferprobe")
@@ -300,12 +316,16 @@ func deleteProbeKey(prov, key uintptr, inFlight *atomic.Bool, keyName, domain st
 		kn := utf16z(keyName)
 		r, _, _ := procNCryptOpenKey.Call(prov, uintptr(unsafe.Pointer(&h)), uintptr(unsafe.Pointer(&kn[0])), 0, ncryptSilentFlag)
 		if r != 0 {
-			fmt.Printf("  NCryptOpenKey for delete = %s (run cofferprobe -cleanup later)\n", secStatus(r))
+			fmt.Printf("  NCryptOpenKey for delete = %s\n", secStatus(r))
+			reportLeftover("NGC key " + keyName)
 			return
 		}
 	}
 	r, _, _ := procNCryptDeleteKey.Call(h, 0)
 	fmt.Printf("  NCryptDeleteKey(%s) = %s\n", domain, secStatus(r))
+	if r != 0 {
+		reportLeftover("NGC key " + keyName)
+	}
 }
 
 type ncryptKeyName struct {
@@ -351,6 +371,9 @@ func cleanupNGC(prov uintptr, sid string) error {
 		}
 		r, _, _ = procNCryptDeleteKey.Call(h, 0)
 		fmt.Printf("  delete %s = %s\n", n, secStatus(r))
+		if r != 0 {
+			reportLeftover("NGC key " + n)
+		}
 	}
 	return nil
 }

@@ -50,7 +50,7 @@ Source labels:
   The probe reads and prints these. It also **gates every owner and endorsement step on them**: if `ownerAuthSet=1`, it skips CreatePrimary under owner and all NV steps, so it never tries an auth it does not know.
 - **DA parameters.** Windows configures TPM 2.0 lockout as max count 32 with a 10-minute healing time [MS: https://learn.microsoft.com/windows/security/hardware-security/tpm/manage-tpm-lockout]. The probe prints `TPM_PT_LOCKOUT_COUNTER`, `MAX_AUTH_FAIL`, `LOCKOUT_INTERVAL` and `LOCKOUT_RECOVERY`.
 
-**Expectation, to be confirmed by the probe.** Community tooling and the TCG defaults suggest `ownerAuthSet=0` and `endorsementAuthSet=0`, with `lockoutAuthSet=1`. If so, owner-hierarchy commands (CreatePrimary, NV_DefineSpace) need only an empty password session.
+**Unverified hypothesis, which the probe settles.** The hypothesis is `ownerAuthSet=0` and `endorsementAuthSet=0`, with `lockoutAuthSet=1` (level 5 keeps only a lockout authorization). No source above confirms it. If it holds, owner-hierarchy commands (CreatePrimary, NV_DefineSpace) need only an empty password session.
 
 ## (c) Windows Hello keys through NCrypt (`MS_NGC_KEY_STORAGE_PROVIDER`)
 
@@ -69,7 +69,7 @@ Source labels:
 - **UI policy and caching.**
   - `NCRYPT_UI_POLICY_PROPERTY` is documented, but only as the generic "strong key protection" structure [MS: key-storage-property-identifiers].
   - The NGC-specific caching switch is **undocumented**. KeePassWinHello sets `NgcCacheType` (falling back to `NgcCacheTypeProperty`) to `1` (`NCRYPT_NGC_CACHE_TYPE_PROPERTY_AUTH_MANDATORY_FLAG`), which makes every use require a gesture [3rd: KeePassWinHello source above]. The Q&A post above reports that it fixed a missing biometric prompt [3rd].
-  - `NCRYPT_PIN_CACHE_IS_GESTURE_REQUIRED_PROPERTY` (`L"PinCacheIsGestureRequired"`, in ncrypt.h) **is not documented on Learn**. KeePassWinHello sets it to 1 before each use [3rd].
+  - `NCRYPT_PIN_CACHE_IS_GESTURE_REQUIRED_PROPERTY` **is not documented on Learn**; a Learn search for it returns nothing. Its string value `L"PinCacheIsGestureRequired"` comes from KeePassWinHello, which sets it to 1 before each use [3rd: KeePassWinHello source above].
   - The probe sets both, prints each `SECURITY_STATUS`, reads them back, and signs twice so the user can report whether the second signature prompted.
 - **`NCRYPT_USE_CONTEXT_PROPERTY` (`L"Use Context"`)** [MS: key-storage-property-identifiers].
   - It is documented as a string describing the operation, which the KSP relays to the user in any UI it shows. It is not persisted, and it can be set on the provider (before `NCryptOpenKey`) or on the key (before use).
@@ -99,7 +99,7 @@ Source labels:
 | Key | RSA 2048 [MS: RequestCreateAsync remarks] | RSA 2048, set explicitly |
 | Signature | `KeyCredential.RequestSignAsync` [MS: https://learn.microsoft.com/uwp/api/windows.security.credentials.keycredential.requestsignasync] | `NCryptSignHash`, with padding chosen explicitly (PKCS#1 v1.5, SHA-256) |
 | Prompt text | none per call | `Use Context` [MS] |
-| Prompt parent window in a desktop app | **No documented interop.** Learn documents interop with an HWND parameter for `UserConsentVerifier` (`IUserConsentVerifierInterop`) but lists none for `KeyCredentialManager` [MS: https://learn.microsoft.com/windows/apps/desktop/modernize/winrt-com-interop-csharp, https://learn.microsoft.com/windows/apps/develop/ui/display-ui-objects]. KeePassWinHello moved to NCrypt because of this CoreWindow problem [3rd: Q&A post above] | `HWND Handle` [MS] |
+| Prompt parent window in a desktop app | **No documented interop.** Learn documents interop with an HWND parameter for `UserConsentVerifier` (`IUserConsentVerifierInterop`) but lists none for `KeyCredentialManager` [MS: https://learn.microsoft.com/windows/apps/desktop/modernize/winrt-com-interop-csharp, https://learn.microsoft.com/windows/apps/develop/ui/display-ui-objects]. The Q&A poster asks how to handle the CoreWindow and prompt-message issues, and reports that `NgcCacheType` fixed a missing biometric prompt in their NCrypt code [3rd: Q&A post above] | `HWND Handle` [MS] |
 | Calling it from Go without cgo | Hand-written COM vtables: `RoInitialize`, `RoGetActivationFactory`, HSTRINGs, `IAsyncOperation` completion handlers, `IBuffer` access. That is several hundred lines | About 10 flat `ncrypt.dll` exports through `NewLazySystemDLL`. The probe's NGC part is under 300 lines |
 | TPM vs software | `GetAttestationAsync` [MS] | Impl Type property, plus the TBS check (see (c)) |
 | Underlying store | Passport KSP [3rd: Q&A] | Passport KSP (the same keys) |
@@ -135,12 +135,12 @@ Further facts from the registry:
   - everything else is "Unclaimed"
 
   Table 4 is informative and comes from a draft.
-- Tools pick low indices by default. `tpm2_nvdefine` uses the first free index when none is given [3rd: https://man.archlinux.org/man/extra/tpm2-tools/tpm2_nvdefine.1.en]. Tutorials and demos use round values such as `0x01500000`, `0x01800001` and `0x01000001`.
+- Tools pick indices automatically: `tpm2_nvdefine` uses the first free index when none is given [3rd: https://man.archlinux.org/man/extra/tpm2-tools/tpm2_nvdefine.1.en]. That favours low and round values near range starts, so coffer should stay away from them.
 
 **Recommendation: R19 = `0x01AC0FFE`.**
 - It is in the owner range.
 - It is inside the "Unclaimed" block `0x01890000–0x01BFFFFF`, far from the Microsoft block `0x0182–0x0188xxxx`.
-- It is far from range starts and from round demo values.
+- It is far from range starts and from round values.
 - It is mnemonic ("A C0FFE"), which helps spot it in `tpm2_getcap handles-nv-index` output.
 
 The probe defines only the adjacent test index **`0x01AC0FFF`**, never the R19 value. It lists every NV index that exists on the machine (`GetCapability(TPM_CAP_HANDLES, 0x01000000)`), which gives local collision evidence.
@@ -193,6 +193,7 @@ Consequences for Task 8:
   - The NGC key is deleted through the handle this run created, after a name-prefix check.
   - All of these are registered as cleanups. They run when the function returns, on error paths, and on Ctrl-C.
   - Before defining, the probe reads the index's public area. If the index exists, it leaves it alone.
+- **Loud failures.** If a cleanup cannot remove something, the probe prints a `LEFTOVER:` line and exits with code 3. For example, `NV_UndefineSpace` (0x122) has its own TBS allow-list entry and could be blocked even when DefineSpace is allowed.
 - **`-cleanup` mode** removes leftovers of an interrupted run under the same checks. It deletes only NGC keys named `<SID>//coffer-probe-*`, and undefines `0x01AC0FFF` only if it matches the template.
 - **The owner/storage auth that Windows holds is never printed.** `Tbsi_Get_OwnerAuth` output is reduced to status and length, then wiped.
 - **Read-only modes.** `-skip-hello` runs the TPM part without a Hello prompt. `-tpm-read-only` runs only GetCapability and ReadPublic. `-skip-tpm` runs only the Hello part.
@@ -209,7 +210,8 @@ GOOS=windows go build -tags realhw -o C:/Users/iuras/AppData/Local/Temp/claude/s
 Run from a **non-elevated** terminal, in this order:
 1. `cofferprobe.exe -skip-hello`: TPM only, no prompt.
 2. `cofferprobe.exe -skip-tpm`: Hello only, one or more prompts. Note whether creation prompted and whether *each* of the two signatures prompted.
-3. If either run was interrupted: `cofferprobe.exe -cleanup`.
+3. If either run was interrupted or printed a `LEFTOVER:` line: `cofferprobe.exe -cleanup`. If `NV_UndefineSpace` was blocked non-elevated, run it from an **elevated** terminal. The process exits with code 3 when anything was left behind.
+4. If the Hello prompt did not appear or appeared behind other windows, retry run 2 with `-hwnd console`. The default is `-hwnd foreground`; the probe prints both handles and whether each is visible.
 
 Paste the output of each run, and the prompt observations, below.
 

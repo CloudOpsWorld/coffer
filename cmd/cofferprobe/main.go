@@ -28,13 +28,24 @@ import (
 	"os"
 	"os/signal"
 	"sync"
+	"sync/atomic"
 )
 
 type options struct {
-	skipHello bool // skip the Windows Hello (NGC) part: no OS prompt
-	skipTPM   bool // skip the TPM part
-	readOnly  bool // TPM: only the read-only steps (no CreatePrimary, no NV)
-	cleanup   bool // only remove leftovers of an earlier interrupted run
+	skipHello bool   // skip the Windows Hello (NGC) part: no OS prompt
+	skipTPM   bool   // skip the TPM part
+	readOnly  bool   // TPM: only the read-only steps (no CreatePrimary, no NV)
+	cleanup   bool   // only remove leftovers of an earlier interrupted run
+	hwnd      string // Hello prompt parent: "foreground" or "console"
+}
+
+// leftover is set when a cleanup could not remove something the probe
+// created; the process then exits non-zero and says how to clean up.
+var leftover atomic.Bool
+
+func reportLeftover(what string) {
+	leftover.Store(true)
+	fmt.Printf("  LEFTOVER: %s; run \"cofferprobe -cleanup\" (from an ELEVATED terminal if this run was not elevated)\n", what)
 }
 
 // cleanups is a LIFO stack of undo actions. Each runs at most once, whether
@@ -81,7 +92,8 @@ func main() {
 	flag.BoolVar(&o.skipHello, "skip-hello", false, "skip the Windows Hello / NGC part (no Hello prompt)")
 	flag.BoolVar(&o.skipTPM, "skip-tpm", false, "skip the TPM part")
 	flag.BoolVar(&o.readOnly, "tpm-read-only", false, "TPM part: read-only steps only (no CreatePrimary, no NV define)")
-	flag.BoolVar(&o.cleanup, "cleanup", false, "only remove leftovers (probe NV index, coffer-probe- NGC keys) of an interrupted run")
+	flag.BoolVar(&o.cleanup, "cleanup", false, "only remove leftovers (probe NV index, coffer-probe- NGC keys) of an interrupted run or a LEFTOVER line")
+	flag.StringVar(&o.hwnd, "hwnd", "foreground", "parent window for the Hello prompt: foreground or console")
 	flag.Parse()
 
 	sig := make(chan os.Signal, 1)
@@ -90,10 +102,17 @@ func main() {
 		<-sig
 		fmt.Println("\ninterrupted: running cleanups before exit")
 		undo.runAll()
+		if leftover.Load() {
+			fmt.Println("cofferprobe: something was left behind, see LEFTOVER above")
+		}
 		os.Exit(130)
 	}()
 
 	code := runProbe(o)
 	undo.runAll()
+	if leftover.Load() {
+		fmt.Println("cofferprobe: something was left behind, see LEFTOVER above")
+		code = 3
+	}
 	os.Exit(code)
 }

@@ -502,15 +502,22 @@ func undefineIfOurs(t *tbs) {
 	p, rc, err := nvReadPublic(t, probeNVIndex)
 	if err != nil || rc != 0 {
 		fmt.Printf("  index 0x%08X not readable (rc=0x%X err=%v): not undefining\n", probeNVIndex, rc, err)
+		if !isHandleMissing(rc) {
+			reportLeftover(fmt.Sprintf("NV index 0x%08X state unknown", probeNVIndex))
+		}
 		return
 	}
 	if !p.matchesProbeTemplate(probeNVIndex) {
 		fmt.Printf("  index 0x%08X public area does not match the probe template: NOT undefining\n", probeNVIndex)
+		leftover.Store(true)
+		fmt.Println("  LEFTOVER: an index the probe does not recognise sits at the probe index; inspect it by hand")
 		return
 	}
 	_, _ = t.submit("NV_UndefineSpace", command(ccNVUndefineSpace, []uint32{rhOwner, probeNVIndex}, true, nil), 0)
 	if _, rc, _ := nvReadPublic(t, probeNVIndex); isHandleMissing(rc) {
 		fmt.Printf("  index 0x%08X is gone\n", probeNVIndex)
+	} else {
+		reportLeftover(fmt.Sprintf("NV index 0x%08X still defined (NV_UndefineSpace may be blocked for this user)", probeNVIndex))
 	}
 }
 
