@@ -97,6 +97,10 @@ type Server struct {
 	vaultID []byte       // authenticated id of the unlocked vault
 	log     *audit.Log   // nil until first needed
 	epoch   uint64       // bumped on every unlock and lock
+	// lockEvents counts OS lock events (and the loss of their stream),
+	// locked or not: an unlock that was under way when one arrived is
+	// refused (final-review M2).
+	lockEvents uint64
 	lastUse time.Time
 
 	connMu sync.Mutex
@@ -281,6 +285,7 @@ func (s *Server) watchEvents(ctx context.Context) {
 				continue
 			}
 			s.mu.Lock()
+			s.lockEvents++
 			s.lockLocked(ev, nil)
 			s.mu.Unlock()
 		}
@@ -301,6 +306,7 @@ func (s *Server) eventsLost() {
 	log.Printf("coffer agent: the OS lock-event watcher stopped; locking the vault. %s", eventsLostNote)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.lockEvents++
 	s.Notes = append(slices.Clip(s.Notes), eventsLostNote)
 	if s.v != nil {
 		s.lockLocked("lock-events-lost", nil)

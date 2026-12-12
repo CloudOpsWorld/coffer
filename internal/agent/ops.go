@@ -157,11 +157,21 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 		s.mu.Unlock()
 		return fail(ErrLocked) // shutting down
 	}
+	lockEvents := s.lockEvents
 	s.mu.Unlock()
 	v, err := vault.Open(s.Vault, pass, s.Backend, s.Counter) // KDF: s.mu not held
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err == nil && s.lockEvents != lockEvents {
+		// The screen locked or the machine went to sleep while the vault
+		// was being opened (KDF, a device prompt): do not install it.
+		v.Close()
+		e := event(audit.KindUnlockFailed, &r)
+		e.Decision, e.Method = "locked", "an OS lock event arrived during the unlock"
+		s.appendLocked(e)
+		return fail(ErrLocked)
+	}
 	if err != nil {
 		var le *hw.LockoutError
 		e := event(audit.KindUnlockFailed, &r)
@@ -174,7 +184,7 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 			e.Decision = "device-unavailable"
 			err = fmt.Errorf("%w: the %s device backend cannot be used: %v", ErrDeviceUnavailable, s.Backend.Name(), err)
 		}
-		e.Method = fail(err).Err
+		e.Method = hw.CleanText(fail(err).Err) // error text may carry header data (M5)
 		s.appendLocked(e)
 		return fail(err)
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 	"testing"
 
 	"coffer/internal/hw/soft"
@@ -140,6 +141,11 @@ func TestHeaderValidation(t *testing.T) {
 		"no slots":          func(m map[string]any) []byte { m["slots"] = []any{}; return remarshal(m) },
 		"unknown slot type": slot0("type", "team"),
 		"expires on device": slot0("expires", "2030-01-01T00:00:00Z"),
+		// Final-review M5: the backend name reaches error text and the
+		// audit log, so it is bounded.
+		"long backend name":     slot0("backend", strings.Repeat("a", 65)),
+		"backend name controls": slot0("backend", "tpm2\n\u202elinux"),
+		"backend name upper":    slot0("backend", "TPM2"),
 		"two recovery slots": func(m map[string]any) []byte {
 			s := m["slots"].([]any)
 			for _, x := range s {

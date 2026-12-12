@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -287,5 +288,14 @@ func TestValueBudgetDropsMessage(t *testing.T) {
 	}
 	if st := c.Stats(); st.Undecodable != 1 || st.Skipped != 0 {
 		t.Fatalf("stats %+v", st)
+	}
+}
+
+// A peer's error text is made safe before it reaches logs.
+func TestErrorTextCleaned(t *testing.T) {
+	e := &dbus.Error{Name: "org.example.Error\n.Bad", Body: []any{"line\nbreak \u202e" + strings.Repeat("x", 400)}}
+	s := e.Error()
+	if strings.ContainsAny(s, "\n\u202e") || len(s) > 600 {
+		t.Fatalf("error text not cleaned: %q", s)
 	}
 }

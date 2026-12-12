@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"coffer/internal/hw"
 )
 
 // SystemBusSocket is the system bus. It is fixed: DBUS_SYSTEM_BUS_ADDRESS
@@ -56,13 +58,17 @@ type Error struct {
 	Body []any
 }
 
+// Error's text is the peer's: its name and message are made safe
+// (hw.CleanText: no control or bidi characters, at most 256 runes each)
+// because the text reaches agent.log and, through error-derived audit
+// fields, the audit log.
 func (e *Error) Error() string {
 	if len(e.Body) > 0 {
 		if s, ok := e.Body[0].(string); ok {
-			return "dbus: " + e.Name + ": " + s
+			return "dbus: " + hw.CleanText(e.Name) + ": " + hw.CleanText(s)
 		}
 	}
-	return "dbus: " + e.Name
+	return "dbus: " + hw.CleanText(e.Name)
 }
 
 // Signal is a received signal. Sender is the unique name the bus daemon

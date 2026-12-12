@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -119,5 +120,62 @@ func TestUseLockoutAndPasswdErrorsAudited(t *testing.T) {
 		if d, _ := lastOfKind(e.events(t), audit.KindDenied); d.Decision != tc.decision || d.Method != "passwd" {
 			t.Fatalf("passwd with %v: entry %+v", tc.err, d)
 		}
+	}
+}
+
+// hookBackend calls during before each device-secret call (inside
+// vault.Open, with s.mu not held).
+type hookBackend struct {
+	*soft.FakeHardware
+	during atomic.Pointer[func()]
+}
+
+func (b *hookBackend) Secret(h []byte, p hw.Prompt) ([]byte, error) {
+	if f := b.during.Load(); f != nil {
+		(*f)()
+	}
+	return b.FakeHardware.Secret(h, p)
+}
+
+// Final-review M2: an OS lock event that arrives while an unlock is
+// opening the vault makes that unlock fail; the vault stays locked.
+func TestLockEventDuringUnlock(t *testing.T) {
+	ev := make(chan string, 4)
+	be := &hookBackend{}
+	var srv *Server
+	e := newEnv(t, soft.NewPresence(true), 0, func(s *Server) {
+		be.FakeHardware = s.Backend.(*soft.FakeHardware)
+		s.Backend, s.Events = be, ev
+		srv = s
+	})
+	c := e.client(t)
+	during := func() {
+		srv.mu.Lock()
+		n := srv.lockEvents
+		srv.mu.Unlock()
+		ev <- hw.EventScreenLock
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			srv.mu.Lock()
+			seen := srv.lockEvents != n
+			srv.mu.Unlock()
+			if seen {
+				return
+			}
+		}
+		t.Error("the lock event was not taken")
+	}
+	be.during.Store(&during)
+	if _, err := c.Unlock(pass); !errors.Is(err, ErrLocked) {
+		t.Fatalf("unlock during a lock event: %v, want ErrLocked", err)
+	}
+	if st, _ := c.Status(); st.Unlocked {
+		t.Fatal("unlocked although the screen locked during the unlock")
+	}
+	if uf, _ := lastOfKind(e.events(t), audit.KindUnlockFailed); uf.Decision != "locked" {
+		t.Fatalf("unlock-failed entry %+v", uf)
+	}
+	be.during.Store(nil)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
 	}
 }
