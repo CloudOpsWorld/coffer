@@ -75,7 +75,7 @@ func DefaultEnv(version string, backends func(dir string) hw.Selection, pipedSec
 		}
 		defer closeIn()
 		fmt.Fprint(os.Stderr, prompt)
-		b, err := term.ReadPassword(int(in.Fd()))
+		b, err := readSecretRestoring(int(in.Fd()), term.ReadPassword)
 		fmt.Fprintln(os.Stderr)
 		if err != nil {
 			secmem.Wipe(b)
@@ -98,6 +98,38 @@ func DefaultEnv(version string, backends func(dir string) hw.Selection, pipedSec
 		return string(b), err
 	}
 	return e
+}
+
+// getTermState, restoreTermState and exitProcess are variables for tests.
+var (
+	getTermState     = term.GetState
+	restoreTermState = term.Restore
+	exitProcess      = os.Exit
+)
+
+// readSecretRestoring runs read (term.ReadPassword: echo off) on terminal
+// fd. Ctrl-C or SIGTERM meanwhile would end the process with echo still
+// off (audit C-08); instead the terminal state from before the read is
+// restored and the process exits with 130.
+func readSecretRestoring(fd int, read func(int) ([]byte, error)) ([]byte, error) {
+	st, stErr := getTermState(fd)
+	sig, stop := copySignals()
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-sig:
+			if stErr == nil {
+				_ = restoreTermState(fd, st)
+			}
+			fmt.Fprintln(os.Stderr)
+			exitProcess(130)
+		case <-done:
+		}
+	}()
+	b, err := read(fd)
+	close(done)
+	stop()
+	return b, err
 }
 
 // terminal returns stdin if it is a terminal, else the controlling terminal
