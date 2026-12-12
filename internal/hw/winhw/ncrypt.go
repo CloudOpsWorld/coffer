@@ -171,6 +171,12 @@ func status(r uintptr) error {
 	return secStatus(uint32(r))
 }
 
+// callProc must keep //go:uintptrescapes: call sites convert pointers with
+// uintptr(unsafe.Pointer(...)) inside the argument list, and the directive
+// keeps those objects alive and unmoved until the syscall returns. Never
+// build the uintptr in a separate statement before calling callProc.
+//
+//go:uintptrescapes
 func callProc(p *windows.LazyProc, args ...uintptr) (r uintptr, err error) {
 	if e := p.Find(); e != nil {
 		return 0, fmt.Errorf("%w: %v", hw.ErrUnavailable, e)
