@@ -164,6 +164,10 @@ pending request key can open the vault.
   the transfer private key, which never leaves the new machine and is
   protected by X-Wing (ML-KEM-768 + X25519), or the recovery key.
 - The transfer slot expires 15 minutes after approval.
+- The file carries none of the old machine's audit-log keys (only a
+  throw-away one; the new machine starts its own log), so whoever opens it
+  gets the vault's secrets but cannot forge the old machine's audit log
+  (audit finding A-10).
 - The user must type the vault fingerprint on the new machine, and the
   approval is confirmed on the old one by fingerprint.
 

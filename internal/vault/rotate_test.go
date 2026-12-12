@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"coffer/internal/hw/soft"
 )
@@ -182,5 +183,47 @@ func TestPutBoundsName(t *testing.T) {
 	}
 	if err := v.Put(Item{Name: long[:MaxNameLen], Type: TypeToken}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A-10: a transfer file carries none of this machine's audit-log keys
+// (the new machine starts its own log), only a throw-away one.
+func TestTransferExportHasNoLogKeys(t *testing.T) {
+	e := newEnv(t, soft.NewFakeHardware())
+	v, _ := e.create(t)
+	if err := v.Rekey(); err != nil { // a retired log key too
+		t.Fatal(err)
+	}
+	tk := transferKey(t)
+	if err := v.AddTransferSlot(tk.KEM().Public(), now().Add(15*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := v.ExportForTransfer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(e.dir, "transfer.coffer")
+	if err := os.WriteFile(p, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w, err := OpenWithTransferKey(p, tk.KEM(), e.ctr, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	keys := w.LogKeys()
+	if len(keys) != 1 {
+		t.Fatalf("transfer file carries %d log keys, want 1 (throw-away)", len(keys))
+	}
+	for _, k := range v.LogKeys() {
+		if bytes.Equal(k, keys[0]) {
+			t.Fatal("transfer file carries one of this machine's log keys")
+		}
+	}
+	if len(w.Items()) != len(v.Items()) {
+		t.Fatal("items lost")
 	}
 }

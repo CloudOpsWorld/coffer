@@ -3,6 +3,8 @@ package vault
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -69,7 +71,7 @@ type BackupSnapshot struct {
 func (v *Vault) Snapshot() (BackupSnapshot, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	data, h, err := v.exportLocked(func(s *slot) bool { return s.Type == slotRecovery })
+	data, h, err := v.exportLocked(func(s *slot) bool { return s.Type == slotRecovery }, false)
 	if err != nil {
 		return BackupSnapshot{}, err
 	}
@@ -84,8 +86,10 @@ func (v *Vault) Snapshot() (BackupSnapshot, error) {
 
 // exportLocked (v.mu held) re-encodes the saved vault with only the slots
 // keep accepts and re-seals the body under the VDK with the new header bytes
-// as AAD. It refuses with ErrUnsaved if the vault has unsaved changes.
-func (v *Vault) exportLocked(keep func(*slot) bool) ([]byte, header, error) {
+// as AAD. With noLogKeys the body carries a fresh throw-away audit-log key
+// and no retired ones instead of this vault's. It refuses with ErrUnsaved
+// if the vault has unsaved changes.
+func (v *Vault) exportLocked(keep func(*slot) bool, noLogKeys bool) ([]byte, header, error) {
 	if v.closed {
 		return nil, header{}, ErrClosed
 	}
@@ -99,7 +103,23 @@ func (v *Vault) exportLocked(keep func(*slot) bool) ([]byte, header, error) {
 			h.Slots = append(h.Slots, v.hdr.Slots[i])
 		}
 	}
-	data, err := v.encodeHeader(&h, h.Generation)
+	if !noLogKeys {
+		data, err := v.encodeHeader(&h, h.Generation)
+		if err != nil {
+			return nil, header{}, err
+		}
+		return data, h, nil
+	}
+	hb, err := json.Marshal(&h)
+	if err != nil {
+		return nil, header{}, err
+	}
+	lk := make([]byte, 32)
+	defer secmem.Wipe(lk)
+	if _, err := rand.Read(lk); err != nil {
+		return nil, header{}, err
+	}
+	data, err := v.encodeBody(hb, h.VaultID, h.Generation, lk, nil)
 	if err != nil {
 		return nil, header{}, err
 	}
@@ -111,11 +131,15 @@ func (v *Vault) exportLocked(keep func(*slot) bool) ([]byte, header, error) {
 // re-sealed for that header. It carries no device slot, so the file cannot
 // be attacked through this machine's (possibly passphrase-only) device
 // slot: opening it needs the transfer private key (or the recovery key).
-// Refuses with ErrUnsaved if the vault has unsaved changes.
+// It carries none of this vault's audit-log keys, only a throw-away one:
+// the new machine starts its own log (StartNewLog), and whoever opens the
+// file must not gain the power to forge this machine's log (audit finding
+// A-10). Backups (Snapshot) keep them. Refuses with ErrUnsaved if the vault
+// has unsaved changes.
 func (v *Vault) ExportForTransfer() ([]byte, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	data, _, err := v.exportLocked(func(s *slot) bool { return s.Type == slotRecovery || s.Type == slotTransfer })
+	data, _, err := v.exportLocked(func(s *slot) bool { return s.Type == slotRecovery || s.Type == slotTransfer }, true)
 	return data, err
 }
 

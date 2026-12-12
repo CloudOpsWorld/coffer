@@ -883,13 +883,19 @@ func (v *Vault) encodeHeader(h *header, bodyGen uint64) ([]byte, error) {
 // encodeHeaderBytes seals the body under the exact header bytes hb (the
 // body AAD) and assembles the file. Caller holds the lock.
 func (v *Vault) encodeHeaderBytes(hb, vaultID []byte, bodyGen uint64) ([]byte, error) {
-	lks, err := sealUnder(v.vdk, infoLog, v.logKey, vaultID)
+	return v.encodeBody(hb, vaultID, bodyGen, v.logKey, v.oldLogKeys)
+}
+
+// encodeBody is encodeHeaderBytes with the body's audit-log key and
+// retired log keys given. Caller holds the lock.
+func (v *Vault) encodeBody(hb, vaultID []byte, bodyGen uint64, logKey, oldLogKeys []byte) ([]byte, error) {
+	lks, err := sealUnder(v.vdk, infoLog, logKey, vaultID)
 	if err != nil {
 		return nil, err
 	}
 	var pks []byte
-	if len(v.oldLogKeys) > 0 {
-		if pks, err = sealUnder(v.vdk, infoPrevLog, v.oldLogKeys, vaultID); err != nil {
+	if len(oldLogKeys) > 0 {
+		if pks, err = sealUnder(v.vdk, infoPrevLog, oldLogKeys, vaultID); err != nil {
 			return nil, err
 		}
 	}
@@ -902,7 +908,7 @@ func (v *Vault) encodeHeaderBytes(hb, vaultID []byte, bodyGen uint64) ([]byte, e
 		Generation:           bodyGen,
 		Items:                items,
 		LogKeySealed:         lks,
-		LogKeyCheck:          logCheck(v.logKey),
+		LogKeyCheck:          logCheck(logKey),
 		BackupSignPrivSealed: v.backupSignSealed,
 	})
 	if err != nil {
