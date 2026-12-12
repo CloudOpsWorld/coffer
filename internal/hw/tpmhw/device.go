@@ -14,7 +14,6 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"sync"
 
 	"coffer/internal/hw"
 	"coffer/internal/secmem"
@@ -25,19 +24,16 @@ import (
 // runs when the operation is done.
 type Opener func() (tp *tpm2.TPM, release func(), err error)
 
-var tpmLocks sync.Map // *tpm2.TPM -> *sync.Mutex
-
 // Fixed is an Opener over a TPM the caller owns (and closes). Operations
-// through any Fixed opener on the same TPM run one at a time: a full
-// CreatePrimary/session/Load/Unseal sequence holds several transient
-// objects, and interleaving two could exhaust the TPM's object slots
-// (TPM_RC_OBJECT_MEMORY, which is not retried).
+// through any Fixed opener on the same TPM run one at a time (the TPM's
+// own LockOps): a full CreatePrimary/session/Load/Unseal sequence holds
+// several transient objects, and interleaving two could exhaust the TPM's
+// object slots (TPM_RC_OBJECT_MEMORY, which is not retried). The lock is
+// the TPM's, not a process-wide table's, so a per-operation TPM is
+// collected once its operation is done (audit D-05).
 func Fixed(tp *tpm2.TPM) Opener {
-	v, _ := tpmLocks.LoadOrStore(tp, new(sync.Mutex))
-	mu := v.(*sync.Mutex)
 	return func() (*tpm2.TPM, func(), error) {
-		mu.Lock()
-		return tp, mu.Unlock, nil
+		return tp, tp.LockOps(), nil
 	}
 }
 

@@ -85,6 +85,20 @@ type TPM struct {
 	mu    sync.Mutex
 	tr    Transport
 	names map[Handle][]byte // names of transient objects this client loaded
+
+	ops sync.Mutex // LockOps: one multi-command operation at a time
+}
+
+// LockOps takes the TPM's operation lock and returns its unlock. Callers
+// that run a sequence of commands holding several transient objects
+// (CreatePrimary, a session, Load, Unseal) take it so that two such
+// sequences on one TPM never interleave and exhaust its object slots
+// (TPM_RC_OBJECT_MEMORY, which is not retried). It is separate from the
+// per-command lock that every command takes, and it lives in the TPM, so
+// nothing outside it keeps a closed TPM reachable (audit D-05).
+func (t *TPM) LockOps() (unlock func()) {
+	t.ops.Lock()
+	return t.ops.Unlock
 }
 
 // New wraps a transport.
