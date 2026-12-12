@@ -61,6 +61,10 @@ numbers (code comments cite them); Plan 2 items start at §14.
 | 25 | Recovery-key rotation and older backups | new in Plan 2 (behaviour to know) |
 | 26 | SSH session binding, forwarding and grace | new in audit F-B |
 | 27 | Agent findings declined or partly fixed (audit B) | new in audit F-B |
+| 28 | Clipboard history, sync and managers | audit C-02/C-06: fixed on Windows; macOS and Linux open |
+| 29 | Recovery key output | audit C-07: fixed (no recovery key to a pipe) |
+| 30 | git credential helper: item paths | audit C-20: fixed |
+| 31 | CLI findings declined or partly fixed (audit C) | new in audit F-C |
 
 ## 1. Presence prompts need an open terminal
 
@@ -1197,3 +1201,24 @@ ignored), and the longest matching path wins. Git sends the path only with
 differ by path, coffer answers nothing and prints a hint to set it, rather
 than guess which repository's token git should get. With one candidate it
 answers as before, so a single per-host token keeps working.
+
+## 31. CLI findings declined or partly fixed (audit C)
+
+- **Look-alike characters in prompts (C-15, declined in part).** Presence
+  prompts and audit lines now turn invisible letters (Hangul fillers, the
+  braille blank) and stray or stacked combining marks into `?`. They do
+  not map look-alike letters from other scripts (Cyrillic `а` for Latin
+  `a`, and the like): an item or requester name may legitimately be in any
+  script, and a confusables table would be large and still incomplete. A
+  name that mixes scripts to look like another one is shown as written.
+  The item name is not quoted in the prompt (the prompt format
+  `coffer: <reason> <item> for <requester>` is fixed by the agent's
+  rules); the requester part comes from the agent, not from the item.
+- **Passphrase strength (C-04, partly).** New passphrases need at least 12
+  characters (§2). There is no strength estimator, and a passphrase-only
+  vault has no stricter minimum.
+- **Clipboard on macOS and Linux (C-02, open).** §28.
+- **Consistent `y/N` text in the e2e test comments.** `e2e/e2e_test.go`
+  still describes the soft terminal prompt as a `y/N` question in two
+  comments; the tests themselves drive the test-hook presence and are
+  unaffected.
