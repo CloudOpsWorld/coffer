@@ -1126,8 +1126,12 @@ B-15), but `ssh.exe` does not check it itself.
 **Status: new in audit F-C** (finding C-02).
 
 `coffer copy` puts the secret on the system clipboard and clears it after
-30 seconds (sooner on Ctrl-C or when the terminal closes; §29). What else
-can keep a copy depends on the OS:
+30 seconds. Ctrl-C, closing the terminal (SIGHUP; on Windows the console
+close event) or SIGTERM clears it at once, if it still holds the secret
+(audit C-06). If the `coffer copy` process is killed outright (SIGKILL,
+Task Manager), or the machine loses power, the secret stays on the
+clipboard until something else is copied. What else can keep a copy
+depends on the OS:
 - **Windows: fixed.** In the same clipboard session as the text, coffer
   places the registered formats `ExcludeClipboardContentFromMonitorProcessing`,
   `CanIncludeInClipboardHistory` (DWORD 0) and `CanUploadToCloudClipboard`

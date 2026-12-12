@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"os/signal"
 	"strings"
+	"syscall"
+	"time"
 
 	"coffer/internal/secmem"
 )
@@ -74,6 +76,15 @@ type Clipboard interface {
 	Clear() error
 }
 
+// copySignals returns the signals that end `coffer copy` early (and clear
+// the clipboard) and a function that stops their delivery. A variable for
+// tests.
+var copySignals = func() (<-chan os.Signal, func()) {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	return ch, func() { signal.Stop(ch) }
+}
+
 func cmdCopy(e *Env, args []string) error {
 	fs := flags(e, "copy")
 	noClear := fs.Bool("no-clear", false, "do not clear the clipboard after 30 s")
@@ -98,6 +109,10 @@ func cmdCopy(e *Env, args []string) error {
 	if err != nil {
 		return err
 	}
+	// Signals are caught before the secret is placed, so an interrupt at
+	// any point after it clears the clipboard (C-06).
+	sig, stopSignals := copySignals()
+	defer stopSignals()
 	tok, err := e.Clipboard.Write(secret)
 	secmem.Wipe(secret)
 	if err != nil {
@@ -107,8 +122,24 @@ func cmdCopy(e *Env, args []string) error {
 		fmt.Fprintln(e.Stderr, "copied to the clipboard (it will NOT be cleared automatically)")
 		return nil
 	}
-	fmt.Fprintf(e.Stderr, "copied to the clipboard; clearing in %s (keep this running, Ctrl-C keeps it)\n", e.ClearAfter)
-	sleep(e.ClearAfter)
+	fmt.Fprintf(e.Stderr, "copied to the clipboard; clearing in %s (keep this running; Ctrl-C clears it now)\n", e.ClearAfter)
+	timer := time.NewTimer(e.ClearAfter)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-sig:
+		// Ctrl-C, the terminal closing (SIGHUP; on Windows CTRL_CLOSE_EVENT
+		// arrives as SIGTERM and leaves a few seconds) or SIGTERM.
+		if e.Clipboard.Holds(tok) {
+			if err := e.Clipboard.Clear(); err != nil {
+				return fmt.Errorf("interrupted; clearing the clipboard failed: %w", err)
+			}
+			fmt.Fprintln(e.Stderr, "interrupted: clipboard cleared")
+		} else {
+			fmt.Fprintln(e.Stderr, "interrupted: clipboard changed since; left alone")
+		}
+		return exitError{130}
+	}
 	if !e.Clipboard.Holds(tok) {
 		fmt.Fprintln(e.Stderr, "clipboard changed since; left alone")
 		return nil

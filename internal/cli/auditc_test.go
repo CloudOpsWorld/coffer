@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"os"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -64,4 +66,35 @@ func TestNewPassphraseMinimumLength(t *testing.T) {
 	ok := strings.Repeat("é", MinPassphraseLen)
 	h.secrets = []string{testPass, ok, ok}
 	h.mustRun("passwd")
+}
+
+// C-06: Ctrl-C, closing the terminal (SIGHUP; CTRL_CLOSE_EVENT, which Go
+// delivers as SIGTERM on Windows) or SIGTERM clears the clipboard at once
+// if it still holds the secret, instead of leaving it there.
+func TestCopyClearsOnSignal(t *testing.T) {
+	h := newHarness(t)
+	h.initUnlocked()
+	h.addToken("gh", "tok-123")
+	old := copySignals
+	t.Cleanup(func() { copySignals = old })
+	stopped := false
+	copySignals = func() (<-chan os.Signal, func()) {
+		ch := make(chan os.Signal, 1)
+		ch <- syscall.SIGTERM
+		return ch, func() { stopped = true }
+	}
+	if code := h.run("copy", "gh"); code != 130 {
+		t.Fatalf("copy interrupted: exit %d, stderr %q", code, h.errb.String())
+	}
+	if h.clip.cleared != 1 || len(h.clip.data) != 0 || !stopped || !strings.Contains(h.errb.String(), "clipboard cleared") {
+		t.Fatalf("interrupted copy: cleared=%d data=%q stopped=%v stderr %q", h.clip.cleared, h.clip.data, stopped, h.errb.String())
+	}
+	if !strings.Contains(h.errb.String(), "Ctrl-C clears it now") {
+		t.Errorf("copy message does not say Ctrl-C clears: %q", h.errb.String())
+	}
+	// Changed by someone else meanwhile: left alone, still exit 130.
+	h.clip.overwriteAfterWrite = true
+	if code := h.run("copy", "gh"); code != 130 || h.clip.cleared != 1 || string(h.clip.data) != "other" {
+		t.Fatalf("interrupted copy after a change: exit %d cleared=%d data=%q", code, h.clip.cleared, h.clip.data)
+	}
 }

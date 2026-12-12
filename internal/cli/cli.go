@@ -103,8 +103,6 @@ type command struct {
 
 var commands []command
 
-// sleep is time.Sleep (a variable for tests).
-var sleep = time.Sleep
 
 func init() {
 	commands = []command{
@@ -120,7 +118,7 @@ func init() {
 		{"gen-ssh-key", "<name> [--kind ed25519|ecdsa-p256|rsa-4096] [--grace N] [--tag t]...", "generate an SSH key in the vault; prints the public key", cmdGenSSHKey},
 		{"import-ssh-key", "<name> <file> [--grace N] [--tag t]...", "import an SSH private key file", cmdImportSSHKey},
 		{"get", "<name> [--field f] [--reveal]", "write a secret (or a metadata field) to stdout", cmdGet},
-		{"copy", "<name> [--no-clear]", "copy a secret to the clipboard (cleared after 30 s)", cmdCopy},
+		{"copy", "<name> [--no-clear]", "copy a secret to the clipboard (cleared after 30 s, or at once on Ctrl-C)", cmdCopy},
 		{"run", "--env NAME=item[:field]... -- cmd [args]", "run a command with secrets in its environment", cmdRun},
 		{"git-credential", "get|store|erase", "git credential helper", cmdGitCredential},
 		{"backup", "--out F | verify F [--deep]", "write or verify a signed backup", cmdBackup},
