@@ -1,0 +1,301 @@
+//go:build windows
+
+package winhw
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"unsafe"
+
+	"coffer/internal/hw"
+	"golang.org/x/sys/windows"
+)
+
+// handle is an NCRYPT_PROV_HANDLE or NCRYPT_KEY_HANDLE.
+type handle uintptr
+
+// secStatus is an NCrypt SECURITY_STATUS (an HRESULT).
+type secStatus uint32
+
+func (s secStatus) Error() string { return fmt.Sprintf("SECURITY_STATUS 0x%08X", uint32(s)) }
+
+// SECURITY_STATUS values coffer maps (winerror.h; Microsoft Learn "COM
+// Error Codes (Security and Setup)" and "(TPM, PLA, FVE)").
+const (
+	nteNoKey              secStatus = 0x8009000D
+	nteExists             secStatus = 0x8009000F
+	nteNotFound           secStatus = 0x80090011
+	nteBadKeyset          secStatus = 0x80090016
+	nteProviderDLLFail    secStatus = 0x8009001D
+	nteProvDLLNotFound    secStatus = 0x8009001E
+	nteSilentContext      secStatus = 0x80090022
+	nteNotSupported       secStatus = 0x80090029
+	nteDeviceNotReady     secStatus = 0x8009002D
+	nteDeviceNotFound     secStatus = 0x80090030
+	ntePasswordChangeReq  secStatus = 0x80090035
+	nteUserCancelled      secStatus = 0x80090036
+	hrCancelled           secStatus = 0x800704C7 // HRESULT_FROM_WIN32(ERROR_CANCELLED)
+	scardCancelledByUser  secStatus = 0x8010006E
+	tpm20Attributes       secStatus = 0x80280082 // TPM_20_E_ATTRIBUTES; see mapStatus
+	tpmDefendLockRunning  secStatus = 0x80280803
+	tpm20Lockout          secStatus = 0x80280921
+	ncryptAllowSigning              = 0x00000002 // NCRYPT_ALLOW_SIGNING_FLAG
+	ncryptSilentFlag                = 0x00000040 // NCRYPT_SILENT_FLAG
+	bcryptPadPKCS1                  = 0x00000002 // BCRYPT_PAD_PKCS1
+	ncryptImplHardware              = 0x00000001 // NCRYPT_IMPL_HARDWARE_FLAG
+	ngcCacheAuthMandatory           = 1          // NCRYPT_NGC_CACHE_TYPE_PROPERTY_AUTH_MANDATORY_FLAG
+	maxPropertyBytes                = 64 << 10   // coffer's cap on a property read
+	msNGCKSP                        = "Microsoft Passport Key Storage Provider"
+	propLength                      = "Length"
+	propKeyUsage                    = "Key Usage"
+	propNgcCacheType                = "NgcCacheType"
+	propHWND                        = "HWND Handle"
+	propUseContext                  = "Use Context"
+	propGestureRequired             = "PinCacheIsGestureRequired"
+	propName                        = "Name"
+	propImplType                    = "Impl Type"
+	rsaBits                         = 2048
+	rsaSigLen                       = rsaBits / 8
+	maxPromptUTF16                  = 256
+	tpmVersion20                    = 2 // TPM_VERSION_20 (TPM_DEVICE_INFO.tpmVersion)
+)
+
+// mapStatus turns an NCrypt failure of op into coffer's error vocabulary:
+//
+//   - the user cancelled the Hello prompt: hw.ErrDenied;
+//   - TPM_20_E_ATTRIBUTES (0x80280082): hw.ErrDenied. In the Task 1 spike
+//     NCryptSignHash returned it after its Hello prompt went unanswered for
+//     ~1h49m. Microsoft documents the code only as "inconsistent attributes";
+//     coffer treats it as "no answer to the prompt", matching the T7 ruling
+//     that a presence timeout is a refusal. The code stays in the message so
+//     a genuine attributes fault is still diagnosable;
+//   - the key does not exist: gone (hw.ErrHardwareGone for the device key,
+//     hw.ErrUnavailable for the presence key);
+//   - TPM dictionary-attack lockout: *hw.LockoutError;
+//   - no usable Windows Hello (provider missing, device not ready, PIN must
+//     be changed, a silent context): hw.ErrUnavailable;
+//   - anything else: a plain error naming the code.
+func mapStatus(op string, err error, gone error) error {
+	var st secStatus
+	if !errors.As(err, &st) {
+		return fmt.Errorf("winhw: %s: %w", op, err)
+	}
+	switch st {
+	case nteUserCancelled, hrCancelled, scardCancelledByUser:
+		return fmt.Errorf("%w: Windows Hello prompt cancelled (%s: %v)", hw.ErrDenied, op, st)
+	case tpm20Attributes:
+		return fmt.Errorf("%w: Windows Hello prompt not answered (%s: %v)", hw.ErrDenied, op, st)
+	case nteBadKeyset, nteNotFound, nteNoKey:
+		return fmt.Errorf("%w (%s: %v)", gone, op, st)
+	case tpm20Lockout, tpmDefendLockRunning:
+		return fmt.Errorf("winhw: %s: %v: %w", op, st, &hw.LockoutError{})
+	case nteDeviceNotReady, nteDeviceNotFound, nteNotSupported, nteProviderDLLFail,
+		nteProvDLLNotFound, nteSilentContext, ntePasswordChangeReq:
+		return fmt.Errorf("%w: Windows Hello is not usable (%s: %v)", hw.ErrUnavailable, op, st)
+	}
+	return fmt.Errorf("winhw: %s: %w", op, st)
+}
+
+// ncrypt is the table of NCrypt (and helper) calls the backends make. Unit
+// tests replace it with a fake; realNCrypt calls ncrypt.dll.
+type ncrypt struct {
+	openProvider func() (handle, error)
+	createKey    func(prov handle, name string) (handle, error) // RSA, persisted, no overwrite
+	openKey      func(prov handle, name string) (handle, error) // silent
+	setProperty  func(h handle, name string, val []byte) error
+	getProperty  func(h handle, name string) ([]byte, error) // silent
+	finalize     func(key handle) error
+	signPKCS1    func(key handle, digest []byte) ([]byte, error) // SHA-256 PKCS#1 v1.5
+	deleteKey    func(key handle) error                          // frees key on success only
+	free         func(h handle)
+	userSID      func() (string, error)
+	tpm20        func() bool
+	// window returns the prompt's parent HWND and a release func.
+	window func() (uintptr, func(), error)
+}
+
+var (
+	ncryptDLL           = windows.NewLazySystemDLL("ncrypt.dll")
+	procOpenProvider    = ncryptDLL.NewProc("NCryptOpenStorageProvider")
+	procCreatePersisted = ncryptDLL.NewProc("NCryptCreatePersistedKey")
+	procOpenKey         = ncryptDLL.NewProc("NCryptOpenKey")
+	procSetProperty     = ncryptDLL.NewProc("NCryptSetProperty")
+	procGetProperty     = ncryptDLL.NewProc("NCryptGetProperty")
+	procFinalizeKey     = ncryptDLL.NewProc("NCryptFinalizeKey")
+	procSignHash        = ncryptDLL.NewProc("NCryptSignHash")
+	procDeleteKey       = ncryptDLL.NewProc("NCryptDeleteKey")
+	procFreeObject      = ncryptDLL.NewProc("NCryptFreeObject")
+
+	tbsDLL                = windows.NewLazySystemDLL("tbs.dll")
+	procTbsiGetDeviceInfo = tbsDLL.NewProc("Tbsi_GetDeviceInfo")
+)
+
+// status converts a SECURITY_STATUS return to an error (nil on success).
+// A missing DLL or export makes Call panic; callProc turns that into an
+// error instead.
+func status(r uintptr) error {
+	if uint32(r) == 0 {
+		return nil
+	}
+	return secStatus(uint32(r))
+}
+
+func callProc(p *windows.LazyProc, args ...uintptr) (r uintptr, err error) {
+	if e := p.Find(); e != nil {
+		return 0, fmt.Errorf("%w: %v", hw.ErrUnavailable, e)
+	}
+	r, _, _ = p.Call(args...)
+	return r, status(r)
+}
+
+func utf16z(s string) (*uint16, error) { return windows.UTF16PtrFromString(s) }
+
+var realNCrypt = &ncrypt{
+	openProvider: func() (handle, error) {
+		n, err := utf16z(msNGCKSP)
+		if err != nil {
+			return 0, err
+		}
+		var h handle
+		_, err = callProc(procOpenProvider, uintptr(unsafe.Pointer(&h)), uintptr(unsafe.Pointer(n)), 0)
+		return h, err
+	},
+	createKey: func(prov handle, name string) (handle, error) {
+		n, err := utf16z(name)
+		if err != nil {
+			return 0, err
+		}
+		alg, _ := utf16z("RSA")
+		var h handle
+		_, err = callProc(procCreatePersisted, uintptr(prov), uintptr(unsafe.Pointer(&h)),
+			uintptr(unsafe.Pointer(alg)), uintptr(unsafe.Pointer(n)), 0, 0)
+		return h, err
+	},
+	openKey: func(prov handle, name string) (handle, error) {
+		n, err := utf16z(name)
+		if err != nil {
+			return 0, err
+		}
+		var h handle
+		_, err = callProc(procOpenKey, uintptr(prov), uintptr(unsafe.Pointer(&h)), uintptr(unsafe.Pointer(n)), 0, ncryptSilentFlag)
+		return h, err
+	},
+	setProperty: func(h handle, name string, val []byte) error {
+		n, err := utf16z(name)
+		if err != nil {
+			return err
+		}
+		var p unsafe.Pointer
+		if len(val) > 0 {
+			p = unsafe.Pointer(&val[0])
+		}
+		_, err = callProc(procSetProperty, uintptr(h), uintptr(unsafe.Pointer(n)), uintptr(p), uintptr(len(val)), 0)
+		return err
+	},
+	getProperty: func(h handle, name string) ([]byte, error) {
+		n, err := utf16z(name)
+		if err != nil {
+			return nil, err
+		}
+		var size uint32
+		if _, err := callProc(procGetProperty, uintptr(h), uintptr(unsafe.Pointer(n)), 0, 0, uintptr(unsafe.Pointer(&size)), ncryptSilentFlag); err != nil {
+			return nil, err
+		}
+		if size == 0 {
+			return nil, nil
+		}
+		if size > maxPropertyBytes {
+			return nil, fmt.Errorf("winhw: property %q is %d bytes (limit %d)", name, size, maxPropertyBytes)
+		}
+		out := make([]byte, size)
+		var got uint32
+		if _, err := callProc(procGetProperty, uintptr(h), uintptr(unsafe.Pointer(n)), uintptr(unsafe.Pointer(&out[0])), uintptr(len(out)), uintptr(unsafe.Pointer(&got)), ncryptSilentFlag); err != nil {
+			return nil, err
+		}
+		if got > size {
+			return nil, fmt.Errorf("winhw: property %q: provider reported %d bytes for a %d-byte buffer", name, got, size)
+		}
+		return out[:got], nil
+	},
+	finalize: func(key handle) error {
+		_, err := callProc(procFinalizeKey, uintptr(key), 0)
+		return err
+	},
+	signPKCS1: func(key handle, digest []byte) ([]byte, error) {
+		alg, _ := utf16z("SHA256")
+		pad := struct{ algID *uint16 }{alg} // BCRYPT_PKCS1_PADDING_INFO
+		sig := make([]byte, 1024)
+		var n uint32
+		_, err := callProc(procSignHash, uintptr(key), uintptr(unsafe.Pointer(&pad)),
+			uintptr(unsafe.Pointer(&digest[0])), uintptr(len(digest)),
+			uintptr(unsafe.Pointer(&sig[0])), uintptr(len(sig)), uintptr(unsafe.Pointer(&n)), bcryptPadPKCS1)
+		if err != nil {
+			return nil, err
+		}
+		if int(n) > len(sig) {
+			return nil, fmt.Errorf("winhw: NCryptSignHash reported %d bytes for a %d-byte buffer", n, len(sig))
+		}
+		return sig[:n], nil
+	},
+	deleteKey: func(key handle) error {
+		_, err := callProc(procDeleteKey, uintptr(key), 0)
+		return err
+	},
+	free: func(h handle) {
+		if h != 0 {
+			callProc(procFreeObject, uintptr(h))
+		}
+	},
+	userSID: func() (string, error) {
+		u, err := windows.GetCurrentProcessToken().GetTokenUser()
+		if err != nil {
+			return "", fmt.Errorf("winhw: GetTokenUser: %w", err)
+		}
+		return u.User.Sid.String(), nil
+	},
+	tpm20: func() bool {
+		// TPM_DEVICE_INFO {structVersion, tpmVersion, tpmInterfaceType,
+		// tpmImpRevision}; Tbsi_GetDeviceInfo needs no privilege.
+		var info [4]uint32
+		r, err := callProc(procTbsiGetDeviceInfo, unsafe.Sizeof(info), uintptr(unsafe.Pointer(&info[0])))
+		return err == nil && r == 0 && info[1] == tpmVersion20
+	},
+	window: ownerWindowForPrompt,
+}
+
+func dword(v uint32) []byte { return binary.LittleEndian.AppendUint32(nil, v) }
+
+// utf16Bytes is s as a NUL-terminated UTF-16LE byte string (an NCrypt
+// string property value).
+func utf16Bytes(s string) []byte {
+	u, err := windows.UTF16FromString(s)
+	if err != nil { // s has a NUL: never true for coffer's cleaned text
+		u = []uint16{0}
+	}
+	b := make([]byte, 2*len(u))
+	for i, c := range u {
+		binary.LittleEndian.PutUint16(b[2*i:], c)
+	}
+	return b
+}
+
+// fromUTF16Bytes decodes a NUL-terminated UTF-16LE property value.
+func fromUTF16Bytes(b []byte) (string, bool) {
+	if len(b)%2 != 0 {
+		return "", false
+	}
+	u := make([]uint16, len(b)/2)
+	for i := range u {
+		u[i] = binary.LittleEndian.Uint16(b[2*i:])
+	}
+	for len(u) > 0 && u[len(u)-1] == 0 {
+		u = u[:len(u)-1]
+	}
+	for _, c := range u {
+		if c == 0 {
+			return "", false
+		}
+	}
+	return windows.UTF16ToString(u), true
+}

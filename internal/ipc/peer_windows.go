@@ -82,3 +82,18 @@ func ParentChain(pid int, max int) []string {
 	}
 	return out
 }
+
+// ServerPID reports the process at the server end of a client-side pipe
+// connection from Dial (GetNamedPipeServerProcessId): the agent, whose
+// pipe DACL and owner Dial has already checked.
+func ServerPID(c net.Conn) (int, error) {
+	pc, ok := c.(*pipeConn)
+	if !ok || pc.server {
+		return 0, ErrPeerUnknown
+	}
+	var p uint32
+	if err := windows.GetNamedPipeServerProcessId(pc.h, &p); err != nil {
+		return 0, fmt.Errorf("ipc: server pid: %w", err)
+	}
+	return int(p), nil
+}

@@ -1,0 +1,138 @@
+//go:build windows
+
+package winhw
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+
+	"coffer/internal/hw"
+)
+
+// HelloPresence confirms user presence with a Windows Hello gesture: it
+// signs a random challenge with the per-user presence key "coffer-presence"
+// (created on first use), with gesture caching disabled and the prompt
+// text as the Use Context.
+type HelloPresence struct {
+	t   *ncrypt
+	dom string
+}
+
+// NewHelloPresence returns the Windows Hello presence. It fails with
+// hw.ErrUnavailable if the Windows Hello key storage provider cannot be
+// opened (opening it never prompts).
+func NewHelloPresence() (hw.Presence, error) {
+	prov, err := realNCrypt.openProvider()
+	if err != nil {
+		return nil, mapStatus("open the Windows Hello provider", err, hw.ErrUnavailable)
+	}
+	realNCrypt.free(prov)
+	return newPresence(realNCrypt, presenceKeyName), nil
+}
+
+func newPresence(t *ncrypt, dom string) *HelloPresence { return &HelloPresence{t: t, dom: dom} }
+
+// Confirm raises a Windows Hello prompt showing "coffer: <Reason> <Item>
+// for <Requester>". A cancelled (or unanswered, see mapStatus) prompt gives
+// hw.ErrDenied; no usable Windows Hello, or any other failure,
+// hw.ErrUnavailable. NCrypt calls cannot be cancelled: if ctx ends first,
+// Confirm returns ctx.Err() and the prompt stays up until the user answers
+// it or Windows times it out; its result is discarded, and later prompts
+// wait for it (each still bounded by its own ctx).
+func (p *HelloPresence) Confirm(ctx context.Context, pr hw.Prompt) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	text := promptText(pr)
+	select {
+	case promptSem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	done := make(chan error, 1)
+	go func() {
+		defer func() { <-promptSem }()
+		done <- p.confirm(text)
+	}()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (p *HelloPresence) confirm(text string) error {
+	err := p.sign(text)
+	if err == nil || errors.Is(err, hw.ErrDenied) || errors.Is(err, hw.ErrUnavailable) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", hw.ErrUnavailable, err)
+}
+
+func (p *HelloPresence) sign(text string) error {
+	t := p.t
+	sid, err := t.userSID()
+	if err != nil {
+		return err
+	}
+	prov, err := t.openProvider()
+	if err != nil {
+		return mapStatus("open the Windows Hello provider", err, hw.ErrUnavailable)
+	}
+	defer t.free(prov)
+	key, err := openOrCreatePresence(t, prov, sid, p.dom, text)
+	if err != nil {
+		return err
+	}
+	defer t.free(key)
+	if err := verifyKey(t, key, sid, p.dom, true); err != nil {
+		return fmt.Errorf("%w: presence key: %v", hw.ErrUnavailable, err)
+	}
+	d := make([]byte, 32)
+	if _, err := rand.Read(d); err != nil {
+		return err
+	}
+	var sig []byte
+	err = withPrompt(t, key, text, func() error {
+		var err error
+		sig, err = t.signPKCS1(key, d)
+		return err
+	})
+	if err != nil {
+		return mapStatus("sign with the presence key", err, hw.ErrUnavailable)
+	}
+	if len(sig) != rsaSigLen {
+		return fmt.Errorf("%w: presence key gave a %d-byte signature", hw.ErrUnavailable, len(sig))
+	}
+	return nil
+}
+
+// openOrCreatePresence opens the presence key, creating it (a Windows
+// Hello prompt) if it does not exist yet.
+func openOrCreatePresence(t *ncrypt, prov handle, sid, dom, text string) (handle, error) {
+	name := keyName(sid, dom)
+	key, err := t.openKey(prov, name)
+	if err == nil {
+		return key, nil
+	}
+	if !isMissing(err) {
+		return 0, mapStatus("open the presence key", err, hw.ErrUnavailable)
+	}
+	if err := createKey(t, dom, text); err != nil && !errors.Is(err, nteExists) {
+		return 0, err
+	}
+	// Created now, or by a concurrent coffer process (NTE_EXISTS).
+	key, err = t.openKey(prov, name)
+	if err != nil {
+		return 0, mapStatus("open the presence key", err, hw.ErrUnavailable)
+	}
+	return key, nil
+}
+
+func isMissing(err error) bool {
+	var st secStatus
+	return errors.As(err, &st) && (st == nteBadKeyset || st == nteNotFound || st == nteNoKey)
+}

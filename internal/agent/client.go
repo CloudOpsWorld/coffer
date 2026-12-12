@@ -52,6 +52,7 @@ func (c *Client) Close() error {
 func (c *Client) Call(req Request) (Response, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	grantForeground(c.conn) // a request may raise a Windows Hello prompt in the agent
 	if err := writeRequest(c.conn, req); err != nil {
 		return Response{}, err
 	}

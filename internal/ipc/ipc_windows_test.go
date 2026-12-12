@@ -2,6 +2,8 @@ package ipc
 
 import (
 	"net"
+	"os"
+	"strconv"
 	"testing"
 	"unsafe"
 
@@ -72,5 +74,37 @@ func TestOnlyMeRejectsForeignOwnerOrDACL(t *testing.T) {
 	sd, _ := windows.SecurityDescriptorFromString("O:" + me.String() + "D:P(A;;GA;;;" + me.String() + ")")
 	if err := onlyMe(sd, true); err != nil {
 		t.Fatalf("onlyMe rejected our own descriptor: %v", err)
+	}
+}
+
+func TestServerPID(t *testing.T) {
+	name := "coffer-test-serverpid-" + strconv.Itoa(os.Getpid())
+	l, err := Listen(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		if c, err := l.Accept(); err == nil {
+			if _, err := ServerPID(c); err != ErrPeerUnknown {
+				t.Errorf("ServerPID on a server conn: %v, want ErrPeerUnknown", err)
+			}
+			c.Close()
+		}
+	}()
+	c, err := Dial(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	pid, err := ServerPID(c)
+	if err != nil || pid != os.Getpid() {
+		t.Fatalf("ServerPID = %d, %v; want %d", pid, err, os.Getpid())
+	}
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	if _, err := ServerPID(a); err != ErrPeerUnknown {
+		t.Fatalf("ServerPID(net.Pipe) = %v", err)
 	}
 }
