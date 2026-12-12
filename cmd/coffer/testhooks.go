@@ -36,7 +36,12 @@ import (
 func init() {
 	Version += "+testhooks"
 	pipedSecrets = true
-	preRun = func() error { return testHookHomeGuard(os.Getenv) }
+	preRun = func() error {
+		if len(os.Args) == 2 && os.Args[1] == "version" { // touches no data directory
+			return nil
+		}
+		return testHookHomeGuard(os.Getenv)
+	}
 	// Test builds only: a vault whose slot says fake-hardware opens with
 	// the file-backed fake even when another backend is the default.
 	hw.Register("fake-hardware", func(dir string) (hw.Backend, error) { return fileFake{dir: dir}, nil })
