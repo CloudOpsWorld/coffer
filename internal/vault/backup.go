@@ -119,16 +119,6 @@ func (v *Vault) ExportForTransfer() ([]byte, error) {
 	return data, err
 }
 
-// ExportForBackup returns Snapshot().Data, or nil if the vault is closed or
-// the export failed.
-func (v *Vault) ExportForBackup() []byte {
-	s, err := v.Snapshot()
-	if err != nil {
-		return nil
-	}
-	return s.Data
-}
-
 // SignBackup signs msg with the backup-signing key (unsealed from the body
 // for the duration of the call only). msg must be a backup container
 // (starting with BackupMagic), so the key cannot be used to sign anything

@@ -185,8 +185,9 @@ func TestSaveNewCounterFailureCleansUp(t *testing.T) {
 	}
 }
 
-// A vault whose RECOVERY slot is wrapped to the transfer key opens with
-// OpenWithKEM but never with OpenWithTransferKey.
+// A vault whose RECOVERY slot is wrapped to the transfer key opens neither
+// with OpenWithKEM nor with OpenWithTransferKey (a bare KEM key never opens
+// the recovery slot: A-03).
 func TestOpenWithTransferKeyIgnoresRecoverySlot(t *testing.T) {
 	e := newEnv(t, soft.NewNone())
 	v, _ := e.create(t)
@@ -206,11 +207,9 @@ func TestOpenWithTransferKeyIgnoresRecoverySlot(t *testing.T) {
 	if err := v.Save(); err != nil {
 		t.Fatal(err)
 	}
-	w, err := OpenWithKEM(e.path, tk.KEM(), e.ctr)
-	if err != nil {
+	if _, err := OpenWithKEM(e.path, tk.KEM(), e.ctr); !errors.Is(err, ErrNoSlot) {
 		t.Fatalf("OpenWithKEM via recovery slot: %v", err)
 	}
-	w.Close()
 	if _, err := OpenWithTransferKey(e.path, tk.KEM(), e.ctr, nil); !errors.Is(err, ErrNoSlot) {
 		t.Fatalf("OpenWithTransferKey via recovery slot: %v", err)
 	}

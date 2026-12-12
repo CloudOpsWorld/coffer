@@ -670,10 +670,11 @@ func TestEmbeddedVaultCopiedOutIsRefused(t *testing.T) {
 func TestVaultRestoreDirect(t *testing.T) {
 	old := newMachine(t)
 	v, rk, _ := newVault(t, old)
-	vb := v.ExportForBackup()
-	if vb == nil {
-		t.Fatal("ExportForBackup returned nil")
+	snap, err := v.Snapshot()
+	if err != nil {
+		t.Fatal(err)
 	}
+	vb := snap.Data
 	wrong, _ := recovery.Generate()
 	defer wrong.Wipe()
 

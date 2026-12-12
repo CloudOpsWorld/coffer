@@ -3,6 +3,7 @@ package vault
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"coffer/internal/hw/soft"
@@ -121,5 +122,52 @@ func TestRotateRecoveryNeedsDeviceKEK(t *testing.T) {
 	}
 	if !bytes.Equal(vdk, v.vdk) || !bytes.Equal(hdr, v.hdr.RecoveryPub) || v.dirty {
 		t.Fatal("a failed RotateRecovery changed the vault")
+	}
+}
+
+// A-03: a vault built only from the victim's public header (its own VDK
+// wrapped to the victim's recovery_pub, its own backup-signing key) does
+// not open with the victim's recovery key, nor with the bare KEM key.
+func TestForgedVaultRefusedByRecoveryKey(t *testing.T) {
+	e := newEnv(t, soft.NewFakeHardware())
+	victim, rk := e.create(t)
+	if err := victim.Save(); err != nil {
+		t.Fatal(err)
+	}
+	victimPub := bytes.Clone(victim.hdr.RecoveryPub)
+	c := victim.hdr.Counter
+	victim.Close()
+
+	adir := t.TempDir()
+	a, ark, err := Create(filepath.Join(adir, "a.coffer"), []byte("x"), soft.NewFakeHardware(), soft.NewCounter(adir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ark.Wipe()
+	if err := a.Put(Item{Name: "planted", Type: TypeToken, Secret: []byte("attacker-known")}); err != nil {
+		t.Fatal(err)
+	}
+	rs, err := newKEMSlot(slotRecovery, a.hdr.VaultID, victimPub, a.vdk, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.hdr.Slots = []slot{rs}
+	a.hdr.RecoveryPub = victimPub
+	a.ctr = e.ctr
+	data, err := a.encodeAt(5, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Close()
+	if err := os.WriteFile(e.path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if w, err := OpenWithRecovery(e.path, rk, e.ctr); err == nil {
+		w.Close()
+		t.Fatal("forged vault opened with the victim's recovery key")
+	}
+	if w, err := OpenWithKEM(e.path, rk.KEM(), e.ctr); err == nil {
+		w.Close()
+		t.Fatal("forged vault opened with the victim's recovery KEM key")
 	}
 }

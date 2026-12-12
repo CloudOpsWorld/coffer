@@ -408,10 +408,14 @@ func Open(path string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, erro
 	return v, nil
 }
 
-// OpenWithKEM unlocks the vault with an X-Wing private key, trying the
-// recovery slot and every unexpired transfer slot.
+// OpenWithKEM unlocks the vault with an X-Wing private key through an
+// unexpired transfer slot (OpenWithTransferKey without a verify step). It
+// never tries the recovery slot: X-Wing is a public-key KEM, so anyone who
+// read recovery_pub could have wrapped a VDK of their own to it; a
+// recovery-slot open needs the whole recovery key (OpenWithRecovery), which
+// also authenticates the vault's creator (audit finding A-03).
 func OpenWithKEM(path string, priv *xwing.PrivateKey, ctr hw.Counter) (*Vault, error) {
-	return openKEM(path, priv, ctr, false, nil)
+	return openKEM(path, priv, nil, ctr, nil)
 }
 
 // OpenWithTransferKey is OpenWithKEM restricted to unexpired transfer slots:
@@ -427,18 +431,27 @@ func OpenWithKEM(path string, priv *xwing.PrivateKey, ctr hw.Counter) (*Vault, e
 // authenticated; if it fails, the vault is closed and its error returned
 // with nothing written anywhere.
 func OpenWithTransferKey(path string, priv *xwing.PrivateKey, ctr hw.Counter, verify func(*Vault) error) (*Vault, error) {
-	return openKEM(path, priv, ctr, true, verify)
+	return openKEM(path, priv, nil, ctr, verify)
 }
 
-func openKEM(path string, priv *xwing.PrivateKey, ctr hw.Counter, transferOnly bool, verify func(*Vault) error) (*Vault, error) {
+// openKEM opens through the recovery slot with rk (if rk is not nil; priv
+// is then ignored), or else through an unexpired transfer slot with priv.
+// A recovery open also enforces the rollback counter and requires the
+// (authenticated) header's backup_sign_pub to be rk's signing key: only
+// the key's owner can have sealed the matching private key in the body.
+func openKEM(path string, priv *xwing.PrivateKey, rk *recovery.Key, ctr hw.Counter, verify func(*Vault) error) (*Vault, error) {
 	h, hb, sealed, err := readVault(path)
 	if err != nil {
 		return nil, err
 	}
+	want := slotTransfer
+	if rk != nil {
+		want, priv = slotRecovery, rk.KEM()
+	}
 	t := now()
 	for i := range h.Slots {
 		s := &h.Slots[i]
-		if !s.usableKEMSlot(t) || (transferOnly && s.Type != slotTransfer) {
+		if !s.usableKEMSlot(t) || s.Type != want {
 			continue
 		}
 		vdk, err := s.openKEM(h.VaultID, priv)
@@ -449,13 +462,22 @@ func openKEM(path string, priv *xwing.PrivateKey, ctr hw.Counter, transferOnly b
 		if err != nil {
 			return nil, err
 		}
+		if rk != nil {
+			sk := rk.SigningKey()
+			ok := bytes.Equal(h.BackupSignPub, sk.Public().(ed25519.PublicKey))
+			secmem.Wipe(sk)
+			if !ok {
+				v.Close()
+				return nil, formatErr("the vault was not created with this recovery key (backup signing key mismatch)")
+			}
+		}
 		if verify != nil {
 			if err := verify(v); err != nil {
 				v.Close()
 				return nil, err
 			}
 		}
-		if !transferOnly {
+		if rk != nil {
 			if err := enforceCounter(v, h, ctr); err != nil {
 				return nil, err
 			}
@@ -465,10 +487,14 @@ func openKEM(path string, priv *xwing.PrivateKey, ctr hw.Counter, transferOnly b
 	return nil, ErrNoSlot
 }
 
-// OpenWithRecovery unlocks the vault with the recovery key (restore path; no
-// device backend needed).
+// OpenWithRecovery unlocks the vault file at path with the recovery key,
+// enforcing the rollback counter (no device backend needed; the device KEK
+// stays unknown, so Rekey and RotateRecovery need EnrollDevice first). It
+// is not the restore path: restore (package backup) opens the backup
+// through vault.Restore after checking the backup's signature with the
+// key derived from rk.
 func OpenWithRecovery(path string, rk *recovery.Key, ctr hw.Counter) (*Vault, error) {
-	return OpenWithKEM(path, rk.KEM(), ctr)
+	return openKEM(path, nil, rk, ctr, nil)
 }
 
 // finishOpen takes ownership of vdk (wiping it on failure), opens and checks
