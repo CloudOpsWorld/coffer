@@ -78,6 +78,11 @@ func StartSwtpm(tb testing.TB, extraArgs ...string) *Swtpm {
 // Dir is the swtpm state directory.
 func (s *Swtpm) Dir() string { return s.dir }
 
+// Socket is the path of the swtpm data socket (for a coffer binary run with
+// COFFER_TEST_TPM_SOCKET, e2e). Close every *TPM of this Swtpm before
+// another process uses it: swtpm serves one connection at a time.
+func (s *Swtpm) Socket() string { return s.sock }
+
 func (s *Swtpm) start() error {
 	state := filepath.Join(s.dir, "state")
 	if err := os.MkdirAll(state, 0o700); err != nil {

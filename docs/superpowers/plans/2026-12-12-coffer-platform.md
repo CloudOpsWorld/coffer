@@ -13,7 +13,7 @@ They share a hand-written `internal/tpm2` client (Windows TBS and Linux `/dev/tp
 
 **Tech Stack:** Go 1.25.4, stdlib + vendored `golang.org/x/{crypto,sys,term}` only. cgo only for `darwin`.
 
-**Spec:** `docs/superpowers/specs/2026-12-10-local-vault-design.md`, mainly §3, §5, §6.3, §6.6, §6.7, §7 and §11. Plan 1: `docs/superpowers/plans/2026-12-10-coffer-core.md`. Known limitations this plan must close or update: `docs/security/plan1-known-limitations.md`.
+**Spec:** `docs/superpowers/specs/2026-12-10-local-vault-design.md`, mainly §3, §5, §6.3, §6.6, §6.7, §7 and §11. Plan 1: `docs/superpowers/plans/2026-12-10-coffer-core.md`. Known limitations this plan must close or update: `docs/security/known-limitations.md`.
 
 ## Global Constraints
 
@@ -82,7 +82,7 @@ Tasks 8 and 9 follow those rulings.
 ### Task 2: hw interface v2 and Plan 1 carry-overs
 
 **Files:**
-- Modify: `internal/hw/hw.go`, `internal/vault/slots.go`, `internal/vault/vault.go`, `internal/agent/server.go`, `internal/agent/mutate.go`, `internal/cli/backup.go`, `docs/security/plan1-known-limitations.md`
+- Modify: `internal/hw/hw.go`, `internal/vault/slots.go`, `internal/vault/vault.go`, `internal/agent/server.go`, `internal/agent/mutate.go`, `internal/cli/backup.go`, `docs/security/known-limitations.md`
 - Create: `internal/hw/registry.go`
 - Test: `internal/hw/registry_test.go`, `internal/vault/authbackend_test.go`, `internal/agent/carryover_test.go`
 
@@ -422,7 +422,7 @@ func (c *Conn) Subscribe(match string) (<-chan *Signal, error)
 
 **Files:**
 - Create: `docs/security/runtime-os-components.md`, `docs/setup/linux.md`
-- Modify: `docs/security/plan1-known-limitations.md` (rename to `known-limitations.md`, with a Plan 2 status per §), `Makefile`, `make.ps1` (targets `swtpm-test`, `realhw-test`)
+- Modify: `docs/security/known-limitations.md` (renamed in this task from `plan1-known-limitations.md`, with a Plan 2 status per §), `Makefile`, `make.ps1` (targets `swtpm-test`, `realhw-test`)
 - Test: `e2e/e2e_swtpm_test.go` (tags `e2e,testhooks,swtpm`, Linux)
 
 - [ ] **Step 1:** e2e under swtpm in WSL. Using the real binary with the TPM backend pointed at swtpm through a test-hook env `COFFER_TEST_TPM_SOCKET`, run: init → add → lock → unlock (sealed object + passphrase) → get → backup → restore → audit verify. Also check: a wrong passphrase three times then the lockout message (swtpm DA threshold lowered), and that the counter rollback refusal works with an older vault copy.

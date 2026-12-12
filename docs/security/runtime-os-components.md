@@ -1,0 +1,64 @@
+# coffer: runtime OS components
+
+For auditors. coffer's only third-party code is the Go standard library and
+the vendored `golang.org/x/crypto`, `golang.org/x/sys` and `golang.org/x/term`
+(the SBOM). At run time it also uses programs, services and libraries that
+**the operating system supplies**. They are part of the OS baseline that is
+assessed anyway: coffer never bundles, installs or updates them, and it
+links none of them into its binary except the macOS system frameworks
+(cgo). This page lists each one, what coffer uses it for, how it is
+reached, and what happens if it is missing.
+
+coffer contains no network transport (ruling R16). Every channel below is
+local: a Unix socket, a pipe to a child process, a device node, or a call
+into a system library.
+
+Related: [known limitations](known-limitations.md), and the setup pages for
+[Linux](../setup/linux.md), [Windows](../setup/windows.md) and
+[macOS](../setup/macos.md).
+
+## Linux
+
+The Linux binary is static (`CGO_ENABLED=0`) and loads no shared library.
+
+| Component | Used for | How coffer reaches it | If missing or unusable |
+|---|---|---|---|
+| Kernel TPM resource manager, `/dev/tpmrm0` | Device key (TPM sealed object, backend `tpm2-linux`); per-user NV rollback counter; presence-PIN object | Raw TPM 2.0 commands written to the device node, by coffer's own TPM client (`internal/tpm2`; parameter encryption with a salted session). Needs group `tss` or a udev rule ([Linux setup](../setup/linux.md)) | Passphrase-only device slot and soft counter, each shown as a `fallback:` line in `coffer status`; a permission error adds a hint to join group `tss` |
+| D-Bus system bus daemon, `/run/dbus/system_bus_socket` | Transport to fprintd and logind | coffer's own D-Bus client (`internal/dbus`), SASL EXTERNAL over that fixed Unix socket. `DBUS_SYSTEM_BUS_ADDRESS` is ignored, so the environment cannot redirect it | No fingerprint presence and no lock events |
+| systemd-logind (`org.freedesktop.login1`) | Which session coffer runs in (fingerprint prompts only for an active, local x11/wayland/tty session); `Session.Lock` and `Manager.PrepareForSleep(true)` signals, which re-lock the vault | D-Bus method calls and signal subscriptions; signals are accepted only from logind's unique bus name | No fingerprint presence (the session cannot be checked); no re-lock on screen lock or sleep (the idle timeout still applies); see [known limitations §20](known-limitations.md#20-gaps-in-re-lock-on-screen-lock-and-sleep) |
+| fprintd (`net.reactivated.Fprint`) | Presence: a fingerprint match confirms a use or change. It holds no key material ([§18](known-limitations.md#18-fprintd-and-the-pin-are-presence-only)) | D-Bus: `GetDefaultDevice`, `ListEnrolledFingers`, `Claim`, `VerifyStart`, `VerifyStatus` signal, `VerifyStop`, `Release`. A 60-second unanswered prompt is a denial | The presence chain goes on to the TPM PIN, then to the terminal prompt |
+| pinentry (`/usr/bin/pinentry`, `/usr/local/bin/pinentry`, `/run/current-system/sw/bin/pinentry`) | Asking for the presence PIN (`coffer device pin`, and confirmations when no fingerprint is used) | Executed as a child process, never through a shell, speaking the Assuan protocol (`SETDESC`, `SETPROMPT`, `GETPIN`, `SETTIMEOUT` 60 s) on stdin/stdout. Only these absolute paths are tried: `$PATH` is never searched, so a directory early in `PATH` cannot plant a fake dialog | PIN presence is unavailable ("install pinentry"); the chain falls back to the terminal prompt |
+| `wl-copy` / `wl-paste` (Wayland), `xclip` (X11) | `coffer copy` (clipboard, cleared after 30 s) | Executed by name | `coffer copy` is disabled with a message; `get` and `run` still work |
+
+## Windows
+
+System DLLs are loaded by name from the System32 directory only
+(`windows.NewLazySystemDLL`), never from the current or application
+directory.
+
+| Component | Used for | How coffer reaches it | If missing or unusable |
+|---|---|---|---|
+| `ncrypt.dll`, Microsoft Passport Key Storage Provider (Windows Hello) | Device key (backend `windows-hello`): a per-vault RSA-2048 key `coffer-vault-<vault id>-<random>` whose PKCS#1 v1.5 signature over a fixed per-vault challenge derives the device secret, so every unlock is a Windows Hello gesture. Presence: the per-user key `coffer-presence`, which signs a random challenge for every confirmation | NCrypt API calls (`NCryptCreatePersistedKey`, `NCryptSignHash`, ...) with the key's cache type set to "authentication mandatory" and gesture-required on each signature; the prompt text is the `Use Context` property ([Windows setup](../setup/windows.md)) | Passphrase-only device slot and the terminal prompt, each shown as a `fallback:` line |
+| `tbs.dll`, TPM Base Services | Only `Tbsi_GetDeviceInfo`: whether a TPM 2.0 is present, one input to the `hardware` strength claim ([§19](known-limitations.md#19-windows-hello-strength-is-inferred)). The release build sends no TPM commands of its own on Windows | DLL call | Windows Hello keys are reported as `software` |
+| DPAPI (`crypt32.dll`: `CryptProtectData` / `CryptUnprotectData`, user scope) | The machine rollback counter, `counter2.dpapi` in the data directory ([§15](known-limitations.md#15-windows-rollback-counter-is-a-dpapi-file)) | `golang.org/x/sys/windows` | The vault refuses to open and names the restore remedy (an unreadable counter is never read as 0) |
+| `wtsapi32.dll` | Screen-lock events: `WTSRegisterSessionNotification` → `WTS_SESSION_LOCK` re-locks the vault | A hidden top-level window owned by coffer | No re-lock on screen lock (warning at agent start; idle timeout still applies) |
+| `user32.dll` | Hidden windows (prompt owner, event window); `RegisterSuspendResumeNotification` and `WM_POWERBROADCAST`/`PBT_APMSUSPEND` (re-lock on sleep); `AllowSetForegroundWindow` (a detached agent's Windows Hello prompt comes to the front); clipboard (`coffer copy`) | DLL calls | No re-lock on sleep; prompts may open behind other windows |
+| `kernel32.dll` | Locked memory (`VirtualLock`), clipboard memory | `golang.org/x/sys/windows` and DLL calls | — (always present) |
+| OpenSSH for Windows agent pipe name `\\.\pipe\openssh-ssh-agent` | coffer's SSH agent serves this pipe so Windows OpenSSH clients use it | Named pipe (local only) | If the OpenSSH Authentication Agent service holds it, coffer's SSH agent is off and `coffer status` says why |
+
+## macOS
+
+**Not yet compiled or run** (see [macOS setup](../setup/macos.md) and
+[known limitations §16](known-limitations.md#16-macos-keychain-counter-macos-code-untested)).
+The macOS backend (`internal/hw/machw`) is the only cgo code in coffer; it
+links these system frameworks. A build without cgo links none of them and
+uses the passphrase-only device slot and the soft counter.
+
+| Component | Used for | How coffer reaches it | If missing or unusable |
+|---|---|---|---|
+| `Security.framework` | Secure Enclave device key (backend `macos-se`; P-256 ECDH, key protected by Touch ID or the device passcode); Keychain counter (generic-password item `coffer-counter` / `machine`); reading the build's own entitlements | `SecKeyCreateRandomKey`, `SecKeyCopyKeyExchangeResult`, `SecItem*`, `SecTaskCopyValueForEntitlement` | An unsigned build cannot create a persistent Secure Enclave key: passphrase-only ([§17](known-limitations.md#17-unsigned-macos-builds-are-passphrase-only)) |
+| `LocalAuthentication.framework` | Presence (Touch ID or passcode dialog with the "coffer: ..." reason), and the reason text of Secure Enclave key use | `LAContext evaluatePolicy:deviceOwnerAuthentication` | The terminal prompt |
+| `IOKit.framework` | Re-lock on sleep (`IORegisterForSystemPower`, `kIOMessageSystemWillSleep`) | Callback on a private dispatch queue | No re-lock on sleep |
+| `CoreGraphics.framework` | Screen-lock detection: `CGSessionCopyCurrentDictionary`, key `CGSSessionScreenIsLocked` (undocumented), polled every 2 s | Function call | No re-lock on screen lock |
+| `AppKit.framework`, `Foundation.framework` | `com.apple.screenIsLocked` and `NSWorkspaceWillSleepNotification` observers (main-thread run loop of `coffer agent`) | Notification centers | Covered by the IOKit and CoreGraphics paths above |
+| `pbcopy` / `pbpaste` | `coffer copy` | Executed by name | `coffer copy` is disabled with a message |

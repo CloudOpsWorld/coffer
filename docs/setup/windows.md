@@ -1,0 +1,153 @@
+# coffer on Windows: setup
+
+coffer runs as a standard user; it never needs administrator rights. On
+Windows it uses:
+
+- **Windows Hello** for the vault's device key and for confirmations: each
+  unlock, use and change of a secret shows a Windows Hello prompt (PIN,
+  face or fingerprint);
+- a **DPAPI-protected rollback counter** file;
+- the **session-lock and suspend notifications**: the vault locks when you
+  lock the screen (Win+L) or the machine sleeps.
+
+The components and their failure modes are listed in
+[runtime OS components](../security/runtime-os-components.md); the limits
+in [known limitations](../security/known-limitations.md).
+
+## 1. Windows Hello is required for hardware protection
+
+Set up Windows Hello for your account: **Settings → Accounts → Sign-in
+options**, then a PIN (Windows Hello), and optionally face or fingerprint.
+A Windows Hello PIN is enough. coffer uses the Microsoft Passport key
+storage provider, which keeps Windows Hello keys in the TPM when the
+machine has one.
+
+Check with `coffer status`:
+
+```
+device: windows-hello, hardware
+presence: Windows Hello
+counter: dpapi (software)
+```
+
+If Windows Hello is not set up (or not usable, for example in some remote
+desktop sessions), coffer falls back: the device slot is passphrase-only,
+confirmations use the y/N prompt on the terminal of `coffer agent`, and
+`coffer status` shows a `fallback:` line for each. After you set up
+Windows Hello, run
+
+```powershell
+coffer unlock
+coffer device upgrade
+```
+
+to move the vault to a Windows Hello key (current passphrase, then a
+confirmation and the new key's Windows Hello prompt; recorded as
+`device-upgrade` in the audit log). Make a fresh backup afterwards.
+
+**`hardware` is an inference.** coffer reports `hardware` when the machine
+has a TPM 2.0 and the Windows Hello provider is hardware-backed. Windows can
+still create a software key unless the Windows Hello for Business policy
+"Use a hardware security device" (`RequireSecurityDevice`) is set
+([known limitations §19](../security/known-limitations.md#19-windows-hello-strength-is-inferred)).
+
+## 2. The rollback counter (DPAPI)
+
+coffer keeps one rollback counter per user in `%APPDATA%\coffer\counter2.dpapi`,
+encrypted with DPAPI for your account. It detects an older copy of the
+vault file (a sync tool or a restore from a file backup) and refuses to
+open it. It is software, not TPM: Windows does not let a standard user
+create a TPM counter
+([known limitations §15](../security/known-limitations.md#15-windows-rollback-counter-is-a-dpapi-file)).
+
+- Do not delete or copy `counter2.dpapi` by hand. A vault whose counter is
+  missing or unreadable is refused, with the remedy:
+  `coffer restore --force <backup>` and the recovery key.
+- DPAPI ties the file to your Windows account's keys. If an administrator
+  **resets** your local account password (as opposed to you changing it),
+  or the profile is copied to another machine, the counter becomes
+  unreadable and a restore is needed. Keep a current backup
+  (`coffer backup --out FILE`) and your recovery key.
+
+## 3. What the prompts look like
+
+Every coffer prompt is the standard Windows Security dialog ("Windows
+Hello" / "Making sure it's you") with coffer's text:
+
+```
+coffer: <reason> <item> for <program>
+```
+
+for example `coffer: reveal secret gh for C:\Program Files\Git\mingw64\bin\git.exe (bash.exe → Code.exe)`:
+the program that asked, then its parent programs. Other reasons are
+`use ssh key`, `update item: ...`, `change vault passphrase`, `write backup
+to ...` and so on. The text is cleaned of control characters and cut to
+Windows' 256-character limit; the reason and the program names are always
+kept, and only the item name and the directory are shortened (with "…").
+The program name is what the requesting program claims to be: read it as a
+label, not as proof
+([known limitations §7](../security/known-limitations.md#7-requester-identity-pid-reuse-and-borrowed-sockets)).
+
+| When | Prompts |
+|---|---|
+| `coffer init`, `restore`, `enroll-complete` | creating the vault's key ("coffer: create the Windows Hello key for this vault"), then using it once to seal the vault (usually two prompts) |
+| `coffer unlock` | one (the device key signs; this is part of the unlock) |
+| the first confirmation ever | two: creating the per-user `coffer-presence` key, then the confirmation |
+| using a secret (`get`, `run`, `copy`, git, SSH signature) | one, unless the item has a grace period that is still running |
+| changing a secret (`add`, `edit`, `rm`, `backup`, ...) | one, always |
+| `coffer passwd`, `coffer device upgrade` | the confirmation naming the change, then the new device key's own prompts: more than one dialog for one change |
+
+The prompt comes from the background agent, which coffer starts by itself
+when needed; it is brought to the front. **Cancel** is a refusal: the
+command fails with "denied" and the audit log records `denied`. A prompt
+left unanswered until Windows gives up is also a refusal. Too many wrong
+Windows Hello PINs lock Windows Hello for a while (TPM lockout); coffer
+then reports the lockout.
+
+## 4. Screen lock and sleep
+
+While the agent runs, Win+L and sleep lock the vault (`coffer status` then
+says `state:  locked`; the audit log has a `lock` entry with
+`method="screen-lock"` or `method="sleep"`). On machines with Modern
+Standby, connected standby without a lock may not be reported
+([known limitations §20](../security/known-limitations.md#20-gaps-in-re-lock-on-screen-lock-and-sleep));
+the idle timeout still applies.
+
+## Checking a machine by hand
+
+For maintainers, with the user at the keyboard. Use a release build and a
+throwaway data directory; the agent pipe name is derived from
+`COFFER_HOME`, so this does not touch a real vault or agent.
+
+```powershell
+go build -o $env:TEMP\coffer-rh\coffer.exe .\cmd\coffer
+$env:COFFER_HOME = "$env:TEMP\coffer-rh\home"
+$c = "$env:TEMP\coffer-rh\coffer.exe"
+
+& $c status       # device: windows-hello, hardware / presence: Windows Hello / counter: dpapi (software)
+& $c init         # passphrase twice, Windows Hello prompts (create the key, use it), recovery key
+& $c agent stop
+& $c unlock       # a detached agent starts; passphrase, then a Windows Hello prompt in front
+& $c add gh --type token
+& $c get gh --reveal          # a Windows Hello confirmation naming "gh"
+& $c audit show --last 3      # unlock method: "windows-hello backend, hardware; rollback counter dpapi (software)"
+
+# Win+L, wait 5 s, sign back in
+& $c status                   # state:  locked
+& $c audit show --last 1      # lock ... method="screen-lock"
+
+& $c agent stop; Remove-Item -Recurse $env:TEMP\coffer-rh
+```
+
+The test vault's Windows Hello key stays in the key storage provider;
+coffer has no command to delete the key of a discarded vault. Its name is
+`coffer-vault-<32 hex vault id>-<16 hex>`. List the keys with
+`certutil -csp "Microsoft Passport Key Storage Provider" -key` and delete
+that one key with `certutil -csp "Microsoft Passport Key Storage Provider" -delkey <name>`
+(add `-user` if your keys are not listed). Do not delete `coffer-presence`
+or other vaults' keys.
+
+The automated real-hardware tests (Windows Hello key and presence, TPM
+sessions; never wrong PINs) run with `.\make.ps1 realhw-test`, which prints
+before each step which Windows Hello prompts to expect and how to answer
+them.

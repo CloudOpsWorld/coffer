@@ -1,0 +1,626 @@
+# coffer: known security limitations
+
+For auditors. This page lists what coffer does not protect against, or
+protects only partly. For each item it states the limit, what reduces it
+today, and whether a later plan fixes it.
+
+- **Plan 1** was the software-only core: passphrase-only device slots, a
+  plain-file rollback counter, and a y/N prompt on the agent's terminal.
+- **Plan 2** (this release) adds the platform hardware:
+  - Windows: Windows Hello device key and presence, a DPAPI rollback
+    counter, re-lock on screen lock and sleep.
+  - Linux: a TPM 2.0 sealed device key, a per-user TPM NV rollback counter,
+    fingerprint (fprintd) or TPM-checked PIN (pinentry) presence, re-lock
+    through logind.
+  - macOS: Secure Enclave key, LocalAuthentication presence, Keychain
+    counter. **This code has not yet been compiled or run**; see §16 and
+    §17.
+- **Plan 3** adds packaging (a signed macOS `.app`), CI and the auditor
+  pack.
+
+The OS programs and libraries coffer relies on at run time are listed in
+[runtime-os-components.md](runtime-os-components.md). Per-OS setup:
+[Linux](../setup/linux.md), [Windows](../setup/windows.md),
+[macOS](../setup/macos.md).
+
+This file was `plan1-known-limitations.md`. Sections keep their Plan 1
+numbers (code comments cite them); Plan 2 items start at §14.
+
+## Status summary
+
+| § | Topic | Plan 2 status |
+|---|---|---|
+| 1 | Presence prompts need an open terminal | fixed in Plan 2 (Linux: only with a fingerprint or a PIN) |
+| 2 | Passphrase-only mode | fixed in Plan 2 where hardware is usable; still the fallback |
+| 3 | Device transfer file | partly fixed in Plan 2 (pending seed sealed by hardware) |
+| 4 | Rollback counter is a plain file | fixed in Plan 2 on Linux (TPM NV); still software on Windows (§15) and macOS (§16) |
+| 5 | Counter advance on every audit event | fixed in Plan 2 (R20); trade-off in §14 |
+| 6 | Limits of memory wiping in Go | still open |
+| 7 | Requester identity | still open |
+| 8 | Unkeyed audit entries while locked | still open |
+| 9 | Short enrollment-request fingerprint | still open |
+| 10 | Expiry uses the clocks only | still open |
+| 11 | Restore and audit-log ownership | still open (behaviour to know) |
+| 12 | No race-detector run yet | still open (Plan 3 CI) |
+| 13 | Windows file locking | still open |
+| 14 | Audit rollback window | new in Plan 2 |
+| 15 | Windows rollback counter is a DPAPI file | new in Plan 2 |
+| 16 | macOS Keychain counter; macOS code untested | new in Plan 2 |
+| 17 | Unsigned macOS builds are passphrase-only | new in Plan 2 |
+| 18 | fprintd and the PIN are presence only | new in Plan 2 |
+| 19 | Windows Hello strength is inferred | new in Plan 2 |
+| 20 | Gaps in re-lock on screen lock and sleep | new in Plan 2 |
+| 21 | Linux NV counter: operational effects | new in Plan 2 |
+| 22 | Smaller gaps in messages and audit | new in Plan 2 |
+
+## 1. Presence prompts need an open terminal
+
+**Status: fixed in Plan 2** (on Linux, only with an enrolled fingerprint or
+PIN).
+
+**Limit (Plan 1).** The only presence backend was a y/N prompt on the
+terminal of the `coffer agent` process. An agent started in the background
+has no terminal and cannot ask.
+
+**Plan 2.** Windows Hello and macOS LocalAuthentication prompts come from a
+detached agent, so clients start one when needed. On Linux, a detached
+agent is started only if it has a usable method: a fingerprint enrolled in
+fprintd (checked with `ListEnrolledFingers`) or a presence PIN set with
+`coffer device pin` (TPM-checked, asked through pinentry, 6 to 64
+characters). Otherwise the guidance names both, and the terminal prompt
+still applies. A fingerprint reader whose fprintd is present but cannot be
+reached later (another session active) makes confirmations fail with
+"cannot ask" (exit 5). If the OS method is unusable (no Windows Hello set
+up, no TPM), `coffer status` shows a `fallback:` line and the terminal
+prompt is used.
+
+**Mitigation (when the terminal prompt applies).** Clients never start a
+background agent when presence needs a terminal. Commands that need
+confirmation fail with exit code 5 and tell the user to run `coffer agent`
+in a terminal window and leave it open. A refusal of this kind is recorded
+with audit decision `unavailable`, never `denied`.
+
+**Wrong hint in a prompt race (M-new-1, fixed in Plan 2 Task 2).** In
+Plan 1, an item edited or deleted while its use prompt was open was
+reported as "presence unavailable" (exit 5, with the "run `coffer agent` in
+a terminal" guidance). It is now a conflict: the client gets "item changed
+during confirmation; retry", and the audit decision is `revoked`. It was
+never reported as `denied`, and no secret was revealed. End of input
+(Ctrl-D, or the terminal closing) at the soft y/N question is now a "no":
+`denied`, not `unavailable`. `unavailable` remains only for a missing
+terminal or a read error. M-new-1 is closed.
+
+## 2. Passphrase-only mode
+
+**Status: fixed in Plan 2 where hardware is usable;** passphrase-only stays
+the fallback.
+
+**Limit.** A vault on the `none` device backend derives its device slot key
+from the passphrase alone (Argon2id, 256 MiB, t=3, p=4). Anyone who gets a
+copy of `vault.coffer` can guess the passphrase offline. Argon2id slows
+guessing but does not stop it.
+
+**Plan 2.** New vaults use the machine's hardware backend: `windows-hello`
+(Windows), `tpm2-linux` (Linux, TPM sealed object whose authorization is
+derived from the passphrase, so the TPM's dictionary-attack lockout limits
+guessing) or `macos-se` (macOS, signed builds only, §17). The device slot
+then needs both the hardware and the passphrase. Passphrase-only remains in
+use:
+- on machines without usable hardware, or when the user is not allowed to
+  use it (Linux: not in group `tss`), with a `fallback:` line in `coffer
+  status` and the reason in the `init` audit entry;
+- for vaults created by Plan 1 or before the hardware was usable. These
+  are **not** moved automatically. `coffer status` suggests
+  `coffer device upgrade`, which re-enrolls the device slot (current
+  passphrase plus a presence confirmation) and is audited as
+  `device-upgrade` with the old and new protection.
+
+**Mitigation.**
+- The weaker configuration is on record. `init` writes a keyed `enroll`
+  audit entry whose method is `none backend, passphrase-only (weak)`.
+  Every `unlock`, `restore` and `enroll-complete` entry records the
+  protection actually used.
+- `init`, `unlock`, `status` and `enroll-complete` warn the user.
+- Backups and transfer files contain no device slot (see 3).
+
+## 3. Device transfer file
+
+**Status: partly fixed in Plan 2** (the pending seed); the transfer file
+itself is unchanged by design.
+
+**Limit.** `enroll-approve --out FILE` writes a file that the user carries
+to the new machine. Anyone who holds that file and the new machine's
+pending request key can open the vault.
+
+**Mitigation.**
+- The file holds only two slots: the recovery slot and the transfer slot.
+  The body is re-sealed for that header. The old machine's device slot is
+  not in it, so the passphrase cannot be guessed from it. Opening it needs
+  the transfer private key, which never leaves the new machine and is
+  protected by X-Wing (ML-KEM-768 + X25519), or the recovery key.
+- The transfer slot expires 15 minutes after approval.
+- The user must type the vault fingerprint on the new machine, and the
+  approval is confirmed on the old one by fingerprint.
+
+**Residual risk.** Until `enroll-complete`, the new machine keeps its
+pending request seed (`pending-enroll`) in the data directory. In Plan 1
+the key that seals it sat next to it, protected only by file permissions.
+Since Plan 2 (Task 11), on a machine with a hardware backend the seed key
+comes from a temporary hardware key (Windows Hello signature, or a TPM
+sealed object), so a copy of the data directory is not enough; the
+temporary key is deleted on completion, replacement or expiry. With the
+passphrase-only fallback the Plan 1 behaviour remains. Delete the transfer
+file after `enroll-complete`.
+
+## 4. Rollback counter is a plain file
+
+**Status: fixed in Plan 2 on Linux** (TPM NV counter). On Windows (§15) and
+macOS (§16) the counter is protected by the OS but is still software.
+
+**Limit (Plan 1, and the soft fallback today).** The soft rollback counter
+is a plain file in the data directory: `counter.json` (one counter per
+vault) in Plan 1, and since Plan 2 Task 3 `counter2.json` (one counter per
+machine, `{"value": N}`, ruling R20; `counter.json` is then only read, to
+migrate a Plan 1 vault). The user can write to it, and so can any process
+running as that user. Malware running as the user can therefore roll back
+the vault file and the counter together. The counter directory is not
+fsynced after a write.
+
+**Mitigation.** It does detect accidental rollback, such as a sync client
+or an old copy put back. Restore is an explicit, audited rollback. A
+rollback refusal names both counter values and the remedy.
+
+**Plan 2.** The machine counter is the DPAPI file (Windows, software
+strength), the Keychain (macOS) or a TPM NV counter (Linux), and the vault
+header records which one (`counter_kind`, authenticated). On Linux each
+user owns exactly one NV counter index in 0x01AC0000-0x01AC0FFF (TCG owner
+range), recognised as theirs by its public area: coffer's counter template
+with authPolicy = SHA-256("coffer nv owner v1" || uid). The policy is only
+an owner tag (reads and increments stay AUTHREAD / AUTHWRITE with the empty
+authValue, bound to the checked index name, which covers the tag). coffer
+searches from 0x01AC0000 + (SHA-256(uid) mod 0x1000) upward, wrapping,
+until it meets the user's index or a free slot; every other index (another
+user's, anything foreign) is skipped and never touched. A new vault, a
+restore, an adopted transfer and `coffer device upgrade` reuse the user's
+index (the header takes the counter's value + 1, then the counter steps);
+only if there is none is one defined at the free slot found. The header
+names the index, and only it is used afterwards (this supersedes ruling
+R19's single machine-wide index). Once the user's index exists, a vault
+file still guarded by the soft counter is an older copy and is refused as a
+rollback (restore advice). A counter that a vault's header names but that
+is missing or reset is reported (`hw.ErrHardwareGone`, restore with the
+recovery key) and never re-created. The DPAPI and Keychain counters are
+created (first increment) before the first vault write that names them, so
+a missing store is always "gone", while a crash between a vault write and
+its increment is caught up on the next open. A vault moves off the soft
+counter only through `coffer device upgrade` (explicit, audited); after it
+the soft counter is stepped once more (retired), and a failed step is
+retried by every save and shown in the `device-upgrade` audit entry.
+
+**Residual (accepted).** The NV index is defined under the owner
+hierarchy with empty owner authorization, so a process running as the
+user with TPM access (group `tss`) can undefine it (or the TPM can be
+cleared). With the user's index gone, coffer cannot tell "deleted" from
+"never set up": a soft-era copy of the vault, put back together with a
+rolled-back soft counter file, then opens under the soft counter (never by
+re-creating the hardware counter). The same holds for the DPAPI and
+Keychain stores, which the user can delete. With the same privilege,
+undefining an index that lies between a user's start slot and their index
+makes the search stop at that hole: the user's index is then not found
+(the same effect as deleting it, and the next new vault or restore defines
+a second index). The owner tag is computable by anyone, so a `tss` member
+can also plant an index tagged for another user: that user's soft-guarded
+vault is then refused as a rollback (a denial of service). Recovering with
+`coffer restore` then binds the restored vault to the planted index, which
+its planter can undefine later (the vault then reports the counter gone and
+needs another restore). Closing these needs an index the user cannot
+delete or forge (policy-delete or the platform hierarchy); it is not
+planned.
+
+## 5. Counter advance on every audit event
+
+**Status: fixed in Plan 2** (ruling R20); the trade-off is §14.
+
+**Limit (Plan 1).** Every keyed audit event saved the vault and advanced
+the counter: every secret use, every SSH signature and every lock. With a
+TPM NV counter, a burst of SSH signatures would mean a burst of NV writes,
+and NV memory wears out.
+
+**Resolution.** The counter is one per machine and steps by exactly one,
+only at structural saves; an audit-only save does not move it (ruling I6
+anticipated this trade-off).
+
+## 6. Limits of memory wiping in Go
+
+**Status: still open.**
+
+**Limit.** Secrets are handled as `[]byte` and wiped after use. Vault keys
+sit in one `VirtualLock`/`mlock`ed buffer, and core dumps are disabled.
+Go still cannot guarantee that no copy survives:
+- The garbage collector may move or copy data before it is wiped.
+- `coffer run` passes secrets to the child process as environment
+  variables. These are Go strings that cannot be wiped, and the child and
+  the OS keep their own copies.
+- The recovery key's display form (`recovery.Key.String`) is a string.
+- The X-Wing private key type cannot be wiped. Neither can the ephemeral
+  P-256 key of a macOS Secure Enclave enrollment (`crypto/ecdh`).
+- Previous audit-log keys are not in locked memory.
+- Locking works at page granularity and has no reference counting.
+
+**Mitigation.** Exposure windows are kept short. Secrets never go into
+logs, errors or JSON encoder buffers; the wire encoding splices them in by
+hand.
+
+**Plan 2.** The hardware key itself never leaves the TPM, Secure Enclave or
+Windows Hello, but the secret derived from it (`hw_secret`) passes through
+process memory while a slot is opened, under the same rules. The Go
+runtime limits remain.
+
+## 7. Requester identity: PID reuse and borrowed sockets
+
+**Status: still open.**
+
+**Limit.** The agent identifies a requester by the peer PID the OS
+reports, and the executable path of that PID.
+- A process can exit, and its PID can be reused, between the connection
+  and the lookup.
+- On Unix, a same-user process can pass a connected socket to another
+  process (SCM_RIGHTS). The peer credentials stay those of the process
+  that connected.
+- A requester chooses its own executable name, and that name can imitate
+  the parent-chain text shown in a prompt (Plan 2 Task 8). Prompt fields
+  are cleaned and length-capped (Reason ≤ 48, Requester ≤ 96 UTF-16 units,
+  only the item name is cut), but the text itself is the requester's.
+
+So the executable shown in a prompt or in the audit log is a best-effort
+label, not proof. Everything runs as the same user, so this is not a
+privilege boundary.
+
+**Mitigation.**
+- An unknown executable is never granted a grace period; every use is
+  confirmed.
+- Changes always need confirmation (R15).
+- Prompts show the parent chain.
+
+**Plan 2.** The OS prompts (Windows Hello, LocalAuthentication, fprintd,
+pinentry) prove that a person approved, not which program asked; none of
+them attests the caller. Not fully fixable while the agent runs as the
+same user.
+
+## 8. Unkeyed audit entries while the vault is locked
+
+**Status: still open.**
+
+**Limit.** The vault keys are not available while the vault is locked.
+Events written then are chained by SHA-256 only, without a MAC: refusals,
+failed unlocks and shutdown. The next keyed entry seals them into the MAC
+chain. Until then, a same-user process can rewrite or remove these tail
+entries without detection. This includes the time across an agent restart.
+
+**Mitigation.**
+- The next unlock seals the tail.
+- Locked refusals are rate-limited: at most one per requester, item and
+  operation per minute, with a count of suppressed events.
+- Entries anchored by a keyed MAC are protected.
+- Since Plan 2, a re-lock caused by screen lock or sleep is a keyed entry
+  (method `screen-lock` or `sleep`), written before the keys are dropped.
+
+## 9. Short enrollment-request fingerprint
+
+**Status: still open.**
+
+**Limit.** The request fingerprint the user compares on both machines is 8
+base32 characters, which is 40 bits. Creating a second request that
+matches a given fingerprint takes about 2^40 work.
+
+**Mitigation.**
+- The attacker also has to get their code approved inside the 15-minute
+  window.
+- The new machine also checks the vault fingerprint.
+- The approval needs presence on the old machine.
+
+**Fixed by.** A possible later change: a longer fingerprint, or a
+word-based display.
+
+## 10. Expiry uses the clocks only
+
+**Status: still open.**
+
+**Limit.**
+- The transfer slot's expiry is set by the old machine's clock and
+  checked against the new machine's clock. Skew between the two shifts
+  the window by up to the skew; 15 minutes of skew can make it unusable.
+- A pending request expires by the new machine's clock only. Nothing
+  enforces it against a user who moves the clock.
+
+**Mitigation.** The lifetime is short. Expired requests are removed.
+
+## 11. Restore and audit-log ownership
+
+**Status: still open** (behaviour to know about).
+
+The log file does not store a vault id. On restore, coffer therefore
+decides whose log it is by checking whether any keyed entry verifies under
+the restored vault's log keys.
+- **Another vault's log.** It is moved aside, and its name and SHA-256 are
+  recorded in the restore entry. A new log starts with no warning.
+- **This vault's log, verifying.** coffer keeps appending to it.
+- **This vault's log, failing verification.** It is quarantined and
+  rebased, and `audit verify` warns.
+
+**Residual risk.** If someone re-MACs every entry of this vault's own log,
+it looks like a foreign log. It is then moved aside: kept, with its
+SHA-256 recorded, but no tamper warning is shown.
+
+`restore --force` never overwrites a file. It moves the existing vault
+aside as `vault.coffer.replaced-<time>`, and it refuses a different vault
+unless `--replace-different-vault` is given.
+
+**Same-vault `restore --force` (M-new-2).** If the file moved aside is the
+same vault as the backup, the restore advances this machine's rollback
+counter one step past that file's counter (R20). This machine therefore
+refuses to open the moved-aside file again. The restore output says "kept
+for inspection; this machine will refuse to open it again". In Plan 1 it
+said "(not deleted)", which suggested the file could still be used. Its
+items are in the restored vault up to the backup's generation. Changes
+made after the backup stay only in the moved-aside file, which this
+machine no longer opens. Since Plan 2 (R20) the counter is one per machine,
+so a moved-aside file from a different vault (`--replace-different-vault`)
+is refused here too: every restore takes the next step of the same counter.
+
+**Restore after hardware loss (Plan 2).** A vault whose header names a
+hardware counter that is gone (TPM cleared, NV index undefined, DPAPI
+master key lost, Keychain item deleted) is refused with
+`hw.ErrHardwareGone`, and the remedy is `coffer restore --force <backup>`
+with the recovery key. coffer never re-creates the counter on its own.
+
+## 12. No race-detector run yet
+
+**Status: still open** (Plan 3 CI).
+
+**Limit.** The agent is concurrent (locks, gate generations, refusal
+limiter, SSH pumps, OS event watchers), and the test suite has never run
+under `-race`. Ruling R11: the Windows build machine has no cgo toolchain.
+
+**Fixed by.** Plan 3 CI must run `go test -race ./...` (for example on
+Linux with gcc).
+
+## 13. Windows file locking
+
+**Status: still open.**
+
+**Limit.** Antivirus scanners, indexers and sync clients briefly open files
+that coffer has just written.
+
+**Mitigation.** Renames are retried for up to about 2 seconds on
+`ERROR_ACCESS_DENIED` and `ERROR_SHARING_VIOLATION`. A longer hold still
+fails the save. The secret is then withheld, or the vault locks without
+saving, so a failure never loses audit data. Windows has no directory
+fsync, so durability rests on `MoveFileEx` replace semantics (without
+`MOVEFILE_WRITE_THROUGH`). This also applies to the DPAPI counter file
+`counter2.dpapi`: after a power loss its rename may be undone, leaving the
+counter one step behind the vault header, which the next open treats as a
+crashed save and catches up. A crash can leave `.counter-*.tmp` files
+behind; nothing removes them.
+
+## 14. Audit rollback window
+
+**Status: new in Plan 2** (consequence of R20).
+
+**Limit.** Since Plan 2 (ruling R20) the rollback counter steps only at
+structural saves: item changes, passphrase, device, recovery-key and key
+changes, transfer slots, restore, adoption and vault creation. A save that
+only anchors a new audit-log head (every secret use, SSH signature, lock
+or unlock entry) writes the file at the same counter value. An attacker
+with write access to the data directory can therefore roll the vault file
+back to an earlier copy from after the last structural save **and**
+truncate `audit.log` to match that copy's log head. The file opens, the
+truncated log verifies against the rolled-back anchor, and the audit
+entries made since that copy are gone without a warning.
+
+**Bound.** The window ends at the next structural change: its save steps
+the counter, and from then on every copy from before it is refused at
+open (`ErrRollback`, naming both counter values and the restore remedy).
+Entries can be hidden only back to the last structural save, never across
+one, and item contents cannot be rolled back at all. One exception: the
+file is written before the counter steps, so while a structural save's
+counter increment is failing (the save reports an error, the file is at
+c+1 and the counter still at c), the copy from before that change is still
+accepted. The next open or save that reaches the counter catches it up and
+closes this.
+
+**Why (ruling I6, §5).** A hardware counter (TPM NV) wears with every
+write and only steps by one, so it cannot follow every audit event.
+Advancing it only on structural changes keeps NV writes rare. Anchoring
+the log head itself in rollback-protected storage would close the window;
+this is not planned yet.
+
+**Mitigation.** A copy of the log kept outside the data directory (log
+shipping, backups) shows the hidden entries. Any structural change, such
+as a `put`, closes the window.
+
+## 15. Windows rollback counter is a DPAPI file
+
+**Status: new in Plan 2** (ruling R18).
+
+**Limit.** On Windows the machine counter is `counter2.dpapi` in the data
+directory (`%APPDATA%\coffer`): a user-scope DPAPI blob
+(CryptProtectData, entropy "coffer counter v1") holding the value. It is
+reported as `dpapi (software)`. A TPM NV counter was the plan, but Windows
+TBS blocks `TPM2_NV_DefineSpace` for standard users (probe result
+`TPM_E_COMMAND_BLOCKED`, 0x80280400), and coffer never runs elevated.
+- Any process running as the user can delete the file or put back an
+  older copy of it, together with an older vault file. The rollback bound
+  is therefore the same as the soft counter's (§4).
+- What DPAPI adds is narrow: without the user's DPAPI master key nobody
+  can forge a new value, and a modified or truncated file is refused,
+  never read as 0.
+- `CryptUnprotectData` also accepts machine-scope blobs, and the entropy is
+  a public constant, so another local account that can write the data
+  directory could plant a valid blob. Only the profile's ACL prevents this.
+- If the user's DPAPI master key becomes unusable (an administrator
+  password *reset* of a local account, or a profile copied to another
+  machine), the counter can no longer be read. coffer refuses to open the
+  vault and names the remedy: `coffer restore --force <backup>` with the
+  recovery key.
+
+**Possible upgrade.** A one-time elevated NV define, so that the TPM holds
+the counter; not planned yet.
+
+## 16. macOS Keychain counter; macOS code untested
+
+**Status: new in Plan 2.**
+
+**Limit.** On macOS the machine counter is a generic-password Keychain item
+(service `coffer-counter`, account `machine`, login keychain), reported as
+`keychain (software)`. Keychain items are not hardware-monotonic: a
+process running as the user can delete or rewrite the item, with the same
+bound as §4. A deleted item makes a vault that names it report the counter
+gone (restore with the recovery key).
+
+**The macOS backend has never been compiled or run.** It was written on a
+machine without the macOS SDK (`internal/hw/machw`, cgo). Until the user
+runs `scripts/mac-test.sh` on a Mac (see [macOS setup](../setup/macos.md)),
+no macOS behaviour described here is verified. Known points in that code:
+the screen-lock signal comes from polling an undocumented session key
+(`CGSSessionScreenIsLocked`); sleep is acknowledged to the OS before the
+agent has re-locked (§20); and the Secure Enclave and LocalAuthentication
+dialogs are serialised separately, so two coffer dialogs can be on screen
+at once.
+
+## 17. Unsigned macOS builds are passphrase-only
+
+**Status: new in Plan 2** (ruling T10; fixed by the signed `.app` in Plan 3).
+
+**Limit.** A persistent Secure Enclave key needs a signed application with
+the `keychain-access-groups` entitlement. An unsigned build (every build
+until Plan 3) gets `errSecMissingEntitlement` when it tries to create one.
+coffer then falls back to the passphrase-only device slot (§2), records the
+fallback in `coffer status` and the `init` audit entry, and never uses a
+process-lifetime key (which would make the vault unopenable after a
+restart). A build without cgo (`CGO_ENABLED=0`) is passphrase-only with the
+soft counter as well.
+
+**Mitigation.** Once a signed build is installed, `coffer device upgrade`
+moves the vault to the Secure Enclave.
+
+## 18. fprintd and the PIN are presence only
+
+**Status: new in Plan 2.**
+
+**Limit.** On Linux, a fingerprint match (fprintd) and the TPM-checked PIN
+confirm that a person is present. Neither holds or releases key material:
+the vault's device key is the TPM sealed object, opened with the
+passphrase. A fingerprint match is a yes/no answer from the fprintd system
+service, which coffer trusts.
+- **Session.** fprintd is asked only if coffer's own logind session (or the
+  user's display session) is active, local and of type x11, wayland or
+  tty. The requester's session is not checked (no requester PID reaches
+  the presence check), so a process of the same user logged in over SSH
+  can make the fingerprint prompt appear locally; the local user must
+  still touch the reader.
+- **Timeout.** A fingerprint prompt not answered within 60 seconds counts
+  as denied (no fallback to the PIN); the user retries.
+- **The PIN file is not bound to the user.** The PIN object
+  (`presence-pin.tpm2` in the data directory) is a TPM sealed object in a
+  user-writable file. `coffer device pin` requires the current vault
+  passphrase and a presence confirmation, but a same-user process can
+  replace the file with one for a PIN it knows. The TPM limits guessing
+  of a PIN (dictionary-attack lockout); it does not prove whose PIN it is.
+- A cancelled confirmation can leave its pinentry dialog on screen until
+  it times out (60 seconds); its answer is then discarded.
+
+**Mitigation.** Presence is one factor of several: a secret is released
+only by an agent whose vault was unlocked with the passphrase, every
+decision is audited, and same-user malware is outside the threat model's
+boundary anyway (§7).
+
+## 19. Windows Hello strength is inferred
+
+**Status: new in Plan 2** (ruling T8).
+
+**Limit.** coffer reports the `windows-hello` backend as `hardware` when
+the TPM Base Services report a TPM 2.0 and the Windows Hello key storage
+provider reports a hardware implementation. NCrypt gives no per-key
+signal: Windows Hello creates keys in the TPM when one is usable, but can
+fall back to software keys unless the "use a hardware security device"
+policy is set. coffer does not request TPM key attestation, so on such a
+machine `hardware` may be claimed for a software key.
+
+**Mitigation.** Organisations that need the guarantee set the Windows Hello
+for Business policy `RequireSecurityDevice`. Key attestation is a possible
+Plan 3 addition.
+
+## 20. Gaps in re-lock on screen lock and sleep
+
+**Status: new in Plan 2.**
+
+**Limit.** The agent locks the vault (a keyed `lock` audit entry with
+method `screen-lock` or `sleep`) when the OS reports a screen lock or an
+imminent sleep. It can miss them:
+- **Windows connected standby.** On a Modern Standby machine that goes to
+  connected standby without suspending, no suspend message is sent. The
+  session lock that normally comes with screen-off is then the only signal,
+  and whether that happens depends on the user's sign-in-on-wake setting.
+  Fast user switching and remote-desktop disconnects are not treated as a
+  lock.
+- **Stopped watchers.** Any process on the same desktop can close the
+  Windows watcher's hidden window (WM_CLOSE / WM_QUIT); at logon the
+  session-notification registration can also give up after 2 minutes.
+  When an event source stops, the agent logs "the OS lock-event watcher
+  stopped" once and keeps running unlocked: it does not lock and does not
+  audit this. On Linux, without a resolvable logind session only sleep is
+  watched, and a failed re-subscription after a logind restart stops lock
+  events without a signal. If the event source cannot be started at all,
+  the agent prints a `WARNING: lock events: not watched` line and `coffer
+  status` shows it as a `fallback:` line.
+- **macOS** (untested, §16): sleep is acknowledged to the OS right away, so
+  the machine may sleep before the agent has re-locked; screen lock is
+  detected by polling every 2 seconds.
+- Duplicate events are possible (they lock twice, harmlessly).
+
+**Mitigation.** The idle timeout still locks the vault. Every lock that
+happens is a keyed audit entry, so an auditor can see whether re-locks
+occurred.
+
+## 21. Linux NV counter: operational effects
+
+**Status: new in Plan 2.**
+
+- **One counter per user.** All vaults of a user (any `COFFER_HOME`) share
+  the user's NV index. Setting it up from one vault (`init`, `restore`, an
+  adopted transfer, or `coffer device upgrade` in another data directory)
+  makes every other vault of that user that is still on the soft counter
+  unopenable: it is refused as "an older copy", although it may be
+  current. Recovery is `coffer restore --force <backup>`. The spec allows
+  one vault per machine (§3 of the design).
+- **Indices are not reclaimed.** A user who re-initialises keeps their
+  index; there are 4096 slots in coffer's block.
+- **Availability.** On Linux every open of a soft-guarded vault reads the
+  TPM to check whether the user's index exists. A transient TPM error makes
+  the open fail ("read counter") rather than open unchecked.
+- **Retirement held in memory.** After `coffer device upgrade`, the final
+  step of the soft counter is retried by every save until it succeeds, but
+  only while the agent runs; a pending step is lost on exit and its later
+  outcome is not audited. This does not weaken the check: soft files are
+  refused anyway once the user's index exists.
+
+## 22. Smaller gaps in messages and audit
+
+**Status: new in Plan 2.**
+
+- **`passwd` hardware errors are not audited.** A `passwd` that fails
+  because the device slot changed meanwhile, the hardware is gone, or the
+  TPM is locked out returns the error without an audit entry (other
+  refusals are audited).
+- **A tampered TPM handle reads as "TPM cleared".** The device slot's
+  handle comes from the unauthenticated header. A modified handle and a
+  really cleared TPM give the same "hardware gone" error and restore
+  advice; coffer never deletes or re-enrolls anything because of it.
+- **Two dialogs for one change.** `passwd` and `coffer device upgrade`
+  show the named presence confirmation and then the backend's own key
+  prompt (Windows Hello, Secure Enclave): two OS dialogs.
+- **Lockout is chip-wide on the TPM.** Wrong passphrases for a `tpm2-linux`
+  vault count toward the TPM's dictionary-attack lockout, which other TPM
+  users on the machine share. After the lockout coffer says how long to
+  wait; nothing can be retried before that.

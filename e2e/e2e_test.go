@@ -102,6 +102,10 @@ type machine struct {
 	// release: no COFFER_TEST_PRESENCE, so the agent uses the release
 	// presence backend (a y/N prompt on its own terminal).
 	release bool
+	// tpmSock: run with the Linux TPM selection on this swtpm socket
+	// (COFFER_TEST_TPM_SOCKET) instead of the file-backed fake hardware
+	// key (e2e_swtpm_test.go).
+	tpmSock string
 }
 
 // newMachine creates a data directory and registers stopping its agent;
@@ -122,7 +126,12 @@ func (m *machine) env() []string {
 		}
 		env = append(env, kv)
 	}
-	env = append(env, "COFFER_HOME="+m.home, "COFFER_TEST_BACKEND=fake")
+	env = append(env, "COFFER_HOME="+m.home)
+	if m.tpmSock != "" {
+		env = append(env, "COFFER_TEST_TPM_SOCKET="+m.tpmSock)
+	} else {
+		env = append(env, "COFFER_TEST_BACKEND=fake")
+	}
 	if !m.release {
 		env = append(env, "COFFER_TEST_PRESENCE=auto")
 	}

@@ -6,8 +6,13 @@
   .\make.ps1 e2e     # end-to-end tests against a testhooks build of the binary
   .\make.ps1 cross   # CGO_ENABLED=0 builds for every release platform, with and without -tags testhooks (dist\)
   .\make.ps1 build   # release binary for this machine (coffer.exe on Windows, coffer elsewhere)
+.EXAMPLE
+  .\make.ps1 swtpm-test   # Linux TPM tests on swtpm in WSL (cross-compiled; WSL needs no Go)
+.EXAMPLE
+  .\make.ps1 realhw-test  # REAL Windows Hello and TPM tests on this PC: raises Windows Hello
+                          # prompts, needs the user at the keyboard (rulings R21; never in CI)
 #>
-param([ValidateSet('test', 'vet', 'e2e', 'cross', 'build', 'clean')][string]$Target = 'test')
+param([ValidateSet('test', 'vet', 'e2e', 'cross', 'build', 'clean', 'swtpm-test', 'realhw-test')][string]$Target = 'test')
 
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
@@ -33,6 +38,84 @@ function Invoke-WithGoEnv([string]$Os, [string]$Arch, [scriptblock]$Body) {
     }
 }
 
+# Packages with tests tagged swtpm (Makefile SWTPM_PKGS).
+$SwtpmPkgs = @('internal/tpm2', 'internal/hw/tpmhw', 'internal/hw/linuxhw')
+# The WSL distribution that has swtpm (global constraints: Ubuntu).
+$WslDistro = if ($env:COFFER_WSL_DISTRO) { $env:COFFER_WSL_DISTRO } else { 'Ubuntu' }
+
+function Invoke-Wsl {
+    Write-Host "wsl -d $WslDistro $($args -join ' ')"
+    & wsl.exe -d $WslDistro @args
+    if ($LASTEXITCODE -ne 0) { throw "wsl $($args -join ' ') failed (exit $LASTEXITCODE)" }
+}
+
+# swtpm-test: cross-compile the swtpm-tagged test binaries and a linux
+# testhooks coffer, then run them in WSL against swtpm (a software TPM;
+# never the real one). Fails, rather than skipping, when swtpm is missing.
+function Invoke-SwtpmTest {
+    & wsl.exe -d $WslDistro -- sh -c 'command -v swtpm >/dev/null'
+    if ($LASTEXITCODE -ne 0) {
+        throw "swtpm is not installed in WSL ($WslDistro): wsl -d $WslDistro -- sudo apt-get install -y swtpm swtpm-tools tpm2-tools"
+    }
+    $out = Join-Path $PSScriptRoot 'dist\swtpm'
+    New-Item -ItemType Directory -Force $out | Out-Null
+    Invoke-WithGoEnv 'linux' 'amd64' {
+        $pkgArgs = @($SwtpmPkgs | ForEach-Object { "./$_" })
+        Invoke-Go vet -tags swtpm @pkgArgs
+        Invoke-Go vet -tags 'e2e,testhooks,swtpm' ./e2e/
+        foreach ($p in $SwtpmPkgs) {
+            Invoke-Go test -c -tags swtpm -o (Join-Path $out (($p -replace '/', '_') + '.test')) "./$p"
+        }
+        Invoke-Go test -c -tags 'e2e,testhooks,swtpm' -o (Join-Path $out 'e2e.test') ./e2e/
+        Invoke-Go build -trimpath -tags testhooks -o (Join-Path $out 'coffer') ./cmd/coffer
+    }
+    $wslOut = (& wsl.exe -d $WslDistro -- wslpath -a ($out -replace '\\', '/')).Trim()
+    foreach ($p in $SwtpmPkgs) {
+        # Each test binary runs in its package directory, as go test does.
+        $bin = "$wslOut/" + ($p -replace '/', '_') + '.test'
+        Invoke-Wsl --cd (Join-Path $PSScriptRoot $p) -- sh -c "chmod +x '$bin' && '$bin' -test.count=1 -test.v"
+    }
+    Invoke-Wsl --cd (Join-Path $PSScriptRoot 'e2e') -- sh -c "chmod +x '$wslOut/e2e.test' '$wslOut/coffer' && COFFER_E2E_BIN='$wslOut/coffer' '$wslOut/e2e.test' -test.count=1 -test.v -test.run Swtpm"
+}
+
+# realhw-test: the real-hardware tests on THIS PC (build tag realhw +
+# COFFER_REAL_HW=1). Run only with the user present (ruling R21): the
+# Windows Hello steps raise prompts that must be answered as printed. No
+# test here sends a wrong authorization to the real TPM (no DA lockout
+# tests: they run on swtpm only).
+function Invoke-RealHWTest {
+    if ($env:OS -ne 'Windows_NT') { throw 'realhw-test runs on Windows (the Linux and macOS real-hardware tests are run by hand; see docs/setup/)' }
+    $steps = @(
+        @{ Pkg = './internal/tpm2'; Run = '^TestRealGetCapability$'
+            Say = 'TPM (TBS): read-only GetCapability. No prompt.' },
+        @{ Pkg = './internal/tpm2'; Run = '^(TestRealSaltedSessionUnseal|TestRealPolicyAuthValueSession)$'
+            Say = 'TPM (TBS): salted session + PolicyAuthValue on transient noDA objects, flushed after. No prompt. LOCKOUT_COUNTER must not change.' },
+        @{ Pkg = './internal/hw/tpmhw'; Run = '^TestRealDeviceEnrollSecret$'
+            Say = 'TPM (TBS): sealed device secret, noDA object, correct auth only. No prompt.' },
+        @{ Pkg = './internal/hw/winhw'; Run = '^TestRealHelloEnrollSecretDelete$'
+            Say = 'WINDOWS HELLO: 3 prompts. APPROVE all three: (1) create the Windows Hello key for this vault, (2) and (3) unlock test vault. The test key is deleted afterwards.' },
+        @{ Pkg = './internal/hw/winhw'; Run = '^TestRealHelloPresence$'
+            Say = 'WINDOWS HELLO: 4 prompts. (1) APPROVE the key creation, (2) APPROVE "presence test 1", (3) CANCEL "presence test 2", (4) APPROVE "presence test 3".' }
+    )
+    $saved = [Environment]::GetEnvironmentVariable('COFFER_REAL_HW', 'Process')
+    try {
+        $env:COFFER_REAL_HW = '1'
+        $i = 0
+        foreach ($s in $steps) {
+            $i++
+            Write-Host ''
+            Write-Host "=== realhw step $i/$($steps.Count): $($s.Pkg) $($s.Run)" -ForegroundColor Yellow
+            Write-Host "    $($s.Say)" -ForegroundColor Yellow
+            Invoke-Go test -tags realhw -count=1 -timeout 60m -v -run $s.Run $s.Pkg
+        }
+    } finally {
+        [Environment]::SetEnvironmentVariable('COFFER_REAL_HW', $saved, 'Process')
+    }
+    Write-Host ''
+    Write-Host 'realhw-test done. The agent-level checks (detached agent raising Windows Hello, Win+L re-lock)' -ForegroundColor Yellow
+    Write-Host 'are manual: docs/setup/windows.md, "Checking a machine by hand".' -ForegroundColor Yellow
+}
+
 function Invoke-Vet {
     Invoke-Go vet ./...
     Invoke-Go vet -tags 'e2e,testhooks' ./...
@@ -53,6 +136,8 @@ switch ($Target) {
         }
     }
     'e2e' { Invoke-Go test -count=1 -v -tags 'e2e,testhooks' ./e2e/ }
+    'swtpm-test' { Invoke-SwtpmTest }
+    'realhw-test' { Invoke-RealHWTest }
     'cross' {
         foreach ($p in $Platforms) {
             $os, $arch = $p.Split('/')
