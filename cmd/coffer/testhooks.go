@@ -26,6 +26,9 @@ import (
 func init() {
 	Version += "+testhooks"
 	pipedSecrets = true
+	// Test builds only: a vault whose slot says fake-hardware opens with
+	// the file-backed fake even when another backend is the default.
+	hw.Register("fake-hardware", func(dir string) (hw.Backend, error) { return fileFake{dir: dir}, nil })
 	release := backends
 	backends = func(dir string) (hw.Backend, hw.Presence, hw.Counter) {
 		be, pr, ctr := release(dir)

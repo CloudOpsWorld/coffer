@@ -7,6 +7,9 @@ package hw
 import (
 	"context"
 	"errors"
+	"fmt"
+	"time"
+	"unicode"
 )
 
 // Strength classifies how strongly a Backend binds the secret to a device.
@@ -25,7 +28,55 @@ var (
 	ErrDenied           = errors.New("hw: user denied")
 	ErrUnavailable      = errors.New("hw: presence unavailable")
 	ErrCounterBackwards = errors.New("hw: counter may not go backwards")
+	// ErrHardwareGone: the device key/object no longer exists (cleared TPM,
+	// deleted Hello key). Callers point the user to restore.
+	ErrHardwareGone = errors.New("hw: the device key no longer exists on this machine; restore the vault from a backup or the recovery key")
+	// ErrAuthFail: an AuthBackend refused the authValue (TPM_RC_AUTH_FAIL),
+	// i.e. a wrong passphrase. The vault reports it as a wrong passphrase.
+	ErrAuthFail = errors.New("hw: device object authorization failed")
 )
+
+// MaxHandleLen bounds a device-slot handle. Handles come from the
+// unauthenticated vault header: the vault refuses longer ones before any
+// backend sees them, and backends must still parse them strictly.
+const MaxHandleLen = 4096
+
+// LockoutError: TPM dictionary-attack lockout; RetryAfter says how long
+// until another attempt is allowed (0 if unknown).
+type LockoutError struct{ RetryAfter time.Duration }
+
+func (e *LockoutError) Error() string {
+	if e.RetryAfter <= 0 {
+		return "hw: the TPM is locked out after too many wrong attempts; try again later"
+	}
+	return fmt.Sprintf("hw: the TPM is locked out after too many wrong attempts; try again in %s", e.RetryAfter.Round(time.Second))
+}
+
+// SanitizePrompt returns p with clean applied to every field. Callers apply
+// it once before handing a prompt to a backend or a Presence.
+func SanitizePrompt(p Prompt, clean func(string) string) Prompt {
+	return Prompt{Item: clean(p.Item), Requester: clean(p.Requester), Reason: clean(p.Reason)}
+}
+
+// CleanText makes s safe to show in a prompt: control and format
+// (unicode.Cf, e.g. bidi overrides) characters become '?', and the result is
+// capped at 256 runes. policy.Clean is this function; it lives here so the
+// vault (which policy imports) can use it too.
+func CleanText(s string) string {
+	r := []rune(s)
+	for i, c := range r {
+		if c == ' ' {
+			continue
+		}
+		if unicode.IsControl(c) || unicode.Is(unicode.Cf, c) || !unicode.IsGraphic(c) || unicode.IsSpace(c) {
+			r[i] = '?'
+		}
+	}
+	if len(r) > 256 {
+		r = r[:256]
+	}
+	return string(r)
+}
 
 // Backend manages a device-bound key.
 type Backend interface {
@@ -37,6 +88,18 @@ type Backend interface {
 	// caller must wipe it.
 	Secret(handle []byte, prompt Prompt) ([]byte, error)
 	Delete(handle []byte) error
+}
+
+// AuthBackend is implemented by backends whose device object is itself
+// protected by a passphrase-derived authValue (Linux TPM sealed object).
+// The vault derives auth = HKDF(Argon2id(pass), "coffer tpm auth v1") and
+// calls these instead of Enroll/Secret. A wrong auth must yield an error
+// wrapping ErrAuthFail; a missing object ErrHardwareGone; a dictionary-
+// attack lockout a *LockoutError.
+type AuthBackend interface {
+	Backend
+	EnrollAuth(vaultID, auth []byte) (handle []byte, err error)
+	SecretAuth(handle, auth []byte, p Prompt) ([]byte, error)
 }
 
 // Presence confirms user presence/consent.

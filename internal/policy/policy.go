@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"coffer/internal/hw"
 	"coffer/internal/vault"
@@ -71,22 +70,9 @@ func (g *Gate) Revoke(itemID string) {
 
 // Clean makes s safe to show in a presence prompt: control and format
 // (unicode.Cf, e.g. bidi overrides) characters become '?', and the result is
-// capped at 256 runes.
-func Clean(s string) string {
-	r := []rune(s)
-	for i, c := range r {
-		if c == ' ' {
-			continue
-		}
-		if unicode.IsControl(c) || unicode.Is(unicode.Cf, c) || !unicode.IsGraphic(c) || unicode.IsSpace(c) {
-			r[i] = '?'
-		}
-	}
-	if len(r) > 256 {
-		r = r[:256]
-	}
-	return string(r)
-}
+// capped at 256 runes. (Implemented by hw.CleanText, so the vault package,
+// which policy imports, applies the same cleaning.)
+func Clean(s string) string { return hw.CleanText(s) }
 
 func clean(s string) string { return Clean(s) }
 

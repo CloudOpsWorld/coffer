@@ -20,6 +20,17 @@ of this kind is recorded with audit decision `unavailable`, never `denied`.
 **Fixed by.** Plan 2: OS prompts (Windows Hello, LocalAuthentication,
 polkit or pinentry).
 
+**Wrong hint in a prompt race (M-new-1, fixed in Plan 2 Task 2).** In
+Plan 1, an item edited or deleted while its use prompt was open was
+reported as "presence unavailable" (exit 5, with the "run `coffer agent` in
+a terminal" guidance). It is now a conflict: the client gets "item changed
+during confirmation; retry", and the audit decision is `revoked`. It was
+never reported as `denied`, and no secret was revealed. One case remains
+with the soft prompt: end-of-input (Ctrl-D, or the terminal closing) at the
+y/N question is still reported as `unavailable`, not `denied`. Nothing is
+revealed in that case either. The soft prompt is the fallback once the
+Plan 2 OS prompts exist.
+
 ## 2. Passphrase-only mode
 
 **Limit.** Every Plan 1 vault uses the `none` device backend. The device
@@ -190,6 +201,18 @@ SHA-256 recorded, but no tamper warning is shown.
 `restore --force` never overwrites a file. It moves the existing vault
 aside as `vault.coffer.replaced-<time>`, and it refuses a different vault
 unless `--replace-different-vault` is given.
+
+**Same-vault `restore --force` (M-new-2).** If the file moved aside is the
+same vault as the backup, the restore advances this machine's rollback
+counter past that file's generation. This machine therefore refuses to
+open the moved-aside file again. The restore output says "kept for
+inspection; this machine will refuse to open it again". In Plan 1 it said
+"(not deleted)", which suggested the file could still be used. Its items
+are in the restored vault up to the backup's generation. Changes made after
+the backup stay only in the moved-aside file. They can be read only on a
+machine whose rollback counter has never seen this vault. A moved-aside
+file from a different vault (`--replace-different-vault`) has its own
+counter and stays openable.
 
 ## 12. No race-detector run yet
 

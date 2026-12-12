@@ -47,34 +47,107 @@ func strengthString(s hw.Strength) string {
 	return strengthNone
 }
 
-// deviceKEK computes KEK = sym.KEK(hwSecret, Argon2id(pass, kdf)) for the
-// device slot handle on be. kdf must already be validated.
-func deviceKEK(be hw.Backend, handle, pass []byte, kdf kdfJSON, reason string) ([]byte, error) {
-	hwSecret, err := be.Secret(handle, hw.Prompt{Item: "vault", Reason: reason})
+// infoTPMAuth derives an AuthBackend's authValue from the Argon2id output.
+const infoTPMAuth = "coffer tpm auth v1"
+
+// checkHandle bounds a device-slot handle (unauthenticated header data)
+// before any backend sees it.
+func checkHandle(h []byte) error {
+	if len(h) > hw.MaxHandleLen {
+		return fmt.Errorf("%w: device-slot handle is %d bytes (limit %d)", ErrFormat, len(h), hw.MaxHandleLen)
+	}
+	return nil
+}
+
+func passKeyFor(pass []byte, kdf kdfJSON) []byte {
+	return sym.Passphrase(pass, sym.KDFParams{Memory: kdf.Memory, Time: kdf.Time, Threads: kdf.Threads, Salt: kdf.Salt})
+}
+
+// devicePrompt is the (sanitised) prompt a backend may show.
+func devicePrompt(reason string) hw.Prompt {
+	return hw.SanitizePrompt(hw.Prompt{Item: "vault", Reason: reason}, hw.CleanText)
+}
+
+// enrollDevice creates the device key on be: for an hw.AuthBackend an
+// object whose authValue is HKDF(passKey, infoTPMAuth). A handle over
+// hw.MaxHandleLen is deleted and refused (Open would refuse the file).
+func enrollDevice(be hw.Backend, vaultID, passKey []byte) ([]byte, error) {
+	var h []byte
+	var err error
+	if ab, ok := be.(hw.AuthBackend); ok {
+		auth := sym.Derive(passKey, infoTPMAuth)
+		h, err = ab.EnrollAuth(vaultID, auth)
+		secmem.Wipe(auth)
+	} else {
+		h, err = be.Enroll(vaultID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("vault: enroll device: %w", err)
+	}
+	if len(h) > hw.MaxHandleLen {
+		_ = be.Delete(h)
+		return nil, fmt.Errorf("vault: enroll device: backend %q returned a %d-byte handle (limit %d)", be.Name(), len(h), hw.MaxHandleLen)
+	}
+	return h, nil
+}
+
+// deviceSecret returns the device's hw_secret for handle (the caller wipes
+// it). An hw.AuthBackend gets auth = HKDF(passKey, infoTPMAuth) instead of
+// a plain Secret call, and its auth failure is a wrong passphrase.
+func deviceSecret(be hw.Backend, handle, passKey []byte, reason string) ([]byte, error) {
+	if err := checkHandle(handle); err != nil {
+		return nil, err
+	}
+	var sec []byte
+	var err error
+	if ab, ok := be.(hw.AuthBackend); ok {
+		auth := sym.Derive(passKey, infoTPMAuth)
+		sec, err = ab.SecretAuth(handle, auth, devicePrompt(reason))
+		secmem.Wipe(auth)
+	} else {
+		sec, err = be.Secret(handle, devicePrompt(reason))
+	}
+	if errors.Is(err, hw.ErrAuthFail) {
+		return nil, ErrWrongPassphrase
+	}
 	if err != nil {
 		return nil, fmt.Errorf("vault: device secret: %w", err)
 	}
-	defer secmem.Wipe(hwSecret)
-	passKey := sym.Passphrase(pass, sym.KDFParams{Memory: kdf.Memory, Time: kdf.Time, Threads: kdf.Threads, Salt: kdf.Salt})
+	return sec, nil
+}
+
+// deviceKEK computes KEK = sym.KEK(hwSecret, Argon2id(pass, kdf)) for the
+// device slot handle on be. kdf must already be validated.
+func deviceKEK(be hw.Backend, handle, pass []byte, kdf kdfJSON, reason string) ([]byte, error) {
+	passKey := passKeyFor(pass, kdf)
 	defer secmem.Wipe(passKey)
+	hwSecret, err := deviceSecret(be, handle, passKey, reason)
+	if err != nil {
+		return nil, err
+	}
+	defer secmem.Wipe(hwSecret)
 	return sym.KEK(hwSecret, passKey), nil
 }
 
-// newDeviceSlot enrolls be (if handle is nil), derives a KEK with fresh KDF
-// parameters, and wraps vdk. It returns the slot, the KDF params and the KEK
-// (caller owns and wipes the KEK). On error any handle it enrolled is deleted.
+// newDeviceSlot enrolls be, derives a KEK with fresh KDF parameters, and
+// wraps vdk. It returns the slot, the KDF params and the KEK (caller owns
+// and wipes the KEK). On error any handle it enrolled is deleted.
 func newDeviceSlot(vaultID, vdk, pass []byte, be hw.Backend, reason string) (slot, kdfJSON, []byte, error) {
-	handle, err := be.Enroll(vaultID)
-	if err != nil {
-		return slot{}, kdfJSON{}, nil, fmt.Errorf("vault: enroll device: %w", err)
-	}
 	p := newKDFParams()
 	kdf := kdfJSON{Memory: p.Memory, Time: p.Time, Threads: p.Threads, Salt: p.Salt}
-	kek, err := deviceKEK(be, handle, pass, kdf, reason)
+	passKey := passKeyFor(pass, kdf)
+	defer secmem.Wipe(passKey)
+	handle, err := enrollDevice(be, vaultID, passKey)
+	if err != nil {
+		return slot{}, kdfJSON{}, nil, err
+	}
+	hwSecret, err := deviceSecret(be, handle, passKey, reason)
 	if err != nil {
 		be.Delete(handle)
 		return slot{}, kdfJSON{}, nil, err
 	}
+	kek := sym.KEK(hwSecret, passKey)
+	secmem.Wipe(hwSecret)
 	s := slot{Type: slotDevice, Backend: be.Name(), Strength: strengthString(be.Strength()), Handle: handle}
 	if err := s.sealDevice(vaultID, kek, vdk); err != nil {
 		secmem.Wipe(kek)

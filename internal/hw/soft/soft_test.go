@@ -128,3 +128,13 @@ func otherSecret(t *testing.T, h []byte) []byte {
 	}
 	return s
 }
+
+func TestNoneRegistered(t *testing.T) {
+	be, err := hw.Lookup("none", t.TempDir())
+	if err != nil || be.Name() != "none" {
+		t.Fatalf("Lookup(none) = %v, %v", be, err)
+	}
+	if _, err := hw.Lookup("fake-hardware", t.TempDir()); err == nil {
+		t.Fatal("the fake-hardware test double is registered in a non-test build path")
+	}
+}

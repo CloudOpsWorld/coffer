@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 
@@ -291,9 +292,11 @@ func readVault(path string) (*header, []byte, []byte, error) {
 	return parseFile(b)
 }
 
-// Open unlocks the vault with the device slot: hw secret from be plus the
-// passphrase. A wrong passphrase yields ErrWrongPassphrase and nothing is
-// written.
+// Open unlocks the vault with the device slot: hw secret from the slot's
+// backend plus the passphrase. be is used when its Name matches the slot's
+// backend; otherwise the slot's backend is resolved with hw.Lookup (an
+// unregistered one gives an error wrapping hw.ErrUnknownBackend). A wrong
+// passphrase yields ErrWrongPassphrase and nothing is written.
 func Open(path string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, error) {
 	h, hb, sealed, err := readVault(path)
 	if err != nil {
@@ -303,8 +306,18 @@ func Open(path string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, erro
 	if ds == nil {
 		return nil, fmt.Errorf("%w: vault has no device slot", ErrNoSlot)
 	}
+	if err := checkHandle(ds.Handle); err != nil {
+		return nil, err
+	}
+	// The slot names its backend; the caller's be is only the default. A
+	// different name is resolved through the registry (the name is bound
+	// into the slot AAD, so editing it cannot unwrap the VDK).
 	if ds.Backend != be.Name() {
-		return nil, fmt.Errorf("%w: device slot belongs to backend %q, not %q", ErrFormat, ds.Backend, be.Name())
+		rb, err := hw.Lookup(ds.Backend, filepath.Dir(path))
+		if err != nil {
+			return nil, fmt.Errorf("vault: the device slot needs backend %q: %w", ds.Backend, err)
+		}
+		be = rb
 	}
 	kek, err := deviceKEK(be, ds.Handle, pass, h.KDF, "unlock vault")
 	if err != nil {
@@ -831,34 +844,137 @@ func (v *Vault) Delete(id string) error {
 
 // ---- key management (in memory; persisted by Save) ----
 
+// ErrSlotChanged is returned by ApplyPassphrase when the device slot
+// changed after PreparePassphrase; nothing was applied.
+var ErrSlotChanged = errors.New("vault: the device slot changed meanwhile; retry")
+
+// PassphraseChange is a prepared passphrase change (PreparePassphrase).
+// Apply it with ApplyPassphrase; always Discard it afterwards.
+type PassphraseChange struct {
+	be        hw.Backend
+	backend   string
+	oldHandle []byte
+	newHandle []byte // AuthBackend: object enrolled under the new auth
+	kdf       kdfJSON
+	kek       []byte
+	applied   bool
+	discarded bool
+}
+
+// Discard wipes the prepared KEK and, unless the change was applied,
+// deletes a device object enrolled for it. Safe to call more than once.
+func (pc *PassphraseChange) Discard() {
+	if pc == nil || pc.discarded {
+		return
+	}
+	pc.discarded = true
+	secmem.Wipe(pc.kek)
+	if !pc.applied && pc.newHandle != nil {
+		_ = pc.be.Delete(pc.newHandle)
+	}
+}
+
 // ChangePassphrase rewraps the device slot under a new passphrase (fresh
-// salt). The device backend used to open the vault is asked for its secret.
+// salt): PreparePassphrase then ApplyPassphrase.
 func (v *Vault) ChangePassphrase(newPass []byte) error {
+	pc, err := v.PreparePassphrase(newPass)
+	if err != nil {
+		return err
+	}
+	defer pc.Discard()
+	return v.ApplyPassphrase(pc)
+}
+
+// PreparePassphrase runs the slow part of a passphrase change without
+// holding the vault's lock: the KDF on newPass and the device backend call
+// (which may show an OS prompt). The backend that opened the vault is used.
+// For an hw.AuthBackend, whose object's authValue derives from the
+// passphrase, a new object is enrolled under the new auth; the old one is
+// deleted only after the next successful Save (see ApplyPassphrase).
+func (v *Vault) PreparePassphrase(newPass []byte) (*PassphraseChange, error) {
+	v.mu.Lock()
+	if v.closed {
+		v.mu.Unlock()
+		return nil, ErrClosed
+	}
+	ds := v.hdr.deviceSlot()
+	if ds == nil || v.be == nil || v.be.Name() != ds.Backend {
+		v.mu.Unlock()
+		return nil, errors.New("vault: no device backend for this vault; enroll a device instead")
+	}
+	pc := &PassphraseChange{be: v.be, backend: ds.Backend, oldHandle: bytes.Clone(ds.Handle)}
+	vaultID := bytes.Clone(v.hdr.VaultID)
+	v.mu.Unlock()
+
+	p := newKDFParams()
+	pc.kdf = kdfJSON{Memory: p.Memory, Time: p.Time, Threads: p.Threads, Salt: p.Salt}
+	passKey := passKeyFor(newPass, pc.kdf)
+	defer secmem.Wipe(passKey)
+	handle := pc.oldHandle
+	if _, ok := pc.be.(hw.AuthBackend); ok {
+		h, err := enrollDevice(pc.be, vaultID, passKey)
+		if err != nil {
+			return nil, err
+		}
+		pc.newHandle, handle = h, h
+	}
+	hwSecret, err := deviceSecret(pc.be, handle, passKey, "change passphrase")
+	if err != nil {
+		pc.Discard()
+		return nil, err
+	}
+	pc.kek = sym.KEK(hwSecret, passKey)
+	secmem.Wipe(hwSecret)
+	return pc, nil
+}
+
+// ApplyPassphrase installs a prepared change (in memory; persisted by
+// Save). It fails with ErrSlotChanged, applying nothing, if the device slot
+// or backend changed since PreparePassphrase.
+func (v *Vault) ApplyPassphrase(pc *PassphraseChange) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if pc == nil || pc.applied || pc.discarded {
+		return errors.New("vault: passphrase change already used")
+	}
 	if v.closed {
 		return ErrClosed
 	}
 	ds := v.hdr.deviceSlot()
-	if ds == nil || v.be == nil || v.be.Name() != ds.Backend {
-		return errors.New("vault: no device backend for this vault; enroll a device instead")
+	if ds == nil || v.be == nil || v.be.Name() != pc.backend || ds.Backend != pc.backend || !bytes.Equal(ds.Handle, pc.oldHandle) {
+		return ErrSlotChanged
 	}
-	p := newKDFParams()
-	kdf := kdfJSON{Memory: p.Memory, Time: p.Time, Threads: p.Threads, Salt: p.Salt}
-	kek, err := deviceKEK(v.be, ds.Handle, newPass, kdf, "change passphrase")
-	if err != nil {
-		return err
-	}
-	defer secmem.Wipe(kek)
 	ns := *ds
-	if err := ns.sealDevice(v.hdr.VaultID, kek, v.vdk); err != nil {
+	if pc.newHandle != nil {
+		ns.Handle = pc.newHandle
+	}
+	if err := ns.sealDevice(v.hdr.VaultID, pc.kek, v.vdk); err != nil {
 		return err
+	}
+	if pc.newHandle != nil {
+		v.retireLocked(ds)
+		v.unsaved = &pendingDelete{be: pc.be, handle: pc.newHandle}
 	}
 	*ds = ns
-	v.hdr.KDF = kdf
-	v.setKEK(kek)
+	v.hdr.KDF = pc.kdf
+	v.setKEK(pc.kek)
 	v.dirty = true
+	pc.applied = true
 	return nil
+}
+
+// retireLocked queues the device handle of old for deletion: at once if it
+// was never saved, else after the next successful Save (the file on disk
+// still needs it until then). Caller holds the lock.
+func (v *Vault) retireLocked(old *slot) {
+	switch {
+	case v.unsaved != nil && bytes.Equal(v.unsaved.handle, old.Handle):
+		// Never saved: nothing on disk needs it.
+		_ = v.unsaved.be.Delete(v.unsaved.handle)
+		v.unsaved = nil
+	case v.be != nil && v.be.Name() == old.Backend:
+		v.pending = append(v.pending, pendingDelete{be: v.be, handle: old.Handle})
+	}
 }
 
 // EnrollDevice replaces the device slot with one for be/pass. The previous
@@ -875,13 +991,7 @@ func (v *Vault) EnrollDevice(pass []byte, be hw.Backend) error {
 	}
 	defer secmem.Wipe(kek)
 	if old := v.hdr.deviceSlot(); old != nil {
-		switch {
-		case v.unsaved != nil && bytes.Equal(v.unsaved.handle, old.Handle):
-			// Never saved: nothing on disk needs it.
-			_ = v.unsaved.be.Delete(v.unsaved.handle)
-		case v.be != nil && v.be.Name() == old.Backend:
-			v.pending = append(v.pending, pendingDelete{be: v.be, handle: old.Handle})
-		}
+		v.retireLocked(old)
 		*old = ns
 	} else {
 		v.hdr.Slots = append([]slot{ns}, v.hdr.Slots...)

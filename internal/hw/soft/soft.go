@@ -31,6 +31,14 @@ func Default(dir string) (hw.Backend, hw.Presence, hw.Counter) {
 
 // ---- None backend ----
 
+// The none backend is registered so vault.Open can resolve a "none" device
+// slot whatever the caller's default backend is. (FakeHardware is a test
+// double and is never registered here: slot names come from an
+// unauthenticated header.)
+func init() {
+	hw.Register("none", func(string) (hw.Backend, error) { return NewNone(), nil })
+}
+
 type none struct{}
 
 // NewNone returns a backend with no device secret (passphrase only).

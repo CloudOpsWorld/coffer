@@ -66,6 +66,9 @@ func TestRestoreForceDifferentVault(t *testing.T) {
 	if len(rep) != 1 || !strings.Contains(h2.out.String(), "moved aside to "+filepath.Base(rep[0])) {
 		t.Fatalf("replaced files %v; output:\n%s", rep, h2.out.String())
 	}
+	if strings.Contains(h2.out.String(), "refuse to open it again") {
+		t.Errorf("a different moved-aside vault stays openable, but the output says otherwise:\n%s", h2.out.String())
+	}
 	if fileVaultID(t, rep[0]) != fileVaultID(t, vp+".orig-check") {
 		t.Fatal("the moved-aside file is not the previous vault")
 	}
@@ -174,5 +177,33 @@ func TestRestoreTamperedOwnLogStaysVisible(t *testing.T) {
 	h.mustRun("audit", "verify")
 	if !strings.Contains(h.out.String(), "WARNING: this log was rebased") {
 		t.Fatalf("audit verify after restoring over a tampered log:\n%s", h.out.String())
+	}
+}
+
+// M-new-2: after a same-vault restore --force, this machine's rollback
+// counter has moved past the moved-aside file's generation, so it refuses
+// to open that file. The output says so instead of implying it is usable.
+func TestForceRestoreSameVaultMessage(t *testing.T) {
+	h := newHarness(t)
+	h.initUnlocked()
+	rk := recoveryRE.FindString(h.firstInitOutput())
+	h.addToken("gh", "tok-1")
+	out := filepath.Join(t.TempDir(), "m.cofferbak")
+	h.mustRun("backup", "--out", out)
+	vp, _ := store.VaultPath()
+	h.mustRun("agent", "stop")
+	h.secrets = []string{rk, testPass, testPass}
+	h.mustRun("restore", "--force", out)
+	rep := replacedFiles(t, vp)
+	if len(rep) != 1 {
+		t.Fatalf("replaced files %v", rep)
+	}
+	o := h.out.String()
+	if !strings.Contains(o, "moved aside to "+filepath.Base(rep[0])) ||
+		!strings.Contains(o, "kept for inspection; this machine will refuse to open it again") {
+		t.Fatalf("restore --force output:\n%s", o)
+	}
+	if strings.Contains(o, "(not deleted)") {
+		t.Errorf("output still implies the moved-aside vault is usable:\n%s", o)
 	}
 }

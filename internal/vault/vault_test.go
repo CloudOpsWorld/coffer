@@ -335,7 +335,8 @@ func TestHeaderTamperDetected(t *testing.T) {
 		if err == nil {
 			t.Fatalf("flip at %d opened successfully", i)
 		}
-		if !errors.Is(err, ErrWrongPassphrase) && !errors.Is(err, ErrFormat) {
+		// A flipped backend name resolves to no registered backend.
+		if !errors.Is(err, ErrWrongPassphrase) && !errors.Is(err, ErrFormat) && !errors.Is(err, hw.ErrUnknownBackend) {
 			t.Fatalf("flip at %d: unexpected error %v", i, err)
 		}
 	}

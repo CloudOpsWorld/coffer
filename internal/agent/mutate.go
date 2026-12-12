@@ -27,7 +27,10 @@ import (
 //  2. under s.mu: resolve the target item and build the exact change (for
 //     put, the final item), so the prompt names the STORED item and lists
 //     what changes; remember the item's id and version;
-//  3. presence confirmation with s.mu released (all text policy.Clean'ed);
+//  3. presence confirmation with s.mu released (the prompt goes through
+//     hw.SanitizePrompt with policy.Clean); passwd then also prepares the
+//     new passphrase (KDF, device backend call, which may prompt) here,
+//     still without s.mu, as `use` does for its prompt;
 //  4. under s.mu: re-check the lock epoch and the item's id+version (a
 //     concurrent change aborts with ErrConflict, nothing applied), then
 //     apply, Save and audit. Refusals are audited.
@@ -245,12 +248,18 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 		s.mu.Unlock()
 		return fail(err)
 	}
-	epoch := s.epoch
+	v, epoch := s.v, s.epoch
 	s.touchLocked()
 	s.mu.Unlock()
 
-	perr := s.Presence.Confirm(ctx, hw.Prompt{
-		Item: policy.Clean(ch.item), Requester: policy.Clean(displayExe(r)), Reason: policy.Clean(ch.reason)})
+	perr := s.Presence.Confirm(ctx, hw.SanitizePrompt(hw.Prompt{
+		Item: ch.item, Requester: displayExe(r), Reason: ch.reason}, policy.Clean))
+	var pc *vault.PassphraseChange
+	var pcErr error
+	if perr == nil && q.Op == "passwd" {
+		pc, pcErr = v.PreparePassphrase(q.Secret) // s.mu not held
+	}
+	defer pc.Discard() // after s.mu is released; a no-op once applied
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -277,6 +286,9 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 			return refuse("conflict", ErrConflict)
 		}
 	}
+	if pcErr != nil {
+		return fail(pcErr) // nothing changed
+	}
 	s.touchLocked()
 	switch q.Op {
 	case "put":
@@ -288,7 +300,7 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 	case "enroll-approve":
 		return s.opEnrollApprove(s.v, &r, q, ch)
 	}
-	return s.keyOp(s.v, &r, q)
+	return s.keyOp(s.v, &r, q, pc)
 }
 
 func (s *Server) opPut(v *vault.Vault, r *policy.Requester, q *Request, ch change) Response {
@@ -347,12 +359,15 @@ func (s *Server) opBackup(v *vault.Vault, r *policy.Requester, q *Request) Respo
 
 // keyOp runs passwd / rotate-recovery / rekey (confirmed, s.mu held).
 //
-// passwd calls ChangePassphrase, which asks the device backend for its
-// secret and runs the KDF with s.mu held (see report concerns).
-func (s *Server) keyOp(v *vault.Vault, r *policy.Requester, q *Request) Response {
+// passwd applies pc, prepared by mutate without s.mu (KDF and device
+// backend call); the lock epoch was re-checked since.
+func (s *Server) keyOp(v *vault.Vault, r *policy.Requester, q *Request, pc *vault.PassphraseChange) Response {
 	switch q.Op {
 	case "passwd":
-		if err := v.ChangePassphrase(q.Secret); err != nil {
+		if err := v.ApplyPassphrase(pc); err != nil {
+			if errors.Is(err, vault.ErrSlotChanged) {
+				return fail(ErrConflict)
+			}
 			return fail(err) // nothing changed
 		}
 		if err := v.Save(); err != nil {

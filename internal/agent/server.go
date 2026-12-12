@@ -74,8 +74,8 @@ type Server struct {
 	// unlockMu serialises unlock attempts (held across vault.Open).
 	unlockMu sync.Mutex
 	// mu serialises all vault and audit-log mutations. It is not held across
-	// presence prompts or unlock's vault.Open; it IS held across passwd's
-	// ChangePassphrase (backend secret + KDF).
+	// presence prompts, unlock's vault.Open, or passwd's PreparePassphrase
+	// (backend secret + KDF); those re-check epoch afterwards.
 	mu      sync.Mutex
 	v       *vault.Vault // nil while locked
 	vaultID []byte       // authenticated id of the unlocked vault
@@ -451,6 +451,14 @@ func (s *Server) use(ctx context.Context, nameOrID string, r policy.Requester, k
 		return vault.Item{}, nil, ErrLocked
 	}
 	s.touchLocked()
+	if errors.Is(aerr, policy.ErrRevoked) {
+		// The item was edited or deleted while the prompt was open: a
+		// conflict (retry), not a presence failure (M-new-1).
+		e := event(audit.KindDenied, &r)
+		e.Item, e.ItemID, e.Decision, e.Method, e.Key = it.Name, it.ID, "revoked", kind, keyFP
+		s.auditBestEffort(e)
+		return vault.Item{}, nil, ErrConflict
+	}
 	if aerr != nil {
 		e := event(audit.KindDenied, &r)
 		e.Item, e.ItemID, e.Decision, e.Method, e.Key = it.Name, it.ID, "denied", kind, keyFP
