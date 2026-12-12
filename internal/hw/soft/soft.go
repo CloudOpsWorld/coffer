@@ -3,6 +3,7 @@
 package soft
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -60,6 +61,7 @@ type FakeHardware struct {
 	mu     sync.Mutex
 	master []byte
 	live   map[string]bool
+	reqKey map[string]bool // handles enrolled with hw.PendingEnrollKeyID
 	calls  []string
 }
 
@@ -69,7 +71,7 @@ func NewFakeHardware() *FakeHardware {
 	if _, err := rand.Read(m); err != nil {
 		panic(err)
 	}
-	return &FakeHardware{master: m, live: map[string]bool{}}
+	return &FakeHardware{master: m, live: map[string]bool{}, reqKey: map[string]bool{}}
 }
 
 func (f *FakeHardware) Name() string          { return "fake-hardware" }
@@ -93,6 +95,9 @@ func (f *FakeHardware) Enroll(vaultID []byte) ([]byte, error) {
 		return nil, err
 	}
 	f.live[string(h)] = true
+	if bytes.Equal(vaultID, hw.PendingEnrollKeyID()) {
+		f.reqKey[string(h)] = true
+	}
 	return h, nil
 }
 
@@ -120,6 +125,21 @@ func (f *FakeHardware) Delete(handle []byte) error {
 	defer f.mu.Unlock()
 	f.rec("Delete")
 	delete(f.live, string(handle))
+	delete(f.reqKey, string(handle))
+	return nil
+}
+
+// DeleteRequestKey implements hw.RequestKeyDeleter: it deletes handle only
+// if Enroll made it for hw.PendingEnrollKeyID.
+func (f *FakeHardware) DeleteRequestKey(handle []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.rec("DeleteRequestKey")
+	if !f.reqKey[string(handle)] {
+		return hw.ErrNotRequestKey
+	}
+	delete(f.live, string(handle))
+	delete(f.reqKey, string(handle))
 	return nil
 }
 

@@ -6,6 +6,7 @@ package hw
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"time"
@@ -34,7 +35,31 @@ var (
 	// ErrAuthFail: an AuthBackend refused the authValue (TPM_RC_AUTH_FAIL),
 	// i.e. a wrong passphrase. The vault reports it as a wrong passphrase.
 	ErrAuthFail = errors.New("hw: device object authorization failed")
+	// ErrNotRequestKey: RequestKeyDeleter.DeleteRequestKey was given a
+	// handle that is not an enrollment-request key (a vault key, or a key
+	// the backend does not know); nothing was deleted.
+	ErrNotRequestKey = errors.New("hw: not an enrollment-request key; nothing was deleted")
 )
+
+// PendingEnrollKeyID is the vaultID passed to Backend.Enroll for the key
+// of a pending enrollment request (coffer enroll-request). It equals
+// transfer's pendingKeyID: SHA-256("coffer pending-enroll key v1")[:16].
+// A backend that implements RequestKeyDeleter keeps keys enrolled with it
+// apart from vault keys (for example under its own name prefix).
+func PendingEnrollKeyID() []byte {
+	h := sha256.Sum256([]byte("coffer pending-enroll key v1"))
+	return h[:16]
+}
+
+// RequestKeyDeleter is implemented by backends that tell enrollment-request
+// keys (enrolled with PendingEnrollKeyID) apart from vault keys. The
+// handle of a request key comes from the pending-enroll.key file, which a
+// same-user process could plant; DeleteRequestKey deletes only a request
+// key and refuses every other handle with ErrNotRequestKey, so a planted
+// handle can never delete a vault key (audit A-02 hardening).
+type RequestKeyDeleter interface {
+	DeleteRequestKey(handle []byte) error
+}
 
 // MaxHandleLen bounds a device-slot handle. Handles come from the
 // unauthenticated vault header: the vault refuses longer ones before any
