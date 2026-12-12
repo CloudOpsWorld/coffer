@@ -13,7 +13,9 @@ coffer contains no network transport (ruling R16). Every channel below is
 local: a Unix socket, a pipe to a child process, a device node, or a call
 into a system library.
 
-Related: [known limitations](known-limitations.md), and the setup pages for
+Related: [known limitations](known-limitations.md),
+[verification status](verification-status.md) (which of these paths have
+been tested on real systems), and the setup pages for
 [Linux](../setup/linux.md), [Windows](../setup/windows.md) and
 [macOS](../setup/macos.md).
 
@@ -23,12 +25,12 @@ The Linux binary is static (`CGO_ENABLED=0`) and loads no shared library.
 
 | Component | Used for | How coffer reaches it | If missing or unusable |
 |---|---|---|---|
-| Kernel TPM resource manager, `/dev/tpmrm0` | Device key (TPM sealed object, backend `tpm2-linux`); per-user NV rollback counter; presence-PIN object | Raw TPM 2.0 commands written to the device node, by coffer's own TPM client (`internal/tpm2`; parameter encryption with a salted session). Needs group `tss` or a udev rule ([Linux setup](../setup/linux.md)) | Passphrase-only device slot and soft counter, each shown as a `fallback:` line in `coffer status`; a permission error adds a hint to join group `tss` |
+| Kernel TPM resource manager, `/dev/tpmrm0` | Device key (TPM sealed object, backend `tpm2-linux`); per-user NV rollback counter; presence-PIN object | Raw TPM 2.0 commands written to the device node, by coffer's own TPM client (`internal/tpm2`; parameter encryption with a salted session). Needs group `tss` or a udev rule ([Linux setup](../setup/linux.md)) | Passphrase-only device slot and soft counter, each shown as a `fallback:` line in `coffer status`; a permission error adds a hint to join group `tss`. Any TPM that answers, virtual ones included, is reported as `hardware` ([§23](known-limitations.md#23-linux-hardware-means-any-tpm-including-a-virtual-one)) |
 | D-Bus system bus daemon, `/run/dbus/system_bus_socket` | Transport to fprintd and logind | coffer's own D-Bus client (`internal/dbus`), SASL EXTERNAL over that fixed Unix socket. `DBUS_SYSTEM_BUS_ADDRESS` is ignored, so the environment cannot redirect it | No fingerprint presence and no lock events |
 | systemd-logind (`org.freedesktop.login1`) | Which session coffer runs in (fingerprint prompts only for an active, local x11/wayland/tty session); `Session.Lock` and `Manager.PrepareForSleep(true)` signals, which re-lock the vault | D-Bus method calls and signal subscriptions; signals are accepted only from logind's unique bus name | No fingerprint presence (the session cannot be checked); no re-lock on screen lock or sleep (the idle timeout still applies); see [known limitations §20](known-limitations.md#20-gaps-in-re-lock-on-screen-lock-and-sleep) |
 | fprintd (`net.reactivated.Fprint`) | Presence: a fingerprint match confirms a use or change. It holds no key material ([§18](known-limitations.md#18-fprintd-and-the-pin-are-presence-only)) | D-Bus: `GetDefaultDevice`, `ListEnrolledFingers`, `Claim`, `VerifyStart`, `VerifyStatus` signal, `VerifyStop`, `Release`. A 60-second unanswered prompt is a denial | The presence chain goes on to the TPM PIN, then to the terminal prompt |
 | pinentry (`/usr/bin/pinentry`, `/usr/local/bin/pinentry`, `/run/current-system/sw/bin/pinentry`) | Asking for the presence PIN (`coffer device pin`, and confirmations when no fingerprint is used) | Executed as a child process, never through a shell, speaking the Assuan protocol (`SETDESC`, `SETPROMPT`, `GETPIN`, `SETTIMEOUT` 60 s) on stdin/stdout. Only these absolute paths are tried: `$PATH` is never searched, so a directory early in `PATH` cannot plant a fake dialog | PIN presence is unavailable ("install pinentry"); the chain falls back to the terminal prompt |
-| `wl-copy` / `wl-paste` (Wayland), `xclip` (X11) | `coffer copy` (clipboard, cleared after 30 s) | Executed by name | `coffer copy` is disabled with a message; `get` and `run` still work |
+| `wl-copy` / `wl-paste` (Wayland), `xclip` (X11) | `coffer copy` (clipboard, cleared after 30 s) | Executed by name, found through `$PATH`. Unlike pinentry, a same-user program planted early in `PATH` under that name would receive the secret (residual risk; the same user can read the clipboard anyway) | `coffer copy` is disabled with a message; `get` and `run` still work |
 
 ## Windows
 
@@ -61,4 +63,4 @@ uses the passphrase-only device slot and the soft counter.
 | `IOKit.framework` | Re-lock on sleep (`IORegisterForSystemPower`, `kIOMessageSystemWillSleep`) | Callback on a private dispatch queue | No re-lock on sleep |
 | `CoreGraphics.framework` | Screen-lock detection: `CGSessionCopyCurrentDictionary`, key `CGSSessionScreenIsLocked` (undocumented), polled every 2 s | Function call | No re-lock on screen lock |
 | `AppKit.framework`, `Foundation.framework` | `com.apple.screenIsLocked` and `NSWorkspaceWillSleepNotification` observers (main-thread run loop of `coffer agent`) | Notification centers | Covered by the IOKit and CoreGraphics paths above |
-| `pbcopy` / `pbpaste` | `coffer copy` | Executed by name | `coffer copy` is disabled with a message |
+| `pbcopy` / `pbpaste` | `coffer copy` | Executed by name, found through `$PATH` (same residual as on Linux) | `coffer copy` is disabled with a message |

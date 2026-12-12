@@ -21,7 +21,10 @@ today, and whether a later plan fixes it.
 The OS programs and libraries coffer relies on at run time are listed in
 [runtime-os-components.md](runtime-os-components.md). Per-OS setup:
 [Linux](../setup/linux.md), [Windows](../setup/windows.md),
-[macOS](../setup/macos.md).
+[macOS](../setup/macos.md). Which tests have actually run, and on what
+hardware, is in [verification-status.md](verification-status.md): several
+Plan 2 paths (swtpm, Windows Hello, macOS, real Linux desktop sessions)
+have not been run yet.
 
 This file was `plan1-known-limitations.md`. Sections keep their Plan 1
 numbers (code comments cite them); Plan 2 items start at §14.
@@ -33,7 +36,7 @@ numbers (code comments cite them); Plan 2 items start at §14.
 | 1 | Presence prompts need an open terminal | fixed in Plan 2 (Linux: only with a fingerprint or a PIN) |
 | 2 | Passphrase-only mode | fixed in Plan 2 where hardware is usable; still the fallback |
 | 3 | Device transfer file | partly fixed in Plan 2 (pending seed sealed by hardware) |
-| 4 | Rollback counter is a plain file | fixed in Plan 2 on Linux (TPM NV); still software on Windows (§15) and macOS (§16) |
+| 4 | Rollback counter is a plain file | fixed in Plan 2 on Linux when the TPM is accessible (TPM NV); still software on Windows (§15) and macOS (§16) |
 | 5 | Counter advance on every audit event | fixed in Plan 2 (R20); trade-off in §14 |
 | 6 | Limits of memory wiping in Go | still open |
 | 7 | Requester identity | still open |
@@ -52,6 +55,7 @@ numbers (code comments cite them); Plan 2 items start at §14.
 | 20 | Gaps in re-lock on screen lock and sleep | new in Plan 2 |
 | 21 | Linux NV counter: operational effects | new in Plan 2 |
 | 22 | Smaller gaps in messages and audit | new in Plan 2 |
+| 23 | Linux "hardware" means any TPM, including a virtual one | new in Plan 2 |
 
 ## 1. Presence prompts need an open terminal
 
@@ -101,11 +105,25 @@ copy of `vault.coffer` can guess the passphrase offline. Argon2id slows
 guessing but does not stop it.
 
 **Plan 2.** New vaults use the machine's hardware backend: `windows-hello`
-(Windows), `tpm2-linux` (Linux, TPM sealed object whose authorization is
-derived from the passphrase, so the TPM's dictionary-attack lockout limits
-guessing) or `macos-se` (macOS, signed builds only, §17). The device slot
-then needs both the hardware and the passphrase. Passphrase-only remains in
-use:
+(Windows), `tpm2-linux` (Linux) or `macos-se` (macOS, signed builds only,
+§17). The device slot then needs both the hardware and the passphrase, so a
+copy of `vault.coffer` alone can no longer be attacked offline. How the
+hardware takes part differs (see §6 for what reaches memory):
+- `windows-hello` and `macos-se`: a non-exportable key signs (Windows) or
+  computes an ECDH value (macOS) inside the device, behind a Windows Hello
+  or Touch ID / passcode gesture.
+- `tpm2-linux`: 32 random bytes sealed in a TPM data object whose
+  authorization is derived from the passphrase. A wrong passphrase is
+  refused by the TPM and counts toward its dictionary-attack (DA) lockout.
+  That limit holds only while the TPM's DA parameters are sane and its
+  lockout authorization is set: on many Linux machines lockoutAuth is empty
+  (for example after a TPM clear), and then any process with TPM access can
+  reset the DA counter (`TPM2_DictionaryAttackLockReset`) and keep guessing
+  at TPM speed (each guess still costs one Argon2id). The object is not
+  bound to PCRs: any OS or boot state on that machine with TPM access can
+  unseal it given the passphrase.
+
+Passphrase-only remains in use:
 - on machines without usable hardware, or when the user is not allowed to
   use it (Linux: not in group `tss`), with a `fallback:` line in `coffer
   status` and the reason in the `init` audit entry;
@@ -154,8 +172,11 @@ file after `enroll-complete`.
 
 ## 4. Rollback counter is a plain file
 
-**Status: fixed in Plan 2 on Linux** (TPM NV counter). On Windows (§15) and
-macOS (§16) the counter is protected by the OS but is still software.
+**Status: fixed in Plan 2 on Linux when the TPM is accessible** (TPM NV
+counter; without TPM access, for example not in group `tss`, the soft file
+below is still used). On Windows (§15) and macOS (§16) the counter is
+protected by the OS but is still software. A virtual TPM's counter can be
+rolled back with the VM (§23).
 
 **Limit (Plan 1, and the soft fallback today).** The soft rollback counter
 is a plain file in the data directory: `counter.json` (one counter per
@@ -251,10 +272,20 @@ Go still cannot guarantee that no copy survives:
 logs, errors or JSON encoder buffers; the wire encoding splices them in by
 hand.
 
-**Plan 2.** The hardware key itself never leaves the TPM, Secure Enclave or
-Windows Hello, but the secret derived from it (`hw_secret`) passes through
-process memory while a slot is opened, under the same rules. The Go
-runtime limits remain.
+**Plan 2.** What reaches process memory depends on the backend:
+- `windows-hello`, `macos-se`: the private key is non-exportable and never
+  leaves Windows Hello or the Secure Enclave. Its output (a signature or an
+  ECDH value), and the `hw_secret` derived from it, pass through the
+  agent's memory while a slot is opened.
+- `tpm2-linux`: the device secret itself, 32 bytes, is **unsealed into the
+  agent's memory** at every unlock (protected on the way by TPM parameter
+  encryption, then wiped after use under the rules above). The TPM protects
+  it at rest and gates its release by the passphrase-derived authorization
+  and the DA lockout (§2); it does not keep it inside the TPM. A memory dump
+  of the agent at the right moment reveals it, as it would reveal the vault
+  keys themselves.
+
+The Go runtime limits remain.
 
 ## 7. Requester identity: PID reuse and borrowed sockets
 
@@ -525,8 +556,9 @@ service, which coffer trusts.
   (`presence-pin.tpm2` in the data directory) is a TPM sealed object in a
   user-writable file. `coffer device pin` requires the current vault
   passphrase and a presence confirmation, but a same-user process can
-  replace the file with one for a PIN it knows. The TPM limits guessing
-  of a PIN (dictionary-attack lockout); it does not prove whose PIN it is.
+  replace the file with one for a PIN it knows. The TPM's
+  dictionary-attack lockout limits guessing of a PIN (subject to the same
+  lockoutAuth caveat as §2); it does not prove whose PIN it is.
 - A cancelled confirmation can leave its pinentry dialog on screen until
   it times out (60 seconds); its answer is then discarded.
 
@@ -536,6 +568,8 @@ decision is audited, and same-user malware is outside the threat model's
 boundary anyway (§7).
 
 ## 19. Windows Hello strength is inferred
+
+(For the Linux counterpart, see §23.)
 
 **Status: new in Plan 2** (ruling T8).
 
@@ -625,3 +659,24 @@ occurred.
   vault count toward the TPM's dictionary-attack lockout, which other TPM
   users on the machine share. After the lockout coffer says how long to
   wait; nothing can be retried before that.
+
+## 23. Linux "hardware" means any TPM, including a virtual one
+
+**Status: new in Plan 2.**
+
+**Limit.** On Linux, coffer reports the `tpm2-linux` device key and the
+`tpm-nv` counter as `hardware` whenever a TPM 2.0 answers at
+`/dev/tpmrm0`. It does not tell a discrete TPM from a firmware TPM, a
+hypervisor's virtual TPM or swtpm running for a VM, and it requests no
+attestation. A virtual TPM's state lives in files of the host: whoever
+controls the host or the VM's snapshots can copy it, and restoring a
+snapshot rolls back the NV counter together with the vault file, so the
+rollback protection (§4) is only as strong as the control of the VM's
+snapshots. The device key also depends on the TPM's own DA and lockout
+configuration (§2). Detecting a virtual TPM is not attempted.
+
+**Mitigation.** Treat `hardware` on a virtual machine as "software
+controlled by the hypervisor administrator". The manufacturer is visible
+with `tpm2_getcap properties-fixed` (TPM_PT_MANUFACTURER). Attestation of
+the TPM is a possible later addition; the Windows counterpart (an inferred
+`hardware` label) is §19.

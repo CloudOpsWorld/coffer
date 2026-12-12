@@ -4,7 +4,8 @@
 It was written on a machine without the macOS SDK. Until
 `scripts/mac-test.sh` has passed on a Mac, treat everything on this page as
 the design, not as verified behaviour
-([known limitations §16](../security/known-limitations.md#16-macos-keychain-counter-macos-code-untested)).
+([known limitations §16](../security/known-limitations.md#16-macos-keychain-counter-macos-code-untested),
+[verification status](../security/verification-status.md)).
 
 When it works, coffer on macOS uses:
 

@@ -12,7 +12,9 @@ Windows it uses:
 
 The components and their failure modes are listed in
 [runtime OS components](../security/runtime-os-components.md); the limits
-in [known limitations](../security/known-limitations.md).
+in [known limitations](../security/known-limitations.md). The Windows Hello
+real-hardware tests and the manual lock checks below are **still pending**
+([verification status](../security/verification-status.md)).
 
 ## 1. Windows Hello is required for hardware protection
 
@@ -116,8 +118,14 @@ the idle timeout still applies.
 ## Checking a machine by hand
 
 For maintainers, with the user at the keyboard. Use a release build and a
-throwaway data directory; the agent pipe name is derived from
-`COFFER_HOME`, so this does not touch a real vault or agent.
+throwaway data directory. The agent pipe name is derived from
+`COFFER_HOME`, so this does not touch a real vault or agent. Two things are
+shared with a real setup: the per-user Windows Hello presence key
+`coffer-presence` is used (and created if missing), and the SSH agent pipe
+`\\.\pipe\openssh-ssh-agent` is global, so `unlock` auto-starts an agent
+that takes it if it is free; start the agent yourself with
+`& $c agent --no-ssh` in another window if that matters (the check then
+does not exercise the detached auto-start).
 
 ```powershell
 go build -o $env:TEMP\coffer-rh\coffer.exe .\cmd\coffer

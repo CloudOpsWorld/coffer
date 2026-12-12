@@ -1,0 +1,58 @@
+# coffer: verification status (Plan 2)
+
+For auditors. This page says which tests have **actually run**, against
+what, and with what result. A path whose tests have only been written is
+marked as such. It is updated when a pending run is done; the limits that
+apply even when everything passes are in
+[known limitations](known-limitations.md).
+
+Last updated: 2026-12-12 (end of Plan 2 Task 12).
+
+## What the columns mean
+
+- **Unit (fake)**: `go test ./...` on Windows, against in-process fakes (a
+  fake TPM, a fake D-Bus peer, a fake NCrypt table, in-memory stores). It
+  runs on every change and needs no hardware.
+- **Linux (WSL)**: the same code cross-compiled for Linux and run in WSL
+  (Ubuntu), including tests against the real D-Bus daemon and logind of
+  WSL. WSL has no TPM, no fingerprint reader and no desktop.
+- **swtpm**: tests against the swtpm software TPM (build tag `swtpm`;
+  `make swtpm-test` / `.\make.ps1 swtpm-test`).
+- **Real hardware**: tests on a real chip or OS prompt (build tag `realhw`
+  plus `COFFER_REAL_HW=1`), run only with the user present. Never with
+  wrong authorizations (no dictionary-attack tests on a real TPM).
+
+## Status
+
+| Component / path | Unit (fake) | Linux (WSL) | swtpm | Real hardware / real session |
+|---|---|---|---|---|
+| TPM 2.0 client (`internal/tpm2`): marshalling, sessions, seal/unseal, NV | PASS | PASS (unit tests) | **PENDING** (swtpm not installed; tests compile and skip) | Windows PC, Intel TPM via TBS: `TestRealGetCapability`, `TestRealSaltedSessionUnseal`, `TestRealPolicyAuthValueSession` **PASS**, TPM lockout counter 0 before and after |
+| Linux TPM device key (`tpm2-linux`, sealed object) | PASS (fake TPM) | PASS (unit tests) | **PENDING** | Same Windows PC, Intel TPM via TBS: `TestRealDeviceEnrollSecret` **PASS** (correct auth only, noDA object, lockout counter 0). **Not run on a Linux machine's TPM** |
+| Linux TPM NV counter (per-user index, owner tag) | PASS (fake multi-index TPM) | PASS (unit tests) | **PENDING** | **NOT RUN** (Windows TBS blocks NV define; no Linux TPM run) |
+| TPM dictionary-attack lockout handling, presence PIN | PASS (fake) | PASS (unit tests) | **PENDING** | never on real hardware (by rule) |
+| End to end on a TPM (`e2e/e2e_swtpm_test.go`: init … restore, rollback refusal, lockout) | — | compiles and skips | **PENDING** | — |
+| D-Bus client (`internal/dbus`) | PASS | PASS, incl. real dbus-daemon (name listing, properties, signals) | — | — |
+| logind session and lock/sleep events | PASS (fake bus) | PASS against WSL's logind (own session resolved, lock-event subscription) | — | **NOT RUN** on a desktop session (screen lock never exercised) |
+| fprintd presence | PASS (fake bus: match, no-match, spoofed signals, timeouts) | only "fprintd not installed → unavailable" | — | **NOT RUN** (no fingerprint reader) |
+| pinentry | PASS (fake pinentry program) | PASS (fake pinentry) | — | **NOT RUN** (`TestRealPinentry` needs a desktop session) |
+| Linux selection, auto-start rules | PASS | PASS (no TPM, no fprintd: no detached agent, exit 5 with guidance) | — | — |
+| Windows Hello device key and presence (`windows-hello`) | PASS (fake NCrypt) | — | — | **PENDING** (`TestRealHelloEnrollSecretDelete`, `TestRealHelloPresence`: `.\make.ps1 realhw-test` with the user present). The probe of Plan 2 Task 1 created a Hello key and saw a prompt; signing determinism is by construction (PKCS#1 v1.5), not yet measured |
+| Windows DPAPI counter | PASS (real DPAPI; no prompt, so it runs in `go test`) | — | — | covered by the unit run (real DPAPI) |
+| Windows lock/sleep events | PASS (synthetic messages to a real hidden window) | — | — | **PENDING** (manual Win+L / sleep check, [Windows setup](../setup/windows.md#checking-a-machine-by-hand)) |
+| Detached agent raising Windows Hello | — | — | — | **PENDING** (manual check) |
+| macOS backend (Secure Enclave, LocalAuthentication, Keychain, events) | **NOT COMPILED** (no macOS SDK here; pure-Go parts type-checked with stubs) | — | — | **PENDING** (`scripts/mac-test.sh` on a Mac, [macOS setup](../setup/macos.md)) |
+| Core (vault, audit, backup, transfer, agent, CLI), soft backends | PASS | PASS | — | e2e suite PASS on Windows and in WSL (testhooks build, soft and fake hardware) |
+| Race detector | — | — | — | **NOT RUN** (no cgo toolchain; Plan 3 CI) |
+
+## Pending runs, in order
+
+1. Install swtpm in WSL (`wsl -d Ubuntu -- sudo apt-get install -y swtpm
+   swtpm-tools tpm2-tools`), then `.\make.ps1 swtpm-test`: the TPM client,
+   device key, NV counter, PIN and lockout tests, and the TPM end-to-end
+   test.
+2. With the user at the PC: `.\make.ps1 realhw-test` (Windows Hello), then
+   the manual checks in [Windows setup](../setup/windows.md#checking-a-machine-by-hand).
+3. On a Mac: `scripts/mac-test.sh`.
+4. On a Linux desktop with a TPM (and ideally a fingerprint reader): the
+   steps in [Linux setup](../setup/linux.md), and
+   `COFFER_REAL_HW=1 go test -tags realhw -run TestRealPinentry ./internal/hw/linuxhw/`.

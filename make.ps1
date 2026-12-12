@@ -10,9 +10,14 @@
   .\make.ps1 swtpm-test   # Linux TPM tests on swtpm in WSL (cross-compiled; WSL needs no Go)
 .EXAMPLE
   .\make.ps1 realhw-test  # REAL Windows Hello and TPM tests on this PC: raises Windows Hello
-                          # prompts, needs the user at the keyboard (rulings R21; never in CI)
+                          # prompts, needs the user at the keyboard (rulings R21; never in CI).
+                          # It prints the prompt plan and waits for Enter before the first
+                          # Windows Hello step; -Yes skips that pause.
 #>
-param([ValidateSet('test', 'vet', 'e2e', 'cross', 'build', 'clean', 'swtpm-test', 'realhw-test')][string]$Target = 'test')
+param(
+    [ValidateSet('test', 'vet', 'e2e', 'cross', 'build', 'clean', 'swtpm-test', 'realhw-test')][string]$Target = 'test',
+    [switch]$Yes
+)
 
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
@@ -89,20 +94,30 @@ function Invoke-RealHWTest {
         @{ Pkg = './internal/tpm2'; Run = '^TestRealGetCapability$'
             Say = 'TPM (TBS): read-only GetCapability. No prompt.' },
         @{ Pkg = './internal/tpm2'; Run = '^(TestRealSaltedSessionUnseal|TestRealPolicyAuthValueSession)$'
-            Say = 'TPM (TBS): salted session + PolicyAuthValue on transient noDA objects, flushed after. No prompt. LOCKOUT_COUNTER must not change.' },
+            Say = 'TPM (TBS): salted session + PolicyAuthValue on transient noDA objects, flushed after. No prompt. The test fails if LOCKOUT_COUNTER changes.' },
         @{ Pkg = './internal/hw/tpmhw'; Run = '^TestRealDeviceEnrollSecret$'
-            Say = 'TPM (TBS): sealed device secret, noDA object, correct auth only. No prompt.' },
-        @{ Pkg = './internal/hw/winhw'; Run = '^TestRealHelloEnrollSecretDelete$'
+            Say = 'TPM (TBS): sealed device secret, noDA object, correct auth only. No prompt. The test fails if LOCKOUT_COUNTER changes.' },
+        @{ Pkg = './internal/hw/winhw'; Run = '^TestRealHelloEnrollSecretDelete$'; Hello = $true
             Say = 'WINDOWS HELLO: 3 prompts. APPROVE all three: (1) create the Windows Hello key for this vault, (2) and (3) unlock test vault. The test key is deleted afterwards.' },
-        @{ Pkg = './internal/hw/winhw'; Run = '^TestRealHelloPresence$'
+        @{ Pkg = './internal/hw/winhw'; Run = '^TestRealHelloPresence$'; Hello = $true
             Say = 'WINDOWS HELLO: 4 prompts. (1) APPROVE the key creation, (2) APPROVE "presence test 1", (3) CANCEL "presence test 2", (4) APPROVE "presence test 3".' }
     )
     $saved = [Environment]::GetEnvironmentVariable('COFFER_REAL_HW', 'Process')
     try {
         $env:COFFER_REAL_HW = '1'
         $i = 0
+        $asked = $false
         foreach ($s in $steps) {
             $i++
+            if ($s.Hello -and -not $asked) {
+                $asked = $true
+                Write-Host ''
+                Write-Host '=== The next steps raise WINDOWS HELLO prompts. Plan:' -ForegroundColor Yellow
+                foreach ($h in ($steps | Where-Object { $_.Hello })) { Write-Host "    - $($h.Say)" -ForegroundColor Yellow }
+                if (-not $Yes) {
+                    [void](Read-Host 'Be at the PC to answer them, then press Enter to start (Ctrl-C to stop)')
+                }
+            }
             Write-Host ''
             Write-Host "=== realhw step $i/$($steps.Count): $($s.Pkg) $($s.Run)" -ForegroundColor Yellow
             Write-Host "    $($s.Say)" -ForegroundColor Yellow

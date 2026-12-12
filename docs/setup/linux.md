@@ -2,8 +2,12 @@
 
 coffer runs unprivileged. On Linux it uses, when they are available:
 
-- the **TPM 2.0** (`/dev/tpmrm0`): it seals the vault's device key and holds
-  your rollback counter (one NV counter index per user);
+- the **TPM 2.0** (`/dev/tpmrm0`): it seals the vault's device secret and
+  holds your rollback counter (one NV counter index per user). At each
+  unlock the TPM releases (unseals) the secret into the agent's memory if
+  the passphrase-derived authorization is right; it protects the secret at
+  rest, it does not keep it inside the chip
+  ([known limitations §6](../security/known-limitations.md#6-limits-of-memory-wiping-in-go));
 - **fprintd**: a fingerprint confirms each use or change of a secret;
 - a **presence PIN**, checked by the TPM and asked through **pinentry**,
   when there is no fingerprint reader;
@@ -15,7 +19,11 @@ terminal of `coffer agent`. `coffer status` shows what is in use (`device:`,
 `presence:`, `counter:`) and one `fallback:` line per missing piece. The
 components and their failure modes are listed in
 [runtime OS components](../security/runtime-os-components.md); the limits
-in [known limitations](../security/known-limitations.md).
+in [known limitations](../security/known-limitations.md). **Not everything
+here has been run yet**: the TPM paths have been tested only against fakes
+and (partly) a Windows PC's TPM, the swtpm tests are pending, and
+fingerprint, pinentry and screen-lock have not run on a real Linux desktop
+([verification status](../security/verification-status.md)).
 
 All the steps below that need `sudo` are one-time machine setup. Nothing
 in coffer itself runs as root.
@@ -65,7 +73,17 @@ Give TPM access only to people who log in to the machine.
 
 Wrong passphrases count toward the TPM's dictionary-attack lockout, which
 is shared by everything on the machine that uses the TPM. After too many,
-coffer says how long to wait.
+coffer says how long to wait. This limit is only as good as the TPM's
+lockout authorization: if it is empty (common on Linux, for example after
+a TPM clear), anyone with TPM access can reset the lockout counter. Setting
+one (`tpm2_changeauth -c lockout`, and keeping it safe) makes the limit
+hold. The sealed secret is not bound to PCRs, so another OS booted on the
+same machine can unseal it given the passphrase.
+
+`coffer status` says `hardware` for any TPM that answers, including a
+virtual machine's TPM, whose state (and rollback counter) can be rolled
+back with VM snapshots
+([known limitations §23](../security/known-limitations.md#23-linux-hardware-means-any-tpm-including-a-virtual-one)).
 
 ## 2. pinentry
 
@@ -181,7 +199,9 @@ entry with `method="screen-lock"`.
 
 ## For developers: tests on a software TPM
 
-The TPM code is tested against swtpm, never against your real TPM:
+The TPM tests are written to run against swtpm, never against your real
+TPM. As of this release they have not yet been run on swtpm
+([verification status](../security/verification-status.md)):
 
 ```sh
 sudo apt-get install -y swtpm swtpm-tools tpm2-tools
@@ -192,3 +212,10 @@ make swtpm-test          # Linux with Go installed
 The dictionary-attack and lockout tests run only on swtpm: never test wrong
 PINs or passphrases on a real TPM, whose lockout would also lock other
 users of the chip.
+
+The only Linux real-hardware test asks for a PIN through your real
+pinentry (type `1234` when asked), in a desktop session:
+
+```sh
+COFFER_REAL_HW=1 go test -tags realhw -count=1 -v -run TestRealPinentry ./internal/hw/linuxhw/
+```
