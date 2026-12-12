@@ -3,6 +3,7 @@
 package ipc
 
 import (
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -53,9 +54,11 @@ func TestStaleSocketReplaced(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Simulate a crashed agent: close the fd but leave the file behind.
-	l.(*net.UnixListener).SetUnlinkOnClose(false)
-	l.Close()
+	// Simulate a crashed agent: close the fd and release the lock but
+	// leave the socket file behind.
+	ul := l.(*unixListener)
+	ul.UnixListener.Close()
+	ul.lock.Close()
 	if _, err := os.Lstat(name); err != nil {
 		t.Fatalf("stale socket not left behind: %v", err)
 	}
@@ -64,4 +67,36 @@ func TestStaleSocketReplaced(t *testing.T) {
 		t.Fatalf("Listen over stale socket: %v", err)
 	}
 	l2.Close()
+}
+
+// B-13: while an agent holds the endpoint, a second Listen gets ErrInUse
+// even if the first does not answer (its lock is held), never replacing
+// the live socket; a closed listener removes only its own socket file.
+func TestListenLockedByLiveListener(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "s", "a.sock")
+	l, err := Listen(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Listen(name); !errors.Is(err, ErrInUse) {
+		t.Fatalf("second Listen: %v, want ErrInUse", err)
+	}
+	// Replace the file under the first listener (as a racing agent could
+	// have): closing the first must not delete the new one.
+	os.Remove(name)
+	other, err := net.Listen("unix", name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.(*net.UnixListener).SetUnlinkOnClose(false)
+	defer other.Close()
+	l.Close()
+	if _, err := os.Lstat(name); err != nil {
+		t.Fatalf("closing the first listener removed another socket: %v", err)
+	}
+	// The lock is released: a new Listen may take over (the other socket
+	// answers, so it is in use).
+	if _, err := Listen(name); !errors.Is(err, ErrInUse) {
+		t.Fatalf("Listen over a live socket: %v", err)
+	}
 }

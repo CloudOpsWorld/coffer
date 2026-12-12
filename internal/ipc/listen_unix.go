@@ -8,15 +8,27 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 )
 
+// errLocked: another process holds the endpoint's lock file.
+var errLocked = errors.New("ipc: endpoint lock held")
+
 // Listen listens on the Unix socket at path name. Its directory is created
 // 0700 if missing; an existing directory must be a real directory owned by
-// the current user and is tightened to 0700. A live socket at name yields
-// ErrInUse; a stale one (nobody accepting) is replaced. The socket file is
-// chmod 0600 (the 0700 directory is the actual barrier).
+// the current user and is tightened to 0700. The socket file is chmod 0600
+// (the 0700 directory is the actual barrier).
+//
+// Replacing a stale socket is serialised (B-13): Listen first takes an
+// exclusive flock on name+".lock", held until the listener is closed, so
+// of two agents starting at once only one can test and replace the
+// socket, and a live agent (busy or not) always yields ErrInUse. A
+// socket left behind without a lock holder is stale and replaced (after
+// a liveness dial, for an agent of an older version that held no lock).
+// Close unlinks the socket only if it is still the one this listener
+// created (same inode).
 func Listen(name string) (net.Listener, error) {
 	dir := filepath.Dir(name)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -37,6 +49,23 @@ func Listen(name string) (net.Listener, error) {
 			return nil, fmt.Errorf("ipc: socket dir: %w", err)
 		}
 	}
+	lf, err := os.OpenFile(name+".lock", os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("ipc: lock file: %w", err)
+	}
+	if err := tryLock(int(lf.Fd())); err != nil {
+		lf.Close()
+		if errors.Is(err, errLocked) {
+			return nil, fmt.Errorf("%w: %s", ErrInUse, name)
+		}
+		return nil, fmt.Errorf("ipc: lock file: %w", err)
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			lf.Close() // releases the lock
+		}
+	}()
 	if si, err := os.Lstat(name); err == nil {
 		if c, err := net.DialTimeout("unix", name, time.Second); err == nil {
 			c.Close()
@@ -53,11 +82,41 @@ func Listen(name string) (net.Listener, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ipc: listen: %w", err)
 	}
+	ul := l.(*net.UnixListener)
+	ul.SetUnlinkOnClose(false)
 	if err := os.Chmod(name, 0o600); err != nil {
 		l.Close()
+		os.Remove(name)
 		return nil, fmt.Errorf("ipc: chmod socket: %w", err)
 	}
-	return l, nil
+	mine, err := os.Lstat(name)
+	if err != nil {
+		l.Close()
+		return nil, fmt.Errorf("ipc: socket: %w", err)
+	}
+	ok = true
+	return &unixListener{UnixListener: ul, name: name, mine: mine, lock: lf}, nil
+}
+
+// unixListener holds the endpoint lock for its lifetime and unlinks only
+// its own socket file.
+type unixListener struct {
+	*net.UnixListener
+	name string
+	mine os.FileInfo
+	lock *os.File
+	once sync.Once
+}
+
+func (l *unixListener) Close() error {
+	err := l.UnixListener.Close()
+	l.once.Do(func() {
+		if cur, e := os.Lstat(l.name); e == nil && os.SameFile(cur, l.mine) {
+			os.Remove(l.name)
+		}
+		l.lock.Close()
+	})
+	return err
 }
 
 // Dial connects to the Unix socket at path name.
