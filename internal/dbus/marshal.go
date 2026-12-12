@@ -100,6 +100,8 @@ type Message struct {
 	Serial uint32
 	Fields []HeaderField
 	Body   []any
+
+	recvSeq uint64 // receive order on a Conn (see Signal.Seq)
 }
 
 // ErrInvalid wraps every wire-format violation.
@@ -354,9 +356,20 @@ func (m *Message) Marshal() ([]byte, error) {
 // validated (types, alignment padding, UTF-8, names, required fields).
 // Messages of an unknown type are returned as read; callers ignore them.
 func ReadMessage(r io.Reader) (*Message, error) {
+	buf, order, hdrLen, err := readFrame(r)
+	if err != nil {
+		return nil, err
+	}
+	return decodeMessage(buf, order, hdrLen)
+}
+
+// readFrame reads one length-delimited message without decoding its
+// contents. Its errors (I/O, byte order, version, lengths) leave the
+// stream out of sync; a frame that later fails to decode does not.
+func readFrame(r io.Reader) ([]byte, binary.ByteOrder, int, error) {
 	var fixed [16]byte
 	if _, err := io.ReadFull(r, fixed[:]); err != nil {
-		return nil, err
+		return nil, nil, 0, err
 	}
 	var order binary.ByteOrder
 	switch fixed[0] {
@@ -365,23 +378,23 @@ func ReadMessage(r io.Reader) (*Message, error) {
 	case bigEndian:
 		order = binary.BigEndian
 	default:
-		return nil, invalid("byte order %#x", fixed[0])
+		return nil, nil, 0, invalid("byte order %#x", fixed[0])
 	}
 	if fixed[3] != protocolVersion {
-		return nil, invalid("protocol version %d", fixed[3])
+		return nil, nil, 0, invalid("protocol version %d", fixed[3])
 	}
 	bodyLen := order.Uint32(fixed[4:])
 	fieldsLen := order.Uint32(fixed[12:])
 	if fieldsLen > MaxArrayLen {
-		return nil, invalid("header fields length %d", fieldsLen)
+		return nil, nil, 0, invalid("header fields length %d", fieldsLen)
 	}
 	if bodyLen > MaxMessageLen {
-		return nil, invalid("body length %d", bodyLen)
+		return nil, nil, 0, invalid("body length %d", bodyLen)
 	}
 	hdrLen := (16 + uint64(fieldsLen) + 7) &^ 7
 	total := hdrLen + uint64(bodyLen)
 	if total > MaxMessageLen {
-		return nil, invalid("message length %d exceeds %d", total, MaxMessageLen)
+		return nil, nil, 0, invalid("message length %d exceeds %d", total, MaxMessageLen)
 	}
 	buf := make([]byte, total)
 	copy(buf, fixed[:])
@@ -389,9 +402,9 @@ func ReadMessage(r io.Reader) (*Message, error) {
 		if err == io.EOF {
 			err = io.ErrUnexpectedEOF
 		}
-		return nil, err
+		return nil, nil, 0, err
 	}
-	return decodeMessage(buf, order, int(hdrLen))
+	return buf, order, int(hdrLen), nil
 }
 
 // Unmarshal decodes one complete message (exactly len(b) bytes).

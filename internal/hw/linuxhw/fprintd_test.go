@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"reflect"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -21,10 +22,11 @@ import (
 // In-process fake system bus over a socketpair: logind (":1.3") and
 // fprintd (":1.4") are simulated by one handler.
 const (
-	fakeLogind  = ":1.3"
-	fakeFprintd = ":1.4"
-	fakeSession = dbus.ObjectPath("/org/freedesktop/login1/session/_31")
-	fakeDevice  = dbus.ObjectPath("/net/reactivated/Fprint/Device/0")
+	fakeLogind     = ":1.3"
+	fakeFprintd    = ":1.4"
+	fakeSession    = dbus.ObjectPath("/org/freedesktop/login1/session/_31")
+	fakeDevice     = dbus.ObjectPath("/net/reactivated/Fprint/Device/0")
+	managerSession = dbus.ObjectPath("/org/freedesktop/login1/session/c2")
 )
 
 type fakeSystem struct {
@@ -37,6 +39,8 @@ type fakeSystem struct {
 	noDevice  bool
 	noPrints  bool
 	verify    func(b *dbustest.Bus) // run after VerifyStart's reply
+	before    func(b *dbustest.Bus) // run before VerifyStart's reply
+	manager   bool                  // GetSessionByPID returns a class=manager session
 	verifyErr string
 }
 
@@ -48,12 +52,23 @@ func (f *fakeSystem) handle(m *dbus.Message) ([]any, *dbus.Error) {
 		if !f.byPID {
 			return nil, &dbus.Error{Name: "org.freedesktop.login1.NoSessionForPID", Body: []any{"no session"}}
 		}
+		if f.manager {
+			return []any{managerSession}, nil
+		}
 		return []any{fakeSession}, nil
 	case "org.freedesktop.login1.Manager.GetUser":
 		return []any{dbus.ObjectPath("/org/freedesktop/login1/user/_1000")}, nil
 	case "org.freedesktop.DBus.Properties.Get":
 		if m.Path() == "/org/freedesktop/login1/user/_1000" && reflect.DeepEqual(m.Body, []any{"org.freedesktop.login1.User", "Display"}) {
 			return []any{dbus.Variant{Sig: "(so)", Value: []any{"1", fakeSession}}}, nil
+		}
+		if reflect.DeepEqual(m.Body, []any{"org.freedesktop.login1.Session", "Class"}) {
+			switch m.Path() {
+			case fakeSession:
+				return []any{dbus.Variant{Sig: "s", Value: "user"}}, nil
+			case managerSession:
+				return []any{dbus.Variant{Sig: "s", Value: "manager"}}, nil
+			}
 		}
 	case "org.freedesktop.DBus.Properties.GetAll":
 		if m.Path() == fakeSession {
@@ -75,6 +90,9 @@ func (f *fakeSystem) handle(m *dbus.Message) ([]any, *dbus.Error) {
 	case "net.reactivated.Fprint.Device.VerifyStart":
 		if f.noPrints {
 			return nil, &dbus.Error{Name: "net.reactivated.Fprint.Error.NoEnrolledPrints", Body: []any{"none"}}
+		}
+		if f.before != nil {
+			f.before(f.bus)
 		}
 		if f.verify != nil {
 			v, b := f.verify, f.bus
@@ -149,6 +167,7 @@ func TestFprintdMatch(t *testing.T) {
 	}
 	want := []string{
 		"org.freedesktop.login1.Manager.GetSessionByPID",
+		"org.freedesktop.DBus.Properties.Get", // Session.Class
 		"org.freedesktop.DBus.Properties.GetAll",
 		"net.reactivated.Fprint.Manager.GetDefaultDevice",
 		"net.reactivated.Fprint.Device.Claim",
@@ -254,7 +273,7 @@ func TestLockEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m := f.bus.Matches(); len(m) != 2 {
+	if m := f.bus.Matches(); len(m) != 3 { // NameOwnerChanged, PrepareForSleep, Lock
 		t.Fatalf("matches %q", m)
 	}
 	b := f.bus
@@ -296,4 +315,93 @@ func next(t *testing.T, ev <-chan string) string {
 		t.Fatal("no event")
 	}
 	return ""
+}
+
+// Security review: a VerifyStatus already on its way before our
+// VerifyStart was answered (e.g. the end of another client's verification
+// on the same reader) is not our result.
+func TestFprintdStaleMatchIgnored(t *testing.T) {
+	f := local()
+	f.before = status("verify-match", true)    // sent before VerifyStart's reply
+	f.verify = status("verify-no-match", true) // after it
+	if err := confirm(t, f); !errors.Is(err, hw.ErrDenied) {
+		t.Fatalf("stale match accepted: %v", err)
+	}
+}
+
+// A process in the user manager's session (class "manager", e.g. a
+// systemd user service on some systemd versions) uses the user's display
+// session instead.
+func TestFprintdManagerSessionFallsBackToDisplay(t *testing.T) {
+	f := local()
+	f.manager = true
+	f.verify = status("verify-match", true)
+	if err := confirm(t, f); err != nil {
+		t.Fatal(err)
+	}
+	sys := newFakeSystem(t, f)
+	p, err := ownSession(context.Background(), sys, fakeLogind)
+	if err != nil || p != fakeSession {
+		t.Fatal(p, err)
+	}
+}
+
+// Look-alike Lock signals from other peers (unicast signals bypass the
+// bus's match rules) cannot crowd out the real one.
+func TestLockEventsSpoofFlood(t *testing.T) {
+	f := local()
+	sys := newFakeSystem(t, f)
+	ev, err := LockEvents(sys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 300; i++ {
+		f.bus.Emit(":1.66", fakeSession, "org.freedesktop.login1.Session", "Lock")
+	}
+	f.bus.Emit(fakeLogind, fakeSession, "org.freedesktop.login1.Session", "Lock")
+	if got := next(t, ev); got != EventScreenLock {
+		t.Fatal(got)
+	}
+}
+
+// After logind restarts (new unique owner), events from the new owner are
+// accepted and the old owner's are not.
+func TestLockEventsLogindRestart(t *testing.T) {
+	f := local()
+	sys := newFakeSystem(t, f)
+	ev, err := LockEvents(sys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.bus.SetOwner("org.freedesktop.login1", ":1.77")
+	f.bus.Emit(dbus.BusName, dbus.BusPath, dbus.BusInterface, "NameOwnerChanged", "org.freedesktop.login1", fakeLogind, ":1.77")
+	waitMatch(t, f.bus, "sender=':1.77'")
+	f.bus.Emit(fakeLogind, fakeSession, "org.freedesktop.login1.Session", "Lock")
+	f.bus.Emit(":1.77", "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "PrepareForSleep", true)
+	if got := next(t, ev); got != EventSleep {
+		t.Fatal(got)
+	}
+	select {
+	case e := <-ev:
+		t.Fatalf("event from the old owner: %q", e)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func waitMatch(t *testing.T, b *dbustest.Bus, sub string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		n := 0
+		for _, m := range b.Matches() {
+			if strings.Contains(m, sub) {
+				n++
+			}
+		}
+		if n >= 2 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("no match rules with %q: %q", sub, b.Matches())
 }

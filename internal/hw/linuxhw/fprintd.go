@@ -45,7 +45,9 @@ type fprintdPresence struct {
 // hw.ErrDenied; no device, no enrolled finger, a busy or disconnected
 // reader are hw.ErrUnavailable. VerifyStatus is accepted only from the
 // unique name that owns net.reactivated.Fprint and only for the claimed
-// device: any bus peer can emit a look-alike "verify-match" signal.
+// device: any bus peer can emit a look-alike "verify-match" signal. It
+// must also have been received after the reply to our VerifyStart, so a
+// stale result already in flight is never taken for ours.
 //
 // fprintd shows no text, so the prompt (cleaned like every prompt) is not
 // displayed: the fingerprint confirms presence, not which item.
@@ -124,7 +126,15 @@ func (f *fprintdPresence) Confirm(ctx context.Context, p hw.Prompt) error {
 		return fprintErr("Claim", err)
 	}
 	defer f.cleanup(owner, dev, "Release")
-	if _, err := f.call(ctx, owner, dev, fprintDevIfc, "VerifyStart", "any"); err != nil {
+	// Only VerifyStatus received after VerifyStart's reply is ours. A
+	// peer's messages arrive in the order it sent them, so a signal
+	// received before that reply (e.g. the end of another client's
+	// verification on this reader) was sent before fprintd started ours.
+	// The connection numbers messages in receive order (Signal.Seq).
+	vctx, vcancel := context.WithTimeout(ctx, callTimeout)
+	defer vcancel()
+	_, started, err := f.sys.CallContextSeq(vctx, owner, string(dev), fprintDevIfc, "VerifyStart", "any")
+	if err != nil {
 		return fprintErr("VerifyStart", err)
 	}
 	defer f.cleanup(owner, dev, "VerifyStop")
@@ -140,6 +150,9 @@ func (f *fprintdPresence) Confirm(ctx context.Context, p hw.Prompt) error {
 		case s, ok := <-sigs:
 			if !ok {
 				return unavailable("system bus closed")
+			}
+			if s.Seq <= started {
+				continue // sent before our VerifyStart: stale
 			}
 			if s.Sender != owner || s.Path != dev || s.Interface != fprintDevIfc || s.Member != "VerifyStatus" || len(s.Body) != 2 {
 				continue // not from fprintd's owner: ignored

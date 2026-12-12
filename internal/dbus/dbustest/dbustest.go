@@ -40,6 +40,9 @@ type Bus struct {
 // owners maps well-known names to the unique names that own them; replies
 // to calls addressed to a well-known name carry its owner as sender.
 func Serve(rwc io.ReadWriteCloser, owners map[string]string, h Handler) *Bus {
+	if owners == nil {
+		owners = map[string]string{}
+	}
 	b := &Bus{rwc: rwc, handler: h, owners: owners, changed: make(chan struct{}, 1)}
 	go b.serve()
 	return b
@@ -139,7 +142,7 @@ func (b *Bus) serve() {
 		if m.Destination() == dbus.BusName {
 			body, derr = b.driver(m)
 		} else {
-			if o, ok := b.owners[sender]; ok {
+			if o, ok := b.owner(sender); ok {
 				sender = o
 			}
 			b.mu.Lock()
@@ -203,7 +206,7 @@ func (b *Bus) driver(m *dbus.Message) ([]any, *dbus.Error) {
 		b.mu.Unlock()
 		return nil, nil
 	case "GetNameOwner":
-		if o, ok := b.owners[arg]; ok {
+		if o, ok := b.owner(arg); ok {
 			return []any{o}, nil
 		}
 		return nil, &dbus.Error{Name: "org.freedesktop.DBus.Error.NameHasNoOwner", Body: []any{"no owner for " + arg}}
@@ -255,4 +258,26 @@ func readLine(r io.Reader) (string, error) {
 		out = append(out, c[0])
 	}
 	return "", errors.New("dbustest: line too long")
+}
+
+// WriteRaw writes b to the client as is (for malformed-message tests).
+func (b *Bus) WriteRaw(raw []byte) error {
+	b.wmu.Lock()
+	defer b.wmu.Unlock()
+	_, err := b.rwc.Write(raw)
+	return err
+}
+
+// SetOwner changes the unique name owning a well-known name.
+func (b *Bus) SetOwner(name, unique string) {
+	b.mu.Lock()
+	b.owners[name] = unique
+	b.mu.Unlock()
+}
+
+func (b *Bus) owner(name string) (string, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	o, ok := b.owners[name]
+	return o, ok
 }

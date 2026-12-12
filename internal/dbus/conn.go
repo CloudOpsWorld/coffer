@@ -60,6 +60,10 @@ func (e *Error) Error() string {
 // unique name owning the service they trust (GetNameOwner): any peer on
 // the bus can emit a signal with any path, interface and member.
 type Signal struct {
+	// Seq is the receive order of the message on its Conn: a signal
+	// with a Seq greater than a reply's (CallContextSeq) was received,
+	// and so sent by that peer, after the reply.
+	Seq       uint64
 	Sender    string
 	Path      ObjectPath
 	Interface string
@@ -86,6 +90,8 @@ type Conn struct {
 	err    error // set once closed
 	done   chan struct{}
 	name   string
+	seq    uint64 // messages received (readLoop only)
+	bad    uint64 // well-framed messages dropped as undecodable
 }
 
 // SystemBus connects to the system bus.
@@ -286,7 +292,7 @@ func (c *Conn) shutdown(err error) {
 
 func (c *Conn) readLoop() {
 	for {
-		m, err := ReadMessage(c.r)
+		buf, order, hdrLen, err := readFrame(c.r)
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				err = ErrClosed
@@ -294,6 +300,19 @@ func (c *Conn) readLoop() {
 			c.shutdown(err)
 			return
 		}
+		c.seq++
+		m, err := decodeMessage(buf, order, hdrLen)
+		if err != nil {
+			// The frame was length-delimited, so the stream is still in
+			// sync: drop this message instead of the connection (another
+			// bus peer could otherwise disconnect coffer with one unicast
+			// message the daemon forwards but this client refuses).
+			c.mu.Lock()
+			c.bad++
+			c.mu.Unlock()
+			continue
+		}
+		m.recvSeq = c.seq
 		switch m.Type {
 		case TypeMethodReturn, TypeError:
 			c.mu.Lock()
@@ -304,7 +323,7 @@ func (c *Conn) readLoop() {
 				ch <- m // buffered (1)
 			}
 		case TypeSignal:
-			sig := &Signal{Sender: m.Sender(), Path: m.Path(), Interface: m.Interface(), Member: m.Member(), Body: m.Body}
+			sig := &Signal{Seq: m.recvSeq, Sender: m.Sender(), Path: m.Path(), Interface: m.Interface(), Member: m.Member(), Body: m.Body}
 			c.mu.Lock()
 			for _, s := range c.subs {
 				if !s.rule.matches(sig) {
@@ -384,29 +403,36 @@ func (c *Conn) Call(dest, path, iface, method string, args ...any) ([]any, error
 // CallContext is Call bounded by ctx. When dest is a unique name (":1.5")
 // or the bus driver, the reply must come from it.
 func (c *Conn) CallContext(ctx context.Context, dest, path, iface, method string, args ...any) ([]any, error) {
+	body, _, err := c.CallContextSeq(ctx, dest, path, iface, method, args...)
+	return body, err
+}
+
+// CallContextSeq is CallContext that also returns the receive order of
+// the reply (compare Signal.Seq).
+func (c *Conn) CallContextSeq(ctx context.Context, dest, path, iface, method string, args ...any) ([]any, uint64, error) {
 	m, err := NewMethodCall(dest, ObjectPath(path), iface, method, args...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	serial, ch, err := c.send(ctx, m)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	select {
 	case r, ok := <-ch:
 		if !ok {
-			return nil, c.closedErr()
+			return nil, 0, c.closedErr()
 		}
 		if (strings.HasPrefix(dest, ":") || dest == BusName) && r.Sender() != dest {
-			return nil, fmt.Errorf("%w: reply from %q, expected %q", ErrInvalid, r.Sender(), dest)
+			return nil, 0, fmt.Errorf("%w: reply from %q, expected %q", ErrInvalid, r.Sender(), dest)
 		}
 		if r.Type == TypeError {
-			return nil, &Error{Name: r.ErrorName(), Body: r.Body}
+			return nil, 0, &Error{Name: r.ErrorName(), Body: r.Body}
 		}
-		return r.Body, nil
+		return r.Body, r.recvSeq, nil
 	case <-ctx.Done():
 		c.forget(serial)
-		return nil, ctx.Err()
+		return nil, 0, ctx.Err()
 	}
 }
 
@@ -482,13 +508,18 @@ func (c *Conn) GetNameOwner(ctx context.Context, name string) (string, error) {
 
 // matchRule is the locally checked part of a match rule.
 type matchRule struct {
-	sender, iface, member, dest string
-	path                        ObjectPath
+	sender, iface, member, dest, arg0 string
+	hasArg0                           bool
+	path                              ObjectPath
 }
 
 func (r matchRule) matches(s *Signal) bool {
 	switch {
-	case strings.HasPrefix(r.sender, ":") && s.Sender != r.sender:
+	// Unique names and the bus driver (which always stamps its own name)
+	// are compared here, so look-alike unicast signals from other peers
+	// never reach the queue; well-known senders only the bus resolves.
+	case (strings.HasPrefix(r.sender, ":") || r.sender == BusName) && s.Sender != r.sender:
+	case r.hasArg0 && (len(s.Body) == 0 || s.Body[0] != any(r.arg0)):
 	case r.iface != "" && s.Interface != r.iface:
 	case r.member != "" && s.Member != r.member:
 	case r.path != "" && s.Path != r.path:
@@ -540,6 +571,8 @@ func parseMatch(s string) (matchRule, error) {
 			r.member, err = v, validMember(v)
 		case "path":
 			r.path, err = ObjectPath(v), validPath(v)
+		case "arg0":
+			r.arg0, r.hasArg0 = v, true
 		case "destination":
 			r.dest, err = v, validBusName(v)
 		default:

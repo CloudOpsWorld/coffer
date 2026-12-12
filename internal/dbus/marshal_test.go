@@ -232,7 +232,7 @@ func TestUnmarshalRefusesGarbage(t *testing.T) {
 	cases := map[string][]byte{
 		"serial 0":        mut(func(b []byte) []byte { copy(b[8:], []byte{0, 0, 0, 0}); return b }),
 		"truncated":       raw[:len(raw)-1],
-		"trailing":        mut(func(b []byte) []byte { b[4]--; return b[:len(b)-1] }),
+		"trailing":        mut(func(b []byte) []byte { b[4] += 8; return append(b, 0, 0, 0, 0, 0, 0, 0, 0) }),
 		"nonzero padding": mut(func(b []byte) []byte { b[len(b)-40+6] = 1; return b }), // after "a\0"
 		"string no NUL":   mut(func(b []byte) []byte { b[len(b)-40+5] = 'x'; return b }),
 		"bad signature":   mut(func(b []byte) []byte { i := bytes.Index(b, []byte("ssa{sv}")); b[i] = 'h'; return b }),
@@ -358,7 +358,16 @@ func TestMatchRule(t *testing.T) {
 			t.Errorf("matched %+v", s)
 		}
 	}
-	for _, bad := range []string{"", "member='C'", "type='method_call'", "type='signal',arg0='x'",
+	r, err = parseMatch("type='signal',sender='org.freedesktop.DBus',arg0='org.freedesktop.login1'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.matches(&Signal{Sender: BusName, Body: []any{"org.freedesktop.login1", "", ":1.3"}}) ||
+		r.matches(&Signal{Sender: ":1.66", Body: []any{"org.freedesktop.login1"}}) ||
+		r.matches(&Signal{Sender: BusName, Body: []any{"org.other"}}) || r.matches(&Signal{Sender: BusName}) {
+		t.Fatal("arg0 / bus-driver sender filter")
+	}
+	for _, bad := range []string{"", "member='C'", "type='method_call'", "type='signal',arg1='x'",
 		"type='signal',path='bad'", "type='signal',member='C", "type='signal' member='C'"} {
 		if _, err := parseMatch(bad); err == nil {
 			t.Errorf("%q accepted", bad)

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"time"
 
 	"coffer/internal/dbus"
 )
@@ -37,13 +36,19 @@ type sessionInfo struct {
 // ownSession resolves the logind session coffer runs in: the session of
 // this process (GetSessionByPID), or else its user's display session
 // (User.Display: the usual case for an agent started as a systemd user
-// service, which belongs to no session). owner is logind's unique name;
+// service, which belongs to no session or to the user manager's class
+// "manager" session). owner is logind's unique name;
 // every call goes to it, so every reply must come from it.
 func ownSession(ctx context.Context, sys *dbus.Conn, owner string) (dbus.ObjectPath, error) {
 	body, err := sys.CallContext(ctx, owner, login1Path, login1Manager, "GetSessionByPID", uint32(os.Getpid()))
 	if err == nil {
+		// Only a "user" session counts: a process of the per-user service
+		// manager may belong to its class "manager" session, which never
+		// locks and is never at a seat.
 		if p, ok := one[dbus.ObjectPath](body); ok && p != "/" {
-			return p, nil
+			if v, err := getProp(ctx, sys, owner, p, login1Session, "Class"); err == nil && v.Value == any("user") {
+				return p, nil
+			}
 		}
 	}
 	body, err = sys.CallContext(ctx, owner, login1Path, login1Manager, "GetUser", uint32(os.Getuid()))
@@ -134,78 +139,128 @@ const (
 
 // LockEvents emits EventScreenLock when logind asks coffer's session to
 // lock (Session.Lock, e.g. `loginctl lock-session`) and EventSleep when
-// the machine is about to sleep (Manager.PrepareForSleep(true)). Signals
-// are accepted only from the unique name that owns org.freedesktop.login1
-// (re-resolved if logind restarts): any bus peer can emit look-alike
-// signals. If coffer has no session (see ownSession) only sleep is
-// watched. The channel is closed when sys closes. Events are never
-// queued more than a few deep; a lock that is already pending is enough.
+// the machine is about to sleep (Manager.PrepareForSleep(true)).
+//
+// Any bus peer can send look-alike signals, and a unicast signal reaches
+// coffer whatever its match rules say. So the subscriptions name logind's
+// current *unique* owner as sender, which the connection checks before a
+// signal is queued: spoofed signals are dropped without being queued and
+// cannot crowd out the real ones. When logind restarts, the bus driver's
+// NameOwnerChanged (accepted only from org.freedesktop.DBus itself)
+// moves the subscriptions to the new owner.
+//
+// If coffer has no session (see ownSession) only sleep is watched. The
+// channel is closed when sys closes. At most a few events are queued; a
+// lock that is already pending is enough.
 func LockEvents(sys *dbus.Conn) (<-chan string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), dbus.DefaultTimeout)
 	defer cancel()
-	owner, err := sys.GetNameOwner(ctx, login1Name)
-	if err != nil {
-		return nil, fmt.Errorf("linuxhw: logind: %w", err)
-	}
-	sleep, err := sys.Subscribe("type='signal',sender='" + login1Name + "',interface='" + login1Manager +
-		"',member='PrepareForSleep',path='" + login1Path + "'")
+	// Watch owner changes first, so a restart right after the lookup
+	// below is not missed.
+	owners, err := sys.Subscribe("type='signal',sender='" + dbus.BusName + "',interface='" + dbus.BusInterface +
+		"',member='NameOwnerChanged',path='" + string(dbus.BusPath) + "',arg0='" + login1Name + "'")
 	if err != nil {
 		return nil, err
 	}
-	var lock <-chan *dbus.Signal
-	sess, err := ownSession(ctx, sys, owner)
-	if err == nil {
-		lock, err = sys.Subscribe("type='signal',sender='" + login1Name + "',interface='" + login1Session +
-			"',member='Lock',path='" + string(sess) + "'")
-		if err != nil {
-			sys.Unsubscribe(sleep)
-			return nil, err
-		}
+	owner, err := sys.GetNameOwner(ctx, login1Name)
+	if err != nil {
+		sys.Unsubscribe(owners)
+		return nil, fmt.Errorf("linuxhw: logind: %w", err)
+	}
+	w := &lockWatch{sys: sys, owner: owner}
+	if sess, err := ownSession(ctx, sys, owner); err == nil {
+		w.sess = sess
+	}
+	if err := w.subscribe(); err != nil {
+		sys.Unsubscribe(owners)
+		return nil, err
 	}
 	out := make(chan string, 4)
-	go func() {
-		defer close(out)
-		emit := func(ev string) {
-			select {
-			case out <- ev:
-			default: // a lock is already pending
-			}
-		}
-		// fromLogind checks the sender, re-resolving the owner once if
-		// logind may have restarted.
-		fromLogind := func(s *dbus.Signal) bool {
-			if s.Sender == owner {
-				return true
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			o, err := sys.GetNameOwner(ctx, login1Name)
-			if err != nil {
-				return false
-			}
-			owner = o
-			return s.Sender == owner
-		}
-		for sleep != nil || lock != nil {
-			select {
-			case s, ok := <-sleep:
-				if !ok {
-					sleep = nil
-					continue
-				}
-				if b, ok := one[bool](s.Body); ok && b && s.Path == login1Path && fromLogind(s) {
-					emit(EventSleep)
-				}
-			case s, ok := <-lock:
-				if !ok {
-					lock = nil
-					continue
-				}
-				if s.Path == sess && fromLogind(s) {
-					emit(EventScreenLock)
-				}
-			}
-		}
-	}()
+	go w.run(owners, out)
 	return out, nil
+}
+
+type lockWatch struct {
+	sys         *dbus.Conn
+	owner       string          // logind's unique name ("" while it is gone)
+	sess        dbus.ObjectPath // "" if coffer has no session
+	sleep, lock <-chan *dbus.Signal
+}
+
+// subscribe subscribes to PrepareForSleep and (with a session) Lock from
+// the current owner.
+func (w *lockWatch) subscribe() error {
+	if w.owner == "" {
+		return nil
+	}
+	var err error
+	w.sleep, err = w.sys.Subscribe("type='signal',sender='" + w.owner + "',interface='" + login1Manager +
+		"',member='PrepareForSleep',path='" + login1Path + "'")
+	if err != nil {
+		return err
+	}
+	if w.sess != "" {
+		w.lock, err = w.sys.Subscribe("type='signal',sender='" + w.owner + "',interface='" + login1Session +
+			"',member='Lock',path='" + string(w.sess) + "'")
+		if err != nil {
+			w.unsubscribe()
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *lockWatch) unsubscribe() {
+	if w.sleep != nil {
+		w.sys.Unsubscribe(w.sleep)
+	}
+	if w.lock != nil {
+		w.sys.Unsubscribe(w.lock)
+	}
+	w.sleep, w.lock = nil, nil
+}
+
+func (w *lockWatch) run(owners <-chan *dbus.Signal, out chan<- string) {
+	defer close(out)
+	emit := func(ev string) {
+		select {
+		case out <- ev:
+		default: // a lock is already pending
+		}
+	}
+	for {
+		select {
+		case s, ok := <-owners:
+			if !ok {
+				return // connection closed
+			}
+			if s.Sender != dbus.BusName || len(s.Body) != 3 || s.Body[0] != any(login1Name) {
+				continue
+			}
+			n, _ := s.Body[2].(string)
+			if n == w.owner {
+				continue
+			}
+			w.unsubscribe()
+			w.owner = n
+			// On failure the connection is going away; owners closes.
+			w.subscribe()
+		case s, ok := <-w.sleep:
+			if !ok {
+				w.sleep = nil
+				continue
+			}
+			if b, ok := one[bool](s.Body); ok && b && s.Sender == w.owner && s.Path == login1Path {
+				emit(EventSleep)
+			}
+		case s, ok := <-w.lock:
+			if !ok {
+				w.lock = nil
+				continue
+			}
+			if s.Sender == w.owner && s.Path == w.sess {
+				emit(EventScreenLock)
+			}
+		}
+	}
 }

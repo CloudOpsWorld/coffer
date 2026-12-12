@@ -1,6 +1,7 @@
 package dbus_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -155,5 +156,64 @@ func TestSlowSubscriberDoesNotBlock(t *testing.T) {
 	}
 	if _, err := c.Call("org.example.Svc", "/", "org.example.Iface", "Echo", "x"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A well-framed message the client refuses (here: body signature 'h') is
+// dropped; the connection, its calls and its subscriptions survive.
+func TestUndecodableMessageDropped(t *testing.T) {
+	c, bus := pair(t, nil, echo)
+	ch, err := c.Subscribe("type='signal',member='Ping'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := dbus.NewSignal("/p", "org.example.Iface", "Ping", uint32(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Serial = 99
+	m.SetField(dbus.FieldSender, ":1.9")
+	raw, err := m.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := bytes.Index(raw, []byte{1, 'u', 0})
+	raw[i+1] = 'h' // signature "u" -> "h"
+	if err := bus.WriteRaw(raw); err != nil {
+		t.Fatal(err)
+	}
+	bus.Emit(":1.9", "/p", "org.example.Iface", "Ping", "ok")
+	select {
+	case s := <-ch:
+		if !reflect.DeepEqual(s.Body, []any{"ok"}) {
+			t.Fatalf("%+v", s)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("connection lost after an undecodable message")
+	}
+	if _, err := c.Call("org.example.Svc", "/", "org.example.Iface", "Echo", "x"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Signals received after a reply have a greater Seq than the reply.
+func TestSignalSeqOrdersAfterReply(t *testing.T) {
+	c, bus := pair(t, nil, func(m *dbus.Message) ([]any, *dbus.Error) {
+		return nil, nil
+	})
+	_ = bus
+	ch, err := c.Subscribe("type='signal',member='Ping'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bus.Emit(":1.9", "/p", "org.example.Iface", "Ping", "before")
+	_, seq, err := c.CallContextSeq(context.Background(), "org.example.Svc", "/", "org.example.Iface", "M")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bus.Emit(":1.9", "/p", "org.example.Iface", "Ping", "after")
+	before, after := <-ch, <-ch
+	if !(before.Seq < seq && seq < after.Seq) {
+		t.Fatalf("seq before %d reply %d after %d", before.Seq, seq, after.Seq)
 	}
 }
