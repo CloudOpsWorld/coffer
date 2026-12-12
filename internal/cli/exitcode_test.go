@@ -24,6 +24,11 @@ func TestReportLockoutAndDeviceUnavailable(t *testing.T) {
 		{fmt.Errorf("%w: %w", hw.ErrUnavailable, &hw.LockoutError{RetryAfter: time.Minute}), ExitLockedOut, "try again in 1m0s"},
 		{fmt.Errorf("%w: the tpm2 device backend cannot be used", agent.ErrDeviceUnavailable), ExitError, "device backend cannot be used"},
 		{agent.ErrPresenceUnavailable, ExitNoPresence, "no terminal"},
+		// C-09: an in-process backend error (pinentry missing, Hello
+		// refusing, a TPM failure) is shown as it is, not as "the agent
+		// has no terminal".
+		{fmt.Errorf("pinentry: %w: no pinentry program found", hw.ErrUnavailable), ExitError, "no pinentry program found"},
+		{fmt.Errorf("transfer: create the request's windows-hello key: %w", hw.ErrUnavailable), ExitError, "windows-hello key"},
 	} {
 		var errb bytes.Buffer
 		e := &Env{Stderr: &errb}

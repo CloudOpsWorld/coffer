@@ -189,7 +189,10 @@ func report(e *Env, cmd string, err error) int {
 	case errors.Is(err, agent.ErrDeviceUnavailable):
 		fmt.Fprintf(e.Stderr, "coffer %s: %s\n", cmd, clean(err.Error()))
 		return ExitError
-	case errors.Is(err, agent.ErrPresenceUnavailable), errors.Is(err, hw.ErrUnavailable):
+	case errors.Is(err, agent.ErrPresenceUnavailable):
+		// Only the agent's "cannot ask" (C-09): an in-process hw.ErrUnavailable
+		// (a backend that cannot make a key, pinentry missing) falls through
+		// and is shown as it is.
 		fmt.Fprintf(e.Stderr, "coffer %s: %s\n", cmd, noPresenceMsg)
 		return ExitNoPresence
 	case errors.Is(err, agent.ErrDenied), errors.Is(err, hw.ErrDenied):
