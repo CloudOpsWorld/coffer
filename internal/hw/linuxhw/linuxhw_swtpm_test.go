@@ -24,6 +24,27 @@ var (
 	auth2 = bytes.Repeat([]byte{0xB2}, 32)
 )
 
+// lockSoon sets DA parameters so that exactly two more wrong attempts lock
+// the TPM out (whatever its counter already is) with the given interval,
+// and returns the number of wrong attempts before lockout.
+func lockSoon(t *testing.T, tp *tpm2.TPM, interval uint32) int {
+	t.Helper()
+	st, err := tp.LockoutStatus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tp.SetDAParametersForTest(st.Counter+2, interval, interval); err != nil {
+		t.Fatal(err)
+	}
+	if st, err = tp.LockoutStatus(); err != nil {
+		t.Fatal(err)
+	}
+	if st.MaxTries <= st.Counter {
+		t.Fatalf("DA state %+v: already locked out", st)
+	}
+	return int(st.MaxTries - st.Counter)
+}
+
 func TestEnrollAuthSecretRoundTrip(t *testing.T) {
 	tp := tpm2.StartSwtpm(t).TPM()
 	be := NewTPMBackend(tp)
@@ -72,6 +93,10 @@ func TestWrongPassphraseIsAuthFail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	before, err := tp.LockoutStatus()
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, err = be.SecretAuth(h, auth2, hw.Prompt{})
 	if !errors.Is(err, hw.ErrAuthFail) {
 		t.Fatalf("wrong auth: %v, want hw.ErrAuthFail", err)
@@ -81,8 +106,8 @@ func TestWrongPassphraseIsAuthFail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Counter != 1 {
-		t.Fatalf("LOCKOUT_COUNTER = %d, want 1 (DA-protected object)", st.Counter)
+	if st.Counter != before.Counter+1 {
+		t.Fatalf("LOCKOUT_COUNTER %d -> %d, want +1 (DA-protected object)", before.Counter, st.Counter)
 	}
 	// The right auth still works (not locked out).
 	if _, err := be.SecretAuth(h, auth1, hw.Prompt{}); err != nil {
@@ -92,15 +117,13 @@ func TestWrongPassphraseIsAuthFail(t *testing.T) {
 
 func TestDeviceLockout(t *testing.T) {
 	tp := tpm2.StartSwtpm(t).TPM()
-	if err := tp.SetDAParametersForTest(2, 600, 600); err != nil {
-		t.Fatal(err)
-	}
+	tries := lockSoon(t, tp, 600)
 	be := NewTPMBackend(tp)
 	h, err := be.EnrollAuth([]byte("v"), auth1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 2; i++ {
+	for i := 0; i < tries; i++ {
 		if _, err := be.SecretAuth(h, auth2, hw.Prompt{}); !errors.Is(err, hw.ErrAuthFail) {
 			t.Fatalf("attempt %d: %v", i, err)
 		}
@@ -253,9 +276,7 @@ func TestPINConfirm(t *testing.T) {
 
 func TestPINLockoutMessage(t *testing.T) {
 	tp := tpm2.StartSwtpm(t).TPM()
-	if err := tp.SetDAParametersForTest(2, 1800, 1800); err != nil {
-		t.Fatal(err)
-	}
+	tries := lockSoon(t, tp, 1800)
 	asked := 0
 	p := NewPINPresence(tp, t.TempDir(), func(string) ([]byte, error) {
 		asked++
@@ -264,7 +285,7 @@ func TestPINLockoutMessage(t *testing.T) {
 	if err := p.(PINEnroller).EnrollPIN([]byte("1234")); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 2; i++ {
+	for i := 0; i < tries; i++ {
 		if err := p.Confirm(context.Background(), hw.Prompt{Item: "x"}); !errors.Is(err, hw.ErrDenied) {
 			t.Fatalf("wrong PIN %d: %v", i, err)
 		}
@@ -274,7 +295,7 @@ func TestPINLockoutMessage(t *testing.T) {
 	if !errors.As(err, &le) || !strings.Contains(err.Error(), "wait 30 min") {
 		t.Fatalf("locked out: %v", err)
 	}
-	if asked != 2 {
+	if asked != tries {
 		t.Fatalf("asked %d times; a locked-out TPM must not prompt", asked)
 	}
 }

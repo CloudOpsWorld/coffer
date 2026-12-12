@@ -39,15 +39,22 @@ type nvTPM interface {
 // vault header: provision=true is for setup (no vault on this machine yet,
 // or a rebase from another counter after an authenticated open); otherwise
 // a missing index is ErrCounterGone. Even a provisioning counter never
-// redefines an index it has already seen in this process.
+// redefines an index this NVCounter value has already seen; a newly
+// constructed provisioning counter does define a vanished index again, so
+// callers must not provision outside setup.
 //
 // Every Read and Increment first checks the index's public area against
 // coffer's template (anything else is tpm2.ErrForeignIndex and nothing
-// more is sent to it). The check and the read are separate commands: a
-// process holding owner authorization could swap the index in between, but
-// any index that passes the check is a TPM counter, which cannot be set
-// below the chip's highest-ever count, so such a swap cannot move the
-// value backwards.
+// more is sent to it). Residual risk: the check and the NV_Read /
+// NV_Increment are separate commands, and NV_Read uses a password session
+// that is not bound to the checked name. With the usual empty owner auth,
+// a local process that can open the TPM could, in that gap, undefine the
+// index, define an ordinary index at the same handle and write a lower
+// value, and Read would return it (the vault's exact-landing check on the
+// next Increment then fails, but one rolled-back open would pass). The fix
+// is to authorize NV_Read / NV_Increment with an HMAC session over the
+// checked name (as tpm2.NVUndefine does), which needs new tpm2 entry
+// points; not done here.
 type NVCounter struct {
 	mu        sync.Mutex
 	tp        nvTPM
