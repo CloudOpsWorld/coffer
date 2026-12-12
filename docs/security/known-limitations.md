@@ -1183,3 +1183,17 @@ session logging, a scroll-back buffer saved to disk, screen sharing) still
 keeps the key; coffer cannot detect that. On Windows the file gets the
 default ACL of its directory (mode 0600 has no effect there): put it in
 a folder only you can read.
+
+## 30. git credential helper: item paths
+
+*Status: fixed for path matching (audit C-20); the host-only default of
+git remains.*
+
+`coffer git-credential get` matches an item's `url` host, port and scheme
+exactly. An item url with a path (`https://git.corp.example/team`) answers
+only requests under that path, at a `/` boundary (a trailing `.git` is
+ignored), and the longest matching path wins. Git sends the path only with
+`credential.useHttpPath`; without it, when several items for the host
+differ by path, coffer answers nothing and prints a hint to set it, rather
+than guess which repository's token git should get. With one candidate it
+answers as before, so a single per-host token keeps working.

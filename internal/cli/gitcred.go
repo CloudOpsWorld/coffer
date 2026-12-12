@@ -19,8 +19,10 @@ import (
 // (git config credential.helper "coffer git-credential"). get answers from
 // token / password items whose Fields["url"] host (and Fields["username"],
 // if git sends a username) match; no match prints nothing, so git falls back
-// to its next helper or prompt. store and erase are no-ops: items are
-// managed with coffer itself.
+// to its next helper or prompt. An item url with a path answers only
+// requests under that path, and the item with the longest matching path
+// wins (audit C-20); see pickCredential. store and erase are no-ops: items
+// are managed with coffer itself.
 func cmdGitCredential(e *Env, args []string) error {
 	fs := flags(e, "git-credential")
 	pos, err := parse(fs, args)
@@ -55,10 +57,14 @@ func cmdGitCredential(e *Env, args []string) error {
 		return err
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].Name < items[j].Name })
-	for _, m := range items {
-		if !credentialMatch(m, req) {
-			continue
-		}
+	m, ok, ambiguous := pickCredential(items, req)
+	if ambiguous {
+		fmt.Fprintln(e.Stderr, "coffer git-credential: several items for "+clean(req["host"])+" differ by path and git "+
+			"sent none; answering nothing. Run `git config --global credential.useHttpPath true` (or for that host: "+
+			"credential.https://"+clean(req["host"])+".useHttpPath) so git sends the repository path.")
+		return nil
+	}
+	if ok {
 		user := m.Fields["username"]
 		if user == "" {
 			user = req["username"]
@@ -85,6 +91,63 @@ func cmdGitCredential(e *Env, args []string) error {
 		return err
 	}
 	return nil
+}
+
+// pickCredential chooses the item for req among the host matches
+// (credentialMatch). With a path from git (credential.useHttpPath), an item
+// whose url has a path must be that path or a parent of it at a "/"
+// boundary (a trailing ".git" ignored), and the longest such path wins,
+// then the first by name. Without a path from git, items whose url paths
+// differ cannot be told apart: ambiguous, and nothing is answered.
+func pickCredential(items []agent.ItemMeta, req map[string]string) (m agent.ItemMeta, ok, ambiguous bool) {
+	reqPath, hasReqPath := req["path"]
+	reqPath = normPath(reqPath)
+	best := -1
+	paths := map[string]bool{}
+	for _, it := range items {
+		if !credentialMatch(it, req) {
+			continue
+		}
+		p := normPath(urlPath(it.Fields["url"]))
+		if !hasReqPath {
+			paths[p] = true
+			if !ok {
+				m, ok = it, true
+			}
+			continue
+		}
+		if p != "" && reqPath != p && !strings.HasPrefix(reqPath, p+"/") {
+			continue
+		}
+		if len(p) > best {
+			m, ok, best = it, true, len(p)
+		}
+	}
+	if !hasReqPath && len(paths) > 1 {
+		return agent.ItemMeta{}, false, true
+	}
+	return m, ok, false
+}
+
+// normPath trims slashes and a trailing ".git" from a repository path.
+func normPath(p string) string {
+	return strings.TrimSuffix(strings.Trim(p, "/"), ".git")
+}
+
+// urlPath returns the path of a URL, or of a bare "host[:port][/path]".
+func urlPath(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return ""
+		}
+		return u.Path
+	}
+	if i := strings.IndexByte(s, '/'); i >= 0 {
+		return s[i:]
+	}
+	return ""
 }
 
 // readCredentialRequest reads git's key=value lines up to a blank line or EOF.
