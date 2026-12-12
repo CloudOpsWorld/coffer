@@ -222,3 +222,109 @@ Paste the output of each run, and the prompt observations, below.
 ```
 (run 2 output, plus: prompt at create? y/n; prompt at sign 1? y/n; prompt at sign 2? y/n)
 ```
+
+## Probe output (run by controller 2026-12-12, non-elevated)
+
+### TPM (-skip-hello)
+```
+    0x01820002
+    0x01880001
+    0x01880011
+  8 NV indices
+
+== GetCapability(TPM_CAP_HANDLES) persistent objects 0x81000000.. (read-only)
+  GetCapability(handles): TBS=0x00000000 TPM rc=0x00000000 TPM_RC_SUCCESS
+    0x81000001
+    0x81000002
+    0x81000009
+    0x81010001
+    0x81800000
+    0x81800001
+  6 persistent objects
+
+== ReadPublic 0x81000001 (Windows SRK, if persisted) (read-only)
+  ReadPublic: TBS=0x00000000 TPM rc=0x00000000 TPM_RC_SUCCESS
+  type=0x0001 nameAlg=0x000B objectAttributes=0x00030472
+
+== CreatePrimary under TPM_RH_OWNER (empty auth, ECC P-256 storage template)
+  CreatePrimary: TBS=0x00000000 TPM rc=0x00000000 TPM_RC_SUCCESS
+  primary handle 0x80FFFFFF (127ms)
+
+== Create + Load + Unseal a sealed 32-byte object under the owner primary
+  Create(sealed): TBS=0x00000000 TPM rc=0x00000000 TPM_RC_SUCCESS
+  Load: TBS=0x00000000 TPM rc=0x00000000 TPM_RC_SUCCESS
+  Unseal: TBS=0x00000000 TPM rc=0x00000000 TPM_RC_SUCCESS
+  unsealed 32 bytes, equal to sealed secret: true
+  FlushContext(0x80FFFFFE): TBS=0x00000000 TPM rc=0x00000000 TPM_RC_SUCCESS
+  FlushContext(0x80FFFFFF): TBS=0x00000000 TPM rc=0x00000000 TPM_RC_SUCCESS
+
+== CreatePrimary under TPM_RH_ENDORSEMENT (empty auth)
+  CreatePrimary: TBS=0x00000000 TPM rc=0x00000000 TPM_RC_SUCCESS
+  primary handle 0x80FFFFFD (126ms)
+  FlushContext(0x80FFFFFD): TBS=0x00000000 TPM rc=0x00000000 TPM_RC_SUCCESS
+
+== NV counter at test index 0x01AC0FFF
+  NV_ReadPublic: TBS=0x00000000 TPM rc=0x0000008B TPM_RC_HANDLE
+  attributes requested: 0x02040014 (COUNTER|AUTHREAD|AUTHWRITE|NO_DA), empty authValue, no policy
+  NV_DefineSpace: TBS=0x00000000 TPM rc=0x80280400 TPM_E_COMMAND_BLOCKED (blocked by TBS)
+TPM part stopped: NV_DefineSpace failed (see rc above)
+
+(skipping Windows Hello / NGC part: -skip-hello)
+cleanup: close TBS context
+  Tbsip_Context_Close = 0x00000000
+```
+
+### Windows Hello (-skip-tpm)
+```
+cofferprobe (Plan 2 Task 1 spike) 2026-12-12T12:14:18+02:00
+
+== system
+  Windows 10.0 build 26300
+  process elevated: false (run this probe from a NON-elevated terminal)
+  user SID: S-1-5-21-3921716979-3310199972-3027590894-1001
+  HKLM\SOFTWARE\Policies\Microsoft\TPM OSManagedAuthLevel = 5
+
+== Windows Hello: open Microsoft Passport Key Storage Provider
+  NCryptOpenStorageProvider = 0x00000000 ERROR_SUCCESS
+  provider "Impl Type" = 0x00000003 (3)
+  provider "Version" = 0x00010000 (65536)
+  provider "Max Name Length" = 0x00000433 (1075)
+
+== NGC key create: S-1-5-21-3921716979-3310199972-3027590894-1001//coffer-probe-1a70360d32430f2b//coffer-probe-1a70360d32430f2b
+  NCryptCreatePersistedKey = 0x00000000 ERROR_SUCCESS
+  NCryptSetProperty("Length", 4 bytes) = 0x00000000 ERROR_SUCCESS
+  NCryptSetProperty("Key Usage", 4 bytes) = 0x00000000 ERROR_SUCCESS
+  NCryptSetProperty("NgcCacheType", 4 bytes) = 0x00000000 ERROR_SUCCESS
+  GetForegroundWindow = 0x300F6 (visible=1), GetConsoleWindow = 0x0 (visible=0), -hwnd=foreground
+  prompt parent HWND = 0x300F6
+  NCryptSetProperty("HWND Handle", 8 bytes) = 0x00000000 ERROR_SUCCESS
+  NCryptSetProperty("Use Context", 82 bytes) = 0x00000000 ERROR_SUCCESS
+  NCryptFinalizeKey: a Windows Hello prompt may appear now
+  NCryptFinalizeKey = 0x00000000 ERROR_SUCCESS (4m6.391s)
+
+== NGC key properties
+  key "Name" = "S-1-5-21-3921716979-3310199972-3027590894-1001/6c8a2b87-29ad-46cb-9962-4e88df569312/coffer-probe-1a70360d32430f2b//coffer-probe-1a70360d32430f2b"
+  key "Unique Name" = "S-1-5-21-3921716979-3310199972-3027590894-1001/6c8a2b87-29ad-46cb-9962-4e88df569312/coffer-probe-1a70360d32430f2b//coffer-probe-1a70360d32430f2b"
+  key "Algorithm Name" = "RSA"
+  key "Length" = 0x00000800 (2048)
+  key "Key Usage" = 0x00000002 (2)
+  key "Export Policy" = 0x00000000 (0)
+  key "Impl Type": 0x80090029 NTE_NOT_SUPPORTED
+  key "NgcCacheType" = 0x00000001 (1)
+  key "NgcCacheTypeProperty": 0x80090029 NTE_NOT_SUPPORTED
+  key "PinCacheIsGestureRequired" = 0x00000001 (1)
+  key "Key Type": 0x80090029 NTE_NOT_SUPPORTED
+  NCryptExportKey(RSAPUBLICBLOB) = 0x00000000 ERROR_SUCCESS, 283 bytes
+  public key: RSA 2048 bits, e=65537
+
+== sign the fixed challenge twice (RSA PKCS#1 v1.5, SHA-256)
+  NCryptSetProperty("PinCacheIsGestureRequired", 4 bytes) = 0x00000000 ERROR_SUCCESS
+  NCryptSetProperty("Use Context", 84 bytes) = 0x00000000 ERROR_SUCCESS
+  sign 1 at 12:18:25.073: a Windows Hello prompt may appear (note whether it does)
+  NCryptSignHash #1 = 0x80280082 (1h48m52.165s), 0 bytes
+  NCryptDeleteKey(coffer-probe-1a70360d32430f2b) = 0x00000000 ERROR_SUCCESS
+NGC part stopped: sign failed
+cleanup: free NGC provider handle
+```
+
+Notes: key create prompt answered after ~4 min. Sign #1 returned 0x80280082 after 1h48m: the prompt went unanswered (user away), so determinism is not yet confirmed; rerun -skip-tpm with the user present. The probe key was deleted.
