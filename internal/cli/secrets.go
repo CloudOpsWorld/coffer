@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"errors"
 	"flag"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"coffer/internal/agent"
 	"coffer/internal/secmem"
@@ -112,6 +114,14 @@ func cmdCopy(e *Env, args []string) error {
 	}
 	// Signals are caught before the secret is placed, so an interrupt at
 	// any point after it clears the clipboard (C-06).
+	if bytes.IndexByte(secret, 0) >= 0 || !utf8.Valid(secret) {
+		// The clipboard carries text: a NUL would cut it, invalid UTF-8
+		// would be altered (audit C-14).
+		secmem.Wipe(secret)
+		return fmt.Errorf("item %q: its secret was revealed (and audited) but NOT copied: it contains a NUL or is "+
+			"not valid UTF-8 text, which the clipboard cannot carry unchanged; use `coffer get` or `coffer run`",
+			clean(pos[0]))
+	}
 	sig, stopSignals := copySignals()
 	defer stopSignals()
 	tok, err := e.Clipboard.Write(secret)

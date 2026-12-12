@@ -294,3 +294,20 @@ func TestEnrollRequestCodeFileChecked(t *testing.T) {
 		t.Fatalf("code file %q %v", b, err)
 	}
 }
+
+// C-14: a secret the clipboard cannot carry unchanged (NUL, invalid
+// UTF-8) is not copied, rather than silently truncated or altered.
+func TestCopyRefusesUnrepresentableSecret(t *testing.T) {
+	h := newHarness(t)
+	h.initUnlocked()
+	h.addToken("nul", "ab\x00cd")
+	h.addToken("bin", "ab\xffcd")
+	for _, name := range []string{"nul", "bin"} {
+		if code := h.run("copy", name); code != 1 || !strings.Contains(h.errb.String(), "NOT copied") {
+			t.Fatalf("copy %s: exit %d, stderr %q", name, code, h.errb.String())
+		}
+	}
+	if h.clip.writes != 0 {
+		t.Fatalf("%d clipboard writes", h.clip.writes)
+	}
+}
