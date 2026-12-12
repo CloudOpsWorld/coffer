@@ -115,7 +115,7 @@ func (p *HelloPresence) decryptChallenge(text string) error {
 	})
 	defer secmem.Wipe(pt)
 	if err != nil {
-		return mapStatus("decrypt with the presence key", err, hw.ErrUnavailable)
+		return mapDecrypt("decrypt with the presence key", usePadding, err, hw.ErrUnavailable)
 	}
 	if subtle.ConstantTimeCompare(pt, c) != 1 {
 		return fmt.Errorf("%w: the presence key decrypted the challenge to a different value", hw.ErrUnavailable)

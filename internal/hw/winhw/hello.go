@@ -84,6 +84,16 @@ const (
 	usePadding = padOAEPSHA256
 )
 
+func (p padding) String() string {
+	switch p {
+	case padOAEPSHA256:
+		return "OAEP-SHA256"
+	case padPKCS1v15:
+		return "PKCS#1 v1.5"
+	}
+	return fmt.Sprintf("unknown %d", byte(p))
+}
+
 func init() {
 	// Lookup must not prompt: NewHello touches no provider.
 	hw.Register(BackendName, func(string) (hw.Backend, error) { return NewHello() })
@@ -238,7 +248,7 @@ func (b *Hello) Secret(handle []byte, p hw.Prompt) ([]byte, error) {
 	})
 	defer secmem.Wipe(pt)
 	if err != nil {
-		return nil, mapStatus("decrypt with the vault's Windows Hello key", err, hw.ErrHardwareGone)
+		return nil, mapDecrypt("decrypt with the vault's Windows Hello key", hd.pad, err, hw.ErrHardwareGone)
 	}
 	if len(pt) != secretLen {
 		return nil, fmt.Errorf("winhw: the vault's Windows Hello key decrypted %d bytes, want %d", len(pt), secretLen)
@@ -530,7 +540,9 @@ func parseRSAPublicBlob(b []byte) (*rsa.PublicKey, error) {
 func withPrompt(t *ncrypt, key handle, text string, gesture bool, op func() error) error {
 	hwnd, release, err := t.window()
 	if err != nil {
-		return fmt.Errorf("%w: no window to own the Windows Hello prompt: %v", hw.ErrUnavailable, err)
+		// A fault, not "no Hello" (audit E-03): another process on the
+		// desktop can make window creation fail.
+		return fmt.Errorf("winhw: no window to own the Windows Hello prompt: %w", err)
 	}
 	defer release()
 	hb := unsafe.Slice((*byte)(unsafe.Pointer(&hwnd)), unsafe.Sizeof(hwnd))

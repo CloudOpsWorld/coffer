@@ -862,11 +862,12 @@ func TestDecryptingHandlesNotSilent(t *testing.T) {
 	if err := b.Delete(h); err != nil || !opens[len(opens)-1] {
 		t.Fatalf("delete: %v, silent open %v", err, opens[len(opens)-1])
 	}
-	// NTE_SILENT_CONTEXT on a decrypt is reported as a coffer bug, not "no Hello".
+	// NTE_SILENT_CONTEXT on a decrypt is reported as a coffer bug, not "no
+	// Hello" (audit E-03: never hw.ErrUnavailable).
 	f.decErr = nteSilentContext
 	h2, _ := b.Enroll(vid(8))
 	_, err = b.Secret(h2, hw.Prompt{})
-	if !errors.Is(err, hw.ErrUnavailable) || !strings.Contains(err.Error(), "silent context") || !strings.Contains(err.Error(), "0x80090022") {
+	if err == nil || errors.Is(err, hw.ErrUnavailable) || !strings.Contains(err.Error(), "silent context") || !strings.Contains(err.Error(), "0x80090022") {
 		t.Fatalf("silent-context decrypt: %v", err)
 	}
 }
