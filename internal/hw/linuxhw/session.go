@@ -137,9 +137,24 @@ const (
 	EventSleep      = "sleep"
 )
 
-// LockEvents emits EventScreenLock when logind asks coffer's session to
-// lock (Session.Lock, e.g. `loginctl lock-session`) and EventSleep when
-// the machine is about to sleep (Manager.PrepareForSleep(true)).
+// LockEvents emits EventScreenLock when coffer's session locks or stops
+// being the one in front, and EventSleep when the machine is about to
+// sleep (Manager.PrepareForSleep(true)). A session lock is any of:
+//
+//   - Session.Lock: logind asks the screen locker to lock (`loginctl
+//     lock-session`, Manager.LockSessions);
+//   - LockedHint becoming true (PropertiesChanged): GNOME, KDE and most
+//     desktops lock the screen themselves (Super+L, idle auto-lock, lid
+//     close) and only report it through SetLockedHint, never through
+//     Session.Lock (audit D-01);
+//   - Active becoming false: a switch to another session or VT (audit
+//     D-01 ruling);
+//   - the session being removed (logout; audit D-03).
+//
+// The session is not resolved once for good (audit D-03): on every
+// SessionNew and SessionRemoved it is resolved again (see ownSession), and
+// when it changes the session subscriptions move to the new one; if that
+// one is already locked, that is reported at once.
 //
 // Any bus peer can send look-alike signals, and a unicast signal reaches
 // coffer whatever its match rules say. So the subscriptions name logind's
@@ -149,13 +164,18 @@ const (
 // NameOwnerChanged (accepted only from org.freedesktop.DBus itself)
 // moves the subscriptions to the new owner.
 //
-// If coffer has no session (see ownSession) only sleep is watched. The
+// If coffer has no session only sleep (and new sessions) is watched. The
 // channel is closed when sys closes, and whenever the watcher cannot go
 // on delivering events: a subscription that ends, or one that cannot be
-// renewed after logind restarted. The agent then locks the vault and
-// records that lock events are no longer watched (final-review I1: fail
-// closed, never a silent watcher without events). At most a few events
-// are queued; a lock that is already pending is enough.
+// renewed. The agent then locks the vault and records that lock events
+// are no longer watched (final-review I1: fail closed, never a silent
+// watcher without events). At most a few events are queued; a lock that
+// is already pending is enough.
+//
+// Not covered: logind gives no delay inhibitor to this client (that needs
+// unix-fd passing, which coffer's D-Bus client refuses), so the vault is
+// re-locked in a race with the suspend (docs/security/known-limitations.md
+// §20, audit D-02).
 func LockEvents(sys *dbus.Conn) (<-chan string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), dbus.DefaultTimeout)
 	defer cancel()
@@ -185,52 +205,167 @@ func LockEvents(sys *dbus.Conn) (<-chan string, error) {
 }
 
 type lockWatch struct {
-	sys         *dbus.Conn
-	owner       string          // logind's unique name ("" while it is gone)
-	sess        dbus.ObjectPath // "" if coffer has no session
-	sleep, lock <-chan *dbus.Signal
+	sys   *dbus.Conn
+	owner string          // logind's unique name ("" while it is gone)
+	sess  dbus.ObjectPath // "" if coffer has no session
+
+	sleep, sessNew, sessRemoved <-chan *dbus.Signal // from the manager
+	lock, props                 <-chan *dbus.Signal // for sess
 }
 
-// subscribe subscribes to PrepareForSleep and (with a session) Lock from
-// the current owner.
+func (w *lockWatch) managerRule(member string) string {
+	return "type='signal',sender='" + w.owner + "',interface='" + login1Manager +
+		"',member='" + member + "',path='" + login1Path + "'"
+}
+
+// subscribe subscribes to PrepareForSleep, SessionNew and SessionRemoved
+// and (with a session) to the session's signals, from the current owner.
 func (w *lockWatch) subscribe() error {
 	if w.owner == "" {
 		return nil
 	}
-	var err error
-	w.sleep, err = w.sys.Subscribe("type='signal',sender='" + w.owner + "',interface='" + login1Manager +
-		"',member='PrepareForSleep',path='" + login1Path + "'")
-	if err != nil {
-		return err
-	}
-	if w.sess != "" {
-		w.lock, err = w.sys.Subscribe("type='signal',sender='" + w.owner + "',interface='" + login1Session +
-			"',member='Lock',path='" + string(w.sess) + "'")
+	for _, s := range []struct {
+		ch     *<-chan *dbus.Signal
+		member string
+	}{{&w.sleep, "PrepareForSleep"}, {&w.sessNew, "SessionNew"}, {&w.sessRemoved, "SessionRemoved"}} {
+		ch, err := w.sys.Subscribe(w.managerRule(s.member))
 		if err != nil {
 			w.unsubscribe()
 			return err
 		}
+		*s.ch = ch
+	}
+	if err := w.subscribeSession(); err != nil {
+		w.unsubscribe()
+		return err
 	}
 	return nil
 }
 
+// subscribeSession subscribes to Session.Lock and to the session's
+// PropertiesChanged (LockedHint, Active) of w.sess, if any.
+func (w *lockWatch) subscribeSession() error {
+	if w.owner == "" || w.sess == "" {
+		return nil
+	}
+	var err error
+	w.lock, err = w.sys.Subscribe("type='signal',sender='" + w.owner + "',interface='" + login1Session +
+		"',member='Lock',path='" + string(w.sess) + "'")
+	if err != nil {
+		return err
+	}
+	w.props, err = w.sys.Subscribe("type='signal',sender='" + w.owner + "',interface='" + propsIface +
+		"',member='PropertiesChanged',path='" + string(w.sess) + "',arg0='" + login1Session + "'")
+	if err != nil {
+		w.unsubscribeSession()
+		return err
+	}
+	return nil
+}
+
+func (w *lockWatch) unsubscribeSession() {
+	for _, ch := range []*<-chan *dbus.Signal{&w.lock, &w.props} {
+		if *ch != nil {
+			w.sys.Unsubscribe(*ch)
+		}
+		*ch = nil
+	}
+}
+
 func (w *lockWatch) unsubscribe() {
-	if w.sleep != nil {
-		w.sys.Unsubscribe(w.sleep)
+	for _, ch := range []*<-chan *dbus.Signal{&w.sleep, &w.sessNew, &w.sessRemoved} {
+		if *ch != nil {
+			w.sys.Unsubscribe(*ch)
+		}
+		*ch = nil
 	}
-	if w.lock != nil {
-		w.sys.Unsubscribe(w.lock)
+	w.unsubscribeSession()
+}
+
+// lockedNow reads the session's LockedHint (false if it cannot be read:
+// the subscriptions report later changes either way).
+func (w *lockWatch) lockedNow() bool {
+	if w.owner == "" || w.sess == "" {
+		return false
 	}
-	w.sleep, w.lock = nil, nil
+	ctx, cancel := context.WithTimeout(context.Background(), dbus.DefaultTimeout)
+	defer cancel()
+	v, err := getProp(ctx, w.sys, w.owner, w.sess, login1Session, "LockedHint")
+	if err != nil {
+		return false
+	}
+	b, ok := v.Value.(bool)
+	return ok && v.Sig == "b" && b
+}
+
+// resolve resolves coffer's session again and, if it changed, moves the
+// session subscriptions to it. It reports whether the new session is
+// locked already; an error means its signals cannot be subscribed.
+func (w *lockWatch) resolve() (locked bool, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), dbus.DefaultTimeout)
+	sess, rerr := ownSession(ctx, w.sys, w.owner)
+	cancel()
+	if rerr != nil {
+		sess = "" // as at start: no session, only sleep and new sessions
+	}
+	if sess == w.sess {
+		return false, nil
+	}
+	w.unsubscribeSession()
+	w.sess = sess
+	if err := w.subscribeSession(); err != nil {
+		return false, err
+	}
+	return w.lockedNow(), nil
+}
+
+// propsLock reports whether a PropertiesChanged of the session interface
+// (body sa{sv}as) means a lock: LockedHint true or Active false, given in
+// the change or, when only invalidated, read again from logind.
+func (w *lockWatch) propsLock(body []any) bool {
+	if len(body) != 3 || body[0] != any(login1Session) {
+		return false
+	}
+	changed, ok1 := body[1].(map[string]dbus.Variant)
+	invalidated, ok2 := body[2].([]string)
+	if !ok1 || !ok2 {
+		return false
+	}
+	isBool := func(v dbus.Variant, want bool) bool {
+		b, ok := v.Value.(bool)
+		return ok && v.Sig == "b" && b == want
+	}
+	if v, ok := changed["LockedHint"]; ok && isBool(v, true) {
+		return true
+	}
+	if v, ok := changed["Active"]; ok && isBool(v, false) {
+		return true
+	}
+	for _, name := range invalidated {
+		if name != "LockedHint" && name != "Active" {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), dbus.DefaultTimeout)
+		v, err := getProp(ctx, w.sys, w.owner, w.sess, login1Session, name)
+		cancel()
+		if err == nil && isBool(v, name == "LockedHint") {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *lockWatch) run(owners <-chan *dbus.Signal, out chan<- string) {
 	defer close(out)
+	defer w.unsubscribe()
 	emit := func(ev string) {
 		select {
 		case out <- ev:
 		default: // a lock is already pending
 		}
+	}
+	fromOwner := func(s *dbus.Signal, path dbus.ObjectPath) bool {
+		return s.Sender == w.owner && s.Path == path
 	}
 	for {
 		select {
@@ -250,18 +385,59 @@ func (w *lockWatch) run(owners <-chan *dbus.Signal, out chan<- string) {
 			if err := w.subscribe(); err != nil {
 				return // no events from the new logind: stop visibly
 			}
+			if w.lockedNow() {
+				emit(EventScreenLock)
+			}
 		case s, ok := <-w.sleep:
 			if !ok {
 				return // the subscription ended: stop visibly
 			}
-			if b, ok := one[bool](s.Body); ok && b && s.Sender == w.owner && s.Path == login1Path {
+			if b, ok := one[bool](s.Body); ok && b && fromOwner(s, login1Path) {
 				emit(EventSleep)
 			}
 		case s, ok := <-w.lock:
 			if !ok {
-				return // the subscription ended: stop visibly
+				return
 			}
-			if s.Sender == w.owner && s.Path == w.sess {
+			if fromOwner(s, w.sess) {
+				emit(EventScreenLock)
+			}
+		case s, ok := <-w.props:
+			if !ok {
+				return
+			}
+			if fromOwner(s, w.sess) && w.propsLock(s.Body) {
+				emit(EventScreenLock)
+			}
+		case s, ok := <-w.sessNew:
+			if !ok {
+				return
+			}
+			if !fromOwner(s, login1Path) {
+				continue
+			}
+			locked, err := w.resolve()
+			if err != nil {
+				return
+			}
+			if locked {
+				emit(EventScreenLock)
+			}
+		case s, ok := <-w.sessRemoved:
+			if !ok {
+				return
+			}
+			if !fromOwner(s, login1Path) || len(s.Body) != 2 {
+				continue
+			}
+			if p, _ := s.Body[1].(dbus.ObjectPath); p != "" && p == w.sess {
+				emit(EventScreenLock) // coffer's session ended: fail closed
+			}
+			locked, err := w.resolve()
+			if err != nil {
+				return
+			}
+			if locked {
 				emit(EventScreenLock)
 			}
 		}

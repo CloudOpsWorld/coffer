@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"time"
 
 	"coffer/internal/dbus"
 	"coffer/internal/hw"
@@ -47,6 +48,37 @@ func TestRealLockEvents(t *testing.T) {
 	}
 	if _, err := LockEvents(c); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Audit D-01 against the real logind: setting coffer's own session's
+// LockedHint (what a desktop's screen locker does) is a screen-lock event.
+// The hint is set back to false afterwards. Skips without a session.
+func TestRealLockedHint(t *testing.T) {
+	c := realSystemBus(t)
+	owner, err := c.GetNameOwner(context.Background(), login1Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := ownSession(context.Background(), c, owner)
+	if err != nil {
+		t.Skip("no session:", err)
+	}
+	ev, err := LockEvents(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Call(login1Name, string(sess), login1Session, "SetLockedHint", true); err != nil {
+		t.Skip("SetLockedHint refused:", err)
+	}
+	t.Cleanup(func() { c.Call(login1Name, string(sess), login1Session, "SetLockedHint", false) })
+	select {
+	case e := <-ev:
+		if e != EventScreenLock {
+			t.Fatal(e)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no screen-lock event for LockedHint=true")
 	}
 }
 

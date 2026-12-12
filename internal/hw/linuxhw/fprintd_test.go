@@ -27,6 +27,7 @@ const (
 	fakeSession    = dbus.ObjectPath("/org/freedesktop/login1/session/_31")
 	fakeDevice     = dbus.ObjectPath("/net/reactivated/Fprint/Device/0")
 	managerSession = dbus.ObjectPath("/org/freedesktop/login1/session/c2")
+	fakeSession2   = dbus.ObjectPath("/org/freedesktop/login1/session/_32")
 )
 
 type fakeSystem struct {
@@ -42,6 +43,8 @@ type fakeSystem struct {
 	before    func(b *dbustest.Bus) // run before VerifyStart's reply
 	manager   bool                  // GetSessionByPID returns a class=manager session
 	verifyErr string
+	display   dbus.ObjectPath // User.Display's session ("" = fakeSession, "/" = none)
+	locked    bool            // Session.LockedHint
 }
 
 func (f *fakeSystem) handle(m *dbus.Message) ([]any, *dbus.Error) {
@@ -60,11 +63,18 @@ func (f *fakeSystem) handle(m *dbus.Message) ([]any, *dbus.Error) {
 		return []any{dbus.ObjectPath("/org/freedesktop/login1/user/_1000")}, nil
 	case "org.freedesktop.DBus.Properties.Get":
 		if m.Path() == "/org/freedesktop/login1/user/_1000" && reflect.DeepEqual(m.Body, []any{"org.freedesktop.login1.User", "Display"}) {
-			return []any{dbus.Variant{Sig: "(so)", Value: []any{"1", fakeSession}}}, nil
+			d := f.display
+			if d == "" {
+				d = fakeSession
+			}
+			return []any{dbus.Variant{Sig: "(so)", Value: []any{"1", d}}}, nil
+		}
+		if reflect.DeepEqual(m.Body, []any{"org.freedesktop.login1.Session", "LockedHint"}) && (m.Path() == fakeSession || m.Path() == fakeSession2) {
+			return []any{dbus.Variant{Sig: "b", Value: f.locked}}, nil
 		}
 		if reflect.DeepEqual(m.Body, []any{"org.freedesktop.login1.Session", "Class"}) {
 			switch m.Path() {
-			case fakeSession:
+			case fakeSession, fakeSession2:
 				return []any{dbus.Variant{Sig: "s", Value: "user"}}, nil
 			case managerSession:
 				return []any{dbus.Variant{Sig: "s", Value: "manager"}}, nil
@@ -273,7 +283,9 @@ func TestLockEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m := f.bus.Matches(); len(m) != 3 { // NameOwnerChanged, PrepareForSleep, Lock
+	// NameOwnerChanged, PrepareForSleep, SessionNew, SessionRemoved, Lock,
+	// PropertiesChanged (audit D-01, D-03).
+	if m := f.bus.Matches(); len(m) != 6 {
 		t.Fatalf("matches %q", m)
 	}
 	b := f.bus
