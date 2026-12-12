@@ -89,6 +89,9 @@ type Server struct {
 	// afterPINVerify (tests) runs between device-pin's passphrase check
 	// and its enrollment.
 	afterPINVerify func()
+	// afterAuthorize (tests) runs in use between the authorisation and the
+	// re-check under s.mu.
+	afterAuthorize func()
 	// mu serialises all vault and audit-log mutations. It is not held across
 	// presence prompts, unlock's vault.Open, or passwd's PreparePassphrase
 	// (backend secret + KDF); those re-check epoch afterwards.
@@ -476,9 +479,12 @@ func (s *Server) attach(v *vault.Vault) (quarantined string, err error) {
 // requester r, writing an audit event of the given kind (audit.KindReveal,
 // audit.KindSSHSign). The caller must wipe the secret. Returns ErrLocked,
 // ErrDenied, ErrPresenceUnavailable or vault.ErrNotFound on refusal; nothing is revealed if the
-// audit record cannot be written.
+// audit record cannot be written. A reveal of an ssh-key item is an export
+// of its private key (policy.ActionExport: never covered by a grace grant,
+// always prompted as such); a KindSSHSign use through Use is never graced
+// (it carries no session binding: see UseSSHKey).
 func (s *Server) Use(ctx context.Context, nameOrID string, r policy.Requester, kind string) (vault.Item, []byte, error) {
-	return s.use(ctx, nameOrID, r, kind, "", nil)
+	return s.use(ctx, nameOrID, r, kind, useSpec{use: policy.Use{Graceable: true}}, nil)
 }
 
 // SecretCheck consumes a revealed secret before the use is recorded (e.g.
@@ -486,12 +492,36 @@ func (s *Server) Use(ctx context.Context, nameOrID string, r policy.Requester, k
 // it returns the audit decision to record (e.g. "key-mismatch") and an error.
 type SecretCheck func(secret []byte) (decision string, err error)
 
+// useSpec is what a caller of use adds to the request.
+type useSpec struct {
+	keyFP string     // ssh-sign: the key fingerprint, recorded in Key
+	use   policy.Use // Action is derived from the kind and item type when empty
+	note  string     // appended to the audit Method (e.g. the session binding)
+}
+
+// actionFor maps an audit kind and item to the policy action (P4).
+func actionFor(kind string, it vault.Item) string {
+	switch {
+	case kind == audit.KindSSHSign:
+		return policy.ActionSign
+	case it.Type == vault.TypeSSHKey:
+		return policy.ActionExport
+	}
+	return policy.ActionReveal
+}
+
 // use is Use with keyFP recorded in the audit events (ssh-sign). For
 // audit.KindSSHSign only ssh-key items are eligible. With check, the secret
 // is handed to check (with s.mu held) and wiped, never returned; the allow
 // event is written only if check succeeds, a denied event with check's
 // decision otherwise.
-func (s *Server) use(ctx context.Context, nameOrID string, r policy.Requester, kind, keyFP string, check SecretCheck) (vault.Item, []byte, error) {
+//
+// The gate snapshot is taken under s.mu together with the item read, and
+// the item is re-read after the authorisation: an edit or delete landing
+// in between aborts with ErrConflict, so a secret is never released under a
+// prompt or grant that named an older version (B-07).
+func (s *Server) use(ctx context.Context, nameOrID string, r policy.Requester, kind string, spec useSpec, check SecretCheck) (vault.Item, []byte, error) {
+	keyFP := spec.keyFP
 	s.mu.Lock()
 	if s.v == nil {
 		e := event(audit.KindDenied, &r)
@@ -507,21 +537,33 @@ func (s *Server) use(ctx context.Context, nameOrID string, r policy.Requester, k
 	v, epoch := s.v, s.epoch
 	s.touchLocked()
 	it, err := v.Get(nameOrID)
-	s.mu.Unlock()
 	if err == nil && kind == audit.KindSSHSign && it.Type != vault.TypeSSHKey {
 		err = vault.ErrNotFound
 	}
 	if err != nil {
+		s.mu.Unlock()
 		return vault.Item{}, nil, err
 	}
+	u := spec.use
+	if u.Action == "" {
+		u.Action = actionFor(kind, it)
+	}
+	u.Snap = s.gate.Snapshot(it.ID)
+	s.mu.Unlock()
 
 	if r.Exe == "" {
 		// Unidentified peer: never consult or record a grace grant (they are
 		// keyed by exe); confirm every use.
-		it.Policy = vault.Policy{Mode: vault.PolicyConfirm}
+		u.Graceable = false
 		r.Exe = displayExe(r)
 	}
-	method, aerr := s.gate.Authorize(ctx, it, r) // may prompt: s.mu not held
+	method, aerr := s.gate.Authorize(ctx, it, r, u) // may prompt: s.mu not held
+	if s.afterAuthorize != nil {
+		s.afterAuthorize()
+	}
+	if spec.note != "" {
+		method += "; " + spec.note
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -532,6 +574,11 @@ func (s *Server) use(ctx context.Context, nameOrID string, r policy.Requester, k
 		return vault.Item{}, nil, ErrLocked
 	}
 	s.touchLocked()
+	if aerr == nil {
+		if cur, err := v.Get(it.ID); err != nil || cur.ID != it.ID || cur.Version != it.Version {
+			aerr = policy.ErrRevoked // changed since it was read (B-07)
+		}
+	}
 	if errors.Is(aerr, policy.ErrRevoked) {
 		// The item was edited or deleted while the prompt was open: a
 		// conflict (retry), not a presence failure (M-new-1).

@@ -1,5 +1,5 @@
 // Package policy decides whether a secret use needs a presence prompt or is
-// covered by a per-(item, executable) grace window.
+// covered by a per-(item, executable, action) grace window.
 package policy
 
 import (
@@ -25,13 +25,55 @@ var ErrLocked = fmt.Errorf("policy: locked during prompt: %w", hw.ErrUnavailable
 // ErrRevoked is returned when the item was revoked while a prompt was in flight.
 var ErrRevoked = fmt.Errorf("policy: item revoked during prompt: %w", hw.ErrUnavailable)
 
-type graceKey struct{ item, exe string }
+// Actions a use is authorised for (audit B-01, pinned interface P4). A
+// grace grant is keyed on (item, exe, action): a grant made for one action
+// never covers another. Only ActionSign is ever graceable, so an SSH
+// signing grant can never release the private key (ActionExport).
+const (
+	ActionSign   = "sign"   // one SSH signature with an ssh-key item
+	ActionReveal = "reveal" // the secret of a non-ssh-key item leaves the agent
+	ActionCopy   = "copy"   // reserved: the secret goes to the clipboard
+	ActionUse    = "use"    // reserved: the secret is used inside the agent
+	ActionExport = "export" // the private key of an ssh-key item leaves the agent
+)
+
+// Use describes one authorisation request.
+type Use struct {
+	// Action is one of the Action constants.
+	Action string
+	// Graceable: the caller allows a grace window for this use. Grace still
+	// applies only to ActionSign on an ssh-key item with policy grace; the
+	// SSH agent sets it only for a connection whose every session-bind is
+	// valid and not forwarded (P5). An approval of a use that is not
+	// graceable records no grant.
+	Graceable bool
+	// Reason (optional) replaces the default prompt reason for Action. Keep
+	// it short and fixed: it is cut at hw.PromptReasonMax.
+	Reason string
+	// Detail (optional) is shown in the prompt's item text before the
+	// item name (the item text is what is cut when the prompt is too
+	// long, from its end, so what matters most goes first).
+	Detail string
+	// Snap (optional) is the gate state taken together with the read of
+	// the item (Gate.Snapshot): a revoke or reset after it voids the use.
+	// Zero means "take it now".
+	Snap Snapshot
+}
+
+// Snapshot records the gate's lock generation and an item's revoke
+// generation at one moment (see Gate.Snapshot).
+type Snapshot struct {
+	gen, rev uint64
+	ok       bool
+}
+
+type graceKey struct{ item, exe, action string }
 
 // Gate enforces per-item presence policy. Safe for concurrent use.
 //
 // The mutex is never held across Presence.Confirm. Consequently two
-// concurrent requests for the same (item, exe) may both prompt; each
-// approval records a grant (the later expiry wins).
+// concurrent requests for the same (item, exe, action) may both prompt;
+// each approval records a grant (the later expiry wins).
 type Gate struct {
 	p      hw.Presence
 	now    func() time.Time
@@ -41,7 +83,10 @@ type Gate struct {
 	revGen map[string]uint64 // per-item revoke generation
 }
 
-// New returns a Gate using p for prompts and now as its clock.
+// New returns a Gate using p for prompts and now as its clock. The clock
+// should be a wall clock (time.Now().Round(0)): a monotonic clock stops
+// during suspend on Linux and macOS, which would stretch grace windows by
+// the time asleep (B-14).
 func New(p hw.Presence, now func() time.Time) *Gate {
 	return &Gate{p: p, now: now, grants: map[graceKey]time.Time{}, revGen: map[string]uint64{}}
 }
@@ -67,6 +112,17 @@ func (g *Gate) Revoke(itemID string) {
 	g.mu.Unlock()
 }
 
+// Snapshot returns the current lock and revoke generations for itemID.
+// Take it under the same lock as the read of the item (the agent's s.mu,
+// which also covers its Revoke and Reset calls), and pass it in Use.Snap:
+// an edit landing between that read and Authorize then voids the use
+// (B-07) instead of letting a grant for the old version be recorded.
+func (g *Gate) Snapshot(itemID string) Snapshot {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return Snapshot{gen: g.gen, rev: g.revGen[itemID], ok: true}
+}
+
 // Clean makes s safe to show in a presence prompt: control and format
 // (unicode.Cf, e.g. bidi overrides) characters become '?', and the result is
 // capped at 256 runes. (Implemented by hw.CleanText, so the vault package,
@@ -75,46 +131,91 @@ func Clean(s string) string { return hw.CleanText(s) }
 
 func clean(s string) string { return Clean(s) }
 
-func graceWindow(it vault.Item) time.Duration {
+// graceWindow is the grace window a use may get: only an SSH signature
+// (ActionSign) the caller marked graceable, with an ssh-key item whose
+// policy is grace.
+func graceWindow(it vault.Item, u Use) time.Duration {
+	if u.Action != ActionSign || !u.Graceable {
+		return 0
+	}
 	if it.Type != vault.TypeSSHKey || it.Policy.Mode != vault.PolicyGrace || it.Policy.GraceMinutes <= 0 {
 		return 0
 	}
 	return time.Duration(it.Policy.GraceMinutes) * time.Minute
 }
 
+// reasonFor is the default prompt reason of an action.
+func reasonFor(it vault.Item, action string) string {
+	switch action {
+	case ActionSign:
+		return "use ssh key"
+	case ActionExport:
+		return "EXPORT private key"
+	case ActionCopy:
+		return "copy secret"
+	}
+	if it.Type == vault.TypeSSHKey {
+		return "EXPORT private key" // never let a reveal of a key read like a signature
+	}
+	return "reveal secret"
+}
+
+func (g *Gate) valid(s Snapshot, itemID string) error {
+	if g.gen != s.gen {
+		return ErrLocked
+	}
+	if g.revGen[itemID] != s.rev {
+		return ErrRevoked
+	}
+	return nil
+}
+
 // Authorize returns "grace" if a live grace window covers the use, or
 // "presence" after the user approves a prompt. Denied or failed prompts
 // record nothing.
-func (g *Gate) Authorize(ctx context.Context, it vault.Item, r Requester) (string, error) {
+func (g *Gate) Authorize(ctx context.Context, it vault.Item, r Requester, u Use) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", fmt.Errorf("policy: %w: %v", hw.ErrUnavailable, err)
 	}
-	win := graceWindow(it)
-	key := graceKey{it.ID, r.Exe}
+	if u.Action == "" {
+		return "", fmt.Errorf("policy: no action given")
+	}
+	win := graceWindow(it, u)
+	key := graceKey{it.ID, r.Exe, u.Action}
 	g.mu.Lock()
-	gen, rev := g.gen, g.revGen[it.ID]
-	g.mu.Unlock()
+	snap := u.Snap
+	if !snap.ok {
+		snap = Snapshot{gen: g.gen, rev: g.revGen[it.ID], ok: true}
+	}
+	if err := g.valid(snap, it.ID); err != nil {
+		g.mu.Unlock()
+		return "", err
+	}
 	if win > 0 {
-		g.mu.Lock()
 		exp, ok := g.grants[key]
 		if ok && !g.now().Before(exp) {
 			delete(g.grants, key)
 			ok = false
 		}
-		g.mu.Unlock()
 		if ok {
+			g.mu.Unlock()
 			return "grace", nil
 		}
 	}
+	g.mu.Unlock()
 
 	// The exe's and parents' base names always stay visible (the path is
 	// requester-chosen); see hw.RequesterText.
 	req := hw.RequesterText(r.Exe, r.Chain, hw.PromptRequesterMax)
-	reason := "reveal secret"
-	if it.Type == vault.TypeSSHKey {
-		reason = "use ssh key"
+	reason := u.Reason
+	if reason == "" {
+		reason = reasonFor(it, u.Action)
 	}
-	if err := g.p.Confirm(ctx, hw.SanitizePrompt(hw.Prompt{Item: it.Name, Requester: req, Reason: reason}, clean)); err != nil {
+	item := it.Name
+	if u.Detail != "" {
+		item = u.Detail + " " + it.Name
+	}
+	if err := g.p.Confirm(ctx, hw.SanitizePrompt(hw.Prompt{Item: item, Requester: req, Reason: reason}, clean)); err != nil {
 		if ctx.Err() != nil {
 			return "", fmt.Errorf("policy: %w: %v", hw.ErrUnavailable, ctx.Err())
 		}
@@ -122,11 +223,8 @@ func (g *Gate) Authorize(ctx context.Context, it vault.Item, r Requester) (strin
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.gen != gen {
-		return "", ErrLocked
-	}
-	if g.revGen[it.ID] != rev {
-		return "", ErrRevoked
+	if err := g.valid(snap, it.ID); err != nil {
+		return "", err
 	}
 	if win > 0 {
 		if exp := g.now().Add(win); exp.After(g.grants[key]) {

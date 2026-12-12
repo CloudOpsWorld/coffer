@@ -213,7 +213,7 @@ func (s *Server) SSHKeys(_ policy.Requester) ([]vault.Item, error) {
 // ssh-sign with the key fingerprint, and the secret is only lent to sign
 // (see use): the allow event is written only once sign has succeeded.
 func (s *Server) UseSSHKey(ctx context.Context, id, fingerprint string, r policy.Requester, sign func(secret []byte) (string, error)) error {
-	_, _, err := s.use(ctx, id, r, audit.KindSSHSign, fingerprint, sign)
+	_, _, err := s.use(ctx, id, r, audit.KindSSHSign, useSpec{keyFP: fingerprint, use: policy.Use{Graceable: true}}, sign)
 	return err
 }
 

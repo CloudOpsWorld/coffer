@@ -47,7 +47,7 @@ func TestConfirmEveryUsePromptsEachTime(t *testing.T) {
 	g, fp, _ := setup(nil)
 	it := vault.Item{ID: "p", Name: "pw", Type: vault.TypePassword, Policy: vault.Policy{Mode: vault.PolicyConfirm}}
 	for i := 0; i < 2; i++ {
-		m, err := g.Authorize(context.Background(), it, reqA)
+		m, err := g.Authorize(context.Background(), it, reqA, sign)
 		if err != nil || m != "presence" {
 			t.Fatalf("got %q %v", m, err)
 		}
@@ -63,11 +63,11 @@ func TestConfirmEveryUsePromptsEachTime(t *testing.T) {
 func TestGraceSkipsWithinWindow(t *testing.T) {
 	g, fp, c := setup(nil)
 	it := sshItem(5)
-	if m, _ := g.Authorize(context.Background(), it, reqA); m != "presence" {
+	if m, _ := g.Authorize(context.Background(), it, reqA, sign); m != "presence" {
 		t.Fatal(m)
 	}
 	c.t = c.t.Add(4 * time.Minute)
-	m, err := g.Authorize(context.Background(), it, reqA)
+	m, err := g.Authorize(context.Background(), it, reqA, sign)
 	if err != nil || m != "grace" || fp.n() != 1 {
 		t.Fatalf("%q %v %d", m, err, fp.n())
 	}
@@ -78,7 +78,7 @@ func TestGraceExpires(t *testing.T) {
 	it := sshItem(5)
 	must(t, g, context.Background(), it, reqA)
 	c.t = c.t.Add(5 * time.Minute)
-	m, _ := g.Authorize(context.Background(), it, reqA)
+	m, _ := g.Authorize(context.Background(), it, reqA, sign)
 	if m != "presence" || fp.n() != 2 {
 		t.Fatalf("%q %d", m, fp.n())
 	}
@@ -88,7 +88,7 @@ func TestGraceIsPerExecutable(t *testing.T) {
 	g, fp, _ := setup(nil)
 	it := sshItem(5)
 	must(t, g, context.Background(), it, reqA)
-	m, _ := g.Authorize(context.Background(), it, Requester{PID: 2, Exe: "/bin/other"})
+	m, _ := g.Authorize(context.Background(), it, Requester{PID: 2, Exe: "/bin/other"}, sign)
 	if m != "presence" || fp.n() != 2 {
 		t.Fatalf("%q %d", m, fp.n())
 	}
@@ -117,13 +117,13 @@ func TestZeroGraceIsConfirm(t *testing.T) {
 func TestDeniedPropagates(t *testing.T) {
 	g, fp, _ := setup(hw.ErrDenied)
 	it := sshItem(5)
-	if _, err := g.Authorize(context.Background(), it, reqA); !errors.Is(err, hw.ErrDenied) {
+	if _, err := g.Authorize(context.Background(), it, reqA, sign); !errors.Is(err, hw.ErrDenied) {
 		t.Fatal(err)
 	}
 	fp.mu.Lock()
 	fp.err = nil
 	fp.mu.Unlock()
-	if m, _ := g.Authorize(context.Background(), it, reqA); m != "presence" {
+	if m, _ := g.Authorize(context.Background(), it, reqA, sign); m != "presence" {
 		t.Fatalf("denied must not record grant, got %q", m)
 	}
 }
@@ -143,14 +143,14 @@ func TestCancelledContext(t *testing.T) {
 	g, _, _ := setup(nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := g.Authorize(ctx, sshItem(5), reqA); !errors.Is(err, hw.ErrUnavailable) {
+	if _, err := g.Authorize(ctx, sshItem(5), reqA, sign); !errors.Is(err, hw.ErrUnavailable) {
 		t.Fatal(err)
 	}
 }
 
 func must(t *testing.T, g *Gate, ctx context.Context, it vault.Item, r Requester) {
 	t.Helper()
-	if _, err := g.Authorize(ctx, it, r); err != nil {
+	if _, err := g.Authorize(ctx, it, r, sign); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -174,7 +174,7 @@ func TestResetDuringPromptDiscardsGrant(t *testing.T) {
 	g := New(bp, (&clock{t: time.Unix(1000, 0)}).now)
 	it := sshItem(5)
 	done := make(chan error, 1)
-	go func() { _, err := g.Authorize(context.Background(), it, reqA); done <- err }()
+	go func() { _, err := g.Authorize(context.Background(), it, reqA, sign); done <- err }()
 	<-bp.started
 	g.Reset()
 	close(bp.release)
@@ -182,7 +182,7 @@ func TestResetDuringPromptDiscardsGrant(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 	go func() { <-bp.started }()
-	m, err := g.Authorize(context.Background(), it, reqA)
+	m, err := g.Authorize(context.Background(), it, reqA, sign)
 	if err != nil || m != "presence" {
 		t.Fatalf("grant survived reset: %q %v", m, err)
 	}
@@ -193,7 +193,7 @@ func TestCancelDuringConfirm(t *testing.T) {
 	g := New(bp, (&clock{t: time.Unix(1000, 0)}).now)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { _, err := g.Authorize(ctx, sshItem(5), reqA); done <- err }()
+	go func() { _, err := g.Authorize(ctx, sshItem(5), reqA, sign); done <- err }()
 	<-bp.started
 	cancel()
 	if err := <-done; !errors.Is(err, hw.ErrUnavailable) {
@@ -239,7 +239,7 @@ func TestRevokeDuringPromptDiscardsGrant(t *testing.T) {
 	g := New(bp, (&clock{t: time.Unix(1000, 0)}).now)
 	it := sshItem(5)
 	done := make(chan error, 1)
-	go func() { _, err := g.Authorize(context.Background(), it, reqA); done <- err }()
+	go func() { _, err := g.Authorize(context.Background(), it, reqA, sign); done <- err }()
 	<-bp.started
 	g.Revoke(it.ID)
 	close(bp.release)
@@ -264,7 +264,7 @@ func TestPromptItemCleaned(t *testing.T) {
 	g, fp, _ := setup(nil)
 	name := "pw" + string(rune(0x202E)) + "txt.exe" + string(rune(0x200B))
 	it := vault.Item{ID: "p", Name: name, Type: vault.TypePassword, Policy: vault.Policy{Mode: vault.PolicyConfirm}}
-	if _, err := g.Authorize(context.Background(), it, reqA); err != nil {
+	if _, err := g.Authorize(context.Background(), it, reqA, sign); err != nil {
 		t.Fatal(err)
 	}
 	if got := fp.calls[0].Item; got != Clean(name) || strings.ContainsRune(got, 0x202E) || strings.ContainsRune(got, 0x200B) {
@@ -278,7 +278,7 @@ func TestAuthorizePromptCapped(t *testing.T) {
 	g := New(p, time.Now)
 	chain := []string{strings.Repeat("a", 200), strings.Repeat("b", 200)}
 	if _, err := g.Authorize(context.Background(), vault.Item{ID: "i", Name: "n", Type: vault.TypePassword},
-		Requester{Exe: strings.Repeat("e", 200), Chain: chain}); err != nil {
+		Requester{Exe: strings.Repeat("e", 200), Chain: chain}, sign); err != nil {
 		t.Fatal(err)
 	}
 	if n := len([]rune(got.Requester)); n > 256 {
@@ -289,3 +289,93 @@ func TestAuthorizePromptCapped(t *testing.T) {
 type presenceFunc func(context.Context, hw.Prompt) error
 
 func (f presenceFunc) Confirm(ctx context.Context, p hw.Prompt) error { return f(ctx, p) }
+
+var sign = Use{Action: ActionSign, Graceable: true}
+
+// B-01 / P4: a grant made for an SSH signature never covers an export of
+// the private key, an export always prompts with explicit wording and
+// records no grant.
+func TestSignGrantNeverCoversExport(t *testing.T) {
+	g, fp, _ := setup(nil)
+	it := sshItem(60)
+	must(t, g, context.Background(), it, reqA) // sign grant
+	for i := 0; i < 2; i++ {
+		m, err := g.Authorize(context.Background(), it, reqA, Use{Action: ActionExport, Graceable: true})
+		if err != nil || m != "presence" {
+			t.Fatalf("export %d: %q %v", i, m, err)
+		}
+	}
+	if fp.n() != 3 {
+		t.Fatalf("prompts=%d, want 3 (sign + 2 exports)", fp.n())
+	}
+	if r := fp.calls[1].Reason; !strings.HasPrefix(r, "EXPORT private key") {
+		t.Fatalf("export reason %q", r)
+	}
+	// A reveal of an ssh-key item reads as an export too.
+	if _, err := g.Authorize(context.Background(), it, reqA, Use{Action: ActionReveal}); err != nil {
+		t.Fatal(err)
+	}
+	if r := fp.calls[3].Reason; !strings.HasPrefix(r, "EXPORT private key") {
+		t.Fatalf("reveal of ssh key reason %q", r)
+	}
+	// The sign grant still works for signing.
+	if m, _ := g.Authorize(context.Background(), it, reqA, sign); m != "grace" {
+		t.Fatalf("sign after exports: %q", m)
+	}
+}
+
+// P5: an approval for a use the caller marked not graceable (unbound or
+// forwarded SSH connection) neither uses nor records a grant.
+func TestNotGraceableRecordsNoGrant(t *testing.T) {
+	g, fp, _ := setup(nil)
+	it := sshItem(60)
+	ng := Use{Action: ActionSign}
+	must2 := func(u Use, want string) {
+		t.Helper()
+		m, err := g.Authorize(context.Background(), it, reqA, u)
+		if err != nil || m != want {
+			t.Fatalf("%+v: %q %v, want %q", u, m, err, want)
+		}
+	}
+	must2(ng, "presence")
+	must2(sign, "presence") // no grant from the ungraceable approval
+	must2(sign, "grace")
+	must2(ng, "presence") // a grant is never used for an ungraceable use
+	if fp.n() != 3 {
+		t.Fatalf("prompts=%d", fp.n())
+	}
+}
+
+// B-07: a snapshot taken with the item read voids the use when the item
+// is revoked (or the gate reset) before Authorize runs: no prompt, no
+// grace, no grant.
+func TestSnapshotVoidsStaleUse(t *testing.T) {
+	g, fp, _ := setup(nil)
+	it := sshItem(60)
+	must(t, g, context.Background(), it, reqA)
+	snap := g.Snapshot(it.ID)
+	g.Revoke(it.ID)
+	u := sign
+	u.Snap = snap
+	if _, err := g.Authorize(context.Background(), it, reqA, u); !errors.Is(err, ErrRevoked) {
+		t.Fatalf("revoked: %v", err)
+	}
+	snap = g.Snapshot(it.ID)
+	g.Reset()
+	u.Snap = snap
+	if _, err := g.Authorize(context.Background(), it, reqA, u); !errors.Is(err, ErrLocked) {
+		t.Fatalf("reset: %v", err)
+	}
+	if fp.n() != 1 {
+		t.Fatalf("prompts=%d", fp.n())
+	}
+	// A grant recorded after a revoke that followed the snapshot is
+	// refused (the shortening case): approve, revoke during the prompt.
+	snap = g.Snapshot(it.ID)
+	u.Snap = snap
+	g2 := g
+	g.p = presenceFunc(func(ctx context.Context, p hw.Prompt) error { g2.Revoke(it.ID); return nil })
+	if _, err := g.Authorize(context.Background(), it, reqA, u); !errors.Is(err, ErrRevoked) {
+		t.Fatalf("revoke during prompt: %v", err)
+	}
+}
