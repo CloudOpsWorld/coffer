@@ -617,9 +617,10 @@ occurred.
   handle comes from the unauthenticated header. A modified handle and a
   really cleared TPM give the same "hardware gone" error and restore
   advice; coffer never deletes or re-enrolls anything because of it.
-- **Two dialogs for one change.** `passwd` and `coffer device upgrade`
+- **Several dialogs for one change.** `passwd` and `coffer device upgrade`
   show the named presence confirmation and then the backend's own key
-  prompt (Windows Hello, Secure Enclave): two OS dialogs.
+  prompts (Windows Hello, Secure Enclave: creating the new key and using
+  it): two or more OS dialogs for one approved change.
 - **Lockout is chip-wide on the TPM.** Wrong passphrases for a `tpm2-linux`
   vault count toward the TPM's dictionary-attack lockout, which other TPM
   users on the machine share. After the lockout coffer says how long to
