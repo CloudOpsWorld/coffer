@@ -325,8 +325,8 @@ func TestRunInjectsEnv(t *testing.T) {
 	if code := h.run("run", "--env", "TOKEN=gh", "--", exe); code != 7 {
 		t.Errorf("child exit code not propagated: %d", code)
 	}
-	if code := h.run("run", "--env", "TOKEN=gh"); code != 2 {
-		t.Errorf("run without command: exit %d, want 2", code)
+	if code := h.run("run", "--env", "TOKEN=gh"); code != ExitRunFailed {
+		t.Errorf("run without command: exit %d, want %d (C-10)", code, ExitRunFailed)
 	}
 }
 

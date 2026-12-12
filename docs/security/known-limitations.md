@@ -965,6 +965,12 @@ occurred.
   (echo off, at most 3 attempts, then `denied`) instead of a y/N answer;
   it fails closed (`unavailable`) when the vault is locked. Details and
   the residual risk: §1.
+- **Exit codes of `coffer run`** (audit C-10). `coffer run` passes the
+  command's exit code through, so its own failures use 125 (coffer
+  failed: denied, locked, no such item, usage; the message says which),
+  126 (the command cannot be run) and 127 (not found), as env(1) does.
+  A command that itself exits 125 to 127 is still ambiguous. `coffer
+  help` lists all exit codes.
 - **Several dialogs for one change.** `passwd` and `coffer device upgrade`
   show the named presence confirmation and then the backend's own key
   prompts (Windows Hello, Secure Enclave: creating the new key and using

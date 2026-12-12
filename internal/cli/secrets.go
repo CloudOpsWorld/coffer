@@ -168,8 +168,18 @@ func parseEnvSpec(s string) (envSpec, error) {
 
 // cmdRun runs a command with secrets in its environment only. The values
 // are built in buffers that are wiped once the child has started; the child
-// exit code is propagated.
+// exit code is propagated, and coffer's own failures exit 125, 126 or 127
+// (see ExitRunFailed).
 func cmdRun(e *Env, args []string) error {
+	err := runCommand(e, args)
+	var xe exitError
+	if err == nil || errors.Is(err, flag.ErrHelp) || errors.As(err, &xe) {
+		return err
+	}
+	return runFailure{err}
+}
+
+func runCommand(e *Env, args []string) error {
 	fs := flags(e, "run")
 	var envs multi
 	fs.Var(&envs, "env", "`NAME=item[:field]`: set NAME to the item's secret (or metadata field); repeatable")
@@ -241,7 +251,12 @@ func cmdRun(e *Env, args []string) error {
 	}
 	cmd.Env = nil
 	if err != nil {
-		return err
+		code := ExitRunCannotExec
+		if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+			code = ExitRunNotFound
+		}
+		fmt.Fprintf(e.Stderr, "coffer run: %s\n", clean(err.Error()))
+		return exitError{code}
 	}
 	err = cmd.Wait()
 	var ee *exec.ExitError

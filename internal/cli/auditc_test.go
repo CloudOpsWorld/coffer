@@ -159,3 +159,29 @@ func TestRecoveryKeyNotToPipe(t *testing.T) {
 		t.Fatalf("rotated key file %q", b2)
 	}
 }
+
+// C-10: `coffer run` passes the child's exit code through, so its own
+// failures use codes a child rarely means: 125 (coffer failed; the
+// message says why), 126 (cannot execute), 127 (command not found). The
+// help lists every exit code.
+func TestRunExitCodesAndHelp(t *testing.T) {
+	h := newHarness(t)
+	h.initUnlocked()
+	h.addToken("gh", "tok-123")
+	if code := h.run("run", "--env", "T=nosuch", "--", "x"); code != 125 || !strings.Contains(h.errb.String(), "no such item") {
+		t.Fatalf("run with a missing item: exit %d, stderr %q", code, h.errb.String())
+	}
+	if code := h.run("run", "--env", "T=gh", "--", "coffer-no-such-command-xyz"); code != 127 {
+		t.Fatalf("run of a missing command: exit %d, stderr %q", code, h.errb.String())
+	}
+	h.mustRun("lock")
+	if code := h.run("run", "--env", "T=gh", "--", "x"); code != 125 || !strings.Contains(h.errb.String(), "locked") {
+		t.Fatalf("run while locked: exit %d, stderr %q", code, h.errb.String())
+	}
+	h.mustRun("help")
+	for _, want := range []string{"exit codes:", "6 ", "locked out", "125", "127"} {
+		if !strings.Contains(h.out.String(), want) {
+			t.Errorf("help lacks %q:\n%s", want, h.out.String())
+		}
+	}
+}

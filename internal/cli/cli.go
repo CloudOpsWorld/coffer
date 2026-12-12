@@ -6,8 +6,10 @@
 // (package agent), which owns the unlocked vault, policy and audit log.
 //
 // Exit codes: 0 ok, 1 error, 2 usage, 3 denied, 4 locked, 5 no way to ask
-// for confirmation (the agent has no terminal). A command run by `coffer
-// run` exits with the child's code.
+// for confirmation (the agent has no terminal), 6 locked out. `coffer run`
+// exits with the child's code; its own failures are 125 (coffer failed),
+// 126 (the command cannot be run) and 127 (command not found), as for
+// env(1), so a script can tell them from the child's (audit C-10).
 package cli
 
 import (
@@ -39,7 +41,26 @@ const (
 	// locked out after too many wrong attempts; the message says how long
 	// to wait when that is known.
 	ExitLockedOut = 6
+	// ExitRunFailed, ExitRunCannotExec, ExitRunNotFound: `coffer run`'s own
+	// failures (the child's exit code is passed through, so 1-6 would be
+	// ambiguous there).
+	ExitRunFailed     = 125
+	ExitRunCannotExec = 126
+	ExitRunNotFound   = 127
 )
+
+// exitCodesHelp is the exit-code list of `coffer help`.
+const exitCodesHelp = `exit codes:
+  0  ok
+  1  error
+  2  usage error
+  3  denied (a confirmation was refused)
+  4  the vault is locked (run coffer unlock)
+  5  no way to ask for confirmation (run coffer agent in a terminal)
+  6  locked out after too many wrong attempts (the message says how long)
+  coffer run: the command's own exit code; coffer's failures are 125,
+  126 (the command cannot be run) and 127 (command not found)
+`
 
 // noPresenceMsg tells the user how to get presence prompts when the agent
 // can only ask on its own terminal (the software fallback; `coffer status`
@@ -94,6 +115,13 @@ type usageError struct{ msg string }
 func (e usageError) Error() string { return e.msg }
 
 func usagef(format string, a ...any) error { return usageError{fmt.Sprintf(format, a...)} }
+
+// runFailure wraps an error of `coffer run` itself (before the child
+// runs): reported as usual, but with exit code ExitRunFailed.
+type runFailure struct{ err error }
+
+func (r runFailure) Error() string { return r.err.Error() }
+func (r runFailure) Unwrap() error { return r.err }
 
 // exitError carries an explicit exit code (e.g. a child's, for run) without
 // a message.
@@ -166,6 +194,7 @@ func printUsage(w io.Writer) {
 	for _, c := range commands {
 		fmt.Fprintf(w, "  %-16s %s\n  %-16s   %s\n", c.name, c.args, "", c.help)
 	}
+	fmt.Fprint(w, "\n"+exitCodesHelp)
 }
 
 // report prints err (if any) and maps it to an exit code.
@@ -177,6 +206,10 @@ func report(e *Env, cmd string, err error) int {
 		return ExitOK
 	case errors.Is(err, flag.ErrHelp):
 		return ExitUsage // the FlagSet already printed its usage
+	case errors.As(err, new(runFailure)):
+		// coffer run's own failure: the usual message, exit 125 (C-10).
+		report(e, cmd, errors.Unwrap(err))
+		return ExitRunFailed
 	case errors.As(err, &ue):
 		fmt.Fprintf(e.Stderr, "coffer %s: %s\n", cmd, clean(ue.msg))
 		return ExitUsage
