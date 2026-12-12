@@ -686,19 +686,17 @@ func resolveCounter(h *header, ctr hw.Counter) (use, upgrade hw.Counter, err err
 }
 
 // moveAccepts reports whether a soft-guarded file recording the counter
-// move m (header CounterMove) is still the current vault although its
-// successor ctr is in use: the move has not completed. "<kind>@<value>":
-// ctr's instance kind is at exactly value, the value it had once set up
-// (a completed move writes value+1 and increments). A bare family: the
-// move was interrupted while the counter was being set up; accepted
-// (residual, known-limitations "interrupted counter move").
+// move m (header CounterMove, "<kind>@<value>") is still the current
+// vault although its successor ctr is in use: the move has not completed,
+// i.e. ctr's instance kind is at exactly value, the value it had once set
+// up (a completed move writes value+1 and increments). Anything else
+// (another kind, a counter that moved on, a record without a value) is
+// refused: a copy of the file taken during a move must not open once the
+// move completed (security review of the final fix wave).
 func moveAccepts(ctr hw.Counter, m string) (bool, error) {
 	kind, val, hasVal := strings.Cut(m, "@")
-	if hw.CounterFamily(kind) != hw.CounterFamily(hw.CounterKind(ctr)) {
+	if !hasVal || hw.CounterFamily(kind) != hw.CounterFamily(hw.CounterKind(ctr)) {
 		return false, nil
-	}
-	if !hasVal {
-		return true, nil
 	}
 	want, err := strconv.ParseUint(val, 10, 64)
 	if err != nil {
@@ -959,40 +957,43 @@ func (v *Vault) saveLocked() error {
 }
 
 // recordMoveLocked prepares a rebase onto a counter that needs setting up
-// (hw.ProvisionedCounter): if it is not set up yet, a structural save
-// under the earlier counter records the move to its family (CounterMove)
-// first; then the counter is set up (Provision) and, at the value s it has
-// then, a second such save records "<kind>@<s>". The rebasing write that
-// follows (at s+1, then Increment) supersedes both. A file carrying the
-// record opens under the earlier counter while the new one is still at s
-// (moveAccepts), so a failed write, a crash or a cancelled step leaves an
-// openable vault. Caller holds v.mu and store.Lock.
+// (hw.ProvisionedCounter): the counter is set up (Provision) and, at the
+// value s it has then, a structural save under the earlier counter
+// records "<kind>@<s>" (CounterMove). The rebasing write that follows (at
+// s+1, then Increment) supersedes it. A file carrying the record opens
+// under the earlier counter only while the new one is still at s
+// (moveAccepts), so a failed rebasing write or a crash after the record
+// leaves an openable vault, and a copy of the recorded file is refused
+// once the move completed. Remaining window: the set-up itself up to the
+// recording save (a failure or crash there leaves the file unrecorded
+// while the new counter exists; known-limitations "interrupted counter
+// move"). Caller holds v.mu and store.Lock.
 func (v *Vault) recordMoveLocked() error {
 	p, ok := v.ctr.(hw.ProvisionedCounter)
 	if !ok {
 		return nil // nothing changes on the new counter before the write
 	}
-	used, err := p.InUse()
-	if err != nil && !errors.Is(err, hw.ErrHardwareGone) {
-		return fmt.Errorf("vault: read counter: %w", err)
-	}
-	if !used && v.hdr.CounterMove == "" {
-		if err := v.markMoveLocked(hw.CounterFamily(hw.CounterKind(v.ctr))); err != nil {
-			return err
-		}
-	}
+	used, _ := p.InUse()
 	pc, err := p.Provision()
 	if err != nil {
 		return fmt.Errorf("vault: set up the rollback counter: %w", err)
 	}
 	s, err := pc.Read()
-	if err != nil {
-		return fmt.Errorf("vault: read counter: %w", err)
-	}
-	if m := hw.CounterKind(pc) + "@" + strconv.FormatUint(s, 10); v.hdr.CounterMove != m {
-		if err := v.markMoveLocked(m); err != nil {
-			return err
+	if err == nil {
+		if m := hw.CounterKind(pc) + "@" + strconv.FormatUint(s, 10); v.hdr.CounterMove != m {
+			err = v.markMoveLocked(m)
 		}
+	} else {
+		err = fmt.Errorf("vault: read counter: %w", err)
+	}
+	if err != nil {
+		// A store this save just created and no file names yet (DPAPI,
+		// Keychain) is moved aside again, so the unrecorded file still
+		// opens; best effort (a TPM index stays: known-limitations).
+		if r, ok := v.ctr.(hw.ReplaceableCounter); ok && !used {
+			_, _ = r.ReplaceStore()
+		}
+		return err
 	}
 	v.ctr = pc
 	return nil
@@ -1745,7 +1746,7 @@ func (v *Vault) CounterUpgrade() string {
 	if v.upgradeCtr == nil {
 		return ""
 	}
-	return hw.CounterKindName(hw.CounterKind(v.upgradeCtr))
+	return hw.CounterKindName(hw.CounterFamily(hw.CounterKind(v.upgradeCtr)))
 }
 
 // RebaseCounter moves the vault from the earlier (soft) counter it was
@@ -1785,6 +1786,14 @@ func (v *Vault) AbortRebase() {
 	}
 	v.ctr, v.upgradeCtr, v.prevCtr = v.prevCtr, v.rebaseTo, nil
 	v.needRebase, v.rebasedFrom, v.rebaseTo = false, "", nil
+}
+
+// RebasePending reports whether a RebaseCounter is still to be written
+// (its Save has not written the file under the new counter yet).
+func (v *Vault) RebasePending() bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.needRebase
 }
 
 // CounterMovePending names the counter an earlier, unfinished rebase of

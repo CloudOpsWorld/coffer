@@ -18,11 +18,22 @@ type flakyStore struct {
 	data    []byte
 	found   bool
 	failPut int
+	// armed: once the store is created, the read after the next one
+	// fails once (the rebasing save's read, after the move was recorded).
+	armed    bool
+	getsLeft int
 }
 
 func (s *flakyStore) Get() ([]byte, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.armed && s.found {
+		if s.getsLeft == 0 {
+			s.armed = false
+			return nil, false, errors.New("device not ready (test)")
+		}
+		s.getsLeft--
+	}
 	return append([]byte(nil), s.data...), s.found, nil
 }
 
@@ -78,7 +89,7 @@ func TestDeviceUpgradeCounterFailureRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	st.mu.Lock()
-	st.failPut = 1 // the counter's set-up fails
+	st.armed, st.getsLeft = true, 1 // fails after the move is recorded
 	st.mu.Unlock()
 	err := c.DeviceUpgrade(pass)
 	if err == nil || !strings.Contains(err.Error(), "did not complete") || !strings.Contains(err.Error(), "device upgrade") {

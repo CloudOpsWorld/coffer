@@ -565,6 +565,14 @@ func (s *Server) opDeviceUpgrade(v *vault.Vault, r *policy.Requester, ch change,
 			s.discardLocked("device-upgrade", r)
 			return fail(err)
 		}
+		if !v.RebasePending() {
+			// The file was written under the new counter; only its
+			// increment failed, which the next save or open catches up.
+			e := event(audit.KindDeviceUpgrade, r)
+			e.Item, e.Method = ch.item, "from "+from+" to "+v.Protection()+"; rollback counter "+v.CounterRebased()+
+				"; WARNING: the counter increment failed ("+err.Error()+"), caught up at the next save or unlock"
+			return s.doneAfterSave(e)
+		}
 		// The counter move was recorded in the file (with the new device
 		// slot, if it moved) but not completed. That file opens as it is
 		// (vault.Save, final-review I2), so the vault stays unlocked, on the

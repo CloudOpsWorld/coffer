@@ -216,8 +216,8 @@ func TestInterruptedRebaseStaysOpenable(t *testing.T) {
 		// fail arranges one failure; the rebasing Save must then fail.
 		fail func(st *testStore, v *Vault)
 	}{
-		// The counter cannot be set up (its first write fails): the file
-		// records the move to the family only.
+		// The counter cannot be set up (its first write fails): nothing is
+		// recorded, nothing set up.
 		{"provision", func(st *testStore, _ *Vault) { st.failPut = 1 }},
 		// The counter is set up, then the rebasing write fails.
 		{"write", func(st *testStore, v *Vault) {
@@ -265,7 +265,11 @@ func TestInterruptedRebaseStaysOpenable(t *testing.T) {
 				t.Fatalf("items after reopen: %d", len(x.Items()))
 			}
 			if step.name != "increment" {
-				if x.CounterMovePending() != "dpapi" || x.CounterUpgrade() == "" || gen == 0 {
+				wantPending := "dpapi"
+				if step.name == "provision" {
+					wantPending = ""
+				}
+				if x.CounterMovePending() != wantPending || x.CounterUpgrade() == "" || gen == 0 {
 					t.Fatalf("pending %q, upgrade %q", x.CounterMovePending(), x.CounterUpgrade())
 				}
 				// Ordinary saves keep the record.
@@ -337,6 +341,14 @@ func TestMoveRecordRefusedAfterCompletedMove(t *testing.T) {
 	}
 	if h := parseHeader(t, marked); !strings.Contains(h.CounterMove, "@") || h.CounterKind != "" {
 		t.Fatalf("record before the move: %q (kind %q)", h.CounterMove, h.CounterKind)
+	}
+	// The new counter advances further.
+	putAll(t, w, sampleItems()[:1])
+	if err := w.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if machineCount(t, fam) < 3 {
+		t.Fatalf("new counter at %d, want advanced past the move", machineCount(t, fam))
 	}
 	// Put the soft counter back to the marked copy's value and the copy
 	// in place: the new counter has moved past the recorded value.
