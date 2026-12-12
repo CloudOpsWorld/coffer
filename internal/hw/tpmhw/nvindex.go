@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 
+	"coffer/internal/hw"
 	"coffer/internal/tpm2"
 )
 
@@ -65,6 +66,24 @@ func findNV(tp nvTPM, uid string) (tpm2.Handle, bool, error) {
 		// occupied by someone else: skipped, never touched
 	}
 	return 0, false, errors.New("tpmhw: no free NV index left in coffer's block 0x01AC0000-0x01AC0FFF")
+}
+
+// UserNVCounter returns uid's counter (bound to the index FindNVCounter
+// finds), or an error matching hw.ErrHardwareGone if uid has none on this
+// TPM. Nothing is defined. The caller owns tp.
+func UserNVCounter(tp *tpm2.TPM, uid string) (*NVCounter, error) {
+	return userNV(realNV{TPM: tp, open: Fixed(tp)}, uid)
+}
+
+func userNV(tp nvTPM, uid string) (*NVCounter, error) {
+	idx, mine, err := findNV(tp, uid)
+	if err != nil {
+		return nil, err
+	}
+	if !mine {
+		return nil, fmt.Errorf("%w: no TPM NV counter is set up for this user yet", hw.ErrHardwareGone)
+	}
+	return &NVCounter{tp: tp, idx: idx, owner: OwnerTag(uid)}, nil
 }
 
 // ProvisionNVCounter returns uid's counter index, defining it at the first

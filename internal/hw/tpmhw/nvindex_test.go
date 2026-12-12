@@ -183,3 +183,41 @@ func TestNVIndexFromHeaderNotRedefined(t *testing.T) {
 		t.Fatal("the index was redefined")
 	}
 }
+
+// The user's counter (what the platform's unbound NV counter uses): gone
+// while the user has no index, even with another user's index at the
+// start slot (only its public area is read), and found, in use, after
+// provisioning. Nothing is defined by the lookup.
+func TestUserNVCounter(t *testing.T) {
+	m := newMultiNV()
+	if _, err := userNV(m, "1000"); !errors.Is(err, hw.ErrHardwareGone) {
+		t.Fatalf("no index: %v", err)
+	}
+	start := NVIndexStart("1000")
+	other := &fakeNV{}
+	op := ownedTemplate(start, OwnerTag("1001"))
+	other.pub = &op
+	m.idx[start] = other
+	if _, err := userNV(m, "1000"); !errors.Is(err, hw.ErrHardwareGone) {
+		t.Fatalf("only another user's index: %v", err)
+	}
+	if m.defines != 0 {
+		t.Fatal("the lookup defined an index")
+	}
+	idx, err := provisionNV(m, "1000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := userNV(m, "1000")
+	if err != nil || c.idx != idx {
+		t.Fatalf("after provisioning: %v", err)
+	}
+	if v, err := c.Read(); err != nil || v == 0 {
+		t.Fatalf("read: %d %v", v, err)
+	}
+	for _, call := range other.calls {
+		if call != "ReadPublic" {
+			t.Fatalf("the other user's index was touched: %q", other.calls)
+		}
+	}
+}

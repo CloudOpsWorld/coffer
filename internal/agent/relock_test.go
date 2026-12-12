@@ -318,7 +318,15 @@ func TestDevicePINRelockBeforeEnroll(t *testing.T) {
 	var mu sync.Mutex
 	var enrolled [][]byte
 	var failEnroll bool
+	var relock atomic.Bool
 	e := newEnv(t, &switchPresence{}, 0, func(s *Server) {
+		s.afterPINVerify = func() {
+			if relock.Load() {
+				s.mu.Lock()
+				s.lockLocked("test", nil)
+				s.mu.Unlock()
+			}
+		}
 		s.EnrollPIN = func(pin []byte) error {
 			mu.Lock()
 			defer mu.Unlock()
@@ -333,11 +341,7 @@ func TestDevicePINRelockBeforeEnroll(t *testing.T) {
 	if _, err := c.Unlock(pass); err != nil {
 		t.Fatal(err)
 	}
-	e.srv.afterPINVerify = func() {
-		e.srv.mu.Lock()
-		e.srv.lockLocked("test", nil)
-		e.srv.mu.Unlock()
-	}
+	relock.Store(true)
 	if err := c.DevicePIN(pass, []byte("123456")); !errors.Is(err, ErrLocked) {
 		t.Fatalf("locked between verify and enroll: %v, want ErrLocked", err)
 	}
@@ -348,7 +352,7 @@ func TestDevicePINRelockBeforeEnroll(t *testing.T) {
 		t.Fatal("the PIN was enrolled although the vault was locked")
 	}
 
-	e.srv.afterPINVerify = nil
+	relock.Store(false)
 	if _, err := c.Unlock(pass); err != nil {
 		t.Fatal(err)
 	}
@@ -361,8 +365,11 @@ func TestDevicePINRelockBeforeEnroll(t *testing.T) {
 	if err := c.DevicePIN(pass, []byte("111111")); err == nil || !strings.Contains(err.Error(), "could not be synced") {
 		t.Fatalf("failing enrollment: %v", err)
 	}
-	if len(enrolled) != 2 || string(enrolled[0]) != "654321" {
-		t.Fatalf("enrollments %q", enrolled)
+	mu.Lock()
+	got := enrolled
+	mu.Unlock()
+	if len(got) != 2 || string(got[0]) != "654321" {
+		t.Fatalf("enrollments %q", got)
 	}
 	var pins []audit.Event
 	for _, ev := range e.events(t) {
@@ -375,17 +382,19 @@ func TestDevicePINRelockBeforeEnroll(t *testing.T) {
 	}
 }
 
-// Concurrent device-pin requests are serialised: enrollments never overlap.
+// Concurrent device-pin requests are serialised as a whole: no two are
+// ever between their passphrase check (outside s.mu) and their enrollment
+// at the same time.
 func TestDevicePINSerialised(t *testing.T) {
 	var active, overlap atomic.Int32
 	e := newEnv(t, &switchPresence{}, 0, func(s *Server) {
-		s.EnrollPIN = func([]byte) error {
+		s.EnrollPIN = func([]byte) error { return nil }
+		s.afterPINVerify = func() {
 			if active.Add(1) > 1 {
 				overlap.Store(1)
 			}
-			time.Sleep(20 * time.Millisecond)
+			time.Sleep(30 * time.Millisecond)
 			active.Add(-1)
-			return nil
 		}
 	})
 	if _, err := e.client(t).Unlock(pass); err != nil {
@@ -404,6 +413,6 @@ func TestDevicePINSerialised(t *testing.T) {
 	}
 	wg.Wait()
 	if overlap.Load() != 0 {
-		t.Fatal("device-pin enrollments overlapped")
+		t.Fatal("device-pin requests overlapped")
 	}
 }

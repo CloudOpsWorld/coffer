@@ -220,18 +220,14 @@ func (n nvCounter) with(f func(hw.Counter) (uint64, error)) (uint64, error) {
 		return 0, fmt.Errorf("tpm: %w", err)
 	}
 	defer release()
-	idx := n.idx
-	if idx == 0 {
-		found, mine, err := tpmhw.FindNVCounter(tp, n.uid)
+	if n.idx == 0 {
+		c, err := tpmhw.UserNVCounter(tp, n.uid)
 		if err != nil {
 			return 0, err
 		}
-		if !mine {
-			return 0, fmt.Errorf("%w: no TPM NV counter is set up for this user yet", hw.ErrHardwareGone)
-		}
-		idx = found
+		return f(c)
 	}
-	return f(tpmhw.NewOwnedNVCounter(tp, idx, n.uid))
+	return f(tpmhw.NewOwnedNVCounter(tp, n.idx, n.uid))
 }
 
 func (n nvCounter) Read() (uint64, error) {

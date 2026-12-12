@@ -132,9 +132,15 @@ cleared). With the user's index gone, coffer cannot tell "deleted" from
 "never set up": a soft-era copy of the vault, put back together with a
 rolled-back soft counter file, then opens under the soft counter (never by
 re-creating the hardware counter). The same holds for the DPAPI and
-Keychain stores, which the user can delete. Closing this needs an index
-the user cannot delete (policy-delete or the platform hierarchy); it is
-not planned.
+Keychain stores, which the user can delete. With the same privilege,
+undefining an index that lies between a user's start slot and their index
+makes the search stop at that hole: the user's index is then not found
+(the same effect as deleting it, and the next new vault or restore defines
+a second index). The owner tag is computable by anyone, so a `tss` member
+can also plant an index tagged for another user: that user's soft-guarded
+vault is then refused as a rollback (a denial of service, recovered with
+`coffer restore`). Closing these needs an index the user cannot delete or
+forge (policy-delete or the platform hierarchy); it is not planned.
 
 ## 5. Counter advance on every audit event (decision for Plan 2)
 
