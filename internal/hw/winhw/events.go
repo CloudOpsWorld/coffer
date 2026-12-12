@@ -106,11 +106,13 @@ func decodeEvent(msg uint32, wParam uintptr) string {
 
 // EventWatch is a running lock-event watcher.
 type EventWatch struct {
-	ch   chan string
-	hwnd uintptr
-	tid  uint32
-	done chan struct{}
-	once sync.Once
+	ch     chan string
+	hwnd   uintptr
+	tid    uint32
+	thread windows.Handle // the window thread, open until Close (audit E-07)
+	done   chan struct{}
+	once   sync.Once
+	closed sync.Once // closes thread
 
 	closing atomic.Bool
 	err     atomic.Pointer[error] // why the watcher stopped on its own
@@ -154,28 +156,19 @@ const closeWait = 5 * time.Second
 // PostThreadMessageW fails while the thread's posted-message queue is
 // full (any process on the desktop can flood it), so the WM_QUIT is
 // retried, and Close gives up after closeWait with an error rather than
-// hang the agent's exit (the thread then ends with the process).
+// hang the agent's exit (the thread then ends with the process). Nothing
+// is posted once the thread has ended, and the watcher holds a handle to
+// its thread until then, so the WM_QUIT never reaches a thread that reused
+// the ID (audit E-07).
 func (w *EventWatch) Close() error {
 	w.once.Do(func() { w.closing.Store(true) })
-	deadline := time.Now().Add(closeWait)
-	for {
-		if r, _, _ := procPostThreadMessageW.Call(uintptr(w.tid), wmQuit, 0, 0); r != 0 {
-			break
-		}
-		// Failed: the thread is gone (done is closed) or its queue is full.
-		select {
-		case <-w.done:
-			return nil
-		case <-time.After(20 * time.Millisecond):
-		}
-		if time.Now().After(deadline) {
-			return errors.New("winhw: the lock-event window thread does not take WM_QUIT (its message queue stays full)")
-		}
-	}
-	select {
-	case <-w.done:
+	switch err := quitThread(w.tid, w.done, closeWait); err {
+	case nil:
+		w.closed.Do(func() { windows.CloseHandle(w.thread) })
 		return nil
-	case <-time.After(time.Until(deadline) + time.Second):
+	case errQuitNotTaken:
+		return errors.New("winhw: the lock-event window thread does not take WM_QUIT (its message queue stays full)")
+	default:
 		return errors.New("winhw: the lock-event window thread did not stop")
 	}
 }
@@ -369,6 +362,9 @@ func WatchLockEvents() (*EventWatch, error) {
 	}()
 	if err := <-started; err != nil {
 		<-w.done
+		if w.thread != 0 {
+			windows.CloseHandle(w.thread)
+		}
 		return nil, fmt.Errorf("winhw: lock events: %w", err)
 	}
 	return w, nil
@@ -383,8 +379,14 @@ func (w *EventWatch) start() error {
 	if hwnd == 0 {
 		return fmt.Errorf("CreateWindowExW: %w", e)
 	}
+	th, err := openSelf()
+	if err != nil {
+		procDestroyWindow.Call(hwnd)
+		return err
+	}
 	w.hwnd = hwnd
 	w.tid = windows.GetCurrentThreadId()
+	w.thread = th
 	watchMu.Lock()
 	watchers[hwnd] = w
 	watchMu.Unlock()
