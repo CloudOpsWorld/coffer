@@ -88,9 +88,16 @@ func testEndpoint(dir string) string {
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
+	return newHarnessOpt(t, nil)
+}
+
+// newHarnessOpt is newHarness with serverOpt applied to its agent.
+func newHarnessOpt(t *testing.T, serverOpt func(*agent.Server)) *harness {
+	t.Helper()
 	home := t.TempDir()
 	t.Setenv("COFFER_HOME", home)
-	h := &harness{t: t, home: home, be: soft.NewFakeHardware(), presence: &switchPresence{}, clip: &fakeClipboard{}}
+	h := &harness{t: t, home: home, be: soft.NewFakeHardware(), presence: &switchPresence{}, clip: &fakeClipboard{},
+		serverOpt: serverOpt}
 	h.startAgent()
 	return h
 }

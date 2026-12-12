@@ -3,8 +3,10 @@ package vault
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -39,12 +41,12 @@ func (c *provCounter) InUse() (bool, error) {
 	return err == nil && v > 0, err
 }
 
-func (c *provCounter) Provision() error {
+func (c *provCounter) Provision() (hw.Counter, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.set = true
 	c.calls++
-	return nil
+	return c, nil
 }
 
 func (c *provCounter) Read() (uint64, error) {
@@ -355,5 +357,121 @@ func TestDeviceChange(t *testing.T) {
 	v.Close()
 	if _, err := Open(e.path, pass, fake, e.ctr); err != nil {
 		t.Fatalf("open with the new backend: %v", err)
+	}
+}
+
+// famCounter is a counter family like the per-user TPM NV counter: each
+// instance ("fam:N") is its own counter; Provision takes the next free one.
+type famCounter struct {
+	base       string
+	idx        int
+	prev       hw.Counter
+	provisions *int
+}
+
+func (f famCounter) CounterKind() string {
+	if f.idx == 0 {
+		return "fam"
+	}
+	return fmt.Sprintf("fam:%d", f.idx)
+}
+func (f famCounter) Previous() hw.Counter  { return f.prev }
+func (f famCounter) Strength() hw.Strength { return hw.StrengthHardware }
+func (f famCounter) inst() (hw.Counter, error) {
+	if f.idx == 0 {
+		return nil, hw.ErrHardwareGone
+	}
+	d := filepath.Join(f.base, strconv.Itoa(f.idx))
+	if _, err := os.Stat(d); err != nil {
+		return nil, fmt.Errorf("%w: %v", hw.ErrHardwareGone, err)
+	}
+	return soft.NewCounter(d), nil
+}
+func (f famCounter) Read() (uint64, error) {
+	c, err := f.inst()
+	if err != nil {
+		return 0, err
+	}
+	return c.Read()
+}
+func (f famCounter) Increment() (uint64, error) {
+	c, err := f.inst()
+	if err != nil {
+		return 0, err
+	}
+	return c.Increment()
+}
+func (f famCounter) InUse() (bool, error) {
+	v, err := f.Read()
+	return err == nil && v > 0, err
+}
+func (f famCounter) Provision() (hw.Counter, error) {
+	*f.provisions++
+	b := famCounter{base: f.base, idx: *f.provisions, prev: f.prev, provisions: f.provisions}
+	if err := os.MkdirAll(filepath.Join(f.base, strconv.Itoa(b.idx)), 0o700); err != nil {
+		return nil, err
+	}
+	if _, err := soft.NewCounter(filepath.Join(f.base, strconv.Itoa(b.idx))).Increment(); err != nil { // written on setup
+		return nil, err
+	}
+	return b, nil
+}
+func (f famCounter) Bind(kind string) (hw.Counter, bool) {
+	s, ok := strings.CutPrefix(kind, "fam:")
+	n, err := strconv.Atoi(s)
+	if !ok || err != nil || n <= 0 {
+		return nil, false
+	}
+	return famCounter{base: f.base, idx: n, prev: f.prev, provisions: f.provisions}, true
+}
+
+// Per-user counter instances: each new vault (another user) provisions its
+// own instance, recorded in the header; an open uses the header's instance
+// only, and a vanished instance is gone, not re-provisioned.
+func TestCounterFamilyUsesHeaderInstance(t *testing.T) {
+	base := t.TempDir()
+	n := 0
+	fam := func(prev hw.Counter) famCounter { return famCounter{base: base, prev: prev, provisions: &n} }
+	ea, eb := newEnv(t, soft.NewNone()), newEnv(t, soft.NewNone())
+	va, rk, err := Create(ea.path, pass, ea.be, fam(ea.ctr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rk.Wipe()
+	va.Close()
+	vb, rk, err := Create(eb.path, pass, eb.be, fam(eb.ctr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rk.Wipe()
+	vb.Close()
+	if ka, kb := headerOf(t, ea.path).CounterKind, headerOf(t, eb.path).CounterKind; ka != "fam:1" || kb != "fam:2" {
+		t.Fatalf("instances %q %q, want fam:1 fam:2", ka, kb)
+	}
+	read := func(i int) uint64 {
+		v, _ := soft.NewCounter(filepath.Join(base, strconv.Itoa(i))).Read()
+		return v
+	}
+	b2 := read(2)
+	w, err := Open(ea.path, pass, ea.be, fam(ea.ctr))
+	if err != nil {
+		t.Fatalf("open a: %v", err)
+	}
+	putAll(t, w, sampleItems()[:1])
+	if err := w.Save(); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	if read(2) != b2 || headerOf(t, ea.path).Counter != read(1) {
+		t.Fatalf("vault a's save used another instance: 1=%d 2=%d (was %d)", read(1), read(2), b2)
+	}
+	if err := os.RemoveAll(filepath.Join(base, "1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(ea.path, pass, ea.be, fam(ea.ctr)); !errors.Is(err, hw.ErrHardwareGone) {
+		t.Fatalf("vanished instance: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("an open provisioned: %d provisions", n)
 	}
 }

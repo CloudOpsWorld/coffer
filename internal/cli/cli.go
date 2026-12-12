@@ -40,8 +40,8 @@ const (
 // noPresenceMsg tells the user how to get presence prompts when the agent
 // can only ask on its own terminal (the software fallback; `coffer status`
 // says why there is no OS prompt).
-const noPresenceMsg = "cannot ask for confirmation: the agent has no terminal. Run `coffer agent` in a terminal " +
-	"window and leave it open (this machine has no OS prompt for coffer; see `coffer status`)."
+var noPresenceMsg = "cannot ask for confirmation: the agent has no terminal. Run `coffer agent` in a terminal " +
+	"window and leave it open (this machine has no OS prompt for coffer; see `coffer status`)." + presenceSetupHint
 
 // Env is everything a command touches outside the process: standard
 // streams, the terminal, device backends, the agent and the clipboard.
@@ -57,6 +57,9 @@ type Env struct {
 	// ReadSecret asks for a secret without echo (passphrase, recovery key,
 	// item secret). The caller wipes the result.
 	ReadSecret func(prompt string) ([]byte, error)
+	// AskPIN asks for the presence PIN (`coffer device pin`; pinentry on
+	// Linux). nil on OSes without a presence PIN.
+	AskPIN func(prompt string) ([]byte, error)
 	// ReadLine asks for a non-secret line (with echo), without its newline.
 	ReadLine func(prompt string) (string, error)
 
@@ -121,7 +124,7 @@ func init() {
 		{"passwd", "", "change the vault passphrase", cmdPasswd},
 		{"rotate-recovery", "", "replace the recovery key", cmdRotateRecovery},
 		{"rekey", "", "rotate the vault data and audit keys", cmdRekey},
-		{"device", "upgrade", "move the vault's device key to this machine's hardware (asks for the current passphrase)", cmdDevice},
+		{"device", "upgrade|pin", "upgrade: move the vault to this machine's hardware key and counter; pin: set the presence PIN (Linux)", cmdDevice},
 		{"audit", "show [--last N] | verify", "show or verify the audit log", cmdAudit},
 		{"agent", "[--no-ssh]", "run the agent in the foreground", cmdAgent},
 		{"enroll-request", "", "new machine: start enrolling from another machine's vault (prints a code)", cmdEnrollRequest},

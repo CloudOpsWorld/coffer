@@ -62,6 +62,7 @@ func DefaultEnv(version string, backends func(dir string) hw.Selection, pipedSec
 		Clipboard:  systemClipboard{},
 		ClearAfter: 30 * time.Second,
 	}
+	e.AskPIN = defaultAskPIN
 	e.ReadSecret = func(prompt string) ([]byte, error) {
 		if pipedSecrets && !e.StdinTTY() {
 			return readLineBytes(os.Stdin)

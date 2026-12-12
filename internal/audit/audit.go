@@ -84,6 +84,7 @@ const (
 	KindRekey          = "rekey"
 	KindPasswd         = "passwd"
 	KindDeviceUpgrade  = "device-upgrade"  // device slot moved to another backend (Method: from → to)
+	KindDevicePIN      = "device-pin"      // presence PIN enrolled or changed (Linux TPM)
 	KindSeal           = "seal"            // written by Seal
 	KindLogKeyRotated  = "log-key-rotated" // written by RotateKey
 	KindLogRecovered   = "log-recovered"   // torn tail dropped by Open

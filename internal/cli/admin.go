@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"errors"
@@ -159,6 +160,60 @@ func cmdStatus(e *Env, args []string) error {
 	return nil
 }
 
+// cmdDevicePIN: `coffer device pin` enrolls or changes the presence PIN
+// (Linux with a TPM: a detached agent can then confirm with it). The PIN
+// is asked twice through pinentry (at least agent.MinPINLen characters);
+// the agent checks the current passphrase and a presence confirmation
+// (an existing PIN, a fingerprint, or the agent's terminal), enrolls it in
+// the TPM and records device-pin. On other OSes it is not needed.
+func cmdDevicePIN(e *Env, args []string) error {
+	if err := noArgs(e, "device pin", args); err != nil {
+		return err
+	}
+	if e.AskPIN == nil {
+		fmt.Fprintln(e.Stdout, "coffer device pin: not needed on this OS (confirmations use the OS prompt)")
+		return nil
+	}
+	c, err := unlockedClient(e)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	pass, err := e.ReadSecret("Current vault passphrase: ")
+	if err != nil {
+		return err
+	}
+	defer secmem.Wipe(pass)
+	if len(pass) == 0 {
+		return errors.New("empty passphrase")
+	}
+	pin, err := e.AskPIN(fmt.Sprintf("New coffer presence PIN (at least %d characters):", agent.MinPINLen))
+	if err != nil {
+		return err
+	}
+	defer secmem.Wipe(pin)
+	if len(pin) < agent.MinPINLen || len(pin) > agent.MaxPINLen {
+		return fmt.Errorf("the PIN must have %d to %d characters", agent.MinPINLen, agent.MaxPINLen)
+	}
+	again, err := e.AskPIN("Repeat the new coffer presence PIN:")
+	if err != nil {
+		return err
+	}
+	defer secmem.Wipe(again)
+	if !bytes.Equal(pin, again) {
+		return errors.New("the PINs do not match; nothing was changed")
+	}
+	err = c.DevicePIN(pass, pin)
+	if errors.Is(err, agent.ErrWrongPassphrase) {
+		return errors.New("wrong passphrase")
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(e.Stderr, "presence PIN set: a detached agent can now confirm with it")
+	return nil
+}
+
 // printHardware prints the hardware selection lines of `coffer status`:
 // the device backend for new device slots, presence, the machine rollback
 // counter, and one line per fallback taken.
@@ -180,8 +235,11 @@ func printHardware(e *Env, backend, presence, counter string, notes []string) {
 // confirmation and the new backend's own prompt, saves (structural) and
 // deletes the old device key; audited as device-upgrade from → to.
 func cmdDevice(e *Env, args []string) error {
+	if len(args) > 0 && args[0] == "pin" {
+		return cmdDevicePIN(e, args[1:])
+	}
 	if len(args) == 0 || args[0] != "upgrade" {
-		return usagef("usage: coffer device upgrade")
+		return usagef("usage: coffer device upgrade | coffer device pin")
 	}
 	if err := noArgs(e, "device upgrade", args[1:]); err != nil {
 		return err
@@ -474,7 +532,7 @@ func serveAgent(ctx context.Context, e *Env, dir string, noSSH bool, noSSHReason
 		}
 	}
 	srv := &agent.Server{Backend: sel.Backend, Presence: sel.Presence, Counter: sel.Counter, Events: events,
-		Notes: sel.Notes, PresenceName: sel.PresenceName, NoSSH: noSSH, NoSSHReason: noSSHReason}
+		Notes: sel.Notes, PresenceName: sel.PresenceName, EnrollPIN: sel.EnrollPIN, NoSSH: noSSH, NoSSHReason: noSSHReason}
 	return srv.Serve(ctx)
 }
 

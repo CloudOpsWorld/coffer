@@ -131,7 +131,7 @@ func TestSelectUsesHardware(t *testing.T) {
 	if used, err := hw.CounterInUse(sel.Counter); used || err != nil {
 		t.Fatalf("InUse = %v, %v", used, err)
 	}
-	if err := hw.PrepareCounter(sel.Counter); err != nil {
+	if _, err := hw.PrepareCounter(sel.Counter); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := sel.Counter.Increment(); err != nil {

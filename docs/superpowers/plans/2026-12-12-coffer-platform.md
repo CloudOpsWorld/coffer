@@ -75,7 +75,7 @@ They share a hand-written `internal/tpm2` client (Windows TBS and Linux `/dev/tp
 After Task 1 the controller records rulings:
 - **R17:** the Windows device-key route (NCrypt/NGC or KeyCredentialManager).
 - **R18:** the Windows counter (TBS NV, or the DPAPI-file fallback flagged as a software counter).
-- **R19:** the NV index value.
+- **R19:** the NV index value. (Superseded in Task 11 by the controller ruling: one NV index per user, the first free slot from 0x01AC0000 + (SHA-256(uid) mod 0x1000) within 0x01AC0000-0x01AC0FFF, recorded in the vault header's `counter_kind`.)
 
 Tasks 8 and 9 follow those rulings.
 

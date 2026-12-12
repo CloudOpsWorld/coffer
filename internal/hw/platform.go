@@ -46,6 +46,9 @@ type Selection struct {
 	Notes []string
 	// Hint is a one-time setup hint for the user ("" if none).
 	Hint string
+	// EnrollPIN enrolls or replaces the presence PIN (`coffer device pin`;
+	// Linux with a TPM). nil where this platform has no presence PIN.
+	EnrollPIN func(pin []byte) error
 }
 
 // HardwareAvailable reports whether the selected device backend is
@@ -101,15 +104,38 @@ type SuccessorCounter interface {
 }
 
 // ProvisionedCounter is implemented by counters that need a one-time setup
-// per machine (a TPM NV index). InUse reports whether the counter has been
-// written (Read() > 0); a counter that is not set up (missing) gives an
-// error matching ErrHardwareGone, never (false, nil). Provision sets it up:
-// only for a new vault, a restore or an explicit rebase, never on an open
-// (a counter that vanished is reported, never recreated: recreating it
-// would reset the rollback protection).
+// (a TPM NV index). InUse reports whether the counter has been written
+// (Read() > 0); a counter that is not set up (missing, or not yet chosen)
+// gives an error matching ErrHardwareGone, never (false, nil). Provision
+// sets one up and returns the counter to use from then on (for a
+// BindableCounter: bound to the instance it created): only for a new
+// vault, a restore or an explicit rebase, never on an open (a counter that
+// vanished is reported, never recreated: recreating it would reset the
+// rollback protection).
 type ProvisionedCounter interface {
 	InUse() (bool, error)
-	Provision() error
+	Provision() (Counter, error)
+}
+
+// BindableCounter is a counter family whose instances are named by their
+// kind (the TPM NV counter: one index per user, kind
+// "tpm-nv:0x01acXXXX"). Bind returns the instance a vault header's kind
+// names, or false if kind is not of this family. An unbound family
+// counter is not in use (ErrHardwareGone) until Provision picks an
+// instance.
+type BindableCounter interface {
+	Bind(kind string) (Counter, bool)
+}
+
+// BindCounter returns c bound to kind if c is a family that kind names,
+// else c.
+func BindCounter(c Counter, kind string) Counter {
+	if b, ok := c.(BindableCounter); ok && kind != "" {
+		if bc, ok := b.Bind(kind); ok {
+			return bc
+		}
+	}
+	return c
 }
 
 // CounterInUse reports whether c has been written on this machine (see
@@ -124,17 +150,18 @@ func CounterInUse(c Counter) (bool, error) {
 }
 
 // PrepareCounter provisions c if it needs a setup that has not happened
-// yet (InUse reports ErrHardwareGone). Callers use it only where creating
+// yet (InUse reports ErrHardwareGone) and returns the counter to use (c,
+// or the instance Provision created). Callers use it only where creating
 // the counter is legitimate: a new vault, a restore, an adopted transfer,
 // an explicit rebase.
-func PrepareCounter(c Counter) error {
+func PrepareCounter(c Counter) (Counter, error) {
 	p, ok := c.(ProvisionedCounter)
 	if !ok {
-		return nil
+		return c, nil
 	}
 	_, err := p.InUse()
 	if errors.Is(err, ErrHardwareGone) {
 		return p.Provision()
 	}
-	return err
+	return c, err
 }

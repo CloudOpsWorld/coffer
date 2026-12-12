@@ -8,6 +8,16 @@ no packaging, CI or auditor pack yet (Plan 3).
 
 ## 1. Presence prompts need an open terminal
 
+**Plan 2 (Task 11) status.** Windows Hello and macOS LocalAuthentication
+prompts come from a detached agent, so clients start one when needed. On
+Linux, a detached agent is started only if it has a usable method: a
+fingerprint enrolled in fprintd (checked with `ListEnrolledFingers`) or a
+presence PIN set with `coffer device pin` (TPM-checked, asked through
+pinentry, at least 6 characters). Otherwise the guidance names both, and
+the terminal prompt below still applies. A fingerprint reader whose
+fprintd is present but cannot be reached later (another session active)
+makes confirmations fail with "cannot ask" (exit 5).
+
 **Limit.** The only presence backend in Plan 1 is a y/N prompt on the
 terminal of the `coffer agent` process. An agent started in the background
 has no terminal and cannot ask.
@@ -87,6 +97,29 @@ rollback refusal names both values (Plan 2: both counter values) and the
 remedy.
 
 **Fixed by.** Plan 2: a TPM NV counter or Keychain-backed counter.
+
+**Plan 2 (Task 11) status.** The machine counter is the DPAPI file
+(Windows, software strength), the Keychain (macOS) or a TPM NV counter
+(Linux), and the vault header records which one (`counter_kind`,
+authenticated). On Linux each user gets their own NV index: provisioning
+takes the first free index from 0x01AC0000 + (SHA-256(uid) mod 0x1000)
+upward, wrapping within 0x01AC0000-0x01AC0FFF, and skips (never touches)
+an index that is already defined; the header names the index and only it
+is used afterwards (this supersedes R19's single machine-wide index). A
+counter that a vault's header names but that is missing or reset is
+reported (`hw.ErrHardwareGone`, restore with the recovery key) and never
+re-created. Indices are not reclaimed: a user who creates vaults again
+(new `COFFER_HOME`, re-init) takes a new index each time; 4096 fit.
+
+**Residual (accepted).** A vault still guarded by the soft counter opens
+under it when the user's hardware counter is missing, because coffer
+cannot tell "never upgraded" from "deleted". The NV index is defined with
+empty owner authorization, so a process running as the user with TPM
+access (group `tss`) can undefine it, put back a soft-era copy of the
+vault and roll back the soft counter file: that copy then opens (as a
+soft-guarded vault, never by re-creating the hardware counter). Closing
+this needs an index the user cannot delete (policy-delete or platform
+hierarchy); it is not planned.
 
 ## 5. Counter advance on every audit event (decision for Plan 2)
 

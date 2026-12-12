@@ -218,7 +218,8 @@ func Create(path string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, *r
 	if _, err := rand.Read(vaultID); err != nil {
 		return nil, nil, err
 	}
-	if err := hw.PrepareCounter(ctr); err != nil {
+	ctr, err = hw.PrepareCounter(ctr)
+	if err != nil {
 		return nil, nil, fmt.Errorf("vault: set up the rollback counter: %w", err)
 	}
 	c, err := ctr.Read()
@@ -571,6 +572,9 @@ func counterGone(h *header, cause error) error {
 // file guarded by the predecessor while ctr is already in use was written
 // before this machine switched counters: an older copy (rollback).
 func resolveCounter(h *header, ctr hw.Counter) (use, upgrade hw.Counter, err error) {
+	// A counter family (one TPM NV index per user) is used at the instance
+	// the authenticated header names, never another one.
+	ctr = hw.BindCounter(ctr, h.CounterKind)
 	want := hw.CounterKind(ctr)
 	if h.CounterKind == want {
 		if want != "" {
@@ -901,9 +905,11 @@ func (v *Vault) rebaseCounterLocked() (uint64, error) {
 			return 0, ErrStale
 		}
 	}
-	if err := hw.PrepareCounter(v.ctr); err != nil {
+	pc, err := hw.PrepareCounter(v.ctr)
+	if err != nil {
 		return 0, fmt.Errorf("vault: set up the rollback counter: %w", err)
 	}
+	v.ctr = pc
 	c, err := v.ctr.Read()
 	if err != nil {
 		return 0, fmt.Errorf("vault: read counter: %w", err)
@@ -955,9 +961,11 @@ func (v *Vault) SaveNew(dest string) (err error) {
 		// own counter, not the earlier one this vault was opened under.
 		v.ctr, v.upgradeCtr = v.upgradeCtr, nil
 	}
-	if err := hw.PrepareCounter(v.ctr); err != nil {
+	pc, err := hw.PrepareCounter(v.ctr)
+	if err != nil {
 		return fmt.Errorf("vault: set up the rollback counter: %w", err)
 	}
+	v.ctr = pc
 	c, err := v.ctr.Read()
 	if err != nil {
 		return fmt.Errorf("vault: read counter: %w", err)

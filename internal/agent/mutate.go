@@ -74,6 +74,9 @@ func validArgs(q *Request) bool {
 		return a["out"] != "" && filepath.IsAbs(a["out"])
 	case "passwd", "device-upgrade":
 		return len(q.Secret) > 0
+	case "device-pin":
+		pass, pin, ok := decodePIN(q.Secret)
+		return ok && len(pass) > 0 && len(pin) >= MinPINLen && len(pin) <= MaxPINLen
 	case "rotate-recovery", "rekey":
 		return true
 	case "enroll-approve":
@@ -142,6 +145,11 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 		return change{item: "vault", reason: "change vault passphrase"}, nil
 	case "rotate-recovery":
 		return change{item: "vault", reason: "rotate recovery key"}, nil
+	case "device-pin":
+		if s.EnrollPIN == nil {
+			return change{}, errors.New("this machine has no presence PIN (it needs Linux with a TPM)")
+		}
+		return change{item: "vault", reason: "set the presence PIN"}, nil
 	case "device-upgrade":
 		slotMove, ctrMove := s.upgrades(v)
 		switch {
@@ -292,6 +300,14 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 		} else {
 			pcErr = v.VerifyPassphrase(q.Secret)
 		}
+	case perr == nil && q.Op == "device-pin":
+		// s.mu not held: passphrase check, then the TPM enrollment.
+		pass, pin, _ := decodePIN(q.Secret)
+		if pcErr = v.VerifyPassphrase(pass); pcErr == nil {
+			if err := s.EnrollPIN(pin); err != nil {
+				pcErr = fmt.Errorf("enroll the presence PIN: %w", err)
+			}
+		}
 	}
 	defer pc.Discard() // after s.mu is released; a no-op once applied
 	defer dc.Discard()
@@ -351,6 +367,14 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 		return s.opEnrollApprove(s.v, &r, q, ch)
 	case "device-upgrade":
 		return s.opDeviceUpgrade(s.v, &r, ch, dc)
+	case "device-pin":
+		// The PIN is enrolled (outside the vault): the entry records it.
+		e := event(audit.KindDevicePIN, &r)
+		e.Item = ch.item
+		if err := s.appendKeyed(e); err != nil {
+			return okData(map[string]string{"audit_error": err.Error()})
+		}
+		return Response{OK: true}
 	}
 	return s.keyOp(s.v, &r, q, pc)
 }

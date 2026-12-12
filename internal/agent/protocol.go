@@ -22,6 +22,8 @@
 //	passwd          Secret=new passphrase
 //	rotate-recovery               Secret: the new recovery key (display form)
 //	rekey
+//	device-pin      Secret=len16(pass)|pass|pin (encodePIN)
+//	                              enroll/change the presence PIN (Linux TPM)
 //	device-upgrade  Secret=current passphrase
 //	                              move the device slot to the agent's (hardware) backend
 //	enroll-approve  code, out     Data: EnrollInfo (transfer slot added and saved;

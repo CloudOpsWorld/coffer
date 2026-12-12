@@ -45,6 +45,8 @@ type probe struct {
 	// notes are platform notes that are not fallbacks of a probe (e.g. a
 	// macOS build without cgo).
 	notes []string
+	// enrollPIN enrolls the presence PIN (nil: none on this platform).
+	enrollPIN func(pin []byte) error
 }
 
 // choose builds the Selection for data directory dir from p.
@@ -86,6 +88,7 @@ func choose(dir string, p probe) hw.Selection {
 		}
 	}
 	sel.Events = p.events
+	sel.EnrollPIN = p.enrollPIN
 	return sel
 }
 
@@ -99,7 +102,12 @@ type machineCounter struct {
 	prev hw.Counter
 }
 
-func (m *machineCounter) CounterKind() string  { return m.kind }
+func (m *machineCounter) CounterKind() string {
+	if k, ok := m.Counter.(hw.KindedCounter); ok { // a counter family names its instance
+		return k.CounterKind()
+	}
+	return m.kind
+}
 func (m *machineCounter) Previous() hw.Counter { return m.prev }
 
 // ReadLegacy reads the Plan 1 per-vault counter through the soft counter
@@ -123,11 +131,29 @@ func (m *machineCounter) InUse() (bool, error) {
 	return v > 0, err
 }
 
-func (m *machineCounter) Provision() error {
+func (m *machineCounter) Provision() (hw.Counter, error) {
 	if p, ok := m.Counter.(hw.ProvisionedCounter); ok {
-		return p.Provision()
+		c, err := p.Provision()
+		if err != nil {
+			return nil, err
+		}
+		return &machineCounter{Counter: c, kind: m.kind, prev: m.prev}, nil
 	}
-	return nil
+	return m, nil
+}
+
+// Bind binds an inner counter family (hw.BindableCounter) to the instance
+// kind names, keeping the soft predecessor.
+func (m *machineCounter) Bind(kind string) (hw.Counter, bool) {
+	b, ok := m.Counter.(hw.BindableCounter)
+	if !ok {
+		return nil, false
+	}
+	c, ok := b.Bind(kind)
+	if !ok {
+		return nil, false
+	}
+	return &machineCounter{Counter: c, kind: m.kind, prev: m.prev}, true
 }
 
 // chain asks its presences in order: the first that can ask decides

@@ -186,6 +186,18 @@ func (c *Client) RotateRecovery() ([]byte, error) { return c.do("rotate-recovery
 
 func (c *Client) Rekey() error { _, err := c.do("rekey", nil, nil, nil); return err }
 
+// DevicePIN enrolls or changes the presence PIN (Linux with a TPM); pass
+// is the current vault passphrase (checked). The caller keeps both.
+func (c *Client) DevicePIN(pass, pin []byte) error {
+	if len(pass) > 0xFFFF {
+		return errors.New("agent: passphrase too long")
+	}
+	sec := encodePIN(pass, pin)
+	defer secmem.Wipe(sec)
+	_, err := c.do("device-pin", nil, sec, nil)
+	return err
+}
+
 // DeviceUpgrade moves the vault's device slot to the agent's hardware
 // backend; pass is the current passphrase (checked; the caller keeps it).
 func (c *Client) DeviceUpgrade(pass []byte) error {

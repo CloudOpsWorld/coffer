@@ -62,10 +62,13 @@ type Server struct {
 	Events       hw.Events
 	Notes        []string
 	PresenceName string
-	IdleTimeout  time.Duration // idle re-lock; default DefaultIdleTimeout
-	ConnTimeout  time.Duration // max wait for a request line / response write; default DefaultConnTimeout
-	MaxConns     int           // concurrent control connections (SSH ones not counted); default DefaultMaxConns
-	Services     []Service
+	// EnrollPIN (optional) enrolls or replaces the presence PIN
+	// (device-pin; Linux with a TPM).
+	EnrollPIN   func(pin []byte) error
+	IdleTimeout time.Duration // idle re-lock; default DefaultIdleTimeout
+	ConnTimeout time.Duration // max wait for a request line / response write; default DefaultConnTimeout
+	MaxConns    int           // concurrent control connections (SSH ones not counted); default DefaultMaxConns
+	Services    []Service
 
 	// SSH agent endpoint: SSHListener if set, else ipc.Listen(SSHSocket).
 	SSHSocket         string

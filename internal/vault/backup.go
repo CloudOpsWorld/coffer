@@ -314,9 +314,11 @@ func restore(data []byte, rk *recovery.Key, dest string, pass []byte, be hw.Back
 		return nil, fmt.Errorf("vault: %w", err)
 	}
 	defer unlock()
-	if err := hw.PrepareCounter(ctr); err != nil {
+	ctr, err = hw.PrepareCounter(ctr)
+	if err != nil {
 		return nil, fmt.Errorf("vault: set up the rollback counter: %w", err)
 	}
+	v.ctr = ctr
 	c, err := ctr.Read()
 	if err != nil {
 		return nil, fmt.Errorf("vault: read counter: %w", err)

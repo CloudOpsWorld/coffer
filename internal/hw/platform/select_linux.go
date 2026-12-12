@@ -9,7 +9,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"coffer/internal/dbus"
@@ -25,16 +26,12 @@ import (
 const TSSHint = "the TPM (/dev/tpmrm0) is not accessible to you: add yourself to group tss " +
 	"(sudo usermod -aG tss $USER, then log out and in again) to protect the vault with the TPM"
 
-// nvCounterKind is the header counter kind of the NV counter: it names
-// the index, so a file is only ever checked against coffer's own index.
-var nvCounterKind = fmt.Sprintf("tpm-nv:0x%08x", uint32(tpm2.CofferNVIndex))
-
 // pinFile is tpmhw's presence-PIN handle file in the data directory.
 const pinFile = "presence-pin.tpm2"
 
 // Select returns the Linux selection for data directory dir: if
 // /dev/tpmrm0 opens, the TPM sealed device secret (tpm2-linux), the NV
-// rollback counter at tpm2.CofferNVIndex (ruling R19) and the presence
+// rollback counter (one NV index per user, see nvCounter) and the presence
 // chain fingerprint (fprintd) → TPM PIN (pinentry) → terminal prompt;
 // logind lock and sleep events in any case. A TPM that is present but not
 // accessible gives Hint (group tss).
@@ -68,12 +65,12 @@ func linuxProbe(dir string, open tpmhw.Opener) probe {
 			}
 			return ""
 		},
-		counterKind: nvCounterKind,
+		counterKind: nvFamily,
 		counter: func() (hw.Counter, error) {
 			if tpmErr != nil {
 				return nil, tpmErr
 			}
-			return nvCounter{open: open}, nil
+			return nvCounter{open: open, uid: strconv.Itoa(os.Getuid())}, nil
 		},
 		events: func() (hw.Events, func(), error) {
 			sys, err := dbus.SystemBus()
@@ -90,8 +87,11 @@ func linuxProbe(dir string, open tpmhw.Opener) probe {
 	}
 	if tpmErr == nil {
 		if _, err := os.Stat(filepath.Join(dir, pinFile)); err != nil {
-			p.notes = append(p.notes, "presence: no TPM presence PIN is enrolled, so without a fingerprint reader "+
-				"confirmations use the "+terminalPresenceName)
+			p.notes = append(p.notes, "presence: no TPM presence PIN is enrolled (`coffer device pin`), so without "+
+				"an enrolled fingerprint confirmations use the "+terminalPresenceName)
+		}
+		p.enrollPIN = func(pin []byte) error {
+			return tpmhw.NewPINPresence(open, dir, linuxhw.PinentryAsk).EnrollPIN(pin)
 		}
 	}
 	p.presence = func() (hw.Presence, string, error) {
@@ -102,23 +102,21 @@ func linuxProbe(dir string, open tpmhw.Opener) probe {
 			name += ", else the TPM-checked PIN (pinentry)"
 		}
 		links = append(links, soft.NewPresence(false))
-		lc := linuxChain{chain: links, pinPath: filepath.Join(dir, pinFile), tpm: tpmErr == nil, onBus: fprintdOnBus}
+		lc := linuxChain{chain: links, pinPath: filepath.Join(dir, pinFile), tpm: tpmErr == nil, fingers: fprintdHasFinger}
 		return lc, name + ", else the " + terminalPresenceName, nil
 	}
 	return p
 }
 
 // linuxChain is the Linux presence chain. It needs the agent's terminal
-// (hw.TerminalPresence: no auto-started detached agent) when no link but
-// the terminal one can ask: no TPM presence PIN is enrolled and fprintd is
-// neither running nor bus-activatable. (fprintd present but without an
-// enrolled finger is not detected: such an agent reports "cannot ask",
-// exit 5.)
+// (hw.TerminalPresence: no auto-started detached agent) unless it has a
+// usable method (controller ruling): an enrolled TPM presence PIN, or an
+// fprintd device with an enrolled finger (ListEnrolledFingers).
 type linuxChain struct {
 	chain
 	pinPath string
 	tpm     bool
-	onBus   func() bool
+	fingers func() bool
 }
 
 func (c linuxChain) NeedsTerminal() bool {
@@ -127,32 +125,38 @@ func (c linuxChain) NeedsTerminal() bool {
 			return false
 		}
 	}
-	return !c.onBus()
+	return !c.fingers()
 }
 
 // fprintdName is fprintd's well-known D-Bus name.
 const fprintdName = "net.reactivated.Fprint"
 
-// fprintdOnBus reports whether fprintd is running or activatable on the
-// system bus (read-only bus queries; no device is touched).
-func fprintdOnBus() bool {
+// fprintdHasFinger reports whether fprintd's default device has a finger
+// enrolled for this user (GetDefaultDevice, then ListEnrolledFingers("")
+// = the caller; may bus-activate fprintd; no scan is started).
+func fprintdHasFinger() bool {
 	sys, err := dbus.SystemBus()
 	if err != nil {
 		return false
 	}
 	defer sys.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := sys.GetNameOwner(ctx, fprintdName); err == nil {
-		return true
-	}
-	body, err := sys.CallContext(ctx, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
-		"ListActivatableNames")
+	body, err := sys.CallContext(ctx, fprintdName, "/net/reactivated/Fprint/Manager", "net.reactivated.Fprint.Manager",
+		"GetDefaultDevice")
 	if err != nil || len(body) != 1 {
 		return false
 	}
-	names, _ := body[0].([]string)
-	return slices.Contains(names, fprintdName)
+	dev, ok := body[0].(dbus.ObjectPath)
+	if !ok {
+		return false
+	}
+	body, err = sys.CallContext(ctx, fprintdName, string(dev), "net.reactivated.Fprint.Device", "ListEnrolledFingers", "")
+	if err != nil || len(body) != 1 {
+		return false
+	}
+	fingers, _ := body[0].([]string)
+	return len(fingers) > 0
 }
 
 // fprintdPresence connects to the system bus for each confirmation, so the
@@ -168,44 +172,87 @@ func (fprintdPresence) Confirm(ctx context.Context, p hw.Prompt) error {
 	return linuxhw.NewFprintdPresence(sys).Confirm(ctx, p)
 }
 
-// nvCounter is the NV counter opened per operation. Read and Increment
-// never define the index (linuxhw.OpenNVCounter: a vanished index is
-// hw.ErrHardwareGone); Provision defines it (linuxhw.NewNVCounter), which
-// the vault does only for a first setup or a rebase.
-type nvCounter struct{ open tpmhw.Opener }
+// nvFamily is the NV counter kind prefix; an instance's kind names its
+// index ("tpm-nv:0x01ac1234").
+const nvFamily = "tpm-nv"
 
-func (n nvCounter) with(provision bool, f func(hw.Counter) (uint64, error)) (uint64, error) {
+func nvKind(idx tpm2.Handle) string { return fmt.Sprintf("%s:0x%08x", nvFamily, uint32(idx)) }
+
+// nvCounter is the NV counter family of user uid, opened per operation
+// (controller ruling: one index per user in 0x01AC0000-0x01AC0FFF,
+// superseding R19's single index). Unbound (idx 0) it is the family: not
+// in use (ErrHardwareGone) until Provision picks the first free index from
+// the user's start slot (tpmhw.ProvisionNVCounter). Bound, it uses exactly
+// the index a vault header names: Read and Increment never define it (a
+// vanished index is hw.ErrHardwareGone).
+type nvCounter struct {
+	open tpmhw.Opener
+	uid  string
+	idx  tpm2.Handle
+}
+
+func (n nvCounter) CounterKind() string {
+	if n.idx == 0 {
+		return nvFamily
+	}
+	return nvKind(n.idx)
+}
+
+// Bind returns the instance kind names (an index in coffer's block).
+func (n nvCounter) Bind(kind string) (hw.Counter, bool) {
+	hex, ok := strings.CutPrefix(kind, nvFamily+":0x")
+	if !ok || len(hex) != 8 {
+		return nil, false
+	}
+	v, err := strconv.ParseUint(hex, 16, 32)
+	if err != nil || !tpmhw.InNVRange(tpm2.Handle(v)) || nvKind(tpm2.Handle(v)) != kind {
+		return nil, false
+	}
+	return nvCounter{open: n.open, uid: n.uid, idx: tpm2.Handle(v)}, true
+}
+
+func (n nvCounter) with(f func(hw.Counter) (uint64, error)) (uint64, error) {
+	if n.idx == 0 {
+		return 0, fmt.Errorf("%w: no TPM NV counter is set up for this vault yet", hw.ErrHardwareGone)
+	}
 	tp, release, err := n.open()
 	if err != nil {
 		return 0, fmt.Errorf("tpm: %w", err)
 	}
 	defer release()
-	c := linuxhw.OpenNVCounter(tp, tpm2.CofferNVIndex)
-	if provision {
-		c = linuxhw.NewNVCounter(tp, tpm2.CofferNVIndex)
-	}
-	return f(c)
+	return f(linuxhw.OpenNVCounter(tp, n.idx))
 }
 
 func (n nvCounter) Read() (uint64, error) {
-	return n.with(false, func(c hw.Counter) (uint64, error) { return c.Read() })
+	return n.with(func(c hw.Counter) (uint64, error) { return c.Read() })
 }
 
 func (n nvCounter) Increment() (uint64, error) {
-	return n.with(false, func(c hw.Counter) (uint64, error) { return c.Increment() })
+	return n.with(func(c hw.Counter) (uint64, error) { return c.Increment() })
 }
 
 func (nvCounter) Strength() hw.Strength { return hw.StrengthHardware }
 
-// InUse: a missing index is tpmhw.ErrCounterGone (matching
-// hw.ErrHardwareGone), never "not in use": the vault then refuses a
-// tpm-nv file and offers a soft file only an explicit rebase.
+// InUse: a missing index (or the unbound family) is ErrHardwareGone, never
+// "not in use": the vault then refuses a tpm-nv file and offers a soft
+// file only an explicit rebase.
 func (n nvCounter) InUse() (bool, error) {
 	v, err := n.Read()
 	return err == nil && v > 0, err
 }
 
-func (n nvCounter) Provision() error {
-	_, err := n.with(true, func(c hw.Counter) (uint64, error) { return c.Read() })
-	return err
+// Provision defines a new index for this user (first free from the user's
+// start slot; occupied ones are skipped) and returns the counter bound to
+// it.
+func (n nvCounter) Provision() (hw.Counter, error) {
+	tp, release, err := n.open()
+	if err != nil {
+		return nil, fmt.Errorf("tpm: %w", err)
+	}
+	defer release()
+	idx, err := tpmhw.ProvisionNVCounter(tp, n.uid)
+	if err != nil {
+		return nil, err
+	}
+	return nvCounter{open: n.open, uid: n.uid, idx: idx}, nil
 }

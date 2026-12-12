@@ -27,8 +27,10 @@ const (
 	RHEndorsement Handle = 0x4000000B // TPM_RH_ENDORSEMENT
 	RHPlatform    Handle = 0x4000000C // TPM_RH_PLATFORM
 
-	// CofferNVIndex is coffer's per-machine NV counter (ruling R19): TCG
-	// owner range 0x01800000-0x01BFFFFF, outside Microsoft's block.
+	// CofferNVIndex was coffer's single per-machine NV counter (ruling
+	// R19), superseded by one index per user in 0x01AC0000-0x01AC0FFF
+	// (tpmhw.NVIndexFirst; this index is the block's last). TCG owner range
+	// 0x01800000-0x01BFFFFF, outside Microsoft's block. Tests use it.
 	CofferNVIndex Handle = 0x01AC0FFE
 )
 

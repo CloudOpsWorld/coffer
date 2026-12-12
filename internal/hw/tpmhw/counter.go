@@ -107,8 +107,8 @@ type NVCounter struct {
 	afterCheck func() // swtpm tests: runs between the check and the bound session
 }
 
-// NewNVCounter returns the counter at idx (coffer uses
-// tpm2.CofferNVIndex). With provision it defines the index on first use if
+// NewNVCounter returns the counter at idx (coffer: the user's index in
+// NVIndexFirst's block, chosen by ProvisionNVCounter). With provision it defines the index on first use if
 // it is absent; see NVCounter. Owner authorization is the empty value.
 // Bound commands take the Fixed(tp) lock.
 func NewNVCounter(tp *tpm2.TPM, idx tpm2.Handle, provision bool) *NVCounter {

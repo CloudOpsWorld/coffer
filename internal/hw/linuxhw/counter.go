@@ -8,8 +8,8 @@ import (
 	"coffer/internal/tpm2"
 )
 
-// NewNVCounter returns the machine rollback counter on NV index idx
-// (tpm2.CofferNVIndex), provisioning it: on first use a missing index is
+// NewNVCounter returns the rollback counter on NV index idx (one per user:
+// see tpmhw.ProvisionNVCounter), provisioning it: on first use a missing index is
 // defined (owner hierarchy, empty owner auth) and incremented once; an
 // index that exists must match coffer's template exactly, otherwise every
 // call fails with tpm2.ErrForeignIndex. Errors surface from Read and
