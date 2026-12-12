@@ -293,7 +293,21 @@ anticipated this trade-off).
 **Status: still open.**
 
 **Limit.** Secrets are handled as `[]byte` and wiped after use. Vault keys
-sit in one `VirtualLock`/`mlock`ed buffer, and core dumps are disabled.
+sit in one `VirtualLock`/`mlock`ed buffer. Crash dumps are limited per OS
+(audit finding A-09):
+- **Linux:** the agent is marked non-dumpable (`PR_SET_DUMPABLE=0`): no
+  core file, and other same-user processes cannot ptrace it.
+- **macOS:** the core-file size limit is set to 0 (soft and hard), so no
+  core file is written; ReportCrash reports carry no memory. Same-user
+  debugging is limited by the OS (hardened runtime, Plan 3), not by coffer.
+- **Windows:** there is no per-process switch that stops every dump. The
+  fault dialog is suppressed (`SetErrorMode`, as the Go runtime already
+  does), Go itself writes no dump unless `GOTRACEBACK=wer`, and the locked
+  key buffer is excluded from Windows Error Reporting dumps
+  (`WerRegisterExcludedMemoryBlock`). Other secrets in the heap are not
+  excluded, and a dump taken with a debugger by the same user or an
+  administrator sees all of the process memory.
+
 Go still cannot guarantee that no copy survives:
 - The garbage collector may move or copy data before it is wiped.
 - `coffer run` passes secrets to the child process as environment
