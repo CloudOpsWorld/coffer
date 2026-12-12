@@ -1213,7 +1213,14 @@ answers as before, so a single per-host token keeps working.
   name that mixes scripts to look like another one is shown as written.
   The item name is not quoted in the prompt (the prompt format
   `coffer: <reason> <item> for <requester>` is fixed by the agent's
-  rules); the requester part comes from the agent, not from the item.
+  rules), and names are not rejected at `add`/`put` either: an existing
+  vault may hold such names, and refusing them would not change how an
+  older name is shown. **Residual:** an item named
+  `deploy-key for git.exe` is shown as
+  `coffer: open deploy-key for git.exe for <real requester>`. The real
+  requester, which the agent fills in, is always the **last** `for`
+  part of the line: read the prompt to its end. Invisible padding that
+  could push it out of sight is now shown as `?`.
 - **Passphrase strength (C-04, partly).** New passphrases need at least 12
   characters (§2). There is no strength estimator, and a passphrase-only
   vault has no stricter minimum.
