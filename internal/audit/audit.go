@@ -42,7 +42,13 @@
 // starts the rebased log on the one key whose id matches, so later rotations
 // carry verification forward as usual.
 //
-// Events never carry secret values; Event has no byte-slice fields.
+// Events never carry secret values; Event has no byte-slice fields. String
+// fields are capped at 4 KiB each (marked "…[truncated]"), so one entry
+// never exceeds the readers' 1 MiB line limit. A failed append is cut back
+// out of the file; a log that cannot be cut back refuses further appends.
+// A log that is not rebased starts on the oldest key, so Seal refuses to
+// start a fresh log under a vault holding retired keys (quarantine and
+// rebase it instead).
 package audit
 
 import (
@@ -61,6 +67,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"coffer/internal/store"
 )
@@ -145,6 +152,38 @@ type Log struct {
 	lastKeys               bool   // newest entry is keyed
 	firstKind              string // kind of entry 1
 	firstItem, firstItemID string // Item/ItemID of entry 1
+	// broken: a failed write could not be cut back out of the file, so
+	// the file holds bytes this Log does not account for; every later
+	// write is refused (reopen the log: Open re-reads it).
+	broken error
+}
+
+// Every reader caps a line at 1 MiB (bufio.Scanner); string fields are
+// capped well below that before an entry is MAC'd (audit finding A-05),
+// so no single entry can make the log unreadable.
+const (
+	maxField  = 4096
+	truncMark = "…[truncated]"
+)
+
+// Test hooks for the write path (A-06). The file is cut back by path: an
+// O_APPEND handle cannot truncate on Windows.
+var (
+	syncFile     = (*os.File).Sync
+	truncateFile = os.Truncate
+)
+
+// capField cuts s to at most maxField bytes on a rune boundary and marks
+// the cut.
+func capField(s string) string {
+	if len(s) <= maxField {
+		return s
+	}
+	i := maxField
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	return s[:i] + truncMark
 }
 
 // Open opens (creating if needed) the log and positions at its tail. vaultID
@@ -317,11 +356,16 @@ func labelled(key []byte, label string, vaultID []byte) string {
 	return hex.EncodeToString(m.Sum(nil))
 }
 
-// write finalises e (seq, time, prev, mac), appends and fsyncs it. Caller
-// holds l.mu.
+// write finalises e (seq, time, prev, mac), appends and fsyncs it. String
+// fields are capped (capField). If the write or fsync fails, the file is
+// cut back to its previous size, so no partial or unaccounted entry
+// follows; if even that fails the Log is broken (A-06). Caller holds l.mu.
 func (l *Log) write(key []byte, e Event) (uint64, []byte, error) {
 	if l.f == nil {
 		return 0, nil, errors.New("audit: log closed")
+	}
+	if l.broken != nil {
+		return 0, nil, l.broken
 	}
 	if e.Time.IsZero() {
 		e.Time = time.Now()
@@ -329,7 +373,7 @@ func (l *Log) write(key []byte, e Event) (uint64, []byte, error) {
 	e.Time = e.Time.UTC().Round(0)
 	// Invalid UTF-8 (e.g. exe paths) would not survive a JSON round trip.
 	for _, p := range []*string{&e.Kind, &e.Item, &e.ItemID, &e.Requester, &e.Decision, &e.Method, &e.Key} {
-		*p = strings.ToValidUTF8(*p, "\uFFFD")
+		*p = capField(strings.ToValidUTF8(*p, "\uFFFD"))
 	}
 	e.Seq = l.seq + 1
 	e.Prev = l.lastMAC
@@ -343,17 +387,34 @@ func (l *Log) write(key []byte, e Event) (uint64, []byte, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	if _, err := l.f.Write(append(b, '\n')); err != nil {
+	fi, err := l.f.Stat()
+	if err != nil {
 		return 0, nil, err
 	}
-	if err := l.f.Sync(); err != nil {
-		return 0, nil, err
+	size := fi.Size()
+	if _, err := l.f.Write(append(b, '\n')); err != nil {
+		return 0, nil, l.rollback(size, err)
+	}
+	if err := syncFile(l.f); err != nil {
+		return 0, nil, l.rollback(size, err)
 	}
 	l.seq, l.lastMAC, l.lastKeys = e.Seq, e.MAC, e.Keyed
 	if e.Seq == 1 {
 		l.firstKind, l.firstItem, l.firstItemID = e.Kind, e.Item, e.ItemID
 	}
 	return e.Seq, mac, nil
+}
+
+// rollback cuts the file back to size after a failed write (err). Caller
+// holds l.mu.
+func (l *Log) rollback(size int64, err error) error {
+	if terr := truncateFile(l.path, size); terr != nil {
+		l.broken = fmt.Errorf("audit: a failed write could not be removed from the log (%v); "+
+			"no further entries are written until the log is reopened", terr)
+		return errors.Join(err, l.broken)
+	}
+	_ = syncFile(l.f)
+	return err
 }
 
 // AppendLocked records an event while the vault is locked (no key available):
@@ -384,6 +445,12 @@ func (l *Log) Append(key []byte, e Event) (uint64, []byte, error) {
 // returned (never seal over unverified history). The seal is MAC'd under the
 // key the file is currently on (call RotateKey first if the vault rekeyed). If
 // the newest entry is already keyed, nothing is written and the head returned.
+//
+// A log that is not rebased starts on keys[0] (Verify): so Seal refuses,
+// with ErrTampered and writing nothing, to start a log that holds no keyed
+// entry yet under more than two keys (one pending rotation is completed as
+// usual); the caller quarantines and rebases it, which names the current
+// key (audit finding A-07).
 func (l *Log) Seal(keys [][]byte, headSeq uint64, headMAC []byte) (uint64, []byte, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -400,6 +467,9 @@ func (l *Log) Seal(keys [][]byte, headSeq uint64, headMAC []byte) (uint64, []byt
 	idx := res.idx
 	if res.seq != l.seq || res.mac != l.lastMAC {
 		return 0, nil, tampered(l.seq, "file tail differs from the running log")
+	}
+	if res.keyed == 0 && !res.Rebased && len(keys) > 2 {
+		return 0, nil, tampered(l.seq+1, fmt.Sprintf("log holds no keyed entry but the vault has %d log keys: rebase it", len(keys)))
 	}
 	if idx == len(keys)-2 {
 		// Pending rotation (vault rekeyed, entry not yet written): complete the
@@ -500,9 +570,10 @@ func VerifyReport(path string, vaultID []byte, keys [][]byte, headSeq uint64, he
 
 type fileResult struct {
 	Report
-	seq uint64
-	mac string
-	idx int
+	seq   uint64
+	mac   string
+	idx   int
+	keyed int // keyed entries
 }
 
 func verifyFile(path string, vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte) (fileResult, error) {
@@ -540,6 +611,7 @@ func verifyFile(path string, vaultID []byte, keys [][]byte, headSeq uint64, head
 		}
 		var key []byte
 		if e.Keyed {
+			res.keyed++
 			if idx >= len(keys) {
 				return tampered(e.Seq, "no key available")
 			}

@@ -171,3 +171,16 @@ func TestForgedVaultRefusedByRecoveryKey(t *testing.T) {
 		t.Fatal("forged vault opened with the victim's recovery KEM key")
 	}
 }
+
+// A-05: item names reach the audit log; they are bounded.
+func TestPutBoundsName(t *testing.T) {
+	e := newEnv(t, soft.NewNone())
+	v, _ := e.create(t)
+	long := string(bytes.Repeat([]byte("n"), MaxNameLen+1))
+	if err := v.Put(Item{Name: long, Type: TypeToken}); err == nil {
+		t.Fatal("Put accepted an over-long name")
+	}
+	if err := v.Put(Item{Name: long[:MaxNameLen], Type: TypeToken}); err != nil {
+		t.Fatal(err)
+	}
+}

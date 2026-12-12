@@ -40,6 +40,10 @@ var ErrStale = errors.New("vault: vault was saved by another instance; reopen it
 // ErrExists is returned by Put when another item already has that name.
 var ErrExists = errors.New("vault: an item with that name already exists")
 
+// MaxNameLen bounds an item name in bytes (names reach the audit log and
+// prompts; audit finding A-05).
+const MaxNameLen = 256
+
 const (
 	infoBody       = "coffer body v1"
 	infoItem       = "coffer item v1"
@@ -1317,6 +1321,9 @@ func (v *Vault) Put(it Item) error {
 	}
 	if it.Name == "" || !it.Type.valid() {
 		return errors.New("vault: item needs a name and a valid type")
+	}
+	if len(it.Name) > MaxNameLen {
+		return fmt.Errorf("vault: item name is %d bytes (limit %d)", len(it.Name), MaxNameLen)
 	}
 	if it.Policy.Mode == "" {
 		it.Policy.Mode = PolicyConfirm
