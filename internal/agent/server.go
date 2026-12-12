@@ -537,8 +537,11 @@ func (s *Server) use(ctx context.Context, nameOrID string, r policy.Requester, k
 	if aerr != nil {
 		e := event(audit.KindDenied, &r)
 		e.Item, e.ItemID, e.Decision, e.Method, e.Key = it.Name, it.ID, "denied", kind, keyFP
-		ret := ErrDenied
-		if errors.Is(aerr, hw.ErrUnavailable) {
+		var ret error = ErrDenied
+		var le *hw.LockoutError
+		if errors.As(aerr, &le) {
+			e.Decision, ret = "lockout", aerr
+		} else if errors.Is(aerr, hw.ErrUnavailable) {
 			e.Decision, ret = "unavailable", ErrPresenceUnavailable
 			if ctx.Err() == nil {
 				presenceUnavailable(aerr)

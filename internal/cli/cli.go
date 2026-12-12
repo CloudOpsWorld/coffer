@@ -35,6 +35,10 @@ const (
 	ExitLocked = 4
 	// ExitNoPresence: the agent cannot ask for confirmation (no terminal).
 	ExitNoPresence = 5
+	// ExitLockedOut: the hardware (TPM, Windows Hello, presence PIN) is
+	// locked out after too many wrong attempts; the message says how long
+	// to wait when that is known.
+	ExitLockedOut = 6
 )
 
 // noPresenceMsg tells the user how to get presence prompts when the agent
@@ -176,6 +180,13 @@ func report(e *Env, cmd string, err error) int {
 		return ExitUsage
 	case errors.As(err, &xe):
 		return xe.code
+	case errors.Is(err, agent.ErrLockedOut), errors.As(err, new(*hw.LockoutError)):
+		// Before ErrUnavailable: a presence may wrap a lockout in it.
+		fmt.Fprintf(e.Stderr, "coffer %s: %s\n", cmd, clean(err.Error()))
+		return ExitLockedOut
+	case errors.Is(err, agent.ErrDeviceUnavailable):
+		fmt.Fprintf(e.Stderr, "coffer %s: %s\n", cmd, clean(err.Error()))
+		return ExitError
 	case errors.Is(err, agent.ErrPresenceUnavailable), errors.Is(err, hw.ErrUnavailable):
 		fmt.Fprintf(e.Stderr, "coffer %s: %s\n", cmd, noPresenceMsg)
 		return ExitNoPresence

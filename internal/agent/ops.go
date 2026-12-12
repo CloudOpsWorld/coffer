@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -54,7 +55,13 @@ func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Res
 }
 
 func fail(err error) Response {
+	var le *hw.LockoutError
 	switch {
+	case errors.Is(err, ErrLockedOut), errors.Is(err, ErrDeviceUnavailable):
+		return Response{Err: hw.CleanText(err.Error())} // already a wire error
+	case errors.As(err, &le):
+		// Before ErrUnavailable: a presence wraps a lockout in it.
+		return Response{Err: ErrLockedOut.Error() + ": " + hw.CleanText(err.Error())}
 	case errors.Is(err, ErrLocked), errors.Is(err, policy.ErrLocked), errors.Is(err, vault.ErrClosed):
 		err = ErrLocked
 	case errors.Is(err, hw.ErrUnavailable):
@@ -156,7 +163,17 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
+		var le *hw.LockoutError
 		e := event(audit.KindUnlockFailed, &r)
+		switch {
+		case errors.As(err, &le):
+			e.Decision = "lockout"
+		case errors.Is(err, hw.ErrUnavailable):
+			// The device backend, not the presence prompt (final-review
+			// I3): say so instead of "no terminal".
+			e.Decision = "device-unavailable"
+			err = fmt.Errorf("%w: the %s device backend cannot be used: %v", ErrDeviceUnavailable, s.Backend.Name(), err)
+		}
 		e.Method = fail(err).Err
 		s.appendLocked(e)
 		return fail(err)

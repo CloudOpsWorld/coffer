@@ -366,6 +366,13 @@ func TestCancelIsDenied(t *testing.T) {
 	if _, err := b.Secret(h, hw.Prompt{}); !errors.As(err, &le) {
 		t.Fatalf("lockout: %v", err)
 	}
+	// The presence reports a lockout as one too, not as "unavailable"
+	// (final-review I3).
+	pr := newPresence(f.table(), presenceKeyName)
+	err := pr.Confirm(context.Background(), hw.Prompt{Item: "x", Reason: "get"})
+	if !errors.As(err, &le) || errors.Is(err, hw.ErrUnavailable) {
+		t.Fatalf("presence lockout: %v", err)
+	}
 }
 
 func TestMissingHelloKey(t *testing.T) {

@@ -66,8 +66,9 @@ func (p *HelloPresence) Confirm(ctx context.Context, pr hw.Prompt) error {
 
 func (p *HelloPresence) confirm(text string) error {
 	err := p.sign(text)
-	if err == nil || errors.Is(err, hw.ErrDenied) || errors.Is(err, hw.ErrUnavailable) {
-		return err
+	var le *hw.LockoutError
+	if err == nil || errors.As(err, &le) || errors.Is(err, hw.ErrDenied) || errors.Is(err, hw.ErrUnavailable) {
+		return err // a lockout passes through as itself (not "unavailable")
 	}
 	return fmt.Errorf("%w: %w", hw.ErrUnavailable, err)
 }

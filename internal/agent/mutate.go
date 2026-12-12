@@ -325,8 +325,12 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 		s.auditBestEffort(e)
 		return fail(err)
 	}
+	var le *hw.LockoutError
 	if s.v == nil || s.epoch != epoch {
 		return refuse("locked", ErrLocked) // vault locked during the prompt
+	}
+	if errors.As(perr, &le) {
+		return refuse("lockout", perr)
 	}
 	if errors.Is(perr, hw.ErrUnavailable) {
 		if ctx.Err() == nil {
@@ -343,6 +347,8 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 		}
 	}
 	switch {
+	case errors.As(pcErr, &le):
+		return refuse("lockout", pcErr)
 	case errors.Is(pcErr, hw.ErrDenied): // the backend's own prompt was declined
 		return refuse("denied", ErrDenied)
 	case errors.Is(pcErr, vault.ErrWrongPassphrase):
@@ -358,7 +364,7 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 	case errors.Is(pcErr, hw.ErrUnavailable):
 		return refuse("unavailable", ErrPresenceUnavailable)
 	case pcErr != nil:
-		return fail(pcErr) // nothing changed
+		return refuse("error", pcErr) // nothing changed; on record (I3)
 	}
 	s.touchLocked()
 	switch q.Op {
@@ -462,10 +468,14 @@ func (s *Server) keyOp(v *vault.Vault, r *policy.Requester, q *Request, pc *vaul
 	switch q.Op {
 	case "passwd":
 		if err := v.ApplyPassphrase(pc); err != nil {
+			// Nothing changed; on record like every refused passwd (I3).
+			e := event(audit.KindDenied, r)
+			e.Decision, e.Method = "error", q.Op+": "+hw.CleanText(err.Error())
 			if errors.Is(err, vault.ErrSlotChanged) {
-				return fail(ErrConflict)
+				e.Decision, err = "conflict", ErrConflict
 			}
-			return fail(err) // nothing changed
+			s.auditBestEffort(e)
+			return fail(err)
 		}
 		if err := v.Save(); err != nil {
 			s.discardLocked(q.Op, r)

@@ -80,6 +80,14 @@ var (
 	// ErrAuditTampered: the audit log failed verification. On the wire it
 	// is followed by ": <detail>" (seq and reason; never secret).
 	ErrAuditTampered = errors.New("audit log tampered")
+	// ErrLockedOut: the hardware refused after too many wrong attempts
+	// (TPM dictionary-attack lockout, Windows Hello / presence PIN
+	// lockout). On the wire it is followed by ": <detail>" saying how long
+	// to wait when that is known.
+	ErrLockedOut = errors.New("locked out")
+	// ErrDeviceUnavailable: the vault's device backend cannot be used to
+	// unlock (not the presence prompt). Followed by ": <detail>".
+	ErrDeviceUnavailable = errors.New("device unavailable")
 )
 
 // ErrSSHEndpointInUse is returned by Serve when the SSH agent endpoint is
@@ -91,10 +99,10 @@ var ErrSSHEndpointInUse = errors.New("agent: SSH agent endpoint in use")
 // (errors.Is) that carries the detail. Every other code is matched exactly,
 // so a free-form error that happens to start with a code word is not
 // mistaken for it.
-var codes = []error{ErrLocked, ErrDenied, ErrNotFound, ErrExists, ErrWrongPassphrase, ErrNotImplemented, ErrBadRequest, ErrConflict, ErrPresenceUnavailable, ErrAuditTampered}
+var codes = []error{ErrLocked, ErrDenied, ErrNotFound, ErrExists, ErrWrongPassphrase, ErrNotImplemented, ErrBadRequest, ErrConflict, ErrPresenceUnavailable, ErrAuditTampered, ErrLockedOut, ErrDeviceUnavailable}
 
 // detailCodes are the codes that carry ": <detail>" on the wire.
-var detailCodes = []error{ErrAuditTampered}
+var detailCodes = []error{ErrAuditTampered, ErrLockedOut, ErrDeviceUnavailable}
 
 // Status describes the agent.
 type Status struct {
