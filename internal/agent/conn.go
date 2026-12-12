@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"time"
 
@@ -52,7 +53,15 @@ func (s *Server) watchdog(c net.Conn) *time.Timer {
 // serveConn identifies the peer once from the OS (never from the request;
 // other users are rejected by ipc.Peer on Unix and by the DACL on Windows)
 // and then answers requests line by line.
-func (s *Server) serveConn(ctx context.Context, c net.Conn) {
+//
+// A pump goroutine is the only reader of c (as for SSH connections): when
+// the client goes away it cancels the connection's context, which aborts a
+// presence prompt in flight, so nothing is revealed (and recorded as
+// allowed) for a client that is gone (B-10). The pump's chunks are wiped
+// as they are consumed (they may carry secrets).
+func (s *Server) serveConn(parent context.Context, c net.Conn) {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
 	defer c.Close()
 	defer s.untrack(c)
 
@@ -63,7 +72,31 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 	}
 	// exe stays "" when the OS cannot tell us: Use then refuses grace.
 	r := policy.Requester{PID: pid, Exe: exe, Chain: ipc.ParentChain(pid, 4)}
-	lr := newLineReader(c)
+	in := make(chan []byte, 4)
+	go func() {
+		defer close(in)
+		defer cancel()
+		for {
+			buf := make([]byte, 4096)
+			n, err := c.Read(buf)
+			if n > 0 {
+				select {
+				case in <- buf[:n]:
+				case <-ctx.Done():
+					clear(buf)
+					return
+				}
+			} else {
+				clear(buf)
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	pr := &pumpReader{chanReader{in: in}}
+	defer pr.drain()
+	lr := newLineReader(pr)
 	defer lr.wipe()
 	for {
 		wd := s.watchdog(c)
@@ -101,4 +134,35 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 			return
 		}
 	}
+}
+
+// pumpReader is an io.Reader over the pump's chunks (wiped as consumed).
+type pumpReader struct{ chanReader }
+
+func (p *pumpReader) Read(b []byte) (int, error) {
+	if len(b) == 0 {
+		return 0, nil
+	}
+	if len(p.rest) == 0 {
+		c, ok := <-p.in
+		if !ok {
+			return 0, io.EOF
+		}
+		p.rest = c
+	}
+	n := copy(b, p.rest)
+	clear(p.rest[:n])
+	p.rest = p.rest[n:]
+	return n, nil
+}
+
+// drain wipes what the pump delivered but nobody read (call once the
+// connection is closed, so the pump ends).
+func (p *pumpReader) drain() {
+	clear(p.rest)
+	go func() {
+		for c := range p.in {
+			clear(c)
+		}
+	}()
 }

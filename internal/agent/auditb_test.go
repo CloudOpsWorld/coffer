@@ -542,3 +542,49 @@ func TestRefusalStateBounded(t *testing.T) {
 		t.Fatalf("%d entries for 1000 refusals", len(evs))
 	}
 }
+
+// blockingPresence signals entry and waits for ctx (then reports it).
+type blockingPresence struct {
+	entered   chan struct{}
+	cancelled chan struct{}
+}
+
+func (p *blockingPresence) Confirm(ctx context.Context, _ hw.Prompt) error {
+	p.entered <- struct{}{}
+	select {
+	case <-ctx.Done():
+		close(p.cancelled)
+		return hw.ErrUnavailable
+	case <-time.After(10 * time.Second):
+		return nil
+	}
+}
+
+// B-10: a control client that goes away while its prompt is open cancels
+// the prompt; nothing is revealed or recorded as allowed.
+func TestControlDisconnectCancelsPrompt(t *testing.T) {
+	p := &blockingPresence{entered: make(chan struct{}, 1), cancelled: make(chan struct{})}
+	e := newEnv(t, p, 0)
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	c2, err := Dial(e.sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go c2.Get("github")
+	<-p.entered
+	c2.Close()
+	select {
+	case <-p.cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("prompt not cancelled when the client went away")
+	}
+	time.Sleep(100 * time.Millisecond)
+	for _, ev := range e.events(t) {
+		if ev.Kind == audit.KindReveal {
+			t.Fatalf("reveal recorded for a client that went away: %+v", ev)
+		}
+	}
+}
