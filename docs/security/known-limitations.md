@@ -128,6 +128,18 @@ hardware takes part differs (see §6 for what reaches memory):
   at TPM speed (each guess still costs one Argon2id). The object is not
   bound to PCRs: any OS or boot state on that machine with TPM access can
   unseal it given the passphrase.
+  The salted session that protects the passphrase-derived authorization
+  on the TPM bus trusts the storage key public area that an
+  unauthenticated `TPM2_CreatePrimary` returns, and the SRK name it is
+  compared with comes from the unauthenticated vault header. An active
+  interposer on the TPM bus (an SPI/LPC interposer, the
+  BitLocker-sniffing class of attack) that also tampers with the header
+  can substitute its own key, and the next unlock's HMAC then gives it an
+  offline passphrase-guessing oracle (one Argon2id per guess) outside the
+  TPM's DA limit (audit D-07, declined: a trusted reference needs the SRK
+  name in the authenticated header or the counter kind, which is vault
+  code, or EK certificate validation, which needs vendor CA roots; see §4
+  and §23). A passive bus sniffer learns nothing.
 
 Passphrase-only remains in use:
 - on machines without usable hardware, or when the user is not allowed to
@@ -251,6 +263,28 @@ needs another restore). Closing these needs an index the user cannot
 delete or forge (policy-delete or the platform hierarchy); it is not
 planned.
 
+**Residual: the index swap can cost a DA attempt** (audit D-04). Reads and
+increments are bound to the name of the public area coffer checked, so an
+index swapped in between the check and the command is refused. But the
+TPM decides whether that refusal counts toward its dictionary-attack
+lockout from the index it holds at that moment, not from coffer's NO_DA
+index: a `tss` member who swaps in a DA-protected index with an empty
+authValue makes each such refusal one chip-wide DA failure. The error
+says so. (Any `tss` member can cause DA failures directly anyway.)
+
+**Residual: an active TPM-bus interposer can forge counter responses**
+(audit D-07, declined). The bound NV commands run in a session salted to
+the storage key that an unauthenticated `TPM2_CreatePrimary` returns, and
+for the counter no reference SRK name is checked at all; the index
+authValue is empty. An interposer that answers `CreatePrimary` with its
+own key therefore knows the whole HMAC key and can return an old counter
+value with a valid response HMAC, so a vault file put back by someone with
+both physical access to the TPM bus and to the disk passes the rollback
+check. Closing it needs the SRK name recorded at provisioning in the
+authenticated header (or the counter kind) and checked by the counter, or
+EK-based trust; that is a change in the vault and platform code, not done
+in Plan 2.
+
 ## 5. Counter advance on every audit event
 
 **Status: fixed in Plan 2** (ruling R20); the trade-off is §14.
@@ -280,6 +314,11 @@ Go still cannot guarantee that no copy survives:
   P-256 key of a macOS Secure Enclave enrollment (`crypto/ecdh`).
 - Previous audit-log keys are not in locked memory.
 - Locking works at page granularity and has no reference counting.
+- coffer's TPM client does wipe its own copies: the authValue copies a
+  TPM session keeps are cleared when the command is done, and the command
+  buffers holding the sealed device secret and the authValue are built at
+  their final size so no outgrown copy is left (audit D-06). The Go
+  runtime limits above still apply to them.
 
 **Mitigation.** Exposure windows are kept short. Secrets never go into
 logs, errors or JSON encoder buffers; the wire encoding splices them in by
@@ -644,13 +683,40 @@ imminent sleep. It can miss them:
   unlock entry records it under `fallbacks:`; screen lock and sleep are not
   watched again until the agent restarts (`coffer agent stop`). So an
   attacker on the desktop can force a re-lock, but cannot silently switch
-  re-locking off. On Linux, without a resolvable logind session only sleep
-  is watched. If the event source cannot be started at all, the agent
+  re-locking off. If the event source cannot be started at all, the agent
   prints a `WARNING: lock events: not watched` line and `coffer status`
   shows it as a `fallback:` line. Stopping the Windows watcher gives up
   after 5 seconds (with an error in agent.log) if its thread does not take
   the stop message, so a flood of window messages cannot hang the agent's
   exit.
+- **What Linux watches** (audit D-01, D-03). From logind's unique bus
+  name only: `Session.Lock` of coffer's session (`loginctl lock-session`);
+  the session's `LockedHint` becoming true (how GNOME, KDE and most
+  desktops report their own lock: Super+L, idle lock, lid close); its
+  `Active` becoming false (a switch to another session or VT); the removal
+  of coffer's session (logout); and `PrepareForSleep(true)`. The session
+  is resolved again on every `SessionNew` of coffer's user and on the
+  removal of the watched session, failing closed: moving off a watched
+  session, a newly watched session that is already locked, and a
+  resolution that fails while a session is watched (the old subscriptions
+  are kept) all re-lock. A desktop whose locker neither calls logind's
+  `Lock` nor sets `LockedHint` is not seen (only the idle timeout then
+  applies). Without any session of coffer's user, only sleep and new
+  sessions are watched.
+- **Linux sleep is not delayed** (audit D-02, declined). logind starts a
+  suspend or hibernation at once after `PrepareForSleep(true)` unless a
+  client holds a `delay` inhibitor lock, and that lock is a unix file
+  descriptor returned by `Manager.Inhibit`. coffer's D-Bus client never
+  negotiates fd passing (any bus peer could then push descriptors at it),
+  and releasing the lock only after the re-lock has been audited would
+  need an acknowledgement from the agent that the lock-event interface
+  (`hw.Events`, a plain channel) does not have. So the agent's re-lock
+  races the freezing of user processes: the machine can suspend, or write
+  a hibernation image, while the vault is still unlocked, and `mlock` does
+  not keep pages out of a hibernation image. Mitigations: an encrypted
+  swap/hibernation device, or locking the screen (which re-locks the
+  vault) before closing the lid. Fixing it needs fd passing for the one
+  Inhibit reply plus an agent acknowledgement; not planned yet.
 - **Events during an unlock.** A lock event that arrives while an unlock
   is opening the vault (key derivation, a device prompt) makes that unlock
   fail (`unlock-failed`, decision `locked`); the user unlocks again.
@@ -720,9 +786,15 @@ occurred.
   prompts (Windows Hello, Secure Enclave: creating the new key and using
   it): two or more OS dialogs for one approved change.
 - **Lockout is chip-wide on the TPM.** Wrong passphrases for a `tpm2-linux`
-  vault count toward the TPM's dictionary-attack lockout, which other TPM
-  users on the machine share. After the lockout coffer says how long to
-  wait; nothing can be retried before that.
+  vault and wrong presence PINs count toward the same TPM dictionary-attack
+  lockout, which other TPM users on the machine share; the messages say so
+  and do not blame either one (audit D-08). After the lockout coffer says
+  how long to wait; nothing can be retried before that. A TPM whose
+  `MAX_AUTH_FAIL` is 0 refuses every DA-protected object for good: coffer
+  says that no wait helps (a TPM administrator must change the DA
+  parameters) and does not ask for a PIN it cannot check. A TPM with a
+  lockout interval of 0 has DA disabled and is never reported as locked
+  out.
 
 ## 23. Linux "hardware" means any TPM, including a virtual one
 
@@ -737,7 +809,10 @@ controls the host or the VM's snapshots can copy it, and restoring a
 snapshot rolls back the NV counter together with the vault file, so the
 rollback protection (§4) is only as strong as the control of the VM's
 snapshots. The device key also depends on the TPM's own DA and lockout
-configuration (§2). Detecting a virtual TPM is not attempted.
+configuration (§2). Detecting a virtual TPM is not attempted. Nor is the
+TPM itself authenticated: coffer trusts the storage key the TPM (or
+whatever answers on its bus) returns, so an active bus interposer can
+forge NV counter responses and probe the passphrase (§2, §4; audit D-07).
 
 **Mitigation.** Treat `hardware` on a virtual machine as "software
 controlled by the hypervisor administrator". The manufacturer is visible

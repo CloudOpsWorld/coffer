@@ -29,10 +29,10 @@ Last updated: 2026-12-12 (final-review fixes after Plan 2 Task 12).
 | TPM 2.0 client (`internal/tpm2`): marshalling, sessions, seal/unseal, NV | PASS | PASS (unit tests) | **PENDING** (swtpm not installed; tests compile and skip) | Windows PC, Intel TPM via TBS: `TestRealGetCapability`, `TestRealSaltedSessionUnseal`, `TestRealPolicyAuthValueSession` **PASS**, TPM lockout counter 0 before and after |
 | Linux TPM device key (`tpm2-linux`, sealed object) | PASS (fake TPM) | PASS (unit tests) | **PENDING** | Same Windows PC, Intel TPM via TBS: `TestRealDeviceEnrollSecret` **PASS** (correct auth only, noDA object, lockout counter 0). **Not run on a Linux machine's TPM** |
 | Linux TPM NV counter (per-user index, owner tag) | PASS (fake multi-index TPM) | PASS (unit tests) | **PENDING** | **NOT RUN** (Windows TBS blocks NV define; no Linux TPM run) |
-| TPM dictionary-attack lockout handling, presence PIN | PASS (fake) | PASS (unit tests) | **PENDING** | never on real hardware (by rule) |
+| TPM dictionary-attack lockout handling, presence PIN | PASS (fake; incl. MAX_AUTH_FAIL 0 = permanent, lockout interval 0 = DA disabled, `TestLockoutStatusRules`, `TestPINLockoutMaxTriesZero`) | PASS (unit tests) | **PENDING** | never on real hardware (by rule) |
 | End to end on a TPM (`e2e/e2e_swtpm_test.go`: init … restore, rollback refusal, lockout) | — | compiles and skips | **PENDING** | — |
 | D-Bus client (`internal/dbus`) | PASS | PASS, incl. real dbus-daemon (name listing, properties, signals) | — | — |
-| logind session and lock/sleep events | PASS (fake bus) | PASS against WSL's logind (own session resolved, lock-event subscription) | — | **NOT RUN** on a desktop session (screen lock never exercised) |
+| logind session and lock/sleep events | PASS (fake bus: Lock, LockedHint, Active, session removal/new/switch, fail-closed re-resolution) | PASS against WSL's logind (own session resolved, lock-event subscription; `SetLockedHint(true)` on the own session gives a screen-lock event, `TestRealLockedHint`) | — | **NOT RUN** on a desktop session (a real desktop locker never exercised) |
 | fprintd presence | PASS (fake bus: match, no-match, spoofed signals, timeouts) | only "fprintd not installed → unavailable" | — | **NOT RUN** (no fingerprint reader) |
 | pinentry | PASS (fake pinentry program) | PASS (fake pinentry) | — | **NOT RUN** (`TestRealPinentry` needs a desktop session) |
 | Linux selection, auto-start rules | PASS | PASS (no TPM, no fprintd: no detached agent, exit 5 with guidance) | — | — |
