@@ -101,7 +101,7 @@ type Server struct {
 	// locked or not: an unlock that was under way when one arrived is
 	// refused (final-review M2).
 	lockEvents uint64
-	lastUse time.Time
+	lastUse    time.Time
 
 	connMu sync.Mutex
 	conns  map[net.Conn]bool // value: SSH agent connection
