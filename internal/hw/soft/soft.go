@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"time"
 
 	"golang.org/x/term"
 
@@ -220,12 +221,78 @@ var openTTY = func() (in, out *os.File, err error) {
 	return in, out, nil
 }
 
-// isTerminal and readPassword are variables for tests. readPassword reads
-// one line with echo off; the caller wipes the result.
+// isTerminal, readPassword, flushInput and the terminal-state functions
+// are variables for tests. readPassword reads one line with echo off; the
+// caller wipes the result.
 var (
-	isTerminal   = func(f *os.File) bool { return term.IsTerminal(int(f.Fd())) }
-	readPassword = func(f *os.File) ([]byte, error) { return term.ReadPassword(int(f.Fd())) }
+	isTerminal       = func(f *os.File) bool { return term.IsTerminal(int(f.Fd())) }
+	readPassword     = func(f *os.File) ([]byte, error) { return term.ReadPassword(int(f.Fd())) }
+	flushInput       = flushTTYInput
+	getTermState     = func(f *os.File) (*term.State, error) { return term.GetState(int(f.Fd())) }
+	restoreTermState = func(f *os.File, st *term.State) error { return term.Restore(int(f.Fd()), st) }
+	now              = time.Now
 )
+
+// Cross-prompt backoff (C-01). Wrong passphrases are counted across
+// prompts, process-wide; a right one resets the count. From the
+// maxPassphraseAttempts-th wrong one in a row, the next attempt is
+// allowed only after a delay that starts at firstBackoff and doubles with
+// every further wrong one, up to maxBackoff. A process that can trigger
+// prompts and type into the terminal therefore gets a few guesses, then
+// one per delay; it cannot guess at full speed.
+const (
+	firstBackoff = 30 * time.Second
+	maxBackoff   = 15 * time.Minute
+)
+
+var backoff struct {
+	mu    sync.Mutex
+	fails int
+	until time.Time
+}
+
+func resetBackoff() {
+	backoff.mu.Lock()
+	backoff.fails, backoff.until = 0, time.Time{}
+	backoff.mu.Unlock()
+}
+
+// backoffWait returns how long until the next attempt is allowed (0: now).
+func backoffWait() time.Duration {
+	backoff.mu.Lock()
+	defer backoff.mu.Unlock()
+	if d := backoff.until.Sub(now()); d > 0 {
+		return d
+	}
+	return 0
+}
+
+// recordAttempt counts a wrong passphrase (ok=false) or resets the count.
+func recordAttempt(ok bool) {
+	backoff.mu.Lock()
+	defer backoff.mu.Unlock()
+	if ok {
+		backoff.fails, backoff.until = 0, time.Time{}
+		return
+	}
+	backoff.fails++
+	if backoff.fails < maxPassphraseAttempts {
+		return
+	}
+	d := firstBackoff
+	for i := maxPassphraseAttempts; i < backoff.fails && d < maxBackoff; i++ {
+		d *= 2
+	}
+	backoff.until = now().Add(min(d, maxBackoff))
+}
+
+func backoffError(d time.Duration) error {
+	return fmt.Errorf("%w: too many wrong passphrases at the terminal prompt; try again in %s", hw.ErrDenied,
+		d.Round(time.Second))
+}
+
+// promptLimit bounds the prompt line, in UTF-16 units (as macOS's).
+const promptLimit = 512
 
 func (p passphrasePresence) Confirm(ctx context.Context, pr hw.Prompt) error {
 	if err := ctx.Err(); err != nil {
@@ -243,12 +310,22 @@ func (p passphrasePresence) Confirm(ctx context.Context, pr hw.Prompt) error {
 	if !isTerminal(in) {
 		return fmt.Errorf("%w: %s is not a terminal", hw.ErrUnavailable, in.Name())
 	}
-	fmt.Fprintf(out, "coffer: allow %q for %q (%s)?\n", pr.Item, pr.Requester, pr.Reason)
+	// The same text an OS prompt shows: every field cleaned (no escape
+	// sequence or bidi override reaches the terminal), the requester kept.
+	fmt.Fprintf(out, "\n%s\n", hw.ComposePrompt(pr, promptLimit))
 	for i := 0; i < maxPassphraseAttempts; i++ {
+		if d := backoffWait(); d > 0 {
+			err := backoffError(d)
+			fmt.Fprintf(out, "coffer: refused: too many wrong passphrases; try again in %s\n", d.Round(time.Second))
+			return err
+		}
 		fmt.Fprint(out, "Type the vault passphrase to approve (empty input denies): ")
+		// Drop anything typed (or injected) before this prompt was shown.
+		_ = flushInput(in)
 		pass, err := readTTYPassword(ctx, in)
 		fmt.Fprintln(out)
 		if err != nil {
+			secmem.Wipe(pass)
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -265,22 +342,27 @@ func (p passphrasePresence) Confirm(ctx context.Context, pr hw.Prompt) error {
 		var le *hw.LockoutError
 		switch {
 		case verr == nil:
+			recordAttempt(true)
 			return nil
 		case errors.Is(verr, hw.ErrUnavailable), errors.Is(verr, hw.ErrDenied), errors.As(verr, &le):
 			return verr
 		}
+		recordAttempt(false)
 		fmt.Fprintln(out, "coffer: wrong passphrase")
 	}
 	return fmt.Errorf("%w: wrong passphrase", hw.ErrDenied)
 }
 
-// readTTYPassword reads one passphrase from in, giving up when ctx ends
-// (in is closed to unblock the read; a late answer is wiped).
+// readTTYPassword reads one passphrase from in, giving up when ctx ends:
+// the terminal's state from before the read is put back (term.ReadPassword
+// turned echo off and only restores it when its read returns), in is
+// closed to unblock the read, and a late answer is wiped.
 func readTTYPassword(ctx context.Context, in *os.File) ([]byte, error) {
 	type res struct {
 		b   []byte
 		err error
 	}
+	st, stErr := getTermState(in)
 	ch := make(chan res, 1)
 	go func() {
 		b, err := readPassword(in)
@@ -288,6 +370,9 @@ func readTTYPassword(ctx context.Context, in *os.File) ([]byte, error) {
 	}()
 	select {
 	case <-ctx.Done():
+		if stErr == nil {
+			_ = restoreTermState(in, st)
+		}
 		in.Close() // best effort to unblock the reader
 		go func() { secmem.Wipe((<-ch).b) }()
 		return nil, ctx.Err()

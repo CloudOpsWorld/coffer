@@ -7,6 +7,9 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/term"
 
 	"coffer/internal/hw"
 )
@@ -37,10 +40,18 @@ func TestPresenceWithoutTerminal(t *testing.T) {
 
 // fakeTTY makes openTTY return two temporary files (in: unused, the
 // answers come from readPassword) and treats them as a terminal.
+// It also clears the cross-prompt backoff (fakeTTYKeep does not).
 func fakeTTY(t *testing.T, answers ...string) (out func() string) {
 	t.Helper()
-	oldOpen, oldIs, oldRead := openTTY, isTerminal, readPassword
-	t.Cleanup(func() { openTTY, isTerminal, readPassword = oldOpen, oldIs, oldRead })
+	resetBackoff()
+	return fakeTTYKeep(t, answers...)
+}
+
+func fakeTTYKeep(t *testing.T, answers ...string) (out func() string) {
+	t.Helper()
+	oldOpen, oldIs, oldRead, oldFlush := openTTY, isTerminal, readPassword, flushInput
+	t.Cleanup(func() { openTTY, isTerminal, readPassword, flushInput = oldOpen, oldIs, oldRead, oldFlush })
+	flushInput = func(*os.File) error { return nil }
 	dir := t.TempDir()
 	outPath := dir + "/out"
 	openTTY = func() (*os.File, *os.File, error) {
@@ -140,5 +151,116 @@ func TestTerminalPresenceUsesContextVerifier(t *testing.T) {
 	fakeTTY(t, "y")
 	if err := NewPresence(false).Confirm(context.Background(), hw.Prompt{Item: "x"}); !errors.Is(err, hw.ErrUnavailable) {
 		t.Fatalf("without verifier: %v, want ErrUnavailable", err)
+	}
+}
+
+// C-01: the prompt names item, requester and reason, cleaned like an OS
+// prompt: no escape sequence or bidi override reaches the terminal.
+func TestPassphrasePromptSanitised(t *testing.T) {
+	out := fakeTTY(t, "secret")
+	var seen [][]byte
+	pr := hw.Prompt{Item: "prod\x1b[2K\rgithub\u202e", Requester: "/usr/bin/evil\x1b]0;x\a", Reason: "reveal\x1b[1A secret"}
+	if err := NewPassphrasePresence(verifier(t, "secret", &seen)).Confirm(context.Background(), pr); err != nil {
+		t.Fatal(err)
+	}
+	o := out()
+	if strings.ContainsAny(o, "\x1b\a\r\u202e") {
+		t.Fatalf("prompt carries control or bidi characters: %q", o)
+	}
+	for _, want := range []string{"prod", "github", "/usr/bin/evil", "reveal"} {
+		if !strings.Contains(o, want) {
+			t.Fatalf("prompt %q does not name %q", o, want)
+		}
+	}
+}
+
+// C-01: input typed (or injected) before an attempt's prompt is discarded:
+// the input queue is flushed before every read.
+func TestPassphrasePresenceFlushesInput(t *testing.T) {
+	fakeTTY(t, "a", "secret")
+	flushes, reads := 0, 0
+	oldFlush, oldRead := flushInput, readPassword
+	t.Cleanup(func() { flushInput = oldFlush })
+	flushInput = func(*os.File) error { flushes++; return nil }
+	readPassword = func(f *os.File) ([]byte, error) {
+		reads++
+		if flushes != reads {
+			t.Errorf("read %d before a flush (%d flushes)", reads, flushes)
+		}
+		return oldRead(f)
+	}
+	var seen [][]byte
+	if err := NewPassphrasePresence(verifier(t, "secret", &seen)).Confirm(context.Background(), hw.Prompt{Item: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if flushes != 2 {
+		t.Fatalf("%d flushes for 2 attempts", flushes)
+	}
+}
+
+// C-08 (agent side): a prompt cancelled while reading (Ctrl-C on the
+// agent, client gone) puts the terminal back as it was (echo on).
+func TestPassphrasePresenceRestoresTerminalOnCancel(t *testing.T) {
+	fakeTTY(t)
+	block := make(chan struct{})
+	defer close(block)
+	oldGet, oldRestore := getTermState, restoreTermState
+	t.Cleanup(func() { getTermState, restoreTermState = oldGet, oldRestore })
+	restored := make(chan struct{}, 1)
+	getTermState = func(*os.File) (*term.State, error) { return &term.State{}, nil }
+	restoreTermState = func(*os.File, *term.State) error { restored <- struct{}{}; return nil }
+	readPassword = func(*os.File) ([]byte, error) { <-block; return nil, io.EOF }
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
+	var seen [][]byte
+	err := NewPassphrasePresence(verifier(t, "secret", &seen)).Confirm(ctx, hw.Prompt{Item: "x"})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled prompt: %v", err)
+	}
+	select {
+	case <-restored:
+	default:
+		t.Fatal("terminal state not restored on cancel")
+	}
+}
+
+// C-01: wrong passphrases count across prompts. After three in a row a
+// new prompt is refused (without reading or checking anything) until a
+// growing delay has passed, so a process that can trigger prompts and
+// inject input cannot guess the passphrase at full speed. A right
+// passphrase resets the count.
+func TestPassphraseBackoffAcrossPrompts(t *testing.T) {
+	clock := time.Unix(1_000_000, 0)
+	oldNow := now
+	t.Cleanup(func() { now = oldNow })
+	now = func() time.Time { return clock }
+	pr := hw.Prompt{Item: "x"}
+	confirm := func(answers ...string) (error, int) {
+		fakeTTYKeep(t, answers...)
+		var seen [][]byte
+		err := NewPassphrasePresence(verifier(t, "secret", &seen)).Confirm(context.Background(), pr)
+		return err, len(seen)
+	}
+	resetBackoff()
+	if err, n := confirm("a", "b", "c"); !errors.Is(err, hw.ErrDenied) || n != 3 {
+		t.Fatalf("three wrong: %v, %d checks", err, n)
+	}
+	if err, n := confirm("secret"); !errors.Is(err, hw.ErrDenied) || n != 0 || !strings.Contains(err.Error(), "try again") {
+		t.Fatalf("right after three wrong: %v, %d checks; want a refusal without a check", err, n)
+	}
+	clock = clock.Add(firstBackoff)
+	if err, n := confirm("d", "secret"); !errors.Is(err, hw.ErrDenied) || n != 1 {
+		t.Fatalf("after the delay, a 4th wrong one: %v, %d checks; want the prompt to end after one check", err, n)
+	}
+	clock = clock.Add(firstBackoff) // the delay doubled: not yet
+	if err, n := confirm("secret"); !errors.Is(err, hw.ErrDenied) || n != 0 {
+		t.Fatalf("before the doubled delay: %v, %d checks", err, n)
+	}
+	clock = clock.Add(firstBackoff)
+	if err, _ := confirm("secret"); err != nil {
+		t.Fatalf("after the doubled delay: %v", err)
+	}
+	if err, n := confirm("a", "secret"); err != nil || n != 2 {
+		t.Fatalf("after a success the count restarts: %v, %d checks", err, n)
 	}
 }

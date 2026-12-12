@@ -22,7 +22,7 @@ import (
 )
 
 // terminalPresenceName describes soft's interactive presence.
-const terminalPresenceName = "terminal prompt (y/N on the agent's own terminal)"
+const terminalPresenceName = "terminal prompt (the vault passphrase, typed on the agent's own terminal)"
 
 // probe describes one platform's hardware. A nil function means the
 // platform has no such component (the soft one is used, without a note).

@@ -34,7 +34,8 @@ counter: dpapi (software)
 
 If Windows Hello is not set up (or not usable, for example in some remote
 desktop sessions), coffer falls back: the device slot is passphrase-only,
-confirmations use the y/N prompt on the terminal of `coffer agent`, and
+confirmations ask for the vault passphrase on the terminal of `coffer
+agent` (weaker than Windows Hello: see known limitations §1), and
 `coffer status` shows a `fallback:` line for each. After you set up
 Windows Hello, run
 

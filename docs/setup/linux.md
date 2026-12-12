@@ -14,8 +14,8 @@ coffer runs unprivileged. On Linux it uses, when they are available:
 - **systemd-logind**: the vault locks when the screen locks or the machine
   sleeps.
 
-Without them coffer still works, passphrase-only, with a y/N prompt in the
-terminal of `coffer agent`. `coffer status` shows what is in use (`device:`,
+Without them coffer still works, passphrase-only; confirmations then ask
+for the vault passphrase in the terminal of `coffer agent`. `coffer status` shows what is in use (`device:`,
 `presence:`, `counter:`) and one `fallback:` line per missing piece. The
 components and their failure modes are listed in
 [runtime OS components](../security/runtime-os-components.md); the limits
@@ -131,7 +131,8 @@ checks it and limits guessing. It needs the TPM (step 1) and pinentry
 (step 2), and an unlocked vault.
 
 Setting the first PIN needs a confirmation, and with no fingerprint and no
-PIN yet the only way to confirm is the y/N prompt on the agent's terminal.
+PIN yet the only way to confirm is the passphrase prompt on the agent's
+terminal.
 So run the agent in a terminal for this once:
 
 ```sh
@@ -143,7 +144,8 @@ coffer unlock
 coffer device pin
 #   Current vault passphrase:            (your vault passphrase)
 #   pinentry: New coffer presence PIN    (twice)
-#   terminal 1 asks: coffer: allow ... [y/N]   answer y
+#   terminal 1 shows: coffer: device pin ... for ...
+#     Type the vault passphrase to approve:   (your vault passphrase)
 #   -> presence PIN set: a detached agent can now confirm with it
 ```
 

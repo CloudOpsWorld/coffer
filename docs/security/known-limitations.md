@@ -5,7 +5,8 @@ protects only partly. For each item it states the limit, what reduces it
 today, and whether a later plan fixes it.
 
 - **Plan 1** was the software-only core: passphrase-only device slots, a
-  plain-file rollback counter, and a y/N prompt on the agent's terminal.
+  plain-file rollback counter, and a y/N prompt on the agent's terminal
+  (now a passphrase prompt: §1).
 - **Plan 2** (this release) adds the platform hardware:
   - Windows: Windows Hello device key and presence, a DPAPI rollback
     counter, re-lock on screen lock and sleep.
@@ -33,7 +34,7 @@ numbers (code comments cite them); Plan 2 items start at §14.
 
 | § | Topic | Plan 2 status |
 |---|---|---|
-| 1 | Presence prompts need an open terminal | fixed in Plan 2 (Linux: only with a fingerprint or a PIN) |
+| 1 | Presence prompts need an open terminal | fixed in Plan 2 (Linux: only with a fingerprint or a PIN); the terminal prompt asks for the passphrase (audit C-01), residual stated |
 | 2 | Passphrase-only mode | fixed in Plan 2 where hardware is usable; still the fallback |
 | 3 | Device transfer file | partly fixed in Plan 2 (pending seed sealed by hardware) |
 | 4 | Rollback counter is a plain file | fixed in Plan 2 on Linux when the TPM is accessible (TPM NV); still software on Windows (§15) and macOS (§16) |
@@ -94,9 +95,76 @@ reported as "presence unavailable" (exit 5, with the "run `coffer agent` in
 a terminal" guidance). It is now a conflict: the client gets "item changed
 during confirmation; retry", and the audit decision is `revoked`. It was
 never reported as `denied`, and no secret was revealed. End of input
-(Ctrl-D, or the terminal closing) at the soft y/N question is now a "no":
+(Ctrl-D, or the terminal closing) at the soft terminal prompt is a "no":
 `denied`, not `unavailable`. `unavailable` remains only for a missing
 terminal or a read error. M-new-1 is closed.
+
+**The terminal prompt asks for the vault passphrase** (audit C-01, rulings
+C-01/P3). A y/N keystroke was not a human gesture: another process of the
+same user could type it. On Windows it can `AttachConsole` to the agent's
+console and `WriteConsoleInputW("y\r")` (shown by the audit's proof of
+concept); on Linux it can use `TIOCSTI` on kernels that still allow it.
+The prompt now works like this:
+- It shows one line built like an OS prompt (`coffer: <Reason> <Item>
+  for <Requester>`, every field cleaned of control, format and bidi
+  characters, the requester kept), then asks for the vault passphrase
+  with echo off.
+- Input typed or injected before each attempt is discarded first
+  (`FlushConsoleInputBuffer` on Windows, `tcflush(TCIFLUSH)` /
+  `TIOCFLUSH` on Unix).
+- The agent checks the passphrase against the open vault; a locked vault
+  fails closed (`unavailable`). Empty input or end of input is `denied`.
+  At most 3 attempts per prompt; every input is wiped after the check.
+- Wrong passphrases are counted across prompts, for the agent process's
+  life. From the third in a row, the next attempt is allowed only after
+  30 seconds, doubling with each further wrong one up to 15 minutes; a
+  refused prompt is `denied` and says how long to wait. A right
+  passphrase resets the count. Restarting the agent resets it too (the
+  vault's own passphrase limits, and on `tpm2-linux` the TPM's
+  dictionary-attack lockout, still apply).
+- Ctrl-C on the agent during the prompt puts the terminal back as it was
+  (echo on).
+
+**Residual: this is weaker than an OS prompt.** The terminal belongs to
+the user, and so does every other process of that user. Blind injection
+no longer approves anything, because the injector must know the
+passphrase. What remains:
+- **The passphrase can be observed as it is typed.** Measured on Windows
+  11 (conhost console created for the target, as `coffer agent` started
+  from a console window gets; Windows Terminal / ConPTY was not tested):
+  the prompt reads the console input buffer of the console the agent is
+  attached to (`CONIN$`). A second process of the same user that calls
+  `AttachConsole(<agent pid>)` and opens `CONIN$` gets full access to
+  that same buffer.
+  - `PeekConsoleInputW` in a loop saw nothing in our runs, because the
+    agent's pending read takes each key at once.
+  - `ReadConsoleInputW` in a tight loop competes with the agent's read
+    and took a share of the keys (2 to 4 of 13 in our runs).
+  - Taking keys and writing them straight back (`WriteConsoleInputW`) let
+    the agent still receive the whole passphrase, so the user sees
+    nothing wrong.
+
+  A more patient process can get more of the passphrase. The agent also
+  cannot tell which processes are attached: `GetConsoleProcessList` lists
+  them only while they are attached. On Unix a process can read the same
+  pts and race the agent for input, as on Windows. Any same-user process
+  can also read the agent's memory (ptrace on Linux where Yama allows it,
+  `ReadProcessMemory` on Windows), so this adds a route rather than
+  creating one. The same applies to every passphrase coffer asks for in a
+  terminal (`unlock`, `passwd`, and so on), not only to this prompt.
+- **The prompt can be redrawn.** A process that can write to the terminal
+  (escape sequences on a pts; `WriteConsoleOutput` on Windows) can
+  overwrite the line coffer printed. The user then types the passphrase
+  for an item or requester they never saw. The passphrase proves that
+  someone typed it; it does not prove that they saw the real request.
+- **Denial of service.** Wrong passphrases typed by another process lead
+  to the backoff above. On `tpm2-linux` they also count toward the
+  chip-wide TPM dictionary-attack lockout (§22).
+
+Where an OS method exists (Windows Hello, LocalAuthentication, fprintd,
+the TPM-checked PIN through pinentry), use it: `coffer status` shows a
+`fallback:` line when the terminal prompt is in use. The Windows build
+offers Hello presence only when Windows Hello is set up for the user.
 
 ## 2. Passphrase-only mode
 
@@ -884,7 +952,8 @@ occurred.
 - **Passphrase presence** (audit P3). Where no OS presence method is
   available, the agent's terminal fallback asks for the vault passphrase
   (echo off, at most 3 attempts, then `denied`) instead of a y/N answer;
-  it fails closed (`unavailable`) when the vault is locked.
+  it fails closed (`unavailable`) when the vault is locked. Details and
+  the residual risk: §1.
 - **Several dialogs for one change.** `passwd` and `coffer device upgrade`
   show the named presence confirmation and then the backend's own key
   prompts (Windows Hello, Secure Enclave: creating the new key and using

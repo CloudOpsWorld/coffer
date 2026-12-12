@@ -57,6 +57,10 @@ func TestSelectFallsBackToSoft(t *testing.T) {
 	if !hw.NeedsTerminal(sel.Presence) || sel.PresenceName != terminalPresenceName {
 		t.Errorf("presence %q is not the terminal prompt", sel.PresenceName)
 	}
+	// C-01: the terminal prompt asks for the vault passphrase, not y/N.
+	if strings.Contains(sel.PresenceName, "y/N") || !strings.Contains(sel.PresenceName, "passphrase") {
+		t.Errorf("presence name %q does not say it asks for the passphrase", sel.PresenceName)
+	}
 	if hw.CounterKind(sel.Counter) != "" || sel.Counter.Strength() != hw.StrengthSoftware {
 		t.Errorf("counter %s, want the soft counter", hw.DescribeCounter(sel.Counter))
 	}

@@ -114,7 +114,7 @@ type Presence interface {
 }
 
 // TerminalPresence is implemented by a Presence that asks on the agent
-// process's own terminal (the soft y/N prompt). NeedsTerminal reports
+// process's own terminal (the soft passphrase prompt). NeedsTerminal reports
 // whether it does: an agent started detached from any terminal could then
 // never confirm anything, so clients must not auto-start one.
 type TerminalPresence interface {
