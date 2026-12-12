@@ -1,7 +1,9 @@
 package agent
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -212,5 +214,42 @@ func TestPasswdBackendDeniedAudited(t *testing.T) {
 	}
 	if _, err := c.Unlock(pass); err != nil {
 		t.Fatalf("old passphrase must still work: %v", err)
+	}
+}
+
+// eofPresence answers like the soft prompt on end of input (Ctrl-D).
+type eofPresence struct{}
+
+func (eofPresence) Confirm(context.Context, hw.Prompt) error {
+	return fmt.Errorf("%w: no answer (end of input)", hw.ErrDenied)
+}
+
+// M-new-1 (EOF half): no answer at the prompt is a denial, audited as
+// denied, never the "no terminal" guidance.
+func TestPromptEOFIsDenied(t *testing.T) {
+	e := newEnv(t, eofPresence{}, 0)
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	_, err := c.Get("github")
+	if !errors.Is(err, ErrDenied) || errors.Is(err, ErrPresenceUnavailable) || strings.Contains(err.Error(), "terminal") {
+		t.Fatalf("get with EOF at the prompt: %v, want ErrDenied", err)
+	}
+	if err := c.Passwd([]byte("another long passphrase")); !errors.Is(err, ErrDenied) {
+		t.Fatalf("passwd with EOF at the prompt: %v, want ErrDenied", err)
+	}
+	evs := e.events(t)
+	n := 0
+	for _, ev := range evs {
+		if ev.Kind == audit.KindDenied {
+			if ev.Decision != "denied" {
+				t.Fatalf("EOF audited as %q", ev.Decision)
+			}
+			n++
+		}
+	}
+	if n != 2 {
+		t.Fatalf("%d denied events, want 2", n)
 	}
 }

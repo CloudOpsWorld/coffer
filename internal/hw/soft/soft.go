@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -172,32 +173,36 @@ func (p presence) Confirm(ctx context.Context, pr hw.Prompt) error {
 		return fmt.Errorf("%w: %s is not a terminal", hw.ErrUnavailable, in.Name())
 	}
 	fmt.Fprintf(out, "coffer: allow %q for %q (%s)? [y/N] ", pr.Item, pr.Requester, pr.Reason)
-	type res struct {
-		line string
-		err  error
-	}
-	ch := make(chan res, 1)
-	go func() {
-		l, e := bufio.NewReader(in).ReadString('\n')
-		ch <- res{l, e}
-	}()
+	ch := make(chan error, 1)
+	go func() { ch <- readAnswer(in) }()
 	select {
 	case <-ctx.Done():
 		in.Close() // best effort to unblock the reader
 		out.Close()
 		return ctx.Err()
-	case r := <-ch:
-		defer in.Close()
-		defer out.Close()
-		if r.err != nil && r.line == "" {
-			return fmt.Errorf("%w: reading the answer: %v", hw.ErrUnavailable, r.err)
-		}
-		a := strings.ToLower(strings.TrimSpace(r.line))
-		if a == "y" || a == "yes" {
-			return nil
-		}
-		return hw.ErrDenied
+	case err := <-ch:
+		in.Close()
+		out.Close()
+		return err
 	}
+}
+
+// readAnswer reads one y/N answer: "y"/"yes" approves; anything else,
+// including end of input with nothing typed (Ctrl-D, terminal closed), is
+// ErrDenied. Only a read error is ErrUnavailable.
+func readAnswer(in io.Reader) error {
+	line, err := bufio.NewReader(in).ReadString('\n')
+	if err != nil && line == "" {
+		if errors.Is(err, io.EOF) {
+			return fmt.Errorf("%w: no answer (end of input)", hw.ErrDenied)
+		}
+		return fmt.Errorf("%w: reading the answer: %v", hw.ErrUnavailable, err)
+	}
+	a := strings.ToLower(strings.TrimSpace(line))
+	if a == "y" || a == "yes" {
+		return nil
+	}
+	return hw.ErrDenied
 }
 
 // ---- Counter ----

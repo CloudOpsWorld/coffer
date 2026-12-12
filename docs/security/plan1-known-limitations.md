@@ -25,11 +25,10 @@ Plan 1, an item edited or deleted while its use prompt was open was
 reported as "presence unavailable" (exit 5, with the "run `coffer agent` in
 a terminal" guidance). It is now a conflict: the client gets "item changed
 during confirmation; retry", and the audit decision is `revoked`. It was
-never reported as `denied`, and no secret was revealed. One case remains
-with the soft prompt: end-of-input (Ctrl-D, or the terminal closing) at the
-y/N question is still reported as `unavailable`, not `denied`. Nothing is
-revealed in that case either. The soft prompt is the fallback once the
-Plan 2 OS prompts exist.
+never reported as `denied`, and no secret was revealed. End of input
+(Ctrl-D, or the terminal closing) at the soft y/N question is now a "no":
+`denied`, not `unavailable`. `unavailable` remains only for a missing
+terminal or a read error. M-new-1 is closed.
 
 ## 2. Passphrase-only mode
 
