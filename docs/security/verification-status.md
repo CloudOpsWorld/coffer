@@ -6,7 +6,7 @@ marked as such. It is updated when a pending run is done; the limits that
 apply even when everything passes are in
 [known limitations](known-limitations.md).
 
-Last updated: 2026-12-12 (end of Plan 2 Task 12).
+Last updated: 2026-12-12 (final-review fixes after Plan 2 Task 12).
 
 ## What the columns mean
 
@@ -38,6 +38,11 @@ Last updated: 2026-12-12 (end of Plan 2 Task 12).
 | Linux selection, auto-start rules | PASS | PASS (no TPM, no fprintd: no detached agent, exit 5 with guidance) | — | — |
 | Windows Hello device key and presence (`windows-hello`) | PASS (fake NCrypt) | — | — | **PENDING** (`TestRealHelloEnrollSecretDelete`, `TestRealHelloPresence`: `.\make.ps1 realhw-test` with the user present). The probe of Plan 2 Task 1 created a Hello key and saw a prompt; signing determinism is by construction (PKCS#1 v1.5), not yet measured |
 | Windows DPAPI counter | PASS (real DPAPI; no prompt, so it runs in `go test`) | — | — | covered by the unit run (real DPAPI) |
+| Counter store ids, `restore --force` over an unreadable store (C1) | PASS (`internal/hw/storectr`; `internal/vault` `TestUnreadableCounterStoreRestore`; real DPAPI: `internal/hw/platform` `TestUnreadableDPAPICounterRestore`: junk `counter2.dpapi` → open refused with restore advice → `restore --force` → file moved aside → the old copy refused) | PASS (storectr, vault) | — | Keychain variant **NOT COMPILED** (macOS) |
+| Interrupted counter move, restore ordering (I2) | PASS (`internal/vault` `TestCancelledEnrollSetsUpNoCounter`, `TestInterruptedRebaseStaysOpenable` (failure at set-up, write and increment), `TestMoveRecordRefusedAfterCompletedMove`; `internal/agent` `TestDeviceUpgradeCounterFailureRetry`) | PASS | — | — |
+| Lost lock-event stream fails closed (I1), lock event during unlock (M2) | PASS (`internal/agent` `TestRelockOnEvent`, `TestEventsLostWhileLocked`, `TestLockEventDuringUnlock`; `internal/hw/linuxhw` `TestLockEventsResubscribeFailureCloses`) | PASS | — | **NOT RUN** on a desktop session |
+| Lockout and unusable-device errors (I3) | PASS (fakes: `internal/agent` `TestUnlockLockoutAndDeviceUnavailable`, `TestUseLockoutAndPasswdErrorsAudited`; `internal/cli` `TestReportLockoutAndDeviceUnavailable` (exit code 6); `internal/hw/winhw` `TestCancelIsDenied` (Hello presence lockout); `internal/hw/tpmhw` lockout text) | PASS | **PENDING** (TPM lockout) | never on real hardware (by rule) |
+| Agent shutdown from a client that leaves (I4) | PASS, `TestShutdownStopsEvenIfClientGone` with `-count=100`; `internal/ipc` `TestClientGoneBeforeAcceptIsDropped` | PASS | — | — |
 | Windows lock/sleep events | PASS (synthetic messages to a real hidden window) | — | — | **PENDING** (manual Win+L / sleep check, [Windows setup](../setup/windows.md#checking-a-machine-by-hand)) |
 | Detached agent raising Windows Hello | — | — | — | **PENDING** (manual check) |
 | macOS backend (Secure Enclave, LocalAuthentication, Keychain, events) | **NOT COMPILED** (no macOS SDK here; pure-Go parts type-checked with stubs) | — | — | **PENDING** (`scripts/mac-test.sh` on a Mac, [macOS setup](../setup/macos.md)) |
@@ -52,7 +57,9 @@ Last updated: 2026-12-12 (end of Plan 2 Task 12).
    test.
 2. With the user at the PC: `.\make.ps1 realhw-test` (Windows Hello), then
    the manual checks in [Windows setup](../setup/windows.md#checking-a-machine-by-hand).
-3. On a Mac: `scripts/mac-test.sh`.
+3. On a Mac: `scripts/mac-test.sh`. The AppKit watcher test
+   (`TestWatchStartClose`) now runs only in its realhw step (it must not
+   run off the main thread in a plain `go test`).
 4. On a Linux desktop with a TPM (and ideally a fingerprint reader): the
    steps in [Linux setup](../setup/linux.md), and
    `COFFER_REAL_HW=1 go test -tags realhw -run TestRealPinentry ./internal/hw/linuxhw/`.

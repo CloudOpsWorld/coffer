@@ -56,6 +56,7 @@ numbers (code comments cite them); Plan 2 items start at §14.
 | 21 | Linux NV counter: operational effects | new in Plan 2 |
 | 22 | Smaller gaps in messages and audit | new in Plan 2 |
 | 23 | Linux "hardware" means any TPM, including a virtual one | new in Plan 2 |
+| 24 | Interrupted counter move | new in Plan 2 |
 
 ## 1. Presence prompts need an open terminal
 
@@ -213,7 +214,14 @@ is missing or reset is reported (`hw.ErrHardwareGone`, restore with the
 recovery key) and never re-created. The DPAPI and Keychain counters are
 created (first increment) before the first vault write that names them, so
 a missing store is always "gone", while a crash between a vault write and
-its increment is caught up on the next open. A vault moves off the soft
+its increment is caught up on the next open. Each DPAPI or Keychain store
+carries a random 8-byte store id, which the header records in
+`counter_kind` (`dpapi:<16 hex>`, `keychain:<16 hex>`); a vault refuses a
+store whose id differs. Headers from before the ids (`dpapi`,
+`keychain`) keep opening against the existing store, which is marked as
+such the first time an id is given to it. The soft counter has no id: its
+kind is the empty predecessor kind, and a same-user-writable JSON file
+gains nothing from one. A vault moves off the soft
 counter only through `coffer device upgrade` (explicit, audited); after it
 the soft counter is stepped once more (retired), and a failed step is
 retried by every save and shown in the `device-upgrade` audit entry.
@@ -427,12 +435,20 @@ that coffer has just written.
 `ERROR_ACCESS_DENIED` and `ERROR_SHARING_VIOLATION`. A longer hold still
 fails the save. The secret is then withheld, or the vault locks without
 saving, so a failure never loses audit data. Windows has no directory
-fsync, so durability rests on `MoveFileEx` replace semantics (without
-`MOVEFILE_WRITE_THROUGH`). This also applies to the DPAPI counter file
-`counter2.dpapi`: after a power loss its rename may be undone, leaving the
-counter one step behind the vault header, which the next open treats as a
-crashed save and catches up. A crash can leave `.counter-*.tmp` files
-behind; nothing removes them.
+fsync, so every rename (the vault, the audit log's companions and the
+DPAPI counter file `counter2.dpapi`) is a `MoveFileEx` with
+`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`, which returns only
+once the rename is on disk. A counter that is still one step behind the
+vault header after a crash is treated as a crashed save and caught up;
+one that is further behind is refused as a rollback, and `coffer restore
+--force` recovers (§15). A crash can leave `.counter-*.tmp` files behind;
+nothing removes them.
+
+**Named-pipe clients that leave at once.** A client that connects to the
+agent's pipe, writes a request and disconnects before the agent has
+accepted the connection is dropped on purpose: its process may already
+be gone and its pid reused, so it cannot be identified safely. coffer's own
+clients wait for the answer (`coffer agent stop` included).
 
 ## 14. Audit rollback window
 
@@ -491,9 +507,15 @@ TBS blocks `TPM2_NV_DefineSpace` for standard users (probe result
   directory could plant a valid blob. Only the profile's ACL prevents this.
 - If the user's DPAPI master key becomes unusable (an administrator
   password *reset* of a local account, or a profile copied to another
-  machine), the counter can no longer be read. coffer refuses to open the
-  vault and names the remedy: `coffer restore --force <backup>` with the
-  recovery key.
+  machine), or the file is corrupted, the counter can no longer be read.
+  coffer refuses to open the vault and names the remedy: `coffer restore
+  --force <backup>` with the recovery key. That restore moves the
+  unreadable file aside (`counter2.dpapi.unreadable-<UTC time>`; it is
+  never deleted), creates a new counter store with a new store id (§4),
+  says so on its output and records it in the restore audit entry. A copy
+  of a vault that names the old store id (or a header written before the
+  ids) is refused from then on as an older copy (`hw.ErrCounterReplaced`):
+  putting the old file back does not revive old vault copies.
 
 **Possible upgrade.** A one-time elevated NV define, so that the TPM holds
 the counter; not planned yet.
@@ -507,7 +529,9 @@ the counter; not planned yet.
 `keychain (software)`. Keychain items are not hardware-monotonic: a
 process running as the user can delete or rewrite the item, with the same
 bound as §4. A deleted item makes a vault that names it report the counter
-gone (restore with the recovery key).
+gone (restore with the recovery key). As on Windows (§15) the item carries
+a store id, and `coffer restore --force` renames an unreadable item aside
+(account `machine.unreadable-<UTC time>`) instead of deleting it.
 
 **The macOS backend has never been compiled or run.** It was written on a
 machine without the macOS SDK (`internal/hw/machw`, cgo). Until the user
@@ -598,16 +622,27 @@ imminent sleep. It can miss them:
   and whether that happens depends on the user's sign-in-on-wake setting.
   Fast user switching and remote-desktop disconnects are not treated as a
   lock.
-- **Stopped watchers.** Any process on the same desktop can close the
-  Windows watcher's hidden window (WM_CLOSE / WM_QUIT); at logon the
-  session-notification registration can also give up after 2 minutes.
-  When an event source stops, the agent logs "the OS lock-event watcher
-  stopped" once and keeps running unlocked: it does not lock and does not
-  audit this. On Linux, without a resolvable logind session only sleep is
-  watched, and a failed re-subscription after a logind restart stops lock
-  events without a signal. If the event source cannot be started at all,
-  the agent prints a `WARNING: lock events: not watched` line and `coffer
-  status` shows it as a `fallback:` line.
+- **Stopped watchers fail closed.** Any process on the same desktop can
+  close the Windows watcher's hidden window (WM_CLOSE / WM_QUIT); at logon
+  the session-notification registration can also give up after 2 minutes;
+  on Linux a subscription can end, or fail to be renewed after logind
+  restarts. In each case the event channel closes, and the agent locks the
+  vault with a keyed `lock` entry `lock-events-lost` (an unkeyed entry
+  `lock-events-lost (vault already locked)` if it was locked). From then
+  on `coffer status` shows "lock events: not watched any more" and every
+  unlock entry records it under `fallbacks:`; screen lock and sleep are not
+  watched again until the agent restarts (`coffer agent stop`). So an
+  attacker on the desktop can force a re-lock, but cannot silently switch
+  re-locking off. On Linux, without a resolvable logind session only sleep
+  is watched. If the event source cannot be started at all, the agent
+  prints a `WARNING: lock events: not watched` line and `coffer status`
+  shows it as a `fallback:` line. Stopping the Windows watcher gives up
+  after 5 seconds (with an error in agent.log) if its thread does not take
+  the stop message, so a flood of window messages cannot hang the agent's
+  exit.
+- **Events during an unlock.** A lock event that arrives while an unlock
+  is opening the vault (key derivation, a device prompt) makes that unlock
+  fail (`unlock-failed`, decision `locked`); the user unlocks again.
 - **macOS** (untested, §16): sleep is acknowledged to the OS right away, so
   the machine may sleep before the agent has re-locked; screen lock is
   detected by polling every 2 seconds.
@@ -633,6 +668,15 @@ occurred.
 - **Availability.** On Linux every open of a soft-guarded vault reads the
   TPM to check whether the user's index exists. A transient TPM error makes
   the open fail ("read counter") rather than open unchecked.
+- **A counter probe that fails once.** If the user's index exists but this
+  one process cannot reach the TPM (a transient error, the session not yet
+  in group `tss`), the selection falls back to the soft counter with a
+  `fallback:` note, and `coffer init`, `coffer restore` or `coffer
+  enroll-complete` then write a soft-guarded vault. The next process that reaches
+  the TPM refuses that vault as "an older copy". Repeating the operation
+  with the TPM reachable recovers. (Final-review M1; refusing these
+  commands on a failed probe needs the selection to tell "no TPM" from a
+  transient failure on every platform, and was not done.)
 - **Retirement held in memory.** After `coffer device upgrade`, the final
   step of the soft counter is retried by every save until it succeeds, but
   only while the agent runs; a pending step is lost on exit and its later
@@ -643,10 +687,19 @@ occurred.
 
 **Status: new in Plan 2.**
 
-- **`passwd` hardware errors are not audited.** A `passwd` that fails
-  because the device slot changed meanwhile, the hardware is gone, or the
-  TPM is locked out returns the error without an audit entry (other
-  refusals are audited).
+- **Lockout and an unusable device are reported as such.** A hardware
+  lockout (TPM dictionary-attack lockout, Windows Hello lockout, the
+  presence PIN) reaches the client as "locked out" with the wait when it is
+  known, exits with code 6, and is audited with decision `lockout`. An
+  unlock whose device backend cannot be used says so ("device
+  unavailable", decision `device-unavailable`) rather than blaming a
+  missing terminal. Every refused `passwd` (lockout, device error, a slot
+  changed meanwhile) is on record.
+- **Every CLI command builds the platform selection.** The CLI computes
+  the full backend selection before it dials the agent; on Linux that can
+  start fprintd through D-Bus activation on every `coffer get`, even with an
+  agent running (final-review M4; a performance and noise issue, not a
+  security one; not changed).
 - **A tampered TPM handle reads as "TPM cleared".** The device slot's
   handle comes from the unauthenticated header. A modified handle and a
   really cleared TPM give the same "hardware gone" error and restore
@@ -680,3 +733,44 @@ controlled by the hypervisor administrator". The manufacturer is visible
 with `tpm2_getcap properties-fixed` (TPM_PT_MANUFACTURER). Attestation of
 the TPM is a possible later addition; the Windows counterpart (an inferred
 `hardware` label) is §19.
+
+## 24. Interrupted counter move
+
+**Status: new in Plan 2** (final-review I2).
+
+**What happens.** `coffer device upgrade` moves a vault guarded by the soft
+counter to the machine counter (DPAPI, Keychain or TPM NV), and moves the
+device slot to the hardware key if needed. The steps run in this order:
+1. The new device key is enrolled.
+2. The new counter is set up (a DPAPI or Keychain store with a new store
+   id, or the user's NV index).
+3. A save under the soft counter records the move in the header, as
+   `counter_move` = `<counter kind>@<the new counter's value>`.
+4. The vault is written under the new counter, which then steps.
+5. The soft counter is retired (§4).
+
+`coffer restore` follows the same order: device key, then counter, then
+the write. A cancelled enrollment prompt therefore leaves the live vault
+and its counter untouched.
+
+**If it stops part-way.**
+- The rebasing write (step 4) can fail, or the machine can crash after
+  step 3. The file that records the move still opens under the soft
+  counter, but only while the new counter is still at the recorded value.
+- The agent keeps the vault unlocked on the earlier counter. It writes a
+  `device-upgrade` entry with decision `incomplete` and asks the user to
+  run `coffer device upgrade` again. Until then, every unlock entry says
+  "an earlier move to the … counter did not complete".
+- Once a move has completed and the new counter has moved on, a copy of
+  the recording file is refused as an older copy. A move record without a
+  value is never accepted.
+
+**Residuals.**
+- While a move is pending the vault is guarded only by the soft counter,
+  as before the move started (§4).
+- A failure after step 2 but before step 3 moves a DPAPI or Keychain store
+  that this save just created aside again (best effort).
+- A crash in that window, or any failure after a TPM NV index was set up,
+  leaves a soft-guarded file without a record. Because the new counter
+  exists, that file is refused as an older copy, as in §21. `coffer restore
+  --force` recovers.
