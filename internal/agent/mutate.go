@@ -92,12 +92,18 @@ func validArgs(q *Request) bool {
 }
 
 // change is a resolved mutation: what the prompt shows and what to apply.
+//
+// The OS prompts cut Reason at hw.PromptReasonMax (48 UTF-16 units) and
+// the item text at the room left (B-04): reason holds fixed, short words,
+// the security-relevant first; every requester-chosen text (a new name, an
+// output path) goes at the end of item, which is the part that is cut.
 type change struct {
 	item, reason string
 	id           string // target item ("" for vault-wide ops and new items)
 	fingerprint  string // enroll-approve: the request's fingerprint
 	version      uint64
 	put          vault.Item // final item for put (Secret not set)
+	summary      string     // put: the full change list, for the audit Method
 }
 
 // plan resolves q against the unlocked vault (s.mu held).
@@ -126,10 +132,15 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 			return change{}, vault.ErrExists
 		}
 		if cur.ID == "" {
-			return change{item: fin.Name, reason: fmt.Sprintf("add %s item (policy %s)", fin.Type, policyText(fin.Policy)), put: fin}, nil
+			return change{item: fin.Name, reason: fmt.Sprintf("add %s item (policy %s)", fin.Type, policyText(fin.Policy)), put: fin,
+				summary: fmt.Sprintf("added: type %s, policy %s", fin.Type, policyText(fin.Policy))}, nil
 		}
-		return change{item: cur.Name, reason: "update item: " + describe(cur, fin, q.Secret != nil),
-			id: cur.ID, version: cur.Version, put: fin}, nil
+		short, full := describe(cur, fin, q.Secret != nil)
+		item := cur.Name
+		if fin.Name != cur.Name {
+			item += ", rename to " + fin.Name
+		}
+		return change{item: item, reason: "update: " + short, id: cur.ID, version: cur.Version, put: fin, summary: full}, nil
 	case "delete":
 		cur, err := v.Get(a["name"])
 		if err != nil {
@@ -143,7 +154,7 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 		if s.insideDataDir(a["out"]) {
 			return change{}, ErrBadRequest
 		}
-		return change{item: "vault", reason: "write backup to " + a["out"]}, nil
+		return change{item: a["out"], reason: "write backup to"}, nil
 	case "passwd":
 		return change{item: "vault", reason: "SET NEW vault passphrase"}, nil
 	case "rotate-recovery":
@@ -182,8 +193,7 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 		if s.insideDataDir(out) {
 			return change{}, ErrBadRequest
 		}
-		reason := "Approve enrolling new device " + fp + " and write the transfer file " + out
-		return change{item: "vault", reason: reason + "? (the fingerprint must match the new machine's screen)",
+		return change{item: "and write the transfer file " + out, reason: "APPROVE device " + fp + " (must match new machine)",
 			fingerprint: fp}, nil
 	}
 	return change{}, ErrBadRequest
@@ -237,36 +247,40 @@ func mergeItem(cur vault.Item, a map[string]string) vault.Item {
 
 func policyText(p vault.Policy) string {
 	if p.Mode == vault.PolicyGrace {
-		return fmt.Sprintf("grace %d min", p.GraceMinutes)
+		return fmt.Sprintf("grace %dm", p.GraceMinutes)
 	}
 	return vault.PolicyConfirm
 }
 
-// describe lists what an update changes, for the presence prompt.
-func describe(cur, fin vault.Item, newSecret bool) string {
-	var ch []string
-	if fin.Name != cur.Name {
-		ch = append(ch, "rename to "+fin.Name)
-	}
-	if fin.Type != cur.Type {
-		ch = append(ch, fmt.Sprintf("type %s→%s", cur.Type, fin.Type))
-	}
+// describe lists what an update changes: short, for the prompt's Reason
+// (fixed words, security-relevant first: a new secret, the policy, the
+// type; the new name is shown in the item text), and full, for the audit
+// entry (with the policy's old value and the new name).
+func describe(cur, fin vault.Item, newSecret bool) (short, full string) {
+	var sh, fu []string
+	add := func(s, f string) { sh, fu = append(sh, s), append(fu, f) }
 	if newSecret {
-		ch = append(ch, "replace secret")
+		add("REPLACE SECRET", "REPLACE SECRET")
 	}
 	if pc, pf := policyText(cur.Policy), policyText(fin.Policy); pc != pf {
-		ch = append(ch, fmt.Sprintf("policy %s→%s", pc, pf))
+		add("policy→"+pf, fmt.Sprintf("policy %s→%s", pc, pf))
 	}
-	if !slices.Equal(cur.Tags, fin.Tags) {
-		ch = append(ch, "tags changed")
+	if fin.Type != cur.Type {
+		add("type→"+string(fin.Type), fmt.Sprintf("type %s→%s", cur.Type, fin.Type))
 	}
 	if !maps.Equal(cur.Fields, fin.Fields) {
-		ch = append(ch, "fields changed")
+		add("fields", "fields changed")
 	}
-	if len(ch) == 0 {
-		return "no changes"
+	if !slices.Equal(cur.Tags, fin.Tags) {
+		add("tags", "tags changed")
 	}
-	return strings.Join(ch, ", ")
+	if fin.Name != cur.Name {
+		add("rename", "rename to "+fin.Name)
+	}
+	if len(sh) == 0 {
+		return "no changes", "no changes"
+	}
+	return strings.Join(sh, ", "), strings.Join(fu, ", ")
 }
 
 func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Response {
@@ -431,7 +445,7 @@ func (s *Server) opPut(v *vault.Vault, r *policy.Requester, q *Request, ch chang
 	}
 	s.gate.Revoke(saved.ID) // policy or secret may have changed
 	e := event(audit.KindPut, r)
-	e.Item, e.ItemID = saved.Name, saved.ID
+	e.Item, e.ItemID, e.Method = saved.Name, saved.ID, ch.summary
 	if err := s.appendKeyed(e); err != nil {
 		s.discardLocked("put", r)
 		return fail(err)

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"coffer/internal/audit"
+	"coffer/internal/hw"
 	"coffer/internal/hw/soft"
 	"coffer/internal/transfer"
 	"coffer/internal/vault"
@@ -181,9 +182,14 @@ func TestEnrollApprovePromptText(t *testing.T) {
 	if len(p.prompts) == 0 {
 		t.Fatal("no presence prompt")
 	}
-	r := p.prompts[len(p.prompts)-1].Reason
-	if !strings.Contains(r, req.Fingerprint()) || !strings.Contains(r, "write the transfer file") ||
-		!strings.Contains(r, "copy.coffer") || strings.Contains(r, req.Encode()[:40]) {
-		t.Errorf("prompt reason %q", r)
+	pr := p.prompts[len(p.prompts)-1]
+	// The fingerprint in the (never cut) reason, the path in the item.
+	if !strings.Contains(pr.Reason, req.Fingerprint()) || !strings.HasPrefix(pr.Reason, "APPROVE") ||
+		!strings.Contains(pr.Item, "write the transfer file") || !strings.Contains(pr.Item, "copy.coffer") ||
+		strings.Contains(pr.Reason+pr.Item, req.Encode()[:40]) {
+		t.Errorf("prompt %+v", pr)
+	}
+	if len(pr.Reason) > hw.PromptReasonMax {
+		t.Errorf("reason %q is cut by the OS prompt", pr.Reason)
 	}
 }

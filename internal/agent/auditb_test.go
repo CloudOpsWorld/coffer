@@ -247,3 +247,45 @@ func TestPresenceGetsPassphraseVerifier(t *testing.T) {
 		t.Fatalf("verifier while locked: %v", err)
 	}
 }
+
+// B-04: what the OS prompt shows (hw.ComposePrompt, Windows' 256 units)
+// keeps a secret replacement and a policy change visible however long
+// the requester-chosen new name or output path is; the put audit entry
+// records the change.
+func TestPromptKeepsSecurityChangesVisible(t *testing.T) {
+	p := &recPresence{}
+	e := newEnv(t, p, 0)
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	m, err := c.Put(PutArgs{Name: "deploy", Type: "ssh-key"}, []byte("k"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	long := "deploy-old-2026-key-" + strings.Repeat("x", 200)
+	if _, err := c.Put(PutArgs{ID: m.ID, Name: long, Policy: "grace", GraceMinutes: 1440}, []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	ps := p.all()
+	shown := hw.ComposePrompt(ps[len(ps)-1], 256)
+	for _, want := range []string{"REPLACE SECRET", "policy→grace 1440m", "deploy", "for "} {
+		if !strings.Contains(shown, want) {
+			t.Fatalf("prompt %q lacks %q", shown, want)
+		}
+	}
+	ev, _ := lastOfKind(e.events(t), audit.KindPut)
+	for _, want := range []string{"REPLACE SECRET", "policy confirm→grace 1440m", "rename to deploy-old-2026-key-"} {
+		if !strings.Contains(ev.Method, want) {
+			t.Fatalf("put entry method %q lacks %q", ev.Method, want)
+		}
+	}
+	// backup: the fixed words stay, the path is the part that is cut.
+	out := t.TempDir() + "/" + strings.Repeat("d", 230) + ".cofferbak"
+	c.Backup(out)
+	ps = p.all()
+	shown = hw.ComposePrompt(ps[len(ps)-1], 256)
+	if !strings.HasPrefix(shown, "coffer: write backup to ") || !strings.Contains(shown, " for ") {
+		t.Fatalf("backup prompt %q", shown)
+	}
+}

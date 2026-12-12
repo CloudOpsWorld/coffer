@@ -909,16 +909,17 @@ func TestUpdatePromptNamesStoredItem(t *testing.T) {
 	p.mu.Lock()
 	pr := p.prompts[len(p.prompts)-1]
 	p.mu.Unlock()
-	if pr.Item != "deploy" {
-		t.Fatalf("prompt item %q, want the stored name \"deploy\"", pr.Item)
+	// The stored name first; the requester-chosen new name after it (B-04).
+	if !strings.HasPrefix(pr.Item, "deploy, rename to github?[2Jx?") {
+		t.Fatalf("prompt item %q, want the stored name \"deploy\" first", pr.Item)
 	}
-	for _, want := range []string{"policy confirm→grace 1440 min", "replace secret", "rename to github?[2Jx?"} {
+	for _, want := range []string{"policy→grace 1440m", "REPLACE SECRET", "rename"} {
 		if !strings.Contains(pr.Reason, want) {
 			t.Fatalf("prompt reason %q lacks %q", pr.Reason, want)
 		}
 	}
-	if strings.ContainsAny(pr.Reason, "\x1b\u202e") {
-		t.Fatalf("prompt not sanitised: %q", pr.Reason)
+	if strings.ContainsAny(pr.Reason+pr.Item, "\x1b\u202e") {
+		t.Fatalf("prompt not sanitised: %+v", pr)
 	}
 	// Delete prompts with the stored name too, even when addressed by id.
 	if err := c.Delete(m.ID); err != nil {
