@@ -138,7 +138,7 @@ var commands []command
 
 func init() {
 	commands = []command{
-		{"init", "[--recovery-key-out FILE]", "create a new vault (the recovery key is shown on the terminal, or written to FILE)", cmdInit},
+		{"init", "[--recovery-key-out FILE] [--allow-weak]", "create a new vault (the recovery key is shown on the terminal, or written to FILE)", cmdInit},
 		{"unlock", "", "unlock the vault in the agent", cmdUnlock},
 		{"lock", "", "lock the vault", cmdLock},
 		{"status", "", "show agent and vault state", cmdStatus},
@@ -154,16 +154,16 @@ func init() {
 		{"run", "--env NAME=item[:field]... -- cmd [args]", "run a command with secrets in its environment", cmdRun},
 		{"git-credential", "get|store|erase", "git credential helper", cmdGitCredential},
 		{"backup", "--out F | verify F [--deep]", "write or verify a signed backup", cmdBackup},
-		{"restore", "<file> [--force [--replace-different-vault]]", "restore the vault from a backup (needs the recovery key)", cmdRestore},
+		{"restore", "<file> [--force [--replace-different-vault]] [--allow-weak]", "restore the vault from a backup (needs the recovery key)", cmdRestore},
 		{"passwd", "", "change the vault passphrase (asks for the current one first)", cmdPasswd},
 		{"rotate-recovery", "[--recovery-key-out FILE]", "replace the recovery key and rekey the vault (asks for the passphrase; older backups keep the old key)", cmdRotateRecovery},
 		{"rekey", "", "rotate the vault data and audit keys", cmdRekey},
 		{"device", "upgrade|pin", "upgrade: move the vault to this machine's hardware key and counter; pin: set the presence PIN (Linux)", cmdDevice},
 		{"audit", "show [--last N] | verify", "show or verify the audit log", cmdAudit},
 		{"agent", "[--no-ssh]", "run the agent in the foreground", cmdAgent},
-		{"enroll-request", "", "new machine: start enrolling from another machine's vault (prints a code)", cmdEnrollRequest},
+		{"enroll-request", "[--code-file FILE] [--allow-weak]", "new machine: start enrolling from another machine's vault (prints a code)", cmdEnrollRequest},
 		{"enroll-approve", "<code>|--code-file F --out FILE", "old machine: approve a new machine's enrollment code", cmdEnrollApprove},
-		{"enroll-complete", "<vault-file>", "new machine: adopt the transfer file copied from the old machine", cmdEnrollComplete},
+		{"enroll-complete", "<vault-file> [--allow-weak]", "new machine: adopt the transfer file copied from the old machine", cmdEnrollComplete},
 		{"version", "", "print the version", cmdVersion},
 	}
 }

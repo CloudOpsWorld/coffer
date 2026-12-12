@@ -30,13 +30,14 @@ const maxCodeFile = 16 << 10
 
 func cmdEnrollRequest(e *Env, args []string) error {
 	fs := flags(e, "enroll-request")
+	allowWeak := fs.Bool("allow-weak", false, allowWeakHelp)
 	codeFile := fs.String("code-file", "", "also write the enrollment code (public) to this `file`, to carry it to the old machine")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) > 0 {
-		return usagef("usage: coffer enroll-request [--code-file FILE]")
+		return usagef("usage: coffer enroll-request [--code-file FILE] [--allow-weak]")
 	}
 	vp, err := store.VaultPath()
 	if err != nil {
@@ -51,7 +52,7 @@ func cmdEnrollRequest(e *Env, args []string) error {
 	// temporary device key (its prompt may show now and at enroll-complete).
 	sel := e.Backends(dir)
 	var req *transfer.Request
-	err = enrollWith(e, &sel, func(be hw.Backend) error {
+	err = enrollWith(e, &sel, *allowWeak, func(be hw.Backend) error {
 		var err error
 		req, err = transfer.NewRequestWith(be)
 		return err
@@ -212,12 +213,14 @@ func readCodeFile(e *Env, path string) (string, error) {
 // (vault.SaveNew holds store.Lock on the vault path), after stopping any
 // running agent (it may hold the audit log open).
 func cmdEnrollComplete(e *Env, args []string) error {
-	pos, err := parse(flags(e, "enroll-complete"), args)
+	fs := flags(e, "enroll-complete")
+	allowWeak := fs.Bool("allow-weak", false, allowWeakHelp)
+	pos, err := parse(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
-		return usagef("usage: coffer enroll-complete <vault-file>")
+		return usagef("usage: coffer enroll-complete <vault-file> [--allow-weak]")
 	}
 	src := pos[0]
 	vp, err := store.VaultPath()
@@ -284,7 +287,7 @@ func cmdEnrollComplete(e *Env, args []string) error {
 	nl := &newLog{path: lp}
 	var v *vault.Vault
 	var source transfer.Source
-	err = enrollWith(e, &sel, func(be hw.Backend) error {
+	err = enrollWith(e, &sel, *allowWeak, func(be hw.Backend) error {
 		var err error
 		v, source, err = transfer.Complete(src, req, typed, pass, be, sel.Counter, func(v *vault.Vault, s transfer.Source) error {
 			return nl.start(v, req.Fingerprint(), s)

@@ -80,6 +80,7 @@ type harness struct {
 	// wrote it (ReadLine confirms from there).
 	noPipedKey bool
 	keyFile    string
+	stdinTTY   bool // Env.StdinTTY
 }
 
 func testEndpoint(dir string) string {
@@ -137,7 +138,7 @@ func (h *harness) env() *Env {
 		Stdin:     strings.NewReader(h.stdin),
 		Stdout:    &lockedWriter{mu: &h.mu, w: &h.out},
 		Stderr:    &lockedWriter{mu: &h.mu, w: &h.errb},
-		StdinTTY:  func() bool { return false },
+		StdinTTY:  func() bool { return h.stdinTTY },
 		StdoutTTY: func() bool { return h.stdoutTTY },
 		ReadSecret: func(prompt string) ([]byte, error) {
 			if len(h.secrets) == 0 {

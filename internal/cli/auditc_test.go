@@ -3,6 +3,7 @@ package cli
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 
+	"coffer/internal/hw"
+	"coffer/internal/hw/soft"
 	"coffer/internal/store"
 )
 
@@ -216,5 +219,51 @@ func TestRunEnvSpecColonInItemName(t *testing.T) {
 	sum = sha256.Sum256([]byte("alice"))
 	if !strings.Contains(h.out.String(), hex.EncodeToString(sum[:])) {
 		t.Fatalf("field cfg:user not used: %q", h.out.String())
+	}
+}
+
+// unavailableHW is a hardware backend that cannot create a key now
+// (Windows Hello not set up, a transient TPM error).
+type unavailableHW struct{ *soft.FakeHardware }
+
+func (unavailableHW) Enroll([]byte) ([]byte, error) {
+	return nil, fmt.Errorf("%w: Windows Hello refused to prompt", hw.ErrUnavailable)
+}
+
+// C-12: when the hardware backend cannot make a key, the fallback to
+// passphrase-only protection is never silent: a terminal user is asked,
+// a script needs --allow-weak, and otherwise nothing is created.
+func TestWeakFallbackNeedsConsent(t *testing.T) {
+	h := newHarness(t)
+	h.selOpt = func(s *hw.Selection) { s.Backend, s.Fallback = unavailableHW{h.be}, soft.NewNone() }
+	vp, _ := store.VaultPath()
+	h.secrets = []string{testPass, testPass}
+	if code := h.run("init"); code != 1 || !strings.Contains(h.errb.String(), "--allow-weak") {
+		t.Fatalf("init without a terminal or --allow-weak: exit %d, stderr %q", code, h.errb.String())
+	}
+	if _, err := os.Stat(vp); !os.IsNotExist(err) {
+		t.Fatal("a passphrase-only vault was created without consent")
+	}
+	h.stdinTTY = true
+	no := "n"
+	h.confirm = &no
+	h.secrets = []string{testPass, testPass}
+	if code := h.run("init"); code != 1 {
+		t.Fatalf("init, user answered no: exit %d, stderr %q", code, h.errb.String())
+	}
+	if _, err := os.Stat(vp); !os.IsNotExist(err) {
+		t.Fatal("a passphrase-only vault was created after the user said no")
+	}
+	h.stdinTTY, h.confirm = false, nil
+	h.secrets = []string{testPass, testPass}
+	h.mustRun("init", "--allow-weak")
+	if !strings.Contains(h.errb.String(), "passphrase-only") {
+		t.Fatalf("no warning: %q", h.errb.String())
+	}
+	for _, cmd := range []string{"restore", "enroll-request", "enroll-complete"} {
+		h.run(cmd, "--help")
+		if !strings.Contains(h.errb.String(), "-allow-weak") {
+			t.Errorf("%s has no --allow-weak", cmd)
+		}
 	}
 }

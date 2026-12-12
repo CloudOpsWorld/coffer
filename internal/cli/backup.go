@@ -115,6 +115,7 @@ func backupErr(err error) error {
 func cmdRestore(e *Env, args []string) error {
 	fs := flags(e, "restore")
 	force := fs.Bool("force", false, "replace this machine's copy of the vault with the backup (the current file is kept as <vault>.replaced-<time>)")
+	allowWeak := fs.Bool("allow-weak", false, allowWeakHelp)
 	replaceOther := fs.Bool("replace-different-vault", false, "with --force: replace the vault at the configured path even if it is a DIFFERENT vault than the backup's")
 	pos, err := parse(fs, args)
 	if err != nil {
@@ -183,7 +184,7 @@ func cmdRestore(e *Env, args []string) error {
 	}
 	var v *vault.Vault
 	var m backup.Manifest
-	err = enrollWith(e, &sel, func(be hw.Backend) error {
+	err = enrollWith(e, &sel, *allowWeak, func(be hw.Backend) error {
 		var err error
 		v, m, err = restoreFn(pos[0], rk, vp, pass, be, sel.Counter)
 		return err

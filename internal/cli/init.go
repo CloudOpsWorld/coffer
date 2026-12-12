@@ -21,6 +21,7 @@ import (
 // vault path). The recovery key is printed exactly once.
 func cmdInit(e *Env, args []string) error {
 	fs := flags(e, "init")
+	allowWeak := fs.Bool("allow-weak", false, allowWeakHelp)
 	keyOut := fs.String("recovery-key-out", "", "write the recovery key to this new `file` (mode 0600, outside the data directory) instead of the terminal")
 	pos, err := parse(fs, args)
 	if err != nil {
@@ -55,7 +56,7 @@ func cmdInit(e *Env, args []string) error {
 	}
 	var v *vault.Vault
 	var rk *recovery.Key
-	err = enrollWith(e, &sel, func(be hw.Backend) error {
+	err = enrollWith(e, &sel, *allowWeak, func(be hw.Backend) error {
 		var err error
 		v, rk, err = vault.Create(vp, pass, be, sel.Counter)
 		return err
@@ -131,15 +132,38 @@ func selectionMethod(v *vault.Vault, sel hw.Selection) string {
 	return m
 }
 
+// allowWeakHelp is the help of --allow-weak (init, restore,
+// enroll-request, enroll-complete).
+const allowWeakHelp = "if this machine's hardware key cannot be created now, continue with passphrase-only " +
+	"protection without asking (otherwise a terminal user is asked, and a script stops)"
+
 // enrollWith runs op (which enrolls a device key) with the selected
 // backend. If that backend cannot make a key (hw.ErrUnavailable: an
-// unsigned macOS build's Secure Enclave, Windows Hello not set up) and the
-// selection has a passphrase-only fallback, it warns and runs op again with
-// the fallback, which then is sel's backend, with a note saying so.
-func enrollWith(e *Env, sel *hw.Selection, op func(hw.Backend) error) error {
+// unsigned macOS build's Secure Enclave, Windows Hello not set up, a
+// transient TPM error) and the selection has a passphrase-only fallback,
+// it uses the fallback only with consent (audit C-12): allowWeak
+// (--allow-weak), or a yes on the terminal; without a terminal it stops.
+// It then warns and runs op again with the fallback, which then is sel's
+// backend, with a note saying so.
+func enrollWith(e *Env, sel *hw.Selection, allowWeak bool, op func(hw.Backend) error) error {
 	err := op(sel.Backend)
 	if err == nil || sel.Fallback == nil || !errors.Is(err, hw.ErrUnavailable) {
 		return err
+	}
+	if !allowWeak {
+		why := fmt.Sprintf("%s could not create a key (%v)", sel.Backend.Name(), err)
+		if !e.StdinTTY() {
+			return fmt.Errorf("%s; refusing to fall back to passphrase-only protection without --allow-weak "+
+				"(nothing was created)", why)
+		}
+		ans, rerr := e.ReadLine(fmt.Sprintf("%s. Continue with passphrase-only protection (weaker; `coffer device "+
+			"upgrade` can add the hardware key later)? [y/N] ", why))
+		if rerr != nil {
+			return rerr
+		}
+		if a := strings.ToLower(strings.TrimSpace(ans)); a != "y" && a != "yes" {
+			return fmt.Errorf("%s; stopped (nothing was created)", why)
+		}
 	}
 	note := fmt.Sprintf("device key: %s could not create a key (%v); using the passphrase-only fallback "+
 		"(for a vault: run `coffer device upgrade` once that is fixed)", sel.Backend.Name(), err)

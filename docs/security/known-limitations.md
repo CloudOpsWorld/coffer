@@ -233,6 +233,13 @@ Passphrase-only remains in use:
 - `init`, `unlock`, `status` and `enroll-complete` warn the user.
 - Backups and transfer files contain no device slot (see 3).
 
+**No silent fallback** (audit C-12). If the hardware backend cannot
+create a key at `init`, `restore`, `enroll-request` or `enroll-complete`
+(Windows Hello not set up or refusing, a TPM error), coffer asks on the
+terminal before it continues passphrase-only; without a terminal it stops
+unless `--allow-weak` is given. A machine with no hardware backend at all
+is passphrase-only from the start and says so (above).
+
 **Passphrase policy** (audit C-04). A new vault passphrase (`init`,
 `restore`, `enroll-complete`, `passwd`) must have at least 12 characters.
 coffer does not estimate strength beyond length (no dictionary or
