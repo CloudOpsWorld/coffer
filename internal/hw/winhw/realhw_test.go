@@ -14,6 +14,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -36,10 +37,14 @@ func randHex(t *testing.T, n int) string {
 	return hex.EncodeToString(b)
 }
 
-// Prompts: 1 (create) + 2 (two signatures). Approve all three.
+// Prompts: 1 (create) + 2 (two decryptions). Approve all three. Only if
+// the first OAEP decryption fails for a reason other than a cancel, a
+// fourth prompt follows: a PKCS#1 v1.5 decryption on the same key, so one
+// run tells which padding the Passport KSP accepts.
 func TestRealHelloEnrollSecretDelete(t *testing.T) {
 	needRealHW(t)
-	b := newHello(realNCrypt, VaultKeyPrefix+"test-")
+	prefix := VaultKeyPrefix + "test-"
+	b := newHello(realNCrypt, prefix)
 	t.Logf("Strength: %s (TPM 2.0 via TBS: %v)", hw.StrengthName(b.Strength()), realNCrypt.tpm20())
 	id := make([]byte, vaultIDLen)
 	rand.Read(id)
@@ -48,29 +53,36 @@ func TestRealHelloEnrollSecretDelete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Enroll: %v", err)
 	}
-	t.Logf("handle %s (owner window foreground: %v)", h, lastForeground.Load())
+	hd, err := parseHandle(h, prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("key %s, padding %d, %d-byte handle (owner window foreground: %v)", hd.dom, hd.pad, len(h), lastForeground.Load())
 	deleted := false
 	t.Cleanup(func() {
 		if deleted {
 			return
 		}
 		if err := b.Delete(h); err != nil {
-			t.Errorf("LEFTOVER: Windows Hello key %s not deleted: %v (delete with certutil -csp \"Microsoft Passport Key Storage Provider\" -user -delkey)", h, err)
+			t.Errorf("LEFTOVER: Windows Hello key %s not deleted: %v (delete with certutil -csp \"Microsoft Passport Key Storage Provider\" -user -delkey)", hd.dom, err)
 		}
 	})
 	var secrets [][]byte
 	for i := 1; i <= 2; i++ {
-		t.Logf("PROMPT %d/3: approve 'coffer: unlock test vault %d for realhw test'", i+1, i)
+		t.Logf("PROMPT %d/3: approve 'coffer: unlock test vault for realhw test'", i+1)
 		start := time.Now()
 		s, err := b.Secret(h, hw.Prompt{Item: "test vault", Requester: "realhw test", Reason: "unlock"})
 		if err != nil {
-			t.Fatalf("Secret %d: %v", i, err)
+			if i == 1 && !errors.Is(err, hw.ErrDenied) {
+				probePKCS1(t, hd.dom)
+			}
+			t.Fatalf("Secret %d (padding %d): %v", i, hd.pad, err)
 		}
 		t.Logf("Secret %d: %d bytes after %v (owner window foreground: %v)", i, len(s), time.Since(start).Round(time.Millisecond), lastForeground.Load())
 		secrets = append(secrets, s)
 	}
 	if len(secrets[0]) != 32 || !bytes.Equal(secrets[0], secrets[1]) {
-		t.Fatal("Windows Hello signatures are not deterministic: the two secrets differ (R17 fallback applies)")
+		t.Fatal("the two Windows Hello decryptions gave different secrets")
 	}
 	if err := b.Delete(h); err != nil {
 		t.Fatalf("Delete: %v", err)
@@ -81,7 +93,56 @@ func TestRealHelloEnrollSecretDelete(t *testing.T) {
 	}
 }
 
-// Prompts: 1 (create the presence key) + 3 (approve, cancel, approve).
+// probePKCS1 decrypts a PKCS#1 v1.5 ciphertext with the key dom (one
+// Windows Hello prompt) and logs the outcome: the data the padding
+// decision (usePadding) needs if OAEP was refused.
+func probePKCS1(t *testing.T, dom string) {
+	t.Helper()
+	t.Log("PROMPT 4 (diagnostic): approve 'coffer: PKCS#1 v1.5 probe for realhw test'")
+	t.Logf("PKCS#1 v1.5 probe: %v", func() error {
+		tb := realNCrypt
+		sid, err := tb.userSID()
+		if err != nil {
+			return err
+		}
+		prov, err := tb.openProvider()
+		if err != nil {
+			return err
+		}
+		defer tb.free(prov)
+		key, err := tb.openKey(prov, keyName(sid, dom), false)
+		if err != nil {
+			return err
+		}
+		defer tb.free(key)
+		pub, err := publicKey(tb, key)
+		if err != nil {
+			return err
+		}
+		m := make([]byte, secretLen)
+		rand.Read(m)
+		ct, err := encryptTo(pub, m, padPKCS1v15)
+		if err != nil {
+			return err
+		}
+		var pt []byte
+		err = withPrompt(tb, key, "coffer: PKCS#1 v1.5 probe for realhw test", true, func() error {
+			var err error
+			pt, err = tb.decrypt(key, ct, padPKCS1v15)
+			return err
+		})
+		if err != nil {
+			return fmt.Errorf("FAILED: %w", err)
+		}
+		if !bytes.Equal(pt, m) {
+			return errors.New("FAILED: wrong plaintext")
+		}
+		return errors.New("OK: PKCS#1 v1.5 decryption works; set usePadding = padPKCS1v15")
+	}())
+}
+
+// Prompts: 1 (create the presence key) + 3 (approve, cancel, approve); each
+// confirmation is a decryption of a fresh random challenge.
 func TestRealHelloPresence(t *testing.T) {
 	needRealHW(t)
 	dom := presenceKeyName + "-test-" + randHex(t, 8)

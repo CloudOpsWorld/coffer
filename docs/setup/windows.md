@@ -93,16 +93,18 @@ label, not as proof
 | When | Prompts |
 |---|---|
 | `coffer init`, `restore`, `enroll-complete` | creating the vault's key ("coffer: create the Windows Hello key for this vault"), then using it once to seal the vault (usually two prompts) |
-| `coffer unlock` | one (the device key signs; this is part of the unlock) |
-| the first confirmation ever | two: creating the per-user `coffer-presence` key, then the confirmation |
+| `coffer unlock` | one (the device key decrypts the vault's device secret; this is part of the unlock) |
+| the first confirmation ever | two: creating the per-user `coffer-presence-v2` key, then the confirmation |
 | using a secret (`get`, `run`, `copy`, git, SSH signature) | one, unless the item has a grace period that is still running |
 | changing a secret (`add`, `edit`, `rm`, `backup`, ...) | one, always |
 | `coffer passwd`, `coffer device upgrade` | the confirmation naming the change, then the new device key's own prompts: more than one dialog for one change |
 
 The prompt comes from the background agent, which coffer starts by itself
 when needed; it is brought to the front. **Cancel** is a refusal: the
-command fails with "denied" and the audit log records `denied`. A prompt
-left unanswered until Windows gives up is also a refusal. Too many wrong
+command fails with "denied" and the audit log records `denied`. What
+Windows reports for a prompt left unanswered until it gives up has not been
+measured since the backend changed from signing to decryption; it may show
+as an error instead of "denied". Too many wrong
 Windows Hello PINs lock Windows Hello for a while (TPM lockout); coffer
 then reports the lockout.
 
@@ -121,7 +123,7 @@ For maintainers, with the user at the keyboard. Use a release build and a
 throwaway data directory. The agent pipe name is derived from
 `COFFER_HOME`, so this does not touch a real vault or agent. Two things are
 shared with a real setup: the per-user Windows Hello presence key
-`coffer-presence` is used (and created if missing), and the SSH agent pipe
+`coffer-presence-v2` is used (and created if missing), and the SSH agent pipe
 `\\.\pipe\openssh-ssh-agent` is global, so `unlock` auto-starts an agent
 that takes it if it is free; start the agent yourself with
 `& $c agent --no-ssh` in another window if that matters (the check then
@@ -152,8 +154,12 @@ coffer has no command to delete the key of a discarded vault. Its name is
 `coffer-vault-<32 hex vault id>-<16 hex>`. List the keys with
 `certutil -csp "Microsoft Passport Key Storage Provider" -key` and delete
 that one key with `certutil -csp "Microsoft Passport Key Storage Provider" -delkey <name>`
-(add `-user` if your keys are not listed). Do not delete `coffer-presence`
-or other vaults' keys.
+(add `-user` if your keys are not listed). Do not delete `coffer-presence-v2`
+or other vaults' keys. A key named `coffer-presence` (without `-v2`) or a
+`coffer-vault-…` key from a build before the decryption-based backend is
+unused and can be deleted the same way: those builds signed with the key,
+which does not work on every machine (NGC signing returned
+`TPM_20_E_ATTRIBUTES`), and today's coffer refuses their device handles.
 
 The automated real-hardware tests (Windows Hello key and presence, TPM
 sessions; never wrong PINs) run with `.\make.ps1 realhw-test`, which prints

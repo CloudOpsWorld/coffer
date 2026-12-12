@@ -3,12 +3,15 @@
 package winhw
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"runtime"
 	"unsafe"
 
 	"coffer/internal/hw"
+	"coffer/internal/secmem"
 	"golang.org/x/sys/windows"
 )
 
@@ -23,13 +26,17 @@ func (s secStatus) Error() string { return fmt.Sprintf("SECURITY_STATUS 0x%08X",
 // SECURITY_STATUS values coffer maps (winerror.h; Microsoft Learn "COM
 // Error Codes (Security and Setup)" and "(TPM, PLA, FVE)").
 const (
+	nteBadData            secStatus = 0x80090005
+	nteBadFlags           secStatus = 0x80090009
 	nteNoKey              secStatus = 0x8009000D
 	nteExists             secStatus = 0x8009000F
+	ntePerm               secStatus = 0x80090010
 	nteNotFound           secStatus = 0x80090011
 	nteBadKeyset          secStatus = 0x80090016
 	nteProviderDLLFail    secStatus = 0x8009001D
 	nteProvDLLNotFound    secStatus = 0x8009001E
 	nteSilentContext      secStatus = 0x80090022
+	nteInvalidParameter   secStatus = 0x80090027
 	nteNotSupported       secStatus = 0x80090029
 	nteDeviceNotReady     secStatus = 0x8009002D
 	nteDeviceNotFound     secStatus = 0x80090030
@@ -40,9 +47,14 @@ const (
 	tpm20Attributes       secStatus = 0x80280082 // TPM_20_E_ATTRIBUTES; see mapStatus
 	tpmDefendLockRunning  secStatus = 0x80280803
 	tpm20Lockout          secStatus = 0x80280921
+	ncryptAllowDecrypt              = 0x00000001 // NCRYPT_ALLOW_DECRYPT_FLAG
 	ncryptAllowSigning              = 0x00000002 // NCRYPT_ALLOW_SIGNING_FLAG
+	ncryptAllowKeyImport            = 0x00000008 // NCRYPT_ALLOW_KEY_IMPORT_FLAG
 	ncryptSilentFlag                = 0x00000040 // NCRYPT_SILENT_FLAG
-	bcryptPadPKCS1                  = 0x00000002 // BCRYPT_PAD_PKCS1
+	ncryptPadPKCS1                  = 0x00000002 // NCRYPT_PAD_PKCS1_FLAG
+	ncryptPadOAEP                   = 0x00000004 // NCRYPT_PAD_OAEP_FLAG
+	bcryptRSAPublicMagic            = 0x31415352 // BCRYPT_RSAPUBLIC_MAGIC ("RSA1")
+	bcryptRSAPublicBlob             = "RSAPUBLICBLOB"
 	ncryptImplHardware              = 0x00000001 // NCRYPT_IMPL_HARDWARE_FLAG
 	ngcCacheAuthMandatory           = 1          // NCRYPT_NGC_CACHE_TYPE_PROPERTY_AUTH_MANDATORY_FLAG
 	maxPropertyBytes                = 64 << 10   // coffer's cap on a property read
@@ -56,7 +68,8 @@ const (
 	propName                        = "Name"
 	propImplType                    = "Impl Type"
 	rsaBits                         = 2048
-	rsaSigLen                       = rsaBits / 8
+	rsaModLen                       = rsaBits / 8 // ciphertext length
+	maxDecryptOut                   = 512         // decrypt output buffer
 	maxPromptUTF16                  = 256
 	tpmVersion20                    = 2 // TPM_VERSION_20 (TPM_DEVICE_INFO.tpmVersion)
 )
@@ -64,12 +77,12 @@ const (
 // mapStatus turns an NCrypt failure of op into coffer's error vocabulary:
 //
 //   - the user cancelled the Hello prompt: hw.ErrDenied;
-//   - TPM_20_E_ATTRIBUTES (0x80280082): hw.ErrDenied. In the Task 1 spike
-//     NCryptSignHash returned it after its Hello prompt went unanswered for
-//     ~1h49m. Microsoft documents the code only as "inconsistent attributes";
-//     coffer treats it as "no answer to the prompt", matching the T7 ruling
-//     that a presence timeout is a refusal. The code stays in the message so
-//     a genuine attributes fault is still diagnosable;
+//   - TPM_20_E_ATTRIBUTES (0x80280082): a hardware/key fault, not a
+//     refusal. The Task 1 spike first read it as "prompt not answered", but
+//     the controller's realhw run got it at once from NCryptSignHash on a
+//     freshly created NGC key: signing with NGC keys does not work on that
+//     machine (the reason the backend decrypts instead, ruling R17
+//     amended). It is reported as a plain error with the code;
 //   - the key does not exist: gone (hw.ErrHardwareGone for the device key,
 //     hw.ErrUnavailable for the presence key);
 //   - TPM dictionary-attack lockout: *hw.LockoutError;
@@ -85,14 +98,14 @@ func mapStatus(op string, err error, gone error) error {
 	case nteUserCancelled, hrCancelled, scardCancelledByUser:
 		return fmt.Errorf("%w: Windows Hello prompt cancelled (%s: %v)", hw.ErrDenied, op, st)
 	case tpm20Attributes:
-		return fmt.Errorf("%w: Windows Hello prompt not answered (%s: %v)", hw.ErrDenied, op, st)
+		return fmt.Errorf("winhw: %s: the TPM refused the Windows Hello key's attributes (TPM_20_E_ATTRIBUTES): %w", op, st)
 	case nteBadKeyset, nteNotFound, nteNoKey:
 		return fmt.Errorf("%w (%s: %v)", gone, op, st)
 	case tpm20Lockout, tpmDefendLockRunning:
 		return fmt.Errorf("winhw: %s: %v: %w", op, st, &hw.LockoutError{})
 	case nteSilentContext:
 		// Not "no Hello": the provider would not show UI in a silent
-		// context. A coffer bug (a signing handle opened silently), not a
+		// context. A coffer bug (a decrypting handle opened silently), not a
 		// reason for the R17 fallback.
 		return fmt.Errorf("%w: Windows Hello refused to prompt in a silent context, a coffer bug (%s: %v)", hw.ErrUnavailable, op, st)
 	case nteDeviceNotReady, nteDeviceNotFound, nteNotSupported, nteProviderDLLFail,
@@ -109,20 +122,24 @@ type ncrypt struct {
 	createKey    func(prov handle, name string) (handle, error) // RSA, persisted, no overwrite
 	// openKey opens a persisted key; silent adds NCRYPT_SILENT_FLAG. Only
 	// handles used for metadata reads and deletes are opened silently: a
-	// handle that will sign is opened with flags 0 (as KeePassWinHello
-	// does; the Task 1 probe only ever signed on the creating handle, and
-	// whether a silent open's context carries over to NCryptSignHash is
-	// undocumented). Opening never prompts; the gesture is forced by
-	// PinCacheIsGestureRequired before each signature.
+	// handle that will decrypt is opened with flags 0 (as KeePassWinHello's
+	// PromptToDecrypt does; whether a silent open's context carries over to
+	// NCryptDecrypt is undocumented). Opening never prompts; the gesture is
+	// forced by PinCacheIsGestureRequired before each decryption.
 	openKey     func(prov handle, name string, silent bool) (handle, error)
 	setProperty func(h handle, name string, val []byte) error
 	getProperty func(h handle, name string) ([]byte, error) // silent
 	finalize    func(key handle) error
-	signPKCS1   func(key handle, digest []byte) ([]byte, error) // SHA-256 PKCS#1 v1.5
-	deleteKey   func(key handle) error                          // frees key on success only
-	free        func(h handle)
-	userSID     func() (string, error)
-	tpm20       func() bool
+	// exportPublic returns the key's BCRYPT_RSAPUBLIC_BLOB
+	// (NCryptExportKey with NCRYPT_SILENT_FLAG: it must not prompt).
+	exportPublic func(key handle) ([]byte, error)
+	// decrypt is NCryptDecrypt of an RSA ciphertext with padding pad (a
+	// Windows Hello prompt). The result is the caller's to wipe.
+	decrypt   func(key handle, ct []byte, pad padding) ([]byte, error)
+	deleteKey func(key handle) error // frees key on success only
+	free      func(h handle)
+	userSID   func() (string, error)
+	tpm20     func() bool
 	// window returns the prompt's parent HWND and a release func.
 	window func() (uintptr, func(), error)
 }
@@ -135,7 +152,8 @@ var (
 	procSetProperty     = ncryptDLL.NewProc("NCryptSetProperty")
 	procGetProperty     = ncryptDLL.NewProc("NCryptGetProperty")
 	procFinalizeKey     = ncryptDLL.NewProc("NCryptFinalizeKey")
-	procSignHash        = ncryptDLL.NewProc("NCryptSignHash")
+	procExportKey       = ncryptDLL.NewProc("NCryptExportKey")
+	procDecrypt         = ncryptDLL.NewProc("NCryptDecrypt")
 	procDeleteKey       = ncryptDLL.NewProc("NCryptDeleteKey")
 	procFreeObject      = ncryptDLL.NewProc("NCryptFreeObject")
 
@@ -238,21 +256,65 @@ var realNCrypt = &ncrypt{
 		_, err := callProc(procFinalizeKey, uintptr(key), 0)
 		return err
 	},
-	signPKCS1: func(key handle, digest []byte) ([]byte, error) {
-		alg, _ := utf16z("SHA256")
-		pad := struct{ algID *uint16 }{alg} // BCRYPT_PKCS1_PADDING_INFO
-		sig := make([]byte, 1024)
-		var n uint32
-		_, err := callProc(procSignHash, uintptr(key), uintptr(unsafe.Pointer(&pad)),
-			uintptr(unsafe.Pointer(&digest[0])), uintptr(len(digest)),
-			uintptr(unsafe.Pointer(&sig[0])), uintptr(len(sig)), uintptr(unsafe.Pointer(&n)), bcryptPadPKCS1)
-		if err != nil {
+	exportPublic: func(key handle) ([]byte, error) {
+		bt, _ := utf16z(bcryptRSAPublicBlob)
+		var size uint32
+		if _, err := callProc(procExportKey, uintptr(key), 0, uintptr(unsafe.Pointer(bt)), 0, 0, 0, uintptr(unsafe.Pointer(&size)), ncryptSilentFlag); err != nil {
 			return nil, err
 		}
-		if int(n) > len(sig) {
-			return nil, fmt.Errorf("winhw: NCryptSignHash reported %d bytes for a %d-byte buffer", n, len(sig))
+		if size == 0 || size > maxPropertyBytes {
+			return nil, fmt.Errorf("winhw: public key blob is %d bytes (limit %d)", size, maxPropertyBytes)
 		}
-		return sig[:n], nil
+		out := make([]byte, size)
+		var got uint32
+		if _, err := callProc(procExportKey, uintptr(key), 0, uintptr(unsafe.Pointer(bt)), 0,
+			uintptr(unsafe.Pointer(&out[0])), uintptr(len(out)), uintptr(unsafe.Pointer(&got)), ncryptSilentFlag); err != nil {
+			return nil, err
+		}
+		if got > size {
+			return nil, fmt.Errorf("winhw: NCryptExportKey reported %d bytes for a %d-byte buffer", got, size)
+		}
+		return out[:got], nil
+	},
+	decrypt: func(key handle, ct []byte, pad padding) ([]byte, error) {
+		if len(ct) == 0 {
+			return nil, errors.New("winhw: empty ciphertext")
+		}
+		// BCRYPT_OAEP_PADDING_INFO {pszAlgId, pbLabel, cbLabel}; no label.
+		alg, _ := utf16z("SHA256")
+		oaep := struct {
+			algID   *uint16
+			label   *byte
+			cbLabel uint32
+		}{algID: alg}
+		var info unsafe.Pointer
+		var flags uintptr
+		switch pad {
+		case padOAEPSHA256:
+			info, flags = unsafe.Pointer(&oaep), ncryptPadOAEP
+		case padPKCS1v15:
+			flags = ncryptPadPKCS1 // pPaddingInfo unused (Microsoft Learn, NCryptDecrypt)
+		default:
+			return nil, fmt.Errorf("winhw: unknown padding %d", pad)
+		}
+		out := make([]byte, maxDecryptOut)
+		var n uint32
+		_, err := callProc(procDecrypt, uintptr(key), uintptr(unsafe.Pointer(&ct[0])), uintptr(len(ct)), uintptr(info),
+			uintptr(unsafe.Pointer(&out[0])), uintptr(len(out)), uintptr(unsafe.Pointer(&n)), flags)
+		runtime.KeepAlive(&oaep)
+		runtime.KeepAlive(alg)
+		runtime.KeepAlive(ct)
+		if err != nil {
+			secmem.Wipe(out)
+			return nil, err
+		}
+		if int(n) > len(out) {
+			secmem.Wipe(out)
+			return nil, fmt.Errorf("winhw: NCryptDecrypt reported %d bytes for a %d-byte buffer", n, len(out))
+		}
+		res := bytes.Clone(out[:n])
+		secmem.Wipe(out)
+		return res, nil
 	},
 	deleteKey: func(key handle) error {
 		_, err := callProc(procDeleteKey, uintptr(key), 0)

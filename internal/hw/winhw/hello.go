@@ -2,9 +2,12 @@
 
 // Package winhw is coffer's Windows Hello hardware: a per-vault device key
 // and a presence key in the Microsoft Passport Key Storage Provider (the
-// NGC KSP), used through ncrypt.dll (ruling R17). The device secret is
-// derived from a deterministic RSA PKCS#1 v1.5 signature, so every unlock
-// needs a Windows Hello gesture.
+// NGC KSP), used through ncrypt.dll (ruling R17, amended). The device
+// secret is a random 32-byte value encrypted at enrollment to the Hello
+// key's RSA public key; every unlock decrypts it inside Windows Hello, so
+// it needs a Windows Hello gesture. (NGC signing returned
+// TPM_20_E_ATTRIBUTES on the target machine; decryption is what
+// KeePassWinHello uses.)
 //
 // The NGC key-name format ("<SID>//<domain>//<name>") and the NgcCacheType /
 // PinCacheIsGestureRequired properties are undocumented by Microsoft; see
@@ -16,11 +19,13 @@ import (
 	"bytes"
 	"crypto/hkdf"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
 	"strings"
 	"sync"
 	"unsafe"
@@ -36,14 +41,47 @@ const (
 	// VaultKeyPrefix starts every device key's domain component. Delete
 	// refuses any key whose domain does not carry it.
 	VaultKeyPrefix = "coffer-vault-"
-	// presenceKeyName is the per-user presence key's domain component.
-	presenceKeyName = "coffer-presence"
+	// presenceKeyName is the per-user presence key's domain component. The
+	// "-v2" keeps it apart from a "coffer-presence" signing-only key an
+	// earlier (sign-based) build may have created.
+	presenceKeyName = "coffer-presence-v2"
 
 	vaultIDLen  = 16 // the vault's vault_id length (internal/vault)
 	enrollIDLen = 8  // random per-enrollment suffix
+	secretLen   = 32 // the encrypted device secret and presence challenge
 
-	challengeInfo = "coffer device challenge v1"
-	secretInfo    = "coffer hello secret v1"
+	secretInfo = "coffer hello secret v2"
+
+	// handleVersion is the device-slot handle format (see parseHandle).
+	// Version 1 (the sign-based backend) had no version byte: the handle
+	// was the bare key domain, starting with 'c'.
+	handleVersion = 2
+
+	// keyUsage is the NGC key's NCRYPT_KEY_USAGE_PROPERTY: decrypt and sign,
+	// exactly as KeePassWinHello's CreatePersistentKey sets it
+	// (sirAndros/KeePassWinHello b3ba3907, src/AuthProviders/WinHelloProvider.cs
+	// line 459), the only combination known to work with the NGC KSP.
+	// coffer only decrypts.
+	keyUsage = ncryptAllowDecrypt | ncryptAllowSigning
+)
+
+// padding is the RSA encryption padding a ciphertext was made with; it is
+// recorded in the handle.
+type padding byte
+
+const (
+	padOAEPSHA256 padding = 1 // RSAES-OAEP, SHA-256, MGF1-SHA-256, no label
+	padPKCS1v15   padding = 2 // RSAES-PKCS1-v1_5
+
+	// usePadding is what Enroll and the presence use: OAEP per ruling R17
+	// (amended). KeePassWinHello, the working precedent, uses PKCS#1 v1.5
+	// (NCRYPT_PAD_PKCS1_FLAG, lines 327-360 of the file cited above); no
+	// Microsoft source says whether the Passport KSP accepts OAEP. If the
+	// realhw test shows NCryptDecrypt refusing OAEP, switch this to
+	// padPKCS1v15: the 32-byte random secret is a session-key-like value,
+	// the use RFC 8017 still allows, and the ciphertext is never decrypted
+	// by an oracle an attacker can query without a Hello gesture.
+	usePadding = padOAEPSHA256
 )
 
 func init() {
@@ -116,8 +154,10 @@ func detectStrength(t *ncrypt) hw.Strength {
 	return hw.StrengthHardware
 }
 
-// Enroll creates the vault's Windows Hello key. Finalizing it raises a
-// Windows Hello prompt.
+// Enroll creates the vault's Windows Hello key (finalizing it raises a
+// Windows Hello prompt), exports its RSA public key (no prompt), encrypts a
+// fresh random 32-byte secret to it in Go and returns the handle
+// (version ‖ padding ‖ key domain ‖ ciphertext). The plaintext is wiped.
 func (b *Hello) Enroll(vaultID []byte) ([]byte, error) {
 	if len(vaultID) != vaultIDLen {
 		return nil, fmt.Errorf("winhw: enroll: vault id is %d bytes, want %d", len(vaultID), vaultIDLen)
@@ -129,18 +169,44 @@ func (b *Hello) Enroll(vaultID []byte) ([]byte, error) {
 	dom := b.prefix + hex.EncodeToString(vaultID) + "-" + hex.EncodeToString(rnd)
 	promptSem <- struct{}{}
 	defer func() { <-promptSem }()
-	if err := createKey(b.t, dom, "coffer: create the Windows Hello key for this vault"); err != nil {
+	pub, err := createKey(b.t, dom, "coffer: create the Windows Hello key for this vault")
+	if err != nil {
 		return nil, err
 	}
-	return []byte(dom), nil
+	secret := make([]byte, secretLen)
+	defer secmem.Wipe(secret)
+	var ct []byte
+	if _, err = rand.Read(secret); err == nil {
+		ct, err = encryptTo(pub, secret, usePadding)
+	}
+	if err != nil {
+		if derr := deleteChecked(b.t, dom); derr != nil {
+			err = fmt.Errorf("%w (and the new key %s was not deleted: %v)", err, dom, derr)
+		}
+		return nil, fmt.Errorf("winhw: enroll: %w", err)
+	}
+	h := make([]byte, 0, 2+len(dom)+len(ct))
+	h = append(h, handleVersion, byte(usePadding))
+	h = append(h, dom...)
+	return append(h, ct...), nil
 }
 
-// Secret signs SHA-256("coffer device challenge v1" ‖ vaultID) with the
-// vault's Hello key (a Windows Hello prompt) and returns
-// HKDF-SHA256(signature, salt vaultID, info "coffer hello secret v1"), 32
-// bytes.
+// encryptTo encrypts msg to pub with pad.
+func encryptTo(pub *rsa.PublicKey, msg []byte, pad padding) ([]byte, error) {
+	switch pad {
+	case padOAEPSHA256:
+		return rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, msg, nil)
+	case padPKCS1v15:
+		return rsa.EncryptPKCS1v15(rand.Reader, pub, msg)
+	}
+	return nil, fmt.Errorf("winhw: unknown padding %d", pad)
+}
+
+// Secret decrypts the handle's ciphertext with the vault's Hello key (a
+// Windows Hello prompt) and returns HKDF-SHA256(plaintext, salt vaultID,
+// info "coffer hello secret v2"), 32 bytes.
 func (b *Hello) Secret(handle []byte, p hw.Prompt) ([]byte, error) {
-	vaultID, dom, err := parseHandle(handle, b.prefix)
+	hd, err := parseHandle(handle, b.prefix)
 	if err != nil {
 		return nil, err
 	}
@@ -156,51 +222,39 @@ func (b *Hello) Secret(handle []byte, p hw.Prompt) ([]byte, error) {
 		return nil, mapStatus("open the Windows Hello provider", err, hw.ErrUnavailable)
 	}
 	defer t.free(prov)
-	key, err := t.openKey(prov, keyName(sid, dom), false) // will sign
+	key, err := t.openKey(prov, keyName(sid, hd.dom), false) // will decrypt
 	if err != nil {
 		return nil, mapStatus("open the vault's Windows Hello key", err, hw.ErrHardwareGone)
 	}
 	defer t.free(key)
-	if err := verifyKey(t, key, sid, dom, true); err != nil {
+	if err := verifyKey(t, key, sid, hd.dom, true); err != nil {
 		return nil, err
 	}
-	d := challenge(vaultID)
-	var sig []byte
+	var pt []byte
 	err = withPrompt(t, key, promptText(p), true, func() error {
 		var err error
-		sig, err = t.signPKCS1(key, d)
+		pt, err = t.decrypt(key, hd.ct, hd.pad)
 		return err
 	})
+	defer secmem.Wipe(pt)
 	if err != nil {
-		return nil, mapStatus("sign with the vault's Windows Hello key", err, hw.ErrHardwareGone)
+		return nil, mapStatus("decrypt with the vault's Windows Hello key", err, hw.ErrHardwareGone)
 	}
-	defer secmem.Wipe(sig)
-	if len(sig) != rsaSigLen {
-		return nil, fmt.Errorf("winhw: the vault's Windows Hello key gave a %d-byte signature, want %d", len(sig), rsaSigLen)
+	if len(pt) != secretLen {
+		return nil, fmt.Errorf("winhw: the vault's Windows Hello key decrypted %d bytes, want %d", len(pt), secretLen)
 	}
-	return deriveSecret(sig, vaultID)
-}
-
-// challenge is SHA-256("coffer device challenge v1" ‖ vaultID).
-func challenge(vaultID []byte) []byte {
-	h := sha256.New()
-	h.Write([]byte(challengeInfo))
-	h.Write(vaultID)
-	return h.Sum(nil)
-}
-
-func deriveSecret(sig, vaultID []byte) ([]byte, error) {
-	return hkdf.Key(sha256.New, sig, vaultID, secretInfo, 32)
+	return hkdf.Key(sha256.New, pt, hd.vaultID, secretInfo, 32)
 }
 
 // Delete deletes the vault's Hello key, only after checking that the
 // handle and the key's own Name carry this user's SID and a domain that
 // starts with "coffer-vault-". A missing key gives hw.ErrHardwareGone.
 func (b *Hello) Delete(handle []byte) error {
-	_, dom, err := parseHandle(handle, b.prefix)
+	hd, err := parseHandle(handle, b.prefix)
 	if err != nil {
 		return err
 	}
+	dom := hd.dom
 	if !strings.HasPrefix(dom, VaultKeyPrefix) { // parseHandle guarantees it; belt and braces
 		return fmt.Errorf("winhw: refusing to delete key %q: not a coffer vault key", dom)
 	}
@@ -233,28 +287,56 @@ func deleteChecked(t *ncrypt, dom string) error {
 	return nil
 }
 
+// devHandle is a parsed device-slot handle.
+type devHandle struct {
+	vaultID []byte
+	dom     string // the key's domain component
+	pad     padding
+	ct      []byte // RSA ciphertext of the device secret, rsaModLen bytes
+}
+
 // parseHandle strictly parses a device-slot handle (attacker-controlled
-// header data): exactly prefix ‖ 32 lowercase hex (the vault id) ‖ "-" ‖
-// 16 lowercase hex. It returns the vault id and the key's domain.
-func parseHandle(h []byte, prefix string) (vaultID []byte, dom string, err error) {
+// header data). Version 2 is exactly:
+//
+//	0x02 ‖ padding (1 OAEP-SHA256 | 2 PKCS#1 v1.5) ‖
+//	prefix ‖ 32 lowercase hex (the vault id) ‖ "-" ‖ 16 lowercase hex ‖
+//	256-byte ciphertext
+//
+// A version-1 (sign-based) handle is refused with a clear error.
+func parseHandle(h []byte, prefix string) (devHandle, error) {
 	bad := func(why string) error { return fmt.Errorf("winhw: bad device handle: %s", why) }
-	want := len(prefix) + 2*vaultIDLen + 1 + 2*enrollIDLen
-	if len(h) > hw.MaxHandleLen || len(h) != want {
-		return nil, "", bad(fmt.Sprintf("%d bytes, want %d", len(h), want))
+	domLen := len(prefix) + 2*vaultIDLen + 1 + 2*enrollIDLen
+	want := 2 + domLen + rsaModLen
+	if len(h) > hw.MaxHandleLen {
+		return devHandle{}, bad(fmt.Sprintf("%d bytes, want %d", len(h), want))
 	}
-	if !bytes.HasPrefix(h, []byte(prefix)) {
-		return nil, "", bad("not a coffer vault key")
+	if len(h) > 0 && h[0] == VaultKeyPrefix[0] {
+		return devHandle{}, errors.New("winhw: this device handle is from an earlier, signature-based Windows Hello backend, which never worked and is no longer supported; enroll the vault's device key again (coffer restore from the backup or recovery key)")
 	}
-	rest := h[len(prefix):]
+	if len(h) != want {
+		return devHandle{}, bad(fmt.Sprintf("%d bytes, want %d", len(h), want))
+	}
+	if h[0] != handleVersion {
+		return devHandle{}, bad(fmt.Sprintf("unsupported version %d", h[0]))
+	}
+	pad := padding(h[1])
+	if pad != padOAEPSHA256 && pad != padPKCS1v15 {
+		return devHandle{}, bad(fmt.Sprintf("unknown padding %d", h[1]))
+	}
+	d := h[2 : 2+domLen]
+	if !bytes.HasPrefix(d, []byte(prefix)) {
+		return devHandle{}, bad("not a coffer vault key")
+	}
+	rest := d[len(prefix):]
 	idHex, sfx := rest[:2*vaultIDLen], rest[2*vaultIDLen:]
 	if sfx[0] != '-' || !lowerHex(idHex) || !lowerHex(sfx[1:]) {
-		return nil, "", bad("malformed key name")
+		return devHandle{}, bad("malformed key name")
 	}
 	id := make([]byte, vaultIDLen)
 	if _, err := hex.Decode(id, idHex); err != nil {
-		return nil, "", bad("malformed vault id")
+		return devHandle{}, bad("malformed vault id")
 	}
-	return id, string(h), nil
+	return devHandle{vaultID: id, dom: string(d), pad: pad, ct: bytes.Clone(h[2+domLen:])}, nil
 }
 
 func lowerHex(b []byte) bool {
@@ -304,8 +386,12 @@ func isGUID(s string) bool {
 }
 
 // verifyKey checks the opened key's Name and, when gesture is set, that its
-// NgcCacheType is AUTH_MANDATORY (every use needs a Hello gesture). Both
-// properties are undocumented; any failure to read them fails closed.
+// NgcCacheType is AUTH_MANDATORY (every use needs a Hello gesture) and that
+// its Key Usage allows decryption but not key import (an imported key was
+// known to someone outside the TPM; KeePassWinHello's
+// VerifyPersistentKeyIntegrity makes the same import check). Name and
+// NgcCacheType are undocumented; any failure to read a property fails
+// closed.
 func verifyKey(t *ncrypt, key handle, sid, dom string, gesture bool) error {
 	nb, err := t.getProperty(key, propName)
 	if err != nil {
@@ -325,39 +411,103 @@ func verifyKey(t *ncrypt, key handle, sid, dom string, gesture bool) error {
 	if len(v) != 4 || binary.LittleEndian.Uint32(v) != ngcCacheAuthMandatory {
 		return errors.New("winhw: the Windows Hello key does not require a gesture on every use; refusing it")
 	}
+	u, err := t.getProperty(key, propKeyUsage)
+	if err != nil {
+		return fmt.Errorf("winhw: read the Windows Hello key's usage: %w", err)
+	}
+	if len(u) != 4 {
+		return fmt.Errorf("winhw: the Windows Hello key's usage is %d bytes, want 4", len(u))
+	}
+	if uv := binary.LittleEndian.Uint32(u); uv&ncryptAllowDecrypt == 0 || uv&ncryptAllowKeyImport != 0 {
+		return fmt.Errorf("winhw: the Windows Hello key's usage 0x%x does not allow decryption or allows key import; refusing it", uv)
+	}
 	return nil
 }
 
-// createKey creates and finalizes an RSA-2048 signing key named
-// <SID>//dom//dom with NgcCacheType AUTH_MANDATORY. Finalizing prompts.
-func createKey(t *ncrypt, dom, text string) error {
+// createKey creates and finalizes an RSA-2048 key named <SID>//dom//dom
+// with usage decrypt|sign and NgcCacheType AUTH_MANDATORY, then exports its
+// public key from the same handle (silently). Finalizing prompts.
+func createKey(t *ncrypt, dom, text string) (*rsa.PublicKey, error) {
 	sid, err := t.userSID()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	prov, err := t.openProvider()
 	if err != nil {
-		return mapStatus("open the Windows Hello provider", err, hw.ErrUnavailable)
+		return nil, mapStatus("open the Windows Hello provider", err, hw.ErrUnavailable)
 	}
 	defer t.free(prov)
 	key, err := t.createKey(prov, keyName(sid, dom))
 	if err != nil {
-		return mapStatus("create a Windows Hello key", err, hw.ErrUnavailable)
+		return nil, mapStatus("create a Windows Hello key", err, hw.ErrUnavailable)
 	}
 	defer t.free(key)
 	for _, p := range []struct {
 		name string
 		val  uint32
-	}{{propLength, rsaBits}, {propKeyUsage, ncryptAllowSigning}, {propNgcCacheType, ngcCacheAuthMandatory}} {
+	}{{propLength, rsaBits}, {propKeyUsage, keyUsage}, {propNgcCacheType, ngcCacheAuthMandatory}} {
 		if err := t.setProperty(key, p.name, dword(p.val)); err != nil {
-			return mapStatus("set the Windows Hello key's "+p.name, err, hw.ErrUnavailable)
+			return nil, mapStatus("set the Windows Hello key's "+p.name, err, hw.ErrUnavailable)
 		}
 	}
 	// As in the Task 1 probe: no PinCacheIsGestureRequired before finalize.
 	if err := withPrompt(t, key, text, false, func() error { return t.finalize(key) }); err != nil {
-		return mapStatus("finalize the Windows Hello key", err, hw.ErrUnavailable)
+		return nil, mapStatus("finalize the Windows Hello key", err, hw.ErrUnavailable)
 	}
-	return nil
+	pub, err := publicKey(t, key)
+	if err != nil { // the key exists now: do not leave it behind
+		if derr := deleteChecked(t, dom); derr != nil {
+			err = fmt.Errorf("%w (and the new key %s was not deleted: %v)", err, dom, derr)
+		}
+		return nil, err
+	}
+	return pub, nil
+}
+
+// publicKey exports and parses key's RSA public key (no prompt).
+func publicKey(t *ncrypt, key handle) (*rsa.PublicKey, error) {
+	blob, err := t.exportPublic(key)
+	if err != nil {
+		return nil, mapStatus("export the Windows Hello key's public key", err, hw.ErrUnavailable)
+	}
+	return parseRSAPublicBlob(blob)
+}
+
+// parseRSAPublicBlob strictly parses a BCRYPT_RSAPUBLIC_BLOB of an RSA-2048
+// key: BCRYPT_RSAKEY_BLOB {Magic "RSA1", BitLength, cbPublicExp, cbModulus,
+// cbPrime1, cbPrime2} (little-endian uint32s), then the big-endian public
+// exponent and modulus (Microsoft Learn, BCRYPT_RSAKEY_BLOB).
+func parseRSAPublicBlob(b []byte) (*rsa.PublicKey, error) {
+	bad := func(why string) error { return fmt.Errorf("winhw: bad Windows Hello public key: %s", why) }
+	if len(b) < 24 {
+		return nil, bad("short header")
+	}
+	u := func(i int) uint32 { return binary.LittleEndian.Uint32(b[4*i:]) }
+	magic, bits, cbExp, cbMod, cbP, cbQ := u(0), u(1), u(2), u(3), u(4), u(5)
+	switch {
+	case magic != bcryptRSAPublicMagic:
+		return nil, bad(fmt.Sprintf("magic 0x%08x", magic))
+	case bits != rsaBits || cbMod != rsaModLen:
+		return nil, bad(fmt.Sprintf("%d bits, %d-byte modulus; want %d", bits, cbMod, rsaBits))
+	case cbExp < 1 || cbExp > 4:
+		return nil, bad(fmt.Sprintf("%d-byte exponent", cbExp))
+	case cbP != 0 || cbQ != 0:
+		return nil, bad("carries private primes")
+	case uint64(len(b)) != 24+uint64(cbExp)+uint64(cbMod):
+		return nil, bad(fmt.Sprintf("%d bytes, want %d", len(b), 24+cbExp+cbMod))
+	}
+	var e uint64
+	for _, c := range b[24 : 24+cbExp] {
+		e = e<<8 | uint64(c)
+	}
+	mod := b[24+cbExp:]
+	if e < 3 || e%2 == 0 || e > 1<<31-1 {
+		return nil, bad(fmt.Sprintf("exponent %d", e))
+	}
+	if mod[0]&0x80 == 0 {
+		return nil, bad("modulus shorter than 2048 bits")
+	}
+	return &rsa.PublicKey{N: new(big.Int).SetBytes(mod), E: int(e)}, nil
 }
 
 // withPrompt sets the prompt's parent window and text on key (and, for a

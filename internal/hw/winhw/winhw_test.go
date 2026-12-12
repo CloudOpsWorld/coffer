@@ -6,11 +6,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/hkdf"
-	"crypto/hmac"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
-	"crypto/sha512"
 	"encoding/binary"
 	"errors"
+	"math/big"
 	"strings"
 	"sync"
 	"testing"
@@ -22,12 +23,51 @@ import (
 
 const testSID = "S-1-5-21-1-2-3-1001"
 
-// fakeKey is a key in the fake NGC provider.
+// fakeKey is a key in the fake NGC provider. Every fake key shares one
+// RSA-2048 key pair (fakeRSA), generated once: per-key generation would make
+// the suite slow.
 type fakeKey struct {
 	name      string // as created: <SID>//<dom>//<dom>
-	seed      []byte
 	finalized bool
 	props     map[string][]byte
+}
+
+var (
+	fakeRSAOnce sync.Once
+	fakeRSAKey  *rsa.PrivateKey
+)
+
+func fakeRSA() *rsa.PrivateKey {
+	fakeRSAOnce.Do(func() {
+		k, err := rsa.GenerateKey(rand.Reader, rsaBits)
+		if err != nil {
+			panic(err)
+		}
+		fakeRSAKey = k
+	})
+	return fakeRSAKey
+}
+
+// rsaPublicBlob is pub as a BCRYPT_RSAPUBLIC_BLOB.
+func rsaPublicBlob(pub *rsa.PublicKey) []byte {
+	e := big.NewInt(int64(pub.E)).Bytes()
+	n := pub.N.FillBytes(make([]byte, rsaModLen))
+	b := binary.LittleEndian.AppendUint32(nil, bcryptRSAPublicMagic)
+	for _, v := range []int{rsaBits, len(e), len(n), 0, 0} {
+		b = binary.LittleEndian.AppendUint32(b, uint32(v))
+	}
+	return append(append(b, e...), n...)
+}
+
+// fakeDecrypt decrypts ct with the shared fake key.
+func fakeDecrypt(ct []byte, pad padding) ([]byte, error) {
+	switch pad {
+	case padOAEPSHA256:
+		return rsa.DecryptOAEP(sha256.New(), nil, fakeRSA(), ct, nil)
+	case padPKCS1v15:
+		return rsa.DecryptPKCS1v15(nil, fakeRSA(), ct)
+	}
+	return nil, nteBadFlags
 }
 
 // fakeNCrypt is an in-memory NGC provider; the ncrypt table it returns
@@ -42,11 +82,14 @@ type fakeNCrypt struct {
 
 	provErr   error
 	openErr   error
-	signErr   error
+	decErr    error
+	exportErr error
 	finalErr  error
+	decWrong  bool                    // decrypt returns a wrong plaintext
 	reported  func(k *fakeKey) string // Name property; default the probe's form
-	signBlock chan struct{}           // if set, sign waits on it
+	decBlock  chan struct{}           // if set, decrypt waits on it
 	useCtx    []string                // Use Context values set
+	pads      []padding               // paddings decrypt was called with
 }
 
 func newFake() *fakeNCrypt {
@@ -100,7 +143,7 @@ func (f *fakeNCrypt) table() *ncrypt {
 			if _, ok := f.keys[name]; ok {
 				return 0, nteExists
 			}
-			k := &fakeKey{name: name, props: map[string][]byte{}, seed: []byte(name)}
+			k := &fakeKey{name: name, props: map[string][]byte{}}
 			f.next++
 			f.handles[f.next] = k
 			return f.next, nil
@@ -180,16 +223,30 @@ func (f *fakeNCrypt) table() *ncrypt {
 			f.keys[k.name] = k
 			return nil
 		},
-		signPKCS1: func(key handle, digest []byte) ([]byte, error) {
-			f.call("sign")
+		exportPublic: func(key handle) ([]byte, error) {
+			f.call("exportPublic")
+			if f.exportErr != nil {
+				return nil, f.exportErr
+			}
 			f.mu.Lock()
-			block := f.signBlock
+			k := f.handles[key]
+			f.mu.Unlock()
+			if k == nil || !k.finalized {
+				return nil, errors.New("fake: export of an unfinalized key")
+			}
+			return rsaPublicBlob(&fakeRSA().PublicKey), nil
+		},
+		decrypt: func(key handle, ct []byte, pad padding) ([]byte, error) {
+			f.call("decrypt")
+			f.mu.Lock()
+			block := f.decBlock
+			f.pads = append(f.pads, pad)
 			f.mu.Unlock()
 			if block != nil {
 				<-block
 			}
-			if f.signErr != nil {
-				return nil, f.signErr
+			if f.decErr != nil {
+				return nil, f.decErr
 			}
 			f.mu.Lock()
 			k, silent := f.handles[key], f.silent[key]
@@ -198,12 +255,25 @@ func (f *fakeNCrypt) table() *ncrypt {
 				return nil, nteSilentContext // a silently opened handle cannot prompt
 			}
 			if !bytes.Equal(k.props[propGestureRequired], dword(1)) {
-				return nil, errors.New("fake: sign without PinCacheIsGestureRequired=1")
+				return nil, errors.New("fake: decrypt without PinCacheIsGestureRequired=1")
 			}
 			if len(k.props[propHWND]) == 0 {
-				return nil, errors.New("fake: sign without an owner window")
+				return nil, errors.New("fake: decrypt without an owner window")
 			}
-			return fakeSig(k.seed, digest), nil
+			if u := k.props[propKeyUsage]; len(u) != 4 || binary.LittleEndian.Uint32(u)&ncryptAllowDecrypt == 0 {
+				return nil, ntePerm
+			}
+			if len(ct) != rsaModLen {
+				return nil, nteInvalidParameter
+			}
+			pt, err := fakeDecrypt(ct, pad)
+			if err != nil {
+				return nil, nteBadData
+			}
+			if f.decWrong {
+				pt[0] ^= 1
+			}
+			return pt, nil
 		},
 		deleteKey: func(key handle) error {
 			f.call("deleteKey")
@@ -221,17 +291,19 @@ func (f *fakeNCrypt) table() *ncrypt {
 	}
 }
 
-// fakeSig is a deterministic 256-byte "signature" (key seed, digest).
-func fakeSig(seed, digest []byte) []byte {
-	m := hmac.New(sha512.New, seed)
-	var out []byte
-	for i := byte(0); len(out) < rsaSigLen; i++ {
-		m.Reset()
-		m.Write([]byte{i})
-		m.Write(digest)
-		out = m.Sum(out)
+// domOf is the key domain of a v2 handle.
+func domOf(t *testing.T, h []byte) string {
+	t.Helper()
+	hd, err := parseHandle(h, VaultKeyPrefix)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return out[:rsaSigLen]
+	return hd.dom
+}
+
+// mkHandle builds a v2 handle (version, padding, domain, ciphertext).
+func mkHandle(pad padding, dom string, ct []byte) []byte {
+	return append(append([]byte{handleVersion, byte(pad)}, dom...), ct...)
 }
 
 func vid(b byte) []byte { return bytes.Repeat([]byte{b}, vaultIDLen) }
@@ -243,7 +315,8 @@ func TestSecretDeterministic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(string(h), "coffer-vault-abababababababababababababababab-") || len(h) != 62 {
+	if len(h) != 2+62+rsaModLen || h[0] != 2 || h[1] != byte(padOAEPSHA256) ||
+		!strings.HasPrefix(string(h[2:]), "coffer-vault-abababababababababababababababab-") {
 		t.Fatalf("handle %q", h)
 	}
 	p := hw.Prompt{Item: "vault", Requester: "coffer", Reason: "unlock"}
@@ -258,14 +331,26 @@ func TestSecretDeterministic(t *testing.T) {
 	if len(s1) != 32 || !bytes.Equal(s1, s2) {
 		t.Fatalf("secrets differ or wrong length: %x %x", s1, s2)
 	}
-	// The exact derivation of the brief.
-	f.mu.Lock()
-	k := f.keys[keyName(testSID, string(h))]
-	f.mu.Unlock()
-	d := sha256.Sum256(append([]byte("coffer device challenge v1"), vid(0xab)...))
-	want, _ := hkdf.Key(sha256.New, fakeSig(k.seed, d[:]), vid(0xab), "coffer hello secret v1", 32)
+	// The exact derivation of the brief: the handle carries an RSA-OAEP
+	// (SHA-256) ciphertext of a random 32-byte value; the secret is
+	// HKDF-SHA256(plaintext, vaultID, "coffer hello secret v2").
+	pt, err := rsa.DecryptOAEP(sha256.New(), nil, fakeRSA(), h[2+62:], nil)
+	if err != nil || len(pt) != 32 {
+		t.Fatalf("handle ciphertext: %d bytes, %v", len(pt), err)
+	}
+	want, _ := hkdf.Key(sha256.New, pt, vid(0xab), "coffer hello secret v2", 32)
 	if !bytes.Equal(s1, want) {
 		t.Fatalf("secret = %x, want %x", s1, want)
+	}
+	// Enroll itself never decrypts (no gesture beyond the creation).
+	if len(f.pads) != 2 || f.pads[0] != padOAEPSHA256 {
+		t.Fatalf("decrypt calls %v", f.pads)
+	}
+	// A PKCS#1 v1.5 handle (the documented fallback padding) works too.
+	ct15, _ := rsa.EncryptPKCS1v15(rand.Reader, &fakeRSA().PublicKey, pt)
+	s3, err := b.Secret(mkHandle(padPKCS1v15, string(h[2:2+62]), ct15), p)
+	if err != nil || !bytes.Equal(s3, s1) {
+		t.Fatalf("PKCS#1 v1.5 handle: %x, %v", s3, err)
 	}
 	// A second enrollment of the same vault (passwd) is a different key.
 	h2, err := b.Enroll(vid(0xab))
@@ -289,7 +374,7 @@ func TestDeleteRefusesForeignKeyName(t *testing.T) {
 	}
 	// A handle without the coffer-vault- prefix never reaches NCrypt.
 	n := f.ncalls()
-	foreign := []byte("someone-else-" + strings.Repeat("0", 32) + "-" + strings.Repeat("0", 16))
+	foreign := mkHandle(padOAEPSHA256, "someone-else-"+strings.Repeat("0", 32)+"-"+strings.Repeat("0", 16), make([]byte, rsaModLen))
 	if err := b.Delete(foreign); err == nil {
 		t.Fatal("deleted a foreign key name")
 	}
@@ -305,7 +390,7 @@ func TestDeleteRefusesForeignKeyName(t *testing.T) {
 	} {
 		f.reported = rep
 		if err := b.Delete(h); err == nil {
-			t.Fatalf("deleted a key reporting Name %q", rep(&fakeKey{name: keyName(testSID, string(h))}))
+			t.Fatalf("deleted a key reporting Name %q", rep(&fakeKey{name: keyName(testSID, domOf(t, h))}))
 		}
 		if f.has("deleteKey") {
 			t.Fatal("NCryptDeleteKey called for a mismatched key")
@@ -330,23 +415,23 @@ func TestDeleteRefusesForeignKeyName(t *testing.T) {
 }
 
 func TestCancelIsDenied(t *testing.T) {
-	for _, st := range []secStatus{nteUserCancelled, hrCancelled, scardCancelledByUser, tpm20Attributes} {
+	for _, st := range []secStatus{nteUserCancelled, hrCancelled, scardCancelledByUser} {
 		f := newFake()
 		b := newHello(f.table(), VaultKeyPrefix)
 		h, err := b.Enroll(vid(3))
 		if err != nil {
 			t.Fatal(err)
 		}
-		f.signErr = st
+		f.decErr = st
 		if _, err := b.Secret(h, hw.Prompt{Item: "v", Reason: "unlock"}); !errors.Is(err, hw.ErrDenied) {
 			t.Fatalf("Secret with %v: %v, want ErrDenied", st, err)
 		}
 		pr := newPresence(f.table(), presenceKeyName)
-		f.signErr = nil
+		f.decErr = nil
 		if err := pr.Confirm(context.Background(), hw.Prompt{Item: "x", Reason: "get"}); err != nil {
 			t.Fatal(err)
 		}
-		f.signErr = st
+		f.decErr = st
 		if err := pr.Confirm(context.Background(), hw.Prompt{Item: "x", Reason: "get"}); !errors.Is(err, hw.ErrDenied) {
 			t.Fatalf("Confirm with %v: %v, want ErrDenied", st, err)
 		}
@@ -361,7 +446,7 @@ func TestCancelIsDenied(t *testing.T) {
 	f = newFake()
 	b := newHello(f.table(), VaultKeyPrefix)
 	h, _ := b.Enroll(vid(5))
-	f.signErr = tpm20Lockout
+	f.decErr = tpm20Lockout
 	var le *hw.LockoutError
 	if _, err := b.Secret(h, hw.Prompt{}); !errors.As(err, &le) {
 		t.Fatalf("lockout: %v", err)
@@ -378,12 +463,12 @@ func TestCancelIsDenied(t *testing.T) {
 func TestMissingHelloKey(t *testing.T) {
 	f := newFake()
 	b := newHello(f.table(), VaultKeyPrefix)
-	h := []byte(VaultKeyPrefix + strings.Repeat("ab", 16) + "-" + strings.Repeat("cd", 8))
+	h := mkHandle(padOAEPSHA256, VaultKeyPrefix+strings.Repeat("ab", 16)+"-"+strings.Repeat("cd", 8), make([]byte, rsaModLen))
 	if _, err := b.Secret(h, hw.Prompt{}); !errors.Is(err, hw.ErrHardwareGone) {
 		t.Fatalf("Secret of a missing key: %v, want ErrHardwareGone", err)
 	}
-	if f.has("sign") {
-		t.Fatal("signed with a missing key")
+	if f.has("decrypt") {
+		t.Fatal("decrypted with a missing key")
 	}
 	for _, st := range []secStatus{nteNotFound, nteNoKey} {
 		f.openErr = st
@@ -408,7 +493,7 @@ func TestMissingHelloKey(t *testing.T) {
 	}
 	// Any other failure of a presence check is still ErrUnavailable.
 	f = newFake()
-	f.signErr = secStatus(0x80090020)
+	f.decErr = secStatus(0x80090020)
 	if err := newPresence(f.table(), presenceKeyName).Confirm(context.Background(), hw.Prompt{}); !errors.Is(err, hw.ErrUnavailable) {
 		t.Fatalf("presence NTE_FAIL: %v, want ErrUnavailable", err)
 	}
@@ -451,7 +536,7 @@ func TestPresenceHonoursContext(t *testing.T) {
 	}
 	block := make(chan struct{})
 	f.mu.Lock()
-	f.signBlock = block
+	f.decBlock = block
 	f.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
@@ -465,7 +550,7 @@ func TestPresenceHonoursContext(t *testing.T) {
 		t.Fatalf("queued Confirm: %v, want deadline exceeded", err)
 	}
 	f.mu.Lock()
-	f.signBlock = nil
+	f.decBlock = nil
 	f.mu.Unlock()
 	close(block)
 	deadline := time.Now().Add(5 * time.Second)
@@ -523,22 +608,37 @@ func TestPromptTextSanitisedAndTruncated(t *testing.T) {
 }
 
 func TestHandleBounds(t *testing.T) {
-	good := VaultKeyPrefix + strings.Repeat("0a", 16) + "-" + strings.Repeat("1b", 8)
+	dom := VaultKeyPrefix + strings.Repeat("0a", 16) + "-" + strings.Repeat("1b", 8)
+	ct := bytes.Repeat([]byte{0x5c}, rsaModLen)
+	good := string(mkHandle(padOAEPSHA256, dom, ct))
+	v := func(ver, pad byte, d string, c []byte) string {
+		return string(append(append([]byte{ver, pad}, d...), c...))
+	}
 	bad := []string{
 		"",
-		VaultKeyPrefix,
+		"\x02",
+		"\x02\x01",
 		good[:len(good)-1],
 		good + "0",
-		strings.ToUpper(good),
-		VaultKeyPrefix + strings.Repeat("0A", 16) + "-" + strings.Repeat("1b", 8),
-		VaultKeyPrefix + strings.Repeat("0a", 16) + "_" + strings.Repeat("1b", 8),
-		VaultKeyPrefix + strings.Repeat("0a", 16) + "-" + strings.Repeat("1b", 7) + "/x",
-		VaultKeyPrefix + strings.Repeat("0a", 15) + "/." + "-" + strings.Repeat("1b", 8),
-		VaultKeyPrefix + strings.Repeat("0a", 16) + "-" + strings.Repeat("1b", 7) + "\x00b",
-		"coffer-vaulx-" + strings.Repeat("0a", 16) + "-" + strings.Repeat("1b", 8),
-		"coffer-presence" + strings.Repeat("0", 47),
+		v(1, 1, dom, ct),
+		v(3, 1, dom, ct),
+		v(0, 1, dom, ct),
+		v(2, 0, dom, ct),
+		v(2, 3, dom, ct),
+		v(2, 1, strings.ToUpper(dom), ct),
+		v(2, 1, VaultKeyPrefix+strings.Repeat("0A", 16)+"-"+strings.Repeat("1b", 8), ct),
+		v(2, 1, VaultKeyPrefix+strings.Repeat("0a", 16)+"_"+strings.Repeat("1b", 8), ct),
+		v(2, 1, VaultKeyPrefix+strings.Repeat("0a", 16)+"-"+strings.Repeat("1b", 7)+"/x", ct),
+		v(2, 1, VaultKeyPrefix+strings.Repeat("0a", 15)+"/."+"-"+strings.Repeat("1b", 8), ct),
+		v(2, 1, VaultKeyPrefix+strings.Repeat("0a", 16)+"-"+strings.Repeat("1b", 7)+"\x00b", ct),
+		v(2, 1, "coffer-vaulx-"+strings.Repeat("0a", 16)+"-"+strings.Repeat("1b", 8), ct),
+		v(2, 1, "coffer-presence"+strings.Repeat("0", 47), ct),
+		v(2, 1, dom, ct[:255]),
+		v(2, 1, dom, append(bytes.Clone(ct), 0)),
 		strings.Repeat("a", hw.MaxHandleLen+1),
-		VaultKeyPrefix + strings.Repeat("0a", 16) + "-" + strings.Repeat("1b", 8) + strings.Repeat("0", 10000),
+		good + strings.Repeat("0", 10000),
+		// A version-1 (sign-based) handle: the bare key domain.
+		dom,
 	}
 	for _, h := range bad {
 		f := newFake()
@@ -553,15 +653,106 @@ func TestHandleBounds(t *testing.T) {
 			t.Errorf("handle %q reached NCrypt: %v", h, f.calls)
 		}
 	}
-	id, dom, err := parseHandle([]byte(good), VaultKeyPrefix)
-	if err != nil || !bytes.Equal(id, bytes.Repeat([]byte{0x0a}, 16)) || dom != good {
-		t.Fatalf("good handle: %x %q %v", id, dom, err)
+	// The old sign-based handle gets a clear message.
+	if _, err := parseHandle([]byte(dom), VaultKeyPrefix); err == nil || !strings.Contains(err.Error(), "signature-based") {
+		t.Fatalf("v1 handle: %v", err)
+	}
+	hd, err := parseHandle([]byte(good), VaultKeyPrefix)
+	if err != nil || !bytes.Equal(hd.vaultID, bytes.Repeat([]byte{0x0a}, 16)) || hd.dom != dom ||
+		hd.pad != padOAEPSHA256 || !bytes.Equal(hd.ct, ct) {
+		t.Fatalf("good handle: %+v %v", hd, err)
 	}
 	// Enroll refuses a vault id of the wrong length.
 	for _, n := range []int{0, 15, 17, 64} {
 		if _, err := newHello(newFake().table(), VaultKeyPrefix).Enroll(make([]byte, n)); err == nil {
 			t.Errorf("Enroll accepted a %d-byte vault id", n)
 		}
+	}
+}
+
+func TestParseRSAPublicBlob(t *testing.T) {
+	pub := &fakeRSA().PublicKey
+	good := rsaPublicBlob(pub)
+	got, err := parseRSAPublicBlob(good)
+	if err != nil || !got.Equal(pub) {
+		t.Fatalf("good blob: %v", err)
+	}
+	mut := func(f func(b []byte) []byte) []byte { return f(bytes.Clone(good)) }
+	put := func(i int, v uint32) func([]byte) []byte {
+		return func(b []byte) []byte { binary.LittleEndian.PutUint32(b[4*i:], v); return b }
+	}
+	for name, b := range map[string][]byte{
+		"empty":      nil,
+		"short":      good[:20],
+		"truncated":  good[:len(good)-1],
+		"trailing":   append(bytes.Clone(good), 0),
+		"magic":      mut(put(0, 0x32415352)), // RSA2: a private blob
+		"bits":       mut(put(1, 1024)),
+		"cbExp 0":    mut(put(2, 0)),
+		"cbExp 9":    mut(put(2, 9)),
+		"cbMod":      mut(put(3, 255)),
+		"primes":     mut(put(4, 128)),
+		"even exp":   mut(func(b []byte) []byte { b[24+2] = 2; return b }),
+		"short mod":  mut(func(b []byte) []byte { b[len(b)-rsaModLen] = 0x7f; return b }),
+		"huge cbExp": mut(put(2, 0xffffffff)),
+	} {
+		if _, err := parseRSAPublicBlob(b); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+// TestKeyUsageChecked: a key whose usage does not allow decryption (the
+// old signing-only keys) or allows import is refused before any prompt.
+func TestKeyUsageChecked(t *testing.T) {
+	for _, u := range []uint32{ncryptAllowSigning, ncryptAllowDecrypt | ncryptAllowKeyImport} {
+		f := newFake()
+		b := newHello(f.table(), VaultKeyPrefix)
+		h, err := b.Enroll(vid(9))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.mu.Lock()
+		f.keys[keyName(testSID, domOf(t, h))].props[propKeyUsage] = dword(u)
+		f.mu.Unlock()
+		if _, err := b.Secret(h, hw.Prompt{}); err == nil || !strings.Contains(err.Error(), "usage") {
+			t.Fatalf("usage 0x%x: %v", u, err)
+		}
+		if f.has("decrypt") {
+			t.Fatalf("usage 0x%x: decrypted", u)
+		}
+	}
+	// The key is created with decrypt|sign (KeePassWinHello's usage).
+	f := newFake()
+	h, _ := newHello(f.table(), VaultKeyPrefix).Enroll(vid(10))
+	if u := f.keys[keyName(testSID, domOf(t, h))].props[propKeyUsage]; !bytes.Equal(u, dword(3)) {
+		t.Fatalf("created usage %x", u)
+	}
+}
+
+func TestEnrollDeletesKeyWhenExportFails(t *testing.T) {
+	f := newFake()
+	f.exportErr = nteNotSupported
+	if _, err := newHello(f.table(), VaultKeyPrefix).Enroll(vid(11)); !errors.Is(err, hw.ErrUnavailable) {
+		t.Fatalf("Enroll: %v, want ErrUnavailable", err)
+	}
+	if !f.has("deleteKey") || len(f.keys) != 0 {
+		t.Fatalf("key left behind: %d keys", len(f.keys))
+	}
+}
+
+func TestPresenceWrongPlaintextRefused(t *testing.T) {
+	f := newFake()
+	pr := newPresence(f.table(), presenceKeyName)
+	if err := pr.Confirm(context.Background(), hw.Prompt{}); err != nil {
+		t.Fatal(err)
+	}
+	f.decWrong = true
+	if err := pr.Confirm(context.Background(), hw.Prompt{}); !errors.Is(err, hw.ErrUnavailable) || errors.Is(err, hw.ErrDenied) {
+		t.Fatalf("wrong plaintext: %v, want ErrUnavailable", err)
+	}
+	if f.pads[0] != usePadding {
+		t.Fatalf("presence padding %v", f.pads[0])
 	}
 }
 
@@ -613,15 +804,24 @@ func TestStatusMapping(t *testing.T) {
 	if err := mapStatus("x", nteExists, hw.ErrHardwareGone); errors.Is(err, hw.ErrHardwareGone) || errors.Is(err, hw.ErrDenied) {
 		t.Fatalf("NTE_EXISTS: %v", err)
 	}
-	if !strings.Contains(mapStatus("x", tpm20Attributes, hw.ErrHardwareGone).Error(), "0x80280082") {
-		t.Fatal("0x80280082 code lost from the message")
+	// TPM_20_E_ATTRIBUTES is a key/TPM fault seen at once on real hardware,
+	// not an unanswered prompt: never ErrDenied, code kept.
+	err := mapStatus("x", tpm20Attributes, hw.ErrHardwareGone)
+	if errors.Is(err, hw.ErrDenied) || errors.Is(err, hw.ErrHardwareGone) || !strings.Contains(err.Error(), "0x80280082") {
+		t.Fatalf("0x80280082: %v", err)
 	}
-	_ = binary.LittleEndian
+	f := newFake()
+	b := newHello(f.table(), VaultKeyPrefix)
+	h, _ := b.Enroll(vid(12))
+	f.decErr = tpm20Attributes
+	if _, err := b.Secret(h, hw.Prompt{}); err == nil || errors.Is(err, hw.ErrDenied) {
+		t.Fatalf("Secret with 0x80280082: %v", err)
+	}
 }
 
-// TestSigningHandlesNotSilent: every handle that signs is opened with
+// TestDecryptingHandlesNotSilent: every handle that decrypts is opened with
 // flags 0; a silent open is only for delete.
-func TestSigningHandlesNotSilent(t *testing.T) {
+func TestDecryptingHandlesNotSilent(t *testing.T) {
 	f := newFake()
 	tb := f.table()
 	var opens []bool
@@ -643,17 +843,17 @@ func TestSigningHandlesNotSilent(t *testing.T) {
 	}
 	for i, s := range opens {
 		if s {
-			t.Fatalf("open %d before a signature used NCRYPT_SILENT_FLAG", i)
+			t.Fatalf("open %d before a decryption used NCRYPT_SILENT_FLAG", i)
 		}
 	}
 	if err := b.Delete(h); err != nil || !opens[len(opens)-1] {
 		t.Fatalf("delete: %v, silent open %v", err, opens[len(opens)-1])
 	}
-	// NTE_SILENT_CONTEXT on a sign is reported as a coffer bug, not "no Hello".
-	f.signErr = nteSilentContext
+	// NTE_SILENT_CONTEXT on a decrypt is reported as a coffer bug, not "no Hello".
+	f.decErr = nteSilentContext
 	h2, _ := b.Enroll(vid(8))
 	_, err = b.Secret(h2, hw.Prompt{})
 	if !errors.Is(err, hw.ErrUnavailable) || !strings.Contains(err.Error(), "silent context") || !strings.Contains(err.Error(), "0x80090022") {
-		t.Fatalf("silent-context sign: %v", err)
+		t.Fatalf("silent-context decrypt: %v", err)
 	}
 }

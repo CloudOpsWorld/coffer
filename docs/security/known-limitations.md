@@ -110,9 +110,14 @@ guessing but does not stop it.
 §17). The device slot then needs both the hardware and the passphrase, so a
 copy of `vault.coffer` alone can no longer be attacked offline. How the
 hardware takes part differs (see §6 for what reaches memory):
-- `windows-hello` and `macos-se`: a non-exportable key signs (Windows) or
-  computes an ECDH value (macOS) inside the device, behind a Windows Hello
-  or Touch ID / passcode gesture.
+- `windows-hello` and `macos-se`: a non-exportable key decrypts the
+  vault's device secret (Windows) or computes an ECDH value (macOS) inside
+  the device, behind a Windows Hello or Touch ID / passcode gesture. On
+  Windows the 32-byte secret is random, encrypted at enrollment to the
+  Windows Hello key's RSA public key (RSA-OAEP with SHA-256) and stored in
+  the vault header; signing with Windows Hello keys failed on the
+  reference PC (`TPM_20_E_ATTRIBUTES`), so coffer decrypts, as
+  KeePassWinHello does.
 - `tpm2-linux`: 32 random bytes sealed in a TPM data object whose
   authorization is derived from the passphrase. A wrong passphrase is
   refused by the TPM and counts toward its dictionary-attack (DA) lockout.
@@ -165,7 +170,7 @@ pending request key can open the vault.
 pending request seed (`pending-enroll`) in the data directory. In Plan 1
 the key that seals it sat next to it, protected only by file permissions.
 Since Plan 2 (Task 11), on a machine with a hardware backend the seed key
-comes from a temporary hardware key (Windows Hello signature, or a TPM
+comes from a temporary hardware key (Windows Hello decryption, or a TPM
 sealed object), so a copy of the data directory is not enough; the
 temporary key is deleted on completion, replacement or expiry. With the
 passphrase-only fallback the Plan 1 behaviour remains. Delete the transfer
@@ -282,9 +287,15 @@ hand.
 
 **Plan 2.** What reaches process memory depends on the backend:
 - `windows-hello`, `macos-se`: the private key is non-exportable and never
-  leaves Windows Hello or the Secure Enclave. Its output (a signature or an
-  ECDH value), and the `hw_secret` derived from it, pass through the
-  agent's memory while a slot is opened.
+  leaves Windows Hello or the Secure Enclave. Its output (the decrypted
+  32-byte device secret or an ECDH value), and the `hw_secret` derived from
+  it, pass through the agent's memory while a slot is opened. On Windows
+  the device secret is also generated in coffer's memory once, at
+  enrollment, before it is encrypted to the key's public key and wiped:
+  unlike a signature-based design, the secret exists outside Windows Hello
+  at that moment, and anyone who captured it then could open the device
+  slot later without a Windows Hello gesture (the passphrase is still
+  needed).
 - `tpm2-linux`: the device secret itself, 32 bytes, is **unsealed into the
   agent's memory** at every unlock (protected on the way by TPM parameter
   encryption, then wiped after use under the rules above). The TPM protects

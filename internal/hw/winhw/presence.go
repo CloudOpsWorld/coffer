@@ -5,16 +5,19 @@ package winhw
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 
 	"coffer/internal/hw"
+	"coffer/internal/secmem"
 )
 
 // HelloPresence confirms user presence with a Windows Hello gesture: it
-// signs a random challenge with the per-user presence key "coffer-presence"
-// (created on first use), with gesture caching disabled and the prompt
-// text as the Use Context.
+// encrypts a fresh random 32-byte challenge to the per-user presence key
+// "coffer-presence-v2" (created on first use) in Go and has Windows Hello
+// decrypt it, with gesture caching disabled and the prompt text as the Use
+// Context. The check passes only if the decryption equals the challenge.
 type HelloPresence struct {
 	t   *ncrypt
 	dom string
@@ -65,7 +68,7 @@ func (p *HelloPresence) Confirm(ctx context.Context, pr hw.Prompt) error {
 }
 
 func (p *HelloPresence) confirm(text string) error {
-	err := p.sign(text)
+	err := p.decryptChallenge(text)
 	var le *hw.LockoutError
 	if err == nil || errors.As(err, &le) || errors.Is(err, hw.ErrDenied) || errors.Is(err, hw.ErrUnavailable) {
 		return err // a lockout passes through as itself (not "unavailable")
@@ -73,7 +76,7 @@ func (p *HelloPresence) confirm(text string) error {
 	return fmt.Errorf("%w: %w", hw.ErrUnavailable, err)
 }
 
-func (p *HelloPresence) sign(text string) error {
+func (p *HelloPresence) decryptChallenge(text string) error {
 	t := p.t
 	sid, err := t.userSID()
 	if err != nil {
@@ -92,21 +95,30 @@ func (p *HelloPresence) sign(text string) error {
 	if err := verifyKey(t, key, sid, p.dom, true); err != nil {
 		return fmt.Errorf("%w: presence key: %v", hw.ErrUnavailable, err)
 	}
-	d := make([]byte, 32)
-	if _, err := rand.Read(d); err != nil {
+	pub, err := publicKey(t, key)
+	if err != nil {
 		return err
 	}
-	var sig []byte
+	c := make([]byte, secretLen)
+	if _, err := rand.Read(c); err != nil {
+		return err
+	}
+	ct, err := encryptTo(pub, c, usePadding)
+	if err != nil {
+		return err
+	}
+	var pt []byte
 	err = withPrompt(t, key, text, true, func() error {
 		var err error
-		sig, err = t.signPKCS1(key, d)
+		pt, err = t.decrypt(key, ct, usePadding)
 		return err
 	})
+	defer secmem.Wipe(pt)
 	if err != nil {
-		return mapStatus("sign with the presence key", err, hw.ErrUnavailable)
+		return mapStatus("decrypt with the presence key", err, hw.ErrUnavailable)
 	}
-	if len(sig) != rsaSigLen {
-		return fmt.Errorf("%w: presence key gave a %d-byte signature", hw.ErrUnavailable, len(sig))
+	if subtle.ConstantTimeCompare(pt, c) != 1 {
+		return fmt.Errorf("%w: the presence key decrypted the challenge to a different value", hw.ErrUnavailable)
 	}
 	return nil
 }
@@ -115,18 +127,18 @@ func (p *HelloPresence) sign(text string) error {
 // Hello prompt) if it does not exist yet.
 func openOrCreatePresence(t *ncrypt, prov handle, sid, dom, text string) (handle, error) {
 	name := keyName(sid, dom)
-	key, err := t.openKey(prov, name, false) // will sign
+	key, err := t.openKey(prov, name, false) // will decrypt
 	if err == nil {
 		return key, nil
 	}
 	if !isMissing(err) {
 		return 0, mapStatus("open the presence key", err, hw.ErrUnavailable)
 	}
-	if err := createKey(t, dom, text); err != nil && !errors.Is(err, nteExists) {
+	if _, err := createKey(t, dom, text); err != nil && !errors.Is(err, nteExists) {
 		return 0, err
 	}
 	// Created now, or by a concurrent coffer process (NTE_EXISTS).
-	key, err = t.openKey(prov, name, false) // will sign
+	key, err = t.openKey(prov, name, false) // will decrypt
 	if err != nil {
 		return 0, mapStatus("open the presence key", err, hw.ErrUnavailable)
 	}
