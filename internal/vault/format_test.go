@@ -131,7 +131,7 @@ func TestHeaderValidation(t *testing.T) {
 		"memory over 1 GiB": kdf("memory", 1024*1024+1),
 		"time over 8":       kdf("time", 9),
 		"threads over 16":   kdf("threads", 17),
-		"short salt":       kdf("salt", "AAAA"),
+		"short salt":        kdf("salt", "AAAA"),
 		"unknown field": func(m map[string]any) []byte {
 			m["evil"] = true
 			return remarshal(m)

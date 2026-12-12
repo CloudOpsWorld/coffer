@@ -855,6 +855,6 @@ gave the VDK, and with it every later vault file and backup.
 **Residual risk.** Rotation cannot reach files that already exist.
 Backups made before this rotation still open with the old recovery key
 only, and expose the secrets as they were at that time, so destroy them or
-guard them like the old key; the new key cannot restore them, and nothing
-saved from now on can be read with the old key.
+guard them like the old key, and make a new backup now; the new key cannot
+restore them, and nothing saved from now on can be read with the old key.
 
