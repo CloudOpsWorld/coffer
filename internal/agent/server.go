@@ -154,7 +154,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	if sshL != nil {
 		s.sshEndpoint = sshL.Addr().String()
 	}
-	s.gate = policy.New(s.Presence, time.Now)
+	s.gate = policy.New(s.Presence, wallNow)
 	s.conns = map[net.Conn]bool{}
 	s.idle = time.AfterFunc(time.Hour, s.idleCheck)
 	s.idle.Stop()
@@ -331,7 +331,12 @@ func (s *Server) eventsLost() {
 
 // ---- state helpers (callers hold s.mu) ----
 
-func (s *Server) touchLocked() { s.lastUse = time.Now() }
+// wallNow is the wall clock without its monotonic reading: Go's monotonic
+// clock (and its timers) stop during suspend on Linux and macOS, so idle
+// and grace expiry compare wall-clock times (B-14).
+func wallNow() time.Time { return time.Now().Round(0) }
+
+func (s *Server) touchLocked() { s.lastUse = wallNow() }
 
 func (s *Server) idleCheck() {
 	s.mu.Lock()
@@ -339,11 +344,20 @@ func (s *Server) idleCheck() {
 	if s.v == nil {
 		return
 	}
-	if left := s.IdleTimeout - time.Since(s.lastUse); left > 0 {
+	if left := s.IdleTimeout - wallNow().Sub(s.lastUse); left > 0 {
 		s.idle.Reset(left)
 		return
 	}
 	s.lockLocked("idle", nil)
+}
+
+// expireIdleLocked locks the vault if its idle timeout has passed by the
+// wall clock; s.mu held. Called at the start of every request that uses
+// the vault, as the idle timer may fire late after a suspend.
+func (s *Server) expireIdleLocked() {
+	if s.v != nil && wallNow().Sub(s.lastUse) >= s.IdleTimeout {
+		s.lockLocked("idle", nil)
+	}
 }
 
 func event(kind string, r *policy.Requester) audit.Event {
@@ -563,6 +577,7 @@ func actionFor(kind string, it vault.Item) string {
 func (s *Server) use(ctx context.Context, nameOrID string, r policy.Requester, kind string, spec useSpec, check SecretCheck) (vault.Item, []byte, error) {
 	keyFP := spec.keyFP
 	s.mu.Lock()
+	s.expireIdleLocked()
 	if s.v == nil {
 		e := event(audit.KindDenied, &r)
 		e.Item, e.Decision, e.Method, e.Key = nameOrID, "locked", kind, keyFP

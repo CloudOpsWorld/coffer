@@ -625,3 +625,24 @@ func TestLargeResponses(t *testing.T) {
 		t.Fatalf("audit-show answer %d bytes, over %d", len(resp.Data), maxLine)
 	}
 }
+
+// B-14: the idle re-lock compares wall-clock times and is re-checked on
+// every request, so a timer delayed by a suspend (Linux, macOS monotonic
+// clocks stop) cannot keep the vault open past its idle timeout.
+func TestIdleExpiryCheckedOnRequest(t *testing.T) {
+	e := newEnv(t, soft.NewPresence(true), time.Hour)
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	e.srv.mu.Lock()
+	e.srv.lastUse = time.Now().Round(0).Add(-time.Hour - time.Second) // as after a long sleep
+	e.srv.mu.Unlock()
+	if _, err := c.Get("github"); !errors.Is(err, ErrLocked) {
+		t.Fatalf("get past the idle timeout: %v, want ErrLocked", err)
+	}
+	ev, _ := lastOfKind(e.events(t), audit.KindLock)
+	if ev.Method != "idle" {
+		t.Fatalf("lock entry %+v", ev)
+	}
+}

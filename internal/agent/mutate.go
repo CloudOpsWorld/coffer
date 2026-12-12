@@ -295,6 +295,7 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 		defer s.pinMu.Unlock()
 	}
 	s.mu.Lock()
+	s.expireIdleLocked()
 	if s.v == nil {
 		s.deniedLocked(r, q)
 		s.mu.Unlock()

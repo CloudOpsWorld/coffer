@@ -224,6 +224,7 @@ func (o *oneShot) Write(p []byte) (int, error) { return o.w.Write(p) }
 func (s *Server) SSHKeys(_ policy.Requester) ([]vault.Item, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.expireIdleLocked()
 	if s.v == nil {
 		return nil, fmt.Errorf("%w (%w)", ErrLocked, sshagent.ErrLocked)
 	}

@@ -272,6 +272,7 @@ type vaultOp func(v *vault.Vault, r *policy.Requester, q *Request) Response
 func (s *Server) withVault(r policy.Requester, q *Request, op vaultOp) Response {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.expireIdleLocked()
 	if s.v == nil {
 		s.deniedLocked(r, q)
 		return fail(ErrLocked)
