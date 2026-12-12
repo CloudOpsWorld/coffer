@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -183,5 +185,36 @@ func TestRunExitCodesAndHelp(t *testing.T) {
 		if !strings.Contains(h.out.String(), want) {
 			t.Errorf("help lacks %q:\n%s", want, h.out.String())
 		}
+	}
+}
+
+// C-11: NAME=item:field is split at the last ':', but item names may hold
+// ':'. An item named like the whole reference is used as such; if both
+// readings exist, run refuses instead of guessing.
+func TestRunEnvSpecColonInItemName(t *testing.T) {
+	h := newHarness(t)
+	h.initUnlocked()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("COFFER_CLI_TEST_HELPER", "1")
+	t.Setenv("TOKEN", "")
+	h.addToken("svc:prod", "tok-prod")
+	h.mustRun("run", "--env", "TOKEN=svc:prod", "--", exe)
+	sum := sha256.Sum256([]byte("tok-prod"))
+	if !strings.Contains(h.out.String(), hex.EncodeToString(sum[:])) {
+		t.Fatalf("item svc:prod not used: %q", h.out.String())
+	}
+	h.addToken("db", "tok-db", "--field", "prod=metadata")
+	h.addToken("db:prod", "tok-dbprod")
+	if code := h.run("run", "--env", "TOKEN=db:prod", "--", exe); code != ExitRunFailed || !strings.Contains(h.errb.String(), "ambiguous") {
+		t.Fatalf("ambiguous reference: exit %d, stderr %q", code, h.errb.String())
+	}
+	h.addToken("cfg", "tok-cfg", "--field", "user=alice")
+	h.mustRun("run", "--env", "TOKEN=cfg:user", "--", exe)
+	sum = sha256.Sum256([]byte("alice"))
+	if !strings.Contains(h.out.String(), hex.EncodeToString(sum[:])) {
+		t.Fatalf("field cfg:user not used: %q", h.out.String())
 	}
 }

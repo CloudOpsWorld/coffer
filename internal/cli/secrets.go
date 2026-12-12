@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"coffer/internal/agent"
 	"coffer/internal/secmem"
 )
 
@@ -151,19 +152,49 @@ func cmdCopy(e *Env, args []string) error {
 	return nil
 }
 
-// envSpec is one `--env NAME=item[:field]`.
-type envSpec struct{ name, item, field string }
+// envSpec is one `--env NAME=item[:field]`: ref is everything after '=';
+// item and field its split at the last ':' (field "" if none).
+type envSpec struct{ name, ref, item, field string }
 
 func parseEnvSpec(s string) (envSpec, error) {
 	name, ref, ok := strings.Cut(s, "=")
 	if !ok || name == "" || ref == "" {
 		return envSpec{}, usagef("--env wants NAME=item[:field], got %q", s)
 	}
-	sp := envSpec{name: name, item: ref}
+	sp := envSpec{name: name, ref: ref, item: ref}
 	if i := strings.LastIndexByte(ref, ':'); i > 0 && i < len(ref)-1 {
 		sp.item, sp.field = ref[:i], ref[i+1:]
 	}
 	return sp, nil
+}
+
+// resolveEnvSpec decides between the two readings of a reference with a
+// ':' (audit C-11): item names may contain ':', so "a:b" is the item "a:b"
+// or field b of item a. The one that exists is used; if both do, it
+// refuses rather than guess.
+func resolveEnvSpec(c *agent.Client, sp envSpec) (envSpec, error) {
+	_, wErr := c.Show(sp.ref)
+	if wErr != nil && !errors.Is(wErr, agent.ErrNotFound) {
+		return sp, wErr
+	}
+	m, sErr := c.Show(sp.item)
+	if sErr != nil && !errors.Is(sErr, agent.ErrNotFound) {
+		return sp, sErr
+	}
+	_, hasField := m.Fields[sp.field]
+	split := sErr == nil && hasField
+	switch {
+	case wErr == nil && split:
+		return sp, fmt.Errorf("%q is ambiguous: there is an item named %q and a field %q of item %q; rename one",
+			clean(sp.ref), clean(sp.ref), clean(sp.field), clean(sp.item))
+	case wErr == nil:
+		return envSpec{name: sp.name, ref: sp.ref, item: sp.ref}, nil
+	case split:
+		return sp, nil
+	case sErr == nil:
+		return sp, fmt.Errorf("item %q has no field %q", clean(sp.item), clean(sp.field))
+	}
+	return sp, sErr
 }
 
 // cmdRun runs a command with secrets in its environment only. The values
@@ -182,7 +213,7 @@ func cmdRun(e *Env, args []string) error {
 func runCommand(e *Env, args []string) error {
 	fs := flags(e, "run")
 	var envs multi
-	fs.Var(&envs, "env", "`NAME=item[:field]`: set NAME to the item's secret (or metadata field); repeatable")
+	fs.Var(&envs, "env", "`NAME=item[:field]`: set NAME to the item's secret (or metadata field; an item whose name contains the ':' is used as such, and if both exist run refuses); repeatable")
 	if err := fs.Parse(args); err != nil { // stops at the command: its flags are its own
 		if errors.Is(err, flag.ErrHelp) {
 			return err
@@ -215,17 +246,19 @@ func runCommand(e *Env, args []string) error {
 	for _, sp := range specs {
 		var val []byte
 		if sp.field != "" {
+			sp, err = resolveEnvSpec(c, sp)
+			if err != nil {
+				c.Close()
+				return err
+			}
+		}
+		if sp.field != "" {
 			m, err := c.Show(sp.item)
 			if err != nil {
 				c.Close()
 				return err
 			}
-			v, ok := m.Fields[sp.field]
-			if !ok {
-				c.Close()
-				return fmt.Errorf("item %q has no field %q", clean(sp.item), clean(sp.field))
-			}
-			val = []byte(v)
+			val = []byte(m.Fields[sp.field])
 		} else if val, err = c.Get(sp.item); err != nil {
 			c.Close()
 			return err
