@@ -83,6 +83,11 @@ type Server struct {
 
 	// unlockMu serialises unlock attempts (held across vault.Open).
 	unlockMu sync.Mutex
+	// pinMu serialises device-pin requests (held for the whole request).
+	pinMu sync.Mutex
+	// afterPINVerify (tests) runs between device-pin's passphrase check
+	// and its enrollment.
+	afterPINVerify func()
 	// mu serialises all vault and audit-log mutations. It is not held across
 	// presence prompts, unlock's vault.Open, or passwd's PreparePassphrase
 	// (backend secret + KDF); those re-check epoch afterwards.

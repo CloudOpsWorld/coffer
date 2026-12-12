@@ -20,6 +20,11 @@ func (t *TPM) NVDefineCounter(idx Handle, ownerAuth []byte) error {
 	return t.nvDefineSpace(CounterPublic(idx), ownerAuth)
 }
 
+// NVDefine defines pub (coffer's counter template, possibly with an owner
+// tag in AuthPolicy) with an empty index authValue, authorized by the
+// owner hierarchy's auth value.
+func (t *TPM) NVDefine(pub NVPublic, ownerAuth []byte) error { return t.nvDefineSpace(pub, ownerAuth) }
+
 // nvDefineSpace defines an arbitrary NV public area with an empty index
 // authValue (tests use it to plant foreign indices).
 func (t *TPM) nvDefineSpace(pub NVPublic, ownerAuth []byte) error {

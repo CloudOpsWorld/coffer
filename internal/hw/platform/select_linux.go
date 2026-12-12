@@ -178,12 +178,15 @@ const nvFamily = "tpm-nv"
 
 func nvKind(idx tpm2.Handle) string { return fmt.Sprintf("%s:0x%08x", nvFamily, uint32(idx)) }
 
-// nvCounter is the NV counter family of user uid, opened per operation
-// (controller ruling: one index per user in 0x01AC0000-0x01AC0FFF,
-// superseding R19's single index). Unbound (idx 0) it is the family: not
-// in use (ErrHardwareGone) until Provision picks the first free index from
-// the user's start slot (tpmhw.ProvisionNVCounter). Bound, it uses exactly
-// the index a vault header names: Read and Increment never define it (a
+// nvCounter is user uid's NV counter, opened per operation (controller
+// rulings: each user owns exactly one index in 0x01AC0000-0x01AC0FFF,
+// tagged with tpmhw.OwnerTag(uid); superseding R19's single index).
+// Unbound (idx 0) it stands for "this user's index", found by searching
+// from the user's start slot: in use once it exists (so a vault still on
+// the soft counter is refused as a downgrade), ErrHardwareGone while it
+// does not. Provision finds it or, only if there is none, defines it.
+// Bound, it uses exactly the index a vault header names, checked against
+// the template with uid's owner tag; Read and Increment never define it (a
 // vanished index is hw.ErrHardwareGone).
 type nvCounter struct {
 	open tpmhw.Opener
@@ -212,15 +215,23 @@ func (n nvCounter) Bind(kind string) (hw.Counter, bool) {
 }
 
 func (n nvCounter) with(f func(hw.Counter) (uint64, error)) (uint64, error) {
-	if n.idx == 0 {
-		return 0, fmt.Errorf("%w: no TPM NV counter is set up for this vault yet", hw.ErrHardwareGone)
-	}
 	tp, release, err := n.open()
 	if err != nil {
 		return 0, fmt.Errorf("tpm: %w", err)
 	}
 	defer release()
-	return f(linuxhw.OpenNVCounter(tp, n.idx))
+	idx := n.idx
+	if idx == 0 {
+		found, mine, err := tpmhw.FindNVCounter(tp, n.uid)
+		if err != nil {
+			return 0, err
+		}
+		if !mine {
+			return 0, fmt.Errorf("%w: no TPM NV counter is set up for this user yet", hw.ErrHardwareGone)
+		}
+		idx = found
+	}
+	return f(tpmhw.NewOwnedNVCounter(tp, idx, n.uid))
 }
 
 func (n nvCounter) Read() (uint64, error) {
@@ -233,17 +244,15 @@ func (n nvCounter) Increment() (uint64, error) {
 
 func (nvCounter) Strength() hw.Strength { return hw.StrengthHardware }
 
-// InUse: a missing index (or the unbound family) is ErrHardwareGone, never
-// "not in use": the vault then refuses a tpm-nv file and offers a soft
-// file only an explicit rebase.
+// InUse: the index exists and has been written; a missing index (or, for
+// the user's index, none yet) is ErrHardwareGone, never "not in use".
 func (n nvCounter) InUse() (bool, error) {
 	v, err := n.Read()
 	return err == nil && v > 0, err
 }
 
-// Provision defines a new index for this user (first free from the user's
-// start slot; occupied ones are skipped) and returns the counter bound to
-// it.
+// Provision returns the counter bound to the user's index, defining it at
+// the first free slot only if the user has none (tpmhw.ProvisionNVCounter).
 func (n nvCounter) Provision() (hw.Counter, error) {
 	tp, release, err := n.open()
 	if err != nil {

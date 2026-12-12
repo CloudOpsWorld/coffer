@@ -269,6 +269,10 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 	if !validArgs(q) {
 		return fail(ErrBadRequest)
 	}
+	if q.Op == "device-pin" {
+		s.pinMu.Lock() // one PIN enrollment at a time
+		defer s.pinMu.Unlock()
+	}
 	s.mu.Lock()
 	if s.v == nil {
 		s.deniedLocked(r, q)
@@ -301,12 +305,13 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 			pcErr = v.VerifyPassphrase(q.Secret)
 		}
 	case perr == nil && q.Op == "device-pin":
-		// s.mu not held: passphrase check, then the TPM enrollment.
-		pass, pin, _ := decodePIN(q.Secret)
-		if pcErr = v.VerifyPassphrase(pass); pcErr == nil {
-			if err := s.EnrollPIN(pin); err != nil {
-				pcErr = fmt.Errorf("enroll the presence PIN: %w", err)
-			}
+		// s.mu not held: the passphrase check (KDF, backend). The PIN is
+		// only enrolled below, under s.mu, after the vault state is
+		// re-checked.
+		pass, _, _ := decodePIN(q.Secret)
+		pcErr = v.VerifyPassphrase(pass)
+		if s.afterPINVerify != nil {
+			s.afterPINVerify()
 		}
 	}
 	defer pc.Discard() // after s.mu is released; a no-op once applied
@@ -368,15 +373,31 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 	case "device-upgrade":
 		return s.opDeviceUpgrade(s.v, &r, ch, dc)
 	case "device-pin":
-		// The PIN is enrolled (outside the vault): the entry records it.
-		e := event(audit.KindDevicePIN, &r)
-		e.Item = ch.item
-		if err := s.appendKeyed(e); err != nil {
-			return okData(map[string]string{"audit_error": err.Error()})
-		}
-		return Response{OK: true}
+		return s.opDevicePIN(&r, q, ch)
 	}
 	return s.keyOp(s.v, &r, q, pc)
+}
+
+// opDevicePIN enrolls the presence PIN (outside the vault; s.mu held, the
+// vault state re-checked) and records device-pin whenever the PIN object
+// may have been replaced: also when the enrollment reports an error after
+// writing it, or the audit append fails.
+func (s *Server) opDevicePIN(r *policy.Requester, q *Request, ch change) Response {
+	_, pin, _ := decodePIN(q.Secret)
+	enrollErr := s.EnrollPIN(pin)
+	e := event(audit.KindDevicePIN, r)
+	e.Item = ch.item
+	if enrollErr != nil {
+		e.Decision = "error" // the PIN may or may not have been replaced
+	}
+	auditErr := s.appendKeyed(e)
+	switch {
+	case enrollErr != nil:
+		return fail(fmt.Errorf("enroll the presence PIN: %w", enrollErr))
+	case auditErr != nil:
+		return okData(map[string]string{"audit_error": auditErr.Error()})
+	}
+	return Response{OK: true}
 }
 
 func (s *Server) opPut(v *vault.Vault, r *policy.Requester, q *Request, ch change) Response {
@@ -543,6 +564,9 @@ func (s *Server) opDeviceUpgrade(v *vault.Vault, r *policy.Requester, ch change,
 	e.Item, e.Method = ch.item, "from "+from+" to "+v.Protection()
 	if rb := v.CounterRebased(); rb != "" {
 		e.Method += "; rollback counter " + rb
+		if err := v.RetireError(); err != nil {
+			e.Method += "; WARNING: the soft counter was not retired yet (retried at every save): " + err.Error()
+		}
 	}
 	return s.doneAfterSave(e)
 }

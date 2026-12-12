@@ -121,14 +121,22 @@ func (m *machineCounter) ReadLegacy(vaultID []byte) (uint64, error) {
 	return 0, nil
 }
 
-// InUse: the inner counter's own answer (TPM NV: the index exists), else
-// whether it was ever written.
+// InUse: the inner counter's own answer (TPM NV: the user's index
+// exists). The DPAPI and Keychain counters are set up by Provision's first
+// increment before any vault file names them, so for them a counter at 0
+// (store missing or deleted) is not set up: ErrHardwareGone.
 func (m *machineCounter) InUse() (bool, error) {
 	if p, ok := m.Counter.(hw.ProvisionedCounter); ok {
 		return p.InUse()
 	}
 	v, err := m.Counter.Read()
-	return v > 0, err
+	if err != nil {
+		return false, err
+	}
+	if v == 0 {
+		return false, fmt.Errorf("%w: the %s counter is not set up on this machine", hw.ErrHardwareGone, m.kind)
+	}
+	return true, nil
 }
 
 func (m *machineCounter) Provision() (hw.Counter, error) {
@@ -138,6 +146,19 @@ func (m *machineCounter) Provision() (hw.Counter, error) {
 			return nil, err
 		}
 		return &machineCounter{Counter: c, kind: m.kind, prev: m.prev}, nil
+	}
+	// DPAPI / Keychain: create the store durably (first increment) before
+	// any vault file names the counter (ruling T11 I2), so that a crash
+	// between a vault write and its increment is a catch-up (h == c+1),
+	// never "counter gone".
+	v, err := m.Counter.Read()
+	if err != nil {
+		return nil, err
+	}
+	if v == 0 {
+		if _, err := m.Counter.Increment(); err != nil {
+			return nil, fmt.Errorf("set up the %s counter: %w", m.kind, err)
+		}
 	}
 	return m, nil
 }

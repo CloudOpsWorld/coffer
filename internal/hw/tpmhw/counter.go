@@ -21,7 +21,7 @@ var ErrCounterGone = errors.New("tpmhw: coffer's TPM NV counter is missing (the 
 // commands bound to a verified public area.
 type nvTPM interface {
 	NVReadPublic(idx tpm2.Handle) (tpm2.NVPublic, error)
-	NVDefineCounter(idx tpm2.Handle, ownerAuth []byte) error
+	NVDefine(pub tpm2.NVPublic, ownerAuth []byte) error
 	boundNV() (nvBound, func(), error)
 }
 
@@ -69,7 +69,9 @@ func (b sessionNV) Read(pub tpm2.NVPublic) (uint64, error) {
 
 // NVCounter is the machine rollback counter (hw.Counter) on a TPM NV
 // counter index (TPM_NT_COUNTER, 8 bytes, AUTHREAD|AUTHWRITE with an empty
-// index authValue, NO_DA, no policy: tpm2.CounterPublic). Linux only in
+// index authValue, NO_DA: tpm2.CounterPublic; coffer's per-user indices
+// carry the user's OwnerTag in AuthPolicy, as an owner tag only, never
+// used for authorization: see nvindex.go). Linux only in
 // practice: Windows TBS blocks NV_DefineSpace for standard users (ruling
 // R18), and no real-hardware test exercises it.
 //
@@ -101,6 +103,7 @@ type NVCounter struct {
 	mu        sync.Mutex
 	tp        nvTPM
 	idx       tpm2.Handle
+	owner     []byte // the template's AuthPolicy: OwnerTag(uid), or nil
 	provision bool
 	seen      bool
 
@@ -117,6 +120,23 @@ func NewNVCounter(tp *tpm2.TPM, idx tpm2.Handle, provision bool) *NVCounter {
 
 func newNVCounter(tp nvTPM, idx tpm2.Handle, provision bool) *NVCounter {
 	return &NVCounter{tp: tp, idx: idx, provision: provision}
+}
+
+// NewOwnedNVCounter returns uid's counter at idx (see OwnerTag): the
+// index must match coffer's template with uid's owner tag (anything else
+// is tpm2.ErrForeignIndex), and it is never defined here (a missing index
+// is ErrCounterGone). Bound commands take the Fixed(tp) lock.
+func NewOwnedNVCounter(tp *tpm2.TPM, idx tpm2.Handle, uid string) *NVCounter {
+	return &NVCounter{tp: realNV{TPM: tp, open: Fixed(tp)}, idx: idx, owner: OwnerTag(uid)}
+}
+
+// template is coffer's counter template at c.idx with c's owner tag.
+func (c *NVCounter) template() tpm2.NVPublic { return ownedTemplate(c.idx, c.owner) }
+
+func ownedTemplate(idx tpm2.Handle, owner []byte) tpm2.NVPublic {
+	p := tpm2.CounterPublic(idx)
+	p.AuthPolicy = owner
+	return p
 }
 
 func (c *NVCounter) Strength() hw.Strength { return hw.StrengthHardware }
@@ -138,7 +158,7 @@ func (c *NVCounter) check() (tpm2.NVPublic, error) {
 		if !c.provision || c.seen {
 			return pub, gone(c.idx, err)
 		}
-		if err := c.tp.NVDefineCounter(c.idx, nil); err != nil {
+		if err := c.tp.NVDefine(c.template(), nil); err != nil {
 			return pub, fmt.Errorf("tpmhw: define NV counter 0x%08X: %w", uint32(c.idx), err)
 		}
 		pub, err = c.tp.NVReadPublic(c.idx)
@@ -149,7 +169,7 @@ func (c *NVCounter) check() (tpm2.NVPublic, error) {
 		}
 		return pub, fmt.Errorf("tpmhw: read NV counter public area: %w", err)
 	}
-	if !pub.MatchesTemplate(tpm2.CounterPublic(c.idx)) {
+	if !pub.MatchesTemplate(c.template()) {
 		return pub, fmt.Errorf("%w (index 0x%08X: nameAlg 0x%04X, attributes 0x%08X, %d-byte policy, size %d)",
 			tpm2.ErrForeignIndex, uint32(c.idx), pub.NameAlg, pub.Attributes, len(pub.AuthPolicy), pub.DataSize)
 	}

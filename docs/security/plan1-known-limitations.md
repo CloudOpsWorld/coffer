@@ -101,25 +101,40 @@ remedy.
 **Plan 2 (Task 11) status.** The machine counter is the DPAPI file
 (Windows, software strength), the Keychain (macOS) or a TPM NV counter
 (Linux), and the vault header records which one (`counter_kind`,
-authenticated). On Linux each user gets their own NV index: provisioning
-takes the first free index from 0x01AC0000 + (SHA-256(uid) mod 0x1000)
-upward, wrapping within 0x01AC0000-0x01AC0FFF, and skips (never touches)
-an index that is already defined; the header names the index and only it
-is used afterwards (this supersedes R19's single machine-wide index). A
+authenticated). On Linux each user owns exactly one NV counter index in
+0x01AC0000-0x01AC0FFF, recognised as theirs by its public area: coffer's
+counter template with authPolicy = SHA-256("coffer nv owner v1" || uid).
+The policy is only an owner tag (reads and increments stay AUTHREAD /
+AUTHWRITE with the empty authValue, bound to the checked index name,
+which covers the tag). coffer searches from 0x01AC0000 + (SHA-256(uid)
+mod 0x1000) upward, wrapping, until it meets the user's index or a free
+slot; every other index (another user's, anything foreign) is skipped and
+never touched. A new vault, a restore, an adopted transfer and
+`coffer device upgrade` reuse the user's index (the header takes the
+counter's value + 1, then the counter steps); only if there is none is
+one defined at the free slot found. The header names the index, and only
+it is used afterwards (this supersedes R19's single machine-wide index).
+Once the user's index exists, a vault file still guarded by the soft
+counter is an older copy and is refused as a rollback (restore advice). A
 counter that a vault's header names but that is missing or reset is
 reported (`hw.ErrHardwareGone`, restore with the recovery key) and never
-re-created. Indices are not reclaimed: a user who creates vaults again
-(new `COFFER_HOME`, re-init) takes a new index each time; 4096 fit.
+re-created. The DPAPI and Keychain counters are created (first increment)
+before the first vault write that names them, so a missing store is
+always "gone", while a crash between a vault write and its increment is
+caught up on the next open. After a move off the soft counter the soft
+counter is stepped once more (retired); a failed step is retried by every
+save and shown in the `device-upgrade` audit entry.
 
-**Residual (accepted).** A vault still guarded by the soft counter opens
-under it when the user's hardware counter is missing, because coffer
-cannot tell "never upgraded" from "deleted". The NV index is defined with
-empty owner authorization, so a process running as the user with TPM
-access (group `tss`) can undefine it, put back a soft-era copy of the
-vault and roll back the soft counter file: that copy then opens (as a
-soft-guarded vault, never by re-creating the hardware counter). Closing
-this needs an index the user cannot delete (policy-delete or platform
-hierarchy); it is not planned.
+**Residual (accepted).** The NV index is defined under the owner
+hierarchy with empty owner authorization, so a process running as the
+user with TPM access (group `tss`) can undefine it (or the TPM can be
+cleared). With the user's index gone, coffer cannot tell "deleted" from
+"never set up": a soft-era copy of the vault, put back together with a
+rolled-back soft counter file, then opens under the soft counter (never by
+re-creating the hardware counter). The same holds for the DPAPI and
+Keychain stores, which the user can delete. Closing this needs an index
+the user cannot delete (policy-delete or the platform hierarchy); it is
+not planned.
 
 ## 5. Counter advance on every audit event (decision for Plan 2)
 

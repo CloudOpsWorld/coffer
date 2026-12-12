@@ -42,20 +42,22 @@ func TestLinuxChainNeedsTerminal(t *testing.T) {
 	}
 }
 
-// The NV counter family binds only to an index of coffer's block named
-// exactly as nvKind writes it; unbound, it is not set up (ErrHardwareGone)
-// without touching the TPM.
+// The NV counter binds only to an index of coffer's block named exactly
+// as nvKind writes it (without opening the TPM); an unreachable TPM is an
+// error for InUse, never "not in use".
 func TestNVCounterBind(t *testing.T) {
+	opens := 0
 	n := nvCounter{open: func() (*tpm2.TPM, func(), error) {
-		t.Fatal("the TPM was opened")
-		return nil, nil, nil
+		opens++
+		return nil, nil, errors.New("no TPM (test)")
 	}, uid: "1000"}
 	if n.CounterKind() != "tpm-nv" {
 		t.Fatalf("family kind %q", n.CounterKind())
 	}
-	if _, err := n.InUse(); !errors.Is(err, hw.ErrHardwareGone) {
-		t.Fatalf("unbound InUse: %v", err)
+	if used, err := n.InUse(); used || err == nil || errors.Is(err, hw.ErrHardwareGone) {
+		t.Fatalf("InUse with the TPM unreachable: %v %v", used, err)
 	}
+	opens = 0
 	c, ok := n.Bind("tpm-nv:0x01ac0123")
 	if !ok || hw.CounterKind(c) != "tpm-nv:0x01ac0123" || c.(nvCounter).idx != 0x01AC0123 {
 		t.Fatalf("bind: %v %v", c, ok)
@@ -65,5 +67,8 @@ func TestNVCounterBind(t *testing.T) {
 		if _, ok := n.Bind(k); ok {
 			t.Errorf("Bind(%q) accepted", k)
 		}
+	}
+	if opens != 0 {
+		t.Fatal("Bind opened the TPM")
 	}
 }

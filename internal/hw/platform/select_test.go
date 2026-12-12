@@ -127,18 +127,26 @@ func TestSelectUsesHardware(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, "counter2.json")); err != nil {
 		t.Fatalf("predecessor is not dir's soft counter: %v", err)
 	}
-	// Not in use until written; no setup needed.
-	if used, err := hw.CounterInUse(sel.Counter); used || err != nil {
-		t.Fatalf("InUse = %v, %v", used, err)
+	// Not set up until provisioned (ruling T11 I2: the store is created,
+	// by a first increment, before any vault file names the counter).
+	if used, err := hw.CounterInUse(sel.Counter); used || !errors.Is(err, hw.ErrHardwareGone) {
+		t.Fatalf("InUse before setup = %v, %v", used, err)
 	}
-	if _, err := hw.PrepareCounter(sel.Counter); err != nil {
+	pc, err := hw.PrepareCounter(sel.Counter)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := sel.Counter.Increment(); err != nil {
+	if v, _ := pc.Read(); v != 1 {
+		t.Fatalf("set up at %d, want 1", v)
+	}
+	if used, err := hw.CounterInUse(pc); !used || err != nil {
+		t.Fatalf("InUse after setup = %v, %v", used, err)
+	}
+	if _, err := hw.PrepareCounter(pc); err != nil {
 		t.Fatal(err)
 	}
-	if used, _ := hw.CounterInUse(sel.Counter); !used {
-		t.Fatal("InUse = false after a write")
+	if v, _ := pc.Read(); v != 1 {
+		t.Fatalf("a second setup stepped the counter: %d", v)
 	}
 	// Plan 1 counters are read through the soft counter (ruling T10).
 	id := []byte("0123456789abcdef")

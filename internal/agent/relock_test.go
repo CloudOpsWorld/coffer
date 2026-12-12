@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -306,5 +307,103 @@ func TestDeviceUpgrade(t *testing.T) {
 	}
 	if _, err := vault.Open(vp, pass, fake, hc); err != nil {
 		t.Fatalf("reopen after the upgrade: %v", err)
+	}
+}
+
+// device-pin enrolls only after re-checking, under s.mu, that the vault
+// verified against is still unlocked: a lock between the passphrase check
+// and the enrollment changes no PIN, and the client is told "locked".
+// Every enrollment (also a failing one) is audited.
+func TestDevicePINRelockBeforeEnroll(t *testing.T) {
+	var mu sync.Mutex
+	var enrolled [][]byte
+	var failEnroll bool
+	e := newEnv(t, &switchPresence{}, 0, func(s *Server) {
+		s.EnrollPIN = func(pin []byte) error {
+			mu.Lock()
+			defer mu.Unlock()
+			enrolled = append(enrolled, append([]byte(nil), pin...))
+			if failEnroll {
+				return errors.New("test: the PIN file could not be synced")
+			}
+			return nil
+		}
+	})
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	e.srv.afterPINVerify = func() {
+		e.srv.mu.Lock()
+		e.srv.lockLocked("test", nil)
+		e.srv.mu.Unlock()
+	}
+	if err := c.DevicePIN(pass, []byte("123456")); !errors.Is(err, ErrLocked) {
+		t.Fatalf("locked between verify and enroll: %v, want ErrLocked", err)
+	}
+	mu.Lock()
+	n := len(enrolled)
+	mu.Unlock()
+	if n != 0 {
+		t.Fatal("the PIN was enrolled although the vault was locked")
+	}
+
+	e.srv.afterPINVerify = nil
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DevicePIN(pass, []byte("654321")); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	failEnroll = true
+	mu.Unlock()
+	if err := c.DevicePIN(pass, []byte("111111")); err == nil || !strings.Contains(err.Error(), "could not be synced") {
+		t.Fatalf("failing enrollment: %v", err)
+	}
+	if len(enrolled) != 2 || string(enrolled[0]) != "654321" {
+		t.Fatalf("enrollments %q", enrolled)
+	}
+	var pins []audit.Event
+	for _, ev := range e.events(t) {
+		if ev.Kind == audit.KindDevicePIN {
+			pins = append(pins, ev)
+		}
+	}
+	if len(pins) != 2 || pins[0].Decision == "error" || pins[1].Decision != "error" {
+		t.Fatalf("device-pin audit entries: %+v", pins)
+	}
+}
+
+// Concurrent device-pin requests are serialised: enrollments never overlap.
+func TestDevicePINSerialised(t *testing.T) {
+	var active, overlap atomic.Int32
+	e := newEnv(t, &switchPresence{}, 0, func(s *Server) {
+		s.EnrollPIN = func([]byte) error {
+			if active.Add(1) > 1 {
+				overlap.Store(1)
+			}
+			time.Sleep(20 * time.Millisecond)
+			active.Add(-1)
+			return nil
+		}
+	})
+	if _, err := e.client(t).Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		c := e.client(t)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := c.DevicePIN(pass, []byte("123456")); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if overlap.Load() != 0 {
+		t.Fatal("device-pin enrollments overlapped")
 	}
 }

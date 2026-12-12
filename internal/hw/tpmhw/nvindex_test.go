@@ -12,7 +12,7 @@ import (
 type multiNV struct {
 	idx     map[tpm2.Handle]*fakeNV
 	maxEver uint64
-	defined []tpm2.Handle
+	defines int
 }
 
 func newMultiNV() *multiNV { return &multiNV{idx: map[tpm2.Handle]*fakeNV{}, maxEver: 100} }
@@ -24,14 +24,14 @@ func (m *multiNV) NVReadPublic(idx tpm2.Handle) (tpm2.NVPublic, error) {
 	return tpm2.NVPublic{}, rcHandle1
 }
 
-func (m *multiNV) NVDefineCounter(idx tpm2.Handle, auth []byte) error {
-	if _, ok := m.idx[idx]; ok {
+func (m *multiNV) NVDefine(p tpm2.NVPublic, auth []byte) error {
+	if _, ok := m.idx[p.Index]; ok {
 		return &tpm2.RCError{Code: 0x14C}
 	}
 	f := &fakeNV{maxEver: m.maxEver}
-	m.idx[idx] = f
-	m.defined = append(m.defined, idx)
-	return f.NVDefineCounter(idx, auth)
+	m.idx[p.Index] = f
+	m.defines++
+	return f.NVDefine(p, auth)
 }
 
 func (m *multiNV) boundNV() (nvBound, func(), error) { return multiBound{m}, func() {}, nil }
@@ -62,8 +62,12 @@ func (b multiBound) Read(pub tpm2.NVPublic) (uint64, error) {
 	return f.Read(pub)
 }
 
-// Two users get different indices (their start slots differ), each in
-// coffer's block, defined with coffer's template and written.
+func owned(m *multiNV, idx tpm2.Handle, uid string) *NVCounter {
+	return &NVCounter{tp: m, idx: idx, owner: OwnerTag(uid)}
+}
+
+// Each user owns one index, at their start slot when it is free, tagged
+// with their owner tag; the users' counters are independent.
 func TestProvisionNVPerUser(t *testing.T) {
 	m := newMultiNV()
 	a, err := provisionNV(m, "1000")
@@ -74,37 +78,65 @@ func TestProvisionNVPerUser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a == b || !InNVRange(a) || !InNVRange(b) {
+	if a == b || a != NVIndexStart("1000") || b != NVIndexStart("1001") || !InNVRange(a) {
 		t.Fatalf("indices 0x%08X 0x%08X", uint32(a), uint32(b))
 	}
-	if a != NVIndexStart("1000") || b != NVIndexStart("1001") {
-		t.Fatalf("not at the users' start slots: 0x%08X 0x%08X", uint32(a), uint32(b))
+	if got := m.idx[a].pub.AuthPolicy; string(got) != string(OwnerTag("1000")) {
+		t.Fatal("index a does not carry user 1000's owner tag")
 	}
-	for _, idx := range []tpm2.Handle{a, b} {
-		v, err := newNVCounter(m, idx, false).Read()
-		if err != nil || v == 0 {
-			t.Fatalf("index 0x%08X: %d %v", uint32(idx), v, err)
-		}
+	ca, cb := owned(m, a, "1000"), owned(m, b, "1001")
+	vb, err := cb.Read()
+	if err != nil || vb == 0 {
+		t.Fatalf("b: %d %v", vb, err)
 	}
-	// Each user's counter steps alone.
-	ca, cb := newNVCounter(m, a, false), newNVCounter(m, b, false)
-	vb, _ := cb.Read()
 	if _, err := ca.Increment(); err != nil {
 		t.Fatal(err)
 	}
 	if v, _ := cb.Read(); v != vb {
 		t.Fatal("user a's increment moved user b's counter")
 	}
+	// Another user's tag does not open an index.
+	if _, err := owned(m, a, "1001").Read(); !errors.Is(err, tpm2.ErrForeignIndex) {
+		t.Fatalf("user 1001 on 1000's index: %v", err)
+	}
 }
 
-// An occupied slot (anyone's index, coffer's template or not) is skipped
-// and not touched; the search wraps within the block.
-func TestProvisionNVSkipsOccupied(t *testing.T) {
+// Provisioning again (create twice, restore, a restart) finds and reuses
+// the user's index: no new index is defined.
+func TestProvisionNVReusesMine(t *testing.T) {
+	m := newMultiNV()
+	a, err := provisionNV(m, "1000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		got, err := provisionNV(m, "1000")
+		if err != nil || got != a {
+			t.Fatalf("again: 0x%08X %v, want 0x%08X", uint32(got), err, uint32(a))
+		}
+	}
+	if m.defines != 1 {
+		t.Fatalf("%d indices defined, want 1", m.defines)
+	}
+	// "After a restart": a fresh search finds it.
+	idx, mine, err := findNV(m, "1000")
+	if err != nil || !mine || idx != a {
+		t.Fatalf("find: 0x%08X %v %v", uint32(idx), mine, err)
+	}
+	if _, mine, _ := findNV(m, "2000"); mine {
+		t.Fatal("another user found an index as theirs")
+	}
+}
+
+// Another user's index (or a foreign one) at my start slot is skipped and
+// not touched; my index is then found past it; the search wraps.
+func TestProvisionNVSkipsOthers(t *testing.T) {
 	m := newMultiNV()
 	start := NVIndexStart("1000")
-	foreign := &fakeNV{}
-	foreign.pub = &tpm2.NVPublic{Index: start, NameAlg: 0x000B, Attributes: 0x1234}
-	m.idx[start] = foreign
+	other := &fakeNV{}
+	op := ownedTemplate(start, OwnerTag("someone-else"))
+	other.pub = &op
+	m.idx[start] = other
 	got, err := provisionNV(m, "1000")
 	if err != nil {
 		t.Fatal(err)
@@ -116,12 +148,15 @@ func TestProvisionNVSkipsOccupied(t *testing.T) {
 	if got != want {
 		t.Fatalf("got 0x%08X, want the next slot 0x%08X", uint32(got), uint32(want))
 	}
-	if len(foreign.calls) != 1 || foreign.calls[0] != "ReadPublic" {
-		t.Fatalf("the occupied index was touched: %q", foreign.calls)
+	if idx, mine, err := findNV(m, "1000"); err != nil || !mine || idx != got {
+		t.Fatalf("find past the other index: 0x%08X %v %v", uint32(idx), mine, err)
+	}
+	for _, c := range other.calls {
+		if c != "ReadPublic" {
+			t.Fatalf("the other user's index was touched: %q", other.calls)
+		}
 	}
 
-	// Wrap: the last slot of the block occupied, the search continues at
-	// the first.
 	m2 := newMultiNV()
 	last := NVIndexFirst + NVIndexCount - 1
 	for idx := NVIndexStart("u"); idx <= last; idx++ {
@@ -132,8 +167,8 @@ func TestProvisionNVSkipsOccupied(t *testing.T) {
 	}
 }
 
-// A provisioned index that later vanishes is gone, never redefined, by the
-// non-provisioning counter the vault uses for the header's index.
+// The counter for a header's index never defines it: a vanished index is
+// gone.
 func TestNVIndexFromHeaderNotRedefined(t *testing.T) {
 	m := newMultiNV()
 	idx, err := provisionNV(m, "1000")
@@ -141,8 +176,7 @@ func TestNVIndexFromHeaderNotRedefined(t *testing.T) {
 		t.Fatal(err)
 	}
 	delete(m.idx, idx)
-	_, err = newNVCounter(m, idx, false).Read()
-	if !errors.Is(err, hw.ErrHardwareGone) {
+	if _, err := owned(m, idx, "1000").Read(); !errors.Is(err, hw.ErrHardwareGone) {
 		t.Fatalf("vanished index: %v", err)
 	}
 	if _, ok := m.idx[idx]; ok {

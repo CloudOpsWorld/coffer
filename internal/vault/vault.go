@@ -93,8 +93,12 @@ type Vault struct {
 	// the next Save writes it under ctr at ctr.Read()+1 (setting ctr up if
 	// needed). rebasedFrom names the earlier kind for the audit entry and
 	// stays set for the session.
-	upgradeCtr  hw.Counter
-	prevCtr     hw.Counter
+	upgradeCtr hw.Counter
+	prevCtr    hw.Counter
+	// retire: the earlier counter after a rebase, until its retiring
+	// Increment succeeds (retireErr: the last failure).
+	retire      hw.Counter
+	retireErr   error
 	needRebase  bool
 	rebasedFrom string
 
@@ -597,8 +601,11 @@ func resolveCounter(h *header, ctr hw.Counter) (use, upgrade hw.Counter, err err
 			used, err := hw.CounterInUse(ctr)
 			switch {
 			case errors.Is(err, hw.ErrHardwareGone):
-				// Not set up on this machine (or deleted: indistinguishable
-				// from here; see RebaseCounter).
+				// This user has no such counter on this machine yet (for
+				// the TPM: no index tagged as theirs). Once it exists the
+				// soft-guarded file is refused below; a deleted counter is
+				// indistinguishable from "never set up" (accepted residual,
+				// known-limitations §4).
 			case err != nil:
 				return nil, nil, fmt.Errorf("vault: read counter: %w", err)
 			case used:
@@ -810,22 +817,20 @@ func (v *Vault) Save() error {
 	v.setWritten(gen, hc)
 	v.unsaved = nil // the enrolled handle is now referenced on disk
 	v.dirty, v.structural, v.needMigrate = false, false, false
-	rebased := v.needRebase
-	if rebased {
+	if v.needRebase {
 		v.needRebase = false // the file is under v.ctr now
+		v.retire, v.prevCtr = v.prevCtr, nil
 	}
+	// Retire the earlier counter (one Increment): every file it guarded is
+	// then one step behind it, besides being refused while ctr is in use.
+	// Retried by every Save until it succeeds (RetireError reports it).
+	v.retireCounterLocked()
 	if structural {
 		// If this fails the file is one step ahead: the next open or Save
 		// catches the counter up.
 		if err := increment(v.ctr, hc); err != nil {
 			return err
 		}
-	}
-	if rebased {
-		// Retire the earlier counter: every file it guarded is now one
-		// step behind it (and refused anyway while ctr is in use).
-		_, _ = v.prevCtr.Increment()
-		v.prevCtr = nil
 	}
 	// Old device handles are only deleted once the file no longer needs them.
 	for _, p := range v.pending {
@@ -1533,6 +1538,31 @@ func (v *Vault) Migrated() bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.migrated
+}
+
+// retireCounterLocked retries the pending retirement of the earlier counter.
+// Caller holds v.mu.
+func (v *Vault) retireCounterLocked() {
+	if v.retire == nil {
+		return
+	}
+	if _, err := v.retire.Increment(); err != nil {
+		v.retireErr = err
+		return
+	}
+	v.retire, v.retireErr = nil, nil
+}
+
+// RetireError reports why the earlier (soft) counter could not be retired
+// after a counter rebase (nil if it was, or nothing is pending); every
+// Save retries it.
+func (v *Vault) RetireError() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.retire == nil {
+		return nil
+	}
+	return v.retireErr
 }
 
 // CounterUpgrade names the machine counter this vault can move to with

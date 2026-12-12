@@ -1,7 +1,6 @@
 package hw
 
 import (
-	"errors"
 	"fmt"
 )
 
@@ -103,15 +102,18 @@ type SuccessorCounter interface {
 	Previous() Counter
 }
 
-// ProvisionedCounter is implemented by counters that need a one-time setup
-// (a TPM NV index). InUse reports whether the counter has been written
-// (Read() > 0); a counter that is not set up (missing, or not yet chosen)
-// gives an error matching ErrHardwareGone, never (false, nil). Provision
-// sets one up and returns the counter to use from then on (for a
-// BindableCounter: bound to the instance it created): only for a new
-// vault, a restore or an explicit rebase, never on an open (a counter that
-// vanished is reported, never recreated: recreating it would reset the
-// rollback protection).
+// ProvisionedCounter is implemented by machine counters that need a setup
+// before any vault file names them (a TPM NV index; the DPAPI and Keychain
+// counters, whose store is created durably before the first vault write).
+// InUse reports whether the counter is set up; one that is not (missing,
+// deleted, or for a per-user family: this user has none yet) gives an
+// error matching ErrHardwareGone, never (false, nil). Provision returns the
+// counter to use, setting it up only if it is not (for a BindableCounter:
+// bound to this user's instance, found or created; an existing one is
+// reused): only for a new vault, a restore, an adopted transfer or an
+// explicit rebase, never on an open (a counter that vanished is reported,
+// never recreated there: recreating it would reset the rollback
+// protection).
 type ProvisionedCounter interface {
 	InUse() (bool, error)
 	Provision() (Counter, error)
@@ -149,19 +151,14 @@ func CounterInUse(c Counter) (bool, error) {
 	return v > 0, err
 }
 
-// PrepareCounter provisions c if it needs a setup that has not happened
-// yet (InUse reports ErrHardwareGone) and returns the counter to use (c,
-// or the instance Provision created). Callers use it only where creating
-// the counter is legitimate: a new vault, a restore, an adopted transfer,
-// an explicit rebase.
+// PrepareCounter returns the counter a vault being written here for the
+// first time uses: for a ProvisionedCounter, Provision's (set up if it is
+// not; an existing one, such as this user's TPM NV index, is reused).
+// Callers use it only where creating the counter is legitimate: a new
+// vault, a restore, an adopted transfer, an explicit rebase.
 func PrepareCounter(c Counter) (Counter, error) {
-	p, ok := c.(ProvisionedCounter)
-	if !ok {
-		return c, nil
-	}
-	_, err := p.InUse()
-	if errors.Is(err, ErrHardwareGone) {
+	if p, ok := c.(ProvisionedCounter); ok {
 		return p.Provision()
 	}
-	return c, err
+	return c, nil
 }

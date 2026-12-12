@@ -35,12 +35,11 @@ func (f *fakeNV) NVReadPublic(idx tpm2.Handle) (tpm2.NVPublic, error) {
 	return *f.pub, nil
 }
 
-func (f *fakeNV) NVDefineCounter(idx tpm2.Handle, ownerAuth []byte) error {
+func (f *fakeNV) NVDefine(p tpm2.NVPublic, ownerAuth []byte) error {
 	f.calls = append(f.calls, "Define")
 	if f.pub != nil {
 		return &tpm2.RCError{Code: 0x14C}
 	}
-	p := tpm2.CounterPublic(idx)
 	f.pub = &p
 	return nil
 }

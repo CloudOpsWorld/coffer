@@ -360,13 +360,21 @@ func TestDeviceChange(t *testing.T) {
 	}
 }
 
-// famCounter is a counter family like the per-user TPM NV counter: each
-// instance ("fam:N") is its own counter; Provision takes the next free one.
-type famCounter struct {
+// famState is one user's counter family on one machine, like the per-user
+// TPM NV index: at most one instance ("fam:N"), found or created by
+// Provision and then reused.
+type famState struct {
 	base       string
-	idx        int
-	prev       hw.Counter
-	provisions *int
+	mine       int // the user's instance (0: none yet)
+	provisions int
+}
+
+// famCounter is the family (idx 0: "this user's instance") or a bound
+// instance.
+type famCounter struct {
+	st   *famState
+	idx  int
+	prev hw.Counter
 }
 
 func (f famCounter) CounterKind() string {
@@ -377,15 +385,19 @@ func (f famCounter) CounterKind() string {
 }
 func (f famCounter) Previous() hw.Counter  { return f.prev }
 func (f famCounter) Strength() hw.Strength { return hw.StrengthHardware }
+func (f famCounter) dir(i int) string      { return filepath.Join(f.st.base, strconv.Itoa(i)) }
 func (f famCounter) inst() (hw.Counter, error) {
-	if f.idx == 0 {
-		return nil, hw.ErrHardwareGone
+	i := f.idx
+	if i == 0 {
+		i = f.st.mine
 	}
-	d := filepath.Join(f.base, strconv.Itoa(f.idx))
-	if _, err := os.Stat(d); err != nil {
+	if i == 0 {
+		return nil, fmt.Errorf("%w: no instance for this user yet", hw.ErrHardwareGone)
+	}
+	if _, err := os.Stat(f.dir(i)); err != nil {
 		return nil, fmt.Errorf("%w: %v", hw.ErrHardwareGone, err)
 	}
-	return soft.NewCounter(d), nil
+	return soft.NewCounter(f.dir(i)), nil
 }
 func (f famCounter) Read() (uint64, error) {
 	c, err := f.inst()
@@ -406,15 +418,17 @@ func (f famCounter) InUse() (bool, error) {
 	return err == nil && v > 0, err
 }
 func (f famCounter) Provision() (hw.Counter, error) {
-	*f.provisions++
-	b := famCounter{base: f.base, idx: *f.provisions, prev: f.prev, provisions: f.provisions}
-	if err := os.MkdirAll(filepath.Join(f.base, strconv.Itoa(b.idx)), 0o700); err != nil {
-		return nil, err
+	if f.st.mine == 0 {
+		f.st.provisions++
+		f.st.mine = f.st.provisions
+		if err := os.MkdirAll(f.dir(f.st.mine), 0o700); err != nil {
+			return nil, err
+		}
+		if _, err := soft.NewCounter(f.dir(f.st.mine)).Increment(); err != nil { // written on setup
+			return nil, err
+		}
 	}
-	if _, err := soft.NewCounter(filepath.Join(f.base, strconv.Itoa(b.idx))).Increment(); err != nil { // written on setup
-		return nil, err
-	}
-	return b, nil
+	return famCounter{st: f.st, idx: f.st.mine, prev: f.prev}, nil
 }
 func (f famCounter) Bind(kind string) (hw.Counter, bool) {
 	s, ok := strings.CutPrefix(kind, "fam:")
@@ -422,56 +436,209 @@ func (f famCounter) Bind(kind string) (hw.Counter, bool) {
 	if !ok || err != nil || n <= 0 {
 		return nil, false
 	}
-	return famCounter{base: f.base, idx: n, prev: f.prev, provisions: f.provisions}, true
+	return famCounter{st: f.st, idx: n, prev: f.prev}, true
 }
 
-// Per-user counter instances: each new vault (another user) provisions its
-// own instance, recorded in the header; an open uses the header's instance
-// only, and a vanished instance is gone, not re-provisioned.
-func TestCounterFamilyUsesHeaderInstance(t *testing.T) {
-	base := t.TempDir()
-	n := 0
-	fam := func(prev hw.Counter) famCounter { return famCounter{base: base, prev: prev, provisions: &n} }
+// The user's one instance: created by the first new vault and reused by
+// the next (create twice: one instance); an open uses the header's
+// instance; a vanished instance is gone and not re-created.
+func TestCounterFamilyReusesInstance(t *testing.T) {
+	st := &famState{base: t.TempDir()}
 	ea, eb := newEnv(t, soft.NewNone()), newEnv(t, soft.NewNone())
-	va, rk, err := Create(ea.path, pass, ea.be, fam(ea.ctr))
+	fa := famCounter{st: st, prev: ea.ctr}
+	va, rk, err := Create(ea.path, pass, ea.be, fa)
 	if err != nil {
 		t.Fatal(err)
 	}
 	rk.Wipe()
 	va.Close()
-	vb, rk, err := Create(eb.path, pass, eb.be, fam(eb.ctr))
+	vb, rk, err := Create(eb.path, pass, eb.be, famCounter{st: st, prev: eb.ctr})
 	if err != nil {
 		t.Fatal(err)
 	}
 	rk.Wipe()
 	vb.Close()
-	if ka, kb := headerOf(t, ea.path).CounterKind, headerOf(t, eb.path).CounterKind; ka != "fam:1" || kb != "fam:2" {
-		t.Fatalf("instances %q %q, want fam:1 fam:2", ka, kb)
+	if ka, kb := headerOf(t, ea.path).CounterKind, headerOf(t, eb.path).CounterKind; ka != "fam:1" || kb != "fam:1" ||
+		st.provisions != 1 {
+		t.Fatalf("instances %q %q, %d provisions; want fam:1 twice, 1", ka, kb, st.provisions)
 	}
-	read := func(i int) uint64 {
-		v, _ := soft.NewCounter(filepath.Join(base, strconv.Itoa(i))).Read()
-		return v
-	}
-	b2 := read(2)
-	w, err := Open(ea.path, pass, ea.be, fam(ea.ctr))
+	// vb's create stepped the shared counter past va's header (R20: one
+	// counter per user): open b, whose header is current.
+	w, err := Open(eb.path, pass, eb.be, famCounter{st: st, prev: eb.ctr})
 	if err != nil {
-		t.Fatalf("open a: %v", err)
+		t.Fatalf("open b: %v", err)
 	}
 	putAll(t, w, sampleItems()[:1])
 	if err := w.Save(); err != nil {
 		t.Fatal(err)
 	}
 	w.Close()
-	if read(2) != b2 || headerOf(t, ea.path).Counter != read(1) {
-		t.Fatalf("vault a's save used another instance: 1=%d 2=%d (was %d)", read(1), read(2), b2)
-	}
-	if err := os.RemoveAll(filepath.Join(base, "1")); err != nil {
+	if err := os.RemoveAll(filepath.Join(st.base, "1")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Open(ea.path, pass, ea.be, fam(ea.ctr)); !errors.Is(err, hw.ErrHardwareGone) {
+	if _, err := Open(eb.path, pass, eb.be, famCounter{st: st, prev: eb.ctr}); !errors.Is(err, hw.ErrHardwareGone) {
 		t.Fatalf("vanished instance: %v", err)
 	}
-	if n != 2 {
-		t.Fatalf("an open provisioned: %d provisions", n)
+	if st.provisions != 1 {
+		t.Fatalf("an open re-created the instance: %d provisions", st.provisions)
+	}
+}
+
+// Once the user has an instance, a vault file still on the soft counter is
+// a downgrade (an older copy): refused, with the restore remedy. Without
+// one, it opens under the soft counter and the explicit upgrade creates
+// the instance.
+func TestCounterFamilySoftFile(t *testing.T) {
+	e := newEnv(t, soft.NewNone())
+	sv, _ := e.create(t)
+	sv.Close()
+
+	st := &famState{base: t.TempDir()}
+	w, err := Open(e.path, pass, e.be, famCounter{st: st, prev: e.ctr})
+	if err != nil {
+		t.Fatalf("soft file, no instance yet: %v", err)
+	}
+	if w.CounterUpgrade() == "" {
+		t.Fatal("no counter upgrade offered")
+	}
+	old, _ := os.ReadFile(e.path)
+	if err := w.RebaseCounter(); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Save(); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	if k := headerOf(t, e.path).CounterKind; k != "fam:1" || st.provisions != 1 {
+		t.Fatalf("upgrade: kind %q, %d provisions", k, st.provisions)
+	}
+
+	// The soft-era copy is back, and the soft counter rolled back too:
+	// still refused, because the user's instance exists.
+	if err := os.WriteFile(e.path, old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(e.dir, "counter2.json")); err != nil {
+		t.Fatal(err)
+	}
+	softCtr := soft.NewCounter(e.dir)
+	for range headerOf(t, e.path).Counter {
+		if _, err := softCtr.Increment(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err = Open(e.path, pass, e.be, famCounter{st: st, prev: softCtr})
+	if !errors.Is(err, ErrRollback) || !strings.Contains(err.Error(), "restore") {
+		t.Fatalf("soft-era copy with the user's instance present: %v", err)
+	}
+}
+
+// dpapiCounter behaves like platform's machineCounter around the DPAPI or
+// Keychain counter: set up by Provision's first increment, and not set up
+// (ErrHardwareGone) at 0.
+type dpapiCounter struct {
+	hw.Counter
+	prev hw.Counter
+}
+
+func (d dpapiCounter) CounterKind() string  { return "dpapi-test" }
+func (d dpapiCounter) Previous() hw.Counter { return d.prev }
+func (d dpapiCounter) InUse() (bool, error) {
+	v, err := d.Read()
+	if err == nil && v == 0 {
+		return false, hw.ErrHardwareGone
+	}
+	return err == nil, err
+}
+func (d dpapiCounter) Provision() (hw.Counter, error) {
+	if v, err := d.Read(); err != nil || v > 0 {
+		return d, err
+	}
+	_, err := d.Increment()
+	return d, err
+}
+
+// Ruling T11 I2: the counter store exists before the first vault write, so
+// a crash between that write and its increment is caught up on the next
+// open, not reported as a lost counter.
+func TestCounterFirstWriteCrashCatchesUp(t *testing.T) {
+	e := newEnv(t, soft.NewNone())
+	cdir := t.TempDir()
+	dc := dpapiCounter{Counter: soft.NewCounter(cdir), prev: e.ctr}
+	v, rk, err := Create(e.path, pass, e.be, dc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rk.Wipe()
+	v.Close()
+	h := headerOf(t, e.path)
+	if h.Counter != 2 || machineCount(t, dc) != 2 {
+		t.Fatalf("header %d, counter %d; want 2 2 (set up at 1, then the create's step)", h.Counter, machineCount(t, dc))
+	}
+	// Simulate the crash: the counter one step behind the file.
+	if err := os.WriteFile(filepath.Join(cdir, "counter2.json"), []byte(`{"value":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w, err := Open(e.path, pass, e.be, dc)
+	if err != nil {
+		t.Fatalf("reopen after the crash: %v", err)
+	}
+	w.Close()
+	if machineCount(t, dc) != 2 {
+		t.Fatalf("not caught up: %d", machineCount(t, dc))
+	}
+	// A store deleted afterwards is gone.
+	if err := os.Remove(filepath.Join(cdir, "counter2.json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(e.path, pass, e.be, dc); !errors.Is(err, hw.ErrHardwareGone) {
+		t.Fatalf("deleted store: %v", err)
+	}
+}
+
+// flakyCounter fails Increment while fail is set.
+type flakyCounter struct {
+	hw.Counter
+	fail *bool
+}
+
+func (f flakyCounter) Increment() (uint64, error) {
+	if *f.fail {
+		return 0, errors.New("test: increment failed")
+	}
+	return f.Counter.Increment()
+}
+
+// The soft counter's retirement after a rebase is checked and retried by
+// later saves until it succeeds.
+func TestCounterRetirementRetried(t *testing.T) {
+	e := newEnv(t, soft.NewNone())
+	v, _ := e.create(t)
+	v.Close()
+	fail := true
+	prev := flakyCounter{Counter: e.ctr, fail: &fail}
+	hc := newHWCounter(t, prev)
+	w, err := Open(e.path, pass, e.be, hc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	before := machineCount(t, e.ctr)
+	if err := w.RebaseCounter(); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Save(); err != nil {
+		t.Fatalf("rebasing save: %v", err)
+	}
+	if w.RetireError() == nil || machineCount(t, e.ctr) != before {
+		t.Fatal("a failed retirement was not reported")
+	}
+	fail = false
+	putAll(t, w, sampleItems()[:1])
+	if err := w.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if w.RetireError() != nil || machineCount(t, e.ctr) != before+1 {
+		t.Fatalf("retirement not retried: %v, soft at %d", w.RetireError(), machineCount(t, e.ctr))
 	}
 }
