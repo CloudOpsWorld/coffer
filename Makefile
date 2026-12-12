@@ -2,9 +2,11 @@
 #
 #   make test   vet + unit tests; -race only if cgo and a C compiler are available
 #   make e2e    end-to-end tests against a testhooks build of the binary
-#   make cross  CGO_ENABLED=0 builds for every release platform, with and
-#               without -tags testhooks (into dist/)
+#   make cross  release builds for every platform (into dist/): CGO_ENABLED=0,
+#               modules from vendor/ only, version from git describe
 #   make build  release binary for this machine (./coffer)
+#   make testhooks-cross  TEST-HOOK builds (NOT for release; into
+#               dist-testhooks/, named coffer-TESTHOOKS-<os>-<arch>)
 #   make swtpm-test  Linux: the swtpm-tagged TPM tests and the swtpm e2e test
 #               against a software TPM (needs swtpm: sudo apt-get install -y
 #               swtpm swtpm-tools tpm2-tools). Never touches a real TPM.
@@ -17,13 +19,18 @@ PLATFORMS := windows/amd64 windows/arm64 darwin/arm64 darwin/amd64 linux/amd64 l
 CONCURRENT_PKGS := ./internal/agent ./internal/sshagent ./internal/policy ./internal/ipc
 # Packages with tests tagged swtpm (grep -rl '^//go:build.*swtpm').
 SWTPM_PKGS := ./internal/tpm2 ./internal/hw/tpmhw ./internal/hw/linuxhw
+# Release builds: the version from git, modules only from vendor/, never the
+# network or another toolchain (audit C-19).
+VERSION   ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+LDFLAGS   := -ldflags "-X main.Version=$(VERSION)"
+RELEASE_ENV := CGO_ENABLED=0 GOFLAGS=-mod=vendor GOPROXY=off GOTOOLCHAIN=local
 
-.PHONY: all build test vet e2e swtpm-test cross clean
+.PHONY: all build test vet e2e swtpm-test cross testhooks-cross clean
 
 all: test
 
 build:
-	CGO_ENABLED=0 $(GO) build -trimpath -o coffer ./cmd/coffer
+	$(RELEASE_ENV) $(GO) build -trimpath $(LDFLAGS) -o coffer ./cmd/coffer
 
 vet:
 	$(GO) vet ./...
@@ -55,11 +62,19 @@ cross:
 	@set -e; for p in $(PLATFORMS); do \
 		os=$${p%/*}; arch=$${p#*/}; ext=; [ "$$os" = windows ] && ext=.exe; \
 		echo "build $$os/$$arch"; \
-		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build -trimpath -o dist/coffer-$$os-$$arch$$ext ./cmd/coffer; \
-		echo "build $$os/$$arch (testhooks)"; \
-		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) build -trimpath -tags testhooks -o dist/testhooks/coffer-$$os-$$arch$$ext ./cmd/coffer; \
-		CGO_ENABLED=0 GOOS=$$os GOARCH=$$arch $(GO) vet ./...; \
+		$(RELEASE_ENV) GOOS=$$os GOARCH=$$arch $(GO) build -trimpath $(LDFLAGS) -o dist/coffer-$$os-$$arch$$ext ./cmd/coffer; \
+		$(RELEASE_ENV) GOOS=$$os GOARCH=$$arch $(GO) vet ./...; \
+	done
+
+# Test-hook binaries (piped passphrases, auto-approve presence, fake hardware):
+# for tests only, never shipped. Separate root and TESTHOOKS in the name
+# (audit C-05); they refuse to run outside a COFFER_HOME under the temp dir.
+testhooks-cross:
+	@set -e; for p in $(PLATFORMS); do \
+		os=$${p%/*}; arch=$${p#*/}; ext=; [ "$$os" = windows ] && ext=.exe; \
+		echo "build $$os/$$arch (TESTHOOKS)"; \
+		$(RELEASE_ENV) GOOS=$$os GOARCH=$$arch $(GO) build -trimpath -tags testhooks -o dist-testhooks/coffer-TESTHOOKS-$$os-$$arch$$ext ./cmd/coffer; \
 	done
 
 clean:
-	rm -rf dist coffer
+	rm -rf dist dist-testhooks coffer

@@ -2,7 +2,11 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 
 	"coffer/internal/cli"
 
@@ -22,8 +26,44 @@ var backends = platform.Select
 // stdin. Only test-hook builds set it.
 var pipedSecrets = false
 
+// preRun, if set, runs before any command; an error ends the process with
+// exit 1. Only test-hook builds set it (testHookHomeGuard).
+var preRun func() error
+
 func main() {
+	if preRun != nil {
+		if err := preRun(); err != nil {
+			fmt.Fprintln(os.Stderr, "coffer:", err)
+			os.Exit(1)
+		}
+	}
 	args := os.Args[1:]
 	env := cli.DefaultEnv(Version, backends, pipedSecrets)
 	os.Exit(runMain(args, func() int { return cli.Run(args, env) }))
+}
+
+// testHookHomeGuard refuses to run a test-hook build (audit C-05) unless
+// COFFER_HOME is an absolute path under the system temp directory: such a
+// build trusts piped passphrases and can approve every prompt, so it must
+// never open a real data directory.
+func testHookHomeGuard(getenv func(string) string) error {
+	refuse := errors.New("this is a TEST-HOOKS build (not for real vaults): it runs only with COFFER_HOME set to a " +
+		"directory under the system temp directory (" + os.TempDir() + ")")
+	home := getenv("COFFER_HOME")
+	if home == "" || !filepath.IsAbs(home) {
+		return refuse
+	}
+	home = filepath.Clean(home)
+	tmp := filepath.Clean(os.TempDir())
+	roots := []string{tmp}
+	if r, err := filepath.EvalSymlinks(tmp); err == nil && r != tmp {
+		roots = append(roots, r) // macOS: /var → /private/var
+	}
+	for _, root := range roots {
+		rel, err := filepath.Rel(root, home)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return nil
+		}
+	}
+	return refuse
 }

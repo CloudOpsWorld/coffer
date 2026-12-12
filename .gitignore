@@ -6,3 +6,4 @@
 *.out
 /coffer
 /dist/
+/dist-testhooks/

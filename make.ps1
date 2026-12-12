@@ -4,8 +4,9 @@
 .EXAMPLE
   .\make.ps1 test    # vet + unit tests; -race only if cgo and a C compiler are available
   .\make.ps1 e2e     # end-to-end tests against a testhooks build of the binary
-  .\make.ps1 cross   # CGO_ENABLED=0 builds for every release platform, with and without -tags testhooks (dist\)
+  .\make.ps1 cross   # release builds for every platform (dist\): CGO_ENABLED=0, vendor/ only, version from git
   .\make.ps1 build   # release binary for this machine (coffer.exe on Windows, coffer elsewhere)
+  .\make.ps1 testhooks-cross   # TEST-HOOK builds, NOT for release (dist-testhooks\coffer-TESTHOOKS-<os>-<arch>)
 .EXAMPLE
   .\make.ps1 swtpm-test   # Linux TPM tests on swtpm in WSL (cross-compiled; WSL needs no Go)
 .EXAMPLE
@@ -15,7 +16,7 @@
                           # Windows Hello step; -Yes skips that pause.
 #>
 param(
-    [ValidateSet('test', 'vet', 'e2e', 'cross', 'build', 'clean', 'swtpm-test', 'realhw-test')][string]$Target = 'test',
+    [ValidateSet('test', 'vet', 'e2e', 'cross', 'testhooks-cross', 'build', 'clean', 'swtpm-test', 'realhw-test')][string]$Target = 'test',
     [switch]$Yes
 )
 
@@ -31,16 +32,33 @@ function Invoke-Go {
     if ($LASTEXITCODE -ne 0) { throw "go $($args -join ' ') failed (exit $LASTEXITCODE)" }
 }
 
-# Run a script block with GOOS / GOARCH / CGO_ENABLED set, restoring them after.
+# Run a script block with GOOS / GOARCH / CGO_ENABLED set, and modules taken
+# only from vendor/ (no network, no other toolchain: audit C-19), restoring
+# the environment after.
 function Invoke-WithGoEnv([string]$Os, [string]$Arch, [scriptblock]$Body) {
     $saved = @{}
-    foreach ($n in 'GOOS', 'GOARCH', 'CGO_ENABLED') { $saved[$n] = [Environment]::GetEnvironmentVariable($n, 'Process') }
+    foreach ($n in 'GOOS', 'GOARCH', 'CGO_ENABLED', 'GOFLAGS', 'GOPROXY', 'GOTOOLCHAIN') { $saved[$n] = [Environment]::GetEnvironmentVariable($n, 'Process') }
     try {
         $env:GOOS = $Os; $env:GOARCH = $Arch; $env:CGO_ENABLED = '0'
+        $env:GOFLAGS = '-mod=vendor'; $env:GOPROXY = 'off'; $env:GOTOOLCHAIN = 'local'
         & $Body
     } finally {
         foreach ($n in $saved.Keys) { [Environment]::SetEnvironmentVariable($n, $saved[$n], 'Process') }
     }
+}
+
+# The release version: git describe, else "dev".
+function Get-CofferVersion {
+    $v = $null
+    try { $v = & git describe --tags --always --dirty 2>$null } catch { $v = $null }
+    if ($LASTEXITCODE -ne 0 -or -not $v) { return 'dev' }
+    return "$v".Trim()
+}
+
+# A release build of ./cmd/coffer to $Out, stamped with the version (run it
+# inside Invoke-WithGoEnv).
+function Invoke-ReleaseBuild([string]$Out) {
+    Invoke-Go build -trimpath -ldflags "-X main.Version=$(Get-CofferVersion)" -o $Out ./cmd/coffer
 }
 
 # Packages with tests tagged swtpm (Makefile SWTPM_PKGS).
@@ -158,16 +176,25 @@ switch ($Target) {
             $os, $arch = $p.Split('/')
             $ext = if ($os -eq 'windows') { '.exe' } else { '' }
             Invoke-WithGoEnv $os $arch {
-                Invoke-Go build -trimpath -o "dist/coffer-$os-$arch$ext" ./cmd/coffer
-                Invoke-Go build -trimpath -tags testhooks -o "dist/testhooks/coffer-$os-$arch$ext" ./cmd/coffer
+                Invoke-ReleaseBuild "dist/coffer-$os-$arch$ext"
                 Invoke-Go vet ./...
+            }
+        }
+    }
+    'testhooks-cross' {
+        # Test-hook binaries: for tests only, never shipped (audit C-05).
+        foreach ($p in $Platforms) {
+            $os, $arch = $p.Split('/')
+            $ext = if ($os -eq 'windows') { '.exe' } else { '' }
+            Invoke-WithGoEnv $os $arch {
+                Invoke-Go build -trimpath -tags testhooks -o "dist-testhooks/coffer-TESTHOOKS-$os-$arch$ext" ./cmd/coffer
             }
         }
     }
     'build' {
         $hostOs = (& go env GOHOSTOS).Trim()
         $out = if ($hostOs -eq 'windows') { 'coffer.exe' } else { 'coffer' }
-        Invoke-WithGoEnv $hostOs (& go env GOHOSTARCH).Trim() { Invoke-Go build -trimpath -o $out ./cmd/coffer }
+        Invoke-WithGoEnv $hostOs (& go env GOHOSTARCH).Trim() { Invoke-ReleaseBuild $out }
     }
-    'clean' { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue dist, coffer.exe, coffer }
+    'clean' { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue dist, dist-testhooks, coffer.exe, coffer }
 }

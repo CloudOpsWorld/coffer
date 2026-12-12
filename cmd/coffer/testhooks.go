@@ -13,7 +13,10 @@
 //	COFFER_TEST_PRESENCE=auto  presence prompts approve immediately
 //
 // and passphrases / confirmations may be piped on stdin. COFFER_HOME (data
-// directory) is honoured by every build.
+// directory) is honoured by every build; a test-hook build refuses to run
+// unless COFFER_HOME is under the system temp directory (testHookHomeGuard,
+// audit C-05). Test-hook binaries are built only by the testhooks-cross
+// target, as dist-testhooks/coffer-TESTHOOKS-<os>-<arch>.
 
 package main
 
@@ -33,6 +36,7 @@ import (
 func init() {
 	Version += "+testhooks"
 	pipedSecrets = true
+	preRun = func() error { return testHookHomeGuard(os.Getenv) }
 	// Test builds only: a vault whose slot says fake-hardware opens with
 	// the file-backed fake even when another backend is the default.
 	hw.Register("fake-hardware", func(dir string) (hw.Backend, error) { return fileFake{dir: dir}, nil })
