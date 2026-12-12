@@ -193,10 +193,8 @@ func cmdRestore(e *Env, args []string) error {
 		}
 	}
 	switch {
-	case errors.Is(err, backup.ErrVaultKnownHere):
-		return fmt.Errorf("this machine already uses this vault (%s); restoring would roll it back. "+
-			"To replace the local copy with the backup, run: coffer restore --force %s", vp, pos[0])
-	case errors.Is(err, backup.ErrExists):
+	case errors.Is(err, backup.ErrVaultKnownHere), errors.Is(err, backup.ErrExists):
+		// R20: "known here" now means a vault file exists at vp.
 		return existsErr(vp, pos[0])
 	case err != nil:
 		return backupErr(err)
@@ -208,7 +206,7 @@ func cmdRestore(e *Env, args []string) error {
 	fmt.Fprintf(e.Stdout, "  signing key fingerprint: %s\n", m.Fingerprint)
 	if replaced != "" {
 		if sameVaultFile(replaced, v.ID()) {
-			// The rollback counter is now past the moved file's generation
+			// The rollback counter is now past the moved file's counter
 			// (M-new-2): it is evidence, not a usable vault.
 			fmt.Fprintf(e.Stdout, "  the previous vault file was moved aside to %s: kept for inspection; this machine will refuse to open it again\n", filepath.Base(replaced))
 		} else {

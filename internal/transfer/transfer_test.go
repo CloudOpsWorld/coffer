@@ -171,11 +171,10 @@ func TestTransferHappyPath(t *testing.T) {
 	}
 	w.Close()
 
-	// Counter on the new machine follows the vault's generation.
-	b, _ := os.ReadFile(newM.vaultPath())
-	fi, _ := vault.InspectFile(b)
-	if c, _ := newM.ctr.Read(fi.VaultID); c != srcGen+1 {
-		t.Errorf("new machine counter %d, want %d", c, srcGen+1)
+	// The new machine's counter takes one step (R20: no jump to the
+	// source's generation or counter).
+	if c, _ := newM.ctr.Read(); c != 1 {
+		t.Errorf("new machine counter %d, want 1", c)
 	}
 	// The new vault opens with this machine's device + new passphrase.
 	x, err := vault.Open(newM.vaultPath(), newPass, newM.be, newM.ctr)
@@ -510,9 +509,7 @@ func TestCompleteRejectsAttackerVault(t *testing.T) {
 		t.Errorf("device enrolled %d times for a rejected vault", n)
 	}
 	// Nothing written anywhere: not even this machine's rollback counter.
-	eb, _ := os.ReadFile(evilFile)
-	efi, _ := vault.InspectFile(eb)
-	if c, _ := newM.ctr.Read(efi.VaultID); c != 0 {
+	if c, _ := newM.ctr.Read(); c != 0 {
 		t.Errorf("counter advanced to %d for a rejected vault", c)
 	}
 	for _, typed := range []string{"", "0000000000000000"} {

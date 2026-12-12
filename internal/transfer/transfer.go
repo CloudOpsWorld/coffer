@@ -412,9 +412,9 @@ type Source struct {
 //     exist, and that the file header's vault fingerprint is vaultFP (the
 //     one the user read on the old machine);
 //  2. opens the file through a transfer slot for req (unexpired by this
-//     machine's clock; never the recovery slot) and, before this machine's
-//     rollback counter is touched, re-checks the now authenticated
-//     fingerprint (ErrVaultMismatch: the request code is public, so anyone
+//     machine's clock; never the recovery slot; this machine's rollback
+//     counter is not consulted, the file's counter being the old machine's)
+//     and re-checks the now authenticated fingerprint (ErrVaultMismatch: the request code is public, so anyone
 //     could hand over a vault of their own wrapped to it);
 //  3. enrolls a device slot for be/newPass, removes every transfer slot and
 //     the old machine's device slot (dropped only: its key lives on the old
@@ -422,8 +422,8 @@ type Source struct {
 //     genesis (vault.StartNewLog);
 //  4. calls beforeWrite (if not nil; e.g. to write the new log's first
 //     entry and SetLogHead) - an error aborts with no vault written;
-//  5. writes the vault to store.VaultPath() (SaveNew). The counter starts at
-//     the copied file's generation, then advances with the write.
+//  5. writes the vault to store.VaultPath() (SaveNew) at this machine's
+//     counter c+1, then increments the counter (R20: no jump).
 //
 // On any error no vault file is written. It does not clear the pending
 // request (the caller does, on success).

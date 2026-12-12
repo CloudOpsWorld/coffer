@@ -194,12 +194,12 @@ func TestOpenWrongPassphrase(t *testing.T) {
 		t.Fatal(err)
 	}
 	orig, _ := os.ReadFile(e.path)
-	ctrBefore, _ := os.ReadFile(filepath.Join(e.dir, "counter.json"))
+	ctrBefore, _ := os.ReadFile(filepath.Join(e.dir, "counter2.json"))
 	if _, err := Open(e.path, []byte("wrong"), e.be, e.ctr); !errors.Is(err, ErrWrongPassphrase) {
 		t.Fatalf("err = %v, want ErrWrongPassphrase", err)
 	}
 	now, _ := os.ReadFile(e.path)
-	ctrAfter, _ := os.ReadFile(filepath.Join(e.dir, "counter.json"))
+	ctrAfter, _ := os.ReadFile(filepath.Join(e.dir, "counter2.json"))
 	if !bytes.Equal(orig, now) || !bytes.Equal(ctrBefore, ctrAfter) {
 		t.Fatal("failed open modified the vault or counter")
 	}
@@ -367,7 +367,8 @@ func TestItemSwapImpossible(t *testing.T) {
 	be := soft.NewFakeHardware()
 	a := newEnv(t, be)
 	b := newEnv(t, be)
-	b.ctr = a.ctr // same counter store, two vaults
+	// Two vaults, each on its own machine counter (R20: one counter guards
+	// one vault file per machine).
 	va, _ := a.create(t)
 	vb, _ := b.create(t)
 	putAll(t, va, sampleItems()[:3])
@@ -452,24 +453,20 @@ func TestWholeFileRollbackRefused(t *testing.T) {
 }
 
 func TestOpenAdvancesLaggingCounter(t *testing.T) {
-	// Crash between file write and counter advance: file is ahead; opening
-	// catches the counter up so the older copy is refused afterwards.
+	// A file exactly one step ahead (crash between write and increment)
+	// opens and catches the counter up by one (R20); see counter2_test.go
+	// for the crash itself and for larger gaps, which are refused.
 	e := newEnv(t, soft.NewNone())
-	v, _ := e.create(t)
-	if err := v.Save(); err != nil {
-		t.Fatal(err)
-	}
+	v, _ := e.create(t) // header counter 1
 	v.Close()
-	file, _ := os.ReadFile(e.path)
-	h, _, _, _ := parseFile(file)
 	freshCtr := soft.NewCounter(t.TempDir())
 	w, err := Open(e.path, pass, e.be, freshCtr)
 	if err != nil {
 		t.Fatal(err)
 	}
 	w.Close()
-	if got, _ := freshCtr.Read(h.VaultID); got != h.Generation {
-		t.Fatalf("counter = %d, want %d", got, h.Generation)
+	if got, _ := freshCtr.Read(); got != 1 {
+		t.Fatalf("counter = %d, want 1", got)
 	}
 }
 
@@ -719,13 +716,14 @@ func TestTransferSlotExpiry(t *testing.T) {
 	}
 }
 
-// failingCounter reads 0 and refuses to advance.
+// failingCounter reads 0 and refuses to increment.
 type failingCounter struct{}
 
-func (failingCounter) Read([]byte) (uint64, error) { return 0, nil }
-func (failingCounter) Advance([]byte, uint64) error {
-	return errors.New("counter store unavailable")
+func (failingCounter) Read() (uint64, error) { return 0, nil }
+func (failingCounter) Increment() (uint64, error) {
+	return 0, errors.New("counter store unavailable")
 }
+func (failingCounter) Strength() hw.Strength { return hw.StrengthSoftware }
 
 func countCalls(calls []string, name string) int {
 	n := 0

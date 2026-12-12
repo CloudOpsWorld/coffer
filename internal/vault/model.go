@@ -59,7 +59,7 @@ var (
 	// wrong device secret, or a tampered slot).
 	ErrWrongPassphrase = errors.New("vault: wrong passphrase")
 	// ErrRollback: the file is older than the monotonic counter says it must be.
-	ErrRollback = errors.New("vault: file generation is older than the rollback counter")
+	ErrRollback = errors.New("vault: the file does not match this machine's rollback counter")
 	// ErrNotFound: no item with that name or id.
 	ErrNotFound = errors.New("vault: item not found")
 	// ErrFormat: the file is malformed, tampered with, or not a coffer vault.

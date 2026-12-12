@@ -81,8 +81,12 @@ type logHead struct {
 }
 
 type header struct {
-	VaultID       []byte   `json:"vault_id"`
-	Generation    uint64   `json:"generation"`
+	VaultID    []byte `json:"vault_id"`
+	Generation uint64 `json:"generation"`
+	// Counter is the machine rollback counter value this file was written
+	// at (ruling R20). 0 (absent) only in Plan 1 files: every Plan 2 write
+	// stores at least 1.
+	Counter       uint64   `json:"counter,omitempty"`
 	KDF           kdfJSON  `json:"kdf"`
 	Slots         []slot   `json:"slots"`
 	RecoveryPub   []byte   `json:"recovery_pub"`

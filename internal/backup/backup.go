@@ -60,8 +60,9 @@ var (
 	ErrSignature = errors.New("backup: signature verification failed")
 	// ErrExists: the restore destination already exists.
 	ErrExists = errors.New("backup: destination already exists")
-	// ErrVaultKnownHere: non-force restore of a vault this machine already
-	// uses (see vault.ErrVaultKnownHere); restore over it with RestoreForce.
+	// ErrVaultKnownHere: non-force restore onto an existing vault file (see
+	// vault.ErrVaultKnownHere; such errors also match ErrExists); restore
+	// over it with RestoreForce.
 	ErrVaultKnownHere = vault.ErrVaultKnownHere
 )
 
@@ -269,10 +270,10 @@ func VerifyDeep(path string, rk *recovery.Key) (Manifest, error) {
 // Restore deep-verifies the backup at path (as VerifyDeep) and restores it
 // to dest with a new device slot for be/pass, returning the restored vault
 // and the backup's manifest (so the caller can show the generation delta and
-// prompt for recovery-key rotation). It refuses with ErrExists if dest exists
-// and with ErrVaultKnownHere if this machine already uses the vault (R14);
-// see vault.Restore for generation and counter handling. On failure nothing
-// is written or enrolled.
+// prompt for recovery-key rotation). If dest exists it refuses with an error
+// matching both ErrVaultKnownHere and ErrExists (R20); see vault.Restore for
+// generation and counter handling. On failure nothing is written or
+// enrolled.
 func Restore(path string, rk *recovery.Key, dest string, pass []byte, be hw.Backend, ctr hw.Counter) (*vault.Vault, Manifest, error) {
 	return restore(path, rk, dest, pass, be, ctr, false)
 }
@@ -287,7 +288,7 @@ func RestoreForce(path string, rk *recovery.Key, dest string, pass []byte, be hw
 func restore(path string, rk *recovery.Key, dest string, pass []byte, be hw.Backend, ctr hw.Counter, force bool) (*vault.Vault, Manifest, error) {
 	if !force {
 		if _, err := os.Lstat(dest); err == nil {
-			return nil, Manifest{}, fmt.Errorf("%w: %s", ErrExists, dest)
+			return nil, Manifest{}, fmt.Errorf("%w: %w: %s", ErrVaultKnownHere, ErrExists, dest)
 		}
 	}
 	p, err := deep(path, rk)
@@ -299,6 +300,9 @@ func restore(path string, rk *recovery.Key, dest string, pass []byte, be hw.Back
 		v, err = vault.RestoreForce(p.vault, rk, dest, pass, be, ctr)
 	} else {
 		v, err = vault.Restore(p.vault, rk, dest, pass, be, ctr)
+	}
+	if errors.Is(err, ErrVaultKnownHere) {
+		return nil, Manifest{}, fmt.Errorf("%w: %w: %s", ErrVaultKnownHere, ErrExists, dest)
 	}
 	if errors.Is(err, fs.ErrExist) {
 		return nil, Manifest{}, fmt.Errorf("%w: %s", ErrExists, dest)

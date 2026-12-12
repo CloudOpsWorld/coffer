@@ -245,7 +245,7 @@ func (v *Vault) addTransferSlot(pub []byte, expires time.Time) error {
 		return err
 	}
 	v.hdr.Slots = append(v.hdr.Slots, s)
-	v.dirty = true
+	v.dirty, v.structural = true, true
 	return nil
 }
 
@@ -256,19 +256,22 @@ func (v *Vault) RemoveTransferSlots() {
 	if v.closed {
 		return
 	}
-	v.dropTransferSlots(func(*slot) bool { return true })
+	if v.dropTransferSlots(func(*slot) bool { return true }) {
+		v.structural = true
+	}
 }
 
-// pruneExpiredTransfers drops transfer slots that are no longer usable at t.
-// Caller holds the lock.
+// pruneExpiredTransfers drops transfer slots that are no longer usable at t
+// (not a structural change: an expired slot is useless either way). Caller
+// holds the lock.
 func (v *Vault) pruneExpiredTransfers(t time.Time) {
 	v.dropTransferSlots(func(s *slot) bool { return !s.usableKEMSlot(t) })
 }
 
 // dropTransferSlots removes the transfer slots for which drop is true,
 // building a fresh slice (Snapshot copies may share the old backing array).
-// Caller holds the lock.
-func (v *Vault) dropTransferSlots(drop func(*slot) bool) {
+// It reports whether any slot was dropped. Caller holds the lock.
+func (v *Vault) dropTransferSlots(drop func(*slot) bool) bool {
 	var keep []slot
 	changed := false
 	for i := range v.hdr.Slots {
@@ -283,4 +286,5 @@ func (v *Vault) dropTransferSlots(drop func(*slot) bool) {
 		v.hdr.Slots = keep
 		v.dirty = true
 	}
+	return changed
 }

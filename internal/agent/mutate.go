@@ -123,8 +123,9 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 		}
 		return change{item: cur.Name, reason: fmt.Sprintf("delete %s item", cur.Type), id: cur.ID, version: cur.Version}, nil
 	case "backup":
-		// Never into the data directory: a backup written over counter.json,
-		// audit.log or pending-enroll files would break the vault.
+		// Never into the data directory: a backup written over the
+		// counter files, audit.log or pending-enroll files would break the
+		// vault.
 		if s.insideDataDir(a["out"]) {
 			return change{}, ErrBadRequest
 		}

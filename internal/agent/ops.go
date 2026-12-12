@@ -163,6 +163,11 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 	}
 	ue := event(audit.KindUnlock, &r)
 	ue.Method = v.Protection() // a weaker configuration is on record at every unlock
+	if v.Migrated() {
+		// A Plan 1 file: its first save (OpenLog's or this entry's) wrote
+		// the machine rollback counter into the header (R20).
+		ue.Method += "; migrated to the machine rollback counter"
+	}
 	if err := s.appendKeyed(ue); err != nil {
 		s.discardLocked("unlock", &r)
 		return fail(err)

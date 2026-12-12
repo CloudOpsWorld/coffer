@@ -72,15 +72,19 @@ hardware secret. Delete the transfer file after `enroll-complete`.
 
 ## 4. Rollback counter is a plain file
 
-**Limit.** The soft rollback counter is `counter.json` in the data
-directory. The user can write to it, and so can any process running as that
-user. Malware running as the user can therefore roll back the vault file
-and the counter together. The spec's DPAPI-protected counter is not
+**Limit.** The soft rollback counter is a plain file in the data
+directory: `counter.json` (one counter per vault) in Plan 1, and since Plan
+2 Task 3 `counter2.json` (one counter per machine, `{"value": N}`, ruling
+R20; `counter.json` is then only read, to migrate a Plan 1 vault). The
+user can write to it, and so can any process running as that user.
+Malware running as the user can therefore roll back the vault file and the
+counter together. The spec's DPAPI-protected counter is not
 implemented in Plan 1. The counter directory is not fsynced after a write.
 
 **Mitigation.** It does detect accidental rollback, such as a sync client
 or an old copy put back. Restore is an explicit, audited rollback. A
-rollback refusal names both generations and the remedy.
+rollback refusal names both values (Plan 2: both counter values) and the
+remedy.
 
 **Fixed by.** Plan 2: a TPM NV counter or Keychain-backed counter.
 
@@ -97,6 +101,10 @@ hardware counter. One option is to advance the counter only on content
 changes and anchor the log head separately. That has a trade-off: an
 older file with identical content could hide later log entries unless the
 anchor is itself protected against rollback.
+
+**Resolved in Plan 2 (ruling R20).** The counter is now one per machine
+and steps by exactly one, only at structural saves; an audit-only save
+does not move it. The trade-off is §14.
 
 ## 6. Limits of memory wiping in Go
 
@@ -203,15 +211,15 @@ unless `--replace-different-vault` is given.
 
 **Same-vault `restore --force` (M-new-2).** If the file moved aside is the
 same vault as the backup, the restore advances this machine's rollback
-counter past that file's generation. This machine therefore refuses to
-open the moved-aside file again. The restore output says "kept for
+counter one step past that file's counter (R20). This machine therefore
+refuses to open the moved-aside file again. The restore output says "kept for
 inspection; this machine will refuse to open it again". In Plan 1 it said
 "(not deleted)", which suggested the file could still be used. Its items
 are in the restored vault up to the backup's generation. Changes made after
-the backup stay only in the moved-aside file. They can be read only on a
-machine whose rollback counter has never seen this vault. A moved-aside
-file from a different vault (`--replace-different-vault`) has its own
-counter and stays openable.
+the backup stay only in the moved-aside file, which this machine no
+longer opens. Since Plan 2 (R20) the counter is one per machine, so a
+moved-aside file from a different vault (`--replace-different-vault`) is
+refused here too: every restore takes the next step of the same counter.
 
 ## 12. No race-detector run yet
 
@@ -232,3 +240,32 @@ that coffer has just written.
 fails the save. The secret is then withheld, or the vault locks without
 saving, so a failure never loses audit data. Windows has no directory
 fsync, so durability rests on `MoveFileEx` replace semantics.
+
+## 14. Audit rollback window
+
+**Limit.** Since Plan 2 (ruling R20) the rollback counter steps only at
+structural saves: item changes, passphrase, device, recovery-key and key
+changes, transfer slots, restore, adoption and vault creation. A save that
+only anchors a new audit-log head (every secret use, SSH signature, lock
+or unlock entry) writes the file at the same counter value. An attacker
+with write access to the data directory can therefore roll the vault file
+back to an earlier copy from after the last structural save **and**
+truncate `audit.log` to match that copy's log head. The file opens, the
+truncated log verifies against the rolled-back anchor, and the audit
+entries made since that copy are gone without a warning.
+
+**Bound.** The window ends at the next structural change: its save steps
+the counter, and from then on every copy from before it is refused at
+open (`ErrRollback`, naming both counter values and the restore remedy).
+Entries can be hidden only back to the last structural save, never across
+one, and item contents cannot be rolled back at all.
+
+**Why (ruling I6, §5).** This is the trade-off §5 anticipated. A
+hardware counter (TPM NV) wears with every write and only steps by one,
+so it cannot follow every audit event. Advancing it only on structural
+changes keeps NV writes rare. Anchoring the log head itself in rollback-
+protected storage would close the window; this is not planned yet.
+
+**Mitigation.** A copy of the log kept outside the data directory (log
+shipping, backups) shows the hidden entries. Any structural change, such
+as a `put`, closes the window.

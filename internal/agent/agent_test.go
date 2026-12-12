@@ -428,9 +428,9 @@ func TestBackupAndBadEnrollCode(t *testing.T) {
 	if _, err := c.Unlock(pass); err != nil {
 		t.Fatal(err)
 	}
-	// Never into the data directory (it could overwrite counter.json,
-	// audit.log, pending files).
-	for _, o := range []string{filepath.Join(e.dir, "counter.json"), e.logPath, filepath.Join(e.dir, "b.cofferbak")} {
+	// Never into the data directory (it could overwrite counter2.json,
+	// counter.json, audit.log, pending files).
+	for _, o := range []string{filepath.Join(e.dir, "counter2.json"), filepath.Join(e.dir, "counter.json"), e.logPath, filepath.Join(e.dir, "b.cofferbak")} {
 		if err := c.Backup(o); !errors.Is(err, ErrBadRequest) {
 			t.Fatalf("Backup to %s: %v, want ErrBadRequest", o, err)
 		}
@@ -1024,18 +1024,13 @@ func TestGetWithholdsSecretWhenAuditFails(t *testing.T) {
 	if _, err := c.Unlock(pass); err != nil {
 		t.Fatal(err)
 	}
-	b, err := os.ReadFile(e.vaultPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fi, err := vault.InspectFile(b)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Another writer "advanced" the vault: the agent's Save after the audit
-	// append now fails with ErrStale, so the reveal cannot be anchored.
-	if err := e.ctr.Advance(fi.VaultID, fi.Generation+10); err != nil {
-		t.Fatal(err)
+	// Another writer moved the machine counter past the agent's vault (R20):
+	// the agent's Save after the audit append now fails with ErrStale, so
+	// the reveal cannot be anchored.
+	for i := 0; i < 2; i++ {
+		if _, err := e.ctr.Increment(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	resp, err := c.Call(Request{Op: "get", Args: map[string]string{"name": "github"}})
 	if err != nil {

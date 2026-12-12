@@ -84,17 +84,14 @@ func TestBackupVerifyRestoreAudit(t *testing.T) {
 	h2.mustRun("unlock")
 	h2.auditVerifyClean()
 
-	// The vault file is gone but this machine knows the vault (counter):
-	// a plain restore would roll it back.
-	vp, _ := store.VaultPath()
+	// A plain restore over the vault file here is refused (R20: there is no
+	// per-vault counter record any more; the existing file is what counts).
 	h2.mustRun("lock")
 	h2.mustRun("agent", "stop")
-	if err := os.Remove(vp); err != nil {
-		t.Fatal(err)
-	}
 	h2.secrets = []string{rk, testPass, testPass}
-	if code := h2.run("restore", out); code != 1 || !strings.Contains(h2.errb.String(), "already uses this vault") {
-		t.Errorf("restore of a known vault: exit %d, stderr %q", code, h2.errb.String())
+	if code := h2.run("restore", out); code != 1 || !strings.Contains(h2.errb.String(), "a vault already exists") ||
+		!strings.Contains(h2.errb.String(), "restore --force") {
+		t.Errorf("restore over an existing vault: exit %d, stderr %q", code, h2.errb.String())
 	}
 }
 

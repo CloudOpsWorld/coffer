@@ -10,35 +10,6 @@ import (
 	"coffer/internal/hw/soft"
 )
 
-func TestCounterMonotonic(t *testing.T) {
-	dir := t.TempDir()
-	c := soft.NewCounter(dir)
-	vid := []byte("vault-1")
-	if v, err := c.Read(vid); err != nil || v != 0 {
-		t.Fatalf("initial read = %d, %v", v, err)
-	}
-	if err := c.Advance(vid, 5); err != nil {
-		t.Fatal(err)
-	}
-	if v, _ := c.Read(vid); v != 5 {
-		t.Fatalf("read = %d, want 5", v)
-	}
-	if err := c.Advance(vid, 3); !errors.Is(err, hw.ErrCounterBackwards) {
-		t.Fatalf("advance 3 = %v, want ErrCounterBackwards", err)
-	}
-	if err := c.Advance(vid, 5); err != nil {
-		t.Fatalf("advance to equal value: %v", err)
-	}
-	// persisted across instances, independent per vault
-	c2 := soft.NewCounter(dir)
-	if v, _ := c2.Read(vid); v != 5 {
-		t.Fatalf("persisted read = %d", v)
-	}
-	if v, _ := c2.Read([]byte("other")); v != 0 {
-		t.Fatalf("other vault = %d", v)
-	}
-}
-
 func TestNoneBackendReturnsEmptySecret(t *testing.T) {
 	b := soft.NewNone()
 	if b.Strength() != hw.StrengthNone {

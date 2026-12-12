@@ -300,9 +300,9 @@ func mustJSON(t *testing.T, b []byte) []byte {
 
 func TestVerifyDeep(t *testing.T) {
 	m := newMachine(t)
-	v, rk, p := newVault(t, m)
+	v, rk, _ := newVault(t, m)
 	out := writeBackup(t, v, m)
-	before, _ := m.ctr.Read(mustInspect(t, p).VaultID)
+	before, _ := m.ctr.Read()
 
 	man, err := VerifyDeep(out, rk)
 	if err != nil {
@@ -311,7 +311,7 @@ func TestVerifyDeep(t *testing.T) {
 	if man.ItemCount != 3 || man.Generation != v.Generation() {
 		t.Fatalf("manifest %+v", man)
 	}
-	after, _ := m.ctr.Read(mustInspect(t, p).VaultID)
+	after, _ := m.ctr.Read()
 	if after != before {
 		t.Fatalf("VerifyDeep moved the counter %d -> %d", before, after)
 	}
@@ -354,8 +354,10 @@ func TestRestoreOnNewMachine(t *testing.T) {
 	if r.Generation() != gen+1 {
 		t.Fatalf("restored generation %d, want %d", r.Generation(), gen+1)
 	}
-	if c, _ := m.ctr.Read(mustInspect(t, dest).VaultID); c != gen+1 {
-		t.Fatalf("counter %d, want %d", c, gen+1)
+	// R20: the fresh machine counter takes one step (0 -> 1), whatever
+	// the backup's generation or header counter.
+	if c, _ := m.ctr.Read(); c != 1 {
+		t.Fatalf("counter %d, want 1", c)
 	}
 	if fi := mustInspect(t, dest); !slices.Equal(fi.SlotTypes, []string{"device", "recovery"}) {
 		t.Fatalf("restored slots %v", fi.SlotTypes)
@@ -491,10 +493,9 @@ func TestRestoreOlderBackupOnSameMachine(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	id := mustInspect(t, p).VaultID
-	ctrBefore, _ := m.ctr.Read(id)
-	if ctrBefore <= backupGen {
-		t.Fatalf("setup: counter %d not ahead of backup %d", ctrBefore, backupGen)
+	ctrBefore, _ := m.ctr.Read()
+	if fc := mustInspectCounter(t, p); fc != ctrBefore {
+		t.Fatalf("setup: file counter %d, machine counter %d", fc, ctrBefore)
 	}
 	v.Close()
 	nCalls := len(m.be.Calls())
@@ -510,11 +511,12 @@ func TestRestoreOlderBackupOnSameMachine(t *testing.T) {
 	if _, err := r.Get("added-later"); !errors.Is(err, vault.ErrNotFound) {
 		t.Fatalf("post-backup item present after restore: %v", err)
 	}
-	if r.Generation() <= ctrBefore {
-		t.Fatalf("restored generation %d not above counter %d", r.Generation(), ctrBefore)
+	if r.Generation() != backupGen+1 {
+		t.Fatalf("restored generation %d, want %d", r.Generation(), backupGen+1)
 	}
-	if c, _ := m.ctr.Read(id); c != r.Generation() {
-		t.Fatalf("counter %d, want %d", c, r.Generation())
+	// R20: one step, no jump.
+	if c, _ := m.ctr.Read(); c != ctrBefore+1 {
+		t.Fatalf("counter %d, want %d", c, ctrBefore+1)
 	}
 	if !slices.Contains(m.be.Calls()[nCalls:], "Delete") {
 		t.Fatalf("old device key of the superseded vault not deleted: %v", m.be.Calls()[nCalls:])
@@ -528,8 +530,11 @@ func TestRestoreOlderBackupOnSameMachine(t *testing.T) {
 	o.Close()
 }
 
-// Non-force restore on a machine that already uses the vault is refused
-// (R14): nothing is written or enrolled and the original still opens.
+// Non-force restore over the machine's existing vault file is refused
+// (R20: ErrVaultKnownHere now means "a vault file exists at the
+// destination"): nothing is written or enrolled and the original still
+// opens. A restore to another path is allowed; it takes the next step of
+// the one machine counter, so the original is refused afterwards.
 func TestRestoreSameMachineNonForceRefused(t *testing.T) {
 	m := newMachine(t)
 	v, rk, p := newVault(t, m)
@@ -539,14 +544,12 @@ func TestRestoreSameMachineNonForceRefused(t *testing.T) {
 	}
 	v.Close()
 	nCalls := len(m.be.Calls())
-	dest := m.path("elsewhere.coffer")
-	if _, _, err := Restore(out, rk, dest, newPass, m.be, m.ctr); !errors.Is(err, ErrVaultKnownHere) {
-		t.Fatalf("Restore = %v, want ErrVaultKnownHere", err)
+	before, _ := os.ReadFile(p)
+	if _, _, err := Restore(out, rk, p, newPass, m.be, m.ctr); !errors.Is(err, ErrVaultKnownHere) || !errors.Is(err, ErrExists) {
+		t.Fatalf("Restore = %v, want ErrVaultKnownHere and ErrExists", err)
 	}
-	for _, f := range []string{dest, dest + ".lock"} {
-		if _, err := os.Lstat(f); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("%s left behind: %v", f, err)
-		}
+	if after, _ := os.ReadFile(p); !bytes.Equal(before, after) {
+		t.Fatal("refused restore changed the vault file")
 	}
 	if c := m.be.Calls()[nCalls:]; len(c) != 0 {
 		t.Fatalf("backend used on refused restore: %v", c)
@@ -556,6 +559,42 @@ func TestRestoreSameMachineNonForceRefused(t *testing.T) {
 		t.Fatalf("original no longer opens: %v", err)
 	}
 	o.Close()
+
+	dest := m.path("elsewhere.coffer")
+	r, _, err := Restore(out, rk, dest, newPass, m.be, m.ctr)
+	if err != nil {
+		t.Fatalf("Restore to another path: %v", err)
+	}
+	r.Close()
+	if _, err := vault.Open(p, pass, m.be, m.ctr); !errors.Is(err, vault.ErrRollback) {
+		t.Fatalf("original after a restore elsewhere: %v, want ErrRollback", err)
+	}
+}
+
+func mustInspectCounter(t *testing.T, path string) uint64 {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, hb := splitVaultHeader(t, b)
+	var h struct{ Counter uint64 }
+	if err := json.Unmarshal(hb, &h); err != nil {
+		t.Fatal(err)
+	}
+	return h.Counter
+}
+
+// splitVaultHeader returns the header bytes of a vault file (layout:
+// magic, version byte, u32 header length, header).
+func splitVaultHeader(t *testing.T, b []byte) ([]byte, []byte) {
+	t.Helper()
+	const prefix = len("COFFER\x00") + 1
+	if len(b) < prefix+4 {
+		t.Fatal("short vault file")
+	}
+	n := int(binary.BigEndian.Uint32(b[prefix : prefix+4]))
+	return b[:prefix+4], b[prefix+4 : prefix+4+n]
 }
 
 // RestoreForce over a file holding a different vault must not delete that
@@ -586,6 +625,10 @@ func TestNormalOpenStillRejectsRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A structural change (R20: only these step the counter).
+	if err := v.Put(vault.Item{Name: "later", Type: vault.TypeNote}); err != nil {
+		t.Fatal(err)
+	}
 	if err := v.Save(); err != nil {
 		t.Fatal(err)
 	}
@@ -605,7 +648,11 @@ func TestEmbeddedVaultCopiedOutIsRefused(t *testing.T) {
 	m := newMachine(t)
 	v, rk, _ := newVault(t, m)
 	out := writeBackup(t, v, m)
-	if err := v.Save(); err != nil { // counter now ahead of the backup
+	// A structural change puts the counter ahead of the backup (R20).
+	if err := v.Put(vault.Item{Name: "later", Type: vault.TypeNote}); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Save(); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(out)
@@ -658,10 +705,10 @@ func TestVaultRestoreDirect(t *testing.T) {
 	noFiles(t, dest+".lock")
 }
 
-// failCounter wraps a counter whose Advance fails.
+// failCounter wraps a counter whose Increment fails.
 type failCounter struct{ hw.Counter }
 
-func (failCounter) Advance([]byte, uint64) error { return errors.New("counter broken") }
+func (failCounter) Increment() (uint64, error) { return 0, errors.New("counter broken") }
 
 // failEnroll is a backend whose Enroll fails.
 type failEnroll struct{ *soft.FakeHardware }
@@ -728,7 +775,7 @@ func TestRestoreEnrollFailureLeavesNothing(t *testing.T) {
 		t.Fatal("Restore with failing enroll succeeded")
 	}
 	noFiles(t, dest, dest+".lock")
-	if c, _ := m.ctr.Read(mustInspectBackup(t, out).VaultID); c != 0 {
+	if c, _ := m.ctr.Read(); c != 0 {
 		t.Fatalf("counter advanced to %d", c)
 	}
 }

@@ -208,61 +208,89 @@ func readAnswer(in io.Reader) error {
 // ---- Counter ----
 
 type counter struct {
-	mu   sync.Mutex
-	path string
+	mu     sync.Mutex
+	path   string // counter2.json: the machine counter
+	legacy string // counter.json: the Plan 1 per-vault counters (read only)
 }
 
-// NewCounter returns a file-backed Counter storing counter.json in dir.
+// counterFile is the content of counter2.json.
+type counterFile struct {
+	Value uint64 `json:"value"`
+}
+
+// NewCounter returns the software machine counter (hw.Counter v2): the
+// value lives in counter2.json in dir as {"value": N}, replaced atomically
+// on every Increment, and is reported as StrengthSoftware. The Plan 1
+// per-vault counter.json in dir is only read, for migration
+// (hw.LegacyCounter).
 //
-// Precondition: Advance is a read-modify-write of counter.json and is only
-// safe while the caller holds store.Lock on the vault path (vault.Save and
-// vault.Create do).
+// Precondition: Increment is a read-modify-write of counter2.json and is
+// only safe while the caller holds store.Lock on the vault path (the vault
+// does on every save).
 func NewCounter(dir string) hw.Counter {
-	return &counter{path: filepath.Join(dir, "counter.json")}
+	return &counter{path: filepath.Join(dir, "counter2.json"), legacy: filepath.Join(dir, "counter.json")}
 }
 
-func (c *counter) load() (map[string]uint64, error) {
-	m := map[string]uint64{}
+func (c *counter) load() (uint64, error) {
 	b, err := os.ReadFile(c.path)
 	if errors.Is(err, os.ErrNotExist) {
-		return m, nil
+		return 0, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	if err := json.Unmarshal(b, &m); err != nil {
-		return nil, fmt.Errorf("soft: corrupt counter file: %w", err)
-	}
-	return m, nil
-}
-
-func (c *counter) Read(vaultID []byte) (uint64, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	m, err := c.load()
 	if err != nil {
 		return 0, err
 	}
-	return m[hex.EncodeToString(vaultID)], nil
+	var f counterFile
+	if err := json.Unmarshal(b, &f); err != nil {
+		return 0, fmt.Errorf("soft: corrupt counter file %s: %w", c.path, err)
+	}
+	return f.Value, nil
 }
 
-func (c *counter) Advance(vaultID []byte, to uint64) error {
+func (c *counter) Read() (uint64, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	m, err := c.load()
+	return c.load()
+}
+
+func (c *counter) Increment() (uint64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, err := c.load()
 	if err != nil {
-		return err
+		return 0, err
 	}
-	k := hex.EncodeToString(vaultID)
-	if to < m[k] {
-		return hw.ErrCounterBackwards
+	if v == ^uint64(0) {
+		return 0, errors.New("soft: counter exhausted")
 	}
-	m[k] = to
-	b, err := json.Marshal(m)
+	b, err := json.Marshal(counterFile{Value: v + 1})
 	if err != nil {
-		return err
+		return 0, err
 	}
-	return writeAtomic(c.path, b)
+	if err := writeAtomic(c.path, b); err != nil {
+		return 0, err
+	}
+	return v + 1, nil
+}
+
+func (c *counter) Strength() hw.Strength { return hw.StrengthSoftware }
+
+// ReadLegacy returns the Plan 1 per-vault counter for vaultID from
+// counter.json (0 if the file or the entry does not exist).
+func (c *counter) ReadLegacy(vaultID []byte) (uint64, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	m := map[string]uint64{}
+	b, err := os.ReadFile(c.legacy)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if err := json.Unmarshal(b, &m); err != nil {
+		return 0, fmt.Errorf("soft: corrupt Plan 1 counter file %s: %w", c.legacy, err)
+	}
+	return m[hex.EncodeToString(vaultID)], nil
 }
 
 func writeAtomic(path string, data []byte) error {

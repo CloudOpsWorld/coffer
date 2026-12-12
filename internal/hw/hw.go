@@ -134,8 +134,20 @@ func StrengthName(s Strength) string {
 	return "passphrase-only (weak)"
 }
 
-// Counter is a monotonic per-vault counter used for rollback detection.
+// Counter v2: one monotonic counter per machine (spec §5 "Whole-file
+// rollback"), advanced by exactly one step at a time (ruling R20), so a TPM
+// NV counter, which only increments by one, can back it. The vault writes
+// the next value into its authenticated header before calling Increment at
+// every structural save; audit-only saves leave it alone.
 type Counter interface {
-	Read(vaultID []byte) (uint64, error) // 0 if none
-	Advance(vaultID []byte, to uint64) error
+	Read() (uint64, error)      // 0 if never incremented
+	Increment() (uint64, error) // returns the new value
+	Strength() Strength         // hardware (TPM NV / Keychain-SE) or software
+}
+
+// LegacyCounter is implemented by counters that can still read the Plan 1
+// per-vault counter (soft counter.json), for migrating a vault whose header
+// has no machine counter. It is read-only: migration never writes it.
+type LegacyCounter interface {
+	ReadLegacy(vaultID []byte) (uint64, error) // 0 if none
 }

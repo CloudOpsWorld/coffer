@@ -29,8 +29,9 @@ import (
 // with the minimum accepted parameters; production uses the spec defaults.
 var newKDFParams = sym.DefaultKDFParams
 
-// ErrStale is returned by Save when the rollback counter shows that another
-// instance has saved a newer generation since this one was opened. Nothing
+// ErrStale is returned by Save when another instance has saved the vault
+// since this one was opened or last saved (the file on disk has another
+// generation, or the machine counter moved past this instance's). Nothing
 // is written; reopen the vault and redo the change.
 var ErrStale = errors.New("vault: vault was saved by another instance; reopen it")
 
@@ -77,6 +78,14 @@ type Vault struct {
 	backupSignSealed []byte
 	// dirty: changed in memory since the last read or Save.
 	dirty bool
+	// structural: a change since the last Save that needs a rollback
+	// checkpoint (anything but SetLogHead): the next Save writes the
+	// header counter c+1 and then increments the machine counter (R20).
+	structural bool
+	// migrated: opened from a Plan 1 header (no counter), for the audit
+	// entry's Method; stays set for the session. needMigrate: the file on
+	// disk still has that header, so the next Save is structural.
+	migrated, needMigrate bool
 
 	// pending: device handles replaced in this session that the file on
 	// disk still references; deleted after the next successful Save.
@@ -179,7 +188,8 @@ func writeNew(path string, data []byte) error {
 // ---- create / open ----
 
 // Create makes a new vault at path (which must not exist) with a device slot
-// for be/pass and a recovery slot. The returned recovery key must be shown to
+// for be/pass and a recovery slot. The file is written at machine counter
+// c+1, then the counter is incremented (no jumps). The returned recovery key must be shown to
 // the user once and then wiped by the caller.
 //
 // The create keeps O_EXCL semantics (fail if the file exists) and fsyncs the
@@ -197,10 +207,9 @@ func Create(path string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, *r
 	if _, err := rand.Read(vaultID); err != nil {
 		return nil, nil, err
 	}
-	if c, err := ctr.Read(vaultID); err != nil {
+	c, err := ctr.Read()
+	if err != nil {
 		return nil, nil, fmt.Errorf("vault: read counter: %w", err)
-	} else if c != 0 {
-		return nil, nil, errors.New("vault: counter already exists for new vault id")
 	}
 	v := newVault(path, ctr)
 	v.be = be
@@ -230,7 +239,7 @@ func Create(path string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, *r
 		be.Delete(dev.Handle)
 		return nil, nil, err
 	}
-	data, err := v.encodeWith(1, 1)
+	data, err := v.encodeAt(1, c+1)
 	if err == nil {
 		err = writeNew(path, data)
 	}
@@ -239,15 +248,15 @@ func Create(path string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, *r
 		be.Delete(dev.Handle)
 		return nil, nil, err
 	}
-	v.hdr.Generation = 1
-	if err := ctr.Advance(vaultID, 1); err != nil {
+	v.hdr.Generation, v.hdr.Counter = 1, c+1
+	if err := increment(ctr, c+1); err != nil {
 		// The file was created by us (O_EXCL) a moment ago and its recovery
 		// key is about to be wiped unseen: remove it rather than leave a
 		// vault nobody can recover.
 		rk.Wipe()
 		os.Remove(path)
 		be.Delete(dev.Handle)
-		return nil, nil, fmt.Errorf("vault: advance counter: %w", err)
+		return nil, nil, err
 	}
 	ok = true
 	v.fresh = true
@@ -348,10 +357,13 @@ func OpenWithKEM(path string, priv *xwing.PrivateKey, ctr hw.Counter) (*Vault, e
 // recovery slot happens to be wrapped to the (public) transfer key is not
 // accepted as an approved transfer.
 //
+// The rollback counter is neither checked nor touched: the file's header
+// counter is the source machine's. The adopting SaveNew writes this
+// machine's counter c+1 and increments it (R20: no jumps).
+//
 // verify (if not nil) is called on the opened vault - whose header is then
-// authenticated - BEFORE the rollback counter is read or advanced; if it
-// fails, the vault is closed and its error returned with nothing written
-// anywhere (not even this machine's counter).
+// authenticated; if it fails, the vault is closed and its error returned
+// with nothing written anywhere.
 func OpenWithTransferKey(path string, priv *xwing.PrivateKey, ctr hw.Counter, verify func(*Vault) error) (*Vault, error) {
 	return openKEM(path, priv, ctr, true, verify)
 }
@@ -381,8 +393,10 @@ func openKEM(path string, priv *xwing.PrivateKey, ctr hw.Counter, transferOnly b
 				return nil, err
 			}
 		}
-		if err := enforceCounter(v, h, ctr); err != nil {
-			return nil, err
+		if !transferOnly {
+			if err := enforceCounter(v, h, ctr); err != nil {
+				return nil, err
+			}
 		}
 		return v, nil
 	}
@@ -410,36 +424,86 @@ func finishOpen(path string, h *header, hb, sealed, vdk []byte, ctr hw.Counter) 
 	return v, nil
 }
 
-// rollbackErr explains a rollback refusal and what to do about it; it
-// matches ErrRollback.
-func rollbackErr(fileGen, seen uint64) error {
-	return fmt.Errorf("%w: this file is generation %d, but this machine has already seen generation %d of this vault. "+
-		"Either an older copy of the vault is being opened (for example a re-enrollment or adoption of a vault this "+
-		"machine used before, or an old copy put back), or someone rolled the file back. If you meant to replace this "+
-		"machine's copy with an older state, restore it from a backup with `coffer restore --force <backup>`; "+
-		"otherwise investigate before going on", ErrRollback, fileGen, seen)
+// rollbackRemedy ends every rollback refusal.
+const rollbackRemedy = "Either an older copy of the vault is being opened (for example one put back by a sync tool or " +
+	"by hand, or a copy superseded by a restore), or someone rolled the file back. If you meant to replace this " +
+	"machine's copy with an older state, restore it from a backup with `coffer restore --force <backup>`; " +
+	"otherwise investigate before going on"
+
+// rollbackErr explains a rollback refusal (file counter h vs machine
+// counter c) and what to do about it; it matches ErrRollback.
+func rollbackErr(gen, h, c uint64) error {
+	return fmt.Errorf("%w: this file (generation %d) carries counter %d, but this machine is at counter %d. %s",
+		ErrRollback, gen, h, c, rollbackRemedy)
 }
 
-// enforceCounter applies the rollback check to a just-decrypted vault and
-// catches a lagging counter up; on failure it closes v.
+// increment steps the machine counter and checks it landed on want (the
+// value just written into a header): anything else means another writer
+// moved it meanwhile.
+func increment(ctr hw.Counter, want uint64) error {
+	n, err := ctr.Increment()
+	if err != nil {
+		return fmt.Errorf("vault: increment counter: %w", err)
+	}
+	if n != want {
+		return fmt.Errorf("vault: the machine counter moved to %d meanwhile (expected %d); reopen the vault", n, want)
+	}
+	return nil
+}
+
+// checkCounter applies the open rule (R20) to an authenticated header h,
+// with c the machine counter: h == c opens; h == c+1 is a save that crashed
+// before its increment, so the counter catches up; anything else is a
+// rollback. A Plan 1 header (no counter) opens only while the machine
+// counter is still 0 (nothing on this machine has been migrated yet: an
+// older Plan 1 copy put back after the migration is refused) and the Plan 1
+// per-vault counter is not past its generation (the Plan 1 check). It
+// reports whether h is a Plan 1 header.
+func checkCounter(h *header, ctr hw.Counter) (plan1 bool, err error) {
+	c, err := ctr.Read()
+	if err != nil {
+		return false, fmt.Errorf("vault: read counter: %w", err)
+	}
+	if h.Counter == 0 {
+		lc, ok := ctr.(hw.LegacyCounter)
+		if !ok {
+			return true, errors.New("vault: this vault predates the machine rollback counter (Plan 1 format) and " +
+				"this machine's counter cannot check its Plan 1 counter; open it once with the software counter to migrate it")
+		}
+		if c != 0 {
+			return true, fmt.Errorf("%w: this file (generation %d) predates the machine rollback counter (Plan 1 format), "+
+				"but this machine's counter is already at %d, so the vault was migrated since and this is an older copy. %s",
+				ErrRollback, h.Generation, c, rollbackRemedy)
+		}
+		l, err := lc.ReadLegacy(h.VaultID)
+		if err != nil {
+			return true, fmt.Errorf("vault: read Plan 1 counter: %w", err)
+		}
+		if h.Generation < l {
+			return true, fmt.Errorf("%w: this file is generation %d, but this machine has already seen generation %d "+
+				"of this vault. %s", ErrRollback, h.Generation, l, rollbackRemedy)
+		}
+		return true, nil
+	}
+	switch {
+	case h.Counter == c:
+		return false, nil
+	case c != ^uint64(0) && h.Counter == c+1:
+		// Written, then a crash before the increment: catch up.
+		return false, increment(ctr, h.Counter)
+	}
+	return false, rollbackErr(h.Generation, h.Counter, c)
+}
+
+// enforceCounter applies checkCounter to a just-decrypted vault; on failure
+// it closes v.
 func enforceCounter(v *Vault, h *header, ctr hw.Counter) error {
-	c, err := ctr.Read(h.VaultID)
+	plan1, err := checkCounter(h, ctr)
 	if err != nil {
 		v.Close()
-		return fmt.Errorf("vault: read counter: %w", err)
+		return err
 	}
-	if h.Generation < c {
-		v.Close()
-		return rollbackErr(h.Generation, c)
-	}
-	if h.Generation > c {
-		// The file is ahead (e.g. a crash between write and Advance, or a
-		// fresh machine): catch the counter up so older copies are refused.
-		if err := ctr.Advance(h.VaultID, h.Generation); err != nil {
-			v.Close()
-			return fmt.Errorf("vault: advance counter: %w", err)
-		}
-	}
+	v.migrated, v.needMigrate = plan1, plan1
 	return nil
 }
 
@@ -516,6 +580,14 @@ func (v *Vault) encodeWith(gen, bodyGen uint64) ([]byte, error) {
 	return v.encodeHeader(&h, bodyGen)
 }
 
+// encodeAt serialises the vault at generation gen and header counter ctr.
+// Caller holds the lock.
+func (v *Vault) encodeAt(gen, ctr uint64) ([]byte, error) {
+	h := v.hdr
+	h.Generation, h.Counter = gen, ctr
+	return v.encodeHeader(&h, gen)
+}
+
 // encodeHeader serialises the vault under header h (whose bytes become the
 // body AAD) with body generation bodyGen. Caller holds the lock.
 func (v *Vault) encodeHeader(h *header, bodyGen uint64) ([]byte, error) {
@@ -523,13 +595,19 @@ func (v *Vault) encodeHeader(h *header, bodyGen uint64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	lks, err := sealUnder(v.vdk, infoLog, v.logKey, h.VaultID)
+	return v.encodeHeaderBytes(hb, h.VaultID, bodyGen)
+}
+
+// encodeHeaderBytes seals the body under the exact header bytes hb (the
+// body AAD) and assembles the file. Caller holds the lock.
+func (v *Vault) encodeHeaderBytes(hb, vaultID []byte, bodyGen uint64) ([]byte, error) {
+	lks, err := sealUnder(v.vdk, infoLog, v.logKey, vaultID)
 	if err != nil {
 		return nil, err
 	}
 	var pks []byte
 	if len(v.oldLogKeys) > 0 {
-		if pks, err = sealUnder(v.vdk, infoPrevLog, v.oldLogKeys, h.VaultID); err != nil {
+		if pks, err = sealUnder(v.vdk, infoPrevLog, v.oldLogKeys, vaultID); err != nil {
 			return nil, err
 		}
 	}
@@ -556,10 +634,17 @@ func (v *Vault) encodeHeader(h *header, bodyGen uint64) ([]byte, error) {
 	return encodeFile(hb, sealed), nil
 }
 
-// Save writes the vault with generation+1 and then advances the rollback
-// counter, all while holding store.Lock on the vault path (store.ErrBusy is
-// returned, wrapped, if another process holds it). The file is replaced
-// atomically via store.WriteAtomic.
+// Save writes the vault with generation+1, all while holding store.Lock on
+// the vault path (store.ErrBusy is returned, wrapped, if another process
+// holds it). The file is replaced atomically via store.WriteAtomic.
+//
+// Rollback counter (R20), with c the machine counter: after a structural
+// change (anything but SetLogHead), or the first save of a Plan 1 vault,
+// the file is written with header counter c+1 and then the counter is
+// incremented; otherwise (only a new log head, or nothing) the header keeps
+// c and the counter is not touched. If the file on disk is not the one this
+// instance last read or wrote, or the counter moved past it, Save returns
+// ErrStale and writes nothing.
 func (v *Vault) Save() error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -572,29 +657,38 @@ func (v *Vault) Save() error {
 		return fmt.Errorf("vault: %w", err)
 	}
 	defer unlock()
-	c, err := v.ctr.Read(v.hdr.VaultID)
-	if err != nil {
-		return fmt.Errorf("vault: read counter: %w", err)
+	if err := v.checkOnDiskLocked(); err != nil {
+		return err
 	}
-	if c > v.hdr.Generation {
-		return ErrStale
+	c, err := v.syncCounterLocked()
+	if err != nil {
+		return err
 	}
 	// Expired transfer slots never reach disk again (old-machine hygiene
 	// after an enroll-approve whose transfer was not completed in time).
 	v.pruneExpiredTransfers(now())
+	structural := v.structural || v.needMigrate
+	hc := c
+	if structural {
+		hc = c + 1
+	}
 	gen := v.hdr.Generation + 1
-	data, err := v.encodeWith(gen, gen)
+	data, err := v.encodeAt(gen, hc)
 	if err != nil {
 		return err
 	}
 	if err := store.WriteAtomic(v.path, data); err != nil {
 		return err
 	}
-	v.hdr.Generation = gen
+	v.hdr.Generation, v.hdr.Counter = gen, hc
 	v.unsaved = nil // the enrolled handle is now referenced on disk
-	v.dirty = false
-	if err := v.ctr.Advance(v.hdr.VaultID, gen); err != nil {
-		return fmt.Errorf("vault: advance counter: %w", err)
+	v.dirty, v.structural, v.needMigrate = false, false, false
+	if structural {
+		// If this fails the file is one step ahead: the next open or Save
+		// catches the counter up.
+		if err := increment(v.ctr, hc); err != nil {
+			return err
+		}
 	}
 	// Old device handles are only deleted once the file no longer needs them.
 	for _, p := range v.pending {
@@ -604,9 +698,63 @@ func (v *Vault) Save() error {
 	return nil
 }
 
+// checkOnDiskLocked refuses with ErrStale if the file at v.path is a
+// different vault or generation than v last read or wrote: another instance
+// saved it (an audit-only save does not move the counter, so the counter
+// alone cannot tell). A missing or unparsable file is left to the write.
+// Caller holds v.mu and store.Lock.
+func (v *Vault) checkOnDiskLocked() error {
+	b, err := os.ReadFile(v.path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	h, _, _, err := parseFile(b)
+	if err != nil {
+		return nil
+	}
+	if !bytes.Equal(h.VaultID, v.hdr.VaultID) || h.Generation != v.hdr.Generation {
+		return ErrStale
+	}
+	return nil
+}
+
+// syncCounterLocked returns the machine counter c for a Save. An instance
+// whose last write was not followed by its increment (h == c+1) catches the
+// counter up first; a counter past h means another instance saved
+// structurally (ErrStale). A Plan 1 vault expects the counter still at 0.
+// Caller holds v.mu and store.Lock.
+func (v *Vault) syncCounterLocked() (uint64, error) {
+	c, err := v.ctr.Read()
+	if err != nil {
+		return 0, fmt.Errorf("vault: read counter: %w", err)
+	}
+	h := v.hdr.Counter
+	switch {
+	case v.needMigrate:
+		if c != 0 {
+			return 0, ErrStale
+		}
+		return c, nil
+	case h == c:
+		return c, nil
+	case c != ^uint64(0) && h == c+1:
+		if err := increment(v.ctr, h); err != nil {
+			return 0, err
+		}
+		return h, nil
+	case c > h:
+		return 0, ErrStale
+	}
+	return 0, rollbackErr(v.hdr.Generation, h, c)
+}
+
 // SaveNew writes the vault to dest, which must not exist (an error wrapping
-// fs.ErrExist otherwise), at generation+1 and advances the rollback counter,
-// under store.Lock on dest; afterwards v lives at dest and Save writes there.
+// fs.ErrExist otherwise), at generation+1 and machine counter c+1, then
+// increments the counter (a structural save; the header's previous counter,
+// the source machine's, is ignored), under store.Lock on dest; afterwards v lives at dest and Save writes there.
 // It is the last step of a device transfer (package transfer): the file v
 // was opened from is left untouched, so device handles queued for deletion
 // (still referenced by that file) are forgotten, not deleted.
@@ -639,33 +787,30 @@ func (v *Vault) SaveNew(dest string) (err error) {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	c, err := v.ctr.Read(v.hdr.VaultID)
+	c, err := v.ctr.Read()
 	if err != nil {
 		return fmt.Errorf("vault: read counter: %w", err)
 	}
-	if c > v.hdr.Generation {
-		return ErrStale
-	}
 	v.pruneExpiredTransfers(now())
 	gen := v.hdr.Generation + 1
-	data, err := v.encodeWith(gen, gen)
+	data, err := v.encodeAt(gen, c+1)
 	if err != nil {
 		return err
 	}
 	if err := writeNew(dest, data); err != nil {
 		return err
 	}
-	if err := v.ctr.Advance(v.hdr.VaultID, gen); err != nil {
+	if err := increment(v.ctr, c+1); err != nil {
 		if rerr := os.Remove(dest); rerr != nil {
-			return fmt.Errorf("vault: advance counter: %w; and removing the new file failed (delete %s by hand): %v", err, dest, rerr)
+			return fmt.Errorf("%w; and removing the new file failed (delete %s by hand): %v", err, dest, rerr)
 		}
-		return fmt.Errorf("vault: advance counter: %w", err)
+		return err
 	}
-	v.hdr.Generation = gen
+	v.hdr.Generation, v.hdr.Counter = gen, c+1
 	v.path = dest
 	v.unsaved = nil
 	v.pending = nil
-	v.dirty = false
+	v.dirty, v.structural, v.needMigrate = false, false, false
 	return nil
 }
 
@@ -822,7 +967,7 @@ func (v *Vault) Put(it Item) error {
 	} else {
 		v.items = append(v.items, rec)
 	}
-	v.dirty = true
+	v.dirty, v.structural = true, true
 	return nil
 }
 
@@ -838,7 +983,7 @@ func (v *Vault) Delete(id string) error {
 		return ErrNotFound
 	}
 	v.items = slices.Delete(v.items, i, i+1)
-	v.dirty = true
+	v.dirty, v.structural = true, true
 	return nil
 }
 
@@ -958,7 +1103,7 @@ func (v *Vault) ApplyPassphrase(pc *PassphraseChange) error {
 	*ds = ns
 	v.hdr.KDF = pc.kdf
 	v.setKEK(pc.kek)
-	v.dirty = true
+	v.dirty, v.structural = true, true
 	pc.applied = true
 	return nil
 }
@@ -1000,7 +1145,7 @@ func (v *Vault) EnrollDevice(pass []byte, be hw.Backend) error {
 	v.be = be
 	v.unsaved = &pendingDelete{be: be, handle: ns.Handle}
 	v.setKEK(kek)
-	v.dirty = true
+	v.dirty, v.structural = true, true
 	return nil
 }
 
@@ -1016,7 +1161,7 @@ func (v *Vault) RotateRecovery() (*recovery.Key, error) {
 	}
 	rk, err := v.installRecovery()
 	if err == nil {
-		v.dirty = true
+		v.dirty, v.structural = true, true
 	}
 	return rk, err
 }
@@ -1095,7 +1240,7 @@ func (v *Vault) Rekey() error {
 	v.hasPrevLog = true
 	v.oldLogKeys = append(v.oldLogKeys, v.logKey...)
 	copy(v.logKey, nl)
-	v.dirty = true
+	v.dirty, v.structural = true, true
 	return nil
 }
 
@@ -1161,7 +1306,7 @@ func (v *Vault) StartNewLog() (srcSeq uint64, srcMAC []byte, err error) {
 	secmem.Wipe(v.prevLogKey)
 	v.hasPrevLog = false
 	copy(v.logKey, nk)
-	v.dirty = true
+	v.dirty, v.structural = true, true
 	return srcSeq, srcMAC, nil
 }
 
@@ -1184,6 +1329,9 @@ func (v *Vault) LogHead() (seq uint64, mac []byte) {
 
 // SetLogHead records the audit-log anchor; it is persisted by the next Save
 // (the header is authenticated as the body's AAD). mac must be 32 bytes.
+// It is the one change that is not structural: a Save with only a new log
+// head does not step the machine counter (R20; see the limitations doc,
+// "Audit rollback window").
 func (v *Vault) SetLogHead(seq uint64, mac []byte) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -1196,6 +1344,15 @@ func (v *Vault) SetLogHead(seq uint64, mac []byte) error {
 	v.hdr.LogHead = &logHead{Seq: seq, MAC: bytes.Clone(mac)}
 	v.dirty = true
 	return nil
+}
+
+// Migrated reports whether this vault was opened from a Plan 1 file (no
+// machine counter in its header); its first Save wrote the counter. Callers
+// record "migrated" in the audit entry's Method.
+func (v *Vault) Migrated() bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.migrated
 }
 
 // Weak reports whether the device slot is passphrase-only (StrengthNone) or

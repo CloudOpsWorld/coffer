@@ -104,7 +104,7 @@ func TestSaveNewWritesElsewhere(t *testing.T) {
 
 	// The "new machine": its own dir, counter and backend.
 	dst := newEnv(t, soft.NewFakeHardware())
-	w, err := OpenWithKEM(src.path, tk.KEM(), dst.ctr)
+	w, err := OpenWithTransferKey(src.path, tk.KEM(), dst.ctr, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +166,7 @@ func TestSaveNewCounterFailureCleansUp(t *testing.T) {
 	dir := t.TempDir()
 	dest := filepath.Join(dir, "vault.coffer")
 	fh := soft.NewFakeHardware()
-	w, err := OpenWithKEM(src.path, tk.KEM(), lenientThenFailing{})
+	w, err := OpenWithTransferKey(src.path, tk.KEM(), failingCounter{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,18 +183,6 @@ func TestSaveNewCounterFailureCleansUp(t *testing.T) {
 	if countCalls(fh.Calls(), "Delete") != 1 {
 		t.Errorf("enrolled handle not deleted: %v", fh.Calls())
 	}
-}
-
-// lenientThenFailing reads 0 and accepts the catch-up Advance done while
-// opening (to the file's generation) but refuses any further one.
-type lenientThenFailing struct{}
-
-func (lenientThenFailing) Read([]byte) (uint64, error) { return 0, nil }
-func (lenientThenFailing) Advance(_ []byte, to uint64) error {
-	if to <= 2 {
-		return nil
-	}
-	return errors.New("counter store unavailable")
 }
 
 // A vault whose RECOVERY slot is wrapped to the transfer key opens with
@@ -240,7 +228,9 @@ func TestOpenWithTransferKeyIgnoresRecoverySlot(t *testing.T) {
 	x.Close()
 }
 
-// A failing verify (wrong vault) leaves this machine's counter untouched.
+// A failing verify (wrong vault) leaves this machine's counter untouched;
+// so does a verified one (R20: the file's counter is the source machine's,
+// and only the adopting SaveNew steps this machine's counter).
 func TestOpenWithTransferKeyVerifiesBeforeCounter(t *testing.T) {
 	src := newEnv(t, soft.NewNone())
 	v, _ := src.create(t)
@@ -263,16 +253,16 @@ func TestOpenWithTransferKeyVerifiesBeforeCounter(t *testing.T) {
 	if !bytes.Equal(seen, v.BackupSigningPublic()) {
 		t.Error("verify did not see the opened vault")
 	}
-	if c, _ := dst.ctr.Read(v.hdr.VaultID); c != 0 {
-		t.Fatalf("counter advanced to %d before verification passed", c)
+	if c, _ := dst.ctr.Read(); c != 0 {
+		t.Fatalf("counter advanced to %d by a refused transfer open", c)
 	}
 	w, err := OpenWithTransferKey(src.path, tk.KEM(), dst.ctr, func(*Vault) error { return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer w.Close()
-	if c, _ := dst.ctr.Read(v.hdr.VaultID); c != v.Generation() {
-		t.Fatalf("counter %d after a verified open, want %d", c, v.Generation())
+	if c, _ := dst.ctr.Read(); c != 0 {
+		t.Fatalf("counter %d after a verified transfer open, want 0 (untouched)", c)
 	}
 }
 

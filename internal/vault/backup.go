@@ -23,11 +23,11 @@ var (
 	// changes that are not on disk yet: save first, so that a backup labelled
 	// generation N holds exactly what generation N holds on disk.
 	ErrUnsaved = errors.New("vault: unsaved changes; save before backing up")
-	// ErrVaultKnownHere is returned by Restore (non-force) when this machine's
-	// rollback counter already knows the vault id: a copy of this vault,
-	// possibly newer than the backup, exists here and restoring elsewhere
-	// would make it unopenable. Use RestoreForce (normally over that copy).
-	ErrVaultKnownHere = errors.New("vault: this vault is already in use on this machine; restore over it with force")
+	// ErrVaultKnownHere is returned by Restore (non-force) when a vault file
+	// already exists at the destination (R20: with one machine counter there
+	// is no per-vault record any more). The error also matches fs.ErrExist.
+	// Use RestoreForce to replace that file.
+	ErrVaultKnownHere = errors.New("vault: a vault already exists at the restore destination; restore over it with force")
 )
 
 // Path returns the file path the vault was opened from or written to.
@@ -231,30 +231,30 @@ func CheckBackup(data []byte, rk *recovery.Key) (CheckedBackup, error) {
 }
 
 // Restore writes the exported vault data to dest with a new device slot for
-// be/pass and the backup's recovery slot. Restore is for a machine that does
-// not know this vault: if the rollback counter already has its vault id it
-// returns ErrVaultKnownHere (use RestoreForce), and if dest exists it returns
-// an error wrapping fs.ErrExist. Restoring is an explicit, user-driven
-// rollback, so it bypasses the rollback check for the backup's own
-// generation: the file is written at generation max(backupGen, counter)+1
-// and the counter is advanced to it.
+// be/pass and the backup's recovery slot. If dest exists it returns
+// ErrVaultKnownHere (also matching fs.ErrExist; use RestoreForce).
+// Restoring is an explicit, user-driven rollback, so the backup's own
+// header counter (from whichever machine wrote it) is ignored: the file is
+// written at generation backupGen+1 (display only) and machine counter c+1,
+// then the counter is incremented (R20: no jumps). Any other vault file
+// this machine's counter guarded is one step behind afterwards and refused.
 //
 // On any failure nothing is left behind: no dest, no lock file created by
-// this call, no enrolled device key (if advancing the counter fails, the
+// this call, no enrolled device key (if incrementing the counter fails, the
 // just-written dest is removed again).
 func Restore(backupVaultBytes []byte, rk *recovery.Key, dest string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, error) {
 	return restore(backupVaultBytes, rk, dest, pass, be, ctr, false)
 }
 
-// RestoreForce is Restore without the ErrVaultKnownHere and existing-dest
-// refusals: it atomically replaces dest (normally the original vault, which
-// it supersedes). The replaced file's device key is deleted (best effort)
+// RestoreForce is Restore without the ErrVaultKnownHere refusal: it
+// atomically replaces dest (normally the original vault, which it
+// supersedes). The replaced file's device key is deleted (best effort)
 // only if that file is an authentic copy of the same vault (same vault id
 // and its body opens under the restored VDK) and its device slot belongs to
-// be; anything else is left alone. If advancing the counter fails after the
+// be; anything else is left alone. If incrementing the counter fails after the
 // replacement, the error is returned and the complete restored file is left
 // in place (the old one is gone; opening the restored file catches the
-// counter up), with its device key kept.
+// counter up, as it is exactly one step ahead), with its device key kept.
 func RestoreForce(backupVaultBytes []byte, rk *recovery.Key, dest string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, error) {
 	return restore(backupVaultBytes, rk, dest, pass, be, ctr, true)
 }
@@ -294,12 +294,10 @@ func restore(data []byte, rk *recovery.Key, dest string, pass []byte, be hw.Back
 		}
 	}()
 	id := v.hdr.VaultID
-	c, err := ctr.Read(id)
-	if err != nil {
-		return nil, fmt.Errorf("vault: read counter: %w", err)
-	}
-	if c > 0 && !force {
-		return nil, ErrVaultKnownHere
+	if !force {
+		if _, err := os.Lstat(dest); err == nil {
+			return nil, knownHere(dest)
+		}
 	}
 	// store.Lock creates dest+".lock"; remove it on failure if we created it.
 	// (Registered before unlock, so it runs after unlock.)
@@ -316,22 +314,20 @@ func restore(data []byte, rk *recovery.Key, dest string, pass []byte, be hw.Back
 		return nil, fmt.Errorf("vault: %w", err)
 	}
 	defer unlock()
-	if c, err = ctr.Read(id); err != nil { // re-read under the lock
+	c, err := ctr.Read()
+	if err != nil {
 		return nil, fmt.Errorf("vault: read counter: %w", err)
-	}
-	if c > 0 && !force {
-		return nil, ErrVaultKnownHere
 	}
 	var oldHandle []byte
 	if _, err := os.Lstat(dest); err == nil {
 		if !force {
-			return nil, fmt.Errorf("vault: %s: %w", dest, fs.ErrExist)
+			return nil, knownHere(dest)
 		}
 		oldHandle = v.oldDeviceHandle(dest, be)
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
-	gen := max(v.hdr.Generation, c) + 1
+	gen := v.hdr.Generation + 1
 	dev, kdf, kek, err := newDeviceSlot(id, v.vdk, pass, be, "restore vault")
 	if err != nil {
 		return nil, err
@@ -341,7 +337,7 @@ func restore(data []byte, rk *recovery.Key, dest string, pass []byte, be hw.Back
 	v.be = be
 	v.hdr.KDF = kdf
 	v.hdr.Slots = []slot{dev, *rs}
-	out, err := v.encodeWith(gen, gen)
+	out, err := v.encodeAt(gen, c+1)
 	if err == nil {
 		if force {
 			err = store.WriteAtomic(dest, out)
@@ -353,17 +349,22 @@ func restore(data []byte, rk *recovery.Key, dest string, pass []byte, be hw.Back
 		be.Delete(dev.Handle)
 		return nil, err
 	}
-	v.hdr.Generation = gen
-	if err := ctr.Advance(id, gen); err != nil {
+	v.hdr.Generation, v.hdr.Counter = gen, c+1
+	if err := increment(ctr, c+1); err != nil {
 		if !force {
 			os.Remove(dest)
 			be.Delete(dev.Handle)
 		}
-		return nil, fmt.Errorf("vault: advance counter: %w", err)
+		return nil, err
 	}
 	if oldHandle != nil && !bytes.Equal(oldHandle, dev.Handle) {
 		_ = be.Delete(oldHandle)
 	}
 	ok = true
 	return v, nil
+}
+
+// knownHere is the non-force restore refusal for an existing dest.
+func knownHere(dest string) error {
+	return fmt.Errorf("%w: %s: %w", ErrVaultKnownHere, dest, fs.ErrExist)
 }
