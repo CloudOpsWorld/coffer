@@ -86,10 +86,14 @@ type Vault struct {
 	// entry's Method; stays set for the session. needMigrate: the file on
 	// disk still has that header, so the next Save is structural.
 	migrated, needMigrate bool
-	// Counter rebase (Task 11): the file on disk is guarded by prevCtr, an
-	// earlier counter kind that ctr succeeds (hw.SuccessorCounter); the
-	// next Save writes it under ctr at ctr.Read()+1. rebasedFrom names the
-	// earlier kind for the audit entry and stays set for the session.
+	// Counter rebase (Task 11). upgradeCtr: the file is guarded by ctr, an
+	// earlier counter kind (the soft counter) that upgradeCtr succeeds
+	// (hw.SuccessorCounter); RebaseCounter (explicit: `coffer device
+	// upgrade`) moves it. Then the file on disk is guarded by prevCtr and
+	// the next Save writes it under ctr at ctr.Read()+1 (setting ctr up if
+	// needed). rebasedFrom names the earlier kind for the audit entry and
+	// stays set for the session.
+	upgradeCtr  hw.Counter
 	prevCtr     hw.Counter
 	needRebase  bool
 	rebasedFrom string
@@ -531,7 +535,7 @@ func catchUp(h *header, path string, ctr hw.Counter) error {
 // enforceCounter applies checkCounter to a just-decrypted vault; on failure
 // it closes v.
 func enforceCounter(v *Vault, h *header, ctr hw.Counter) error {
-	use, rebase, err := resolveCounter(h, ctr)
+	use, upgrade, err := resolveCounter(h, ctr)
 	if err != nil {
 		v.Close()
 		return err
@@ -542,10 +546,22 @@ func enforceCounter(v *Vault, h *header, ctr hw.Counter) error {
 		return err
 	}
 	v.migrated, v.needMigrate = plan1, plan1
-	if rebase {
-		v.prevCtr, v.needRebase, v.rebasedFrom = use, true, hw.CounterKindName(h.CounterKind)
-	}
+	v.ctr, v.upgradeCtr = use, upgrade
 	return nil
+}
+
+// counterGone is the error for a vault whose hardware counter is missing
+// or reset (hw.ErrHardwareGone). coffer never re-creates it on an open:
+// whoever can delete it could otherwise reset the rollback protection.
+func counterGone(h *header, cause error) error {
+	why := "it is missing or was reset"
+	if cause != nil {
+		why = cause.Error()
+	}
+	return fmt.Errorf("%w: this vault is guarded by the %s rollback counter, but on this machine %s (TPM cleared, "+
+		"counter data deleted, or the account's protected data lost). coffer does not re-create it, as that would undo "+
+		"the rollback protection. Restore the vault from a backup with `coffer restore --force <backup>` and the "+
+		"recovery key", hw.ErrHardwareGone, hw.CounterKindName(h.CounterKind), why)
 }
 
 // resolveCounter picks the counter that guards the (authenticated) header
@@ -554,28 +570,56 @@ func enforceCounter(v *Vault, h *header, ctr hw.Counter) error {
 // next Save moves the file onto ctr); otherwise the file is refused. A
 // file guarded by the predecessor while ctr is already in use was written
 // before this machine switched counters: an older copy (rollback).
-func resolveCounter(h *header, ctr hw.Counter) (use hw.Counter, rebase bool, err error) {
+func resolveCounter(h *header, ctr hw.Counter) (use, upgrade hw.Counter, err error) {
 	want := hw.CounterKind(ctr)
 	if h.CounterKind == want {
-		return ctr, false, nil
+		if want != "" {
+			// A file of this kind exists only once the counter was set up
+			// and incremented: missing, unset or at 0 means gone.
+			used, err := hw.CounterInUse(ctr)
+			switch {
+			case errors.Is(err, hw.ErrHardwareGone):
+				return nil, nil, counterGone(h, err)
+			case err != nil:
+				return nil, nil, fmt.Errorf("vault: read counter: %w", err)
+			case !used:
+				return nil, nil, counterGone(h, nil)
+			}
+		}
+		return ctr, nil, nil
 	}
 	if s, ok := ctr.(hw.SuccessorCounter); ok {
 		if p := s.Previous(); p != nil && hw.CounterKind(p) == h.CounterKind {
 			used, err := hw.CounterInUse(ctr)
-			if err != nil {
-				return nil, false, fmt.Errorf("vault: read counter: %w", err)
+			switch {
+			case errors.Is(err, hw.ErrHardwareGone):
+				// Not set up on this machine (or deleted: indistinguishable
+				// from here; see RebaseCounter).
+			case err != nil:
+				return nil, nil, fmt.Errorf("vault: read counter: %w", err)
+			case used:
+				return nil, nil, fmt.Errorf("%w: this file (generation %d) is guarded by the %s rollback counter, but this "+
+					"machine has moved its vault to the %s counter since, so this is an older copy. %s", ErrRollback,
+					h.Generation, hw.CounterKindName(h.CounterKind), hw.CounterKindName(want), rollbackRemedy)
 			}
-			if used {
-				return nil, false, fmt.Errorf("%w: this file (generation %d) is guarded by the %s rollback counter, but this "+
-					"machine has moved its vault to the %s counter since, so this is an older copy (or a move to the %s counter "+
-					"was interrupted). %s", ErrRollback, h.Generation, hw.CounterKindName(h.CounterKind),
-					hw.CounterKindName(want), hw.CounterKindName(want), rollbackRemedy)
-			}
-			return p, true, nil
+			// Stays on the earlier counter until an explicit RebaseCounter.
+			return p, ctr, nil
 		}
 	}
-	return nil, false, fmt.Errorf("vault: this vault is guarded by the %s rollback counter, which this coffer does not use "+
-		"on this machine (it uses the %s counter): if that hardware is only unavailable at the moment, fix that first; "+
+	if want == "" {
+		// The hardware counter this file is guarded by was not reachable
+		// when this coffer chose its backends (it fell back to the soft
+		// counter): most likely a passing problem (TPM permissions, a
+		// locked-down session). Restoring would make things worse: the
+		// restored file would be soft-guarded, and refused once the
+		// hardware counter is back. Not hw.ErrHardwareGone.
+		return nil, nil, fmt.Errorf("vault: this vault is guarded by the %s rollback counter, which is not reachable "+
+			"now (this coffer fell back to the software counter; `coffer status` says why). Fix that and try again; "+
+			"do NOT restore from a backup unless that hardware is gone for good",
+			hw.CounterKindName(h.CounterKind))
+	}
+	return nil, nil, fmt.Errorf("vault: this vault is guarded by the %s rollback counter, which this coffer does not use "+
+		"on this machine (it uses the %s counter): if that counter is only unavailable at the moment, fix that first; "+
 		"otherwise restore the vault from a backup with `coffer restore --force` and the recovery key",
 		hw.CounterKindName(h.CounterKind), hw.CounterKindName(want))
 }
@@ -906,6 +950,11 @@ func (v *Vault) SaveNew(dest string) (err error) {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
+	if v.upgradeCtr != nil {
+		// A new file (another path or machine) starts on the machine's
+		// own counter, not the earlier one this vault was opened under.
+		v.ctr, v.upgradeCtr = v.upgradeCtr, nil
+	}
 	if err := hw.PrepareCounter(v.ctr); err != nil {
 		return fmt.Errorf("vault: set up the rollback counter: %w", err)
 	}
@@ -933,7 +982,7 @@ func (v *Vault) SaveNew(dest string) (err error) {
 	v.unsaved = nil
 	v.pending = nil
 	v.dirty, v.structural, v.needMigrate = false, false, false
-	v.needRebase, v.prevCtr = false, nil
+	v.needRebase, v.prevCtr, v.upgradeCtr = false, nil, nil
 	return nil
 }
 
@@ -1478,10 +1527,43 @@ func (v *Vault) Migrated() bool {
 	return v.migrated
 }
 
-// CounterRebased describes a counter rebase of this session ("soft →
-// dpapi"), or "" if none: the vault was opened under an earlier counter
-// kind and its first Save moved it onto the machine's counter. Callers
-// record it in the audit entry's Method, as for Migrated.
+// CounterUpgrade names the machine counter this vault can move to with
+// RebaseCounter ("" if none): it was opened under the earlier (soft)
+// counter while the machine's counter succeeds it and is not in use yet.
+func (v *Vault) CounterUpgrade() string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.upgradeCtr == nil {
+		return ""
+	}
+	return hw.CounterKindName(hw.CounterKind(v.upgradeCtr))
+}
+
+// RebaseCounter moves the vault from the earlier (soft) counter it was
+// opened under onto this machine's successor counter (CounterUpgrade) at
+// the next Save, a structural save that sets the counter up if needed
+// (header counter := Read()+1, write, Increment; the earlier counter is
+// then retired with one Increment). It is explicit (`coffer device
+// upgrade`), never part of an open: a hardware counter that is missing
+// cannot be told apart from one that was deleted, so creating it is left
+// to a deliberate, authenticated user action.
+func (v *Vault) RebaseCounter() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed {
+		return ErrClosed
+	}
+	if v.upgradeCtr == nil || v.needRebase {
+		return errors.New("vault: no rollback counter to move to")
+	}
+	v.rebasedFrom = hw.CounterKindName(hw.CounterKind(v.ctr))
+	v.prevCtr, v.ctr, v.upgradeCtr = v.ctr, v.upgradeCtr, nil
+	v.needRebase, v.dirty = true, true
+	return nil
+}
+
+// CounterRebased names the counter move ("soft → dpapi") done by this
+// session's RebaseCounter, or "".
 func (v *Vault) CounterRebased() string {
 	v.mu.Lock()
 	defer v.mu.Unlock()

@@ -9,6 +9,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"time"
 
 	"coffer/internal/dbus"
 	"coffer/internal/hw"
@@ -22,6 +24,10 @@ import (
 // (spec §6.7).
 const TSSHint = "the TPM (/dev/tpmrm0) is not accessible to you: add yourself to group tss " +
 	"(sudo usermod -aG tss $USER, then log out and in again) to protect the vault with the TPM"
+
+// nvCounterKind is the header counter kind of the NV counter: it names
+// the index, so a file is only ever checked against coffer's own index.
+var nvCounterKind = fmt.Sprintf("tpm-nv:0x%08x", uint32(tpm2.CofferNVIndex))
 
 // pinFile is tpmhw's presence-PIN handle file in the data directory.
 const pinFile = "presence-pin.tpm2"
@@ -62,7 +68,7 @@ func linuxProbe(dir string, open tpmhw.Opener) probe {
 			}
 			return ""
 		},
-		counterKind: "tpm-nv",
+		counterKind: nvCounterKind,
 		counter: func() (hw.Counter, error) {
 			if tpmErr != nil {
 				return nil, tpmErr
@@ -96,9 +102,57 @@ func linuxProbe(dir string, open tpmhw.Opener) probe {
 			name += ", else the TPM-checked PIN (pinentry)"
 		}
 		links = append(links, soft.NewPresence(false))
-		return links, name + ", else the " + terminalPresenceName, nil
+		lc := linuxChain{chain: links, pinPath: filepath.Join(dir, pinFile), tpm: tpmErr == nil, onBus: fprintdOnBus}
+		return lc, name + ", else the " + terminalPresenceName, nil
 	}
 	return p
+}
+
+// linuxChain is the Linux presence chain. It needs the agent's terminal
+// (hw.TerminalPresence: no auto-started detached agent) when no link but
+// the terminal one can ask: no TPM presence PIN is enrolled and fprintd is
+// neither running nor bus-activatable. (fprintd present but without an
+// enrolled finger is not detected: such an agent reports "cannot ask",
+// exit 5.)
+type linuxChain struct {
+	chain
+	pinPath string
+	tpm     bool
+	onBus   func() bool
+}
+
+func (c linuxChain) NeedsTerminal() bool {
+	if c.tpm {
+		if _, err := os.Stat(c.pinPath); err == nil {
+			return false
+		}
+	}
+	return !c.onBus()
+}
+
+// fprintdName is fprintd's well-known D-Bus name.
+const fprintdName = "net.reactivated.Fprint"
+
+// fprintdOnBus reports whether fprintd is running or activatable on the
+// system bus (read-only bus queries; no device is touched).
+func fprintdOnBus() bool {
+	sys, err := dbus.SystemBus()
+	if err != nil {
+		return false
+	}
+	defer sys.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := sys.GetNameOwner(ctx, fprintdName); err == nil {
+		return true
+	}
+	body, err := sys.CallContext(ctx, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+		"ListActivatableNames")
+	if err != nil || len(body) != 1 {
+		return false
+	}
+	names, _ := body[0].([]string)
+	return slices.Contains(names, fprintdName)
 }
 
 // fprintdPresence connects to the system bus for each confirmation, so the
@@ -143,12 +197,12 @@ func (n nvCounter) Increment() (uint64, error) {
 
 func (nvCounter) Strength() hw.Strength { return hw.StrengthHardware }
 
+// InUse: a missing index is tpmhw.ErrCounterGone (matching
+// hw.ErrHardwareGone), never "not in use": the vault then refuses a
+// tpm-nv file and offers a soft file only an explicit rebase.
 func (n nvCounter) InUse() (bool, error) {
-	_, err := n.Read()
-	if errors.Is(err, tpmhw.ErrCounterGone) {
-		return false, nil
-	}
-	return err == nil, err
+	v, err := n.Read()
+	return err == nil && v > 0, err
 }
 
 func (n nvCounter) Provision() error {

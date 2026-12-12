@@ -113,8 +113,10 @@ type Status struct {
 	Notes    []string `json:"notes,omitempty"`    // every fallback taken
 	// Protection describes the unlocked vault's device slot; Upgrade: it is
 	// weak and the backend is hardware (`coffer device upgrade` applies).
-	Protection string `json:"protection,omitempty"`
-	Upgrade    bool   `json:"upgrade,omitempty"`
+	// CounterUpgrade: the machine counter the vault can move to.
+	Protection     string `json:"protection,omitempty"`
+	Upgrade        bool   `json:"upgrade,omitempty"`
+	CounterUpgrade string `json:"counter_upgrade,omitempty"`
 }
 
 // UnlockInfo is the Data of a successful unlock.

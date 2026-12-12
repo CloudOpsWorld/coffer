@@ -104,9 +104,11 @@ func TestAutoSpawnWithOSPresence(t *testing.T) {
 	}
 }
 
-// The unlock entry records the counter rebase, the fallbacks of the
-// selection, and the machine counter.
-func TestUnlockMethodRecordsRebaseAndFallbacks(t *testing.T) {
+// The unlock entry records the machine counter, a counter the vault can
+// move to, and the selection's fallbacks; the move itself is explicit
+// (device-upgrade, counter only here: the slot already uses the hardware
+// backend), checks the passphrase and is audited.
+func TestUnlockMethodAndCounterUpgrade(t *testing.T) {
 	var hc *kindCounter
 	e := newEnv(t, soft.NewPresence(true), 0, func(s *Server) {
 		hc = &kindCounter{Counter: soft.NewCounter(filepath.Join(filepath.Dir(s.Vault), "hw")), prev: s.Counter}
@@ -118,21 +120,40 @@ func TestUnlockMethodRecordsRebaseAndFallbacks(t *testing.T) {
 		t.Fatal(err)
 	}
 	ue, _ := lastOfKind(e.events(t), audit.KindUnlock)
-	for _, want := range []string{"rollback counter moved soft → fake-nv", "fallbacks: presence: no OS prompt (test)",
-		"rollback counter fake-nv (software)"} {
+	for _, want := range []string{"guarded by the soft counter, fake-nv counter available",
+		"fallbacks: presence: no OS prompt (test)", "rollback counter fake-nv (software)"} {
 		if !strings.Contains(ue.Method, want) {
 			t.Errorf("unlock Method %q lacks %q", ue.Method, want)
 		}
 	}
-	if v, _ := hc.Read(); v != 1 {
-		t.Fatalf("the unlock's save did not rebase onto the new counter: %d", v)
+	if v, _ := hc.Read(); v != 0 {
+		t.Fatalf("the unlock moved the vault onto the new counter (%d): only device-upgrade may", v)
 	}
 	st, err := c.Status()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Counter != "fake-nv (software)" || len(st.Notes) != 1 || !strings.HasPrefix(st.Protection, "fake-hardware backend") {
+	if st.Counter != "fake-nv (software)" || len(st.Notes) != 1 || !st.Upgrade || st.CounterUpgrade != "fake-nv" {
 		t.Fatalf("status %+v", st)
+	}
+	if err := c.DeviceUpgrade([]byte("wrong passphrase")); !errors.Is(err, ErrWrongPassphrase) {
+		t.Fatalf("wrong passphrase: %v", err)
+	}
+	if err := c.DeviceUpgrade(pass); err != nil {
+		t.Fatalf("counter upgrade: %v", err)
+	}
+	if v, _ := hc.Read(); v != 1 {
+		t.Fatalf("new counter at %d after the upgrade, want 1", v)
+	}
+	up, ok := lastOfKind(e.events(t), audit.KindDeviceUpgrade)
+	if !ok || !strings.HasSuffix(up.Method, "; rollback counter soft → fake-nv") {
+		t.Fatalf("device-upgrade entry %+v", up)
+	}
+	if st, _ := c.Status(); st.Upgrade || st.CounterUpgrade != "" {
+		t.Fatalf("status after the upgrade: %+v", st)
+	}
+	if err := c.DeviceUpgrade(pass); err == nil || !strings.Contains(err.Error(), "already uses") {
+		t.Fatalf("second upgrade: %v", err)
 	}
 }
 
@@ -269,11 +290,15 @@ func TestDeviceUpgrade(t *testing.T) {
 	}
 	evs := (&env{logPath: srv.Log}).events(t)
 	up, ok := lastOfKind(evs, audit.KindDeviceUpgrade)
-	if !ok || !up.Keyed || up.Method != "from rec-none backend, passphrase-only (weak) to fake-hardware backend, hardware" {
+	if !ok || !up.Keyed || up.Method != "from rec-none backend, passphrase-only (weak) to fake-hardware backend, hardware; "+
+		"rollback counter soft → fake-nv" {
 		t.Fatalf("device-upgrade entry %+v", up)
 	}
 	if err := c.DeviceUpgrade(pass); err == nil || !strings.Contains(err.Error(), "already uses") {
 		t.Fatalf("second upgrade: %v", err)
+	}
+	if v, _ := hc.Read(); v != 1 {
+		t.Fatalf("the upgrade did not move the vault onto the new counter: %d", v)
 	}
 	// Locked and reopened with the new backend under the new counter.
 	if err := c.Lock(); err != nil {

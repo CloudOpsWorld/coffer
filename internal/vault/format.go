@@ -256,13 +256,14 @@ func (h *header) validate() error {
 }
 
 // validCounterKind bounds the (unauthenticated until the body opens)
-// counter kind: "" or at most 32 of [a-z0-9-].
+// counter kind: "" or at most 32 of [a-z0-9:-] (e.g. "dpapi",
+// "tpm-nv:0x01ac0ffe").
 func validCounterKind(k string) bool {
 	if len(k) > 32 {
 		return false
 	}
 	for _, c := range k {
-		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == ':') {
 			return false
 		}
 	}

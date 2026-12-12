@@ -143,13 +143,20 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 	case "rotate-recovery":
 		return change{item: "vault", reason: "rotate recovery key"}, nil
 	case "device-upgrade":
-		if s.Backend.Strength() != hw.StrengthHardware {
+		slotMove, ctrMove := s.upgrades(v)
+		switch {
+		case slotMove && ctrMove != "":
+			return change{item: "vault", reason: "move the vault to the " + s.Backend.Name() + " device key and the " +
+				ctrMove + " rollback counter"}, nil
+		case slotMove:
+			return change{item: "vault", reason: "move the vault to the " + s.Backend.Name() + " device key"}, nil
+		case ctrMove != "":
+			return change{item: "vault", reason: "move the vault to the " + ctrMove + " rollback counter"}, nil
+		case s.Backend.Strength() != hw.StrengthHardware:
 			return change{}, errors.New("no hardware device backend is available on this machine (see `coffer status`)")
 		}
-		if strings.HasPrefix(v.Protection(), s.Backend.Name()+" backend,") {
-			return change{}, fmt.Errorf("the vault already uses the %s backend", s.Backend.Name())
-		}
-		return change{item: "vault", reason: "move the vault to the " + s.Backend.Name() + " device key"}, nil
+		return change{}, fmt.Errorf("the vault already uses the %s backend and the %s rollback counter", s.Backend.Name(),
+			hw.CounterKindName(hw.CounterKind(s.Counter)))
 	case "rekey":
 		return change{item: "vault", reason: "rekey vault"}, nil
 	case "enroll-approve":
@@ -278,7 +285,13 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 	case perr == nil && q.Op == "passwd":
 		pc, pcErr = v.PreparePassphrase(q.Secret) // s.mu not held
 	case perr == nil && q.Op == "device-upgrade":
-		dc, pcErr = v.PrepareDevice(q.Secret, s.Backend) // s.mu not held; may prompt
+		// s.mu not held; may prompt. A counter-only move still checks the
+		// passphrase.
+		if slotMove, _ := s.upgrades(v); slotMove {
+			dc, pcErr = v.PrepareDevice(q.Secret, s.Backend)
+		} else {
+			pcErr = v.VerifyPassphrase(q.Secret)
+		}
 	}
 	defer pc.Discard() // after s.mu is released; a no-op once applied
 	defer dc.Discard()
@@ -337,7 +350,7 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 	case "enroll-approve":
 		return s.opEnrollApprove(s.v, &r, q, ch)
 	case "device-upgrade":
-		return s.opDeviceUpgrade(s.v, &r, dc)
+		return s.opDeviceUpgrade(s.v, &r, ch, dc)
 	}
 	return s.keyOp(s.v, &r, q, pc)
 }
@@ -463,23 +476,50 @@ func (s *Server) keyOp(v *vault.Vault, r *policy.Requester, q *Request, pc *vaul
 	return fail(ErrBadRequest)
 }
 
-// opDeviceUpgrade applies dc, prepared by mutate without s.mu (passphrase
-// check, new device key), saves (a structural save; the old device key is
-// deleted after it) and audits the move from → to.
-func (s *Server) opDeviceUpgrade(v *vault.Vault, r *policy.Requester, dc *vault.DeviceChange) Response {
+// upgrades reports what `coffer device upgrade` would move (v's own lock
+// suffices: s.Backend is fixed):
+// the device slot (a hardware backend the slot does not use yet) and the
+// rollback counter (the kind CounterUpgrade names, or "").
+func (s *Server) upgrades(v *vault.Vault) (slotMove bool, ctrMove string) {
+	slotMove = s.Backend.Strength() == hw.StrengthHardware &&
+		!strings.HasPrefix(v.Protection(), s.Backend.Name()+" backend,")
+	return slotMove, v.CounterUpgrade()
+}
+
+// opDeviceUpgrade applies dc (if the slot moves), prepared by mutate
+// without s.mu (passphrase check, new device key), and the explicit
+// rollback-counter rebase (if the machine counter succeeds the vault's),
+// saves (structural; the counter is set up by this save if needed, and the
+// old device key deleted after it) and audits the move from → to.
+func (s *Server) opDeviceUpgrade(v *vault.Vault, r *policy.Requester, ch change, dc *vault.DeviceChange) Response {
+	slotMove, ctrMove := s.upgrades(v)
+	if slotMove != (dc != nil) {
+		return fail(ErrConflict) // changed since the confirmation
+	}
 	from := v.Protection()
-	if err := v.ApplyDevice(dc); err != nil {
-		if errors.Is(err, vault.ErrSlotChanged) {
-			return fail(ErrConflict)
+	if dc != nil {
+		if err := v.ApplyDevice(dc); err != nil {
+			if errors.Is(err, vault.ErrSlotChanged) {
+				return fail(ErrConflict)
+			}
+			return fail(err) // nothing changed
 		}
-		return fail(err) // nothing changed
+	}
+	if ctrMove != "" {
+		if err := v.RebaseCounter(); err != nil {
+			s.discardLocked("device-upgrade", r)
+			return fail(err)
+		}
 	}
 	if err := v.Save(); err != nil {
 		s.discardLocked("device-upgrade", r)
 		return fail(err)
 	}
 	e := event(audit.KindDeviceUpgrade, r)
-	e.Item, e.Method = "vault", "from "+from+" to "+v.Protection()
+	e.Item, e.Method = ch.item, "from "+from+" to "+v.Protection()
+	if rb := v.CounterRebased(); rb != "" {
+		e.Method += "; rollback counter " + rb
+	}
 	return s.doneAfterSave(e)
 }
 

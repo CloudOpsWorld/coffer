@@ -146,8 +146,15 @@ func cmdStatus(e *Env, args []string) error {
 		fmt.Fprintln(e.Stdout, "WARNING: passphrase-only protection (no hardware key)")
 	}
 	if st.Upgrade {
-		fmt.Fprintf(e.Stdout, "suggestion: this machine has a hardware device key (%s): run `coffer device upgrade` "+
-			"to protect the vault with it\n", clean(st.Backend))
+		what := "hardware device key (" + clean(st.Backend) + ")"
+		switch {
+		case st.CounterUpgrade != "" && st.Weak:
+			what += " and the " + clean(st.CounterUpgrade) + " rollback counter"
+		case st.CounterUpgrade != "":
+			what = clean(st.CounterUpgrade) + " rollback counter"
+		}
+		fmt.Fprintf(e.Stdout, "suggestion: this machine has a %s: run `coffer device upgrade` to protect the vault "+
+			"with it\n", what)
 	}
 	return nil
 }

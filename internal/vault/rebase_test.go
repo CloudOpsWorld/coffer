@@ -32,10 +32,11 @@ type provCounter struct {
 	calls int
 }
 
+// InUse follows hw.ProvisionedCounter: a counter not set up is
+// ErrHardwareGone, never (false, nil).
 func (c *provCounter) InUse() (bool, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.set, nil
+	v, err := c.Read()
+	return err == nil && v > 0, err
 }
 
 func (c *provCounter) Provision() error {
@@ -73,9 +74,10 @@ func headerOf(t *testing.T, path string) *header {
 	return h
 }
 
-// A vault guarded by the soft counter opens under it and its next save
-// moves it onto the successor counter (header := new.Read()+1, increment);
-// the soft counter is retired, and the pre-rebase file is refused.
+// A vault guarded by the soft counter opens under it and stays there (its
+// saves too) until an explicit RebaseCounter: the next save then moves it
+// onto the successor counter (header := new.Read()+1, increment); the soft
+// counter is retired, and the pre-rebase file is refused.
 func TestCounterRebase(t *testing.T) {
 	e := newEnv(t, soft.NewNone())
 	v, _ := e.create(t)
@@ -84,8 +86,6 @@ func TestCounterRebase(t *testing.T) {
 		t.Fatal(err)
 	}
 	v.Close()
-	softBefore := machineCount(t, e.ctr)
-	old, _ := os.ReadFile(e.path)
 
 	hc := newHWCounter(t, e.ctr) // never used yet (in use = it would refuse)
 	w, err := Open(e.path, pass, e.be, hc)
@@ -93,17 +93,31 @@ func TestCounterRebase(t *testing.T) {
 		t.Fatalf("Open under the successor: %v", err)
 	}
 	defer w.Close()
-	if got := w.CounterRebased(); got != "soft → test-hw" {
-		t.Fatalf("CounterRebased = %q", got)
+	if got := w.CounterUpgrade(); got != "test-hw" {
+		t.Fatalf("CounterUpgrade = %q", got)
 	}
-	if h := headerOf(t, e.path); h.CounterKind != "" {
-		t.Fatalf("open wrote the file: kind %q", h.CounterKind)
-	}
-	if err := w.SetLogHead(3, bytes.Repeat([]byte{3}, 32)); err != nil { // even an audit-only save rebases
+	// Ordinary saves stay on the soft counter.
+	putAll(t, w, sampleItems()[2:3])
+	if err := w.Save(); err != nil {
 		t.Fatal(err)
+	}
+	if h := headerOf(t, e.path); h.CounterKind != "" || machineCount(t, hc) != 0 || w.CounterRebased() != "" {
+		t.Fatalf("an ordinary save moved the counter: kind %q, test-hw at %d", h.CounterKind, machineCount(t, hc))
+	}
+	softBefore := machineCount(t, e.ctr)
+	old, _ := os.ReadFile(e.path)
+
+	if err := w.RebaseCounter(); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.RebaseCounter(); err == nil {
+		t.Fatal("a second RebaseCounter was accepted")
 	}
 	if err := w.Save(); err != nil {
 		t.Fatalf("rebasing save: %v", err)
+	}
+	if got := w.CounterRebased(); got != "soft → test-hw" || w.CounterUpgrade() != "" {
+		t.Fatalf("CounterRebased = %q, CounterUpgrade %q", got, w.CounterUpgrade())
 	}
 	h := headerOf(t, e.path)
 	if h.CounterKind != "test-hw" || h.Counter != 1 || machineCount(t, hc) != 1 {
@@ -112,8 +126,7 @@ func TestCounterRebase(t *testing.T) {
 	if got := machineCount(t, e.ctr); got != softBefore+1 {
 		t.Fatalf("soft counter %d, want retired to %d", got, softBefore+1)
 	}
-	// Later saves are ordinary saves under the new counter.
-	putAll(t, w, sampleItems()[2:3])
+	putAll(t, w, sampleItems()[3:4])
 	if err := w.Save(); err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +138,7 @@ func TestCounterRebase(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
-	if x.CounterRebased() != "" {
+	if x.CounterRebased() != "" || x.CounterUpgrade() != "" {
 		t.Fatal("a file already under the counter reports a rebase")
 	}
 	x.Close()
@@ -139,8 +152,9 @@ func TestCounterRebase(t *testing.T) {
 	}
 }
 
-// A soft-guarded file is refused once the successor counter is in use,
-// and a file guarded by a kind this machine does not use is refused.
+// A soft-guarded file is refused once the successor counter is in use; a
+// file guarded by a kind this machine does not use is refused; a hardware
+// file is never downgraded to the soft counter.
 func TestCounterRebaseRefusals(t *testing.T) {
 	e := newEnv(t, soft.NewNone())
 	v, _ := e.create(t)
@@ -155,10 +169,48 @@ func TestCounterRebaseRefusals(t *testing.T) {
 	if _, err := Open(e.path, pass, e.be, other); err == nil || !strings.Contains(err.Error(), "restore") {
 		t.Fatalf("soft file under an unrelated counter: %v", err)
 	}
+
+	// Header says test-hw, the selection fell back to soft: refused (not
+	// opened under the soft counter), and not as "restore".
+	he := newEnv(t, soft.NewNone())
+	hv, _, err := Create(filepath.Join(t.TempDir(), "hw.coffer"), pass, he.be, newHWCounter(t, he.ctr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hpath := hv.path
+	hv.Close()
+	_, err = Open(hpath, pass, he.be, soft.NewCounter(t.TempDir()))
+	if err == nil || errors.Is(err, hw.ErrHardwareGone) || !strings.Contains(err.Error(), "not reachable") ||
+		!strings.Contains(err.Error(), "do NOT restore") {
+		t.Fatalf("hardware file under the soft fallback: %v", err)
+	}
 }
 
-// A counter that needs a setup is provisioned by Create (first setup) and
-// by the rebase, never by an ordinary open.
+// A hardware counter whose data was deleted or reset (a DPAPI/Keychain
+// counter reads 0 again) makes its files refuse with ErrHardwareGone.
+func TestCounterResetIsGone(t *testing.T) {
+	e := newEnv(t, soft.NewNone())
+	cdir := t.TempDir()
+	hc := hwCounter{Counter: soft.NewCounter(cdir), prev: e.ctr}
+	v, rk, err := Create(e.path, pass, e.be, hc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rk.Wipe()
+	v.Close()
+	if err := os.RemoveAll(cdir); err != nil {
+		t.Fatal(err)
+	}
+	_, err = Open(e.path, pass, e.be, hwCounter{Counter: soft.NewCounter(cdir), prev: e.ctr})
+	if !errors.Is(err, hw.ErrHardwareGone) || !strings.Contains(err.Error(), "coffer restore --force") {
+		t.Fatalf("open with the counter data deleted: %v, want ErrHardwareGone with restore guidance", err)
+	}
+}
+
+// A counter that needs a setup (an NV index) is provisioned by Create and
+// by an explicit rebase, never by an open: a missing index refuses the
+// files guarded by it and is not redefined; a soft file under a machine
+// whose index is missing stays on the soft counter.
 func TestCounterProvisioning(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "vault.coffer")
@@ -172,29 +224,36 @@ func TestCounterProvisioning(t *testing.T) {
 	if pc.calls != 1 || headerOf(t, path).CounterKind != "test-hw" {
 		t.Fatalf("Create: %d provisions, kind %q", pc.calls, headerOf(t, path).CounterKind)
 	}
-	// The counter vanishes (TPM cleared): the open reports it, no re-setup.
+	// The index is deleted after provisioning: refused, not redefined.
 	pc.set = false
-	if _, err := Open(path, pass, soft.NewNone(), pc); !errors.Is(err, hw.ErrHardwareGone) {
+	if _, err := Open(path, pass, soft.NewNone(), pc); !errors.Is(err, hw.ErrHardwareGone) ||
+		!strings.Contains(err.Error(), "coffer restore --force") {
 		t.Fatalf("open with the counter gone: %v, want ErrHardwareGone", err)
 	}
-	if pc.calls != 1 {
+	if pc.calls != 1 || pc.set {
 		t.Fatal("an open provisioned the counter")
 	}
 
-	// Rebase onto a counter not set up yet: the rebasing save sets it up.
+	// Explicit rebase onto a counter not set up yet: its save sets it up.
 	e := newEnv(t, soft.NewNone())
 	sv, _ := e.create(t)
 	sv.Close()
 	pc2 := &provCounter{hwCounter: newHWCounter(t, e.ctr)}
 	w, err := Open(e.path, pass, e.be, pc2)
 	if err != nil {
-		t.Fatalf("open for rebase: %v", err)
+		t.Fatalf("open with the index missing: %v", err)
 	}
 	defer w.Close()
-	if pc2.calls != 0 {
-		t.Fatal("the open provisioned the counter")
-	}
 	putAll(t, w, sampleItems()[:1])
+	if err := w.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if pc2.calls != 0 || headerOf(t, e.path).CounterKind != "" {
+		t.Fatal("an open or ordinary save provisioned the counter")
+	}
+	if err := w.RebaseCounter(); err != nil {
+		t.Fatal(err)
+	}
 	if err := w.Save(); err != nil {
 		t.Fatal(err)
 	}
@@ -203,8 +262,8 @@ func TestCounterProvisioning(t *testing.T) {
 	}
 }
 
-// A Plan 1 vault migrates under the soft counter (its Plan 1 check) and is
-// rebased onto the successor in the same first save.
+// A Plan 1 vault migrates under the soft counter (its Plan 1 check) even
+// when the machine has a successor counter; an explicit rebase follows.
 func TestPlan1MigratesThenRebases(t *testing.T) {
 	src := newEnv(t, soft.NewNone())
 	sv, _ := src.create(t)
@@ -222,14 +281,23 @@ func TestPlan1MigratesThenRebases(t *testing.T) {
 		t.Fatalf("open Plan 1 under the successor: %v", err)
 	}
 	defer v.Close()
-	if !v.Migrated() || v.CounterRebased() != "soft → test-hw" {
-		t.Fatalf("Migrated %v, CounterRebased %q", v.Migrated(), v.CounterRebased())
+	if !v.Migrated() || v.CounterUpgrade() != "test-hw" {
+		t.Fatalf("Migrated %v, CounterUpgrade %q", v.Migrated(), v.CounterUpgrade())
+	}
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if h := headerOf(t, path); h.CounterKind != "" || h.Counter != 1 || machineCount(t, softCtr) != 1 {
+		t.Fatalf("migration: header kind %q counter %d", h.CounterKind, h.Counter)
+	}
+	if err := v.RebaseCounter(); err != nil {
+		t.Fatal(err)
 	}
 	if err := v.Save(); err != nil {
 		t.Fatal(err)
 	}
 	if h := headerOf(t, path); h.CounterKind != "test-hw" || h.Counter != 1 {
-		t.Fatalf("header kind %q counter %d", h.CounterKind, h.Counter)
+		t.Fatalf("rebase: header kind %q counter %d", h.CounterKind, h.Counter)
 	}
 }
 

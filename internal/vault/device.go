@@ -46,36 +46,7 @@ func (dc *DeviceChange) Discard() {
 // backend than the slot's. The vault must have been opened with its device
 // slot (Open), so that its current backend is known.
 func (v *Vault) PrepareDevice(pass []byte, be hw.Backend) (*DeviceChange, error) {
-	v.mu.Lock()
-	if v.closed {
-		v.mu.Unlock()
-		return nil, ErrClosed
-	}
-	ds := v.hdr.deviceSlot()
-	if ds == nil || v.be == nil || v.be.Name() != ds.Backend {
-		v.mu.Unlock()
-		return nil, errors.New("vault: no device backend for this vault; unlock it with its passphrase first")
-	}
-	cur := *ds
-	cur.Handle, cur.Wrapped = bytes.Clone(ds.Handle), bytes.Clone(ds.Wrapped)
-	oldBe, oldKDF := v.be, v.hdr.KDF
-	oldKDF.Salt = bytes.Clone(oldKDF.Salt)
-	vaultID := bytes.Clone(v.hdr.VaultID)
-	v.mu.Unlock()
-
-	if be.Name() == cur.Backend {
-		return nil, fmt.Errorf("vault: the device slot already uses the %s backend", be.Name())
-	}
-	// The current passphrase must unwrap the vault key through the current
-	// slot: the upgrade wraps the vault key under this passphrase, so it
-	// must not double as an unchecked passphrase change.
-	kek, err := deviceKEK(oldBe, cur.Handle, pass, oldKDF, "verify passphrase")
-	if err != nil {
-		return nil, err
-	}
-	vdk, err := cur.openDevice(vaultID, kek)
-	secmem.Wipe(kek)
-	secmem.Wipe(vdk)
+	cur, vaultID, err := v.verifyPassphrase(pass, be)
 	if err != nil {
 		return nil, err
 	}
@@ -96,6 +67,54 @@ func (v *Vault) PrepareDevice(pass []byte, be hw.Backend) (*DeviceChange, error)
 	dc.kek = sym.KEK(hwSecret, passKey)
 	secmem.Wipe(hwSecret)
 	return dc, nil
+}
+
+// VerifyPassphrase checks pass against the current device slot
+// (ErrWrongPassphrase if it does not unwrap the vault key; the slot's
+// backend may prompt). Done without holding the vault's lock.
+func (v *Vault) VerifyPassphrase(pass []byte) error {
+	_, _, err := v.verifyPassphrase(pass, nil)
+	return err
+}
+
+// verifyPassphrase checks pass against the current device slot and returns
+// a copy of the slot and the vault id. With be set, the slot must use
+// another backend than be.
+func (v *Vault) verifyPassphrase(pass []byte, be hw.Backend) (slot, []byte, error) {
+	v.mu.Lock()
+	if v.closed {
+		v.mu.Unlock()
+		return slot{}, nil, ErrClosed
+	}
+	ds := v.hdr.deviceSlot()
+	if ds == nil || v.be == nil || v.be.Name() != ds.Backend {
+		v.mu.Unlock()
+		return slot{}, nil, errors.New("vault: no device backend for this vault; unlock it with its passphrase first")
+	}
+	cur := *ds
+	cur.Handle, cur.Wrapped = bytes.Clone(ds.Handle), bytes.Clone(ds.Wrapped)
+	oldBe, oldKDF := v.be, v.hdr.KDF
+	oldKDF.Salt = bytes.Clone(oldKDF.Salt)
+	vaultID := bytes.Clone(v.hdr.VaultID)
+	v.mu.Unlock()
+
+	if be != nil && be.Name() == cur.Backend {
+		return slot{}, nil, fmt.Errorf("vault: the device slot already uses the %s backend", be.Name())
+	}
+	// The current passphrase must unwrap the vault key through the current
+	// slot: a device upgrade wraps the vault key under this passphrase, so
+	// it must not double as an unchecked passphrase change.
+	kek, err := deviceKEK(oldBe, cur.Handle, pass, oldKDF, "verify passphrase")
+	if err != nil {
+		return slot{}, nil, err
+	}
+	vdk, err := cur.openDevice(vaultID, kek)
+	secmem.Wipe(kek)
+	secmem.Wipe(vdk)
+	if err != nil {
+		return slot{}, nil, err
+	}
+	return cur, vaultID, nil
 }
 
 // ApplyDevice installs a prepared device change in memory (persisted by

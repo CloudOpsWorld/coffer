@@ -93,7 +93,9 @@ func (s *Server) opStatus() Response {
 	st.Presence, st.Counter, st.Notes = s.PresenceName, hw.DescribeCounter(s.Counter), s.Notes
 	if s.v != nil {
 		st.Protection = s.v.Protection()
-		st.Upgrade = st.Weak && s.Backend.Strength() == hw.StrengthHardware
+		slotMove, ctrMove := s.upgrades(s.v)
+		st.Upgrade = slotMove && st.Weak || ctrMove != ""
+		st.CounterUpgrade = ctrMove
 	}
 	st.SSH, st.SSHEndpoint = s.sshEndpoint != "", s.sshEndpoint
 	if !st.SSH {
@@ -188,9 +190,10 @@ func (s *Server) unlockMethod(v *vault.Vault) string {
 		// the machine rollback counter into the header (R20).
 		m += "; migrated to the machine rollback counter"
 	}
-	if r := v.CounterRebased(); r != "" {
-		// Opened under the earlier counter, rebased by the same first save.
-		m += "; rollback counter moved " + r
+	if k := v.CounterUpgrade(); k != "" {
+		// Guarded by the earlier (soft) counter; `coffer device upgrade`
+		// moves it (never automatic: see vault.RebaseCounter).
+		m += "; guarded by the soft counter, " + k + " counter available"
 	}
 	if len(s.Notes) > 0 {
 		m += "; fallbacks: " + strings.Join(s.Notes, " | ")

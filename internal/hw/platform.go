@@ -1,6 +1,9 @@
 package hw
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
 
 // Lock events: an OS lock-event source (Task 11; winhw, linuxhw and machw
 // emit exactly these strings) makes the agent re-lock the vault.
@@ -89,26 +92,29 @@ func DescribeCounter(c Counter) string {
 // SuccessorCounter is implemented by a machine counter that replaces an
 // earlier counter kind on this machine (the soft counter of Plan 1 and of
 // software-only setups). A vault whose header names Previous's kind is
-// opened and checked under Previous, then rebased onto this counter by its
-// next save (header counter := Read()+1, write, Increment), unless this
-// counter is already in use: then the file predates the switch and is
-// refused as a rollback.
+// opened and checked under Previous, unless this counter is already in use
+// (then the file predates the switch and is refused as a rollback); only
+// an explicit, authenticated action (`coffer device upgrade`) moves it onto
+// this counter (header counter := Read()+1, write, Increment).
 type SuccessorCounter interface {
 	Previous() Counter
 }
 
 // ProvisionedCounter is implemented by counters that need a one-time setup
 // per machine (a TPM NV index). InUse reports whether the counter has been
-// set up or written; Provision sets it up (only at a first setup or a
-// rebase: a counter that vanished later is reported, never recreated).
-// Counters without it are in use once Read() > 0 and need no setup.
+// written (Read() > 0); a counter that is not set up (missing) gives an
+// error matching ErrHardwareGone, never (false, nil). Provision sets it up:
+// only for a new vault, a restore or an explicit rebase, never on an open
+// (a counter that vanished is reported, never recreated: recreating it
+// would reset the rollback protection).
 type ProvisionedCounter interface {
 	InUse() (bool, error)
 	Provision() error
 }
 
-// CounterInUse reports whether c has been set up or written on this
-// machine (see ProvisionedCounter).
+// CounterInUse reports whether c has been written on this machine (see
+// ProvisionedCounter; other counters: Read() > 0, so a counter whose data
+// was deleted reads as not in use).
 func CounterInUse(c Counter) (bool, error) {
 	if p, ok := c.(ProvisionedCounter); ok {
 		return p.InUse()
@@ -118,16 +124,17 @@ func CounterInUse(c Counter) (bool, error) {
 }
 
 // PrepareCounter provisions c if it needs a setup that has not happened
-// yet. Callers use it only where creating the counter is legitimate: a new
-// vault, a restore, an adopted transfer, a rebase.
+// yet (InUse reports ErrHardwareGone). Callers use it only where creating
+// the counter is legitimate: a new vault, a restore, an adopted transfer,
+// an explicit rebase.
 func PrepareCounter(c Counter) error {
 	p, ok := c.(ProvisionedCounter)
 	if !ok {
 		return nil
 	}
-	used, err := p.InUse()
-	if err != nil || used {
-		return err
+	_, err := p.InUse()
+	if errors.Is(err, ErrHardwareGone) {
+		return p.Provision()
 	}
-	return p.Provision()
+	return err
 }
