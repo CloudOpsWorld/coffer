@@ -258,33 +258,59 @@ type Session interface {
 	authResponse(cc uint32, params, area []byte) error
 	decrypt(p []byte) error
 	abandon(err error)
+	// wipe clears the session's copy of the authValue when the command
+	// is done (run defers it); the authorization is then used up and
+	// begin refuses it, so a zeroed authValue is never sent (it would be
+	// a wrong-auth attempt counting toward the DA lockout). Audit D-06.
+	wipe()
 }
 
-type passwordSession struct{ auth []byte }
+// errUsed: an authorization (WithAuth, PasswordSession) authorizes one
+// command; its authValue copy is wiped afterwards.
+var errUsed = errors.New("tpm2: authorization already used (its authValue copy was wiped); make a new one for each command")
 
-// PasswordSession authorizes with a plaintext authValue (TPM_RS_PW). The
-// value crosses the bus in clear; use a salted session (StartSaltedSession)
-// for secrets.
+type passwordSession struct {
+	auth []byte
+	used bool
+}
+
+// PasswordSession authorizes one command with a plaintext authValue
+// (TPM_RS_PW). The value crosses the bus in clear; use a salted session
+// (StartSaltedSession) for secrets. The copy of auth it keeps is wiped
+// when the command is done.
 func PasswordSession(auth []byte) Session {
-	return passwordSession{auth: append([]byte(nil), auth...)}
+	return &passwordSession{auth: append([]byte(nil), auth...)}
 }
 
-func (passwordSession) needsNames() bool                     { return false }
-func (passwordSession) begin(bool, bool) (bool, bool, error) { return false, false, nil }
-func (passwordSession) encrypt([]byte) error {
+func (*passwordSession) needsNames() bool { return false }
+func (s *passwordSession) begin(bool, bool) (bool, bool, error) {
+	if s.used {
+		return false, false, errUsed
+	}
+	return false, false, nil
+}
+func (*passwordSession) encrypt([]byte) error {
 	return errors.New("tpm2: password session cannot encrypt")
 }
-func (passwordSession) abandon(error) {}
+func (*passwordSession) abandon(error) {}
 
-func (passwordSession) decrypt([]byte) error {
+func (s *passwordSession) wipe() {
+	clear(s.auth)
+	s.auth, s.used = nil, true
+}
+
+func (*passwordSession) decrypt([]byte) error {
 	return errors.New("tpm2: password session cannot decrypt")
 }
 
-func (s passwordSession) authCommand(uint32, [][]byte, []byte) ([]byte, error) {
+func (s *passwordSession) authCommand(uint32, [][]byte, []byte) ([]byte, error) {
+	if s.used {
+		return nil, errUsed
+	}
 	if len(s.auth) > maxDigest {
 		return nil, fmt.Errorf("tpm2: authValue of %d bytes over the %d-byte limit", len(s.auth), maxDigest)
 	}
-	var b buf
+	b := make(buf, 0, 4+2+1+2+len(s.auth)) // exact: no reallocation copy
 	b.u32(uint32(rsPW))
 	b.u16(0) // nonceCaller: empty
 	b.u8(0)  // sessionAttributes
@@ -292,7 +318,7 @@ func (s passwordSession) authCommand(uint32, [][]byte, []byte) ([]byte, error) {
 	return b, nil
 }
 
-func (passwordSession) authResponse(_ uint32, _, area []byte) error {
+func (*passwordSession) authResponse(_ uint32, _, area []byte) error {
 	// TPMS_AUTH_RESPONSE for TPM_RS_PW: empty nonce, attributes, empty hmac.
 	r := reader{p: area}
 	nonce := r.tpm2b(maxDigest)
@@ -367,6 +393,7 @@ func (t *TPM) run(c cmdSpec) ([]Handle, []byte, error) {
 		return nil, nil, errors.New("tpm2: names do not match the handles")
 	}
 	pe := paramEncFor(c.cc)
+	defer wipeAll(c.sessions)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for attempt := 0; ; attempt++ {
@@ -395,16 +422,27 @@ func (t *TPM) run(c cmdSpec) ([]Handle, []byte, error) {
 				return nil, nil, err
 			}
 		}
-		var auth buf
+		// The auth areas and the command are built in buffers of their
+		// final size, so no reallocation leaves a copy of a password
+		// session's authValue or of the parameters behind (audit D-06).
+		areas := make([][]byte, 0, len(c.sessions))
+		authLen := 0
 		for _, s := range c.sessions {
 			area, err := s.authCommand(c.cc, names, params)
 			if err != nil {
+				clearAll(areas)
 				clear(params)
 				return nil, nil, err
 			}
-			auth = append(auth, area...)
+			areas = append(areas, area)
+			authLen += len(area)
 		}
-		var b buf
+		auth := make(buf, 0, authLen)
+		for _, a := range areas {
+			auth = append(auth, a...)
+		}
+		clearAll(areas)
+		b := make(buf, 0, 10+4*len(c.handles)+4+len(auth)+len(params))
 		if len(c.sessions) > 0 {
 			b.u16(stSessions)
 		} else {
@@ -421,6 +459,7 @@ func (t *TPM) run(c cmdSpec) ([]Handle, []byte, error) {
 		}
 		b = append(b, params...)
 		clear(params)
+		clear(auth)
 		if len(b) > maxCommand {
 			clear(b)
 			return nil, nil, fmt.Errorf("tpm2: command of %d bytes too large", len(b))
@@ -464,6 +503,18 @@ func (t *TPM) run(c cmdSpec) ([]Handle, []byte, error) {
 			rp = out
 		}
 		return hs, rp, nil
+	}
+}
+
+func wipeAll(ss []Session) {
+	for _, s := range ss {
+		s.wipe()
+	}
+}
+
+func clearAll(bs [][]byte) {
+	for _, b := range bs {
+		clear(b)
 	}
 }
 

@@ -267,22 +267,18 @@ func sealedPolicyTemplate(noDA bool, policy []byte) []byte {
 	return t
 }
 
-// sensitiveCreate marshals TPM2B_SENSITIVE_CREATE{userAuth, data}.
-func sensitiveCreate(userAuth, data []byte) []byte {
-	var in buf
-	in.tpm2b(userAuth)
-	in.tpm2b(data)
-	var b buf
-	b.tpm2b(in)
-	clear(in)
-	return b
-}
-
 // createParams marshals the parameters shared by TPM2_CreatePrimary and
-// TPM2_Create: inSensitive, inPublic, outsideInfo (empty), creationPCR
-// (empty selection).
+// TPM2_Create: inSensitive (TPM2B_SENSITIVE_CREATE{userAuth, data}),
+// inPublic, outsideInfo (empty), creationPCR (empty selection). It is
+// built in one buffer of its final size: userAuth and data are secrets,
+// and a growing buffer would leave cleartext copies in the arrays it
+// outgrew (audit D-06). The caller clears the result.
 func createParams(userAuth, data, template []byte) []byte {
-	b := buf(sensitiveCreate(userAuth, data))
+	inner := 2 + len(userAuth) + 2 + len(data)
+	b := make(buf, 0, 2+inner+2+len(template)+2+4)
+	b.u16(uint16(inner))
+	b.tpm2b(userAuth)
+	b.tpm2b(data)
 	b.tpm2b(template)
 	b.u16(0)
 	b.u32(0)

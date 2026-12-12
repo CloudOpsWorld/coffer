@@ -241,10 +241,12 @@ func (t *TPM) CloseSession(s *HMACSession) error {
 	return err
 }
 
-// WithAuth returns a Session that authorizes one handle with this session,
-// proving objAuth (the authValue of the entity at that handle: the object,
-// NV index or hierarchy) without sending it. Trailing zero octets of
-// objAuth are dropped, as the TPM does (Part 1 §19.6.5, note 2).
+// WithAuth returns a Session that authorizes one handle in one command
+// with this session, proving objAuth (the authValue of the entity at that
+// handle: the object, NV index or hierarchy) without sending it. Trailing
+// zero octets of objAuth are dropped, as the TPM does (Part 1 §19.6.5,
+// note 2). Its copy of objAuth is wiped when the command is done; call
+// WithAuth again for the next command.
 func (s *HMACSession) WithAuth(objAuth []byte) Session {
 	a := objAuth
 	for len(a) > 0 && a[len(a)-1] == 0 {
@@ -256,12 +258,21 @@ func (s *HMACSession) WithAuth(objAuth []byte) Session {
 type authSession struct {
 	s    *HMACSession
 	auth []byte
+	used bool
+}
+
+func (a *authSession) wipe() {
+	clear(a.auth)
+	a.auth, a.used = nil, true
 }
 
 func (a *authSession) needsNames() bool { return true }
 
 func (a *authSession) begin(allowCmd, allowRsp bool) (bool, bool, error) {
 	s := a.s
+	if a.used {
+		return false, false, errUsed
+	}
 	if s.broken != nil {
 		return false, false, s.broken
 	}
@@ -289,7 +300,8 @@ func (a *authSession) begin(allowCmd, allowRsp bool) (bool, bool, error) {
 // hmacKey is sessionKey || authValue, except for a policy session that did
 // not run PolicyAuthValue, whose key is sessionKey alone (Part 1 §19.6).
 func (a *authSession) hmacKey() []byte {
-	k := append([]byte(nil), a.s.sessionKey...)
+	k := make([]byte, 0, len(a.s.sessionKey)+len(a.auth)) // no reallocation copy
+	k = append(k, a.s.sessionKey...)
 	if !a.s.policy || a.s.authValueNeeded {
 		k = append(k, a.auth...)
 	}
@@ -303,7 +315,8 @@ func (a *authSession) hmacKey() []byte {
 // ParseSessionBuffer: "no matter if the handle is the session bound
 // entity or not").
 func (a *authSession) cfb(p, newer, older []byte, enc bool) error {
-	value := append(append([]byte(nil), a.s.sessionKey...), a.auth...)
+	value := make([]byte, 0, len(a.s.sessionKey)+len(a.auth)) // no reallocation copy
+	value = append(append(value, a.s.sessionKey...), a.auth...)
 	kiv := KDFa(crypto.SHA256, value, "CFB", newer, older, 256)
 	clear(value)
 	defer clear(kiv)
@@ -335,6 +348,9 @@ func (a *authSession) decrypt(p []byte) error {
 
 func (a *authSession) authCommand(cc uint32, names [][]byte, params []byte) ([]byte, error) {
 	s := a.s
+	if a.used {
+		return nil, errUsed
+	}
 	// cpHash = SHA-256(commandCode || name(handle 1) || ... || parameters),
 	// over the parameters as sent (encrypted).
 	h := sha256.New()
