@@ -128,7 +128,10 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 		if err := vault.CheckPolicyType(fin.Policy, fin.Type); err != nil {
 			return change{}, err
 		}
-		if other, err := v.Get(fin.Name); err == nil && other.ID != cur.ID && other.Name == fin.Name {
+		// A name equal to another item's name, or to another item's id
+		// (lookups match ids first, so it would shadow that item), is
+		// taken (B-06).
+		if other, err := v.Get(fin.Name); err == nil && other.ID != cur.ID {
 			return change{}, vault.ErrExists
 		}
 		if cur.ID == "" {
@@ -438,7 +441,9 @@ func (s *Server) opPut(v *vault.Vault, r *policy.Requester, q *Request, ch chang
 	if err := v.Put(it); err != nil {
 		return fail(err) // Put changes nothing on error
 	}
-	saved, err := v.Get(it.Name)
+	// Resolve the saved item by id (an update) or by exact name (a new
+	// item), never through Get's id-first lookup (B-06).
+	saved, err := savedItem(v, ch.id, it.Name)
 	if err != nil {
 		s.discardLocked("put", r)
 		return fail(err)
@@ -451,6 +456,23 @@ func (s *Server) opPut(v *vault.Vault, r *policy.Requester, q *Request, ch chang
 		return fail(err)
 	}
 	return okData(metaOf(saved))
+}
+
+// savedItem returns the item with id, or (id "") the item named name.
+func savedItem(v *vault.Vault, id, name string) (vault.Item, error) {
+	if id != "" {
+		it, err := v.Get(id)
+		if err == nil && it.ID != id {
+			err = vault.ErrNotFound
+		}
+		return it, err
+	}
+	for _, it := range v.Items() {
+		if it.Name == name {
+			return it, nil
+		}
+	}
+	return vault.Item{}, vault.ErrNotFound
 }
 
 func (s *Server) opDelete(v *vault.Vault, r *policy.Requester, ch change) Response {

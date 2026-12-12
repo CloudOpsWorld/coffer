@@ -332,3 +332,33 @@ func TestLockedRefusalsBounded(t *testing.T) {
 		t.Fatalf("audit verify: %v", err)
 	}
 }
+
+// B-06: a name equal to another item's id is refused (it would shadow
+// that item and misdirect the audit entry and the grant revoke); a put's
+// audit entry names the item that was changed.
+func TestPutNameEqualsOtherID(t *testing.T) {
+	e := newEnv(t, soft.NewPresence(true), 0)
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	gh := mustShow(t, c, "github")
+	other, err := c.Put(PutArgs{Name: "other", Type: "password"}, []byte("o1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Put(PutArgs{ID: other.ID, Name: gh.ID}, []byte("o2")); !errors.Is(err, ErrExists) {
+		t.Fatalf("rename to another item's id: %v, want ErrExists", err)
+	}
+	if _, err := c.Put(PutArgs{Name: gh.ID, Type: "password"}, []byte("x")); !errors.Is(err, ErrExists) {
+		t.Fatalf("new item named like another item's id: %v, want ErrExists", err)
+	}
+	m, err := c.Put(PutArgs{ID: other.ID, Name: "other2"}, []byte("o3"))
+	if err != nil || m.ID != other.ID {
+		t.Fatalf("rename: %+v %v", m, err)
+	}
+	ev, _ := lastOfKind(e.events(t), audit.KindPut)
+	if ev.ItemID != other.ID || ev.Item != "other2" {
+		t.Fatalf("put entry %+v", ev)
+	}
+}
