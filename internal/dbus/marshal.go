@@ -25,6 +25,13 @@ const (
 	maxArrayDepth   = 32
 	maxStructDepth  = 32
 	maxTotalDepth   = 64 // arrays + structs + variants
+	// maxValues bounds the values decoded from one message (every basic
+	// value, container and variant counts), so a message cannot expand
+	// into far more Go heap than its size: a 1 MiB "av" would otherwise
+	// decode into ~260k boxed variants. coffer's largest expected
+	// messages (ListNames, logind GetAll, ListSessions) hold a few
+	// hundred values.
+	maxValues = 1 << 16
 )
 
 // Message types.
@@ -103,6 +110,9 @@ type Message struct {
 
 	recvSeq uint64 // receive order on a Conn (see Signal.Seq)
 }
+
+// errSkipped: readFrame discarded a frame over its limit.
+var errSkipped = errors.New("dbus: frame over the receive limit skipped")
 
 // ErrInvalid wraps every wire-format violation.
 var ErrInvalid = errors.New("dbus: invalid message")
@@ -356,7 +366,7 @@ func (m *Message) Marshal() ([]byte, error) {
 // validated (types, alignment padding, UTF-8, names, required fields).
 // Messages of an unknown type are returned as read; callers ignore them.
 func ReadMessage(r io.Reader) (*Message, error) {
-	buf, order, hdrLen, err := readFrame(r)
+	buf, order, hdrLen, err := readFrame(r, MaxMessageLen)
 	if err != nil {
 		return nil, err
 	}
@@ -366,7 +376,10 @@ func ReadMessage(r io.Reader) (*Message, error) {
 // readFrame reads one length-delimited message without decoding its
 // contents. Its errors (I/O, byte order, version, lengths) leave the
 // stream out of sync; a frame that later fails to decode does not.
-func readFrame(r io.Reader) ([]byte, binary.ByteOrder, int, error) {
+// A valid frame longer than limit is read and discarded without being
+// allocated or decoded; readFrame then returns errSkipped, after which
+// the stream is still in sync.
+func readFrame(r io.Reader, limit uint64) ([]byte, binary.ByteOrder, int, error) {
 	var fixed [16]byte
 	if _, err := io.ReadFull(r, fixed[:]); err != nil {
 		return nil, nil, 0, err
@@ -395,6 +408,15 @@ func readFrame(r io.Reader) ([]byte, binary.ByteOrder, int, error) {
 	total := hdrLen + uint64(bodyLen)
 	if total > MaxMessageLen {
 		return nil, nil, 0, invalid("message length %d exceeds %d", total, MaxMessageLen)
+	}
+	if total > limit {
+		if _, err := io.CopyN(io.Discard, r, int64(total-16)); err != nil {
+			if err == io.EOF {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, nil, 0, err
+		}
+		return nil, nil, 0, errSkipped
 	}
 	buf := make([]byte, total)
 	copy(buf, fixed[:])
@@ -438,7 +460,8 @@ func decodeMessage(buf []byte, order binary.ByteOrder, hdrLen int) (*Message, er
 	if m.Serial == 0 {
 		return nil, invalid("serial 0")
 	}
-	h := &decoder{b: buf[:hdrLen], order: order, pos: 12}
+	left := maxValues
+	h := &decoder{b: buf[:hdrLen], order: order, pos: 12, left: &left}
 	fv, err := h.value("a(yv)", 0, 0, 0)
 	if err != nil {
 		return nil, err
@@ -464,7 +487,7 @@ func decodeMessage(buf []byte, order binary.ByteOrder, hdrLen int) (*Message, er
 	if len(types) == 0 && len(body) > 0 {
 		return nil, invalid("body without a signature")
 	}
-	d := &decoder{b: body, order: order}
+	d := &decoder{b: body, order: order, left: &left}
 	for _, t := range types {
 		v, err := d.value(t, 0, 0, 0)
 		if err != nil {
@@ -967,6 +990,16 @@ type decoder struct {
 	b     []byte
 	pos   int
 	order binary.ByteOrder
+	left  *int // values this message may still decode (maxValues)
+}
+
+// spend counts one decoded value against the message's budget.
+func (d *decoder) spend() error {
+	*d.left--
+	if *d.left < 0 {
+		return invalid("more than %d values in one message", maxValues)
+	}
+	return nil
 }
 
 // align skips padding to n, which must be zero bytes.
@@ -1066,6 +1099,9 @@ func (d *decoder) str(t byte) (string, error) {
 func (d *decoder) value(t string, arrays, structs, total int) (any, error) {
 	if total > maxTotalDepth {
 		return nil, invalid("values nested deeper than %d", maxTotalDepth)
+	}
+	if err := d.spend(); err != nil {
+		return nil, err
 	}
 	switch t[0] {
 	case 'y':
@@ -1190,7 +1226,7 @@ func (d *decoder) array(t string, arrays, structs, total int) (any, error) {
 		return nil, invalid("array length %d past the end", n)
 	}
 	end := d.pos + int(n)
-	sub := &decoder{b: d.b[:end], pos: d.pos, order: d.order}
+	sub := &decoder{b: d.b[:end], pos: d.pos, order: d.order, left: d.left}
 	defer func() { d.pos = sub.pos }()
 	switch {
 	case elem == "y":
@@ -1199,6 +1235,9 @@ func (d *decoder) array(t string, arrays, structs, total int) (any, error) {
 	case elem == "s":
 		out := []string{}
 		for sub.pos < end {
+			if err := sub.spend(); err != nil {
+				return nil, err
+			}
 			s, err := sub.str('s')
 			if err != nil {
 				return nil, err
@@ -1209,6 +1248,9 @@ func (d *decoder) array(t string, arrays, structs, total int) (any, error) {
 	case elem == "o":
 		out := []ObjectPath{}
 		for sub.pos < end {
+			if err := sub.spend(); err != nil {
+				return nil, err
+			}
 			s, err := sub.str('o')
 			if err != nil {
 				return nil, err

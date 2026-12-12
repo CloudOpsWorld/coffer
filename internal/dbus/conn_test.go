@@ -217,3 +217,75 @@ func TestSignalSeqOrdersAfterReply(t *testing.T) {
 		t.Fatalf("seq before %d reply %d after %d", before.Seq, seq, after.Seq)
 	}
 }
+
+// Review fix round 1: an unsolicited frame over MaxRecvLen (any local
+// process can unicast one) is skipped unread and counted; the connection
+// keeps working and a following reply still arrives.
+func TestOversizedFrameSkipped(t *testing.T) {
+	c, bus := pair(t, nil, echo)
+	ch, err := c.Subscribe("type='signal',member='Ping'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	big := make([]any, 0, 600_000) // av: ~2.4 MiB on the wire
+	for i := 0; i < cap(big); i++ {
+		big = append(big, dbus.Variant{Sig: "y", Value: byte(i)})
+	}
+	m, err := dbus.NewSignal("/p", "org.example.Iface", "Ping", dbus.Variant{Sig: "av", Value: big})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Serial = 77
+	m.SetField(dbus.FieldSender, ":1.9")
+	raw, err := m.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) <= dbus.MaxRecvLen {
+		t.Fatalf("test frame only %d bytes", len(raw))
+	}
+	if err := bus.WriteRaw(raw); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.Call("org.example.Svc", "/", "org.example.Iface", "Echo", "after"); err != nil || !reflect.DeepEqual(got, []any{"after"}) {
+		t.Fatalf("call after oversized frame: %v %v", got, err)
+	}
+	bus.Emit(":1.9", "/p", "org.example.Iface", "Ping", "small")
+	select {
+	case s := <-ch:
+		if !reflect.DeepEqual(s.Body, []any{"small"}) {
+			t.Fatalf("oversized signal delivered: %d values", len(s.Body))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no signal after oversized frame")
+	}
+	if st := c.Stats(); st.Skipped != 1 || st.Undecodable != 0 {
+		t.Fatalf("stats %+v", st)
+	}
+}
+
+// An in-cap message with too many values is refused (decode amplification
+// bound) and counted as undecodable; the connection survives.
+func TestValueBudgetDropsMessage(t *testing.T) {
+	c, bus := pair(t, nil, echo)
+	many := make([]string, 70_000) // as of empty strings: ~350 KiB
+	m, err := dbus.NewSignal("/p", "org.example.Iface", "Ping", many)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Serial = 78
+	m.SetField(dbus.FieldSender, ":1.9")
+	raw, err := m.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bus.WriteRaw(raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Call("org.example.Svc", "/", "org.example.Iface", "Echo"); err != nil {
+		t.Fatal(err)
+	}
+	if st := c.Stats(); st.Undecodable != 1 || st.Skipped != 0 {
+		t.Fatalf("stats %+v", st)
+	}
+}

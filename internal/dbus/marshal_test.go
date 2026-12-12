@@ -420,3 +420,41 @@ func FuzzUnmarshal(f *testing.F) {
 		}
 	})
 }
+
+// readFrame skips (without allocating) a valid frame over its limit and
+// leaves the stream at the next frame.
+func TestReadFrameSkipsOverLimit(t *testing.T) {
+	big, _ := NewSignal("/p", "a.B", "C", make([]byte, 4096))
+	big.Serial = 1
+	small, _ := NewSignal("/p", "a.B", "D", "x")
+	small.Serial = 2
+	b1, _ := big.Marshal()
+	b2, _ := small.Marshal()
+	r := bytes.NewReader(append(b1, b2...))
+	if _, _, _, err := readFrame(r, 1024); err != errSkipped {
+		t.Fatal(err)
+	}
+	buf, order, hl, err := readFrame(r, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := decodeMessage(buf, order, hl)
+	if err != nil || m.Member() != "D" {
+		t.Fatal(m, err)
+	}
+}
+
+func TestValueBudget(t *testing.T) {
+	for n, ok := range map[int]bool{maxValues - 100: true, maxValues + 10: false} {
+		m, _ := NewMethodCall("", "/", "", "M", make([]string, n))
+		m.Serial = 1
+		b, err := m.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = Unmarshal(b)
+		if (err == nil) != ok {
+			t.Errorf("%d strings: %v", n, err)
+		}
+	}
+}

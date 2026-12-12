@@ -25,6 +25,16 @@ const (
 	BusInterface = "org.freedesktop.DBus"
 )
 
+// MaxRecvLen caps the messages a Conn decodes (header + body). Larger
+// ones are read and discarded without being allocated or decoded, and
+// counted (Stats.Skipped); the connection stays up. The spec allows 128
+// MiB, but any local process can unicast a message to coffer, and
+// coffer's largest legitimate replies are tiny: the system bus ListNames
+// (a few hundred names), a logind session GetAll and ListSessions are a
+// few KiB; fprintd replies and signals are tens of bytes. 1 MiB leaves
+// more than 100x headroom.
+const MaxRecvLen = 1 << 20
+
 // DefaultTimeout bounds Call.
 const DefaultTimeout = 30 * time.Second
 
@@ -80,18 +90,20 @@ type subscription struct {
 
 // Conn is a connection to a message bus.
 type Conn struct {
-	rwc    io.ReadWriteCloser
-	r      *bufio.Reader
-	wmu    sync.Mutex
-	mu     sync.Mutex
-	serial uint32
-	calls  map[uint32]chan *Message
-	subs   []*subscription
-	err    error // set once closed
-	done   chan struct{}
-	name   string
-	seq    uint64 // messages received (readLoop only)
-	bad    uint64 // well-framed messages dropped as undecodable
+	rwc     io.ReadWriteCloser
+	r       *bufio.Reader
+	wmu     sync.Mutex
+	mu      sync.Mutex
+	serial  uint32
+	calls   map[uint32]chan *Message
+	subs    []*subscription
+	err     error // set once closed
+	done    chan struct{}
+	name    string
+	seq     uint64 // messages received (readLoop only)
+	bad     uint64 // well-framed messages dropped as undecodable
+	skipped uint64 // frames over maxRecv skipped unread
+	maxRecv uint64 // receive cap (MaxRecvLen)
 }
 
 // SystemBus connects to the system bus.
@@ -229,10 +241,11 @@ func newConn(rwc io.ReadWriteCloser, uid int) (*Conn, error) {
 		return nil, err
 	}
 	c := &Conn{
-		rwc:   rwc,
-		r:     bufio.NewReader(rwc),
-		calls: map[uint32]chan *Message{},
-		done:  make(chan struct{}),
+		rwc:     rwc,
+		r:       bufio.NewReader(rwc),
+		calls:   map[uint32]chan *Message{},
+		maxRecv: MaxRecvLen,
+		done:    make(chan struct{}),
 	}
 	go c.readLoop()
 	body, err := c.Call(BusName, string(BusPath), BusInterface, "Hello")
@@ -292,7 +305,16 @@ func (c *Conn) shutdown(err error) {
 
 func (c *Conn) readLoop() {
 	for {
-		buf, order, hdrLen, err := readFrame(c.r)
+		buf, order, hdrLen, err := readFrame(c.r, c.maxRecv)
+		if err == errSkipped {
+			// Any local process may unicast a large message to coffer;
+			// it is skipped unread and uncounted against the connection.
+			c.seq++
+			c.mu.Lock()
+			c.skipped++
+			c.mu.Unlock()
+			continue
+		}
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				err = ErrClosed
@@ -586,4 +608,23 @@ func parseMatch(s string) (matchRule, error) {
 		return bad("type='signal' is required")
 	}
 	return r, nil
+}
+
+// Stats counts messages a Conn did not deliver, for the agent's log.
+type Stats struct {
+	Skipped     uint64 // frames over MaxRecvLen, discarded unread
+	Undecodable uint64 // frames that failed validation
+	Dropped     uint64 // signals dropped because a subscription was full
+}
+
+// Stats returns the connection's drop counters. Dropped covers the
+// current subscriptions only.
+func (c *Conn) Stats() Stats {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s := Stats{Skipped: c.skipped, Undecodable: c.bad}
+	for _, sub := range c.subs {
+		s.Dropped += sub.dropped
+	}
+	return s
 }
