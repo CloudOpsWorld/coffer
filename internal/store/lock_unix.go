@@ -41,7 +41,9 @@ func Lock(path string) (unlock func(), err error) {
 	}, nil
 }
 
-func syncDir(dir string) error {
+// SyncDir fsyncs directory dir, making a new or renamed entry in it
+// durable (file systems that cannot sync a directory are tolerated).
+func SyncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
 		return err

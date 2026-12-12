@@ -49,5 +49,5 @@ func WriteAtomic(path string, data []byte) (err error) {
 	if err = Rename(tmp, path); err != nil {
 		return err
 	}
-	return syncDir(dir)
+	return SyncDir(dir)
 }

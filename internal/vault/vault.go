@@ -192,6 +192,12 @@ func openItem(vdk, vaultID []byte, it *itemJSON) ([]byte, error) {
 	return pt, nil
 }
 
+// syncDir makes a new directory entry durable (a test hook).
+var syncDir = store.SyncDir
+
+// writeNew creates path (which must not exist) with data, fsyncs it, and
+// fsyncs its directory, so a crash cannot lose the new entry after the
+// caller has stepped the rollback counter (audit finding A-11).
 func writeNew(path string, data []byte) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
@@ -208,6 +214,10 @@ func writeNew(path string, data []byte) error {
 		return err
 	}
 	if err := f.Close(); err != nil {
+		os.Remove(path)
+		return err
+	}
+	if err := syncDir(filepath.Dir(path)); err != nil {
 		os.Remove(path)
 		return err
 	}

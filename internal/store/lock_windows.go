@@ -39,6 +39,6 @@ func Lock(path string) (unlock func(), err error) {
 	}, nil
 }
 
-// syncDir is a no-op on Windows: directories cannot be fsynced, and
+// SyncDir is a no-op on Windows: directories cannot be fsynced, and
 // MoveFileEx replacement is durable enough for our purposes.
-func syncDir(string) error { return nil }
+func SyncDir(string) error { return nil }

@@ -227,3 +227,15 @@ func TestTransferExportHasNoLogKeys(t *testing.T) {
 		t.Fatal("items lost")
 	}
 }
+
+// A-11: Create (like every writeNew) makes the new directory entry durable.
+func TestWriteNewSyncsDirectory(t *testing.T) {
+	var synced []string
+	defer func(f func(string) error) { syncDir = f }(syncDir)
+	syncDir = func(d string) error { synced = append(synced, d); return nil }
+	e := newEnv(t, soft.NewNone())
+	e.create(t)
+	if len(synced) != 1 || synced[0] != filepath.Dir(e.path) {
+		t.Fatalf("directory syncs: %q", synced)
+	}
+}
