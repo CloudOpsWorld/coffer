@@ -86,7 +86,11 @@ type header struct {
 	// Counter is the machine rollback counter value this file was written
 	// at (ruling R20). 0 (absent) only in Plan 1 files: every Plan 2 write
 	// stores at least 1.
-	Counter       uint64   `json:"counter,omitempty"`
+	Counter uint64 `json:"counter,omitempty"`
+	// CounterKind names the machine counter Counter belongs to
+	// (hw.CounterKind; "" = the soft counter, as in every file written
+	// before Task 11). A file is checked only against that counter.
+	CounterKind   string   `json:"counter_kind,omitempty"`
 	KDF           kdfJSON  `json:"kdf"`
 	Slots         []slot   `json:"slots"`
 	RecoveryPub   []byte   `json:"recovery_pub"`
@@ -198,6 +202,9 @@ func (h *header) validate() error {
 	if h.Generation < 1 {
 		return formatErr("generation")
 	}
+	if !validCounterKind(h.CounterKind) {
+		return formatErr("counter kind")
+	}
 	if err := h.KDF.validate(); err != nil {
 		return err
 	}
@@ -246,6 +253,20 @@ func (h *header) validate() error {
 		return formatErr("slot counts")
 	}
 	return nil
+}
+
+// validCounterKind bounds the (unauthenticated until the body opens)
+// counter kind: "" or at most 32 of [a-z0-9-].
+func validCounterKind(k string) bool {
+	if len(k) > 32 {
+		return false
+	}
+	for _, c := range k {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 // validate checks body structure after decryption.

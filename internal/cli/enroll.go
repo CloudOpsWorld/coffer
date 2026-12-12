@@ -14,6 +14,7 @@ import (
 
 	"coffer/internal/agent"
 	"coffer/internal/audit"
+	"coffer/internal/hw"
 	"coffer/internal/secmem"
 	"coffer/internal/store"
 	"coffer/internal/transfer"
@@ -42,7 +43,19 @@ func cmdEnrollRequest(e *Env, args []string) error {
 		return err
 	}
 	warnExpiredPending(e)
-	req, err := transfer.NewRequest()
+	dir, err := store.Dir()
+	if err != nil {
+		return err
+	}
+	// With a hardware backend the request's seed is sealed under a
+	// temporary device key (its prompt may show now and at enroll-complete).
+	sel := e.Backends(dir)
+	var req *transfer.Request
+	err = enrollWith(e, &sel, func(be hw.Backend) error {
+		var err error
+		req, err = transfer.NewRequestWith(be)
+		return err
+	})
 	if errors.Is(err, transfer.ErrVaultExists) {
 		return fmt.Errorf("a vault already exists at %s; enroll-request sets up a machine that has none", vp)
 	}
@@ -223,7 +236,10 @@ func cmdEnrollComplete(e *Env, args []string) error {
 	if _, err := os.Lstat(vp); err == nil {
 		return fmt.Errorf("a vault already exists at %s; enroll-complete sets up a machine that has none", vp)
 	}
-	req, err := transfer.LoadRequest()
+	// The selection's backend opens a hardware-sealed request (and the
+	// new vault's device slot is enrolled with it).
+	sel := e.Backends(dir)
+	req, err := transfer.LoadRequestWith(sel.Backend)
 	if err != nil {
 		return err
 	}
@@ -264,24 +280,32 @@ func cmdEnrollComplete(e *Env, args []string) error {
 		return err
 	}
 	defer secmem.Wipe(pass)
-	be, _, ctr := e.Backends(dir)
+	reqBackend := sel.Backend // enrollWith may fall back
 	nl := &newLog{path: lp}
-	v, source, err := transfer.Complete(src, req, typed, pass, be, ctr, func(v *vault.Vault, s transfer.Source) error {
-		return nl.start(v, req.Fingerprint(), s)
+	var v *vault.Vault
+	var source transfer.Source
+	err = enrollWith(e, &sel, func(be hw.Backend) error {
+		var err error
+		v, source, err = transfer.Complete(src, req, typed, pass, be, sel.Counter, func(v *vault.Vault, s transfer.Source) error {
+			return nl.start(v, req.Fingerprint(), s)
+		})
+		if err != nil {
+			if uerr := nl.undo(); uerr != nil {
+				fmt.Fprintf(e.Stderr, "WARNING: undoing the new audit log failed: %v\n", uerr)
+			}
+		}
+		return err
 	})
 	if err != nil {
-		if uerr := nl.undo(); uerr != nil {
-			fmt.Fprintf(e.Stderr, "WARNING: undoing the new audit log failed: %v\n", uerr)
-		}
 		if errors.Is(err, transfer.ErrExpired) {
-			if cerr := transfer.ClearPending(); cerr != nil {
+			if cerr := transfer.ClearPendingWith(reqBackend); cerr != nil {
 				fmt.Fprintf(e.Stderr, "WARNING: could not remove the expired request: %v\n", cerr)
 			}
 		}
 		return err
 	}
 	defer v.Close()
-	cerr := transfer.ClearPending()
+	cerr := transfer.ClearPendingWith(reqBackend)
 
 	w := e.Stdout
 	fmt.Fprintf(w, "This machine now has its own vault at %s (enrollment %s, items: %d).\n", vp, req.Fingerprint(), len(v.Items()))

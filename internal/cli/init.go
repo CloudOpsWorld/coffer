@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"coffer/internal/audit"
 	"coffer/internal/backup"
 	"coffer/internal/crypto/recovery"
+	"coffer/internal/hw"
 	"coffer/internal/secmem"
 	"coffer/internal/store"
 	"coffer/internal/vault"
@@ -42,8 +44,17 @@ func cmdInit(e *Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	be, _, ctr := e.Backends(dir)
-	v, rk, err := vault.Create(vp, pass, be, ctr)
+	sel := e.Backends(dir)
+	if sel.Hint != "" {
+		fmt.Fprintln(e.Stderr, "hint: "+sel.Hint)
+	}
+	var v *vault.Vault
+	var rk *recovery.Key
+	err = enrollWith(e, &sel, func(be hw.Backend) error {
+		var err error
+		v, rk, err = vault.Create(vp, pass, be, sel.Counter)
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -68,7 +79,7 @@ func cmdInit(e *Env, args []string) error {
 		}
 		return fmt.Errorf("%w; the new vault and its device key were discarded: run `coffer init` again", err)
 	}
-	if err := auditInit(e, v); err != nil {
+	if err := auditInit(e, v, sel); err != nil {
 		return fmt.Errorf("the vault was created, but its creation was NOT recorded in the audit log: %w", err)
 	}
 	fmt.Fprintln(e.Stdout, "Recovery key confirmed. Run `coffer unlock` to start using the vault.")
@@ -80,7 +91,7 @@ func cmdInit(e *Env, args []string) error {
 // vault is recorded as a weaker configuration). Written only after the
 // recovery key is confirmed: until then the vault may still be discarded.
 // A log left over from an earlier vault is moved aside.
-func auditInit(e *Env, v *vault.Vault) error {
+func auditInit(e *Env, v *vault.Vault, sel hw.Selection) error {
 	lp, err := store.LogPath()
 	if err != nil {
 		return err
@@ -89,12 +100,41 @@ func auditInit(e *Env, v *vault.Vault) error {
 	if err != nil {
 		return err
 	}
-	ev := audit.Event{Kind: audit.KindEnroll, Item: "vault created", Decision: "init", Method: v.Protection()}
+	ev := audit.Event{Kind: audit.KindEnroll, Item: "vault created", Decision: "init", Method: selectionMethod(v, sel)}
 	if aside != nil {
 		ev.Key = aside.describe()
 		fmt.Fprintf(e.Stdout, "An audit.log left over from an earlier vault was moved aside to %s.\n", aside.name)
 	}
 	return startLog(v, lp, ev)
+}
+
+// selectionMethod is an audit Method for a vault just written on this
+// machine: its device protection, the rollback counter and every fallback
+// of the hardware selection.
+func selectionMethod(v *vault.Vault, sel hw.Selection) string {
+	m := v.Protection() + "; rollback counter " + hw.DescribeCounter(sel.Counter)
+	if len(sel.Notes) > 0 {
+		m += "; fallbacks: " + strings.Join(sel.Notes, " | ")
+	}
+	return m
+}
+
+// enrollWith runs op (which enrolls a device key) with the selected
+// backend. If that backend cannot make a key (hw.ErrUnavailable: an
+// unsigned macOS build's Secure Enclave, Windows Hello not set up) and the
+// selection has a passphrase-only fallback, it warns and runs op again with
+// the fallback, which then is sel's backend, with a note saying so.
+func enrollWith(e *Env, sel *hw.Selection, op func(hw.Backend) error) error {
+	err := op(sel.Backend)
+	if err == nil || sel.Fallback == nil || !errors.Is(err, hw.ErrUnavailable) {
+		return err
+	}
+	note := fmt.Sprintf("device key: %s could not create a key (%v); using the passphrase-only fallback "+
+		"(for a vault: run `coffer device upgrade` once that is fixed)", sel.Backend.Name(), err)
+	fmt.Fprintln(e.Stderr, "WARNING: "+note)
+	sel.Notes = append(sel.Notes, note)
+	sel.Backend, sel.Fallback = sel.Fallback, nil
+	return op(sel.Backend)
 }
 
 // showRecoveryKey prints the recovery key (the only time it is shown) and

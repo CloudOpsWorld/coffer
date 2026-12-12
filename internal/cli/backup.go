@@ -12,6 +12,7 @@ import (
 	"coffer/internal/agent"
 	"coffer/internal/audit"
 	"coffer/internal/backup"
+	"coffer/internal/hw"
 	"coffer/internal/secmem"
 	"coffer/internal/store"
 	"coffer/internal/vault"
@@ -160,7 +161,7 @@ func cmdRestore(e *Env, args []string) error {
 		return err
 	}
 	defer secmem.Wipe(pass)
-	be, _, ctr := e.Backends(dir)
+	sel := e.Backends(dir)
 	restoreFn := backup.Restore
 	if *force {
 		restoreFn = backup.RestoreForce
@@ -180,7 +181,13 @@ func cmdRestore(e *Env, args []string) error {
 			}
 		}
 	}
-	v, m, err := restoreFn(pos[0], rk, vp, pass, be, ctr)
+	var v *vault.Vault
+	var m backup.Manifest
+	err = enrollWith(e, &sel, func(be hw.Backend) error {
+		var err error
+		v, m, err = restoreFn(pos[0], rk, vp, pass, be, sel.Counter)
+		return err
+	})
 	if err != nil && replaced != "" {
 		if _, serr := os.Lstat(vp); os.IsNotExist(serr) {
 			if rerr := store.Rename(replaced, vp); rerr != nil {

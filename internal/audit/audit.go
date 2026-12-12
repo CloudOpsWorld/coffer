@@ -83,6 +83,7 @@ const (
 	KindRotateRecovery = "rotate-recovery"
 	KindRekey          = "rekey"
 	KindPasswd         = "passwd"
+	KindDeviceUpgrade  = "device-upgrade"  // device slot moved to another backend (Method: from → to)
 	KindSeal           = "seal"            // written by Seal
 	KindLogKeyRotated  = "log-key-rotated" // written by RotateKey
 	KindLogRecovered   = "log-recovered"   // torn tail dropped by Open

@@ -59,6 +59,7 @@ func (p *switchPresence) Confirm(ctx context.Context, _ hw.Prompt) error {
 // harness runs CLI commands in-process against an agent served on a private
 // test endpoint, with COFFER_HOME set to a temp dir.
 type harness struct {
+	selOpt   func(*hw.Selection) // adjusts the selection Env.Backends returns
 	t        *testing.T
 	home     string
 	be       *soft.FakeHardware
@@ -149,8 +150,13 @@ func (h *harness) env() *Env {
 			k := keys[len(keys)-1]
 			return k[strings.LastIndexByte(k, '-')+1:], nil
 		},
-		Backends: func(dir string) (hw.Backend, hw.Presence, hw.Counter) {
-			return h.be, h.presence, soft.NewCounter(dir)
+		Backends: func(dir string) hw.Selection {
+			sel := hw.Selection{Backend: h.be, Presence: h.presence, Counter: soft.NewCounter(dir),
+				PresenceName: "test presence"}
+			if h.selOpt != nil {
+				h.selOpt(&sel)
+			}
+			return sel
 		},
 		Connect:    func() (*agent.Client, error) { return agent.Dial(h.sock) },
 		Running:    func() (*agent.Client, error) { return agent.Dial(h.sock) },
@@ -396,8 +402,8 @@ func TestExitCodeNoPresence(t *testing.T) {
 func TestDefaultConnectRefusesDetachedAgent(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("COFFER_HOME", home)
-	e := DefaultEnv("test", func(dir string) (hw.Backend, hw.Presence, hw.Counter) {
-		return soft.NewNone(), soft.NewPresence(false), soft.NewCounter(dir)
+	e := DefaultEnv("test", func(dir string) hw.Selection {
+		return hw.Selection{Backend: soft.NewNone(), Presence: soft.NewPresence(false), Counter: soft.NewCounter(dir)}
 	}, false)
 	var errb bytes.Buffer
 	e.Stderr, e.Stdout = &errb, &bytes.Buffer{}

@@ -186,6 +186,13 @@ func (c *Client) RotateRecovery() ([]byte, error) { return c.do("rotate-recovery
 
 func (c *Client) Rekey() error { _, err := c.do("rekey", nil, nil, nil); return err }
 
+// DeviceUpgrade moves the vault's device slot to the agent's hardware
+// backend; pass is the current passphrase (checked; the caller keeps it).
+func (c *Client) DeviceUpgrade(pass []byte) error {
+	_, err := c.do("device-upgrade", nil, pass, nil)
+	return err
+}
+
 // EnrollApprove asks the agent to add a transfer slot for the enrollment
 // code (after a presence confirmation showing its fingerprint), save, and
 // write the transfer file to out (made absolute here, since the agent's

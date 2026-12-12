@@ -25,10 +25,11 @@ import (
 const maxSecret = 1 << 20
 
 // DefaultEnv wires the CLI to the real terminal, agent and clipboard.
-// backends supplies the device backends (soft.Default in release builds).
+// backends supplies the hardware selection (platform.Select in release
+// builds).
 // With pipedSecrets (test-hook builds only) secrets and confirmations are
 // read as lines from a non-terminal stdin instead of the terminal.
-func DefaultEnv(version string, backends func(dir string) (hw.Backend, hw.Presence, hw.Counter), pipedSecrets bool) *Env {
+func DefaultEnv(version string, backends func(dir string) hw.Selection, pipedSecrets bool) *Env {
 	isTTY := func(f *os.File) func() bool {
 		return func() bool { return term.IsTerminal(int(f.Fd())) }
 	}
@@ -42,13 +43,14 @@ func DefaultEnv(version string, backends func(dir string) (hw.Backend, hw.Presen
 		Backends:  backends,
 		Connect: func() (*agent.Client, error) {
 			// Never auto-start an agent whose presence prompts need a
-			// terminal it would not have (agent.EnsureRunning).
+			// terminal it would not have (agent.EnsureRunning); an OS
+			// presence (Windows Hello, LocalAuthentication, fprintd/PIN)
+			// asks from a detached agent, so one may be started.
 			dir, err := store.Dir()
 			if err != nil {
 				return nil, err
 			}
-			_, pr, _ := backends(dir)
-			return agent.EnsureRunning(pr)
+			return agent.EnsureRunning(backends(dir).Presence)
 		},
 		Running: func() (*agent.Client, error) {
 			n, err := store.SocketPath()

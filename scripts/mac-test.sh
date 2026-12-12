@@ -99,6 +99,7 @@ step "CGO_ENABLED=0: machw cgo excluded" nocgo-list.log sh -c 'out=$(CGO_ENABLED
 # 2. cgo build and vet.
 step "CGO_ENABLED=1 go vet ./..." vet.log env CGO_ENABLED=1 go vet ./...
 step "CGO_ENABLED=1 go build ./..." build.log env CGO_ENABLED=1 go build ./...
+step "go vet platform + cmd (testhooks)" vet-platform.log env CGO_ENABLED=1 go vet -tags testhooks ./internal/hw/platform/ ./cmd/coffer/
 step "go vet -tags realhw machw" vet-realhw.log env CGO_ENABLED=1 go vet -tags realhw ./internal/hw/machw/
 
 # 3. machw unit tests (no prompts) and the mode.

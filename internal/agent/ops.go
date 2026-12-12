@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"strconv"
+	"strings"
 
 	"coffer/internal/audit"
 	"coffer/internal/hw"
@@ -46,7 +47,7 @@ func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Res
 		return s.withVault(r, q, s.opAuditVerify)
 	case "audit-show":
 		return s.withVault(r, q, s.opAuditShow)
-	case "put", "delete", "backup", "passwd", "rotate-recovery", "rekey", "enroll-approve":
+	case "put", "delete", "backup", "passwd", "rotate-recovery", "rekey", "enroll-approve", "device-upgrade":
 		return s.mutate(ctx, r, q)
 	}
 	return fail(ErrBadRequest)
@@ -87,6 +88,12 @@ func (s *Server) opStatus() Response {
 	if s.v != nil {
 		st.Weak = s.v.Weak()
 		st.Items = len(s.v.Items())
+	}
+	st.Backend = s.Backend.Name() + ", " + hw.StrengthName(s.Backend.Strength())
+	st.Presence, st.Counter, st.Notes = s.PresenceName, hw.DescribeCounter(s.Counter), s.Notes
+	if s.v != nil {
+		st.Protection = s.v.Protection()
+		st.Upgrade = st.Weak && s.Backend.Strength() == hw.StrengthHardware
 	}
 	st.SSH, st.SSHEndpoint = s.sshEndpoint != "", s.sshEndpoint
 	if !st.SSH {
@@ -162,17 +169,33 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 		return fail(err)
 	}
 	ue := event(audit.KindUnlock, &r)
-	ue.Method = v.Protection() // a weaker configuration is on record at every unlock
-	if v.Migrated() {
-		// A Plan 1 file: its first save (OpenLog's or this entry's) wrote
-		// the machine rollback counter into the header (R20).
-		ue.Method += "; migrated to the machine rollback counter"
-	}
+	ue.Method = s.unlockMethod(v)
 	if err := s.appendKeyed(ue); err != nil {
 		s.discardLocked("unlock", &r)
 		return fail(err)
 	}
 	return okData(UnlockInfo{Weak: v.Weak(), LogQuarantined: q})
+}
+
+// unlockMethod is the unlock entry's Method: the device slot's protection
+// (a weaker configuration is on record at every unlock), the rollback
+// counter, a migration or counter rebase done by this session's first
+// save, and every hardware fallback of this agent.
+func (s *Server) unlockMethod(v *vault.Vault) string {
+	m := v.Protection() + "; rollback counter " + hw.DescribeCounter(s.Counter)
+	if v.Migrated() {
+		// A Plan 1 file: its first save (OpenLog's or this entry's) wrote
+		// the machine rollback counter into the header (R20).
+		m += "; migrated to the machine rollback counter"
+	}
+	if r := v.CounterRebased(); r != "" {
+		// Opened under the earlier counter, rebased by the same first save.
+		m += "; rollback counter moved " + r
+	}
+	if len(s.Notes) > 0 {
+		m += "; fallbacks: " + strings.Join(s.Notes, " | ")
+	}
+	return m
 }
 
 type vaultOp func(v *vault.Vault, r *policy.Requester, q *Request) Response

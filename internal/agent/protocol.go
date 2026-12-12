@@ -22,6 +22,8 @@
 //	passwd          Secret=new passphrase
 //	rotate-recovery               Secret: the new recovery key (display form)
 //	rekey
+//	device-upgrade  Secret=current passphrase
+//	                              move the device slot to the agent's (hardware) backend
 //	enroll-approve  code, out     Data: EnrollInfo (transfer slot added and saved;
 //	                              out (absolute, required) gets the transfer file: an
 //	                              export with only the recovery and transfer slots)
@@ -103,6 +105,16 @@ type Status struct {
 	SSH         bool   `json:"ssh"`                    // the SSH agent endpoint is being served
 	SSHEndpoint string `json:"ssh_endpoint,omitempty"` // its address (SSH_AUTH_SOCK value / pipe)
 	SSHOff      string `json:"ssh_off,omitempty"`      // why SSH is off, if it is
+
+	// The agent's hardware selection (Task 11).
+	Backend  string   `json:"backend,omitempty"`  // device backend for new device slots, e.g. "windows-hello, hardware"
+	Presence string   `json:"presence,omitempty"` // how confirmations are asked
+	Counter  string   `json:"counter,omitempty"`  // machine rollback counter, e.g. "dpapi (software)"
+	Notes    []string `json:"notes,omitempty"`    // every fallback taken
+	// Protection describes the unlocked vault's device slot; Upgrade: it is
+	// weak and the backend is hardware (`coffer device upgrade` applies).
+	Protection string `json:"protection,omitempty"`
+	Upgrade    bool   `json:"upgrade,omitempty"`
 }
 
 // UnlockInfo is the Data of a successful unlock.

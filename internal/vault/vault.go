@@ -86,6 +86,13 @@ type Vault struct {
 	// entry's Method; stays set for the session. needMigrate: the file on
 	// disk still has that header, so the next Save is structural.
 	migrated, needMigrate bool
+	// Counter rebase (Task 11): the file on disk is guarded by prevCtr, an
+	// earlier counter kind that ctr succeeds (hw.SuccessorCounter); the
+	// next Save writes it under ctr at ctr.Read()+1. rebasedFrom names the
+	// earlier kind for the audit entry and stays set for the session.
+	prevCtr     hw.Counter
+	needRebase  bool
+	rebasedFrom string
 
 	// pending: device handles replaced in this session that the file on
 	// disk still references; deleted after the next successful Save.
@@ -207,6 +214,9 @@ func Create(path string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, *r
 	if _, err := rand.Read(vaultID); err != nil {
 		return nil, nil, err
 	}
+	if err := hw.PrepareCounter(ctr); err != nil {
+		return nil, nil, fmt.Errorf("vault: set up the rollback counter: %w", err)
+	}
 	c, err := ctr.Read()
 	if err != nil {
 		return nil, nil, fmt.Errorf("vault: read counter: %w", err)
@@ -248,7 +258,7 @@ func Create(path string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, *r
 		be.Delete(dev.Handle)
 		return nil, nil, err
 	}
-	v.hdr.Generation, v.hdr.Counter = 1, c+1
+	v.setWritten(1, c+1)
 	if err := increment(ctr, c+1); err != nil {
 		// The file was created by us (O_EXCL) a moment ago and its recovery
 		// key is about to be wiped unseen: remove it rather than leave a
@@ -521,13 +531,53 @@ func catchUp(h *header, path string, ctr hw.Counter) error {
 // enforceCounter applies checkCounter to a just-decrypted vault; on failure
 // it closes v.
 func enforceCounter(v *Vault, h *header, ctr hw.Counter) error {
-	plan1, err := checkCounter(h, v.path, ctr)
+	use, rebase, err := resolveCounter(h, ctr)
+	if err != nil {
+		v.Close()
+		return err
+	}
+	plan1, err := checkCounter(h, v.path, use)
 	if err != nil {
 		v.Close()
 		return err
 	}
 	v.migrated, v.needMigrate = plan1, plan1
+	if rebase {
+		v.prevCtr, v.needRebase, v.rebasedFrom = use, true, hw.CounterKindName(h.CounterKind)
+	}
 	return nil
+}
+
+// resolveCounter picks the counter that guards the (authenticated) header
+// h: ctr if h names ctr's kind; ctr's predecessor (hw.SuccessorCounter) if
+// h names that, as long as ctr is not in use yet (rebase reports true: the
+// next Save moves the file onto ctr); otherwise the file is refused. A
+// file guarded by the predecessor while ctr is already in use was written
+// before this machine switched counters: an older copy (rollback).
+func resolveCounter(h *header, ctr hw.Counter) (use hw.Counter, rebase bool, err error) {
+	want := hw.CounterKind(ctr)
+	if h.CounterKind == want {
+		return ctr, false, nil
+	}
+	if s, ok := ctr.(hw.SuccessorCounter); ok {
+		if p := s.Previous(); p != nil && hw.CounterKind(p) == h.CounterKind {
+			used, err := hw.CounterInUse(ctr)
+			if err != nil {
+				return nil, false, fmt.Errorf("vault: read counter: %w", err)
+			}
+			if used {
+				return nil, false, fmt.Errorf("%w: this file (generation %d) is guarded by the %s rollback counter, but this "+
+					"machine has moved its vault to the %s counter since, so this is an older copy (or a move to the %s counter "+
+					"was interrupted). %s", ErrRollback, h.Generation, hw.CounterKindName(h.CounterKind),
+					hw.CounterKindName(want), hw.CounterKindName(want), rollbackRemedy)
+			}
+			return p, true, nil
+		}
+	}
+	return nil, false, fmt.Errorf("vault: this vault is guarded by the %s rollback counter, which this coffer does not use "+
+		"on this machine (it uses the %s counter): if that hardware is only unavailable at the moment, fix that first; "+
+		"otherwise restore the vault from a backup with `coffer restore --force` and the recovery key",
+		hw.CounterKindName(h.CounterKind), hw.CounterKindName(want))
 }
 
 // decryptBody takes ownership of vdk (wiping it on failure), opens and
@@ -607,8 +657,14 @@ func (v *Vault) encodeWith(gen, bodyGen uint64) ([]byte, error) {
 // Caller holds the lock.
 func (v *Vault) encodeAt(gen, ctr uint64) ([]byte, error) {
 	h := v.hdr
-	h.Generation, h.Counter = gen, ctr
+	h.Generation, h.Counter, h.CounterKind = gen, ctr, hw.CounterKind(v.ctr)
 	return v.encodeHeader(&h, gen)
+}
+
+// setWritten records that the file now holds generation gen at counter c
+// of v.ctr. Caller holds the lock.
+func (v *Vault) setWritten(gen, c uint64) {
+	v.hdr.Generation, v.hdr.Counter, v.hdr.CounterKind = gen, c, hw.CounterKind(v.ctr)
 }
 
 // encodeHeader serialises the vault under header h (whose bytes become the
@@ -690,7 +746,7 @@ func (v *Vault) Save() error {
 	// Expired transfer slots never reach disk again (old-machine hygiene
 	// after an enroll-approve whose transfer was not completed in time).
 	v.pruneExpiredTransfers(now())
-	structural := v.structural || v.needMigrate
+	structural := v.structural || v.needMigrate || v.needRebase
 	hc := c
 	if structural {
 		hc = c + 1
@@ -703,15 +759,25 @@ func (v *Vault) Save() error {
 	if err := store.WriteAtomic(v.path, data); err != nil {
 		return err
 	}
-	v.hdr.Generation, v.hdr.Counter = gen, hc
+	v.setWritten(gen, hc)
 	v.unsaved = nil // the enrolled handle is now referenced on disk
 	v.dirty, v.structural, v.needMigrate = false, false, false
+	rebased := v.needRebase
+	if rebased {
+		v.needRebase = false // the file is under v.ctr now
+	}
 	if structural {
 		// If this fails the file is one step ahead: the next open or Save
 		// catches the counter up.
 		if err := increment(v.ctr, hc); err != nil {
 			return err
 		}
+	}
+	if rebased {
+		// Retire the earlier counter: every file it guarded is now one
+		// step behind it (and refused anyway while ctr is in use).
+		_, _ = v.prevCtr.Increment()
+		v.prevCtr = nil
 	}
 	// Old device handles are only deleted once the file no longer needs them.
 	for _, p := range v.pending {
@@ -750,6 +816,9 @@ func (v *Vault) checkOnDiskLocked() error {
 // structurally (ErrStale). A Plan 1 vault expects the counter still at 0.
 // Caller holds v.mu and store.Lock.
 func (v *Vault) syncCounterLocked() (uint64, error) {
+	if v.needRebase {
+		return v.rebaseCounterLocked()
+	}
 	c, err := v.ctr.Read()
 	if err != nil {
 		return 0, fmt.Errorf("vault: read counter: %w", err)
@@ -772,6 +841,33 @@ func (v *Vault) syncCounterLocked() (uint64, error) {
 		return 0, ErrStale
 	}
 	return 0, rollbackErr(v.hdr.Generation, h, c)
+}
+
+// rebaseCounterLocked returns the counter for the Save that moves the file
+// from v.prevCtr onto v.ctr (ruling: header counter := ctr.Read()+1, write,
+// Increment), setting v.ctr up first if it needs it. A Plan 1 file still
+// expects the earlier counter at 0. Caller holds v.mu and store.Lock.
+func (v *Vault) rebaseCounterLocked() (uint64, error) {
+	if v.needMigrate {
+		pc, err := v.prevCtr.Read()
+		if err != nil {
+			return 0, fmt.Errorf("vault: read counter: %w", err)
+		}
+		if pc != 0 {
+			return 0, ErrStale
+		}
+	}
+	if err := hw.PrepareCounter(v.ctr); err != nil {
+		return 0, fmt.Errorf("vault: set up the rollback counter: %w", err)
+	}
+	c, err := v.ctr.Read()
+	if err != nil {
+		return 0, fmt.Errorf("vault: read counter: %w", err)
+	}
+	if c == ^uint64(0) {
+		return 0, errors.New("vault: the machine counter is exhausted")
+	}
+	return c, nil
 }
 
 // SaveNew writes the vault to dest, which must not exist (an error wrapping
@@ -810,6 +906,9 @@ func (v *Vault) SaveNew(dest string) (err error) {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
+	if err := hw.PrepareCounter(v.ctr); err != nil {
+		return fmt.Errorf("vault: set up the rollback counter: %w", err)
+	}
 	c, err := v.ctr.Read()
 	if err != nil {
 		return fmt.Errorf("vault: read counter: %w", err)
@@ -829,11 +928,12 @@ func (v *Vault) SaveNew(dest string) (err error) {
 		}
 		return err
 	}
-	v.hdr.Generation, v.hdr.Counter = gen, c+1
+	v.setWritten(gen, c+1)
 	v.path = dest
 	v.unsaved = nil
 	v.pending = nil
 	v.dirty, v.structural, v.needMigrate = false, false, false
+	v.needRebase, v.prevCtr = false, nil
 	return nil
 }
 
@@ -1376,6 +1476,19 @@ func (v *Vault) Migrated() bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.migrated
+}
+
+// CounterRebased describes a counter rebase of this session ("soft →
+// dpapi"), or "" if none: the vault was opened under an earlier counter
+// kind and its first Save moved it onto the machine's counter. Callers
+// record it in the audit entry's Method, as for Migrated.
+func (v *Vault) CounterRebased() string {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.rebasedFrom == "" {
+		return ""
+	}
+	return v.rebasedFrom + " → " + hw.CounterKindName(hw.CounterKind(v.ctr))
 }
 
 // Weak reports whether the device slot is passphrase-only (StrengthNone) or

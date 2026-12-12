@@ -1,0 +1,291 @@
+package vault
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"coffer/internal/hw"
+	"coffer/internal/hw/soft"
+)
+
+// hwCounter is a machine counter of another kind that succeeds the soft
+// counter (like the DPAPI, NV and Keychain counters of package platform).
+// With provisioned set it also needs a one-time setup (like the NV index).
+type hwCounter struct {
+	hw.Counter
+	prev        hw.Counter
+	provisioned *bool // nil: no setup needed
+}
+
+func (c hwCounter) CounterKind() string  { return "test-hw" }
+func (c hwCounter) Previous() hw.Counter { return c.prev }
+
+type provCounter struct {
+	hwCounter
+	mu    sync.Mutex
+	set   bool
+	calls int
+}
+
+func (c *provCounter) InUse() (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.set, nil
+}
+
+func (c *provCounter) Provision() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.set = true
+	c.calls++
+	return nil
+}
+
+func (c *provCounter) Read() (uint64, error) {
+	c.mu.Lock()
+	set := c.set
+	c.mu.Unlock()
+	if !set {
+		return 0, hw.ErrHardwareGone
+	}
+	return c.hwCounter.Read()
+}
+
+func newHWCounter(t *testing.T, prev hw.Counter) hwCounter {
+	return hwCounter{Counter: soft.NewCounter(t.TempDir()), prev: prev}
+}
+
+func headerOf(t *testing.T, path string) *header {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, _, _, err := parseFile(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+// A vault guarded by the soft counter opens under it and its next save
+// moves it onto the successor counter (header := new.Read()+1, increment);
+// the soft counter is retired, and the pre-rebase file is refused.
+func TestCounterRebase(t *testing.T) {
+	e := newEnv(t, soft.NewNone())
+	v, _ := e.create(t)
+	putAll(t, v, sampleItems()[:2])
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	v.Close()
+	softBefore := machineCount(t, e.ctr)
+	old, _ := os.ReadFile(e.path)
+
+	hc := newHWCounter(t, e.ctr) // never used yet (in use = it would refuse)
+	w, err := Open(e.path, pass, e.be, hc)
+	if err != nil {
+		t.Fatalf("Open under the successor: %v", err)
+	}
+	defer w.Close()
+	if got := w.CounterRebased(); got != "soft → test-hw" {
+		t.Fatalf("CounterRebased = %q", got)
+	}
+	if h := headerOf(t, e.path); h.CounterKind != "" {
+		t.Fatalf("open wrote the file: kind %q", h.CounterKind)
+	}
+	if err := w.SetLogHead(3, bytes.Repeat([]byte{3}, 32)); err != nil { // even an audit-only save rebases
+		t.Fatal(err)
+	}
+	if err := w.Save(); err != nil {
+		t.Fatalf("rebasing save: %v", err)
+	}
+	h := headerOf(t, e.path)
+	if h.CounterKind != "test-hw" || h.Counter != 1 || machineCount(t, hc) != 1 {
+		t.Fatalf("after rebase: header kind %q counter %d, machine %d; want test-hw 1 1", h.CounterKind, h.Counter, machineCount(t, hc))
+	}
+	if got := machineCount(t, e.ctr); got != softBefore+1 {
+		t.Fatalf("soft counter %d, want retired to %d", got, softBefore+1)
+	}
+	// Later saves are ordinary saves under the new counter.
+	putAll(t, w, sampleItems()[2:3])
+	if err := w.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if machineCount(t, hc) != 2 {
+		t.Fatalf("structural save after rebase: counter %d, want 2", machineCount(t, hc))
+	}
+	w.Close()
+	x, err := Open(e.path, pass, e.be, hc)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	if x.CounterRebased() != "" {
+		t.Fatal("a file already under the counter reports a rebase")
+	}
+	x.Close()
+
+	// The soft-era copy put back is refused: the machine moved on.
+	if err := os.WriteFile(e.path, old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(e.path, pass, e.be, hc); !errors.Is(err, ErrRollback) {
+		t.Fatalf("soft-era copy after the rebase: %v, want ErrRollback", err)
+	}
+}
+
+// A soft-guarded file is refused once the successor counter is in use,
+// and a file guarded by a kind this machine does not use is refused.
+func TestCounterRebaseRefusals(t *testing.T) {
+	e := newEnv(t, soft.NewNone())
+	v, _ := e.create(t)
+	v.Close()
+	hc := newHWCounter(t, e.ctr)
+	bump(t, hc, 1)
+	if _, err := Open(e.path, pass, e.be, hc); !errors.Is(err, ErrRollback) {
+		t.Fatalf("soft file with the successor in use: %v, want ErrRollback", err)
+	}
+	// A counter of an unrelated kind.
+	other := hwCounter{Counter: soft.NewCounter(t.TempDir())} // no predecessor
+	if _, err := Open(e.path, pass, e.be, other); err == nil || !strings.Contains(err.Error(), "restore") {
+		t.Fatalf("soft file under an unrelated counter: %v", err)
+	}
+}
+
+// A counter that needs a setup is provisioned by Create (first setup) and
+// by the rebase, never by an ordinary open.
+func TestCounterProvisioning(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vault.coffer")
+	pc := &provCounter{hwCounter: newHWCounter(t, soft.NewCounter(dir))}
+	v, rk, err := Create(path, pass, soft.NewNone(), pc)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	rk.Wipe()
+	v.Close()
+	if pc.calls != 1 || headerOf(t, path).CounterKind != "test-hw" {
+		t.Fatalf("Create: %d provisions, kind %q", pc.calls, headerOf(t, path).CounterKind)
+	}
+	// The counter vanishes (TPM cleared): the open reports it, no re-setup.
+	pc.set = false
+	if _, err := Open(path, pass, soft.NewNone(), pc); !errors.Is(err, hw.ErrHardwareGone) {
+		t.Fatalf("open with the counter gone: %v, want ErrHardwareGone", err)
+	}
+	if pc.calls != 1 {
+		t.Fatal("an open provisioned the counter")
+	}
+
+	// Rebase onto a counter not set up yet: the rebasing save sets it up.
+	e := newEnv(t, soft.NewNone())
+	sv, _ := e.create(t)
+	sv.Close()
+	pc2 := &provCounter{hwCounter: newHWCounter(t, e.ctr)}
+	w, err := Open(e.path, pass, e.be, pc2)
+	if err != nil {
+		t.Fatalf("open for rebase: %v", err)
+	}
+	defer w.Close()
+	if pc2.calls != 0 {
+		t.Fatal("the open provisioned the counter")
+	}
+	putAll(t, w, sampleItems()[:1])
+	if err := w.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if pc2.calls != 1 || headerOf(t, e.path).CounterKind != "test-hw" {
+		t.Fatalf("rebase: %d provisions, kind %q", pc2.calls, headerOf(t, e.path).CounterKind)
+	}
+}
+
+// A Plan 1 vault migrates under the soft counter (its Plan 1 check) and is
+// rebased onto the successor in the same first save.
+func TestPlan1MigratesThenRebases(t *testing.T) {
+	src := newEnv(t, soft.NewNone())
+	sv, _ := src.create(t)
+	putAll(t, sv, sampleItems()[:1])
+	if err := sv.Save(); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vault.coffer")
+	writePlan1Fixture(t, sv, path, dir, sv.Generation())
+	softCtr := soft.NewCounter(dir)
+	hc := newHWCounter(t, softCtr)
+	v, err := Open(path, pass, src.be, hc)
+	if err != nil {
+		t.Fatalf("open Plan 1 under the successor: %v", err)
+	}
+	defer v.Close()
+	if !v.Migrated() || v.CounterRebased() != "soft → test-hw" {
+		t.Fatalf("Migrated %v, CounterRebased %q", v.Migrated(), v.CounterRebased())
+	}
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if h := headerOf(t, path); h.CounterKind != "test-hw" || h.Counter != 1 {
+		t.Fatalf("header kind %q counter %d", h.CounterKind, h.Counter)
+	}
+}
+
+type recordingNone struct {
+	hw.Backend
+	mu      sync.Mutex
+	deleted [][]byte
+}
+
+func (r *recordingNone) Name() string { return "rec-none" }
+func (r *recordingNone) Delete(h []byte) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.deleted = append(r.deleted, bytes.Clone(h))
+	return nil
+}
+func (r *recordingNone) Enroll([]byte) ([]byte, error) { return []byte("old-handle"), nil }
+
+// PrepareDevice checks the current passphrase; ApplyDevice moves the slot,
+// and the old key is deleted only after the save.
+func TestDeviceChange(t *testing.T) {
+	old := &recordingNone{Backend: soft.NewNone()}
+	e := newEnv(t, old)
+	v, _ := e.create(t)
+	fake := soft.NewFakeHardware()
+	if _, err := v.PrepareDevice([]byte("wrong passphrase"), fake); !errors.Is(err, ErrWrongPassphrase) {
+		t.Fatalf("wrong passphrase: %v", err)
+	}
+	if len(fake.Calls()) != 0 {
+		t.Fatal("enrolled despite a wrong passphrase")
+	}
+	if _, err := v.PrepareDevice(pass, old); err == nil {
+		t.Fatal("upgrade to the same backend accepted")
+	}
+	dc, err := v.PrepareDevice(pass, fake)
+	if err != nil {
+		t.Fatalf("PrepareDevice: %v", err)
+	}
+	defer dc.Discard()
+	if err := v.ApplyDevice(dc); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(v.Protection(), "fake-hardware backend, hardware") || v.Weak() {
+		t.Fatalf("after apply: %s", v.Protection())
+	}
+	if len(old.deleted) != 0 {
+		t.Fatal("old key deleted before the save")
+	}
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if len(old.deleted) != 1 || string(old.deleted[0]) != "old-handle" {
+		t.Fatalf("old key deletions: %q", old.deleted)
+	}
+	v.Close()
+	if _, err := Open(e.path, pass, fake, e.ctr); err != nil {
+		t.Fatalf("open with the new backend: %v", err)
+	}
+}

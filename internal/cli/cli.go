@@ -37,9 +37,11 @@ const (
 	ExitNoPresence = 5
 )
 
-// noPresenceMsg tells the user how to get presence prompts in Plan 1.
+// noPresenceMsg tells the user how to get presence prompts when the agent
+// can only ask on its own terminal (the software fallback; `coffer status`
+// says why there is no OS prompt).
 const noPresenceMsg = "cannot ask for confirmation: the agent has no terminal. Run `coffer agent` in a terminal " +
-	"window and leave it open (Plan 1 has no OS prompt yet)."
+	"window and leave it open (this machine has no OS prompt for coffer; see `coffer status`)."
 
 // Env is everything a command touches outside the process: standard
 // streams, the terminal, device backends, the agent and the clipboard.
@@ -58,9 +60,11 @@ type Env struct {
 	// ReadLine asks for a non-secret line (with echo), without its newline.
 	ReadLine func(prompt string) (string, error)
 
-	// Backends returns the device backend, presence and rollback counter for
-	// the data directory dir (soft.Default in release builds).
-	Backends func(dir string) (hw.Backend, hw.Presence, hw.Counter)
+	// Backends returns the hardware selection (device backend, presence,
+	// rollback counter, lock events, fallbacks) for the data directory dir
+	// (platform.Select in release builds). It must have no side effects:
+	// every command calls it, and only the agent starts its Events.
+	Backends func(dir string) hw.Selection
 
 	// Connect returns a client to the agent, starting it if needed.
 	Connect func() (*agent.Client, error)
@@ -117,6 +121,7 @@ func init() {
 		{"passwd", "", "change the vault passphrase", cmdPasswd},
 		{"rotate-recovery", "", "replace the recovery key", cmdRotateRecovery},
 		{"rekey", "", "rotate the vault data and audit keys", cmdRekey},
+		{"device", "upgrade", "move the vault's device key to this machine's hardware (asks for the current passphrase)", cmdDevice},
 		{"audit", "show [--last N] | verify", "show or verify the audit log", cmdAudit},
 		{"agent", "[--no-ssh]", "run the agent in the foreground", cmdAgent},
 		{"enroll-request", "", "new machine: start enrolling from another machine's vault (prints a code)", cmdEnrollRequest},

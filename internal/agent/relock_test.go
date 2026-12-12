@@ -1,0 +1,285 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"coffer/internal/audit"
+	"coffer/internal/hw"
+	"coffer/internal/hw/soft"
+	"coffer/internal/ipc"
+	"coffer/internal/store"
+	"coffer/internal/vault"
+)
+
+func waitLocked(t *testing.T, c *Client) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		st, err := c.Status()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.Unlocked {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the vault was not locked")
+		}
+	}
+}
+
+// An OS lock event (screen lock, sleep) locks the vault with a keyed lock
+// event naming it; other strings are ignored, and a closed source stops
+// the watcher without locking.
+func TestRelockOnEvent(t *testing.T) {
+	ev := make(chan string, 4)
+	e := newEnv(t, soft.NewPresence(true), 0, func(s *Server) { s.Events = ev })
+	c := e.client(t)
+	for _, which := range []string{hw.EventScreenLock, hw.EventSleep} {
+		if _, err := c.Unlock(pass); err != nil {
+			t.Fatal(err)
+		}
+		ev <- "something-else"
+		ev <- which
+		waitLocked(t, c)
+		lk, ok := lastOfKind(e.events(t), audit.KindLock)
+		if !ok || lk.Method != which || !lk.Keyed {
+			t.Fatalf("lock event for %q: %+v", which, lk)
+		}
+	}
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	close(ev)
+	time.Sleep(50 * time.Millisecond)
+	if st, _ := c.Status(); !st.Unlocked {
+		t.Fatal("closing the event source locked the vault")
+	}
+}
+
+// fakeOSPresence is an OS presence: it does not implement NeedsTerminal.
+type fakeOSPresence struct{}
+
+func (fakeOSPresence) Confirm(context.Context, hw.Prompt) error { return nil }
+
+// With an OS presence (Windows Hello, LocalAuthentication, fprintd/PIN), a
+// client may auto-start a detached agent again (Plan 1's terminal prompt
+// forbade it).
+func TestAutoSpawnWithOSPresence(t *testing.T) {
+	if hw.NeedsTerminal(fakeOSPresence{}) {
+		t.Fatal("an OS presence must not need a terminal")
+	}
+	t.Setenv("COFFER_HOME", t.TempDir())
+	sock, err := store.SocketPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spawned := 0
+	old := spawnAgent
+	t.Cleanup(func() { spawnAgent = old })
+	spawnAgent = func() error {
+		spawned++
+		newEnvAt(t, sock)
+		return nil
+	}
+	c, err := EnsureRunning(fakeOSPresence{})
+	if err != nil {
+		t.Fatalf("EnsureRunning with an OS presence: %v", err)
+	}
+	defer c.Close()
+	if spawned != 1 {
+		t.Fatalf("spawned %d agents, want 1", spawned)
+	}
+	if _, err := EnsureRunning(soft.NewPresence(false)); err != nil {
+		t.Fatalf("a running agent must be used whatever the presence: %v", err)
+	}
+	if spawned != 1 {
+		t.Fatal("spawned a second agent")
+	}
+}
+
+// The unlock entry records the counter rebase, the fallbacks of the
+// selection, and the machine counter.
+func TestUnlockMethodRecordsRebaseAndFallbacks(t *testing.T) {
+	var hc *kindCounter
+	e := newEnv(t, soft.NewPresence(true), 0, func(s *Server) {
+		hc = &kindCounter{Counter: soft.NewCounter(filepath.Join(filepath.Dir(s.Vault), "hw")), prev: s.Counter}
+		s.Counter = hc
+		s.Notes = []string{"presence: no OS prompt (test)"}
+	})
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	ue, _ := lastOfKind(e.events(t), audit.KindUnlock)
+	for _, want := range []string{"rollback counter moved soft → fake-nv", "fallbacks: presence: no OS prompt (test)",
+		"rollback counter fake-nv (software)"} {
+		if !strings.Contains(ue.Method, want) {
+			t.Errorf("unlock Method %q lacks %q", ue.Method, want)
+		}
+	}
+	if v, _ := hc.Read(); v != 1 {
+		t.Fatalf("the unlock's save did not rebase onto the new counter: %d", v)
+	}
+	st, err := c.Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Counter != "fake-nv (software)" || len(st.Notes) != 1 || !strings.HasPrefix(st.Protection, "fake-hardware backend") {
+		t.Fatalf("status %+v", st)
+	}
+}
+
+// T3 ruling: a Plan 1 vault's migration is named in the agent's unlock
+// entry (the first keyed entry after the migrating save).
+func TestUnlockAuditMigrated(t *testing.T) {
+	dir := t.TempDir()
+	for _, f := range []string{"vault.coffer", "counter.json"} {
+		b, err := os.ReadFile(filepath.Join("testdata", "plan1", f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, f), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sock := endpoint(t, dir)
+	l, err := ipc.Listen(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{Vault: filepath.Join(dir, "vault.coffer"), Log: filepath.Join(dir, "audit.log"), Socket: sock,
+		Listener: l, Backend: soft.NewNone(), Presence: soft.NewPresence(true), Counter: soft.NewCounter(dir)}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+	c, err := Dial(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatalf("unlock the Plan 1 vault: %v", err)
+	}
+	e := &env{logPath: srv.Log}
+	ue, ok := lastOfKind(e.events(t), audit.KindUnlock)
+	if !ok || !strings.Contains(ue.Method, "migrated to the machine rollback counter") || !ue.Keyed {
+		t.Fatalf("unlock entry %+v, want the migration in Method", ue)
+	}
+	if s, err := c.Get("github"); err != nil || string(s) != "hunter2" {
+		t.Fatalf("get after migration: %q %v", s, err)
+	}
+}
+
+// kindCounter is a machine counter of another kind succeeding prev.
+type kindCounter struct {
+	hw.Counter
+	prev hw.Counter
+}
+
+func (k *kindCounter) CounterKind() string  { return "fake-nv" }
+func (k *kindCounter) Previous() hw.Counter { return k.prev }
+
+// recNone is a passphrase-only backend under its own name that records
+// deletions, so the test can see the old device key go.
+type recNone struct {
+	hw.Backend
+	mu      sync.Mutex
+	deleted int
+}
+
+func (r *recNone) Name() string { return "rec-none" }
+func (r *recNone) Delete([]byte) error {
+	r.mu.Lock()
+	r.deleted++
+	r.mu.Unlock()
+	return nil
+}
+func (r *recNone) count() int { r.mu.Lock(); defer r.mu.Unlock(); return r.deleted }
+
+// device-upgrade: soft → (fake) hardware, after the counter rebase of the
+// unlock; it needs presence and the current passphrase, deletes the old
+// device key after the save, and is audited from → to.
+func TestDeviceUpgrade(t *testing.T) {
+	dir := t.TempDir()
+	vp := filepath.Join(dir, "vault.coffer")
+	old := &recNone{Backend: soft.NewNone()}
+	hw.Register(old.Name(), func(string) (hw.Backend, error) { return old, nil })
+	softCtr := soft.NewCounter(dir)
+	v, rk, err := vault.Create(vp, pass, old, softCtr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rk.Wipe()
+	v.Close()
+
+	fake := soft.NewFakeHardware()
+	hc := &kindCounter{Counter: soft.NewCounter(filepath.Join(dir, "hw")), prev: softCtr}
+	p := &switchPresence{}
+	sock := endpoint(t, dir)
+	l, err := ipc.Listen(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{Vault: vp, Log: filepath.Join(dir, "audit.log"), Socket: sock, Listener: l,
+		Backend: fake, Presence: p, Counter: hc}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+	c, err := Dial(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := c.Status()
+	if !st.Weak || !st.Upgrade {
+		t.Fatalf("status before the upgrade: %+v (want weak, upgrade suggested)", st)
+	}
+	if err := c.DeviceUpgrade([]byte("wrong passphrase")); !errors.Is(err, ErrWrongPassphrase) {
+		t.Fatalf("wrong passphrase: %v", err)
+	}
+	p.set(true)
+	if err := c.DeviceUpgrade(pass); !errors.Is(err, ErrDenied) {
+		t.Fatalf("denied presence: %v", err)
+	}
+	p.set(false)
+	if got := len(fake.Calls()); got != 0 {
+		t.Fatalf("refused upgrades touched the new backend: %d calls", got)
+	}
+	if err := c.DeviceUpgrade(pass); err != nil {
+		t.Fatalf("device upgrade: %v", err)
+	}
+	if old.count() != 1 {
+		t.Fatalf("old device key deletions: %d, want 1", old.count())
+	}
+	st, _ = c.Status()
+	if st.Weak || st.Upgrade || !strings.HasPrefix(st.Protection, "fake-hardware backend, hardware") {
+		t.Fatalf("status after the upgrade: %+v", st)
+	}
+	evs := (&env{logPath: srv.Log}).events(t)
+	up, ok := lastOfKind(evs, audit.KindDeviceUpgrade)
+	if !ok || !up.Keyed || up.Method != "from rec-none backend, passphrase-only (weak) to fake-hardware backend, hardware" {
+		t.Fatalf("device-upgrade entry %+v", up)
+	}
+	if err := c.DeviceUpgrade(pass); err == nil || !strings.Contains(err.Error(), "already uses") {
+		t.Fatalf("second upgrade: %v", err)
+	}
+	// Locked and reopened with the new backend under the new counter.
+	if err := c.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vault.Open(vp, pass, fake, hc); err != nil {
+		t.Fatalf("reopen after the upgrade: %v", err)
+	}
+}

@@ -17,6 +17,7 @@ import (
 	"coffer/internal/agent"
 	"coffer/internal/backup"
 	"coffer/internal/crypto/recovery"
+	"coffer/internal/hw"
 	"coffer/internal/secmem"
 	"coffer/internal/store"
 )
@@ -107,6 +108,17 @@ func cmdStatus(e *Env, args []string) error {
 		} else {
 			fmt.Fprintf(e.Stdout, "vault:  %s\nstate:  locked\n", vp)
 		}
+		// No agent: this process's own selection (same build, same machine).
+		dir, err := store.Dir()
+		if err != nil {
+			return err
+		}
+		sel := e.Backends(dir)
+		printHardware(e, sel.Backend.Name()+", "+hw.StrengthName(sel.Backend.Strength()), sel.PresenceName,
+			hw.DescribeCounter(sel.Counter), sel.Notes)
+		if sel.Hint != "" {
+			fmt.Fprintf(e.Stdout, "hint:   %s\n", clean(sel.Hint))
+		}
 		return nil
 	}
 	defer c.Close()
@@ -121,13 +133,77 @@ func cmdStatus(e *Env, args []string) error {
 	} else {
 		fmt.Fprintf(e.Stdout, "ssh:    off (%s; see agent.log)\n", clean(st.SSHOff))
 	}
+	printHardware(e, st.Backend, st.Presence, st.Counter, st.Notes)
 	if !st.Unlocked {
 		fmt.Fprintln(e.Stdout, "state:  locked")
 		return nil
 	}
 	fmt.Fprintf(e.Stdout, "state:  unlocked, %d items\n", st.Items)
+	if st.Protection != "" {
+		fmt.Fprintf(e.Stdout, "protection: %s\n", clean(st.Protection))
+	}
 	if st.Weak {
 		fmt.Fprintln(e.Stdout, "WARNING: passphrase-only protection (no hardware key)")
+	}
+	if st.Upgrade {
+		fmt.Fprintf(e.Stdout, "suggestion: this machine has a hardware device key (%s): run `coffer device upgrade` "+
+			"to protect the vault with it\n", clean(st.Backend))
+	}
+	return nil
+}
+
+// printHardware prints the hardware selection lines of `coffer status`:
+// the device backend for new device slots, presence, the machine rollback
+// counter, and one line per fallback taken.
+func printHardware(e *Env, backend, presence, counter string, notes []string) {
+	if backend == "" { // an agent without a selection (older build)
+		return
+	}
+	fmt.Fprintf(e.Stdout, "device: %s\n", clean(backend))
+	fmt.Fprintf(e.Stdout, "presence: %s\n", clean(presence))
+	fmt.Fprintf(e.Stdout, "counter: %s\n", clean(counter))
+	for _, n := range notes {
+		fmt.Fprintf(e.Stdout, "fallback: %s\n", clean(n))
+	}
+}
+
+// cmdDevice: `coffer device upgrade` re-enrolls the vault's device slot with
+// this machine's hardware backend (the agent's selection): it asks for the
+// current passphrase (checked against the current slot), a presence
+// confirmation and the new backend's own prompt, saves (structural) and
+// deletes the old device key; audited as device-upgrade from → to.
+func cmdDevice(e *Env, args []string) error {
+	if len(args) == 0 || args[0] != "upgrade" {
+		return usagef("usage: coffer device upgrade")
+	}
+	if err := noArgs(e, "device upgrade", args[1:]); err != nil {
+		return err
+	}
+	c, err := unlockedClient(e)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	pass, err := e.ReadSecret("Current vault passphrase: ")
+	if err != nil {
+		return err
+	}
+	defer secmem.Wipe(pass)
+	if len(pass) == 0 {
+		return errors.New("empty passphrase")
+	}
+	err = c.DeviceUpgrade(pass)
+	if errors.Is(err, agent.ErrWrongPassphrase) {
+		return errors.New("wrong passphrase")
+	}
+	if err != nil {
+		return err
+	}
+	if st, err := c.Status(); err == nil && st.Protection != "" {
+		fmt.Fprintf(e.Stderr, "device key upgraded: the vault is now protected by %s; the old device key was deleted\n",
+			clean(st.Protection))
+	} else {
+		fmt.Fprintln(e.Stderr, "device key upgraded; the old device key was deleted")
 	}
 	return nil
 }
@@ -365,7 +441,22 @@ func cmdAgent(e *Env, args []string) error {
 }
 
 func serveAgent(ctx context.Context, e *Env, dir string, noSSH bool, noSSHReason string) error {
-	be, pr, ctr := e.Backends(dir)
+	sel := e.Backends(dir)
+	if sel.Hint != "" {
+		fmt.Fprintln(e.Stderr, "hint: "+sel.Hint)
+	}
+	var events hw.Events
+	if sel.Events != nil {
+		ev, stopEvents, err := sel.Events()
+		if err != nil {
+			note := fmt.Sprintf("lock events: not watched (%v); the vault is not locked on screen lock or sleep", err)
+			fmt.Fprintln(e.Stderr, "WARNING: "+note)
+			sel.Notes = append(sel.Notes, note)
+		} else {
+			events = ev
+			defer stopEvents()
+		}
+	}
 	if !noSSH {
 		if ssh, err := store.SSHSocketPath(); err == nil {
 			if runtime.GOOS == "windows" {
@@ -375,7 +466,8 @@ func serveAgent(ctx context.Context, e *Env, dir string, noSSH bool, noSSHReason
 			}
 		}
 	}
-	srv := &agent.Server{Backend: be, Presence: pr, Counter: ctr, NoSSH: noSSH, NoSSHReason: noSSHReason}
+	srv := &agent.Server{Backend: sel.Backend, Presence: sel.Presence, Counter: sel.Counter, Events: events,
+		Notes: sel.Notes, PresenceName: sel.PresenceName, NoSSH: noSSH, NoSSHReason: noSSHReason}
 	return srv.Serve(ctx)
 }
 

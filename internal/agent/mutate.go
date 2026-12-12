@@ -22,7 +22,7 @@ import (
 )
 
 // Every mutating op (put, delete, backup, passwd, rotate-recovery, rekey,
-// enroll-approve) runs as:
+// enroll-approve, device-upgrade) runs as:
 //  1. validate the arguments (no prompt for a request rejected anyway);
 //  2. under s.mu: resolve the target item and build the exact change (for
 //     put, the final item), so the prompt names the STORED item and lists
@@ -30,7 +30,15 @@ import (
 //  3. presence confirmation with s.mu released (the prompt goes through
 //     hw.SanitizePrompt with policy.Clean); passwd then also prepares the
 //     new passphrase (KDF, device backend call, which may prompt) here,
-//     still without s.mu, as `use` does for its prompt;
+//     still without s.mu, as `use` does for its prompt, and
+//     device-upgrade checks the passphrase and enrolls the new device key.
+//     On a prompting backend (Windows Hello, Secure Enclave) these ops so
+//     show two OS dialogs: the presence confirmation, then the backend's
+//     own key prompt. They are not merged (Task 2 minor): the confirmation
+//     names the change and is audited as such, the backend prompt
+//     authorizes the key operation; folding one into the other would
+//     either drop the named confirmation or make the backend's prompt the
+//     only (unaudited) approval. Both are rare, deliberate admin ops;
 //  4. under s.mu: re-check the lock epoch and the item's id+version (a
 //     concurrent change aborts with ErrConflict, nothing applied), then
 //     apply, Save and audit. Refusals are audited.
@@ -64,7 +72,7 @@ func validArgs(q *Request) bool {
 		return a["name"] != ""
 	case "backup":
 		return a["out"] != "" && filepath.IsAbs(a["out"])
-	case "passwd":
+	case "passwd", "device-upgrade":
 		return len(q.Secret) > 0
 	case "rotate-recovery", "rekey":
 		return true
@@ -134,6 +142,14 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 		return change{item: "vault", reason: "change vault passphrase"}, nil
 	case "rotate-recovery":
 		return change{item: "vault", reason: "rotate recovery key"}, nil
+	case "device-upgrade":
+		if s.Backend.Strength() != hw.StrengthHardware {
+			return change{}, errors.New("no hardware device backend is available on this machine (see `coffer status`)")
+		}
+		if strings.HasPrefix(v.Protection(), s.Backend.Name()+" backend,") {
+			return change{}, fmt.Errorf("the vault already uses the %s backend", s.Backend.Name())
+		}
+		return change{item: "vault", reason: "move the vault to the " + s.Backend.Name() + " device key"}, nil
 	case "rekey":
 		return change{item: "vault", reason: "rekey vault"}, nil
 	case "enroll-approve":
@@ -256,11 +272,16 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 	perr := s.Presence.Confirm(ctx, hw.SanitizePrompt(hw.Prompt{
 		Item: ch.item, Requester: hw.RequesterText(displayExe(r), r.Chain, hw.PromptRequesterMax), Reason: ch.reason}, policy.Clean))
 	var pc *vault.PassphraseChange
+	var dc *vault.DeviceChange
 	var pcErr error
-	if perr == nil && q.Op == "passwd" {
+	switch {
+	case perr == nil && q.Op == "passwd":
 		pc, pcErr = v.PreparePassphrase(q.Secret) // s.mu not held
+	case perr == nil && q.Op == "device-upgrade":
+		dc, pcErr = v.PrepareDevice(q.Secret, s.Backend) // s.mu not held; may prompt
 	}
 	defer pc.Discard() // after s.mu is released; a no-op once applied
+	defer dc.Discard()
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -290,6 +311,16 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 	switch {
 	case errors.Is(pcErr, hw.ErrDenied): // the backend's own prompt was declined
 		return refuse("denied", ErrDenied)
+	case errors.Is(pcErr, vault.ErrWrongPassphrase):
+		return refuse("wrong-passphrase", ErrWrongPassphrase)
+	case q.Op == "device-upgrade" && errors.Is(pcErr, hw.ErrUnavailable):
+		// Not a presence problem: the new backend cannot make a key
+		// (e.g. an unsigned macOS build, Windows Hello not set up).
+		e := event(audit.KindDenied, &r)
+		e.Item, e.Decision, e.Method = ch.item, "unavailable", q.Op
+		s.auditBestEffort(e)
+		return Response{Err: "the " + s.Backend.Name() + " device key could not be created: " + pcErr.Error() +
+			"; the vault is unchanged"}
 	case errors.Is(pcErr, hw.ErrUnavailable):
 		return refuse("unavailable", ErrPresenceUnavailable)
 	case pcErr != nil:
@@ -305,6 +336,8 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 		return s.opBackup(s.v, &r, q)
 	case "enroll-approve":
 		return s.opEnrollApprove(s.v, &r, q, ch)
+	case "device-upgrade":
+		return s.opDeviceUpgrade(s.v, &r, dc)
 	}
 	return s.keyOp(s.v, &r, q, pc)
 }
@@ -428,6 +461,26 @@ func (s *Server) keyOp(v *vault.Vault, r *policy.Requester, q *Request, pc *vaul
 		return s.doneAfterSave(event(audit.KindRekey, r))
 	}
 	return fail(ErrBadRequest)
+}
+
+// opDeviceUpgrade applies dc, prepared by mutate without s.mu (passphrase
+// check, new device key), saves (a structural save; the old device key is
+// deleted after it) and audits the move from → to.
+func (s *Server) opDeviceUpgrade(v *vault.Vault, r *policy.Requester, dc *vault.DeviceChange) Response {
+	from := v.Protection()
+	if err := v.ApplyDevice(dc); err != nil {
+		if errors.Is(err, vault.ErrSlotChanged) {
+			return fail(ErrConflict)
+		}
+		return fail(err) // nothing changed
+	}
+	if err := v.Save(); err != nil {
+		s.discardLocked("device-upgrade", r)
+		return fail(err)
+	}
+	e := event(audit.KindDeviceUpgrade, r)
+	e.Item, e.Method = "vault", "from "+from+" to "+v.Protection()
+	return s.doneAfterSave(e)
 }
 
 // doneAfterSave records e for a change already saved to disk. The change

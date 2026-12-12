@@ -3,6 +3,12 @@
 // Test hooks (ruling R7), compiled only with -tags testhooks; release builds
 // do not contain this file (see TestReleaseBuildExcludesTestHooks):
 //
+//	COFFER_TEST_PLATFORM=real  use platform.Select (Windows Hello, TPM,
+//	                           Secure Enclave ...); by default a test build
+//	                           uses the all-software selection, so tests
+//	                           never reach the OS hardware or its prompts
+//	COFFER_TEST_TPM_SOCKET=P   Linux: the TPM selection on the swtpm
+//	                           socket P (testhooks_linux.go; Task 12)
 //	COFFER_TEST_BACKEND=fake   file-backed fake hardware key (below)
 //	COFFER_TEST_PRESENCE=auto  presence prompts approve immediately
 //
@@ -20,6 +26,7 @@ import (
 
 	"coffer/internal/crypto/sym"
 	"coffer/internal/hw"
+	"coffer/internal/hw/platform"
 	"coffer/internal/hw/soft"
 )
 
@@ -30,15 +37,23 @@ func init() {
 	// the file-backed fake even when another backend is the default.
 	hw.Register("fake-hardware", func(dir string) (hw.Backend, error) { return fileFake{dir: dir}, nil })
 	release := backends
-	backends = func(dir string) (hw.Backend, hw.Presence, hw.Counter) {
-		be, pr, ctr := release(dir)
+	backends = func(dir string) hw.Selection {
+		var sel hw.Selection
+		switch {
+		case os.Getenv("COFFER_TEST_TPM_SOCKET") != "":
+			sel = testTPMSelection(dir, os.Getenv("COFFER_TEST_TPM_SOCKET"))
+		case os.Getenv("COFFER_TEST_PLATFORM") == "real":
+			sel = release(dir)
+		default:
+			sel = platform.Soft(dir)
+		}
 		if os.Getenv("COFFER_TEST_BACKEND") == "fake" {
-			be = fileFake{dir: dir}
+			sel.Backend, sel.Fallback = fileFake{dir: dir}, soft.NewNone()
 		}
 		if os.Getenv("COFFER_TEST_PRESENCE") == "auto" {
-			pr = soft.NewPresence(true)
+			sel.Presence, sel.PresenceName = soft.NewPresence(true), "auto-approve (test hook)"
 		}
-		return be, pr, ctr
+		return sel
 	}
 }
 

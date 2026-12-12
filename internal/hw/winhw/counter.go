@@ -124,17 +124,31 @@ func (c *counter) load() (uint64, error) {
 		return 0, fmt.Errorf("winhw: reading the counter: %w", err)
 	}
 	if len(blob) == 0 || len(blob) > maxCounterFile {
-		return 0, fmt.Errorf("winhw: counter file %s is not a coffer counter (%d bytes); refusing it", c.path, len(blob))
+		return 0, &CounterUnreadableError{Path: c.path, Why: fmt.Sprintf("not a coffer counter (%d bytes)", len(blob))}
 	}
 	p, err := dpapiUnprotect(blob, []byte(counterEntropy))
 	if err != nil {
-		return 0, fmt.Errorf("winhw: counter file %s was modified or is not this user's (%v); refusing it", c.path, err)
+		return 0, &CounterUnreadableError{Path: c.path, Why: "modified, not this user's, or its DPAPI key is lost: " + err.Error()}
 	}
 	if len(p) != len(counterMagic)+8 || !bytes.HasPrefix(p, []byte(counterMagic)) {
-		return 0, fmt.Errorf("winhw: counter file %s holds unexpected content; refusing it", c.path)
+		return 0, &CounterUnreadableError{Path: c.path, Why: "unexpected content"}
 	}
 	return binary.BigEndian.Uint64(p[len(counterMagic):]), nil
 }
+
+// CounterUnreadableError: counter2.dpapi exists but is not a readable
+// coffer counter: modified or replaced, or this user's DPAPI master key is
+// lost (an administrator reset the password, the profile was moved). It
+// matches hw.ErrHardwareGone: the vault it guards can no longer be checked
+// on this machine, and the way back is a restore with the recovery key.
+type CounterUnreadableError struct{ Path, Why string }
+
+func (e *CounterUnreadableError) Error() string {
+	return fmt.Sprintf("winhw: the rollback counter %s cannot be read (%s); refusing it. If its DPAPI key was lost, "+
+		"restore the vault from a backup with `coffer restore --force <backup>` and the recovery key", e.Path, e.Why)
+}
+
+func (e *CounterUnreadableError) Is(target error) bool { return target == hw.ErrHardwareGone }
 
 func blobOf(b []byte) *windows.DataBlob {
 	if len(b) == 0 {

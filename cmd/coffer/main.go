@@ -5,21 +5,25 @@ import (
 	"os"
 
 	"coffer/internal/cli"
-	"coffer/internal/hw"
-	"coffer/internal/hw/soft"
+
+	"coffer/internal/hw/platform"
 )
 
 // Version is overridden at build time via -ldflags "-X main.Version=...".
 var Version = "dev"
 
-// backends supplies the device backends; test-hook builds (testhooks.go,
-// build tag testhooks) replace it. Release builds always use soft.Default.
-var backends = func(dir string) (hw.Backend, hw.Presence, hw.Counter) { return soft.Default(dir) }
+// backends supplies the hardware selection; test-hook builds (testhooks.go,
+// build tag testhooks) replace it. Release builds always use
+// platform.Select (Windows Hello / TPM / Secure Enclave where available,
+// each falling back to package soft).
+var backends = platform.Select
 
 // pipedSecrets lets passphrases and confirmations come from a non-terminal
 // stdin. Only test-hook builds set it.
 var pipedSecrets = false
 
 func main() {
-	os.Exit(cli.Run(os.Args[1:], cli.DefaultEnv(Version, backends, pipedSecrets)))
+	args := os.Args[1:]
+	env := cli.DefaultEnv(Version, backends, pipedSecrets)
+	os.Exit(runMain(args, func() int { return cli.Run(args, env) }))
 }

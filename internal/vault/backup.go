@@ -314,6 +314,9 @@ func restore(data []byte, rk *recovery.Key, dest string, pass []byte, be hw.Back
 		return nil, fmt.Errorf("vault: %w", err)
 	}
 	defer unlock()
+	if err := hw.PrepareCounter(ctr); err != nil {
+		return nil, fmt.Errorf("vault: set up the rollback counter: %w", err)
+	}
 	c, err := ctr.Read()
 	if err != nil {
 		return nil, fmt.Errorf("vault: read counter: %w", err)
@@ -349,7 +352,7 @@ func restore(data []byte, rk *recovery.Key, dest string, pass []byte, be hw.Back
 		be.Delete(dev.Handle)
 		return nil, err
 	}
-	v.hdr.Generation, v.hdr.Counter = gen, c+1
+	v.setWritten(gen, c+1)
 	if err := increment(ctr, c+1); err != nil {
 		if !force {
 			os.Remove(dest)

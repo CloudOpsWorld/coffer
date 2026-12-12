@@ -48,17 +48,24 @@ type Service interface {
 // Listener (tests, custom setups) gets an SSH agent only if it sets
 // SSHSocket or SSHListener itself.
 type Server struct {
-	Vault       string        // vault file; default store.VaultPath()
-	Log         string        // audit log; default "audit.log" next to Vault
-	Socket      string        // ipc endpoint name; default store.SocketPath()
-	Listener    net.Listener  // optional pre-made listener (tests); else ipc.Listen(Socket)
-	Backend     hw.Backend    // device backend for unlock
-	Presence    hw.Presence   // presence prompts (policy gate, key-management ops)
-	Counter     hw.Counter    // rollback counter
-	IdleTimeout time.Duration // idle re-lock; default DefaultIdleTimeout
-	ConnTimeout time.Duration // max wait for a request line / response write; default DefaultConnTimeout
-	MaxConns    int           // concurrent control connections (SSH ones not counted); default DefaultMaxConns
-	Services    []Service
+	Vault    string       // vault file; default store.VaultPath()
+	Log      string       // audit log; default "audit.log" next to Vault
+	Socket   string       // ipc endpoint name; default store.SocketPath()
+	Listener net.Listener // optional pre-made listener (tests); else ipc.Listen(Socket)
+	Backend  hw.Backend   // device backend for unlock
+	Presence hw.Presence  // presence prompts (policy gate, key-management ops)
+	Counter  hw.Counter   // rollback counter
+	// Events (optional) delivers OS lock events: on hw.EventScreenLock or
+	// hw.EventSleep the vault is locked (keyed lock event, Method = the
+	// event). Notes and PresenceName describe the hardware selection for
+	// status and the unlock audit entry.
+	Events       hw.Events
+	Notes        []string
+	PresenceName string
+	IdleTimeout  time.Duration // idle re-lock; default DefaultIdleTimeout
+	ConnTimeout  time.Duration // max wait for a request line / response write; default DefaultConnTimeout
+	MaxConns     int           // concurrent control connections (SSH ones not counted); default DefaultMaxConns
+	Services     []Service
 
 	// SSH agent endpoint: SSHListener if set, else ipc.Listen(SSHSocket).
 	SSHSocket         string
@@ -153,6 +160,13 @@ func (s *Server) Serve(ctx context.Context) error {
 			s.serveSSH(ctx, sshL, &wg)
 		}()
 	}
+	if s.Events != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.watchEvents(ctx)
+		}()
+	}
 	go func() {
 		<-ctx.Done()
 		l.Close()
@@ -236,6 +250,28 @@ func (s *Server) defaults() error {
 		return errors.New("agent: Backend, Presence and Counter are required")
 	}
 	return nil
+}
+
+// watchEvents locks the vault on every OS lock event until ctx ends or
+// the event source closes.
+func (s *Server) watchEvents(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev, ok := <-s.Events:
+			if !ok {
+				log.Printf("coffer agent: the OS lock-event watcher stopped; the vault is no longer locked on screen lock or sleep")
+				return
+			}
+			if ev != hw.EventScreenLock && ev != hw.EventSleep {
+				continue
+			}
+			s.mu.Lock()
+			s.lockLocked(ev, nil)
+			s.mu.Unlock()
+		}
+	}
 }
 
 // ---- state helpers (callers hold s.mu) ----

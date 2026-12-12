@@ -17,11 +17,13 @@
 package transfer
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -199,16 +201,25 @@ func lockPending() (unlock func(), dataPath, keyPath string, err error) {
 	return unlock, dataPath, keyPath, nil
 }
 
-// NewRequest creates a fresh request valid for Lifetime and stores it in
-// store.Dir(), replacing any earlier pending request (expired or not), under
-// store.Lock on the pending files. It refuses with ErrVaultExists if this
-// machine already has a vault.
+// NewRequest is NewRequestWith(nil): the seed key is a file key.
+func NewRequest() (*Request, error) { return NewRequestWith(nil) }
+
+// NewRequestWith creates a fresh request valid for Lifetime and stores it
+// in store.Dir(), replacing any earlier pending request (expired or not;
+// its hardware key, if any, is deleted), under store.Lock on the pending
+// files. It refuses with ErrVaultExists if this machine already has a
+// vault.
 //
 // The seed is sealed (AES-256-GCM) in pending-enroll under
-// HKDF(file key, "coffer enroll v1"), where the file key is 32 random bytes
-// in pending-enroll.key (0600). TODO(Plan 2): with a hardware backend, use
-// the device's hw_secret instead of a key file next to the data.
-func NewRequest() (*Request, error) {
+// HKDF(seed key, "coffer enroll v1"). With a hardware backend be
+// (StrengthHardware) the seed key is be's device secret for a temporary
+// key enrolled for the request (Enroll, or EnrollAuth with a random auth
+// for an hw.AuthBackend), deleted on completion, expiry or replacement;
+// pending-enroll.key then holds the key's backend, handle (and auth) plus
+// the request's public fingerprint and expiry, so `coffer status` never
+// needs the device (no prompt). Otherwise, as in Plan 1, the seed key is 32
+// random bytes in pending-enroll.key (0600).
+func NewRequestWith(be hw.Backend) (*Request, error) {
 	if _, ok, err := vaultExists(); err != nil {
 		return nil, err
 	} else if ok {
@@ -228,47 +239,177 @@ func NewRequest() (*Request, error) {
 		secmem.Wipe(seed)
 		return nil, err
 	}
-	fileKey := make([]byte, 32)
-	defer secmem.Wipe(fileKey)
-	if _, err := rand.Read(fileKey); err != nil {
+	// The earlier request (and its hardware key) goes first.
+	if err := clearFiles(be, dataPath, keyPath); err != nil {
+		r.Wipe()
+		return nil, fmt.Errorf("transfer: remove the earlier request: %w", err)
+	}
+	keyFile, seedKey, err := newSeedKey(be, r)
+	if err != nil {
 		r.Wipe()
 		return nil, err
 	}
+	defer secmem.Wipe(seedKey)
+	defer secmem.Wipe(keyFile)
 	pt := make([]byte, 0, len(seed)+8)
 	pt = append(pt, seed...)
 	pt = binary.BigEndian.AppendUint64(pt, uint64(r.expires.Unix()))
 	defer secmem.Wipe(pt)
-	k := sym.Derive(fileKey, pendingInfo)
+	k := sym.Derive(seedKey, pendingInfo)
 	defer secmem.Wipe(k)
 	sealed, err := sym.Seal(k, pt, []byte(pendingAAD))
+	keyWritten := false
 	if err == nil {
-		// Key first: a crash in between leaves a key that opens nothing.
-		err = store.WriteAtomic(keyPath, fileKey)
+		// Key first: a crash in between leaves a key that opens nothing
+		// (and, hardware-sealed, names the device key to delete).
+		err = store.WriteAtomic(keyPath, keyFile)
+		keyWritten = err == nil
 	}
 	if err == nil {
 		err = store.WriteAtomic(dataPath, sealed)
 	}
 	if err != nil {
 		r.Wipe()
-		return nil, errors.Join(fmt.Errorf("transfer: store request: %w", err), clearFiles(dataPath, keyPath))
+		cerr := clearFiles(be, dataPath, keyPath) // deletes a written hardware key
+		if hk, ok := parseHWKey(keyFile); ok && !keyWritten {
+			cerr = errors.Join(cerr, deleteHWKey(be, hk))
+		}
+		return nil, errors.Join(fmt.Errorf("transfer: store request: %w", err), cerr)
 	}
 	return r, nil
+}
+
+// hwKeyFile is pending-enroll.key for a hardware-sealed request. Only
+// Backend/Handle/Auth matter for opening; Fingerprint and Expires are the
+// request's public data for `coffer status` (not authenticated: shown, and
+// an expired one removed, without asking the device).
+type hwKeyFile struct {
+	Backend     string `json:"backend"`
+	Handle      []byte `json:"handle"`
+	Auth        []byte `json:"auth,omitempty"`
+	Fingerprint string `json:"fingerprint"`
+	Expires     int64  `json:"expires"`
+}
+
+// pendingKeyID is the 16-byte "vault id" the temporary request key is
+// enrolled for (backends bind keys to a vault id; Windows Hello wants 16
+// bytes).
+func pendingKeyID() []byte {
+	h := sha256.Sum256([]byte("coffer pending-enroll key v1"))
+	return h[:16]
+}
+
+func pendingPrompt() hw.Prompt {
+	return hw.SanitizePrompt(hw.Prompt{Item: "pending enrollment request", Reason: "open"}, hw.CleanText)
+}
+
+// newSeedKey returns the content of pending-enroll.key and the seed key:
+// a hardware-sealed key for a hardware be, else a 32-byte file key (both).
+func newSeedKey(be hw.Backend, r *Request) (keyFile, seedKey []byte, err error) {
+	if be == nil || be.Strength() != hw.StrengthHardware {
+		k := make([]byte, 32)
+		if _, err := rand.Read(k); err != nil {
+			return nil, nil, err
+		}
+		return k, bytes.Clone(k), nil
+	}
+	hk := hwKeyFile{Backend: be.Name(), Fingerprint: r.Fingerprint(), Expires: r.expires.Unix()}
+	if ab, ok := be.(hw.AuthBackend); ok {
+		hk.Auth = make([]byte, 32)
+		if _, err := rand.Read(hk.Auth); err != nil {
+			return nil, nil, err
+		}
+		hk.Handle, err = ab.EnrollAuth(pendingKeyID(), hk.Auth)
+	} else {
+		hk.Handle, err = be.Enroll(pendingKeyID())
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("transfer: create the request's %s key: %w", be.Name(), err)
+	}
+	seedKey, err = hwSecret(be, hk)
+	if err == nil {
+		keyFile, err = json.Marshal(hk)
+	}
+	if err != nil {
+		_ = be.Delete(hk.Handle)
+		secmem.Wipe(seedKey)
+		return nil, nil, err
+	}
+	return keyFile, seedKey, nil
+}
+
+func hwSecret(be hw.Backend, hk hwKeyFile) ([]byte, error) {
+	var sec []byte
+	var err error
+	if ab, ok := be.(hw.AuthBackend); ok {
+		sec, err = ab.SecretAuth(hk.Handle, hk.Auth, pendingPrompt())
+	} else {
+		sec, err = be.Secret(hk.Handle, pendingPrompt())
+	}
+	if err != nil {
+		return nil, fmt.Errorf("transfer: open the request's %s key: %w", be.Name(), err)
+	}
+	return sec, nil
+}
+
+// parseHWKey parses a hardware key file (a JSON object; a Plan 1 file key
+// is 32 raw bytes).
+func parseHWKey(b []byte) (hwKeyFile, bool) {
+	var hk hwKeyFile
+	if len(b) == 32 || len(b) == 0 || b[0] != '{' || len(b) > 2*hw.MaxHandleLen {
+		return hk, false
+	}
+	if err := json.Unmarshal(b, &hk); err != nil || hk.Backend == "" || len(hk.Handle) == 0 || len(hk.Handle) > hw.MaxHandleLen {
+		return hk, false
+	}
+	return hk, true
+}
+
+// backendFor returns the backend named name: known (the caller's own
+// selection) if it has that name, else hw.Lookup's.
+func backendFor(known hw.Backend, name string) (hw.Backend, error) {
+	if known != nil && known.Name() == name {
+		return known, nil
+	}
+	d, err := store.Dir()
+	if err != nil {
+		return nil, err
+	}
+	return hw.Lookup(name, d)
+}
+
+// deleteHWKey deletes a request's hardware key (its backend is resolved by
+// name, preferring known; the backend checks the handle is one of
+// coffer's).
+func deleteHWKey(known hw.Backend, hk hwKeyFile) error {
+	be, err := backendFor(known, hk.Backend)
+	if err != nil {
+		return fmt.Errorf("transfer: delete the request's %s key: %w", hk.Backend, err)
+	}
+	if err := be.Delete(hk.Handle); err != nil {
+		return fmt.Errorf("transfer: delete the request's %s key: %w", hk.Backend, err)
+	}
+	return nil
 }
 
 // LoadRequest reads the pending request (under store.Lock). A missing
 // request yields ErrNoRequest; an expired one is wiped and deleted and
 // yields ErrExpired (joined with any error from deleting it); a file that
 // does not authenticate yields an error (nothing is deleted).
-func LoadRequest() (*Request, error) {
+func LoadRequest() (*Request, error) { return LoadRequestWith(nil) }
+
+// LoadRequestWith is LoadRequest, opening a hardware-sealed request with be
+// when it is the request's backend (else the backend hw.Lookup names).
+func LoadRequestWith(be hw.Backend) (*Request, error) {
 	unlock, dataPath, keyPath, err := lockPending()
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
-	return loadLocked(dataPath, keyPath)
+	return loadLocked(be, dataPath, keyPath)
 }
 
-func loadLocked(dataPath, keyPath string) (*Request, error) {
+func loadLocked(known hw.Backend, dataPath, keyPath string) (*Request, error) {
 	sealed, err := os.ReadFile(dataPath)
 	if os.IsNotExist(err) {
 		return nil, ErrNoRequest
@@ -284,7 +425,22 @@ func loadLocked(dataPath, keyPath string) (*Request, error) {
 		return nil, err
 	}
 	defer secmem.Wipe(fileKey)
-	if len(fileKey) != 32 {
+	if hk, ok := parseHWKey(fileKey); ok {
+		// Expired: removed without asking the device.
+		if !now().Before(time.Unix(hk.Expires, 0)) {
+			return nil, expiredCleared(known, dataPath, keyPath)
+		}
+		be, err := backendFor(known, hk.Backend)
+		if err != nil {
+			return nil, err
+		}
+		sk, err := hwSecret(be, hk)
+		if err != nil {
+			return nil, err
+		}
+		secmem.Wipe(fileKey)
+		fileKey = sk
+	} else if len(fileKey) != 32 {
 		return nil, errors.New("transfer: the pending enrollment request is corrupt; run `coffer enroll-request` again")
 	}
 	k := sym.Derive(fileKey, pendingInfo)
@@ -297,10 +453,7 @@ func loadLocked(dataPath, keyPath string) (*Request, error) {
 	expires := time.Unix(int64(binary.BigEndian.Uint64(pt[xwing.SeedSize:])), 0)
 	if !now().Before(expires) {
 		secmem.Wipe(pt)
-		if cerr := clearFiles(dataPath, keyPath); cerr != nil {
-			return nil, errors.Join(ErrExpired, fmt.Errorf("transfer: removing the expired request failed: %w", cerr))
-		}
-		return nil, ErrExpired
+		return nil, expiredCleared(known, dataPath, keyPath)
 	}
 	seed := make([]byte, xwing.SeedSize)
 	copy(seed, pt)
@@ -311,6 +464,15 @@ func loadLocked(dataPath, keyPath string) (*Request, error) {
 		return nil, err
 	}
 	return r, nil
+}
+
+// expiredCleared removes an expired request and returns ErrExpired (joined
+// with any error from removing it).
+func expiredCleared(be hw.Backend, dataPath, keyPath string) error {
+	if cerr := clearFiles(be, dataPath, keyPath); cerr != nil {
+		return errors.Join(ErrExpired, fmt.Errorf("transfer: removing the expired request failed: %w", cerr))
+	}
+	return ErrExpired
 }
 
 // PendingStatus reports the pending request without keeping its key: its
@@ -325,6 +487,21 @@ func PendingStatus() (fingerprint string, expires time.Time, err error) {
 	if _, err := os.Lstat(dataPath); os.IsNotExist(err) {
 		return "", time.Time{}, ErrNoRequest
 	}
+	// A hardware-sealed request: its public data, no device prompt.
+	unlock, dataPath, keyPath, err := lockPending()
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	b, rerr := os.ReadFile(keyPath)
+	if hk, ok := parseHWKey(b); rerr == nil && ok {
+		defer unlock()
+		exp := time.Unix(hk.Expires, 0)
+		if !now().Before(exp) {
+			return "", time.Time{}, expiredCleared(nil, dataPath, keyPath)
+		}
+		return hk.Fingerprint, exp, nil
+	}
+	unlock()
 	r, err := LoadRequest()
 	if err != nil {
 		return "", time.Time{}, err
@@ -336,17 +513,34 @@ func PendingStatus() (fingerprint string, expires time.Time, err error) {
 // ClearPending wipes (overwrites with zeros) and deletes the pending request
 // files, under store.Lock. Missing files are not an error; every other
 // failure (including of the overwrite) is returned.
-func ClearPending() error {
+func ClearPending() error { return ClearPendingWith(nil) }
+
+// ClearPendingWith is ClearPending, deleting a hardware-sealed request's key
+// with be when it is the request's backend (else hw.Lookup's).
+func ClearPendingWith(be hw.Backend) error {
 	unlock, dataPath, keyPath, err := lockPending()
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	return clearFiles(dataPath, keyPath)
+	return clearFiles(be, dataPath, keyPath)
 }
 
-func clearFiles(paths ...string) error {
+func clearFiles(be hw.Backend, paths ...string) error {
 	var errs []error
+	// A hardware-sealed request's key goes with it.
+	for _, p := range paths {
+		if filepath.Base(p) != pendingKeyName {
+			continue
+		}
+		if b, err := os.ReadFile(p); err == nil {
+			if hk, ok := parseHWKey(b); ok {
+				if err := deleteHWKey(be, hk); err != nil {
+					errs = append(errs, err)
+				}
+			}
+		}
+	}
 	for _, p := range paths {
 		fi, err := os.Lstat(p)
 		if os.IsNotExist(err) {

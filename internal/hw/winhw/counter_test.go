@@ -12,8 +12,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"coffer/internal/hw"
@@ -157,6 +159,9 @@ func TestCounterTamperedFileRefused(t *testing.T) {
 			}
 			if v, err := c.Read(); err == nil {
 				t.Fatalf("Read of a tampered file = %d, nil error", v)
+			} else if !errors.Is(err, hw.ErrHardwareGone) || !strings.Contains(err.Error(), "coffer restore --force") {
+				// T9 ruling: DPAPI key loss maps to the restore guidance.
+				t.Fatalf("Read of a tampered file: %v, want hw.ErrHardwareGone with restore guidance", err)
 			}
 			if v, err := c.Increment(); err == nil {
 				t.Fatalf("Increment over a tampered file = %d, nil error", v)

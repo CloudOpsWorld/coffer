@@ -138,11 +138,11 @@ func TestInitAuditsEnroll(t *testing.T) {
 	h.initUnlocked()
 	h.mustRun("audit", "show", "--last", "50")
 	lines := strings.Split(strings.TrimSpace(h.out.String()), "\n")
-	if len(lines) < 2 || !strings.Contains(lines[0], " enroll ") || !strings.Contains(lines[0], `method="fake-hardware backend, hardware"`) ||
+	if len(lines) < 2 || !strings.Contains(lines[0], " enroll ") || !strings.Contains(lines[0], `method="fake-hardware backend, hardware; rollback counter soft (software)"`) ||
 		strings.Contains(lines[0], "(unkeyed)") {
 		t.Fatalf("first audit entry: %q", lines[0])
 	}
-	if !strings.Contains(lines[1], " unlock ") || !strings.Contains(lines[1], `method="fake-hardware backend, hardware"`) {
+	if !strings.Contains(lines[1], " unlock ") || !strings.Contains(lines[1], `method="fake-hardware backend, hardware; rollback counter soft (software)"`) {
 		t.Fatalf("unlock entry: %q", lines[1])
 	}
 	h.auditVerifyClean()

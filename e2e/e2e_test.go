@@ -553,6 +553,15 @@ func TestReleasePresence(t *testing.T) {
 	if st := m.statusLine("agent"); st != "not running" {
 		t.Fatalf("after get: agent %q, want not running (nothing may be auto-started)", st)
 	}
+	// Test builds use the software selection by default (Task 11: never
+	// Windows Hello, the TPM or the Keychain unless COFFER_TEST_PLATFORM=real),
+	// and status says so.
+	if st := m.statusLine("counter"); st != "soft (software)" {
+		t.Fatalf("status counter %q, want the soft counter", st)
+	}
+	if st := m.statusLine("presence"); !strings.Contains(st, "terminal") {
+		t.Fatalf("status presence %q, want the terminal prompt", st)
+	}
 
 	// (b) An agent without a terminal.
 	m.startDetachedAgent()
