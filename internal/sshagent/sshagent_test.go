@@ -78,6 +78,12 @@ func (p *countingPresence) Confirm(ctx context.Context, pr hw.Prompt) error {
 
 func (p *countingPresence) count() int { p.mu.Lock(); defer p.mu.Unlock(); return p.n }
 
+func (p *countingPresence) last() hw.Prompt {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.prompts[len(p.prompts)-1]
+}
+
 type env struct {
 	vaultPath      string
 	dir, logPath   string
@@ -581,8 +587,11 @@ func TestAddNotSupported(t *testing.T) {
 	if _, err := a.Signers(); !errors.Is(err, sshagent.ErrNotSupported) {
 		t.Fatalf("Signers err = %v", err)
 	}
-	if _, err := a.Extension("session-bind@openssh.com", nil); !errors.Is(err, xagent.ErrExtensionUnsupported) {
+	if _, err := a.Extension("other@example.com", nil); !errors.Is(err, xagent.ErrExtensionUnsupported) {
 		t.Fatalf("Extension err = %v, want ErrExtensionUnsupported", err)
+	}
+	if _, err := a.Extension(sshagent.SessionBindExtension, nil); err == nil || errors.Is(err, xagent.ErrExtensionUnsupported) {
+		t.Fatalf("malformed session-bind err = %v, want a failure", err)
 	}
 }
 

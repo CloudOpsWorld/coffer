@@ -140,8 +140,23 @@ func (s *Server) serveSSHConn(parent context.Context, c net.Conn) {
 	}
 }
 
+// SSH agent opcodes coffer serves (PROTOCOL.agent). Every other request
+// (add, constrained add incl. restrict-destination, remove, lock, unlock,
+// smartcard, legacy v1) is answered SSH_AGENT_FAILURE without being parsed
+// (B-11): x/crypto would otherwise decode the private key or passphrase it
+// carries (into memory never wiped) only for coffer to refuse it.
+const (
+	sshAgentcRequestIdentities = 11
+	sshAgentcSignRequest       = 13
+	sshAgentcExtension         = 27
+)
+
+// sshFailure is a framed SSH_AGENT_FAILURE reply.
+var sshFailure = []byte{0, 0, 0, 1, 5}
+
 // sshRequest reads the rest of one framed request (hdr[0] already read) and
-// answers it with x/crypto's ServeAgent run over that single message.
+// answers it with x/crypto's ServeAgent run over that single message, if
+// its opcode is one coffer serves.
 func (s *Server) sshRequest(rd *chanReader, hdr [4]byte, a xagent.Agent) ([]byte, bool) {
 	if rd.fill(hdr[1:]) != nil {
 		return nil, false
@@ -152,7 +167,14 @@ func (s *Server) sshRequest(rd *chanReader, hdr [4]byte, a xagent.Agent) ([]byte
 	}
 	body := make([]byte, n)
 	if rd.fill(body) != nil {
+		clear(body)
 		return nil, false
+	}
+	switch body[0] {
+	case sshAgentcRequestIdentities, sshAgentcSignRequest, sshAgentcExtension:
+	default:
+		clear(body)
+		return bytes.Clone(sshFailure), true
 	}
 	one := &oneShot{r: io.MultiReader(bytes.NewReader(hdr[:]), bytes.NewReader(body))}
 	xagent.ServeAgent(a, one) // returns at EOF after answering the one request
@@ -160,7 +182,7 @@ func (s *Server) sshRequest(rd *chanReader, hdr [4]byte, a xagent.Agent) ([]byte
 	return one.w.Bytes(), one.w.Len() > 0
 }
 
-// chanReader reads the pump's chunks.
+// chanReader reads the pump's chunks, wiping each byte it hands on.
 type chanReader struct {
 	in   <-chan []byte
 	rest []byte
@@ -176,6 +198,7 @@ func (r *chanReader) fill(p []byte) error {
 			r.rest = b
 		}
 		n := copy(p, r.rest)
+		clear(r.rest[:n]) // the pump's chunk may carry a refused key or passphrase
 		r.rest, p = r.rest[n:], p[n:]
 	}
 	return nil
@@ -212,8 +235,27 @@ func (s *Server) SSHKeys(_ policy.Requester) ([]vault.Item, error) {
 // UseSSHKey is Use for an SSH signature: ssh-key items only, audit kind
 // ssh-sign with the key fingerprint, and the secret is only lent to sign
 // (see use): the allow event is written only once sign has succeeded.
-func (s *Server) UseSSHKey(ctx context.Context, id, fingerprint string, r policy.Requester, sign func(secret []byte) (string, error)) error {
-	_, _, err := s.use(ctx, id, r, audit.KindSSHSign, useSpec{keyFP: fingerprint, use: policy.Use{Graceable: true}}, sign)
+//
+// b is the connection's session binding (P5). A grace window applies only
+// to a Graceable binding (at least one valid bind, none forwarded). A
+// forwarded connection is always prompted, with "FORWARDED" and the
+// destination host key in the prompt; an unbound one is always prompted
+// too. The audit Method records the binding after "grace"/"presence".
+func (s *Server) UseSSHKey(ctx context.Context, id, fingerprint string, r policy.Requester, b sshagent.Binding, sign func(secret []byte) (string, error)) error {
+	spec := useSpec{keyFP: fingerprint, use: policy.Use{Action: policy.ActionSign, Graceable: b.Graceable()}}
+	switch {
+	case b.Forwarded:
+		spec.use.Reason = "FORWARDED ssh sign to"
+		spec.use.Detail = "host " + b.HostKey + " with key"
+		spec.note = "forwarded, host " + b.HostKey
+	case b.Bound:
+		spec.use.Reason = "ssh sign to"
+		spec.use.Detail = "host " + b.HostKey + " with key"
+		spec.note = "host " + b.HostKey
+	default:
+		spec.note = "no session-bind"
+	}
+	_, _, err := s.use(ctx, id, r, audit.KindSSHSign, spec, sign)
 	return err
 }
 

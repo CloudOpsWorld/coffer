@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"sync"
 
 	"golang.org/x/crypto/ssh"
 	xagent "golang.org/x/crypto/ssh/agent"
@@ -28,13 +29,35 @@ type Backend interface {
 	// wipes it. A keyed ssh-sign event recording fingerprint is written only
 	// if sign succeeds; otherwise a denied event with sign's decision. sign
 	// runs at most once and must not keep secret. Returns sign's error, or
-	// the refusal.
-	UseSSHKey(ctx context.Context, id, fingerprint string, r policy.Requester, sign func(secret []byte) (decision string, err error)) error
+	// the refusal. b is the connection's session binding: only a Graceable
+	// one may use or record a grace grant (P5), and the prompt and the
+	// audit entry name its destination.
+	UseSSHKey(ctx context.Context, id, fingerprint string, r policy.Requester, b Binding, sign func(secret []byte) (decision string, err error)) error
 	// SSHRefused records a refused request that involves no item use
-	// (reasons: RefusedLocked, RefusedUnknownKey, RefusedSHA1). The backend
-	// may rate-limit these.
+	// (reasons: RefusedLocked, RefusedUnknownKey, RefusedSHA1,
+	// RefusedBadBind). The backend may rate-limit these.
 	SSHRefused(r policy.Requester, fingerprint, reason string)
 }
+
+// Binding summarises the session-bind@openssh.com requests one agent
+// connection made (OpenSSH PROTOCOL.agent, "session-bind"; P5).
+//
+// OpenSSH 8.9+ binds each agent connection to the SSH session it serves:
+// the client sends the server's host key, the session identifier and the
+// server's signature over it, and whether the connection is forwarded
+// (ssh -A). A forwarded connection carries the forwarding hop's bind and
+// then the remote client's own binds.
+type Binding struct {
+	Bound     bool   // at least one valid session-bind
+	Forwarded bool   // some bind had is_forwarding set
+	HostKey   string // SHA256 fingerprint of the newest bind's host key ("" if unbound)
+}
+
+// Graceable reports whether a grace window may apply to signatures on
+// this connection: only one with at least one valid bind, none of them
+// forwarded (fail closed: an unbound connection may be a forwarded one
+// from an older client).
+func (b Binding) Graceable() bool { return b.Bound && !b.Forwarded }
 
 // Refusal reasons passed to Backend.SSHRefused, and decisions recorded for
 // a failed signing step.
@@ -42,6 +65,7 @@ const (
 	RefusedLocked     = "locked"
 	RefusedUnknownKey = "unknown-key"
 	RefusedSHA1       = "sha1-refused"
+	RefusedBadBind    = "bad-session-bind"
 	DecisionMismatch  = "key-mismatch"
 	DecisionBadKey    = "bad-key"
 	DecisionSignError = "sign-failed"
@@ -60,12 +84,36 @@ var (
 	ErrUnknownKey = errors.New("coffer ssh agent: key not found")
 	// ErrKeyMismatch: the item's private key is not the requested public key.
 	ErrKeyMismatch = errors.New("coffer ssh agent: stored private key does not match the requested public key")
+	// ErrBadBind: a session-bind on this connection was malformed or its
+	// host-key signature did not verify; the connection signs nothing.
+	ErrBadBind = errors.New("coffer ssh agent: invalid session-bind on this connection; refusing to sign")
 )
+
+// SessionBindExtension is OpenSSH's session-binding extension name.
+const SessionBindExtension = "session-bind@openssh.com"
+
+// Bounds on session binds (as OpenSSH's ssh-agent: at most 16 per
+// connection; a session identifier is an exchange hash, at most SHA-512).
+const (
+	maxBinds        = 16
+	maxSessionIDLen = 64
+)
+
+type bind struct {
+	hostKey   []byte // wire form
+	sessionID []byte
+	forwarded bool
+	fp        string
+}
 
 type sshAgent struct {
 	ctx context.Context
 	b   Backend
 	r   policy.Requester
+
+	mu      sync.Mutex
+	binds   []bind
+	invalid bool // a bind failed: refuse every later signature
 }
 
 // New returns an agent for one client connection. r is the connecting
@@ -120,6 +168,11 @@ func (a *sshAgent) SignWithFlags(key ssh.PublicKey, data []byte, flags xagent.Si
 		}
 	}
 	want := key.Marshal()
+	b, ok := a.binding()
+	if !ok {
+		a.b.SSHRefused(a.r, fp, RefusedBadBind)
+		return nil, ErrBadBind
+	}
 
 	items, err := a.b.SSHKeys(a.r)
 	if err != nil {
@@ -142,7 +195,7 @@ func (a *sshAgent) SignWithFlags(key ssh.PublicKey, data []byte, flags xagent.Si
 	var lastErr error
 	for _, id := range ids {
 		var sig *ssh.Signature
-		err := a.b.UseSSHKey(a.ctx, id, fp, a.r, func(secret []byte) (string, error) {
+		err := a.b.UseSSHKey(a.ctx, id, fp, a.r, b, func(secret []byte) (string, error) {
 			s, dec, err := signWith(secret, want, algo, data)
 			sig = s
 			return dec, err
@@ -198,8 +251,94 @@ func (a *sshAgent) Lock([]byte) error              { return ErrNotSupported }
 func (a *sshAgent) Unlock([]byte) error            { return ErrNotSupported }
 func (a *sshAgent) Signers() ([]ssh.Signer, error) { return nil, ErrNotSupported }
 
-// Extension: none supported (OpenSSH's session-bind@openssh.com is
-// optional; this answer makes ssh carry on without it).
-func (a *sshAgent) Extension(string, []byte) ([]byte, error) {
-	return nil, xagent.ErrExtensionUnsupported
+// binding summarises the connection's binds; ok is false once a bind
+// failed (the connection then signs nothing).
+func (a *sshAgent) binding() (Binding, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.invalid {
+		return Binding{}, false
+	}
+	var b Binding
+	for _, bd := range a.binds {
+		b.Bound = true
+		b.Forwarded = b.Forwarded || bd.forwarded
+		b.HostKey = bd.fp
+	}
+	return b, true
+}
+
+// Extension handles session-bind@openssh.com; every other extension is
+// unsupported (SSH_AGENT_FAILURE).
+func (a *sshAgent) Extension(typ string, contents []byte) ([]byte, error) {
+	if typ != SessionBindExtension {
+		return nil, xagent.ErrExtensionUnsupported
+	}
+	if err := a.sessionBind(contents); err != nil {
+		return nil, err // SSH_AGENT_EXTENSION_FAILURE
+	}
+	return nil, nil // SSH_AGENT_SUCCESS
+}
+
+// sessionBind parses and verifies one session-bind request (PROTOCOL.agent:
+// string hostkey, string session identifier, string signature, bool
+// is_forwarding) and records it. The signature must verify under the host
+// key over the session identifier. Any failure, a repeated session
+// identifier bound to another host key, a new bind after a
+// non-forwarding (authentication) bind, or more than maxBinds binds marks
+// the connection invalid: it then refuses every signature (fail closed).
+func (a *sshAgent) sessionBind(contents []byte) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	bd, err := parseBind(contents)
+	if err == nil {
+		for _, old := range a.binds {
+			if bytes.Equal(old.sessionID, bd.sessionID) {
+				if bytes.Equal(old.hostKey, bd.hostKey) && old.forwarded == bd.forwarded {
+					return nil // already recorded
+				}
+				err = errors.New("session identifier bound to another host key")
+			}
+		}
+	}
+	if err == nil && len(a.binds) > 0 && !a.binds[len(a.binds)-1].forwarded {
+		err = errors.New("connection already bound for authentication")
+	}
+	if err == nil && len(a.binds) >= maxBinds {
+		err = errors.New("too many session binds")
+	}
+	if err != nil {
+		a.invalid = true
+		return err
+	}
+	a.binds = append(a.binds, bd)
+	return nil
+}
+
+func parseBind(contents []byte) (bind, error) {
+	var msg struct {
+		HostKey    []byte
+		SessionID  []byte
+		Signature  []byte
+		Forwarding bool
+	}
+	if err := ssh.Unmarshal(contents, &msg); err != nil {
+		return bind{}, errors.New("malformed session-bind")
+	}
+	if len(msg.SessionID) == 0 || len(msg.SessionID) > maxSessionIDLen {
+		return bind{}, errors.New("bad session identifier length")
+	}
+	hk, err := ssh.ParsePublicKey(msg.HostKey)
+	if err != nil {
+		return bind{}, errors.New("bad host key")
+	}
+	var sig ssh.Signature
+	if err := ssh.Unmarshal(msg.Signature, &sig); err != nil {
+		return bind{}, errors.New("malformed host key signature")
+	}
+	if err := hk.Verify(msg.SessionID, &sig); err != nil {
+		return bind{}, errors.New("host key signature does not verify")
+	}
+	return bind{hostKey: bytes.Clone(msg.HostKey), sessionID: bytes.Clone(msg.SessionID),
+		forwarded: msg.Forwarding, fp: ssh.FingerprintSHA256(hk)}, nil
 }

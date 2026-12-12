@@ -11,6 +11,7 @@ import (
 	"coffer/internal/audit"
 	"coffer/internal/hw"
 	"coffer/internal/policy"
+	"coffer/internal/sshagent"
 )
 
 // recPresence approves and records every prompt.
@@ -31,6 +32,9 @@ func (p *recPresence) all() []hw.Prompt {
 	defer p.mu.Unlock()
 	return append([]hw.Prompt(nil), p.prompts...)
 }
+
+// localBind is a valid, non-forwarded session binding (graceable).
+var localBind = sshagent.Binding{Bound: true, HostKey: "SHA256:host"}
 
 func selfExe(t *testing.T) string {
 	t.Helper()
@@ -59,7 +63,7 @@ func TestSignGrantNeverCoversExport(t *testing.T) {
 	r := policy.Requester{PID: os.Getpid(), Exe: selfExe(t)}
 	signed := 0
 	for i := 0; i < 2; i++ {
-		err := e.srv.UseSSHKey(context.Background(), m.ID, "SHA256:x", r, func([]byte) (string, error) { signed++; return "", nil })
+		err := e.srv.UseSSHKey(context.Background(), m.ID, "SHA256:x", r, localBind, func([]byte) (string, error) { signed++; return "", nil })
 		if err != nil {
 			t.Fatal(err)
 		}

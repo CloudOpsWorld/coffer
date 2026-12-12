@@ -687,13 +687,16 @@ func TestUnknownExeNeverGraced(t *testing.T) {
 	}
 	base := p.count() // the put itself was confirmed
 	ctx := context.Background()
+	m, err := c.Show("deploy")
+	if err != nil {
+		t.Fatal(err)
+	}
 	use := func(r policy.Requester) {
 		t.Helper()
-		_, s, err := e.srv.Use(ctx, "deploy", r, audit.KindSSHSign)
+		err := e.srv.UseSSHKey(ctx, m.ID, "SHA256:k", r, localBind, func([]byte) (string, error) { return "", nil })
 		if err != nil {
-			t.Fatalf("Use: %v", err)
+			t.Fatalf("UseSSHKey: %v", err)
 		}
-		secmemWipe(s)
 	}
 	unknown := policy.Requester{PID: 4242}
 	use(unknown)
@@ -708,7 +711,7 @@ func TestUnknownExeNeverGraced(t *testing.T) {
 		t.Fatalf("known exe: %d prompts total, want 3 (second use graced)", n)
 	}
 	ev, _ := lastOfKind(e.events(t), audit.KindSSHSign)
-	if ev.Method != "grace" {
+	if !strings.HasPrefix(ev.Method, "grace;") {
 		t.Fatalf("last ssh-sign method %q, want grace", ev.Method)
 	}
 }

@@ -484,7 +484,7 @@ func (s *Server) attach(v *vault.Vault) (quarantined string, err error) {
 // always prompted as such); a KindSSHSign use through Use is never graced
 // (it carries no session binding: see UseSSHKey).
 func (s *Server) Use(ctx context.Context, nameOrID string, r policy.Requester, kind string) (vault.Item, []byte, error) {
-	return s.use(ctx, nameOrID, r, kind, useSpec{use: policy.Use{Graceable: true}}, nil)
+	return s.use(ctx, nameOrID, r, kind, useSpec{}, nil)
 }
 
 // SecretCheck consumes a revealed secret before the use is recorded (e.g.
