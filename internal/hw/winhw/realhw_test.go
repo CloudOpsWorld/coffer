@@ -91,18 +91,22 @@ func TestRealHelloPresence(t *testing.T) {
 			t.Errorf("LEFTOVER: Windows Hello key %s not deleted: %v", dom, err)
 		}
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
+	// One ctx per Confirm: the probe's create prompt alone took 4 minutes.
+	ctx := func() context.Context {
+		c, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		t.Cleanup(cancel)
+		return c
+	}
 	t.Log("PROMPTS 1-2/4: approve the key creation, then 'coffer: APPROVE this (presence test 1) …'")
-	if err := p.Confirm(ctx, hw.Prompt{Item: "this (presence test 1)", Requester: "realhw test", Reason: "APPROVE"}); err != nil {
+	if err := p.Confirm(ctx(), hw.Prompt{Item: "this (presence test 1)", Requester: "realhw test", Reason: "APPROVE"}); err != nil {
 		t.Fatalf("approved Confirm: %v", err)
 	}
 	t.Log("PROMPT 3/4: CANCEL 'coffer: CANCEL this (presence test 2) …'")
-	if err := p.Confirm(ctx, hw.Prompt{Item: "this (presence test 2)", Requester: "realhw test", Reason: "CANCEL"}); !errors.Is(err, hw.ErrDenied) {
+	if err := p.Confirm(ctx(), hw.Prompt{Item: "this (presence test 2)", Requester: "realhw test", Reason: "CANCEL"}); !errors.Is(err, hw.ErrDenied) {
 		t.Fatalf("cancelled Confirm: %v, want ErrDenied", err)
 	}
 	t.Log("PROMPT 4/4: approve 'coffer: APPROVE this (presence test 3) …' (gesture must be asked again: no caching)")
-	if err := p.Confirm(ctx, hw.Prompt{Item: "this (presence test 3)", Requester: "realhw test", Reason: "APPROVE"}); err != nil {
+	if err := p.Confirm(ctx(), hw.Prompt{Item: "this (presence test 3)", Requester: "realhw test", Reason: "APPROVE"}); err != nil {
 		t.Fatalf("second approved Confirm: %v", err)
 	}
 	t.Logf("owner window foreground on last prompt: %v", lastForeground.Load())

@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"unicode/utf16"
 	"unsafe"
 
 	"coffer/internal/hw"
@@ -167,7 +166,7 @@ func (b *Hello) Secret(handle []byte, p hw.Prompt) ([]byte, error) {
 	}
 	d := challenge(vaultID)
 	var sig []byte
-	err = withPrompt(t, key, promptText(p), func() error {
+	err = withPrompt(t, key, promptText(p), true, func() error {
 		var err error
 		sig, err = t.signPKCS1(key, d)
 		return err
@@ -354,16 +353,19 @@ func createKey(t *ncrypt, dom, text string) error {
 			return mapStatus("set the Windows Hello key's "+p.name, err, hw.ErrUnavailable)
 		}
 	}
-	if err := withPrompt(t, key, text, func() error { return t.finalize(key) }); err != nil {
+	// As in the Task 1 probe: no PinCacheIsGestureRequired before finalize.
+	if err := withPrompt(t, key, text, false, func() error { return t.finalize(key) }); err != nil {
 		return mapStatus("finalize the Windows Hello key", err, hw.ErrUnavailable)
 	}
 	return nil
 }
 
-// withPrompt sets the prompt's parent window, text and per-use gesture
-// requirement on key, then runs op (which may raise a Hello prompt) while
+// withPrompt sets the prompt's parent window and text on key (and, for a
+// use of a finalized key, the per-use gesture requirement
+// PinCacheIsGestureRequired=1, set before each use as KeePassWinHello and
+// the Task 1 probe do), then runs op (which may raise a Hello prompt) while
 // the owner window exists.
-func withPrompt(t *ncrypt, key handle, text string, op func() error) error {
+func withPrompt(t *ncrypt, key handle, text string, gesture bool, op func() error) error {
 	hwnd, release, err := t.window()
 	if err != nil {
 		return fmt.Errorf("%w: no window to own the Windows Hello prompt: %v", hw.ErrUnavailable, err)
@@ -376,32 +378,15 @@ func withPrompt(t *ncrypt, key handle, text string, op func() error) error {
 	if err := t.setProperty(key, propUseContext, utf16Bytes(text)); err != nil {
 		return err
 	}
-	if err := t.setProperty(key, propGestureRequired, dword(1)); err != nil {
-		return err
+	if gesture {
+		if err := t.setProperty(key, propGestureRequired, dword(1)); err != nil {
+			return err
+		}
 	}
 	return op()
 }
 
-// promptText is "coffer: <Reason> <Item> for <Requester>", each field
-// cleaned with hw.CleanText (policy.Clean), cut to at most 256 UTF-16 code
-// units (the Windows limit of the global constraints) without splitting a
-// surrogate pair.
-func promptText(p hw.Prompt) string {
-	p = hw.SanitizePrompt(p, hw.CleanText)
-	s := "coffer: " + p.Reason + " " + p.Item
-	if p.Requester != "" {
-		s += " for " + p.Requester
-	}
-	n := 0
-	for i, r := range s {
-		w := utf16.RuneLen(r)
-		if w < 0 {
-			w = 1
-		}
-		if n+w > maxPromptUTF16 {
-			return s[:i]
-		}
-		n += w
-	}
-	return s
-}
+// promptText is the Windows Hello Use Context: hw.ComposePrompt within the
+// 256 UTF-16-unit Windows limit of the global constraints (Reason and
+// Requester always shown, only the Item truncated).
+func promptText(p hw.Prompt) string { return hw.ComposePrompt(p, maxPromptUTF16) }

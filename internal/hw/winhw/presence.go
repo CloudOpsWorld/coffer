@@ -96,7 +96,7 @@ func (p *HelloPresence) sign(text string) error {
 		return err
 	}
 	var sig []byte
-	err = withPrompt(t, key, text, func() error {
+	err = withPrompt(t, key, text, true, func() error {
 		var err error
 		sig, err = t.signPKCS1(key, d)
 		return err

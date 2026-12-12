@@ -134,6 +134,9 @@ func (f *fakeNCrypt) table() *ncrypt {
 			if k.finalized && (name == propNgcCacheType || name == propLength || name == propKeyUsage) {
 				return errors.New("fake: persisted property set after finalize")
 			}
+			if !k.finalized && name == propGestureRequired {
+				return errors.New("fake: PinCacheIsGestureRequired set before finalize (the probe never did)")
+			}
 			k.props[name] = bytes.Clone(val)
 			return nil
 		},
@@ -175,8 +178,11 @@ func (f *fakeNCrypt) table() *ncrypt {
 		},
 		signPKCS1: func(key handle, digest []byte) ([]byte, error) {
 			f.call("sign")
-			if f.signBlock != nil {
-				<-f.signBlock
+			f.mu.Lock()
+			block := f.signBlock
+			f.mu.Unlock()
+			if block != nil {
+				<-block
 			}
 			if f.signErr != nil {
 				return nil, f.signErr
@@ -429,7 +435,10 @@ func TestPresenceHonoursContext(t *testing.T) {
 	if err := pr.Confirm(context.Background(), hw.Prompt{}); err != nil {
 		t.Fatal(err)
 	}
-	f.signBlock = make(chan struct{})
+	block := make(chan struct{})
+	f.mu.Lock()
+	f.signBlock = block
+	f.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	if err := pr.Confirm(ctx, hw.Prompt{}); !errors.Is(err, context.DeadlineExceeded) {
@@ -441,10 +450,12 @@ func TestPresenceHonoursContext(t *testing.T) {
 	if err := pr.Confirm(ctx2, hw.Prompt{}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("queued Confirm: %v, want deadline exceeded", err)
 	}
-	close(f.signBlock)
+	f.mu.Lock()
+	f.signBlock = nil
+	f.mu.Unlock()
+	close(block)
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		f.signBlock = nil
 		err := pr.Confirm(context.Background(), hw.Prompt{})
 		if err == nil {
 			break
@@ -475,7 +486,8 @@ func TestPromptTextSanitisedAndTruncated(t *testing.T) {
 	}
 	got = f.useCtx[len(f.useCtx)-1]
 	units := utf16.Encode([]rune(got))
-	if len(units) > 256 || len(units) < 255 || !strings.HasPrefix(got, "coffer: unlock 😀") {
+	if len(units) > 256 || len(units) < 254 || !strings.HasPrefix(got, "coffer: unlock 😀") ||
+		!strings.HasSuffix(got, "😀… for "+strings.Repeat("r", 95)+"…") {
 		t.Fatalf("truncated prompt: %d UTF-16 units, %q", len(units), got)
 	}
 	for _, r := range got {

@@ -49,6 +49,7 @@ var (
 	procDispatchMessageW         = user32.NewProc("DispatchMessageW")
 	procPostThreadMessageW       = user32.NewProc("PostThreadMessageW")
 	procDefWindowProcW           = user32.NewProc("DefWindowProcW")
+	procGetSystemMetrics         = user32.NewProc("GetSystemMetrics")
 )
 
 const (
@@ -139,8 +140,12 @@ func ownerWindowForPrompt() (uintptr, func(), error) {
 		defer close(done)
 		cls, _ := windows.UTF16PtrFromString(ownerClassName)
 		title, _ := windows.UTF16PtrFromString("coffer")
+		// Centre of the primary monitor (SM_CXSCREEN, SM_CYSCREEN), in case
+		// the Hello dialog is placed relative to its owner.
+		cx, _, _ := procGetSystemMetrics.Call(0)
+		cy, _, _ := procGetSystemMetrics.Call(1)
 		hwnd, _, e := procCreateWindowExW.Call(wsExToolWindow|wsExTopmost, uintptr(unsafe.Pointer(cls)),
-			uintptr(unsafe.Pointer(title)), wsPopup, 0, 0, 0, 0, 0, 0, uintptr(classInst), 0)
+			uintptr(unsafe.Pointer(title)), wsPopup, cx/2, cy/2, 0, 0, 0, 0, uintptr(classInst), 0)
 		if hwnd == 0 {
 			ch <- made{err: fmt.Errorf("CreateWindowExW: %w", e)}
 			return
