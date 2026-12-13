@@ -187,3 +187,42 @@ func TestCustomItemGetRunCopy(t *testing.T) {
 		t.Fatalf("run with a custom item: %q", h.out.String())
 	}
 }
+
+// Re-review fix: get refused for a missing item or a locked vault records
+// the attempted action (reveal), not an unattributed show.
+func TestGetRefusalsRecordAction(t *testing.T) {
+	h := newHarness(t)
+	h.initUnlocked()
+	h.addToken("gh", "tok-123")
+	if code := h.run("get", "nosuch"); code != 1 {
+		t.Fatalf("get nosuch: exit %d", code)
+	}
+	h.mustRun("lock")
+	if code := h.run("get", "gh"); code != ExitLocked {
+		t.Fatalf("get while locked: exit %d", code)
+	}
+	h.secrets = []string{testPass}
+	h.mustRun("unlock")
+	c, err := agent.Dial(h.sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	evs, err := c.AuditShow(50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]bool{}
+	for _, ev := range evs {
+		if ev.Kind != "denied" {
+			continue
+		}
+		if ev.Action != "reveal" {
+			t.Errorf("refusal without the attempted action: %+v", ev)
+		}
+		found[ev.Decision+" "+ev.Item] = true
+	}
+	if !found["not-found nosuch"] || !found["locked gh"] {
+		t.Fatalf("refusals recorded: %v", found)
+	}
+}

@@ -69,20 +69,19 @@ func cmdGet(e *Env, args []string) error {
 	return nil
 }
 
-// getMain returns the value of an item's Main field (the caller wipes it).
-// Custom items have no Main field in the catalogue: theirs is the field
-// "secret" (mainField), where put stored a custom item's secret before
-// typed fields and where edit --type custom moves it.
+// getMain returns the value of an item's Main field (the caller wipes it)
+// through Get, so the agent records a refusal as the attempted reveal.
+// Custom items have no Main field in the catalogue: the agent answers
+// "item has no main field", and then their Main field is "secret"
+// (mainField), where put stored a custom item's secret before typed fields
+// and where edit --type custom moves it.
 func getMain(c *agent.Client, nameOrID string) ([]byte, error) {
-	m, err := c.Show(nameOrID)
-	if err != nil {
-		return nil, err
+	v, err := c.Get(nameOrID)
+	if err == nil || !errors.Is(err, agent.ErrNotFound) || !strings.HasSuffix(err.Error(), ": item has no main field") {
+		return v, err
 	}
-	if m.Type != string(vault.TypeCustom) {
-		return c.Get(m.ID)
-	}
-	main, _ := mainField(m.Type)
-	v, _, err := c.RevealField(m.ID, main, nil)
+	main, _ := mainField(string(vault.TypeCustom))
+	v, _, err = c.RevealField(nameOrID, main, nil)
 	return v, err
 }
 
