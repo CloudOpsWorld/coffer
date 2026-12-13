@@ -10,8 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/term"
-
 	"coffer/internal/hw"
 )
 
@@ -68,7 +66,7 @@ func fakeTTYKeep(t *testing.T, answers ...string) (out func() string) {
 		return in, o, nil
 	}
 	isTerminal = func(*os.File) bool { return true }
-	readPassword = func(*os.File) ([]byte, error) {
+	readPassword = func(context.Context, *os.File) ([]byte, error) {
 		if len(answers) == 0 {
 			return nil, io.EOF
 		}
@@ -183,12 +181,12 @@ func TestPassphrasePresenceFlushesInput(t *testing.T) {
 	oldFlush, oldRead := flushInput, readPassword
 	t.Cleanup(func() { flushInput = oldFlush })
 	flushInput = func(*os.File) error { flushes++; return nil }
-	readPassword = func(f *os.File) ([]byte, error) {
+	readPassword = func(ctx context.Context, f *os.File) ([]byte, error) {
 		reads++
 		if flushes != reads {
 			t.Errorf("read %d before a flush (%d flushes)", reads, flushes)
 		}
-		return oldRead(f)
+		return oldRead(ctx, f)
 	}
 	var seen [][]byte
 	if err := NewPassphrasePresence(verifier(t, "secret", &seen)).Confirm(context.Background(), hw.Prompt{Item: "x"}); err != nil {
@@ -199,18 +197,18 @@ func TestPassphrasePresenceFlushesInput(t *testing.T) {
 	}
 }
 
-// C-08 (agent side): a prompt cancelled while reading (Ctrl-C on the
-// agent, client gone) puts the terminal back as it was (echo on).
-func TestPassphrasePresenceRestoresTerminalOnCancel(t *testing.T) {
+// C-08 (agent side), V-CDE-01: a prompt cancelled while reading returns
+// the context's error once the read itself has ended (the reader is
+// handed the context and is waited for: none is left behind). The real
+// readers are tested on a pty (Linux) and a console (Windows).
+func TestPassphrasePresenceCancelWaitsForReader(t *testing.T) {
 	fakeTTY(t)
-	block := make(chan struct{})
-	defer close(block)
-	oldGet, oldRestore := getTermState, restoreTermState
-	t.Cleanup(func() { getTermState, restoreTermState = oldGet, oldRestore })
-	restored := make(chan struct{}, 1)
-	getTermState = func(*os.File) (*term.State, error) { return &term.State{}, nil }
-	restoreTermState = func(*os.File, *term.State) error { restored <- struct{}{}; return nil }
-	readPassword = func(*os.File) ([]byte, error) { <-block; return nil, io.EOF }
+	ended := make(chan struct{})
+	readPassword = func(ctx context.Context, _ *os.File) ([]byte, error) {
+		<-ctx.Done()
+		close(ended)
+		return nil, ctx.Err()
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() { time.Sleep(50 * time.Millisecond); cancel() }()
 	var seen [][]byte
@@ -219,9 +217,9 @@ func TestPassphrasePresenceRestoresTerminalOnCancel(t *testing.T) {
 		t.Fatalf("cancelled prompt: %v", err)
 	}
 	select {
-	case <-restored:
+	case <-ended:
 	default:
-		t.Fatal("terminal state not restored on cancel")
+		t.Fatal("Confirm returned before its reader ended")
 	}
 }
 
@@ -277,7 +275,7 @@ func TestConcurrentPromptsShareTheAttemptLimit(t *testing.T) {
 	oldNow := now
 	t.Cleanup(func() { now = oldNow })
 	now = func() time.Time { return clock }
-	readPassword = func(*os.File) ([]byte, error) { return []byte("wrong"), nil }
+	readPassword = func(context.Context, *os.File) ([]byte, error) { return []byte("wrong"), nil }
 	var mu sync.Mutex
 	calls, inVerify, maxIn := 0, 0, 0
 	verify := func([]byte) error {

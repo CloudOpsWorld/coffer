@@ -132,6 +132,17 @@ The prompt now works like this:
   number of attempts.
 - Ctrl-C on the agent during the prompt puts the terminal back as it was
   (echo on).
+- A prompt that ends early (its client went away or timed out) leaves no
+  reader on the terminal (verification finding V-CDE-01). The read never
+  blocks: it waits on the terminal and a cancel signal together (Unix:
+  `poll(2)`, on macOS `select(2)`, with a cancel pipe; Windows:
+  `WaitForMultipleObjects` on the console and a cancel event, then
+  `ReadConsoleInputW` of what is queued), so the next prompt gets all of
+  the user's input, echo is not turned back on under it, and no thread
+  stays blocked. Before, a stale reader took part of the next passphrase
+  (shown on a Linux pty and a Windows console). On other Unix systems
+  the terminal prompt is not offered (`unavailable`). The macOS path is
+  compiled but not yet run.
 
 **Residual: this is weaker than an OS prompt.** The terminal belongs to
 the user, and so does every other process of that user. Blind injection

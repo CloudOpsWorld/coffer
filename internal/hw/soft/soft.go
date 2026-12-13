@@ -241,16 +241,15 @@ var openTTY = func() (in, out *os.File, err error) {
 	return in, out, nil
 }
 
-// isTerminal, readPassword, flushInput and the terminal-state functions
-// are variables for tests. readPassword reads one line with echo off; the
-// caller wipes the result.
+// isTerminal, readPassword and flushInput are variables for tests.
+// readPassword reads one line with echo off and returns when ctx ends,
+// leaving no reader behind (readTTYCancellable, V-CDE-01); the caller
+// wipes the result.
 var (
-	isTerminal       = func(f *os.File) bool { return term.IsTerminal(int(f.Fd())) }
-	readPassword     = func(f *os.File) ([]byte, error) { return term.ReadPassword(int(f.Fd())) }
-	flushInput       = flushTTYInput
-	getTermState     = func(f *os.File) (*term.State, error) { return term.GetState(int(f.Fd())) }
-	restoreTermState = func(f *os.File, st *term.State) error { return term.Restore(int(f.Fd()), st) }
-	now              = time.Now
+	isTerminal   = func(f *os.File) bool { return term.IsTerminal(int(f.Fd())) }
+	readPassword = readTTYCancellable
+	flushInput   = flushTTYInput
+	now          = time.Now
 )
 
 // Cross-prompt backoff (C-01). Wrong passphrases are counted across
@@ -355,7 +354,7 @@ func (p passphrasePresence) Confirm(ctx context.Context, pr hw.Prompt) error {
 		fmt.Fprint(out, "Type the vault passphrase to approve (empty input denies): ")
 		// Drop anything typed (or injected) before this prompt was shown.
 		_ = flushInput(in)
-		pass, err := readTTYPassword(ctx, in)
+		pass, err := readPassword(ctx, in)
 		fmt.Fprintln(out)
 		if err != nil {
 			secmem.Wipe(pass)
@@ -384,34 +383,6 @@ func (p passphrasePresence) Confirm(ctx context.Context, pr hw.Prompt) error {
 		fmt.Fprintln(out, "coffer: wrong passphrase")
 	}
 	return fmt.Errorf("%w: wrong passphrase", hw.ErrDenied)
-}
-
-// readTTYPassword reads one passphrase from in, giving up when ctx ends:
-// the terminal's state from before the read is put back (term.ReadPassword
-// turned echo off and only restores it when its read returns), in is
-// closed to unblock the read, and a late answer is wiped.
-func readTTYPassword(ctx context.Context, in *os.File) ([]byte, error) {
-	type res struct {
-		b   []byte
-		err error
-	}
-	st, stErr := getTermState(in)
-	ch := make(chan res, 1)
-	go func() {
-		b, err := readPassword(in)
-		ch <- res{b, err}
-	}()
-	select {
-	case <-ctx.Done():
-		if stErr == nil {
-			_ = restoreTermState(in, st)
-		}
-		in.Close() // best effort to unblock the reader
-		go func() { secmem.Wipe((<-ch).b) }()
-		return nil, ctx.Err()
-	case r := <-ch:
-		return r.b, r.err
-	}
 }
 
 // ---- Counter ----
