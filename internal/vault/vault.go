@@ -6,9 +6,11 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -1108,27 +1110,74 @@ func (v *Vault) markMoveLocked(m string) error {
 	return err
 }
 
+// openOnDisk opens the vault file for checkOnDiskLocked (a variable for
+// tests).
+var openOnDisk = func(p string) (io.ReadCloser, error) { return store.OpenRegular(p) }
+
 // checkOnDiskLocked refuses with ErrStale if the file at v.path is a
 // different vault or generation than v last read or wrote: another instance
 // saved it (an audit-only save does not move the counter, so the counter
-// alone cannot tell). A missing or unparsable file is left to the write.
-// Caller holds v.mu and store.Lock.
+// alone cannot tell). A missing file, or one without a well-formed header,
+// is left to the write. Caller holds v.mu and store.Lock.
+//
+// It reads only the prefix and the header (at most maxHeaderLen), through
+// a non-blocking open of a regular file only (store.OpenRegular): the
+// agent saves its audit head while it locks, with its own lock held and
+// the vault decrypted, so whatever another process puts at the path (a
+// FIFO, a device, a huge file) must never hold that up. A non-regular file
+// there fails the Save.
 func (v *Vault) checkOnDiskLocked() error {
-	b, err := os.ReadFile(v.path)
+	rc, err := openOnDisk(v.path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
+		return fmt.Errorf("vault: %w", err)
+	}
+	defer rc.Close()
+	h, err := readHeader(rc)
+	if err != nil {
 		return err
 	}
-	h, _, _, err := parseFile(b)
-	if err != nil {
+	if h == nil {
 		return nil
 	}
 	if !bytes.Equal(h.VaultID, v.hdr.VaultID) || h.Generation != v.hdr.Generation {
 		return ErrStale
 	}
 	return nil
+}
+
+// readHeader reads the prefix and header of a vault file from r, at most
+// prefixLen+maxHeaderLen bytes. A file that is too short or whose prefix or
+// header is not well-formed gives (nil, nil); a read error is returned.
+func readHeader(r io.Reader) (*header, error) {
+	short := func(err error) error {
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil
+		}
+		return err
+	}
+	pre := make([]byte, prefixLen)
+	if _, err := io.ReadFull(r, pre); err != nil {
+		return nil, short(err)
+	}
+	if string(pre[:len(magic)]) != magic || pre[len(magic)] != formatVersion {
+		return nil, nil
+	}
+	hl := binary.BigEndian.Uint32(pre[len(magic)+1:])
+	if hl == 0 || hl > maxHeaderLen {
+		return nil, nil
+	}
+	hb := make([]byte, hl)
+	if _, err := io.ReadFull(r, hb); err != nil {
+		return nil, short(err)
+	}
+	h := &header{}
+	if decodeStrict(hb, h) != nil || h.validate() != nil {
+		return nil, nil
+	}
+	return h, nil
 }
 
 // syncCounterLocked returns the machine counter c for a Save. An instance
