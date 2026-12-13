@@ -112,6 +112,19 @@ func (s *Server) lockGateLocked(id string) error {
 	return nil
 }
 
+// decisionLockPasswordRequired is the audit decision of a request refused
+// because a locked field needs the lock password and none was given, on
+// every path (releases, puts, item-lock ops).
+const decisionLockPasswordRequired = "lock-password-required"
+
+// lockPasswordMissing reports whether err says the lock password is
+// needed and was not given (the errors fail maps to
+// ErrLockPasswordRequired).
+func lockPasswordMissing(err error) bool {
+	return errors.Is(err, ErrLockPasswordRequired) || errors.Is(err, vault.ErrLockPasswordNeeded) ||
+		errors.Is(err, vault.ErrFieldLocked)
+}
+
 // lockDecision is the audit decision of a lockGateLocked refusal.
 func lockDecision(err error) string {
 	var lg *lockGateError

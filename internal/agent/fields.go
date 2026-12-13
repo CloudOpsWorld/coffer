@@ -219,7 +219,7 @@ func (s *Server) useField(ctx context.Context, r policy.Requester, q fieldReq, c
 	case locked && q.lockPass == nil:
 		// Certain to fail and decidable without secrets: refused before the
 		// prompt, on record (ruling c4).
-		s.refusedUnpromptedItem(r, "lock-password-required", q.kind, it.Name, it.ID, name, auditAction, nil)
+		s.refusedUnpromptedItem(r, decisionLockPasswordRequired, q.kind, it.Name, it.ID, name, auditAction, nil)
 		s.mu.Unlock()
 		return vault.Item{}, nil, ErrLockPasswordRequired
 	case locked:

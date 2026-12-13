@@ -666,8 +666,11 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 		// Refused before any prompt: on record, rate-limited and unkeyed
 		// like other refusals a requester can trigger at will (B-08).
 		decision := "refused"
-		if errors.Is(err, ErrLockedOut) {
+		switch {
+		case errors.Is(err, ErrLockedOut):
 			decision = lockDecision(err) // lock-backoff, lock-blocked
+		case lockPasswordMissing(err):
+			decision = decisionLockPasswordRequired // as releases record it (FR-4)
 		}
 		s.refusedUnpromptedItem(r, decision, q.Op, q.Args["name"], ch.id, ch.field, ch.auditAction(q.Op), err)
 		s.mu.Unlock()

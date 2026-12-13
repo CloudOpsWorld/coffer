@@ -3,7 +3,9 @@ package agent
 import (
 	"errors"
 	"testing"
+	"time"
 
+	"coffer/internal/audit"
 	"coffer/internal/hw"
 	"coffer/internal/vault"
 )
@@ -40,5 +42,44 @@ func TestDeleteLockedItemPromptSaysLocked(t *testing.T) {
 	// The longest type name still fits the OS prompt's reason.
 	if r := "DELETE " + string(vault.TypeSoftwareLicence) + " item with item lock"; len(r) > hw.PromptReasonMax {
 		t.Fatalf("reason %q is cut by the OS prompt", r)
+	}
+}
+
+// noRefusalLimit turns the refusal rate limit off for le's server.
+func (le *lockEnv) noRefusalLimit() {
+	now := time.Now()
+	le.srv.mu.Lock()
+	le.srv.refusalClock = func() time.Time { now = now.Add(time.Hour); return now }
+	le.srv.mu.Unlock()
+}
+
+// FR-4 (ledger T6 M2): a missing lock password is recorded with one
+// decision on every path: releases, puts and item-lock ops.
+func TestLockPasswordRequiredOneDecision(t *testing.T) {
+	p := &countingPresence{}
+	le := newLockEnv(t, p)
+	m := le.lockedItem(t)
+	le.noRefusalLimit()
+	mark := len(le.events(t))
+	if _, _, err := le.c.RevealField("safe", "pin", nil); !errors.Is(err, ErrLockPasswordRequired) {
+		t.Fatalf("reveal: %v", err)
+	}
+	if _, err := le.c.Put(PutArgs{ID: m.ID, Name: "safe"}, map[string][]byte{"pin": lockVal2}, nil, nil); !errors.Is(err, ErrLockPasswordRequired) {
+		t.Fatalf("put: %v", err)
+	}
+	if err := le.c.ItemLockChange("safe", nil, lockPW2); !errors.Is(err, ErrLockPasswordRequired) {
+		t.Fatalf("lock change: %v", err)
+	}
+	if err := le.c.ItemLockRemove("safe", nil); !errors.Is(err, ErrLockPasswordRequired) {
+		t.Fatalf("lock remove: %v", err)
+	}
+	evs := le.since(t, mark)
+	if len(evs) != 4 {
+		t.Fatalf("entries: %+v", evs)
+	}
+	for _, e := range evs {
+		if e.Kind != audit.KindDenied || e.Decision != decisionLockPasswordRequired {
+			t.Fatalf("entry %s/%s decision %q, want %q", e.Kind, e.Action, e.Decision, decisionLockPasswordRequired)
+		}
 	}
 }
