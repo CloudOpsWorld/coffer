@@ -78,15 +78,16 @@ const (
 	padOAEPSHA256 padding = 1 // RSAES-OAEP, SHA-256, MGF1-SHA-256, no label
 	padPKCS1v15   padding = 2 // RSAES-PKCS1-v1_5
 
-	// usePadding is what Enroll and the presence use: OAEP per ruling R17
-	// (amended). KeePassWinHello, the working precedent, uses PKCS#1 v1.5
-	// (NCRYPT_PAD_PKCS1_FLAG, lines 327-360 of the file cited above); no
-	// Microsoft source says whether the Passport KSP accepts OAEP. If the
-	// realhw test shows NCryptDecrypt refusing OAEP, switch this to
-	// padPKCS1v15: the 32-byte random secret is a session-key-like value,
-	// the use RFC 8017 still allows, and the ciphertext is never decrypted
-	// by an oracle an attacker can query without a Hello gesture.
-	usePadding = padOAEPSHA256
+	// usePadding is what Enroll and the presence use: PKCS#1 v1.5, measured
+	// on the reference PC (realhw run 2026-12-13): the Passport KSP refuses
+	// OAEP-SHA256 decryption with NTE_INVALID_PARAMETER (0x80090027) and
+	// accepts PKCS#1 v1.5, as KeePassWinHello uses (NCRYPT_PAD_PKCS1_FLAG).
+	// RFC 8017 still allows RSAES-PKCS1-v1_5 for a session-key-like value
+	// such as this 32-byte random secret; the padding-oracle risk
+	// (Bleichenbacher) needs many chosen-ciphertext decryptions, and every
+	// decryption here needs a fresh Windows Hello gesture
+	// (known-limitations §17). OAEP handles are still decrypted.
+	usePadding = padPKCS1v15
 )
 
 func (p padding) String() string {

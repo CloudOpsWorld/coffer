@@ -204,10 +204,14 @@ hardware takes part differs (see §6 for what reaches memory):
   vault's device secret (Windows) or computes an ECDH value (macOS) inside
   the device, behind a Windows Hello or Touch ID / passcode gesture. On
   Windows the 32-byte secret is random, encrypted at enrollment to the
-  Windows Hello key's RSA public key (RSA-OAEP with SHA-256) and stored in
+  Windows Hello key's RSA public key (RSAES-PKCS1-v1_5) and stored in
   the vault header; signing with Windows Hello keys failed on the
   reference PC (`TPM_20_E_ATTRIBUTES`), so coffer decrypts, as
-  KeePassWinHello does.
+  KeePassWinHello does. The Passport key storage provider refused OAEP
+  decryption on the reference PC (`NTE_INVALID_PARAMETER`, 0x80090027), so
+  coffer uses PKCS#1 v1.5 padding. Its padding-oracle weakness needs many
+  chosen-ciphertext decryptions; each decryption here needs a fresh
+  Windows Hello gesture, so no practical oracle exists.
 - `tpm2-linux`: 32 random bytes sealed in a TPM data object whose
   authorization is derived from the passphrase. A wrong passphrase is
   refused by the TPM and counts toward its dictionary-attack (DA) lockout.

@@ -315,7 +315,7 @@ func TestSecretDeterministic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(h) != 2+62+rsaModLen || h[0] != 2 || h[1] != byte(padOAEPSHA256) ||
+	if len(h) != 2+62+rsaModLen || h[0] != 2 || h[1] != byte(usePadding) ||
 		!strings.HasPrefix(string(h[2:]), "coffer-vault-abababababababababababababababab-") {
 		t.Fatalf("handle %q", h)
 	}
@@ -331,10 +331,10 @@ func TestSecretDeterministic(t *testing.T) {
 	if len(s1) != 32 || !bytes.Equal(s1, s2) {
 		t.Fatalf("secrets differ or wrong length: %x %x", s1, s2)
 	}
-	// The exact derivation of the brief: the handle carries an RSA-OAEP
-	// (SHA-256) ciphertext of a random 32-byte value; the secret is
-	// HKDF-SHA256(plaintext, vaultID, "coffer hello secret v2").
-	pt, err := rsa.DecryptOAEP(sha256.New(), nil, fakeRSA(), h[2+62:], nil)
+	// The exact derivation of the brief: the handle carries an RSA
+	// (usePadding: PKCS#1 v1.5) ciphertext of a random 32-byte value; the
+	// secret is HKDF-SHA256(plaintext, vaultID, "coffer hello secret v2").
+	pt, err := rsa.DecryptPKCS1v15(nil, fakeRSA(), h[2+62:])
 	if err != nil || len(pt) != 32 {
 		t.Fatalf("handle ciphertext: %d bytes, %v", len(pt), err)
 	}
@@ -343,7 +343,7 @@ func TestSecretDeterministic(t *testing.T) {
 		t.Fatalf("secret = %x, want %x", s1, want)
 	}
 	// Enroll itself never decrypts (no gesture beyond the creation).
-	if len(f.pads) != 2 || f.pads[0] != padOAEPSHA256 {
+	if len(f.pads) != 2 || f.pads[0] != usePadding {
 		t.Fatalf("decrypt calls %v", f.pads)
 	}
 	// A PKCS#1 v1.5 handle (the documented fallback padding) works too.
