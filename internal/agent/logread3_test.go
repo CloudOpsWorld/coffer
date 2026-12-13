@@ -122,9 +122,7 @@ func TestLockedWriteOpensTailOnly(t *testing.T) {
 	var srv *Server
 	underMu, opens := slowLogOpens(t, &srv)
 	var tails atomic.Int64
-	real := openTailLog
-	openTailLog = func(p string, id []byte) (*audit.Log, error) { tails.Add(1); return real(p, id) }
-	t.Cleanup(func() { openTailLog = real })
+	setOpenTailHook(t, func(p string, id []byte) (*audit.Log, error) { tails.Add(1); return audit.OpenTail(p, id) })
 	e := newEnv(t, &countingPresence{}, 0, func(s *Server) { srv = s })
 	// The vault file's content is never read under s.mu (a FIFO or a huge
 	// file there must not stall it): garbage in its place changes nothing.

@@ -92,10 +92,10 @@ func TestRoundTripLargeAndEOF(t *testing.T) {
 	sc, cc, _ := pair(t)
 	msg := make([]byte, 300_000)
 	rand.Read(msg)
-	go func() {
-		cc.Write(msg)
-		cc.Close()
-	}()
+	go func(c net.Conn) {
+		c.Write(msg)
+		c.Close()
+	}(cc)
 	got, err := io.ReadAll(sc)
 	if err != nil {
 		t.Fatalf("ReadAll: %v", err)
@@ -106,10 +106,10 @@ func TestRoundTripLargeAndEOF(t *testing.T) {
 	// The other direction on a fresh pair: buffered data written just before
 	// the server closes must still reach the client, followed by EOF.
 	sc, cc, _ = pair(t)
-	go func() {
-		sc.Write([]byte("pong\n"))
-		sc.Close()
-	}()
+	go func(c net.Conn) {
+		c.Write([]byte("pong\n"))
+		c.Close()
+	}(sc)
 	got, err = io.ReadAll(cc)
 	if err != nil {
 		t.Fatalf("client ReadAll: %v", err)

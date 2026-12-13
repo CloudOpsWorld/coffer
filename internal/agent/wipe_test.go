@@ -470,7 +470,7 @@ func TestIdleRearmedAfterUseDuringCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	var once atomic.Bool
-	idleDecided = func() {
+	hook := func() {
 		if once.CompareAndSwap(false, true) {
 			// A use lands after the decision (as an operation's
 			// touchLocked under s.mu would).
@@ -479,7 +479,8 @@ func TestIdleRearmedAfterUseDuringCheck(t *testing.T) {
 			e.srv.mu.Unlock()
 		}
 	}
-	t.Cleanup(func() { idleDecided = func() {} })
+	idleDecided.Store(&hook)
+	t.Cleanup(func() { idleDecided.Store(nil) })
 	deadline := time.Now().Add(idle*2 + 3*time.Second)
 	for time.Now().Before(deadline) {
 		if st, err := c.Status(); err == nil && !st.Unlocked {
@@ -605,22 +606,28 @@ func TestLockDuringUnlockKDFWhileBusy(t *testing.T) {
 	}
 }
 
+// setOpenTailHook makes openTailLog call fn until the test ends.
+func setOpenTailHook(t *testing.T, fn func(string, []byte) (*audit.Log, error)) {
+	t.Helper()
+	openTailHook.Store(&fn)
+	t.Cleanup(func() { openTailHook.Store(nil) })
+}
+
 // hangTailOpens makes every locked-time open of the audit log (a hung log
 // directory) block until the returned release is called (test cleanup
 // calls it too).
 func hangTailOpens(t *testing.T) (entered chan struct{}, release func()) {
 	t.Helper()
-	real := openTailLog
 	gate := make(chan struct{})
 	entered = make(chan struct{}, 16)
 	var once sync.Once
 	release = func() { once.Do(func() { close(gate) }) }
-	openTailLog = func(p string, id []byte) (*audit.Log, error) {
+	setOpenTailHook(t, func(p string, id []byte) (*audit.Log, error) {
 		entered <- struct{}{}
 		<-gate
-		return real(p, id)
-	}
-	t.Cleanup(func() { release(); openTailLog = real })
+		return audit.OpenTail(p, id)
+	})
+	t.Cleanup(release) // runs before the hook is restored (cleanups run last in, first out)
 	return entered, release
 }
 

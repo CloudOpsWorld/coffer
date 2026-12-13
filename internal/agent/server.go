@@ -459,12 +459,15 @@ func (s *Server) idleCheck() {
 		s.idle.Reset(left)
 		return
 	}
-	idleDecided()
+	if f := idleDecided.Load(); f != nil {
+		(*f)()
+	}
 	s.lockAll("idle", nil, true)
 }
 
-// idleDecided (tests) runs when the idle timer has decided to lock.
-var idleDecided = func() {}
+// idleDecided (tests), when set, runs when the idle timer has decided to
+// lock. Atomic: the idle timer's goroutine reads it while a test sets it.
+var idleDecided atomic.Pointer[func()]
 
 // expireIdleLocked locks the vault if its idle timeout has passed by the
 // wall clock; s.mu held. Called at the start of every request that uses
@@ -544,8 +547,18 @@ func (s *Server) appendLocked(e audit.Event) {
 	s.writeLocked(e)
 }
 
-// openTailLog opens the log for locked-time appends (a variable for tests).
-var openTailLog = audit.OpenTail
+// openTailHook (tests), when set, replaces audit.OpenTail in openTailLog.
+// Atomic: a shutdown's bounded writes go on in the background (see
+// finishBounded) and may read it while a test restores it.
+var openTailHook atomic.Pointer[func(string, []byte) (*audit.Log, error)]
+
+// openTailLog opens the log for locked-time appends.
+func openTailLog(p string, id []byte) (*audit.Log, error) {
+	if f := openTailHook.Load(); f != nil {
+		return (*f)(p, id)
+	}
+	return audit.OpenTail(p, id)
+}
 
 // writeLocked is appendLocked without the shutdown and log-open checks.
 // It reports whether the log could be opened. With no log open it opens
