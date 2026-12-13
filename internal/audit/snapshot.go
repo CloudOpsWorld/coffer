@@ -66,9 +66,11 @@ func (s *Snapshot) VerifyReport(vaultID []byte, keys [][]byte, headSeq uint64, h
 	return res.Report, nil
 }
 
-// ItemHistory is ItemHistory over the snapshot (the side logs are read
-// from the snapshot's directory as they are now). stop as for
-// VerifyReport; it also ends the reads of side logs.
+// ItemHistory is ItemHistory over the snapshot. The side logs are read
+// from the snapshot's directory as they are at read time, not as of the
+// snapshot; that is harmless as long as the log is only moved aside at
+// unlock (quarantine), which in the agent follows a vault close that stops
+// the read. stop as for VerifyReport; it also ends the reads of side logs.
 func (s *Snapshot) ItemHistory(vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte, itemID string,
 	since time.Time, limit int, stop func() error) (History, error) {
 	return itemHistory(s, vaultID, keys, headSeq, headMAC, itemID, since, limit, stop)

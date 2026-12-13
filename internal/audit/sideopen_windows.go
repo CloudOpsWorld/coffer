@@ -4,6 +4,8 @@ package audit
 
 import (
 	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -19,7 +21,7 @@ import (
 // violation. With delete sharing the rename succeeds and the reader keeps
 // reading the file it opened, as on unix.
 func openNoFollow(p string) (*os.File, error) {
-	name, err := syscall.UTF16PtrFromString(p)
+	name, err := syscall.UTF16PtrFromString(longPath(p))
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: p, Err: err}
 	}
@@ -30,6 +32,20 @@ func openNoFollow(p string) (*os.File, error) {
 		return nil, &os.PathError{Op: "open", Path: p, Err: err}
 	}
 	return os.NewFile(uintptr(h), p), nil
+}
+
+// longPath returns p in the \\?\ form if it is an absolute path too long
+// for the plain Win32 form (as os does for its own opens; on systems
+// without long-path support CreateFile would fail on it).
+func longPath(p string) string {
+	if len(p) < 248 || !filepath.IsAbs(p) || strings.HasPrefix(p, `\\?\`) {
+		return p
+	}
+	c := filepath.Clean(p)
+	if strings.HasPrefix(c, `\\`) { // UNC: \\server\share\...
+		return `\\?\UNC\` + c[2:]
+	}
+	return `\\?\` + c
 }
 
 // openAppendNoFollow opens (creating) p for appending; openAppend checks

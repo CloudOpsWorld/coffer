@@ -192,6 +192,9 @@ type Log struct {
 	// stop (optional, OpenStop) is checked before every read of the file
 	// by Open, Seal and Rebase.
 	stop func() error
+	// tailOnly: opened by OpenTail, which read only the last line; such a
+	// Log only appends (Seal and Rebase refuse).
+	tailOnly bool
 	// broken: a failed write could not be cut back out of the file, so
 	// the file holds bytes this Log does not account for; every later
 	// write is refused (reopen the log: Open re-reads it).
@@ -284,6 +287,76 @@ func openLog(path string, vaultID []byte, stop func() error) (*Log, error) {
 		}
 	}
 	return l, nil
+}
+
+// maxLine is the longest line a reader accepts (bufio.Scanner bound).
+const maxLine = 1 << 20
+
+// OpenTail opens (creating if needed) the log for appending without
+// reading it whole: it reads only the last line (at most maxLine bytes
+// from the end), strictly decoded, to continue the chain from it. It does
+// not verify the log: the next Open and Seal (at unlock) check all of it,
+// including what was appended here. The agent uses it to write unkeyed
+// entries while the vault is locked, under its lock, so that write never
+// costs time linear in the log. A log that does not end in a complete,
+// well-formed line is refused (Open's torn-write recovery is left to the
+// next unlock). Seal and Rebase refuse a Log opened this way.
+func OpenTail(path string, vaultID []byte) (*Log, error) {
+	l := &Log{path: path, vaultID: bytes.Clone(vaultID), tailOnly: true}
+	r, err := openSide(path)
+	switch {
+	case err == nil:
+		err = l.readTail(r)
+		r.Close()
+		if err != nil {
+			return nil, err
+		}
+	case !errors.Is(err, os.ErrNotExist):
+		return nil, err
+	}
+	f, err := openAppend(path)
+	if err != nil {
+		return nil, err
+	}
+	l.f = f
+	return l, nil
+}
+
+// readTail sets the Log's tail (seq, MAC, keyed) from the last line of f.
+func (l *Log) readTail(f *os.File) error {
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	size := fi.Size()
+	if size == 0 {
+		return nil
+	}
+	n := min(size, maxLine+1)
+	b := make([]byte, n)
+	if m, err := f.ReadAt(b, size-n); m < len(b) {
+		if err == nil || err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		return err
+	}
+	if b[len(b)-1] != '\n' {
+		return errors.New("audit: the log does not end in a complete line (recovered at the next unlock)")
+	}
+	b = b[:len(b)-1]
+	i := bytes.LastIndexByte(b, '\n')
+	if i < 0 && n < size {
+		return errors.New("audit: the last line of the log is too long")
+	}
+	e, err := decodeEntry(b[i+1:], 0)
+	if err != nil {
+		return err
+	}
+	l.seq, l.lastMAC, l.lastKeys = e.Seq, e.MAC, e.Keyed
+	if e.Seq == 1 {
+		l.firstKind, l.firstItem, l.firstItemID = e.Kind, e.Item, e.ItemID
+	}
+	return nil
 }
 
 // scanFile scans the complete lines of the log in f (streamed) and
@@ -398,6 +471,28 @@ func splitLines(data []byte, atEOF bool) (int, []byte, error) {
 	return 0, nil, nil
 }
 
+// decodeEntry decodes one line strictly: known fields only, nothing after
+// the object, canonical bytes, a known version. seq names the entry in an
+// error.
+func decodeEntry(line []byte, seq uint64) (Event, error) {
+	var e Event
+	d := json.NewDecoder(bytes.NewReader(line))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&e); err != nil {
+		return Event{}, tampered(seq, "malformed entry")
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return Event{}, tampered(seq, "trailing data")
+	}
+	if canon, err := json.Marshal(&e); err != nil || !bytes.Equal(canon, line) {
+		return Event{}, tampered(seq, "non-canonical entry")
+	}
+	if e.V != 0 && e.V != 2 {
+		return Event{}, tampered(seq, "unsupported entry version")
+	}
+	return e, nil
+}
+
 // scanEntries decodes lines strictly (known fields only, canonical bytes),
 // checking sequence and Prev linkage.
 func scanEntries(r io.Reader, fn func(*Event) error, tail func() (uint64, string)) error {
@@ -407,21 +502,11 @@ func scanEntries(r io.Reader, fn func(*Event) error, tail func() (uint64, string
 	sawV2 := false
 	for sc.Scan() {
 		seq, mac := tail()
-		var e Event
-		d := json.NewDecoder(bytes.NewReader(sc.Bytes()))
-		d.DisallowUnknownFields()
-		if err := d.Decode(&e); err != nil {
-			return tampered(seq+1, "malformed entry")
-		}
-		if _, err := d.Token(); err != io.EOF {
-			return tampered(seq+1, "trailing data")
-		}
-		if canon, err := json.Marshal(&e); err != nil || !bytes.Equal(canon, sc.Bytes()) {
-			return tampered(seq+1, "non-canonical entry")
+		e, err := decodeEntry(sc.Bytes(), seq+1)
+		if err != nil {
+			return err
 		}
 		switch {
-		case e.V != 0 && e.V != 2:
-			return tampered(seq+1, "unsupported entry version")
 		case e.V == 0 && (e.Field != "" || e.Action != ""):
 			return tampered(seq+1, "v1 entry with v2 fields")
 		case e.V == 0 && sawV2:
@@ -596,6 +681,9 @@ func (l *Log) Seal(keys [][]byte, headSeq uint64, headMAC []byte) (uint64, []byt
 	if len(keys) == 0 {
 		return 0, nil, errors.New("audit: no keys")
 	}
+	if l.tailOnly {
+		return 0, nil, errors.New("audit: seal needs a log opened with Open")
+	}
 	res, err := verifyPath(l.path, l.vaultID, keys, headSeq, headMAC, verifyOpts{stop: l.stop})
 	if err != nil {
 		return 0, nil, err
@@ -637,6 +725,9 @@ func (l *Log) Rebase(keys [][]byte, oldHeadSeq uint64, oldHeadMAC []byte) (uint6
 	defer l.mu.Unlock()
 	if l.f == nil {
 		return 0, nil, errors.New("audit: log closed")
+	}
+	if l.tailOnly {
+		return 0, nil, errors.New("audit: rebase needs a log opened with Open")
 	}
 	if l.seq != 1 || l.firstKind != KindLogQuarantined {
 		return 0, nil, errors.New("audit: rebase only valid on a freshly quarantined log")

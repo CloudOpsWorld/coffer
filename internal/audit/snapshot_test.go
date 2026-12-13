@@ -2,6 +2,7 @@ package audit
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -132,5 +133,60 @@ func TestOpenSealQuarantineStop(t *testing.T) {
 	stopNow = false
 	if _, _, err := l.Seal([][]byte{key}, hs, hm); err != nil {
 		t.Fatalf("Seal: %v", err)
+	}
+}
+
+// OpenTail continues the chain from the last line only: entries it appends
+// verify with the rest. It refuses a log without a complete last line, and
+// a tail-only Log cannot seal or rebase.
+func TestOpenTailAppends(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "audit.log")
+	key := make([]byte, 32)
+	l, err := Open(p, []byte("vault"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs, hm, err := l.Append(key, Event{Kind: KindReveal, Item: "a", ItemID: "id1"})
+	l.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tl, err := OpenTail(p, []byte("vault"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tl.AppendLocked(Event{Kind: KindDenied, Item: "a", ItemID: "id1", Decision: "locked"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := tl.Seal([][]byte{key}, hs, hm); err == nil {
+		t.Fatal("tail-only Log sealed")
+	}
+	tl.Close()
+	if rep, err := VerifyReport(p, []byte("vault"), [][]byte{key}, hs, hm); err != nil || rep.Entries != 2 {
+		t.Fatalf("verify after tail append: %+v, %v", rep, err)
+	}
+	// A new, empty log works too.
+	np := filepath.Join(dir, "new.log")
+	if tl, err := OpenTail(np, nil); err != nil {
+		t.Fatal(err)
+	} else {
+		if err := tl.AppendLocked(Event{Kind: KindLock}); err != nil {
+			t.Fatal(err)
+		}
+		tl.Close()
+	}
+	if err := Verify(np, nil, [][]byte{key}, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	// A torn last line is refused and left alone.
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString(`{"torn`)
+	f.Close()
+	if _, err := OpenTail(p, []byte("vault")); err == nil {
+		t.Fatal("OpenTail accepted a torn last line")
 	}
 }
