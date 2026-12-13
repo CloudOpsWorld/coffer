@@ -302,7 +302,15 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 		if err != nil {
 			return change{}, err
 		}
-		return change{item: cur.Name, reason: fmt.Sprintf("delete %s item", cur.Type), id: cur.ID, version: cur.Version}, nil
+		// Ruling FR-3: an item with an item lock is deleted with presence
+		// only, like any other (a forgotten lock password must not make it
+		// undeletable); its locked fields are lost with it, so the prompt
+		// says so.
+		reason := fmt.Sprintf("delete %s item", cur.Type)
+		if cur.Lock != nil {
+			reason = fmt.Sprintf("DELETE %s item with item lock", cur.Type)
+		}
+		return change{item: cur.Name, reason: reason, id: cur.ID, version: cur.Version}, nil
 	case "backup":
 		// Never into the data directory: a backup written over the
 		// counter files, audit.log or pending-enroll files would break the

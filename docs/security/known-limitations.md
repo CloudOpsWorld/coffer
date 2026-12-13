@@ -1448,6 +1448,15 @@ transfer files, which hold the same blob. The user types `I understand`
 every time a lock is set or changed, and `add` of a type with locked fields
 asks for it too.
 
+**Deleting needs no lock password.** Deleting an item with an item lock
+needs a presence gesture only, like deleting any other item: an item whose
+lock password is forgotten must stay deletable. The lock protects the
+locked values from being read, not the item from being deleted. One
+gesture therefore destroys its locked fields for good (only backups still
+hold them, under the same lock). The prompt says `DELETE <type> item with
+item lock`, so the gesture is not given blind. Changing or removing one
+locked field through an edit, by contrast, needs the lock password.
+
 **What reduces it.** Nothing, on purpose: any escrow would let someone other
 than the password holder open the item. Keep the password in another
 password manager or on paper, and keep it **different from the vault
