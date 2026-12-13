@@ -3,24 +3,51 @@ package teamlog
 import (
 	"bytes"
 	"crypto/ed25519"
+	"time"
 
 	"coffer/internal/team/wire"
 )
 
-// HeadDomain is the signature domain of tree heads (server and witnesses).
+// HeadDomain is the signature domain of team log tree heads (server and
+// witnesses). Other co-signed chains (the shard chains of spec §11.1) must
+// use their own domain, never this one.
 const HeadDomain = "teamlog/head"
 
-// TreeHead is a signed statement of the log's size and Merkle root.
+// Head freshness (R18, spec §9.3).
+const (
+	// MaxHeadSkew is how far in the future a head's Time may be.
+	//
+	// TODO(Task 9, witness): refuse to co-sign a head whose Time is more
+	// than MaxHeadSkew from the witness's clock, in either direction.
+	MaxHeadSkew = 5 * time.Minute
+
+	// DefaultMaxHeadAge is the oldest head CheckHead accepts when the
+	// caller passes no maximum age.
+	//
+	// TODO(Task 8, server): publish a fresh co-signed head at least every
+	// 5 minutes, even when no entry was appended, so that an honest head is
+	// never older than this.
+	DefaultMaxHeadAge = 15 * time.Minute
+)
+
+// TreeHead is a signed statement of the log's size and Merkle root. It
+// binds the team id and the genesis entry hash (R19), so a head of another
+// team, or of another log under the same team id, never verifies here.
+// Time is in Unix seconds.
 type TreeHead struct {
-	TeamID [16]byte
-	Size   uint64
-	Root   [32]byte
-	Time   int64
+	TeamID      [16]byte
+	GenesisHash [32]byte // EntryHash of the genesis entry
+	Size        uint64
+	Root        [32]byte
+	Time        int64
 }
+
+const treeHeadSize = 16 + 32 + 8 + 32 + 8
 
 func (h TreeHead) Marshal() []byte {
 	var e wire.Enc
 	e.Fixed(h.TeamID[:])
+	e.Fixed(h.GenesisHash[:])
 	e.U64(h.Size)
 	e.Fixed(h.Root[:])
 	e.U64(uint64(h.Time))
@@ -28,9 +55,10 @@ func (h TreeHead) Marshal() []byte {
 }
 
 func UnmarshalTreeHead(b []byte) (TreeHead, error) {
-	d := wire.NewDec(b, 16+8+32+8)
+	d := wire.NewDec(b, treeHeadSize)
 	var h TreeHead
 	copy(h.TeamID[:], d.Fixed(16))
+	copy(h.GenesisHash[:], d.Fixed(32))
 	h.Size = d.U64()
 	copy(h.Root[:], d.Fixed(32))
 	h.Time = int64(d.U64())
@@ -47,21 +75,59 @@ type CoSigned struct {
 	Witnesses []wire.Signed
 }
 
-// CheckHead accepts a co-signed tree head only if it is for this team, the
-// server signature is by a node-set key with the log role, and at least
-// Quorum distinct witness-set keys signed the same head.
+// CheckHead accepts the co-signed head ch for the log state cur. It checks:
+//   - the head is for cur's team and genesis, and Head.Size == cur.Seq;
+//   - freshness (R18): Time is no older than maxAge (DefaultMaxHeadAge if
+//     maxAge <= 0) and no more than MaxHeadSkew ahead of now;
+//   - the server signature is by a node of cur with the log role;
+//   - witness quorum (R17): prev is the state at the last head the caller
+//     accepted, or nil if there is none (the span then starts at genesis).
+//     If the span (prev, cur] contains a KindWitnessSet entry, the head
+//     needs a quorum of prev's witness set AND of cur's; a span with more
+//     than one is refused, so the server must publish a head after each
+//     witness change. With prev nil, the genesis witness set applies; cur's
+//     state no longer holds it once a witness change has happened, so such
+//     a head is refused: check it against an earlier state instead.
+//     Duplicate witness signatures count once; non-witness ones are ignored.
 //
-// st must be the state as of the head's size, i.e. after replaying exactly
-// Head.Size entries: its node set, witness set and quorum are the ones that
-// apply. CheckHead checks signatures only. Relating Head.Size to anything,
-// refusing rollback to an older head, and verifying inclusion and
-// consistency proofs (merkle.VerifyInclusion / VerifyConsistency against
-// previously accepted heads) are the caller's job.
-func (st *State) CheckHead(ch CoSigned) error {
-	if ch.Head.TeamID != st.TeamID {
-		return errf(ErrHead, "head is for another team")
+// cur must be the state after replaying exactly the head's entries, and
+// prev an earlier state of the same log. Refusing rollback to an older head
+// and verifying inclusion and consistency proofs (merkle.VerifyInclusion /
+// VerifyConsistency against previously accepted heads) stay the caller's
+// job.
+func CheckHead(prev, cur *State, ch CoSigned, now time.Time, maxAge time.Duration) error {
+	h := ch.Head
+	if h.TeamID != cur.TeamID || h.GenesisHash != cur.GenesisHash {
+		return errf(ErrHead, "head is for another team or log")
 	}
-	want := ch.Head.Marshal()
+	if h.Size != cur.Seq {
+		return errf(ErrHead, "head size %d, state has %d entries", h.Size, cur.Seq)
+	}
+	if maxAge <= 0 {
+		maxAge = DefaultMaxHeadAge
+	}
+	switch t := time.Unix(h.Time, 0); {
+	case t.Before(now.Add(-maxAge)):
+		return errf(ErrHead, "head is older than %v", maxAge)
+	case t.After(now.Add(MaxHeadSkew)):
+		return errf(ErrHead, "head time is in the future")
+	}
+	sets := []*State{cur}
+	switch {
+	case prev == nil:
+		if cur.WitnessEpoch != 0 {
+			return errf(ErrHead, "no earlier head, and the witness set changed since genesis")
+		}
+	case prev.TeamID != cur.TeamID || prev.GenesisHash != cur.GenesisHash || prev.Seq > cur.Seq ||
+		prev.Seq == cur.Seq && prev.LastHash != cur.LastHash:
+		return errf(ErrHead, "previous state is not an earlier state of this log")
+	case cur.WitnessEpoch < prev.WitnessEpoch || cur.WitnessEpoch-prev.WitnessEpoch > 1:
+		return errf(ErrHead, "more than one witness-set change since the last head")
+	case cur.WitnessEpoch != prev.WitnessEpoch:
+		sets = append(sets, prev)
+	}
+
+	want := h.Marshal()
 	check := func(s wire.Signed) error {
 		if s.Domain != HeadDomain {
 			return errf(ErrHead, "signature under domain %q", s.Domain)
@@ -75,7 +141,7 @@ func (st *State) CheckHead(ch CoSigned) error {
 		return err
 	}
 	var server ed25519.PublicKey
-	for _, n := range st.Nodes {
+	for _, n := range cur.Nodes {
 		if n.Role == RoleLog && wire.KeyID(n.Key) == ch.Server.Signer {
 			server = n.Key
 			break
@@ -90,15 +156,29 @@ func (st *State) CheckHead(ch CoSigned) error {
 	if len(ch.Witnesses) > maxWitnesses*2 {
 		return errf(ErrHead, "too many witness signatures")
 	}
+	for _, s := range ch.Witnesses {
+		if err := check(s); err != nil {
+			return err
+		}
+	}
+	for _, st := range sets {
+		if err := st.witnessQuorum(ch.Witnesses); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// witnessQuorum checks that at least st.Quorum (and at least one) distinct
+// keys of st's witness set signed. Signatures by other keys are ignored; a
+// bad signature by a witness key refuses the head.
+func (st *State) witnessQuorum(sigs []wire.Signed) error {
 	wits := make(map[[32]byte]ed25519.PublicKey, len(st.Witnesses))
 	for _, w := range st.Witnesses {
 		wits[wire.KeyID(w)] = w
 	}
 	counted := make(map[[32]byte]bool)
-	for _, s := range ch.Witnesses {
-		if err := check(s); err != nil {
-			return err
-		}
+	for _, s := range sigs {
 		pub, ok := wits[s.Signer]
 		if !ok {
 			continue

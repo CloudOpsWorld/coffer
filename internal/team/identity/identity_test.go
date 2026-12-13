@@ -155,3 +155,20 @@ func TestWipe(t *testing.T) {
 		t.Fatal("wiped identity opened")
 	}
 }
+
+func TestUnmarshalPublicRefusesWeakSignKey(t *testing.T) {
+	p := newID(t, 1).Public()
+	identityPoint := make([]byte, 32)
+	identityPoint[0] = 1
+	nonCanonical := bytes.Repeat([]byte{0xff}, 32)
+	nonCanonical[0], nonCanonical[31] = 0xee, 0x7f // y = p + 1
+	for _, k := range [][]byte{identityPoint, make([]byte, 32), nonCanonical} {
+		q := Public{Sign: k, Enc: p.Enc}
+		if q.Valid() {
+			t.Errorf("Valid accepted weak key %x", k)
+		}
+		if _, err := UnmarshalPublic(q.Marshal()); err == nil {
+			t.Errorf("UnmarshalPublic accepted weak key %x", k)
+		}
+	}
+}

@@ -6,8 +6,12 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
+	"unicode"
 	"unicode/utf8"
 
+	"coffer/internal/crypto/xwing"
+	"coffer/internal/secmem"
 	"coffer/internal/team/identity"
 	"coffer/internal/team/wire"
 )
@@ -28,12 +32,15 @@ type State struct {
 	KnockPort uint16
 	Created   int64
 
-	Seq      uint64   // entries applied so far
-	LastHash [32]byte // EntryHash of the last entry applied
+	GenesisHash  [32]byte // EntryHash of the genesis entry
+	Seq          uint64   // entries applied so far
+	LastHash     [32]byte // EntryHash of the last entry applied
+	WitnessEpoch uint64   // KindWitnessSet entries applied so far (CheckHead)
 
 	Members    map[[32]byte]Member          // key id → member
 	TeamAdmins map[[32]byte]bool            // key ids
 	Scopes     map[string]map[[32]byte]bool // scope → its scope admins' key ids
+	names      map[string][32]byte          // fold(member name) → key id
 
 	Nodes     []Node
 	Witnesses []ed25519.PublicKey
@@ -52,6 +59,8 @@ func (st *State) Clone() *State {
 	}
 	n.TeamAdmins = make(map[[32]byte]bool, len(st.TeamAdmins))
 	maps.Copy(n.TeamAdmins, st.TeamAdmins)
+	n.names = make(map[string][32]byte, len(st.names))
+	maps.Copy(n.names, st.names)
 	n.Scopes = make(map[string]map[[32]byte]bool, len(st.Scopes))
 	for s, as := range st.Scopes {
 		c := make(map[[32]byte]bool, len(as))
@@ -241,7 +250,44 @@ func (st *State) scopeAdminKeys(s string) map[[32]byte]ed25519.PublicKey {
 	return out
 }
 
-func validText(s string) bool { return s != "" && utf8.ValidString(s) }
+// validText checks a team, member or scope name or a node address: valid
+// UTF-8, not empty, no leading or trailing white space, and no control,
+// format (bidi controls, zero-width and other invisible characters), line or
+// paragraph separator characters (Unicode Cc, Cf, Zl, Zp), so that what an
+// admin is shown is what they sign.
+func validText(s string) bool {
+	if s == "" || !utf8.ValidString(s) || strings.TrimSpace(s) != s {
+		return false
+	}
+	return !strings.ContainsFunc(s, func(r rune) bool {
+		return unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp)
+	})
+}
+
+// fold maps every rune of s to the smallest rune of its unicode.SimpleFold
+// orbit, so fold(a) == fold(b) exactly when strings.EqualFold(a, b). Member
+// and scope names must be unique under it. (There is no Unicode
+// normalisation: that needs x/text, which is not vendored; the UI must show
+// fingerprints next to names.)
+func fold(s string) string {
+	return strings.Map(func(r rune) rune {
+		m := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			m = min(m, f)
+		}
+		return m
+	}, s)
+}
+
+// encapsulates reports whether an X-Wing public key accepts an
+// encapsulation (the FIPS 203 modulus check and a valid X25519 point), so a
+// bad key is refused when a member is added instead of failing later inside
+// other people's operations. The trial result is wiped and discarded.
+func encapsulates(enc []byte) bool {
+	ss, _, err := xwing.Encapsulate(enc)
+	secmem.Wipe(ss)
+	return err == nil
+}
 
 func samePublic(a, b identity.Public) bool {
 	return bytes.Equal(a.Sign, b.Sign) && bytes.Equal(a.Enc, b.Enc)
@@ -254,8 +300,8 @@ func samePublic(a, b identity.Public) bool {
 func checkNetwork(nodes []Node, wits []ed25519.PublicKey, quorum uint8) error {
 	seen := make(map[[32]byte]bool)
 	add := func(k ed25519.PublicKey) error {
-		if len(k) != ed25519.PublicKeySize {
-			return rule("network: bad key length")
+		if !wire.ValidEd25519(k) {
+			return rule("network: bad key (length, non-canonical or small order)")
 		}
 		id := wire.KeyID(k)
 		if seen[id] {
@@ -314,13 +360,13 @@ func (st *State) genesis(e Entry) error {
 	}
 	founders := make(map[[32]byte]ed25519.PublicKey)
 	for _, f := range g.Founders {
-		if !f.Public.Valid() || !validText(f.Name) {
+		if !f.Public.Valid() || !validText(f.Name) || !encapsulates(f.Public.Enc) {
 			return rule("genesis: bad founder")
 		}
 		founders[wire.KeyID(f.Public.Sign)] = f.Public.Sign
 	}
-	if len(founders) != 2 {
-		return rule("genesis: the two founders must be distinct")
+	if len(founders) != 2 || fold(g.Founders[0].Name) == fold(g.Founders[1].Name) {
+		return rule("genesis: the two founders must be distinct, with distinct names")
 	}
 	if err := checkNetwork(g.Nodes, g.Witnesses, g.Quorum); err != nil {
 		return err
@@ -329,21 +375,24 @@ func (st *State) genesis(e Entry) error {
 		return err
 	}
 	*st = State{
-		TeamID:     g.TeamID,
-		Name:       g.Name,
-		KnockPort:  g.KnockPort,
-		Created:    g.Created,
-		Members:    make(map[[32]byte]Member),
-		TeamAdmins: make(map[[32]byte]bool),
-		Scopes:     make(map[string]map[[32]byte]bool),
-		Nodes:      g.Nodes,
-		Witnesses:  g.Witnesses,
-		Quorum:     g.Quorum,
+		GenesisHash: EntryHash(KindGenesis, e.Body),
+		TeamID:      g.TeamID,
+		Name:        g.Name,
+		KnockPort:   g.KnockPort,
+		Created:     g.Created,
+		Members:     make(map[[32]byte]Member),
+		TeamAdmins:  make(map[[32]byte]bool),
+		Scopes:      make(map[string]map[[32]byte]bool),
+		names:       make(map[string][32]byte),
+		Nodes:       g.Nodes,
+		Witnesses:   g.Witnesses,
+		Quorum:      g.Quorum,
 	}
 	for _, f := range g.Founders {
 		id := wire.KeyID(f.Public.Sign)
 		st.Members[id] = Member{Public: f.Public, Name: f.Name, Scopes: []string{}}
 		st.TeamAdmins[id] = true
+		st.names[fold(f.Name)] = id
 	}
 	// The decoded body shares nothing with e.Body (wire.Dec copies every
 	// byte string), so st needs no Clone.
@@ -388,7 +437,14 @@ func (st *State) memberAdd(e Entry) error {
 			return rule("member add: already in scope %q", b.Scope)
 		}
 	} else {
+		if !encapsulates(b.Member.Enc) {
+			return rule("member add: the encryption key does not accept an encapsulation")
+		}
+		if _, taken := st.names[fold(b.Name)]; taken {
+			return rule("member add: name %q is taken (names compare case-insensitively)", b.Name)
+		}
 		m = Member{Public: b.Member, Name: b.Name}
+		st.names[fold(b.Name)] = id
 	}
 	m.Scopes = append(m.Scopes, b.Scope) // st is not shared: Apply cloned it
 	slices.Sort(m.Scopes)
@@ -429,6 +485,7 @@ func (st *State) memberRemove(e Entry) error {
 	m.Scopes = slices.DeleteFunc(m.Scopes, func(s string) bool { return s == b.Scope })
 	if len(m.Scopes) == 0 {
 		delete(st.Members, b.Key) // R8 guarantees no admin role remains
+		delete(st.names, fold(m.Name))
 	} else {
 		st.Members[b.Key] = m
 	}
@@ -509,8 +566,10 @@ func (st *State) scope(e Entry) error {
 		if !validText(b.Scope) {
 			return rule("scope create: bad name")
 		}
-		if exists {
-			return rule("scope create: %q exists", b.Scope)
+		for s := range st.Scopes { // few scopes: a scan is fine
+			if strings.EqualFold(s, b.Scope) {
+				return rule("scope create: %q exists (names compare case-insensitively)", s)
+			}
 		}
 		st.Scopes[b.Scope] = make(map[[32]byte]bool)
 		return nil
@@ -564,5 +623,6 @@ func (st *State) witnessSet(e Entry) error {
 	}
 	st.Witnesses = b.Witnesses
 	st.Quorum = b.Quorum
+	st.WitnessEpoch++
 	return nil
 }

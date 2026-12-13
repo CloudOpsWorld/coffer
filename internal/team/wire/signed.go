@@ -60,13 +60,14 @@ func Sign(priv ed25519.PrivateKey, domain string, body []byte) Signed {
 	}
 }
 
-// Verify checks the algorithm, that Signer is pub's key id, and the signature
-// over the domain-separated message.
+// Verify checks the algorithm, that pub is a valid key (ValidEd25519), that
+// Signer is pub's key id, and the signature over the domain-separated
+// message.
 func (s Signed) Verify(pub ed25519.PublicKey) error {
 	if s.Alg != AlgEd25519 {
 		return ErrAlg
 	}
-	if len(pub) != ed25519.PublicKeySize || len(s.Sig) != ed25519.SignatureSize {
+	if !ValidEd25519(pub) || len(s.Sig) != ed25519.SignatureSize {
 		return ErrBadSig
 	}
 	id := KeyID(pub)

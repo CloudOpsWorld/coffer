@@ -641,6 +641,14 @@ people (a fork) *(builder check Q10)*:
   to every team admin.
 - The shard chains (§11.1) are co-signed the same way.
 
+**Fresh heads.** A server that stops advancing could freeze a client's view
+and hide a removal. So a client accepts a tree head only if its time is at
+most 15 minutes old and at most 5 minutes in the future (clock skew). The
+server publishes a freshly co-signed head at least every 5 minutes, even when
+no entry was added, and a witness refuses to co-sign a head whose time is
+more than 5 minutes from its own clock. A client that cannot get a fresh head
+treats its team state as stale (the offline rules of §10.7 apply).
+
 ### 9.4 Leaving, and losing a laptop
 
 - **Removing a member**:

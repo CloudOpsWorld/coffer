@@ -1,0 +1,163 @@
+package teamlog
+
+import (
+	"crypto/ed25519"
+	"errors"
+	"testing"
+	"time"
+
+	"coffer/internal/team/wire"
+)
+
+func signHead(k ed25519.PrivateKey, h TreeHead) wire.Signed {
+	return wire.Sign(k, HeadDomain, h.Marshal())
+}
+
+func TestCheckHeadQuorum(t *testing.T) {
+	w := newWorld(t, 3, 2)
+	st := w.start(t)
+	h := headAt(st)
+	srv := signHead(w.log.priv, h)
+	w0, w1 := signHead(w.wits[0].priv, h), signHead(w.wits[1].priv, h)
+	h2 := h
+	h2.Root[0] ^= 1
+	for _, c := range []struct {
+		name   string
+		server wire.Signed
+		wits   []wire.Signed
+		ok     bool
+	}{
+		{"1 of quorum 2", srv, []wire.Signed{w0}, false},
+		{"2 of 2", srv, []wire.Signed{w0, w1}, true},
+		{"duplicates count once", srv, []wire.Signed{w0, w0}, false},
+		{"non-witness does not count", srv, []wire.Signed{w0, signHead(newEd(t).priv, h)}, false},
+		{"front node as server", signHead(w.front.priv, h), []wire.Signed{w0, w1}, false},
+		{"witness sig over another head", srv, []wire.Signed{w0, signHead(w.wits[1].priv, h2)}, false},
+		{"wrong domain", srv, []wire.Signed{w0, wire.Sign(w.wits[1].priv, "teamlog/other", h.Marshal())}, false},
+	} {
+		wantHead(t, c.name, checkHead(st, st, CoSigned{Head: h, Server: c.server, Witnesses: c.wits}), c.ok)
+	}
+}
+
+func TestCheckHeadTeamBound(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	st := w.start(t)
+	h := headAt(st)
+	h.TeamID[0] ^= 1
+	wantHead(t, "other team", checkHead(st, st, cosign(h, w.log.priv, w.wits[0].priv)), false)
+}
+
+var headNow = time.Unix(1765584000+3600, 0)
+
+func cosign(h TreeHead, server ed25519.PrivateKey, wits ...ed25519.PrivateKey) CoSigned {
+	ch := CoSigned{Head: h, Server: signHead(server, h)}
+	for _, k := range wits {
+		ch.Witnesses = append(ch.Witnesses, signHead(k, h))
+	}
+	return ch
+}
+
+func headAt(st *State) TreeHead {
+	return TreeHead{TeamID: st.TeamID, GenesisHash: st.GenesisHash, Size: st.Seq, Root: [32]byte{7}, Time: headNow.Unix()}
+}
+
+func checkHead(prev, cur *State, ch CoSigned) error {
+	return CheckHead(prev, cur, ch, headNow, DefaultMaxHeadAge)
+}
+
+func wantHead(t *testing.T, what string, err error, ok bool) {
+	t.Helper()
+	if ok && err != nil {
+		t.Fatalf("%s: %v", what, err)
+	}
+	if !ok && !errors.Is(err, ErrHead) {
+		t.Fatalf("%s: want ErrHead, got %v", what, err)
+	}
+}
+
+// TestHeadSpanningWitnessChange is the audit S2 fork: after a witness-set
+// change, a head must have quorum under the old set and the new one (R17).
+func TestHeadSpanningWitnessChange(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	A, B := w.founders[0], w.founders[1]
+	w0, w1 := w.wits[0], newEd(t)
+	prev := w.start(t)
+
+	// Add W1 at the same quorum: the S2 scenario.
+	added := mustApply(t, prev, witnessSet(prev, []ed25519.PublicKey{w0.pub, w1.pub}, 1, A, A, B))
+	h := headAt(added)
+	wantHead(t, "new witness alone", checkHead(prev, added, cosign(h, w.log.priv, w1.priv)), false)
+	wantHead(t, "old and new witness", checkHead(prev, added, cosign(h, w.log.priv, w0.priv, w1.priv)), true)
+	wantHead(t, "old witness (in both sets)", checkHead(prev, added, cosign(h, w.log.priv, w0.priv)), true)
+	// Once a head at the change is accepted, the new set alone applies.
+	wantHead(t, "after handover", checkHead(added, added, cosign(h, w.log.priv, w1.priv)), true)
+
+	// Replace W0 by W1: both must sign.
+	rotated := mustApply(t, prev, witnessSet(prev, []ed25519.PublicKey{w1.pub}, 1, A, A, B))
+	h = headAt(rotated)
+	wantHead(t, "rotation, new only", checkHead(prev, rotated, cosign(h, w.log.priv, w1.priv)), false)
+	wantHead(t, "rotation, old only", checkHead(prev, rotated, cosign(h, w.log.priv, w0.priv)), false)
+	wantHead(t, "rotation, both", checkHead(prev, rotated, cosign(h, w.log.priv, w0.priv, w1.priv)), true)
+
+	// Two witness changes in one span: refused whoever signs.
+	twice := mustApply(t, added, witnessSet(added, []ed25519.PublicKey{w0.pub, w1.pub}, 2, A, A, B))
+	h = headAt(twice)
+	wantHead(t, "two changes in a span", checkHead(prev, twice, cosign(h, w.log.priv, w0.priv, w1.priv)), false)
+	wantHead(t, "one change in a span", checkHead(added, twice, cosign(h, w.log.priv, w0.priv, w1.priv)), true)
+
+	// No previous head: the span starts at genesis, under the genesis set.
+	wantHead(t, "first head, no change", checkHead(nil, prev, cosign(headAt(prev), w.log.priv, w0.priv)), true)
+	wantHead(t, "first head after a change", checkHead(nil, added, cosign(headAt(added), w.log.priv, w0.priv, w1.priv)), false)
+}
+
+func TestHeadBoundToStates(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	A, B := w.founders[0], w.founders[1]
+	st := w.start(t)
+	next := mustApply(t, st, scopeCreate(st, "eng", A, A, B))
+	h := headAt(next)
+	wantHead(t, "ok", checkHead(st, next, cosign(h, w.log.priv, w.wits[0].priv)), true)
+	// prev after cur.
+	wantHead(t, "prev after cur", checkHead(next, st, cosign(headAt(st), w.log.priv, w.wits[0].priv)), false)
+	// Size not the state's size.
+	h2 := h
+	h2.Size++
+	wantHead(t, "size", checkHead(st, next, cosign(h2, w.log.priv, w.wits[0].priv)), false)
+	// Another genesis (same team id, R19).
+	h3 := h
+	h3.GenesisHash[0] ^= 1
+	wantHead(t, "genesis hash", checkHead(st, next, cosign(h3, w.log.priv, w.wits[0].priv)), false)
+	other := next.Clone()
+	other.GenesisHash[0] ^= 1
+	wantHead(t, "prev of another log", checkHead(other, next, cosign(h, w.log.priv, w.wits[0].priv)), false)
+	if st.GenesisHash != EntryHash(KindGenesis, w.genesisEntry().Body) || next.GenesisHash != st.GenesisHash {
+		t.Fatal("GenesisHash is not the genesis entry hash")
+	}
+}
+
+func TestHeadFreshness(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	st := w.start(t)
+	at := func(d time.Duration) CoSigned {
+		h := headAt(st)
+		h.Time = headNow.Add(d).Unix()
+		return cosign(h, w.log.priv, w.wits[0].priv)
+	}
+	wantHead(t, "now", checkHead(st, st, at(0)), true)
+	wantHead(t, "max age", checkHead(st, st, at(-DefaultMaxHeadAge)), true)
+	wantHead(t, "too old", checkHead(st, st, at(-DefaultMaxHeadAge-time.Second)), false)
+	wantHead(t, "max skew", checkHead(st, st, at(MaxHeadSkew)), true)
+	wantHead(t, "future", checkHead(st, st, at(MaxHeadSkew+time.Second)), false)
+	wantHead(t, "caller's max age", CheckHead(st, st, at(-2*time.Minute), headNow, time.Minute), false)
+}
+
+func TestTreeHeadGenesisRoundTrip(t *testing.T) {
+	h := TreeHead{TeamID: testTeam, GenesisHash: [32]byte{3, 4}, Size: 7, Root: [32]byte{1, 2}, Time: -5}
+	got, err := UnmarshalTreeHead(h.Marshal())
+	if err != nil || got != h {
+		t.Fatalf("round trip: %v %+v", err, got)
+	}
+	if _, err := UnmarshalTreeHead(append(h.Marshal(), 0)); err == nil {
+		t.Fatal("trailing byte accepted")
+	}
+}

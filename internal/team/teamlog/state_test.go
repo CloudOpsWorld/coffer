@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	mrand "math/rand/v2"
 	"reflect"
 	"slices"
@@ -394,8 +395,8 @@ func TestRemoveAdminHolderRefused(t *testing.T) {
 	A, B, s1, s2, c := w.founders[0], w.founders[1], ks[2], ks[3], ks[4]
 	st := w.start(t)
 	st = mustApply(t, st, scopeCreate(st, "eng", A, A, B))
-	for _, k := range []key{s1, s2, c} {
-		st = mustApply(t, st, memberAdd(st, k, "k", "eng", A, A, B))
+	for i, k := range []key{s1, s2, c} {
+		st = mustApply(t, st, memberAdd(st, k, fmt.Sprintf("k%d", i), "eng", A, A, B))
 	}
 	st = mustApply(t, st, scopeAdminAdd(st, s1, "eng", A, A, B))
 	st = mustApply(t, st, scopeAdminAdd(st, s2, "eng", A, A, B))
@@ -710,7 +711,8 @@ func TestReplayMatchesApply(t *testing.T) {
 			if len(as) < 2 {
 				continue
 			}
-			e = memberAdd(st, pick(), "n", s, as[0], as[:2]...)
+			k := pick()
+			e = memberAdd(st, k, fmt.Sprintf("n%x", k.kid()), s, as[0], as[:2]...)
 		case 3:
 			as = admins(st, s)
 			if len(as) < 2 {
@@ -766,66 +768,6 @@ func TestReplayMatchesApply(t *testing.T) {
 	got, err := Replay(decoded)
 	if err != nil || !reflect.DeepEqual(got, st) {
 		t.Fatalf("decoded replay: %v", err)
-	}
-}
-
-// ---- tree heads ----
-
-func signHead(k ed25519.PrivateKey, h TreeHead) wire.Signed {
-	return wire.Sign(k, HeadDomain, h.Marshal())
-}
-
-func TestCheckHeadQuorum(t *testing.T) {
-	w := newWorld(t, 3, 2)
-	st := w.start(t)
-	h := TreeHead{TeamID: testTeam, Size: 1, Root: [32]byte{9}, Time: 1765584001}
-	srv := signHead(w.log.priv, h)
-	w0, w1 := signHead(w.wits[0].priv, h), signHead(w.wits[1].priv, h)
-	h2 := h
-	h2.Size = 2
-	for _, c := range []struct {
-		name   string
-		server wire.Signed
-		wits   []wire.Signed
-		ok     bool
-	}{
-		{"1 of quorum 2", srv, []wire.Signed{w0}, false},
-		{"2 of 2", srv, []wire.Signed{w0, w1}, true},
-		{"duplicates count once", srv, []wire.Signed{w0, w0}, false},
-		{"non-witness does not count", srv, []wire.Signed{w0, signHead(newEd(t).priv, h)}, false},
-		{"front node as server", signHead(w.front.priv, h), []wire.Signed{w0, w1}, false},
-		{"witness sig over another head", srv, []wire.Signed{w0, signHead(w.wits[1].priv, h2)}, false},
-		{"wrong domain", srv, []wire.Signed{w0, wire.Sign(w.wits[1].priv, "teamlog/other", h.Marshal())}, false},
-	} {
-		err := st.CheckHead(CoSigned{Head: h, Server: c.server, Witnesses: c.wits})
-		if c.ok && err != nil {
-			t.Fatalf("%s: %v", c.name, err)
-		}
-		if !c.ok && !errors.Is(err, ErrHead) {
-			t.Fatalf("%s: want ErrHead, got %v", c.name, err)
-		}
-	}
-}
-
-func TestCheckHeadTeamBound(t *testing.T) {
-	w := newWorld(t, 1, 1)
-	st := w.start(t)
-	h := TreeHead{TeamID: testTeam, Size: 1, Root: [32]byte{9}, Time: 1}
-	h.TeamID[0] ^= 1
-	ch := CoSigned{Head: h, Server: signHead(w.log.priv, h), Witnesses: []wire.Signed{signHead(w.wits[0].priv, h)}}
-	if err := st.CheckHead(ch); err == nil {
-		t.Fatal("head of another team accepted")
-	}
-}
-
-func TestTreeHeadRoundTrip(t *testing.T) {
-	h := TreeHead{TeamID: testTeam, Size: 7, Root: [32]byte{1, 2}, Time: -5}
-	got, err := UnmarshalTreeHead(h.Marshal())
-	if err != nil || got != h {
-		t.Fatalf("round trip: %v %+v", err, got)
-	}
-	if _, err := UnmarshalTreeHead(append(h.Marshal(), 0)); err == nil {
-		t.Fatal("trailing byte accepted")
 	}
 }
 

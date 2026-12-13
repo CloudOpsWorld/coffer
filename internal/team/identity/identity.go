@@ -94,9 +94,12 @@ func (p Public) Marshal() []byte {
 	return e.Out()
 }
 
-// Valid reports whether p has exact key lengths.
+// Valid reports whether p has exact key lengths and a signing key that is
+// canonical and not of small order (wire.ValidEd25519). It does not check
+// that Enc accepts an encapsulation; teamlog does that when a member is
+// added.
 func (p Public) Valid() bool {
-	return len(p.Sign) == ed25519.PublicKeySize && len(p.Enc) == xwing.PublicKeySize
+	return wire.ValidEd25519(p.Sign) && len(p.Enc) == xwing.PublicKeySize
 }
 
 // Clone returns a deep copy of p.
