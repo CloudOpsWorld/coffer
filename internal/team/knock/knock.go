@@ -140,7 +140,9 @@ type Checker struct {
 	// Check, outside the Checker's lock. Each Check does at most
 	// len(Keys()) HMACs, so it should return a short list.
 	Keys func() [][]byte
-	// Now is the server clock (time.Now by default).
+	// Now is the server wall clock (time.Now by default). Check calls it
+	// before the HMACs and again under the Checker's lock, so it must be
+	// cheap and must not call back into the Checker.
 	Now func() time.Time
 
 	// hmacHook, if set, is called once per HMAC computed by Check (tests).
@@ -193,15 +195,8 @@ func (c *Checker) Check(pkt [Size]byte, src netip.Addr) (nonce [32]byte, key []b
 			return nonce, nil, false
 		}
 	}
-	now := c.Now().Unix()
 	ts := binary.BigEndian.Uint64(pkt[8:16])
-	if ts > math.MaxInt64 {
-		return nonce, nil, false
-	}
-	// Bounds instead of |now-ts|, so no arithmetic on ts can overflow.
-	// now is a real clock reading, far from the int64 limits.
-	w := int64(Window / time.Second)
-	if int64(ts) < now-w || int64(ts) > now+w {
+	if ts > math.MaxInt64 || !inWindow(int64(ts), c.Now().Unix()) {
 		return nonce, nil, false
 	}
 
@@ -225,18 +220,39 @@ func (c *Checker) Check(pkt [Size]byte, src netip.Addr) (nonce [32]byte, key []b
 	copy(nonce[:], pkt[16:48])
 
 	// Replay cache, only for authenticated knocks.
-	if !c.remember(nonce, sourceKey(src), now) {
+	if !c.remember(nonce, sourceKey(src), int64(ts)) {
 		return [32]byte{}, nil, false
 	}
 	return nonce, key, true
 }
 
-// remember records nonce for src at server time now. It reports false if
-// the nonce was already seen within NonceTTL or a cap is reached.
-func (c *Checker) remember(nonce [32]byte, src netip.Addr, now int64) bool {
+// inWindow reports whether timestamp ts is within ±Window of now. It uses
+// bounds instead of |now-ts|, so a hostile ts cannot overflow; now is a real
+// clock reading, far from the int64 limits.
+func inWindow(ts, now int64) bool {
+	w := int64(Window / time.Second)
+	return ts >= now-w && ts <= now+w
+}
+
+// remember records nonce (timestamp ts) for src. It reports false if the
+// nonce was already seen within NonceTTL, a cap is reached, or ts has left
+// the window. The clock is read again under the lock, and that one reading
+// is used for the window re-check, expiry and the new entry's expiry, so a
+// slow HMAC or lock wait cannot accept a knock outside the window.
+//
+// Expiry uses the wall clock (Now), not a monotonic clock, because knock
+// timestamps are wall-clock times. A clock step forward expires entries
+// early; if the clock then steps back, a knock whose entry was dropped can
+// be back in the window and be replayed. Deployments must keep the clock
+// in sync with NTP in slewing mode, not stepping.
+func (c *Checker) remember(nonce [32]byte, src netip.Addr, ts int64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	now := c.Now().Unix()
 	c.expire(now)
+	if !inWindow(ts, now) {
+		return false
+	}
 	if _, dup := c.seen[nonce]; dup {
 		return false
 	}

@@ -307,6 +307,23 @@ func TestCheckConstantWork(t *testing.T) {
 	var n atomic.Int64
 	c.hmacHook = func() { n.Add(1) }
 	p, _ := mustMake(t, bytes.Repeat([]byte{0x44}, 32), now)
+	// Exactly len(keys) HMACs both for an unknown-key rejection and for a
+	// knock accepted under the first key: no early exit.
+	n.Store(0)
+	if _, _, ok := c.Check(p, srcA); ok {
+		t.Fatal("unknown key accepted")
+	}
+	if got := n.Load(); got != int64(len(keys)) {
+		t.Fatalf("unknown-key rejection did %d HMACs, want %d", got, len(keys))
+	}
+	first, _ := mustMake(t, key1, now)
+	n.Store(0)
+	if _, _, ok := c.Check(first, srcB); !ok {
+		t.Fatal("first-key knock rejected")
+	}
+	if got := n.Load(); got != int64(len(keys)) {
+		t.Fatalf("first-key accept did %d HMACs, want %d", got, len(keys))
+	}
 	for _, q := range [][Size]byte{
 		p,  // unknown key
 		{}, // all zero
@@ -406,5 +423,26 @@ func TestCheckerNotFromNewChecker(t *testing.T) {
 	c.Now = nil
 	if _, _, ok := c.Check(p, srcA); ok {
 		t.Error("nil Now accepted")
+	}
+}
+
+// TestCheckRereadsClockUnderLock: the window is checked again with a clock
+// read taken inside the cache lock, so a knock that leaves the window while
+// Check runs is refused.
+func TestCheckRereadsClockUnderLock(t *testing.T) {
+	p, _ := mustMake(t, key1, t0)
+	c := NewChecker(func() [][]byte { return [][]byte{key1} })
+	var calls atomic.Int64
+	c.Now = func() time.Time {
+		if calls.Add(1) == 1 {
+			return t0
+		}
+		return t0.Add(Window + time.Second)
+	}
+	if _, _, ok := c.Check(p, srcA); ok {
+		t.Fatal("knock accepted although it left the window under the lock")
+	}
+	if c.entries() != 0 {
+		t.Fatal("refused knock was cached")
 	}
 }
