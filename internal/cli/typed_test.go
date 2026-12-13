@@ -489,6 +489,15 @@ func TestUsageListsItemCommands(t *testing.T) {
 			t.Fatalf("help lacks %q", want)
 		}
 	}
+	// The exit-code list names the item-lock cases (P8).
+	for _, want := range []string{
+		"3  denied (a confirmation was refused, or wrong item lock password)",
+		"6  locked out after too many wrong attempts, or item lock backoff or block (the message says how long)",
+	} {
+		if !strings.Contains(h.out.String(), want) {
+			t.Fatalf("help exit codes lack %q", want)
+		}
+	}
 }
 
 // Review I1: a --field value is judged against the field's FINAL level: a

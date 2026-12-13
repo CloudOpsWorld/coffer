@@ -66,6 +66,14 @@ numbers (code comments cite them); Plan 2 items start at §14.
 | 30 | git credential helper: item paths | audit C-20: fixed |
 | 31 | CLI findings declined or partly fixed (audit C) | new in audit F-C |
 | 32 | Windows Hello and macOS backend findings declined or partly fixed (audit E) | new in audit F-E |
+| 33 | Item lock replay by a VDK holder | new in items v2 (accepted residual, Q8) |
+| 34 | Item-lock guessing | new in items v2 |
+| 35 | No escrow for item lock passwords | new in items v2 (by design) |
+| 36 | Locked items are not usable by SSH or git | new in items v2 (by design, Q1) |
+| 37 | History reach | new in items v2 |
+| 38 | No downgrade to an older coffer | new in items v2 (release note) |
+| 39 | Size limits | new in items v2 |
+| 40 | Field names are in the audit log | new in items v2 |
 
 ## 1. Presence prompts need an open terminal
 
@@ -1341,3 +1349,204 @@ answers as before, so a single per-host token keeps working.
   watcher's shutdown order, the Secure Enclave key cleanup and probe, and
   the Keychain move-aside name were changed without a Mac (§16):
   `scripts/mac-test.sh` compiles and runs them.
+
+## 33. Item lock replay by a VDK holder
+
+**Status: new in items v2** (accepted residual, spec Q8).
+
+**Limit.** An item lock's salt, `lockVersion` and blob live inside the
+vault body, which is sealed under the VDK. The blob's AAD binds the vault
+ID, the item ID and `lockVersion`, so a blob cannot be moved to another
+item or vault. But nothing outside the VDK records which `lockVersion` is
+current. Someone who holds the VDK (for example from the memory of an
+unlocked agent) and a copy of an older vault file can put the older salt and
+blob back together. The older lock password then opens the item again.
+
+**What this means.** Changing a lock password that has leaked does not
+protect the item against an attacker who already has both the VDK and the
+old blob. The new password protects only blobs the attacker does not have.
+Anchoring the version outside the VDK would need a hardware monotonic
+counter per item; this release does not add one. Backups and transfer files
+carry old blobs by design (they are the vault body sealed under the VDK), so
+rotating a leaked item lock password does not reach them either (see §25 for
+the same effect on the recovery key).
+
+**What reduces it.** The whole-file rollback counter (§4, §15, §16) refuses
+an older vault file on this machine, and the replay needs the VDK, which an
+attacker normally gets only from a running, unlocked agent.
+
+## 34. Item-lock guessing
+
+**Status: new in items v2.**
+
+**Through coffer.**
+- Every guess needs a presence gesture first (spec Q5), then the lock
+  password. A wrong password after an approved gesture writes two entries:
+  the presence approval and a `lock-failed`.
+- Failures are counted **per item, in the agent's memory**. The wait before
+  the next try doubles from 1 s (1, 2, 4, ... 256 s). The 10th failure in a
+  row blocks the item until the vault is unlocked again with the
+  passphrase. The longest wait that can actually happen is therefore 256 s;
+  the 15 minute cap in the design (spec section 6) is never reached.
+- The counter resets on a successful lock password, on an unlock with the
+  passphrase, and when the agent restarts (it is not stored anywhere). Someone
+  who can restart the agent and pass its presence gestures can therefore
+  start the count over; each guess still costs a gesture and is audited.
+- A request in backoff or blocked is refused before any prompt, is audited,
+  and exits with code 6 (`coffer help`: "item lock backoff or block").
+
+**Offline.** Someone who holds the VDK (see §33) and the blob can guess
+without coffer. The only bound is the cost of Argon2id with t=4, m=256 MiB,
+p=4 per guess. That is much higher than the vault KDF, but a short or common
+lock password still falls to a determined attacker with enough memory and
+time. The minimum is 12 characters.
+
+**No check against the vault passphrase (Q2, Q9).** The agent does not keep
+the passphrase, and testing a candidate against the device slot would raise
+hardware prompts or count toward the TPM lockout. A stored verifier would be
+a new offline guessing target. So a user can set the item lock password to
+the vault passphrase; the prompt tells them not to. There is also no history
+of older lock passwords, so an old one can be reused.
+
+**Memory.** Argon2id's 256 MiB working memory is allocated inside
+`golang.org/x/crypto/argon2`. coffer cannot wipe it (see §6). Only one
+item-lock derivation runs at a time per agent, and the key and password
+buffers that coffer holds are wiped after the operation.
+
+## 35. No escrow for item lock passwords
+
+**Status: new in items v2** (by design).
+
+**Limit.** There is no copy of an item lock key or password, and no
+recovery path: not the vault passphrase, the recovery key, a backup or
+coffer itself can open a locked field. If the lock password is forgotten,
+the locked fields are lost. That includes copies in older backups and in
+transfer files, which hold the same blob. The user types `I understand`
+every time a lock is set or changed, and `add` of a type with locked fields
+asks for it too.
+
+**What reduces it.** Nothing, on purpose: any escrow would let someone other
+than the password holder open the item. Keep the password in another
+password manager or on paper, and keep it **different from the vault
+passphrase** (a lost vault passphrase is recovered with the recovery key;
+a lost lock password is not).
+
+## 36. Locked items are not usable by SSH or git
+
+**Status: new in items v2** (by design, spec Q1).
+
+**Limit.** A `locked` field is released only through the control socket,
+because only there can the lock password travel. The SSH agent socket and
+the git credential helper have no password channel, so:
+- an `ssh-key` item whose private key is `locked` is not offered as an SSH
+  identity, and a signature asked for it by fingerprint is refused;
+- a `login` item whose password is `locked` is not returned to git, and
+  items that are not `login` or `api-token` are refused for git before any
+  prompt.
+
+Both refusals are audited, and `coffer status` and `show` say why the item
+is unavailable. A one-use unlock from the desktop app is a question for
+project 2.
+
+**Grace.** Grace stays as before (§26): it applies only to session-bound SSH
+signatures of `ssh-key` items whose private key is `secret`. A `locked`
+field never gets grace, and neither does any other use of a `locked` field:
+every reveal, copy or TOTP code of one needs a fresh presence gesture and the
+lock password.
+
+**Plain fields are not prompted.** A `plain` field, including a `plain`
+TOTP seed, is released with no presence prompt and writes **no audit
+entry**: its value is already shown by `show` and in lists. History therefore
+lists releases of `secret` and `locked` fields only. A user who wants every
+release of a field audited keeps it at `secret` or `locked`.
+
+**Pre-prompt checks.** Requests that are certain to fail are refused before
+the prompt (so users are not trained to approve blindly). For `secret` and
+`locked` values these checks judge the field's **kind** only, never the
+value, so that a refusal cannot serve as an oracle for a value. One
+consequence: changing the type of a `secret` field to a kind that is not at
+least as permissive as the old one (for example to `email`, `url` or `pin`)
+is refused before the prompt even when the stored value would fit.
+
+## 37. History reach
+
+**Status: new in items v2.**
+
+`coffer history` reads the verified audit chain for one item ID (so it
+survives renames and works for a deleted item's ID). Its reach is limited:
+
+- **Other machines.** The audit log is per machine. Events on other machines
+  that hold a copy of the vault are out of reach and the history says so.
+- **Side logs that do not verify are not shown.** The current log is read
+  after verification. A side log (`.tampered-*`, `.before-restore-*`,
+  `.previous-*`) is shown only if its SHA-256 equals one recorded in a
+  **keyed** entry of the current log that starts it (a restore, enrollment
+  or quarantine entry at the start of the log, or right after a rebase or
+  quarantine marker). Otherwise history shows a gap marker naming the file
+  and the reason, and shows none of its entries. Several unanchored side
+  logs are collapsed into one marker with their count. There is no
+  transitive anchoring: a side log that is only anchored by another side
+  log is not shown.
+- **Unsealed entries are listed apart.** Entries not covered by the log key
+  (written while the vault was locked, §8) are never shown as verified.
+  They follow a gap marker, are labelled unverified, and have their own
+  bounded share of the output, so they cannot push verified events out.
+- **Side-log reads are capped.** At most 256 MiB of one side log is read; a
+  larger one is reported as a gap.
+- **Truncation of the newest entries.** Keyed entries after the vault's
+  persisted head can be cut off while the agent is stopped, and verification
+  does not notice (a neighbour of §14, which covers the rollback of the vault file together with its log). History inherits this: the newest events of an item
+  may be missing without a marker. `coffer history --help` says so.
+- **Suppressed refusals are counted, not listed.** A refusal a requester can
+  trigger at will (a request refused before any prompt) is rate-limited. The
+  entries that were not written are only counted, in the next entry as
+  "(+N similar suppressed)". History cannot list them per item.
+- **Plain releases are not recorded** (§36).
+- **The history read itself is not audited.** Reading history needs the
+  unlocked vault and no presence gesture and writes no entry.
+  The output holds item names, field names, requesters and times, never
+  values.
+
+## 38. No downgrade to an older coffer
+
+**Status: new in items v2** (release and upgrade note).
+
+- **The vault body.** The first save after upgrade writes the v2 body (a
+  structural counter checkpoint, as in Plan 1). An older coffer cannot read
+  it. The header format is unchanged.
+- **The audit log.** Once a v2 entry is written (entries now carry `v`,
+  `field` and `action`), an older coffer's reader rejects the unknown
+  fields: it treats the log as tampered and would **quarantine** it and
+  start a new one. Nothing is lost on disk, but the history is then split
+  and the older binary would show it as damage.
+- **What to do.** Keep a backup (and a copy of the audit log) taken before
+  upgrading. To go back, restore that backup with the older binary; changes
+  made after the upgrade are not in it. Do not run both versions against the
+  same data directory.
+- **Backups and transfers** made after the upgrade hold v2 bodies and
+  cannot be restored or enrolled by an older binary.
+
+## 39. Size limits
+
+**Status: new in items v2.**
+
+Field values are limited to 64 KiB, except `file` fields: 1 MiB each and
+16 MiB for all of a vault's files, because the whole vault is decrypted into
+memory. A field name is at most 64 bytes, an item has at most 128 fields,
+and an item lock blob at most 2 MiB. The limits are checked when writing
+and never when opening, so a vault written before them (a migrated v1 item
+with many fields) still opens. The control socket carries **one** large file
+per request: a request with two files near the limit is refused, and
+`coffer add` and `coffer edit` say so (add large files one per edit).
+
+## 40. Field names are in the audit log
+
+**Status: new in items v2.**
+
+Audit entries (v2) carry the name of the field that was revealed, copied or
+used, and the action. That is how history shows "who copied `cvv` when".
+The names are sanitized and capped like other audit text. **Values, TOTP
+codes and lock passwords are never written**, to the log, to errors or to
+command lines. The log is readable by anyone with access to the data
+directory (it is not encrypted), so a custom field name should not itself
+be a secret. Item names are in the log in the same way.

@@ -39,8 +39,9 @@ const (
 	// ExitNoPresence: the agent cannot ask for confirmation (no terminal).
 	ExitNoPresence = 5
 	// ExitLockedOut: the hardware (TPM, Windows Hello, presence PIN) is
-	// locked out after too many wrong attempts; the message says how long
-	// to wait when that is known.
+	// locked out after too many wrong attempts, or an item lock is in
+	// backoff or blocked; the message says how long to wait when that is
+	// known.
 	ExitLockedOut = 6
 	// ExitRunFailed, ExitRunCannotExec, ExitRunNotFound: `coffer run`'s own
 	// failures (the child's exit code is passed through, so 1-6 would be
@@ -55,10 +56,10 @@ const exitCodesHelp = `exit codes:
   0  ok
   1  error
   2  usage error
-  3  denied (a confirmation was refused)
+  3  denied (a confirmation was refused, or wrong item lock password)
   4  the vault is locked (run coffer unlock)
   5  no way to ask for confirmation (run coffer agent in a terminal)
-  6  locked out after too many wrong attempts (the message says how long)
+  6  locked out after too many wrong attempts, or item lock backoff or block (the message says how long)
   coffer run: the command's own exit code; coffer's failures are 125,
   126 (the command cannot be run) and 127 (command not found)
 `

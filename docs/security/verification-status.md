@@ -6,7 +6,7 @@ marked as such. It is updated when a pending run is done; the limits that
 apply even when everything passes are in
 [known limitations](known-limitations.md).
 
-Last updated: 2026-12-12 (final-review fixes after Plan 2 Task 12).
+Last updated: 2026-12-13 (vault items v2).
 
 ## What the columns mean
 
@@ -47,6 +47,7 @@ Last updated: 2026-12-12 (final-review fixes after Plan 2 Task 12).
 | Detached agent raising Windows Hello | — | — | — | **PENDING** (manual check) |
 | macOS backend (Secure Enclave, LocalAuthentication, Keychain, events) | **NOT COMPILED** (no macOS SDK here; pure-Go parts type-checked with stubs) | — | — | **PENDING** (`scripts/mac-test.sh` on a Mac, [macOS setup](../setup/macos.md)) |
 | Core (vault, audit, backup, transfer, agent, CLI), soft backends | PASS | PASS | — | e2e suite PASS on Windows and in WSL (testhooks build, soft and fake hardware) |
+| Vault items v2 (typed items, item locks, per-item history, TOTP; [limitations §33-§40](known-limitations.md)) | PASS (`go test ./...`, `go vet ./...`, linux and darwin cross-builds) | not re-run for this project | — | **NOT RUN**: the race detector (no cgo here), the symlink and FIFO side-log tests (`internal/audit` `sideopen_unix_test.go`; the host is Windows), and the macOS code (not compiled) |
 | Race detector | — | — | — | **NOT RUN** (no cgo toolchain; Plan 3 CI) |
 
 ## Pending runs, in order
