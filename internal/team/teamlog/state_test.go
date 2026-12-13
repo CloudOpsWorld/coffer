@@ -1,0 +1,758 @@
+package teamlog
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	mrand "math/rand/v2"
+	"reflect"
+	"testing"
+
+	"coffer/internal/team/identity"
+	"coffer/internal/team/wire"
+)
+
+// ---- fixtures ----
+
+var testTeam = [16]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+
+type key struct {
+	id  *identity.Identity
+	pub identity.Public
+}
+
+func (k key) kid() [32]byte { return wire.KeyID(k.pub.Sign) }
+
+var keyPool []key
+
+// keys returns n distinct identities, cached across tests (X-Wing key
+// generation is not free).
+func keys(t testing.TB, n int) []key {
+	t.Helper()
+	for len(keyPool) < n {
+		id, err := identity.New(testTeam)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyPool = append(keyPool, key{id: id, pub: id.Public()})
+	}
+	return keyPool[:n]
+}
+
+type edKey struct {
+	pub  ed25519.PublicKey
+	priv ed25519.PrivateKey
+}
+
+func newEd(t testing.TB) edKey {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return edKey{pub, priv}
+}
+
+// mkEntry signs body under kind's domain by each signer, in order.
+func mkEntry(kind Kind, body []byte, signers ...ed25519.PrivateKey) Entry {
+	e := Entry{Kind: kind, Body: body}
+	for _, s := range signers {
+		e.Sigs = append(e.Sigs, wire.Sign(s, kind.Domain(), body))
+	}
+	return e
+}
+
+// header returns the correct next header for st, proposed by p.
+func header(st *State, p key) Header {
+	return Header{TeamID: st.TeamID, Seq: st.Seq, Prev: st.LastHash, Proposer: p.kid()}
+}
+
+type world struct {
+	founders [2]key
+	log      edKey // log node
+	front    edKey
+	wits     []edKey
+	genesis  Genesis
+}
+
+func newWorld(t testing.TB, nWit int, quorum uint8) *world {
+	t.Helper()
+	ks := keys(t, 2)
+	w := &world{founders: [2]key{ks[0], ks[1]}, log: newEd(t), front: newEd(t)}
+	var wpubs []ed25519.PublicKey
+	for i := 0; i < nWit; i++ {
+		k := newEd(t)
+		w.wits = append(w.wits, k)
+		wpubs = append(wpubs, k.pub)
+	}
+	w.genesis = Genesis{
+		Header: Header{TeamID: testTeam, Proposer: ks[0].kid()},
+		Name:   "acme",
+		Founders: [2]Founder{
+			{Public: ks[0].pub, Name: "alice"},
+			{Public: ks[1].pub, Name: "bob"},
+		},
+		Nodes: []Node{
+			{Key: w.log.pub, Role: RoleLog, Addr: "log.example:7000"},
+			{Key: w.front.pub, Role: RoleFront, Addr: "front.example:7000"},
+		},
+		Witnesses: wpubs,
+		Quorum:    quorum,
+		KnockPort: 7000,
+		Created:   1765584000,
+	}
+	return w
+}
+
+func (w *world) genesisEntry() Entry {
+	return mkEntry(KindGenesis, w.genesis.Marshal(), w.founders[0].id.Sign, w.founders[1].id.Sign)
+}
+
+func (w *world) start(t testing.TB) *State {
+	t.Helper()
+	st, err := Apply(nil, w.genesisEntry())
+	if err != nil {
+		t.Fatalf("genesis: %v", err)
+	}
+	return st
+}
+
+func mustApply(t testing.TB, st *State, e Entry) *State {
+	t.Helper()
+	ns, err := Apply(st, e)
+	if err != nil {
+		t.Fatalf("apply %v: %v", e.Kind, err)
+	}
+	return ns
+}
+
+func wantRule(t testing.TB, err error) {
+	t.Helper()
+	if !errors.Is(err, ErrRule) {
+		t.Fatalf("want ErrRule, got %v", err)
+	}
+}
+
+func scopeCreate(st *State, name string, p key, signers ...key) Entry {
+	b := ScopeCreate{ScopeChange{Header: header(st, p), Scope: name}}
+	return mkEntry(KindScopeCreate, b.Marshal(), privs(signers)...)
+}
+
+func memberAdd(st *State, m key, name, scope string, p key, signers ...key) Entry {
+	b := MemberAdd{Header: header(st, p), Member: m.pub, Name: name, Scope: scope}
+	return mkEntry(KindMemberAdd, b.Marshal(), privs(signers)...)
+}
+
+func memberRemove(st *State, m key, scope string, p key, signers ...key) Entry {
+	b := MemberRemove{Header: header(st, p), Key: m.kid(), Scope: scope}
+	return mkEntry(KindMemberRemove, b.Marshal(), privs(signers)...)
+}
+
+func scopeAdminAdd(st *State, m key, scope string, p key, signers ...key) Entry {
+	b := ScopeAdminAdd{ScopeAdminChange{Header: header(st, p), Scope: scope, Key: m.kid()}}
+	return mkEntry(KindScopeAdminAdd, b.Marshal(), privs(signers)...)
+}
+
+func scopeAdminRemove(st *State, m key, scope string, p key, signers ...key) Entry {
+	b := ScopeAdminRemove{ScopeAdminChange{Header: header(st, p), Scope: scope, Key: m.kid()}}
+	return mkEntry(KindScopeAdminRemove, b.Marshal(), privs(signers)...)
+}
+
+func teamAdminAdd(st *State, m key, p key, signers ...key) Entry {
+	b := TeamAdminAdd{TeamAdminChange{Header: header(st, p), Key: m.kid()}}
+	return mkEntry(KindTeamAdminAdd, b.Marshal(), privs(signers)...)
+}
+
+func teamAdminRemove(st *State, m key, p key, signers ...key) Entry {
+	b := TeamAdminRemove{TeamAdminChange{Header: header(st, p), Key: m.kid()}}
+	return mkEntry(KindTeamAdminRemove, b.Marshal(), privs(signers)...)
+}
+
+func witnessSet(st *State, wits []ed25519.PublicKey, q uint8, p key, signers ...key) Entry {
+	b := WitnessSet{Header: header(st, p), Witnesses: wits, Quorum: q}
+	return mkEntry(KindWitnessSet, b.Marshal(), privs(signers)...)
+}
+
+func privs(ks []key) []ed25519.PrivateKey {
+	var out []ed25519.PrivateKey
+	for _, k := range ks {
+		out = append(out, k.id.Sign)
+	}
+	return out
+}
+
+// ---- genesis ----
+
+func TestGenesisNeedsTwoFounders(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	body := w.genesis.Marshal()
+	a, b := w.founders[0].id.Sign, w.founders[1].id.Sign
+
+	_, err := Apply(nil, mkEntry(KindGenesis, body, a))
+	wantRule(t, err)
+
+	st, err := Apply(nil, mkEntry(KindGenesis, body, a, b))
+	if err != nil {
+		t.Fatalf("two founders: %v", err)
+	}
+	if len(st.TeamAdmins) != 2 || len(st.Members) != 2 || st.Seq != 1 {
+		t.Fatalf("bad genesis state: %+v", st)
+	}
+
+	_, err = Apply(nil, mkEntry(KindGenesis, body, a, a))
+	wantRule(t, err)
+
+	// Both founders the same key.
+	g := w.genesis
+	g.Founders[1].Public = g.Founders[0].Public
+	_, err = Apply(nil, mkEntry(KindGenesis, g.Marshal(), a, a))
+	wantRule(t, err)
+
+	// A stranger's signature does not stand in for a founder.
+	x := keys(t, 3)[2]
+	_, err = Apply(nil, mkEntry(KindGenesis, body, a, x.id.Sign))
+	wantRule(t, err)
+}
+
+func TestGenesisNeedsWitness(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	a, b := w.founders[0].id.Sign, w.founders[1].id.Sign
+
+	g := w.genesis
+	g.Witnesses = nil
+	_, err := Apply(nil, mkEntry(KindGenesis, g.Marshal(), a, b))
+	wantRule(t, err)
+
+	g = w.genesis
+	g.Quorum = 0
+	_, err = Apply(nil, mkEntry(KindGenesis, g.Marshal(), a, b))
+	wantRule(t, err)
+
+	// Quorum larger than the witness set could never be met.
+	g = w.genesis
+	g.Quorum = 2
+	_, err = Apply(nil, mkEntry(KindGenesis, g.Marshal(), a, b))
+	wantRule(t, err)
+
+	// A duplicated witness key must not satisfy a quorum of 2.
+	g = w.genesis
+	g.Witnesses = []ed25519.PublicKey{w.wits[0].pub, w.wits[0].pub}
+	g.Quorum = 2
+	_, err = Apply(nil, mkEntry(KindGenesis, g.Marshal(), a, b))
+	wantRule(t, err)
+
+	// No log node.
+	g = w.genesis
+	g.Nodes = g.Nodes[1:]
+	_, err = Apply(nil, mkEntry(KindGenesis, g.Marshal(), a, b))
+	wantRule(t, err)
+}
+
+func TestSecondGenesisRefused(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	st := w.start(t)
+	g := w.genesis
+	g.Header = header(st, w.founders[0])
+	_, err := Apply(st, mkEntry(KindGenesis, g.Marshal(), w.founders[0].id.Sign, w.founders[1].id.Sign))
+	wantRule(t, err)
+	// A non-genesis first entry is refused too.
+	_, err = Apply(nil, scopeCreate(st, "eng", w.founders[0], w.founders[0], w.founders[1]))
+	wantRule(t, err)
+}
+
+func TestGenesisHeaderMustBeZero(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	a, b := w.founders[0].id.Sign, w.founders[1].id.Sign
+	g := w.genesis
+	g.Seq = 1
+	_, err := Apply(nil, mkEntry(KindGenesis, g.Marshal(), a, b))
+	wantRule(t, err)
+	g = w.genesis
+	g.Prev[0] = 1
+	_, err = Apply(nil, mkEntry(KindGenesis, g.Marshal(), a, b))
+	wantRule(t, err)
+}
+
+// ---- membership ----
+
+func TestMemberAddTwoAdmins(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	ks := keys(t, 6)
+	A, B := w.founders[0], w.founders[1]
+	s1, s2, m, x := ks[2], ks[3], ks[4], ks[5]
+	st := w.start(t)
+	st = mustApply(t, st, scopeCreate(st, "eng", A, A, B))
+	st = mustApply(t, st, memberAdd(st, s1, "s1", "eng", A, A, B))
+	st = mustApply(t, st, memberAdd(st, s2, "s2", "eng", A, A, B))
+	st = mustApply(t, st, scopeAdminAdd(st, s1, "eng", A, A, B))
+	st = mustApply(t, st, scopeAdminAdd(st, s2, "eng", A, A, B))
+	st = mustApply(t, st, memberAdd(st, x, "x", "eng", A, A, B)) // plain member
+
+	// One admin.
+	_, err := Apply(st, memberAdd(st, m, "m", "eng", s1, s1))
+	wantRule(t, err)
+	// One admin twice.
+	_, err = Apply(st, memberAdd(st, m, "m", "eng", s1, s1, s1))
+	wantRule(t, err)
+	// One scope admin plus a non-admin member.
+	_, err = Apply(st, memberAdd(st, m, "m", "eng", s1, s1, x))
+	wantRule(t, err)
+	// Two scope admins.
+	if _, err := Apply(st, memberAdd(st, m, "m", "eng", s1, s1, s2)); err != nil {
+		t.Fatalf("two scope admins: %v", err)
+	}
+	// One scope admin plus one team admin.
+	ns, err := Apply(st, memberAdd(st, m, "m", "eng", s1, s1, A))
+	if err != nil {
+		t.Fatalf("scope+team admin: %v", err)
+	}
+	if got := ns.Members[m.kid()].Scopes; !reflect.DeepEqual(got, []string{"eng"}) {
+		t.Fatalf("scopes = %v", got)
+	}
+	// Scope admins of another scope do not count.
+	st2 := mustApply(t, st, scopeCreate(st, "ops", A, A, B))
+	_, err = Apply(st2, memberAdd(st2, m, "m", "ops", s1, s1, s2))
+	wantRule(t, err)
+	// Unknown scope.
+	_, err = Apply(st, memberAdd(st, m, "m", "nope", A, A, B))
+	wantRule(t, err)
+}
+
+func TestMemberReAddDifferentKeyRefused(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	ks := keys(t, 4)
+	A, B, m, other := w.founders[0], w.founders[1], ks[2], ks[3]
+	st := w.start(t)
+	st = mustApply(t, st, scopeCreate(st, "eng", A, A, B))
+	st = mustApply(t, st, scopeCreate(st, "ops", A, A, B))
+	st = mustApply(t, st, memberAdd(st, m, "m", "eng", A, A, B))
+	// Same signing key, swapped encryption key: refused.
+	sub := key{id: m.id, pub: identity.Public{Sign: m.pub.Sign, Enc: other.pub.Enc}}
+	_, err := Apply(st, memberAdd(st, sub, "m", "ops", A, A, B))
+	wantRule(t, err)
+	// Already in the scope.
+	_, err = Apply(st, memberAdd(st, m, "m", "eng", A, A, B))
+	wantRule(t, err)
+	// Same public, second scope: fine.
+	st = mustApply(t, st, memberAdd(st, m, "m", "ops", A, A, B))
+	if got := st.Members[m.kid()].Scopes; !reflect.DeepEqual(got, []string{"eng", "ops"}) {
+		t.Fatalf("scopes = %v", got)
+	}
+	// Removal is per scope.
+	st = mustApply(t, st, memberRemove(st, m, "eng", A, A, B))
+	if got := st.Members[m.kid()].Scopes; !reflect.DeepEqual(got, []string{"ops"}) {
+		t.Fatalf("scopes = %v", got)
+	}
+	st = mustApply(t, st, memberRemove(st, m, "ops", A, A, B))
+	if _, ok := st.Members[m.kid()]; ok {
+		t.Fatal("member with no scopes and no role should be gone")
+	}
+}
+
+func TestRemoveAdminHolderRefused(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	ks := keys(t, 5)
+	A, B, s1, s2, c := w.founders[0], w.founders[1], ks[2], ks[3], ks[4]
+	st := w.start(t)
+	st = mustApply(t, st, scopeCreate(st, "eng", A, A, B))
+	for _, k := range []key{s1, s2, c} {
+		st = mustApply(t, st, memberAdd(st, k, "k", "eng", A, A, B))
+	}
+	st = mustApply(t, st, scopeAdminAdd(st, s1, "eng", A, A, B))
+	st = mustApply(t, st, scopeAdminAdd(st, s2, "eng", A, A, B))
+	st = mustApply(t, st, teamAdminAdd(st, c, A, A, B))
+
+	// Two scope admins cannot remove a team admin by removing the member.
+	_, err := Apply(st, memberRemove(st, c, "eng", s1, s1, s2))
+	wantRule(t, err)
+	// Nor a scope admin, even with team admins signing.
+	_, err = Apply(st, memberRemove(st, s1, "eng", A, A, B))
+	wantRule(t, err)
+	// After the role goes under its own rule, removal works.
+	st = mustApply(t, st, scopeAdminRemove(st, s1, "eng", A, A, B))
+	st = mustApply(t, st, memberRemove(st, s1, "eng", s2, s2, A))
+	if _, ok := st.Members[s1.kid()]; ok {
+		t.Fatal("s1 should be gone")
+	}
+	// Scope admin changes need 2 team admins: scope admins don't count.
+	_, err = Apply(st, scopeAdminRemove(st, s2, "eng", s2, s2, A))
+	wantRule(t, err)
+}
+
+func TestTeamAdminFloor(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	ks := keys(t, 3)
+	A, B, C := w.founders[0], w.founders[1], ks[2]
+	st := w.start(t)
+	_, err := Apply(st, teamAdminRemove(st, B, A, A, B))
+	wantRule(t, err)
+
+	// Adding a team admin needs 2 team admins and an existing member.
+	_, err = Apply(st, teamAdminAdd(st, C, A, A, B))
+	wantRule(t, err) // C is not a member
+	st = mustApply(t, st, scopeCreate(st, "eng", A, A, B))
+	st = mustApply(t, st, memberAdd(st, C, "c", "eng", A, A, B))
+	_, err = Apply(st, teamAdminAdd(st, C, A, A))
+	wantRule(t, err)
+	st = mustApply(t, st, teamAdminAdd(st, C, A, A, B))
+	// Three: one can go, then the floor holds again.
+	st = mustApply(t, st, teamAdminRemove(st, B, A, A, C))
+	if _, ok := st.Members[B.kid()]; ok {
+		t.Fatal("B had no scopes and no role; should be pruned")
+	}
+	_, err = Apply(st, teamAdminRemove(st, C, A, A, C))
+	wantRule(t, err)
+	// The removed admin's signature no longer counts.
+	_, err = Apply(st, scopeCreate(st, "ops", A, A, B))
+	wantRule(t, err)
+}
+
+func TestProposerMustSign(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	ks := keys(t, 3)
+	A, B, C := w.founders[0], w.founders[1], ks[2]
+	st := w.start(t)
+	// Proposer C is not a signer.
+	_, err := Apply(st, scopeCreate(st, "eng", C, A, B))
+	wantRule(t, err)
+	// Proposer B signs but the order doesn't matter.
+	mustApply(t, st, scopeCreate(st, "eng", B, A, B))
+}
+
+func TestSigDomainAndBodyChecked(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	A, B := w.founders[0], w.founders[1]
+	st := w.start(t)
+	e := scopeCreate(st, "eng", A, A, B)
+	// Re-sign B's signature under another kind's domain.
+	e.Sigs[1] = wire.Sign(B.id.Sign, KindScopeDelete.Domain(), e.Body)
+	_, err := Apply(st, e)
+	wantRule(t, err)
+	// A signature over another body.
+	e = scopeCreate(st, "eng", A, A, B)
+	e.Sigs[1] = wire.Sign(B.id.Sign, KindScopeCreate.Domain(), append([]byte{}, e.Body[:len(e.Body)-1]...))
+	_, err = Apply(st, e)
+	wantRule(t, err)
+	// A forged signature by an admin key.
+	e = scopeCreate(st, "eng", A, A, B)
+	e.Sigs[1].Sig = append([]byte{}, e.Sigs[1].Sig...)
+	e.Sigs[1].Sig[0] ^= 1
+	_, err = Apply(st, e)
+	wantRule(t, err)
+	// Kind changed after signing.
+	e = scopeCreate(st, "eng", A, A, B)
+	e.Kind = KindScopeDelete
+	_, err = Apply(st, e)
+	wantRule(t, err)
+	// Unknown kind.
+	e = scopeCreate(st, "eng", A, A, B)
+	e.Kind = 200
+	_, err = Apply(st, e)
+	wantRule(t, err)
+}
+
+// ---- header binding (R7) ----
+
+func TestOldEntryReplayRefused(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	ks := keys(t, 3)
+	A, B, C := w.founders[0], w.founders[1], ks[2]
+	st := w.start(t)
+	st = mustApply(t, st, scopeCreate(st, "eng", A, A, B))
+	st = mustApply(t, st, memberAdd(st, C, "c", "eng", A, A, B))
+	add := teamAdminAdd(st, C, A, A, B)
+	st = mustApply(t, st, add)
+	st = mustApply(t, st, teamAdminRemove(st, C, A, A, B))
+	// The server re-appends the old, validly signed add.
+	_, err := Apply(st, add)
+	wantRule(t, err)
+}
+
+func TestHeaderBinding(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	A, B := w.founders[0], w.founders[1]
+	st := w.start(t)
+	sign := func(h Header) Entry {
+		b := ScopeCreate{ScopeChange{Header: h, Scope: "eng"}}
+		return mkEntry(KindScopeCreate, b.Marshal(), A.id.Sign, B.id.Sign)
+	}
+	h := header(st, A)
+	h.Prev[5] ^= 1
+	_, err := Apply(st, sign(h))
+	wantRule(t, err)
+
+	h = header(st, A)
+	h.Seq++
+	_, err = Apply(st, sign(h))
+	wantRule(t, err)
+
+	h = header(st, A)
+	h.Seq = 0
+	_, err = Apply(st, sign(h))
+	wantRule(t, err)
+
+	h = header(st, A)
+	h.TeamID[0] ^= 1
+	_, err = Apply(st, sign(h))
+	wantRule(t, err)
+
+	ns := mustApply(t, st, sign(header(st, A)))
+	if ns.Seq != st.Seq+1 || ns.LastHash == st.LastHash {
+		t.Fatal("seq/hash not advanced")
+	}
+	if ns.LastHash != EntryHash(KindScopeCreate, sign(header(st, A)).Body) {
+		t.Fatal("LastHash is not the entry hash")
+	}
+}
+
+func TestApplyFailureLeavesStateUnchanged(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	A, B := w.founders[0], w.founders[1]
+	st := w.start(t)
+	st = mustApply(t, st, scopeCreate(st, "eng", A, A, B))
+	before := st.Clone()
+	_, err := Apply(st, teamAdminRemove(st, B, A, A, B))
+	wantRule(t, err)
+	if !reflect.DeepEqual(before, st) {
+		t.Fatal("failed Apply changed the input state")
+	}
+	ns := mustApply(t, st, scopeCreate(st, "ops", A, A, B))
+	if !reflect.DeepEqual(before, st) || len(ns.Scopes) != 2 {
+		t.Fatal("successful Apply changed the input state")
+	}
+}
+
+// ---- witnesses and nodes ----
+
+func TestQuorumLoweringRefused(t *testing.T) {
+	w := newWorld(t, 2, 1)
+	A, B := w.founders[0], w.founders[1]
+	st := w.start(t)
+	wits := []ed25519.PublicKey{w.wits[0].pub, w.wits[1].pub}
+	// Raising: allowed under 2 team admins.
+	_, err := Apply(st, witnessSet(st, wits, 2, A, A))
+	wantRule(t, err)
+	st = mustApply(t, st, witnessSet(st, wits, 2, A, A, B))
+	if st.Quorum != 2 {
+		t.Fatal("quorum not raised")
+	}
+	// Lowering: refused pending security-key checks.
+	_, err = Apply(st, witnessSet(st, wits, 1, A, A, B))
+	if !errors.Is(err, ErrNeedsKeyCheck) {
+		t.Fatalf("want ErrNeedsKeyCheck, got %v", err)
+	}
+	// Quorum above the set size, empty set, witness equal to a node key.
+	_, err = Apply(st, witnessSet(st, wits[:1], 2, A, A, B))
+	wantRule(t, err)
+	_, err = Apply(st, witnessSet(st, nil, 2, A, A, B))
+	wantRule(t, err)
+	_, err = Apply(st, witnessSet(st, []ed25519.PublicKey{wits[0], w.log.pub}, 2, A, A, B))
+	wantRule(t, err)
+}
+
+func TestNodeSetNeedsLogNode(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	A, B := w.founders[0], w.founders[1]
+	st := w.start(t)
+	other := newEd(t)
+	mk := func(nodes []Node) Entry {
+		b := NodeSet{Header: header(st, A), Nodes: nodes}
+		return mkEntry(KindNodeSet, b.Marshal(), A.id.Sign, B.id.Sign)
+	}
+	_, err := Apply(st, mk([]Node{{Key: other.pub, Role: RoleFront, Addr: "f:1"}}))
+	wantRule(t, err)
+	_, err = Apply(st, mk([]Node{{Key: other.pub, Role: 9, Addr: "f:1"}}))
+	wantRule(t, err)
+	_, err = Apply(st, mk([]Node{{Key: w.wits[0].pub, Role: RoleLog, Addr: "l:1"}}))
+	wantRule(t, err)
+	ns := mustApply(t, st, mk([]Node{{Key: other.pub, Role: RoleLog, Addr: "l:1"}}))
+	if len(ns.Nodes) != 1 || !ns.Nodes[0].Key.Equal(other.pub) {
+		t.Fatal("node set not replaced")
+	}
+}
+
+func TestScopeDeleteMustBeEmpty(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	ks := keys(t, 3)
+	A, B, m := w.founders[0], w.founders[1], ks[2]
+	st := w.start(t)
+	st = mustApply(t, st, scopeCreate(st, "eng", A, A, B))
+	_, err := Apply(st, scopeCreate(st, "eng", A, A, B))
+	wantRule(t, err)
+	st = mustApply(t, st, memberAdd(st, m, "m", "eng", A, A, B))
+	del := func(st *State) Entry {
+		b := ScopeDelete{ScopeChange{Header: header(st, A), Scope: "eng"}}
+		return mkEntry(KindScopeDelete, b.Marshal(), A.id.Sign, B.id.Sign)
+	}
+	_, err = Apply(st, del(st))
+	wantRule(t, err)
+	st = mustApply(t, st, memberRemove(st, m, "eng", A, A, B))
+	st = mustApply(t, st, del(st))
+	if len(st.Scopes) != 0 {
+		t.Fatal("scope not deleted")
+	}
+}
+
+// ---- replay ----
+
+func TestReplayMatchesApply(t *testing.T) {
+	w := newWorld(t, 3, 1)
+	ks := keys(t, 8)
+	r := mrand.New(mrand.NewPCG(1, 2))
+	scopes := []string{"eng", "ops", "sales"}
+
+	st := w.start(t)
+	entries := []Entry{w.genesisEntry()}
+	states := []*State{st.Clone()}
+
+	pick := func() key { return ks[r.IntN(len(ks))] }
+	// signers: two random admins eligible for scope s ("" = team admins).
+	admins := func(st *State, s string) []key {
+		var out []key
+		for _, k := range ks {
+			if st.TeamAdmins[k.kid()] || (s != "" && st.Scopes[s][k.kid()]) {
+				out = append(out, k)
+			}
+		}
+		r.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
+		return out
+	}
+	applied := 0
+	for i := 0; i < 400 && applied < 60; i++ {
+		s := scopes[r.IntN(len(scopes))]
+		var e Entry
+		var as []key
+		switch r.IntN(8) {
+		case 0:
+			as = admins(st, "")
+			e = scopeCreate(st, s, as[0], as[:2]...)
+		case 1, 2:
+			as = admins(st, s)
+			if len(as) < 2 {
+				continue
+			}
+			e = memberAdd(st, pick(), "n", s, as[0], as[:2]...)
+		case 3:
+			as = admins(st, s)
+			if len(as) < 2 {
+				continue
+			}
+			e = memberRemove(st, pick(), s, as[0], as[:2]...)
+		case 4:
+			as = admins(st, "")
+			e = scopeAdminAdd(st, pick(), s, as[0], as[:2]...)
+		case 5:
+			as = admins(st, "")
+			e = scopeAdminRemove(st, pick(), s, as[0], as[:2]...)
+		case 6:
+			as = admins(st, "")
+			e = teamAdminAdd(st, pick(), as[0], as[:2]...)
+		case 7:
+			as = admins(st, "")
+			e = teamAdminRemove(st, pick(), as[0], as[:2]...)
+		}
+		ns, err := Apply(st, e)
+		if err != nil {
+			continue
+		}
+		st = ns
+		entries = append(entries, e)
+		states = append(states, ns.Clone())
+		applied++
+	}
+	if applied < 20 {
+		t.Fatalf("only %d random entries applied", applied)
+	}
+	for i := range entries {
+		got, err := Replay(entries[:i+1])
+		if err != nil {
+			t.Fatalf("replay %d: %v", i, err)
+		}
+		if !reflect.DeepEqual(got, states[i]) {
+			t.Fatalf("replay of %d entries differs from step-by-step Apply", i+1)
+		}
+	}
+	if _, err := Replay(nil); err == nil {
+		t.Fatal("empty replay should fail")
+	}
+	// Round-trip every entry through the wire form, then replay.
+	var decoded []Entry
+	for _, e := range entries {
+		d, err := UnmarshalEntry(e.Marshal())
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded = append(decoded, d)
+	}
+	got, err := Replay(decoded)
+	if err != nil || !reflect.DeepEqual(got, st) {
+		t.Fatalf("decoded replay: %v", err)
+	}
+}
+
+// ---- tree heads ----
+
+func signHead(k ed25519.PrivateKey, h TreeHead) wire.Signed {
+	return wire.Sign(k, HeadDomain, h.Marshal())
+}
+
+func TestCheckHeadQuorum(t *testing.T) {
+	w := newWorld(t, 3, 2)
+	st := w.start(t)
+	h := TreeHead{TeamID: testTeam, Size: 1, Root: [32]byte{9}, Time: 1765584001}
+	srv := signHead(w.log.priv, h)
+	w0, w1 := signHead(w.wits[0].priv, h), signHead(w.wits[1].priv, h)
+
+	if err := st.CheckHead(CoSigned{Head: h, Server: srv, Witnesses: []wire.Signed{w0}}); err == nil {
+		t.Fatal("1 of quorum 2 accepted")
+	}
+	if err := st.CheckHead(CoSigned{Head: h, Server: srv, Witnesses: []wire.Signed{w0, w1}}); err != nil {
+		t.Fatalf("2 of 2: %v", err)
+	}
+	// Duplicates count once.
+	if err := st.CheckHead(CoSigned{Head: h, Server: srv, Witnesses: []wire.Signed{w0, w0}}); err == nil {
+		t.Fatal("duplicate witness counted twice")
+	}
+	// A non-witness signature does not count.
+	stranger := signHead(newEd(t).priv, h)
+	if err := st.CheckHead(CoSigned{Head: h, Server: srv, Witnesses: []wire.Signed{w0, stranger}}); err == nil {
+		t.Fatal("non-witness counted")
+	}
+	// The server signature must be by a log-role node.
+	if err := st.CheckHead(CoSigned{Head: h, Server: signHead(w.front.priv, h), Witnesses: []wire.Signed{w0, w1}}); err == nil {
+		t.Fatal("front node accepted as log server")
+	}
+	// A witness signature over a different head.
+	h2 := h
+	h2.Size = 2
+	if err := st.CheckHead(CoSigned{Head: h, Server: srv, Witnesses: []wire.Signed{w0, signHead(w.wits[1].priv, h2)}}); err == nil {
+		t.Fatal("witness sig over another head accepted")
+	}
+	// Wrong domain.
+	bad := wire.Sign(w.wits[1].priv, "teamlog/other", h.Marshal())
+	if err := st.CheckHead(CoSigned{Head: h, Server: srv, Witnesses: []wire.Signed{w0, bad}}); err == nil {
+		t.Fatal("wrong-domain witness sig accepted")
+	}
+}
+
+func TestCheckHeadTeamBound(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	st := w.start(t)
+	h := TreeHead{TeamID: testTeam, Size: 1, Root: [32]byte{9}, Time: 1}
+	h.TeamID[0] ^= 1
+	ch := CoSigned{Head: h, Server: signHead(w.log.priv, h), Witnesses: []wire.Signed{signHead(w.wits[0].priv, h)}}
+	if err := st.CheckHead(ch); err == nil {
+		t.Fatal("head of another team accepted")
+	}
+}
+
+func TestTreeHeadRoundTrip(t *testing.T) {
+	h := TreeHead{TeamID: testTeam, Size: 7, Root: [32]byte{1, 2}, Time: -5}
+	got, err := UnmarshalTreeHead(h.Marshal())
+	if err != nil || got != h {
+		t.Fatalf("round trip: %v %+v", err, got)
+	}
+	if _, err := UnmarshalTreeHead(append(h.Marshal(), 0)); err == nil {
+		t.Fatal("trailing byte accepted")
+	}
+}
