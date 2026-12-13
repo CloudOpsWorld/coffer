@@ -5,8 +5,13 @@
 // While the vault is unlocked, entries are MAC'd with HMAC-SHA-256 under the
 // vault's log key (Keyed=true). While it is locked there is no key, so
 // entries are chained with plain SHA-256 (Keyed=false); Seal later appends a
-// keyed entry whose MAC covers the unkeyed tail through Prev, authenticating
-// it retroactively. The newest keyed (seq, MAC) pair is stored in the vault
+// keyed entry whose MAC covers the unkeyed tail through Prev, so it can no
+// longer be edited or dropped unnoticed. That does not authenticate it:
+// anyone who can write the file could have appended an unkeyed entry before
+// the seal. Verify therefore rejects an unkeyed entry for an item (ItemID set)
+// unless it is a refusal (KindDenied), the only one the agent writes, and
+// history shows unkeyed entries as unverified, sealed or not (final review
+// FR-1). The newest keyed (seq, MAC) pair is stored in the vault
 // header (the "head"), so deleting or rewriting history up to the persisted
 // head, or rebuilding the chain without the key, is detected by Verify.
 //
@@ -689,6 +694,12 @@ func verifyEntries(r io.Reader, vaultID []byte, keys [][]byte, headSeq uint64, h
 		got, err := hex.DecodeString(e.MAC)
 		if err != nil || !hmac.Equal(got, want) {
 			return tampered(e.Seq, "MAC mismatch")
+		}
+		if !e.Keyed && e.ItemID != "" && e.Kind != KindDenied && !bookkeeping(e.Kind) {
+			// The agent writes an item's entry unkeyed only for a refusal
+			// (KindDenied); anything else unkeyed for an item was written
+			// by someone without the log key (final review FR-1).
+			return tampered(e.Seq, "unkeyed entry for an item that is not a refusal")
 		}
 		switch e.Kind {
 		case KindLogQuarantined:

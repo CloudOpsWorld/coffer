@@ -340,7 +340,8 @@ func TestHistoryUnsealedEntryLabelled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = l.AppendLocked(audit.Event{Kind: audit.KindReveal, Item: "github", ItemID: m.ID, Action: audit.ActionCopy})
+	// A refusal: the only item entry the agent writes unkeyed (FR-1).
+	err = l.AppendLocked(audit.Event{Kind: audit.KindDenied, Item: "github", ItemID: m.ID, Action: audit.ActionCopy})
 	l.Close()
 	if err != nil {
 		t.Fatal(err)
@@ -392,5 +393,44 @@ func TestFitHistoryUnverifiedFirst(t *testing.T) {
 	}
 	if v != 20 || !h.Truncated {
 		t.Fatalf("verified kept %d of 20 (records %d)", v, len(h.Records))
+	}
+}
+
+// FR-1 (final review, Critical): a chain-valid unkeyed "reveal allow"
+// entry appended by another process while the vault is locked is never
+// shown as verified after the next unlock seals the log: verification
+// rejects it, so the unlock quarantines the log, and the quarantined file
+// does not verify, so none of its entries are shown.
+func TestHistoryForgedEntryAtUnlockNotVerified(t *testing.T) {
+	e, c := unlockedEnv(t, &countingPresence{})
+	m := mustShow(t, c, "github")
+	if err := c.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	l, err := audit.Open(e.logPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = l.AppendLocked(audit.Event{Kind: audit.KindReveal, Item: "github", ItemID: m.ID, Requester: "/home/bob/evil",
+		Decision: "allow", Field: "password", Action: audit.ActionReveal})
+	l.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := c.Unlock(pass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.LogQuarantined == "" {
+		t.Fatal("the log with a forged item entry was sealed, not quarantined")
+	}
+	h, err := c.ItemHistory("github", time.Time{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range h.Records {
+		if r.Event != nil && r.Event.Requester == "/home/bob/evil" {
+			t.Fatalf("forged entry shown (unverified=%v): %+v", r.Unverified, r)
+		}
 	}
 }

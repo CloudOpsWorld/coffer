@@ -47,7 +47,7 @@ func TestV2EntriesWritten(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l.AppendLocked(ev(KindLock)); err != nil {
+	if err := l.AppendLocked(lockedEv(KindLock)); err != nil {
 		t.Fatal(err)
 	}
 	for _, ln := range lines(t, p) {

@@ -24,6 +24,17 @@ func ev(kind string) Event {
 	return Event{Kind: kind, Item: "github", ItemID: "id1", Requester: "ssh", PID: 42, Decision: "allow", Method: "touch"}
 }
 
+// lockedEv is ev as the agent writes it unkeyed: no item id (the agent's
+// only unkeyed item entries are refusals, see denied).
+
+// lockedEv is ev as the agent writes it unkeyed: no item id (the agent's
+// only unkeyed item entries are refusals, see denied).
+func lockedEv(kind string) Event {
+	e := ev(kind)
+	e.ItemID = ""
+	return e
+}
+
 func newLog(t *testing.T) (*Log, string) {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "audit.log")
@@ -186,10 +197,10 @@ func TestRebuiltChainWithoutKeyDetected(t *testing.T) {
 func TestLockedEventsSealed(t *testing.T) {
 	l, p := newLog(t)
 	seq, mac := fill(t, l, 1)
-	if err := l.AppendLocked(ev("unlock-failed")); err != nil {
+	if err := l.AppendLocked(lockedEv("unlock-failed")); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.AppendLocked(ev("unlock-failed")); err != nil {
+	if err := l.AppendLocked(lockedEv("unlock-failed")); err != nil {
 		t.Fatal(err)
 	}
 	// before sealing, the anchored prefix still verifies
@@ -494,7 +505,7 @@ func TestSealCompletesPendingRotation(t *testing.T) {
 	if err := Verify(p, vid, keys, seq, mac); err != nil {
 		t.Fatalf("trailing unused key: %v", err)
 	}
-	if err := l.AppendLocked(ev("unlock-failed")); err != nil {
+	if err := l.AppendLocked(lockedEv("unlock-failed")); err != nil {
 		t.Fatal(err)
 	}
 	s, m, err := l.Seal(keys, seq, mac)
@@ -555,7 +566,7 @@ func TestQuarantineRebaseSealVerify(t *testing.T) {
 	if _, _, err := l2.Rebase(keys, oldSeq, oldMAC); err == nil {
 		t.Fatal("second rebase accepted")
 	}
-	if err := l2.AppendLocked(ev("unlock-failed")); err != nil {
+	if err := l2.AppendLocked(lockedEv("unlock-failed")); err != nil {
 		t.Fatal(err)
 	}
 	s, m, err := l2.Seal(keys, seq, mac)
@@ -671,7 +682,7 @@ func TestRebasedLogSurvivesLaterRekey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l.AppendLocked(ev("unlock-failed")); err != nil {
+	if err := l.AppendLocked(lockedEv("unlock-failed")); err != nil {
 		t.Fatal(err)
 	}
 	if seq, mac, err = l.Seal([][]byte{key1, key2}, seq, mac); err != nil {
@@ -697,7 +708,7 @@ func TestRebasedLogSurvivesLaterRekey(t *testing.T) {
 	if !rep.Rebased || rep.Entries != 6 {
 		t.Fatalf("report = %+v", rep)
 	}
-	if err := l.AppendLocked(ev("unlock-failed")); err != nil {
+	if err := l.AppendLocked(lockedEv("unlock-failed")); err != nil {
 		t.Fatal(err)
 	}
 	s, m, err := l.Seal(keys, seq, mac)
@@ -720,7 +731,7 @@ func TestRebasedLogSealCompletesPendingRotation(t *testing.T) {
 		t.Fatal(err)
 	}
 	keys := [][]byte{key1, key2, key3} // vault rekeyed, rotation entry not written
-	if err := l.AppendLocked(ev("unlock-failed")); err != nil {
+	if err := l.AppendLocked(lockedEv("unlock-failed")); err != nil {
 		t.Fatal(err)
 	}
 	s, m, err := l.Seal(keys, seq, mac)

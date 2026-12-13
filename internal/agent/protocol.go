@@ -42,9 +42,10 @@
 //	                              deleted item's id; since: RFC 3339; limit: default
 //	                              100, at most 1000, for verified and for unverified
 //	                              events each; from the verified chain, with
-//	                              anchored side logs and gap markers; events no
-//	                              log key covers are flagged unverified, after a
-//	                              gap marker; no presence, not audited)
+//	                              anchored side logs and gap markers; events not
+//	                              written under the log key (unkeyed) are flagged
+//	                              unverified, sealed or not, after a gap marker;
+//	                              no presence, not audited)
 //	passwd          Secret=len16(current)|current|new (encodePair)
 //	rotate-recovery Secret=current passphrase
 //	                              Secret: the new recovery key (display form)

@@ -80,7 +80,7 @@ func TestFailedRollbackBreaksLog(t *testing.T) {
 	if _, _, err := l.Append(key1, ev(KindLock)); err == nil {
 		t.Fatal("Append on a broken log succeeded")
 	}
-	if err := l.AppendLocked(ev(KindLock)); err == nil {
+	if err := l.AppendLocked(lockedEv(KindLock)); err == nil {
 		t.Fatal("AppendLocked on a broken log succeeded")
 	}
 }

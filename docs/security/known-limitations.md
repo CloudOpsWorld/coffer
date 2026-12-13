@@ -567,9 +567,26 @@ same user.
 
 **Limit.** The vault keys are not available while the vault is locked.
 Events written then are chained by SHA-256 only, without a MAC: refusals,
-failed unlocks and shutdown. The next keyed entry seals them into the MAC
-chain. Until then, a same-user process can rewrite or remove these tail
-entries without detection. This includes the time across an agent restart.
+failed unlocks and shutdown. Refusals made before any prompt are written
+the same way while the vault is unlocked. The next keyed entry seals them
+into the MAC chain. Until then, a same-user process can rewrite or remove
+these tail entries without detection. This includes the time across an
+agent restart.
+
+A seal protects these entries from later edits and removal, but it does
+not authenticate them: a same-user process could also have **added** an
+unkeyed entry before the seal, and the seal would cover it like the
+agent's own. So:
+- Verification (`coffer audit verify`, the seal at unlock, history) rejects
+  an unkeyed entry for an item unless it is a refusal (`denied`), the only
+  item entry the agent writes unkeyed. A forged unkeyed reveal, copy or
+  change of an item therefore makes the log fail verification, and the
+  next unlock quarantines and rebases it, as any log that fails
+  verification.
+- An added unkeyed refusal, or an added unkeyed entry that names no item
+  (for example a `lock` or `unlock-failed`), still verifies.
+- `coffer history` never shows an unkeyed entry as verified, sealed or not
+  (§37).
 
 **Mitigation.**
 - The next unlock seals the tail.
@@ -585,7 +602,9 @@ entries without detection. This includes the time across an agent restart.
   items or keys (counted by an 8-byte hash, at most 256 per bucket, so
   memory stays bounded). Individual suppressed refusals are not on
   record; their totals are.
-- Entries anchored by a keyed MAC are protected.
+- Keyed entries are authenticated by the log key. Unkeyed entries that a
+  keyed entry follows are protected from edits and removal, not
+  authenticated (see above).
 - Since Plan 2, a re-lock caused by screen lock or sleep is a keyed entry
   (method `screen-lock` or `sleep`), written before the keys are dropped.
 
@@ -1495,13 +1514,17 @@ survives renames and works for a deleted item's ID). Its reach is limited:
   logs are collapsed into one marker with their count. There is no
   transitive anchoring: a side log that is only anchored by another side
   log is not shown.
-- **Unsealed entries are listed apart.** Entries after the last keyed entry
-  are not covered by the log key. They are entries written while the vault
-  was locked (§8) and refusals written before any prompt while it was
-  unlocked (for example the item-lock backoff and block refusals of §34),
-  until a keyed entry follows. They are never shown as verified.
-  They follow a gap marker, are labelled unverified, and have their own
-  bounded share of the output, so they cannot push verified events out.
+- **Unkeyed entries are listed apart.** Only entries written under the log
+  key are shown as verified. Unkeyed entries of an item are refusals
+  written while the vault was locked (§8) or before any prompt while it was
+  unlocked (for example the item-lock backoff and block refusals of §34);
+  verification rejects any other unkeyed item entry (§8). They are never
+  shown as verified, even after a later keyed entry seals them: the seal
+  stops later edits, it does not say who wrote them. They follow a gap
+  marker, are labelled unverified (those a keyed entry follows are also
+  marked sealed, in a group of their own), and have their own bounded share
+  of the output, so they cannot push verified events out. The marker counts
+  all of them, also those beyond the share.
 - **Side-log reads are capped.** At most 256 MiB of one side log is read; a
   larger one is reported as a gap.
 - **Truncation of the newest entries.** Keyed entries after the vault's

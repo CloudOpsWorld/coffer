@@ -22,12 +22,19 @@ import (
 // name and SHA-256 (the keyed log-rebased entry, or the keyed restore or
 // enroll entry that starts the log). The SHA-256 covers the file's tail,
 // which no head covers. The quarantined file named by log-rebased is in
-// addition verified against the old head that entry records. Entries after
-// a log's last keyed entry are covered by no key (anyone can append an
-// unkeyed entry): they are shown apart, behind a gap marker, and flagged
-// Unverified. Where a log starts somewhere other than the vault's
-// creation, a gap marker says why history is missing, so a gap is never
-// silent.
+// addition verified against the old head that entry records.
+//
+// Only an entry written under the log key (Keyed) is shown as verified.
+// Unkeyed entries are SHA-256 chained only: anyone who can write the file
+// can append one, and a later keyed entry (a seal at the next unlock)
+// only protects it from later edits, it says nothing about who wrote it
+// (final review FR-1). The agent's own unkeyed item entries are refusals
+// (KindDenied); verification treats any other unkeyed item entry as
+// tampering. Unkeyed item entries are shown apart, behind gap markers,
+// flagged Unverified: those before the log's last keyed entry also
+// Sealed, those after it not. Where a log starts somewhere other than the
+// vault's creation, a gap marker says why history is missing, so a gap is
+// never silent.
 
 // Record is one line of an item's history: an event, or a gap marker
 // saying why history is missing at that point.
@@ -36,9 +43,14 @@ type Record struct {
 	Gap    string    `json:"gap,omitempty"` // set: a gap marker (why history is missing here); Event nil
 	Time   time.Time `json:"time"`
 	Event  *Event    `json:"event,omitempty"`
-	// Unverified: the event follows the log's last keyed entry, so no log
-	// key covers it (shown after a gap marker saying so).
+	// Unverified: the event was not written under the log key (an unkeyed
+	// entry), so who wrote it cannot be verified; shown after a gap marker
+	// saying so.
 	Unverified bool `json:"unverified,omitempty"`
+	// Sealed: an Unverified event that a later keyed entry covers through
+	// the Prev chain, so it cannot be edited or dropped without
+	// verification noticing; it is still not authenticated.
+	Sealed bool `json:"sealed,omitempty"`
 }
 
 // History is the verified history of one item.
@@ -133,17 +145,50 @@ type anchor struct {
 	headErr   bool // the old head could not be read
 }
 
+// ring keeps the newest MaxHistoryLimit events pushed to it, oldest
+// first, and counts every event pushed (total), so a marker can say how
+// many there were however many are kept. A push never shifts the kept
+// events.
+type ring struct {
+	buf   []Event
+	start int // index of the oldest kept event once buf is full
+	total int
+}
+
+func (r *ring) push(e Event) {
+	r.total++
+	if len(r.buf) < MaxHistoryLimit {
+		r.buf = append(r.buf, e)
+		return
+	}
+	r.buf[r.start] = e
+	r.start = (r.start + 1) % len(r.buf)
+}
+
+// events returns the kept events, oldest first.
+func (r *ring) events() []Event {
+	return append(slices.Clone(r.buf[r.start:]), r.buf[:r.start]...)
+}
+
+func (r *ring) dropped() bool { return r.total > len(r.buf) }
+
 // logView is what a verified pass over one log keeps. Of the item's
-// events at or after since, it keeps the newest MaxHistoryLimit up to the
-// last keyed entry (events) and the newest MaxHistoryLimit after it
-// (unsealed), so memory stays bounded however large the log.
+// events at or after since, it keeps the newest MaxHistoryLimit keyed
+// ones (verified), unkeyed ones up to the last keyed entry (sealed) and
+// unkeyed ones after it (unsealed), each counted in full, so memory stays
+// bounded however large the log.
 type logView struct {
 	first, second *Event
-	events        []Event // the item's, up to the last keyed entry
-	unsealed      []Event // the item's, after the last keyed entry
-	lastKeyed     uint64  // seq of the last keyed entry (0: none)
+	verified      ring   // the item's keyed events
+	sealed        ring   // the item's unkeyed events, up to the last keyed entry
+	unsealed      ring   // the item's unkeyed events, after the last keyed entry
+	lastKeyed     uint64 // seq of the last keyed entry (0: none)
 	anchors       []anchor
-	dropped       bool // events (verified or not) were dropped by the bound
+}
+
+// dropped reports events (verified or not) dropped by the bound.
+func (v *logView) dropped() bool {
+	return v.verified.dropped() || v.sealed.dropped() || v.unsealed.dropped()
 }
 
 // startsLog reports whether e is the entry that starts the log: entry 1,
@@ -165,20 +210,10 @@ func bookkeeping(kind string) bool {
 	return kind == KindLogQuarantined || kind == KindLogRebased || kind == KindLogRecovered
 }
 
-// keepNewest trims evs to its newest MaxHistoryLimit entries.
-func keepNewest(evs []Event) ([]Event, bool) {
-	if n := len(evs) - MaxHistoryLimit; n > 0 {
-		return slices.Delete(evs, 0, n), true
-	}
-	return evs, false
-}
-
 // scanLog verifies the log read from r and returns what history needs of
 // it. Nothing is returned unless the whole log verifies.
 func scanLog(r io.Reader, vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte, itemID string, since time.Time, o verifyOpts) (logView, error) {
 	var v logView
-	var pending []Event // the item's events since the last keyed entry
-	pendingDropped := false
 	o.visit = func(e *Event) {
 		switch e.Seq {
 		case 1:
@@ -189,19 +224,25 @@ func scanLog(r io.Reader, vaultID []byte, keys [][]byte, headSeq uint64, headMAC
 			v.second = &c
 		}
 		if e.ItemID == itemID && !bookkeeping(e.Kind) && !e.Time.Before(since) {
-			var d bool
-			pending, d = keepNewest(append(pending, *e))
-			pendingDropped = pendingDropped || d
+			if e.Keyed {
+				v.verified.push(*e)
+			} else {
+				v.unsealed.push(*e)
+			}
 		}
 		if !e.Keyed {
 			return // an anchor only from an entry the log key authenticates
 		}
-		// A keyed entry seals everything before it (Prev chain).
+		// A keyed entry seals everything before it against later edits
+		// (Prev chain); it does not authenticate the unkeyed ones.
 		v.lastKeyed = e.Seq
-		var d bool
-		v.events, d = keepNewest(append(v.events, pending...))
-		v.dropped = v.dropped || d || pendingDropped
-		pending, pendingDropped = pending[:0], false
+		if v.unsealed.total > 0 {
+			for _, u := range v.unsealed.events() {
+				v.sealed.push(u)
+			}
+			v.sealed.total += v.unsealed.total - len(v.unsealed.buf) // counted, not kept
+			v.unsealed = ring{}
+		}
 		switch e.Kind {
 		case KindLogRebased:
 			// Its name and SHA-256 equal the log-quarantined entry's (checked
@@ -223,8 +264,6 @@ func scanLog(r io.Reader, vaultID []byte, keys [][]byte, headSeq uint64, headMAC
 	if _, err := verifyEntries(r, vaultID, keys, headSeq, headMAC, o); err != nil {
 		return logView{}, err
 	}
-	v.unsealed = slices.Clone(pending)
-	v.dropped = v.dropped || pendingDropped
 	return v, nil
 }
 
@@ -253,28 +292,47 @@ func startGap(first, second *Event) string {
 	return "history before " + at + " is not in this log"
 }
 
-// records renders a verified log: its start gap, the item's events, and
-// those no key covers after a gap marker, flagged Unverified.
+// sealedGap and unsealedGap are the markers before the unkeyed events of
+// a log; n counts all of them, kept or not.
+func sealedGap(n int, lastKeyed uint64) string {
+	if n == 1 {
+		return fmt.Sprintf("1 of this item's entries up to seq %d was written without the log key (a refusal, or while "+
+			"the vault was locked): sealed against later edits, but who wrote it cannot be verified", lastKeyed)
+	}
+	return fmt.Sprintf("%d of this item's entries up to seq %d were written without the log key (refusals, or while "+
+		"the vault was locked): sealed against later edits, but who wrote them cannot be verified", n, lastKeyed)
+}
+
+func unsealedGap(n int, lastKeyed uint64) string {
+	if n == 1 {
+		return fmt.Sprintf("1 of this item's entries after seq %d is not sealed by the log key and cannot be verified", lastKeyed)
+	}
+	return fmt.Sprintf("%d of this item's entries after seq %d are not sealed by the log key and cannot be verified", n, lastKeyed)
+}
+
+// records renders a verified log: its start gap, the item's keyed events,
+// then its unkeyed ones, sealed and unsealed, each group after a gap
+// marker and flagged Unverified.
 func (v *logView) records(source string) []Record {
 	var out []Record
 	if g := startGap(v.first, v.second); g != "" {
 		out = append(out, Record{Source: source, Gap: g, Time: v.first.Time})
 	}
-	for i := range v.events {
-		e := &v.events[i]
-		out = append(out, Record{Source: source, Time: e.Time, Event: e})
+	for _, e := range v.verified.events() {
+		out = append(out, Record{Source: source, Time: e.Time, Event: &e})
 	}
-	if n := len(v.unsealed); n > 0 {
-		g := fmt.Sprintf("%d of this item's entries after seq %d are not sealed by the log key and cannot be verified", n, v.lastKeyed)
-		if n == 1 {
-			g = fmt.Sprintf("1 of this item's entries after seq %d is not sealed by the log key and cannot be verified", v.lastKeyed)
+	group := func(r *ring, gap string, sealed bool) {
+		evs := r.events()
+		if len(evs) == 0 {
+			return
 		}
-		out = append(out, Record{Source: source, Gap: g, Time: v.unsealed[0].Time})
-		for i := range v.unsealed {
-			e := &v.unsealed[i]
-			out = append(out, Record{Source: source, Time: e.Time, Event: e, Unverified: true})
+		out = append(out, Record{Source: source, Gap: gap, Time: evs[0].Time})
+		for _, e := range evs {
+			out = append(out, Record{Source: source, Time: e.Time, Event: &e, Unverified: true, Sealed: sealed})
 		}
 	}
+	group(&v.sealed, sealedGap(v.sealed.total, v.lastKeyed), true)
+	group(&v.unsealed, unsealedGap(v.unsealed.total, v.lastKeyed), false)
 	return out
 }
 
@@ -430,7 +488,7 @@ func anchoredSide(p string, a anchor, vaultID []byte, keys [][]byte, itemID stri
 	case verr != nil:
 		return notVerifying(name, verr), sideRecords
 	}
-	g := sideGroup{recs: v.records(name), dropped: v.dropped}
+	g := sideGroup{recs: v.records(name), dropped: v.dropped()}
 	if v.first != nil {
 		g.at = v.first.Time
 	}
@@ -474,7 +532,7 @@ func ItemHistory(path string, vaultID []byte, keys [][]byte, headSeq uint64, hea
 	var groups []sideGroup
 	var unanchored []string
 	present := map[string]bool{}
-	dropped := cur.dropped
+	dropped := cur.dropped()
 	for _, p := range sides {
 		name := filepath.Base(p)
 		present[name] = true

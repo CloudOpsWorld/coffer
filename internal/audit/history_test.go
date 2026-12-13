@@ -463,25 +463,26 @@ func TestHistoryMidLogAnchorIgnored(t *testing.T) {
 
 // Entries after the last keyed entry are covered by no key: they come
 // after a gap marker, flagged Unverified, in the current log and in side
-// logs.
+// logs. A later seal protects them from edits but does not make them
+// verified (FR-1): they move behind the sealed marker, still Unverified.
 func TestHistoryUnsealedTailFlagged(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "audit.log")
 	appendAll(t, p, key1, created, use(itemA, "web", ActionReveal))
-	appendAll(t, p, nil, use(itemA, "web", ActionCopy))
+	appendAll(t, p, nil, denied(itemA, ActionCopy))
 	name, sha := movedAside(t, p, "previous", "20260101T000000.000000000Z")
 	ev := created
 	ev.Key = MovedAsideText(name, sha)
 	hs, hm := appendAll(t, p, key1, ev, use(itemA, "web", ActionExport))
-	appendAll(t, p, nil, use(itemA, "web", ActionTOTP), use(itemB, "o", ActionTOTP), use(itemA, "web", ActionReveal))
+	appendAll(t, p, nil, denied(itemA, ActionTOTP), denied(itemB, ActionTOTP), denied(itemA, ActionReveal))
 	h := history(t, p, [][]byte{key1}, hs, hm, itemA)
 	wantShape(t, h,
 		name+"|reveal/reveal/web",
 		name+"|1 of this item's entries after seq 2 is not sealed by the log key and cannot be verified",
-		name+"|reveal/copy/web",
+		name+"|denied/copy/web",
 		"audit.log|reveal/export/web",
 		"audit.log|2 of this item's entries after seq 2 are not sealed by the log key and cannot be verified",
-		"audit.log|reveal/totp/web",
-		"audit.log|reveal/reveal/web")
+		"audit.log|denied/totp/web",
+		"audit.log|denied/reveal/web")
 	for i, r := range h.Records {
 		want := i == 2 || i == 5 || i == 6
 		if r.Unverified != want {
@@ -492,12 +493,21 @@ func TestHistoryUnsealedTailFlagged(t *testing.T) {
 	if err != nil || bytes.Count(raw, []byte(`"unverified":true`)) != 3 {
 		t.Fatalf("encoding: %s %v", raw, err)
 	}
-	// Sealed by a keyed entry, they are verified.
+	// Sealed by a keyed entry, they are still not verified (FR-1).
 	hs, hm = appendAll(t, p, key1, Event{Kind: KindSeal})
 	h = history(t, p, [][]byte{key1}, hs, hm, itemA)
-	for _, r := range h.Records[3:] {
-		if r.Unverified || r.Event == nil {
-			t.Fatalf("after the seal: %v", shape(h))
+	wantShape(t, h,
+		name+"|reveal/reveal/web",
+		name+"|1 of this item's entries after seq 2 is not sealed by the log key and cannot be verified",
+		name+"|denied/copy/web",
+		"audit.log|reveal/export/web",
+		"audit.log|2 of this item's entries up to seq 6 were written without the log key (refusals, or while the "+
+			"vault was locked): sealed against later edits, but who wrote them cannot be verified",
+		"audit.log|denied/totp/web",
+		"audit.log|denied/reveal/web")
+	for _, r := range h.Records[5:] {
+		if !r.Unverified || !r.Sealed || r.Event == nil {
+			t.Fatalf("after the seal: %+v", r)
 		}
 	}
 }
@@ -748,7 +758,8 @@ func TestHistorySideLogTooLarge(t *testing.T) {
 		"audit.log|"+restoreGap)
 
 	foreign := p + ".tampered-x"
-	appendAll(t, foreign, keyX, created, use(itemA, "web", ActionReveal))
+	// Larger than sp whatever the timestamps' lengths (they vary).
+	appendAll(t, foreign, keyX, created, use(itemA, "web", ActionReveal), use(itemA, "web", ActionReveal))
 	setMaxSide(t, fi.Size()-1)
 	h := history(t, p, [][]byte{key1}, hs, hm, itemA)
 	if h.Records[0].Source != filepath.Base(foreign) || h.Records[0].Gap != gapUnanchored {
@@ -800,7 +811,7 @@ func TestHistoryUnverifiedDoNotPushOut(t *testing.T) {
 	hs, hm := appendAll(t, p, key1, append([]Event{created}, evs...)...)
 	var forged []Event
 	for i := 0; i < 10; i++ {
-		forged = append(forged, use(itemA, "web", ActionCopy))
+		forged = append(forged, denied(itemA, ActionCopy))
 	}
 	appendAll(t, p, nil, forged...)
 	h, err := ItemHistory(p, vid, [][]byte{key1}, hs, hm, itemA, time.Time{}, 3)
@@ -850,4 +861,37 @@ func TestHistoryManyUnanchoredCollapsed(t *testing.T) {
 	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA),
 		"audit.log|200 side logs are not anchored by the current log; their tails cannot be verified and their entries are not shown (the first: audit.log.tampered-000)",
 		"audit.log|reveal/copy/web")
+}
+
+// FR-7: a marker counts every unverified entry of the item, not only the
+// MaxHistoryLimit kept.
+func TestHistoryUnverifiedCountExact(t *testing.T) {
+	saved := syncFile
+	syncFile = func(*os.File) error { return nil }
+	t.Cleanup(func() { syncFile = saved })
+	p := filepath.Join(t.TempDir(), "audit.log")
+	hs, hm := appendAll(t, p, key1, created)
+	var evs []Event
+	for i := 0; i < MaxHistoryLimit+100; i++ {
+		evs = append(evs, denied(itemA, ActionReveal))
+	}
+	appendAll(t, p, nil, evs...)
+	h, err := ItemHistory(p, vid, [][]byte{key1}, hs, hm, itemA, time.Time{}, MaxHistoryLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "1100 of this item's entries after seq 1 are not sealed by the log key and cannot be verified"; h.Records[0].Gap != want ||
+		len(h.Records) != MaxHistoryLimit+1 || !h.Truncated {
+		t.Fatalf("marker %q, %d records, truncated %v", h.Records[0].Gap, len(h.Records), h.Truncated)
+	}
+	hs, hm = appendAll(t, p, key1, Event{Kind: KindSeal})
+	h, err = ItemHistory(p, vid, [][]byte{key1}, hs, hm, itemA, time.Time{}, MaxHistoryLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "1100 of this item's entries up to seq 1102 were written without the log key (refusals, or while the vault " +
+		"was locked): sealed against later edits, but who wrote them cannot be verified"; h.Records[0].Gap != want ||
+		len(h.Records) != MaxHistoryLimit+1 || h.Records[1].Event.Seq != 102 || h.Records[MaxHistoryLimit].Event.Seq != 1101 {
+		t.Fatalf("sealed marker %q, %d records", h.Records[0].Gap, len(h.Records))
+	}
 }
