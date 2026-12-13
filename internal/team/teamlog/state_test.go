@@ -808,3 +808,18 @@ func TestUnknownKindError(t *testing.T) {
 		t.Fatalf("UnmarshalEntry: want ErrRule and ErrKind, got %v", err)
 	}
 }
+
+// TestKnownKindWithoutRuleRefused: a kind added to kindNames without a case
+// in apply must be refused (fail closed), never accepted.
+func TestKnownKindWithoutRuleRefused(t *testing.T) {
+	const k Kind = 250
+	kindNames[k] = "test-kind-without-rule"
+	defer delete(kindNames, k)
+	w := newWorld(t, 1, 1)
+	A, B := w.founders[0], w.founders[1]
+	st := w.start(t)
+	e := mkEntry(k, ScopeChange{Header: header(st, A), Scope: "eng"}.Marshal(), A.id.Sign, B.id.Sign)
+	if _, err := Apply(st, e); !errors.Is(err, ErrRule) || !errors.Is(err, ErrKind) {
+		t.Fatalf("known kind without a rule: want ErrRule and ErrKind, got %v", err)
+	}
+}

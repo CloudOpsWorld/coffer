@@ -148,6 +148,11 @@ func (st *State) apply(e Entry) error {
 		err = st.nodeSet(e)
 	case e.Kind == KindWitnessSet:
 		err = st.witnessSet(e)
+	default:
+		// Unreachable today (every known kind has a case), but it stays so
+		// that a kind added to kindNames without a rule is refused, never
+		// accepted without a check.
+		err = unknownKind(e.Kind)
 	}
 	if err != nil {
 		return err
