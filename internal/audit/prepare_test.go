@@ -189,3 +189,45 @@ func TestKeysWipedMidRead(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Then chains a keyed run after an unkeyed one (one Commit), and
+// PrepareRotateKey seals the rotation entry before any I/O; both verify.
+func TestPendingThenAndRotate(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "audit.log")
+	vid := []byte("vault")
+	k1, k2 := bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32)
+	l, err := Open(p, vid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if _, _, err := l.Append(k1, Event{Kind: KindUnlock}); err != nil {
+		t.Fatal(err)
+	}
+	u, err := l.Prepare(nil, Event{Kind: KindDenied, Decision: decisionTest})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := u.Then(bytes.Clone(k1), Event{Kind: KindLock, Method: "user"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq, mac, err := l.Commit(run)
+	if err != nil || seq != 3 {
+		t.Fatalf("Commit = %d, %v", seq, err)
+	}
+	if err := Verify(p, vid, [][]byte{k1}, seq, mac); err != nil {
+		t.Fatal(err)
+	}
+	rot, err := l.PrepareRotateKey(bytes.Clone(k1), bytes.Clone(k2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seq, mac, err = l.Commit(rot); err != nil {
+		t.Fatal(err)
+	}
+	if err := Verify(p, vid, [][]byte{k1, k2}, seq, mac); err != nil {
+		t.Fatal(err)
+	}
+}

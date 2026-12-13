@@ -730,6 +730,32 @@ func (l *Log) Commit(p *Pending) (uint64, []byte, error) {
 	return l.commitLocked(p)
 }
 
+// Then returns p followed by es under key (nil: unkeyed), as one run for
+// a single Commit; p itself is unchanged. No I/O, and key is not kept.
+func (p *Pending) Then(key []byte, es ...Event) (*Pending, error) {
+	l := p.l
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if key != nil && len(key) == 0 {
+		return nil, errors.New("audit: empty key")
+	}
+	if l.tailOnly && key != nil {
+		return nil, errors.New("audit: a log opened at its tail only takes unkeyed entries")
+	}
+	return l.prepareAfter(p, rawMAC(key), es...)
+}
+
+// PrepareRotateKey prepares RotateKey's hand-off entry (see Prepare): MAC'd
+// under oldKey, committing to newKey; neither key is kept.
+func (l *Log) PrepareRotateKey(oldKey, newKey []byte) (*Pending, error) {
+	if len(oldKey) == 0 || len(newKey) == 0 {
+		return nil, errors.New("audit: empty key")
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.prepareLocked(rawMAC(oldKey), []Event{{Kind: KindLogKeyRotated, Item: commit(newKey, l.vaultID)}})
+}
+
 // prepareLocked is Prepare under mf. Caller holds l.mu.
 func (l *Log) prepareLocked(mf macFunc, es []Event) (*Pending, error) {
 	if l.f == nil {
