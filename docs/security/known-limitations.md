@@ -1572,11 +1572,15 @@ survives renames and works for a deleted item's ID). Its reach is limited:
   log (to check and seal it), also outside the agent's lock and before the
   vault is usable; a lock request stops it and refuses the unlock, and the
   opened vault is closed before anything else is written. Once the old log
-  has been moved aside (quarantine), the unlock finishes starting the new
-  one even if a lock arrives, so the moved log keeps its anchor; that new
-  log is read only up to 64 KiB (it holds a few entries), and a larger file
-  found there makes the unlock fail. A quarantine done by an unlock that a
-  lock then refused is noted in agent.log and reported by the next unlock.
+  has been moved aside (quarantine), a lock request alone does not stop the
+  unlock from starting the new log; that new log is read only up to 64 KiB
+  (it holds a few entries), and a larger file found there makes the unlock
+  fail. But a lock wipes the vault being unlocked at once (§41): then the
+  new log cannot be anchored, the unlock is refused, and the next unlock
+  moves that new log aside as well. Every move is noted in agent.log at
+  once and reported by the next successful unlock (the newest as its own,
+  the others as earlier), also when the move itself or the unlock entry
+  after it failed.
   A `coffer lock`, a screen lock or sleep, the loss of the lock-event
   watcher and a shutdown count the lock before they wait for the agent's
   lock (idle locking needs no count: it only fires while the vault is
@@ -1653,3 +1657,60 @@ codes and lock passwords are never written**, to the log, to errors or to
 command lines. The log is readable by anyone with access to the data
 directory (it is not encrypted), so a custom field name should not itself
 be a secret. Item names are in the log in the same way.
+
+## 41. What a lock wipes, and when
+
+**Status: new (residual r4).**
+
+**Guarantee.** A lock (`coffer lock`, screen lock, sleep, idle, the loss of
+the lock-event watcher, `coffer shutdown` or a stop of the service) wipes,
+before any vault or audit-log file I/O of its own and without waiting for
+any I/O in progress:
+- the vault's keys (VDK, key-encryption key, item keys, the log keys and
+  previous log keys) and its decrypted items and fields, of the unlocked
+  vault and of a vault an unlock is opening;
+- the copies of the log keys held by a whole-log read (history, `audit
+  verify`) or an unlock's log check, which then stop;
+- a revealed value or field an operation holds while it writes its audit
+  entry (that operation then answers "locked").
+
+The agent does this through a registry whose lock is never held across
+I/O, a key derivation or a prompt; the vault's secrets have their own lock
+with the same rule. An operation that is stuck in a file write (a slow or
+hung filesystem, a FUSE mount, a network share) therefore does not delay
+the wipe, and its own write then fails ("locked"). The vault is reported
+locked from then on.
+
+**What is best-effort, with a deadline.** The writes after the wipe:
+- The lock entry is MAC'd with the log key before the wipe and written
+  after it. The lock waits for that write at most 2 s, then answers anyway.
+  If the write has not finished, agent.log says so; the entry is recorded
+  if the write completes later, else lost (and noted in agent.log). Until
+  that write returns, events are queued in memory and unlock is refused as
+  "busy: the audit log is not responding".
+- If the agent is busy (an operation holds its lock, for example in a hung
+  write) the lock cannot use the log key without waiting, so it wipes at
+  once and records the lock later, unkeyed (§8), once the agent is free.
+- Shutdown wipes first, then waits at most 3 s for each of: open
+  connections, the agent's lock, an audit write or log open in progress,
+  and closing the log. It exits after that whatever their state; the
+  shutdown entry may then be missing (agent.log says so).
+- A lock does not write the vault file. The lock entry is anchored in the
+  vault's head at the next unlock, so until then it is like the newest
+  entries of §37 ("Truncation"): it can be cut off without a marker.
+
+**Limits.**
+- A secret an operation is copying in memory (between reading it from the
+  vault and handing it to the audit write, or after the audit write while
+  the answer is encoded) is wiped by that operation when it ends, not by
+  the lock; this is a CPU-only window, never an I/O wait.
+- The answer already sent (a value or a copied field) is outside the
+  agent.
+- Go may keep copies the agent cannot reach (§6).
+
+**Accepted (ruling r3): unlock reads the vault file whole, blocking.**
+`vault.Open` reads the vault file in one blocking read. A same-user
+process that can stall that read (a FIFO is refused, but a hung mount is
+not) can keep an unlock from finishing: a denial of service of the unlock
+only. It runs before anything is decrypted, outside the agent's lock, and
+it does not delay a lock or a shutdown.
