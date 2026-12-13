@@ -97,7 +97,34 @@ const (
 	KindLogRecovered   = "log-recovered"   // torn tail dropped by Open
 	KindLogQuarantined = "log-quarantined" // first entry of a fresh log after Quarantine
 	KindLogRebased     = "log-rebased"     // keyed second entry written by Rebase
+	KindItemLock       = "item-lock"       // item lock set, changed, removed or failed (Action says which)
 )
+
+// Event actions (Event.Action). A TOTP code use is Kind reveal with Action
+// "totp"; new kinds exist only where no existing kind fits.
+const (
+	ActionReveal                = "reveal"
+	ActionCopy                  = "copy"
+	ActionTOTP                  = "totp"
+	ActionSSHSign               = "ssh-sign"
+	ActionGitCredential         = "git-credential"
+	ActionExport                = "export"
+	ActionLockSet               = "lock-set"
+	ActionLockChange            = "lock-change"
+	ActionLockRemove            = "lock-remove"
+	ActionLockFailed            = "lock-failed"
+	ActionPut                   = "put"
+	ActionDelete                = "delete"
+	ActionTypeChange            = "type-change"
+	ActionFieldProtectionChange = "field-protection-change"
+)
+
+// EntryVersion is the entry format the log writes. Entries without "v" are
+// format 1; format 2 adds Field and Action. Once a v2 entry appears, a v1
+// entry after it is tampering (downgrade).
+const EntryVersion = 2
+
+var entryVersion = EntryVersion // test hook: 0 writes v1 entries
 
 const (
 	commitLabel = "coffer log-key commit v1" // rotation: commits to the NEW key
@@ -123,7 +150,9 @@ func tampered(seq uint64, why string) error { return &TamperError{Seq: seq, Reas
 // Event is one audit record. Seq, Time, Keyed, Prev and MAC are filled in by
 // the log. For kind log-key-rotated, Item holds the new-key commitment; for
 // log-rebased, Requester holds the id (keyID) of the key the entry is MAC'd under.
-// Key is omitempty, so entries written before it existed stay canonical.
+// Key, Field, Action and V are omitempty, so entries written before they
+// existed stay canonical. Field holds a field name and Action an action name,
+// never a value.
 type Event struct {
 	Seq       uint64    `json:"seq"`
 	Time      time.Time `json:"time"`
@@ -134,7 +163,10 @@ type Event struct {
 	PID       int       `json:"pid,omitempty"`
 	Decision  string    `json:"decision,omitempty"`
 	Method    string    `json:"method,omitempty"`
-	Key       string    `json:"key,omitempty"` // ssh-sign: key fingerprint (SHA256:...)
+	Key       string    `json:"key,omitempty"`    // ssh-sign: key fingerprint (SHA256:...)
+	Field     string    `json:"field,omitempty"`  // field name for reveal, copy and use; never a value
+	Action    string    `json:"action,omitempty"` // what was done (Action*)
+	V         int       `json:"v,omitempty"`      // entry format; absent = 1
 	Keyed     bool      `json:"keyed"`
 	Prev      string    `json:"prev"`
 	MAC       string    `json:"mac"`
@@ -282,6 +314,7 @@ func scanEntries(r io.Reader, fn func(*Event) error, tail func() (uint64, string
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64<<10), 1<<20)
 	sc.Split(splitLines)
+	sawV2 := false
 	for sc.Scan() {
 		seq, mac := tail()
 		var e Event
@@ -296,6 +329,15 @@ func scanEntries(r io.Reader, fn func(*Event) error, tail func() (uint64, string
 		if canon, err := json.Marshal(&e); err != nil || !bytes.Equal(canon, sc.Bytes()) {
 			return tampered(seq+1, "non-canonical entry")
 		}
+		switch {
+		case e.V != 0 && e.V != 2:
+			return tampered(seq+1, "unsupported entry version")
+		case e.V == 0 && (e.Field != "" || e.Action != ""):
+			return tampered(seq+1, "v1 entry with v2 fields")
+		case e.V == 0 && sawV2:
+			return tampered(seq+1, "entry version downgrade")
+		}
+		sawV2 = sawV2 || e.V == 2
 		if e.Seq != seq+1 {
 			return tampered(seq+1, "sequence gap or reorder")
 		}
@@ -372,9 +414,10 @@ func (l *Log) write(key []byte, e Event) (uint64, []byte, error) {
 	}
 	e.Time = e.Time.UTC().Round(0)
 	// Invalid UTF-8 (e.g. exe paths) would not survive a JSON round trip.
-	for _, p := range []*string{&e.Kind, &e.Item, &e.ItemID, &e.Requester, &e.Decision, &e.Method, &e.Key} {
+	for _, p := range []*string{&e.Kind, &e.Item, &e.ItemID, &e.Requester, &e.Decision, &e.Method, &e.Key, &e.Field, &e.Action} {
 		*p = capField(strings.ToValidUTF8(*p, "\uFFFD"))
 	}
+	e.V = entryVersion
 	e.Seq = l.seq + 1
 	e.Prev = l.lastMAC
 	e.Keyed = key != nil
