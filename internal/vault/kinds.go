@@ -165,31 +165,27 @@ func digits(b []byte) bool {
 	return true
 }
 
-// validCardNumber: 12-19 digits after removing spaces and '-', Luhn.
+// validCardNumber: 12-19 digits after removing spaces and '-', Luhn. It scans
+// v in place (right to left) and never copies the digits.
 func validCardNumber(v []byte) bool {
-	var d []byte
-	for _, c := range v {
+	n, sum, alt := 0, 0, false
+	for i := len(v) - 1; i >= 0; i-- {
+		c := v[i]
 		if c == ' ' || c == '-' {
 			continue
 		}
 		if c < '0' || c > '9' {
 			return false
 		}
-		d = append(d, c)
-	}
-	if len(d) < 12 || len(d) > 19 {
-		return false
-	}
-	sum := 0
-	for i, alt := len(d)-1, false; i >= 0; i-- {
-		n := int(d[i] - '0')
+		d := int(c - '0')
 		if alt {
-			if n *= 2; n > 9 {
-				n -= 9
+			if d *= 2; d > 9 {
+				d -= 9
 			}
 		}
-		sum += n
+		sum += d
 		alt = !alt
+		n++
 	}
-	return sum%10 == 0
+	return n >= 12 && n <= 19 && sum%10 == 0
 }
