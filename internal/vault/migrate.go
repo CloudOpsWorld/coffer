@@ -110,7 +110,8 @@ func (b *bodyV1) validate() error {
 // other key, in sorted order, becomes a custom plain field (multiline if
 // the value has a newline, else text) under a sanitized, unique name.
 // Empty values are dropped. Values are moved byte for byte (no
-// ValidateValue): migration never refuses stored data.
+// ValidateValue) and the field count is not limited (MaxFields applies on
+// write): migration never refuses stored data.
 func migrateV1(vdk, vaultID []byte, b *bodyV1) (*body, error) {
 	out := &body{
 		Version: BodyVersion, Generation: b.Generation, LogKeySealed: b.LogKeySealed, LogKeyCheck: b.LogKeyCheck,
@@ -179,9 +180,6 @@ func migrateItem(vdk, vaultID []byte, old *itemV1) (itemJSON, error) {
 			kind = KindMultiline
 		}
 		rec.Fields = append(rec.Fields, fieldJSON{Name: migratedName(k, used), Kind: kind, Level: LevelPlain, Value: []byte(val)})
-	}
-	if len(rec.Fields) > MaxFields {
-		return itemJSON{}, formatErr("v1 item has too many fields to migrate")
 	}
 	return rec, nil
 }

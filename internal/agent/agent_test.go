@@ -1163,3 +1163,83 @@ func TestPutSecretNeverPlain(t *testing.T) {
 		t.Fatalf("Get: %q %v", s, err)
 	}
 }
+
+// Rulings c5/c7: requests certain to fail are refused before the prompt.
+func TestCertainFailuresRefusedBeforePrompt(t *testing.T) {
+	p := &countingPresence{}
+	e := newEnv(t, p, 0)
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	plain := func(n string) vault.Field { return vault.Field{Name: n, Kind: vault.KindText, Level: vault.LevelPlain} }
+	// An api-token without its Main field (a migrated v1 item whose secret
+	// was empty).
+	if err := e.srv.v.Put(vault.Item{Name: "nomain", Type: vault.TypeAPIToken, Fields: []vault.Field{plain("url")}},
+		map[string][]byte{"url": []byte("https://x.test")}); err != nil {
+		t.Fatal(err)
+	}
+	// An item at the field limit.
+	var many []vault.Field
+	vals := map[string][]byte{}
+	for i := 0; i < vault.MaxFields; i++ {
+		n := fmt.Sprintf("f%d", i)
+		many, vals[n] = append(many, plain(n)), []byte("v")
+	}
+	if err := e.srv.v.Put(vault.Item{Name: "full", Type: vault.TypeCustom, Fields: many}, vals); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Put(PutArgs{Name: "tok", Type: "token"}, []byte("not a key")); err != nil {
+		t.Fatal(err)
+	}
+	full, _ := c.Show("full")
+	tok, _ := c.Show("tok")
+	n := p.count()
+	if _, err := c.Get("nomain"); err == nil {
+		t.Fatal("get of an item without its Main field succeeded")
+	}
+	if _, err := c.Put(PutArgs{ID: full.ID, Fields: map[string]string{"one-more": "v"}}, nil); err == nil {
+		t.Fatal("field 129 accepted")
+	}
+	// A type change whose kept value fails the new kind, or loses the file
+	// name a file field needs.
+	for _, ty := range []string{"ssh-key", "file"} {
+		if _, err := c.Put(PutArgs{ID: tok.ID, Type: ty}, nil); err == nil {
+			t.Fatalf("type change to %s accepted", ty)
+		}
+	}
+	if got := p.count(); got != n {
+		t.Fatalf("prompted %d times for requests refused anyway", got-n)
+	}
+	if s, err := c.Get("tok"); err != nil || string(s) != "not a key" {
+		t.Fatalf("token after refused changes: %q %v", s, err)
+	}
+}
+
+// Unlocking a v1 vault (testdata from internal/vault) migrates it; backup
+// works straight away (the agent saves before backing up).
+func TestBackupRightAfterV1Unlock(t *testing.T) {
+	e := newEnv(t, soft.NewPresence(true), 0)
+	for _, f := range []string{"vault.coffer", "counter2.json"} {
+		b, err := os.ReadFile(filepath.Join("..", "vault", "testdata", "v1", f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(e.dir, f), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := e.client(t)
+	if _, err := c.Unlock([]byte("v1 fixture passphrase")); err != nil {
+		t.Fatalf("Unlock v1 vault: %v", err)
+	}
+	if err := c.Backup(filepath.Join(t.TempDir(), "b.cofferbak")); err != nil {
+		t.Fatalf("Backup right after a v1 unlock: %v", err)
+	}
+	if s, err := c.Get("tok"); err != nil || string(s) != "fixture token" {
+		t.Fatalf("Get migrated token: %q %v", s, err)
+	}
+	if ev, ok := lastOfKind(e.events(t), audit.KindUnlock); !ok || !strings.Contains(ev.Method, "items migrated") {
+		t.Fatalf("unlock entry: %+v", ev)
+	}
+}

@@ -358,11 +358,15 @@ func TestBodyValidateV2(t *testing.T) {
 		"file without name": func(it *itemJSON) {
 			it.Fields[0] = fieldJSON{Name: "scan", Kind: KindFile, Level: LevelPlain, Value: []byte("b")}
 		},
-		"too many fields": func(it *itemJSON) {
-			for i := 0; len(it.Fields) <= MaxFields; i++ {
-				it.Fields = append(it.Fields, fieldJSON{Name: fmt.Sprintf("f%d", i), Kind: KindText, Level: LevelPlain, Value: []byte("v")})
-			}
-		},
+	}
+	// The field-count limit is a write-time limit (ruling c4): a stored item
+	// with more fields (a migrated legacy item) still opens.
+	many := base()
+	for i := 0; len(many.Fields) <= MaxFields; i++ {
+		many.Fields = append(many.Fields, fieldJSON{Name: fmt.Sprintf("f%d", i), Kind: KindText, Level: LevelPlain, Value: []byte("v")})
+	}
+	if b := validBody(many); b.validate() != nil {
+		t.Errorf("body with %d fields refused: %v", len(many.Fields), b.validate())
 	}
 	for name, mutate := range cases {
 		it := base()

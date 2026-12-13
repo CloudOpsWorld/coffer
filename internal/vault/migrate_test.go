@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -437,5 +438,38 @@ func TestRestoreMigratesV1Backup(t *testing.T) {
 	if got := mustGet(t, w, "gh"); got.Type != TypeAPIToken || got.Plain("url") != "https://git.example.test" ||
 		reveal(t, w, got.ID, FieldToken) != "tok" {
 		t.Fatalf("restored item: %+v", got)
+	}
+}
+
+// Ruling c4: the 128-field limit applies on write only. A v1 item with more
+// keys migrates, saves and reopens; a write of that item is refused.
+func TestMigrateManyFields(t *testing.T) {
+	e := newEnv(t, soft.NewNone())
+	v, _ := e.create(t)
+	fields := map[string]string{}
+	for i := 0; i < MaxFields+10; i++ {
+		fields[fmt.Sprintf("k%03d", i)] = "v"
+	}
+	it := itemV1{ID: "ffffffffffffffffffffffffffffffff", Name: "big", Type: typeV1Token, Fields: fields,
+		Policy: Policy{Mode: PolicyConfirm}, Version: 1, Created: now().UTC(), Updated: now().UTC()}
+	writeV1Body(t, e, v, []itemV1{it}, [][]byte{[]byte("tok")})
+	w := e.open(t, pass)
+	got := mustGet(t, w, "big")
+	if len(got.Fields) != MaxFields+11 || got.Plain("k137") != "v" || reveal(t, w, got.ID, FieldToken) != "tok" {
+		t.Fatalf("migrated fields: %d", len(got.Fields))
+	}
+	if err := w.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	w.Close()
+	x := e.open(t, pass)
+	if got := mustGet(t, x, "big"); len(got.Fields) != MaxFields+11 || x.ItemsMigrated() {
+		t.Fatalf("after reopen: %d fields, migrated %v", len(got.Fields), x.ItemsMigrated())
+	}
+	if err := x.Put(got, nil); err == nil {
+		t.Fatal("write of an item over the field limit accepted")
+	}
+	if s := reveal(t, x, got.ID, FieldToken); s != "tok" {
+		t.Fatal("refused write changed the item")
 	}
 }

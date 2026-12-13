@@ -388,12 +388,10 @@ func (b *body) validate() error {
 }
 
 // validateFields checks an item's field records and lock. Values are not
-// validated against their kinds (ValidateValue runs on Put only), so data
-// stored by an older version always opens.
+// validated against their kinds and the field count is not limited
+// (ValidateValue and MaxFields apply on Put only), so data stored by an
+// older version (a migrated v1 item with many keys) always opens.
 func (it *itemJSON) validateFields() error {
-	if len(it.Fields) > MaxFields {
-		return formatErr("too many fields")
-	}
 	seen := make(map[string]bool, len(it.Fields))
 	locked := false
 	for i := range it.Fields {

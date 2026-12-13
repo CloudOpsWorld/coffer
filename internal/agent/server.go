@@ -609,6 +609,20 @@ func (s *Server) use(ctx context.Context, nameOrID string, r policy.Requester, k
 		s.mu.Unlock()
 		return vault.Item{}, nil, err
 	}
+	// The field to release must exist and be releasable here, or the
+	// request is refused before the prompt (ruling c5): an item without its
+	// Main field (a migrated v1 item whose secret was empty), or a locked
+	// one (it needs the lock password, which this path cannot carry).
+	main, _ := mainField(it.Type)
+	if f, ok := it.Field(main); !ok || f.Level == vault.LevelLocked {
+		err := vault.ErrNoField
+		if ok {
+			err = vault.ErrFieldLocked
+		}
+		s.refusedUnprompted(r, "no-field", kind, it.Name, err)
+		s.mu.Unlock()
+		return vault.Item{}, nil, err
+	}
 	u := spec.use
 	if u.Action == "" {
 		u.Action = actionFor(kind, it)
@@ -668,7 +682,6 @@ func (s *Server) use(ctx context.Context, nameOrID string, r policy.Requester, k
 		s.auditBestEffort(e)
 		return vault.Item{}, nil, ret
 	}
-	main, _ := mainField(it.Type)
 	secret, err := v.RevealField(it.ID, main)
 	if err != nil {
 		e := event(audit.KindDenied, &r)

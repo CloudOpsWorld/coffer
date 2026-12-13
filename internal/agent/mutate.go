@@ -126,14 +126,21 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 			return change{}, err
 		}
 		fin := m.item
-		// Refuse before prompting what Put would refuse after the prompt:
-		// bad field names and values (errors never carry the value).
+		// Refuse before prompting what Put would refuse after the prompt
+		// (rulings c5/c7): too many fields, bad field names, new values and
+		// kept values that fail their (new) kind. Errors never carry a value.
+		if len(fin.Fields) > vault.MaxFields {
+			return change{}, fmt.Errorf("an item has at most %d fields", vault.MaxFields)
+		}
 		for _, f := range fin.Fields {
 			val, ok := m.values[f.Name]
 			if f.Name == m.main && q.Secret != nil {
 				val, ok = q.Secret, true
 			}
 			if !ok {
+				if err := checkKept(v, cur, f); err != nil {
+					return change{}, fmt.Errorf("field %q: %w", f.Name, err)
+				}
 				continue
 			}
 			if err := vault.ValidFieldName(f.Name); err != nil {
@@ -225,6 +232,34 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 			fingerprint: fp}, nil
 	}
 	return change{}, ErrBadRequest
+}
+
+// checkKept checks, as Put will, a field of the final item that keeps the
+// value of its source field in cur (From, else its own name): if the kind
+// or file name changes, the kept value must pass the new kind, and a file
+// field needs a file name. s.mu is held; the value is wiped.
+func checkKept(v *vault.Vault, cur vault.Item, f vault.Field) error {
+	src := f.From
+	if src == "" {
+		src = f.Name
+	}
+	of, ok := cur.Field(src)
+	if !ok {
+		return nil // Put reports a field without a value
+	}
+	fileName := f.FileName
+	if f.Kind == vault.KindFile && fileName == "" && of.Kind == vault.KindFile {
+		fileName = of.FileName
+	}
+	if of.Kind == f.Kind && fileName == of.FileName {
+		return nil // kept as it is
+	}
+	val, err := v.RevealField(cur.ID, src)
+	if err != nil {
+		return err
+	}
+	defer secmem.Wipe(val)
+	return vault.ValidateValue(f.Kind, val, fileName)
 }
 
 // mainField returns the field a put's Secret and get address for items
