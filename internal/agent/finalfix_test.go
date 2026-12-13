@@ -83,3 +83,45 @@ func TestLockPasswordRequiredOneDecision(t *testing.T) {
 		}
 	}
 }
+
+// FR-5 (ledger T6 M3): a lock password longer than any can be is a bad
+// request before anything else, on every path: no prompt, no derivation,
+// no lock-failed entry, no backoff.
+func TestOversizedLockPasswordBadRequest(t *testing.T) {
+	p := &countingPresence{}
+	le := newLockEnv(t, p)
+	m := le.lockedItem(t)
+	le.noRefusalLimit()
+	big := make([]byte, vault.MaxLockPassword+1)
+	for i := range big {
+		big[i] = 'a'
+	}
+	n, d, mark := p.count(), le.h.count(), len(le.events(t))
+	calls := map[string]func() error{
+		"reveal": func() error { _, _, err := le.c.RevealField("safe", "pin", big); return err },
+		"copy":   func() error { _, _, err := le.c.CopyField("safe", "pin", big); return err },
+		"put": func() error {
+			_, err := le.c.Put(PutArgs{ID: m.ID, Name: "safe"}, map[string][]byte{"pin": lockVal2}, big, nil)
+			return err
+		},
+		"change": func() error { return le.c.ItemLockChange("safe", big, lockPW2) },
+		"remove": func() error { return le.c.ItemLockRemove("safe", big) },
+	}
+	for name, call := range calls {
+		if err := call(); !errors.Is(err, ErrBadRequest) {
+			t.Errorf("%s: %v, want bad request", name, err)
+		}
+	}
+	if p.count() != n || le.h.count() != d {
+		t.Fatalf("prompts %d, derivations %d", p.count()-n, le.h.count()-d)
+	}
+	for _, e := range le.since(t, mark) {
+		if e.Action == audit.ActionLockFailed {
+			t.Fatalf("counted as a failed lock password: %+v", e)
+		}
+	}
+	// No backoff started: the right password works at once.
+	if v, _, err := le.c.RevealField("safe", "pin", lockPW); err != nil || string(v) != string(lockVal) {
+		t.Fatalf("right password after: %q %v", v, err)
+	}
+}

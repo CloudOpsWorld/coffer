@@ -1416,7 +1416,9 @@ attacker normally gets only from a running, unlocked agent.
 - Those refusals are audited like other refusals before a prompt: they are
   rate-limited and unkeyed (§8, §37), so a burst is written once and the
   rest only counted ("+N similar suppressed"), not recorded one by one.
-- A lock password is at most 1024 bytes.
+- A lock password is at most 1024 bytes. A longer one is refused as a bad
+  request before any prompt, on every path (reveal, copy, TOTP, edits and
+  item-lock ops): it costs no gesture and is not counted as a failure.
 
 **Offline.** Someone who holds the VDK (see §33) and the blob can guess
 without coffer. The only bound is the cost of Argon2id with t=4, m=256 MiB,

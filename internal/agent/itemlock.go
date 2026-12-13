@@ -281,7 +281,21 @@ func lockParts(q *Request) (lock, newLock []byte, err error) {
 			return nil, nil, badRequest("unknown part %q", name)
 		}
 	}
+	if err := lockPartsBounded(lock, newLock); err != nil {
+		return nil, nil, err
+	}
 	return nonEmpty(lock), nonEmpty(newLock), nil
+}
+
+// lockPartsBounded refuses a lock password longer than any can be
+// (vault.MaxLockPassword) as a bad request, before anything else, on
+// every path (puts, releases, item-lock ops): never a prompt, a
+// derivation or a counted failure for it (final review FR-5).
+func lockPartsBounded(lock, newLock []byte) error {
+	if len(lock) > vault.MaxLockPassword || len(newLock) > vault.MaxLockPassword {
+		return badRequest("an item lock password has at most %d bytes", vault.MaxLockPassword)
+	}
+	return nil
 }
 
 func nonEmpty(b []byte) []byte {

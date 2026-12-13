@@ -180,6 +180,9 @@ func parsePut(q *Request) (putFields, error) {
 			}
 			pf.values[n] = val
 		}
+		if err := lockPartsBounded(pf.lockPass, pf.newLockPass); err != nil {
+			return pf, err
+		}
 	}
 	return pf, nil
 }
