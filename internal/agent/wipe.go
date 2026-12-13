@@ -631,6 +631,31 @@ func (k *keyRing) zero() bool {
 	return true
 }
 
+// passSource is a vault.PassSource over the part of q's secret that part
+// picks (from q.Secret, the private copy): the vault takes it per step
+// through withSecret, so a lock's wipe makes the next step fail
+// (ErrLocked) and never tears a copy in use.
+func (q *Request) passSource(part func(q *Request) []byte) vault.PassSource {
+	return func(use func([]byte) error) error {
+		return q.withSecret(func() error { return use(part(q)) })
+	}
+}
+
+// lockSource is passSource for an item change: a put's values and the
+// item lock passwords (loadSecrets).
+func (q *Request) lockSource() vault.LockSource {
+	return func(use func(map[string][]byte, []byte, []byte) error) error {
+		return q.withSecret(func() error {
+			var ch change
+			if err := ch.loadSecrets(q); err != nil {
+				return err
+			}
+			defer ch.dropSecrets()
+			return use(ch.values, ch.lockPass, ch.newLockPass)
+		})
+	}
+}
+
 // loadSecrets sets ch's secret parts (a put's values, the lock passwords)
 // from q.Secret, inside withSecret: they alias its private copy, so they
 // are used in that step only (dropSecrets after).

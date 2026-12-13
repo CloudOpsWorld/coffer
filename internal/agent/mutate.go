@@ -698,17 +698,7 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 	var pc *vault.PassphraseChange
 	var dc *vault.DeviceChange
 	var pcErr error
-	// The checks below run on a private copy of the secret (withSecret): a
-	// lock meanwhile zeroes the request's secret but never this copy, so a
-	// device or TPM check is never given a torn or zeroed passphrase (no
-	// dictionary-attack count from a lock). The copy is zeroed when the
-	// checks end, before s.mu is taken.
-	if serr := q.withSecret(func() error {
-		pcErr, pc, dc = s.checkSecret(q, v, perr)
-		return nil
-	}); serr != nil {
-		pcErr = serr
-	}
+	pcErr, pc, dc = s.checkSecret(q, v, perr)
 	defer pc.Discard() // after s.mu is released; a no-op once applied
 	defer dc.Discard()
 	// The prepared KEKs are reachable by a lock without s.mu from here
@@ -845,20 +835,12 @@ func (s *Server) opDevicePIN(r *policy.Requester, q *Request, ch change, closes 
 
 func (s *Server) opPut(v *vault.Vault, r *policy.Requester, q *Request, ch change) Response {
 	it := ch.put
-	// Seal the values (CPU) on a private copy, zeroed as the step ends;
-	// the change is applied in memory after it, and the file is saved
-	// later (appendKeyed → saveVault), so no copy of the request's secret
-	// is held across file I/O, out of a lock's reach.
-	var c *vault.Change
-	err := q.withSecret(func() error {
-		if err := ch.loadSecrets(q); err != nil {
-			return err
-		}
-		defer ch.dropSecrets()
-		var err error
-		c, err = v.PreparePut(it, ch.values, nil, nil, vault.DefaultLockKDF())
-		return err
-	})
+	// Seal the values (CPU, s.mu held: no Save of s.v can hold v.mu) on a
+	// private copy, zeroed as the step ends; the change is applied in
+	// memory after it, and the file is saved later (appendKeyed →
+	// saveVault), so no copy of the request's secret is held across file
+	// I/O, out of a lock's reach.
+	c, err := v.PreparePutFrom(it, q.lockSource(), vault.DefaultLockKDF())
 	defer c.Discard()
 	if errors.Is(err, ErrLocked) {
 		return fail(ErrLocked) // a lock wiped the values: nothing changed
@@ -1320,33 +1302,42 @@ func InsideDir(p, dir string) bool {
 // checkSecret runs an operation's passphrase check (and prepares its new
 // passphrase or device key) on q.Secret, a private copy (withSecret).
 // s.mu not held (KDF, backend; device-upgrade may prompt).
+//
+// The passphrases come from the request through sources (passSource): the
+// vault takes a private copy for each key derivation only, after it read
+// its state (never while waiting for v.mu, which another operation's Save
+// may hold across stuck I/O) and never across a device call or prompt
+// (N1, ruling r4f). A copy is never torn by a lock, so a device or TPM
+// check never gets a zeroed passphrase; a lock before a step stops it
+// (ErrLocked, or ErrClosed once the vault is wiped).
 func (s *Server) checkSecret(q *Request, v *vault.Vault, perr error) (pcErr error, pc *vault.PassphraseChange,
 	dc *vault.DeviceChange) {
+	whole := q.passSource(func(q *Request) []byte { return q.Secret })
+	cur := q.passSource(func(q *Request) []byte { c, _, _ := decodePair(q.Secret); return c })
 	switch {
 	case perr == nil && q.Op == "passwd":
 		// s.mu not held: check the current passphrase (KDF, backend), then
 		// prepare the new one (B-02: the requester must know the current
 		// passphrase, as for device-pin and device-upgrade).
-		cur, next, _ := decodePair(q.Secret)
-		if pcErr = v.VerifyPassphrase(cur); pcErr == nil {
-			pc, pcErr = v.PreparePassphrase(next)
+		next := q.passSource(func(q *Request) []byte { _, n, _ := decodePair(q.Secret); return n })
+		if pcErr = v.VerifyPassphraseFrom(cur); pcErr == nil {
+			pc, pcErr = v.PreparePassphraseFrom(next)
 		}
 	case perr == nil && q.Op == "rotate-recovery":
-		pcErr = v.VerifyPassphrase(q.Secret) // s.mu not held (B-02)
+		pcErr = v.VerifyPassphraseFrom(whole) // s.mu not held (B-02)
 	case perr == nil && q.Op == "device-upgrade":
 		// s.mu not held; may prompt. A counter-only move still checks the
 		// passphrase.
 		if slotMove, _ := s.upgrades(v); slotMove {
-			dc, pcErr = v.PrepareDevice(q.Secret, s.Backend)
+			dc, pcErr = v.PrepareDeviceFrom(whole, s.Backend)
 		} else {
-			pcErr = v.VerifyPassphrase(q.Secret)
+			pcErr = v.VerifyPassphraseFrom(whole)
 		}
 	case perr == nil && q.Op == "device-pin":
 		// s.mu not held: the passphrase check (KDF, backend). The PIN is
 		// only enrolled below, under s.mu, after the vault state is
 		// re-checked.
-		pass, _, _ := decodePair(q.Secret)
-		pcErr = v.VerifyPassphrase(pass)
+		pcErr = v.VerifyPassphraseFrom(cur)
 		if s.afterPINVerify != nil {
 			s.afterPINVerify()
 		}

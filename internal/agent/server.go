@@ -66,7 +66,7 @@ type Server struct {
 	Notes        []string
 	PresenceName string
 	// EnrollPIN (optional) enrolls or replaces the presence PIN
-	// (device-pin; Linux with a TPM).
+	// (device-pin; Linux with a TPM). It may zero pin (it consumes it).
 	EnrollPIN   func(pin []byte) error
 	IdleTimeout time.Duration // idle re-lock; default DefaultIdleTimeout
 	ConnTimeout time.Duration // max wait for a request line / response write; default DefaultConnTimeout
@@ -203,6 +203,9 @@ type Server struct {
 	// secretCopied (tests) sees every private copy of a request's secret
 	// (withSecret), to check none outlives its step.
 	secretCopied func([]byte)
+	// changePrepared (tests) sees an item change mutateLocked prepared,
+	// once it is registered for a lock to wipe.
+	changePrepared func(*vault.Vault, *vault.Change)
 
 	stop        context.CancelFunc // ends Serve (shutdown op); set before the first Accept
 	sshEndpoint string             // address of the SSH agent listener; "" when SSH is off

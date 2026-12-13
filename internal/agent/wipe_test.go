@@ -1168,3 +1168,161 @@ func TestOwnCloseKeepsKeyRegistered(t *testing.T) {
 		t.Fatal("unpark reports the key undelivered-safe although a lock wiped it")
 	}
 }
+
+// stallCounter blocks Read once armed: a vault Save then stalls while it
+// holds v.mu (Save reads the counter under v.mu), as on a hung disk.
+type stallCounter struct {
+	hw.Counter
+	armed   atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func newStallCounter(c hw.Counter) *stallCounter {
+	return &stallCounter{Counter: c, entered: make(chan struct{}, 1), release: make(chan struct{})}
+}
+
+func (c *stallCounter) Read() (uint64, error) {
+	if c.armed.CompareAndSwap(true, false) {
+		c.entered <- struct{}{}
+		<-c.release
+	}
+	return c.Counter.Read()
+}
+
+// gatePresence approves; once armed, it signals and waits first.
+type gatePresence struct {
+	armed   atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (p *gatePresence) Confirm(ctx context.Context, _ hw.Prompt) error {
+	if p.armed.CompareAndSwap(true, false) {
+		p.entered <- struct{}{}
+		<-p.release
+	}
+	return nil
+}
+
+// N1 (r4 re-review 2): passwd, past its prompt, waits for v.mu while
+// another operation's Save holds it across stuck I/O. No copy of either
+// passphrase may be live then (the vault takes it only once it read its
+// state): a lock leaves none behind, and passwd fails closed.
+func TestPasswdNoCopyBehindStuckSave(t *testing.T) {
+	gp := &gatePresence{entered: make(chan struct{}, 1), release: make(chan struct{})}
+	var sc *stallCounter
+	var cmu sync.Mutex
+	var copies [][]byte
+	e, c := wipeEnv(t, func(s *Server) {
+		sc = newStallCounter(s.Counter)
+		s.Counter = sc
+		s.Presence = gp
+		s.secretCopied = func(b []byte) {
+			cmu.Lock()
+			copies = append(copies, b)
+			cmu.Unlock()
+		}
+	})
+	c2, c3 := e.client(t), e.client(t)
+	released := false
+	defer func() {
+		if !released {
+			close(sc.release)
+		}
+	}()
+	gp.armed.Store(true)
+	res := make(chan error, 1)
+	next := []byte("another long passphrase 42")
+	go func() { res <- c.Passwd(pass, next) }()
+	<-gp.entered // passwd at its prompt, s.mu released
+	sc.armed.Store(true)
+	putRes := make(chan error, 1)
+	go func() {
+		_, err := putMain(c3, PutArgs{Name: "aws", Type: "token"}, []byte("topsecret-value"))
+		putRes <- err
+	}()
+	<-sc.entered // the put's Save holds v.mu (and s.mu), stuck
+	close(gp.release)
+	time.Sleep(300 * time.Millisecond) // passwd now waits for v.mu
+	cmu.Lock()
+	for _, b := range copies {
+		if !allZero(b) {
+			t.Errorf("a passphrase copy is live while passwd waits behind the stuck Save (%d bytes)", len(b))
+		}
+	}
+	cmu.Unlock()
+	if err := c2.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	close(sc.release)
+	released = true
+	if err := <-res; !errors.Is(err, ErrLocked) {
+		t.Fatalf("passwd across the lock: %v, want locked", err)
+	}
+	<-putRes
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatalf("the old passphrase no longer unlocks: %v", err)
+	}
+}
+
+// N1: an item lock change prepared (values, sealed lock) and waiting for
+// s.mu, which an operation stuck in a Save holds, is wiped by a lock; the
+// operation fails closed and changes nothing.
+func TestPreparedLockChangeWipedBehindStuckSave(t *testing.T) {
+	le := newLockEnv(t, &countingPresence{})
+	sc := newStallCounter(le.srv.Counter)
+	// The vault is open: its counter is the one it was opened with, so
+	// swap it by locking and unlocking with the stalling counter.
+	if err := le.c.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	le.srv.Counter = sc
+	if _, err := le.c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	c2, c3 := le.client(t), le.client(t)
+	var pv *vault.Vault
+	var pc *vault.Change
+	ready := make(chan struct{})
+	putRes := make(chan error, 1)
+	released := false
+	defer func() {
+		if !released {
+			close(sc.release)
+		}
+	}()
+	le.srv.changePrepared = func(v *vault.Vault, c *vault.Change) {
+		pv, pc = v, c
+		sc.armed.Store(true)
+		go func() {
+			_, err := putMain(c3, PutArgs{Name: "aws", Type: "token"}, []byte("topsecret-value"))
+			putRes <- err
+		}()
+		<-sc.entered // the put's Save holds s.mu and v.mu, stuck
+		close(ready)
+	}
+	res := make(chan error, 1)
+	go func() { res <- le.c.ItemLockSet("github", []string{"password"}, lockPW) }()
+	<-ready
+	time.Sleep(200 * time.Millisecond) // lock-set waits for s.mu
+	if err := c2.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	if !pv.ChangeWiped(pc) {
+		t.Error("the prepared change was not wiped by the lock")
+	}
+	close(sc.release)
+	released = true
+	if err := <-res; !errors.Is(err, ErrLocked) {
+		t.Fatalf("lock-set across the lock: %v, want ErrLocked", err)
+	}
+	<-putRes
+	le.srv.changePrepared = nil
+	if _, err := le.c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	if m := mustShow(t, le.c, "github"); m.Locked {
+		t.Fatalf("an item lock was set across the lock: %+v", m)
+	}
+}

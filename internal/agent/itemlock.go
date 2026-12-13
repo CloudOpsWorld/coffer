@@ -210,25 +210,37 @@ func (s *Server) revealLocked(v *vault.Vault, epoch uint64, r policy.Requester, 
 		return nil, err
 	}
 	s.mu.Unlock()
-	// The derivation runs on a private copy of the lock password
-	// (withSecret): a lock meanwhile zeroes the request's secret, never
-	// this copy, so no torn password is derived or counted as wrong.
-	var val []byte
-	var err error
+	// The vault takes the lock password from the request (source) as a
+	// private copy for the derivation only, once it read the item (never
+	// while waiting for v.mu): a lock meanwhile zeroes the request's
+	// secret, never a copy in use, so no torn password is derived or
+	// counted as wrong.
 	if q.req == nil {
 		return nil, ErrLockPasswordRequired // no request carries a password
 	}
-	serr := q.req.withSecret(func() error {
-		lock, _, perr := lockParts(q.req)
-		if perr != nil {
-			return perr
+	val, err := v.RevealLockedFrom(it.ID, it.Version, name, q.req.passSource(func(q *Request) []byte {
+		lock, _, _ := lockParts(q)
+		return lock
+	}))
+	// The revealed value is reachable by a lock across the wait for s.mu
+	// (an operation stuck in a Save may hold it): parked, and read again
+	// only after it is unparked (the wipe set's mutex orders the two).
+	locked := errors.Is(err, ErrLocked) || errors.Is(err, vault.ErrClosed)
+	var vp *parked
+	if val != nil {
+		vp = s.wipe.park(val)
+		if v.Wiped() { // a lock before the registration
+			s.wipe.unpark(vp)
+			secmem.Wipe(val)
+			val, vp, locked = nil, nil, true
 		}
-		val, err = v.RevealLocked(it.ID, it.Version, name, lock)
-		return nil
-	})
+	}
 	s.afterDerive()
 	s.lockMu()
-	if s.v != v || s.epoch != epoch || serr != nil {
+	if vp != nil && !s.wipe.unpark(vp) {
+		val, locked = nil, true // zeroed by the lock
+	}
+	if s.v != v || s.epoch != epoch || locked {
 		secmem.Wipe(val)
 		s.auditBestEffort(entry(audit.KindDenied, "locked"))
 		return nil, ErrLocked
@@ -480,36 +492,45 @@ func (s *Server) mutateLocked(r *policy.Requester, q *Request, ch change, v *vau
 	s.mu.Unlock()
 	var c *vault.Change
 	var err error
-	// The derivation runs on a private copy of the passwords and values
-	// (withSecret): a lock meanwhile zeroes the request's secret, never
-	// this copy (no torn password is derived or counted); a lock before
-	// it stops here (ErrLocked), and the re-check below refuses.
-	serr := q.withSecret(func() error {
-		if err := ch.loadSecrets(q); err != nil {
-			return err
+	// The vault takes the passwords and values from the request (source),
+	// as a private copy per CPU step, only once it holds what it needs
+	// (never while waiting for v.mu, which another operation's Save may
+	// hold across stuck I/O): a lock meanwhile zeroes the request's secret,
+	// never a copy in use (no torn password is derived or counted); a lock
+	// before a step stops it (ErrLocked; ErrClosed once the vault is
+	// wiped), and the re-check below refuses.
+	src := q.lockSource()
+	switch q.Op {
+	case "put":
+		c, err = v.PreparePutFrom(ch.put, src, s.lockKDF())
+	case opLockSet:
+		c, err = v.PrepareLockSetFrom(ch.id, ch.version, ch.lockFields, src, s.lockKDF())
+	case opLockChange:
+		c, err = v.PrepareLockChangeFrom(ch.id, ch.version, src, s.lockKDF())
+	case opLockRemove:
+		c, err = v.PrepareLockRemoveFrom(ch.id, ch.version, src)
+	default:
+		err = ErrBadRequest
+	}
+	defer c.Discard() // runs after the unpark below
+	// The prepared change holds the values and the sealed lock: reachable
+	// by a lock from here on (WipeChange, under v.sec, which ApplyChange
+	// holds while it reads the change), across the wait for s.mu, which
+	// an operation stuck in a Save may hold.
+	if c != nil {
+		cp := s.wipe.parkFuncs(func() { v.WipeChange(c) })
+		defer s.wipe.unpark(cp)
+		if v.Wiped() { // a lock before the registration
+			v.WipeChange(c)
 		}
-		defer ch.dropSecrets()
-		switch q.Op {
-		case "put":
-			c, err = v.PreparePut(ch.put, ch.values, ch.lockPass, ch.newLockPass, s.lockKDF())
-		case opLockSet:
-			c, err = v.PrepareLockSet(ch.id, ch.version, ch.lockFields, ch.newLockPass, s.lockKDF())
-		case opLockChange:
-			c, err = v.PrepareLockChange(ch.id, ch.version, ch.lockPass, ch.newLockPass, s.lockKDF())
-		case opLockRemove:
-			c, err = v.PrepareLockRemove(ch.id, ch.version, ch.lockPass)
-		default:
-			err = ErrBadRequest
+		if s.changePrepared != nil {
+			s.changePrepared(v, c)
 		}
-		return nil
-	})
-	defer c.Discard()
+	}
 	s.afterDerive()
 	s.lockMu()
-	if serr != nil && !errors.Is(serr, ErrLocked) {
-		return fail(serr)
-	}
-	if s.v != v || s.epoch != epoch || serr != nil {
+	if s.v != v || s.epoch != epoch || errors.Is(err, ErrLocked) || errors.Is(err, vault.ErrClosed) ||
+		c != nil && v.ChangeWiped(c) {
 		return refuse("locked", ErrLocked)
 	}
 	switch {
