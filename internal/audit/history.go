@@ -438,7 +438,7 @@ const (
 // is never shown, so it is only streamed (bounded). Another vault's log,
 // read to its end, is skipped; anything else (this vault's, too large,
 // unreadable, not a regular file) is counted as unanchored.
-func unanchoredSide(p string, keys [][]byte, b *readBudget) sideOutcome {
+func unanchoredSide(p string, keys [][]byte, b *readBudget, stop func() error) sideOutcome {
 	f, err := openSide(p)
 	if err != nil {
 		return sideUnanchored
@@ -451,7 +451,7 @@ func unanchoredSide(p string, keys [][]byte, b *readBudget) sideOutcome {
 	case !b.take(size):
 		return sideUnread
 	}
-	lr := &io.LimitedReader{R: f, N: maxSideLogBytes + 1}
+	lr := &io.LimitedReader{R: stopReader(f, stop), N: maxSideLogBytes + 1}
 	if ours, err := keyedBy(lr, keys); ours || err != nil || lr.N == 0 {
 		return sideUnanchored
 	}
@@ -465,7 +465,8 @@ func unanchoredSide(p string, keys [][]byte, b *readBudget) sideOutcome {
 // file a log was rebased from, which is this vault's. The file is opened
 // once and read in two bounded passes; the second (verify and collect)
 // pass is hashed again, so what is shown is exactly what is anchored.
-func anchoredSide(p string, a anchor, vaultID []byte, keys [][]byte, itemID string, since time.Time, b *readBudget) (sideGroup, sideOutcome) {
+func anchoredSide(p string, a anchor, vaultID []byte, keys [][]byte, itemID string, since time.Time, b *readBudget,
+	stop func() error) (sideGroup, sideOutcome) {
 	name := filepath.Base(p)
 	f, err := openSide(p)
 	if err != nil {
@@ -483,7 +484,7 @@ func anchoredSide(p string, a anchor, vaultID []byte, keys [][]byte, itemID stri
 	}
 	var ours bool
 	var kerr error
-	sum, big, err := boundedHash(f, func(r io.Reader) { ours, kerr = keyedBy(r, keys) })
+	sum, big, err := boundedHash(stopReader(f, stop), func(r io.Reader) { ours, kerr = keyedBy(r, keys) })
 	switch {
 	case err != nil:
 		return notVerifying(name, err), sideRecords
@@ -505,7 +506,7 @@ func anchoredSide(p string, a anchor, vaultID []byte, keys [][]byte, itemID stri
 	}
 	var v logView
 	var verr error
-	sum, big, err = boundedHash(f, func(r io.Reader) {
+	sum, big, err = boundedHash(stopReader(f, stop), func(r io.Reader) {
 		v, verr = scanLog(r, vaultID, keys, a.headSeq, a.headMAC, itemID, since, verifyOpts{anyEndKey: true})
 	})
 	switch {
@@ -540,19 +541,29 @@ func anchoredSide(p string, a anchor, vaultID []byte, keys [][]byte, itemID stri
 // A current log that does not verify is an ErrTampered error and no
 // records.
 func ItemHistory(path string, vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte, itemID string, since time.Time, limit int) (History, error) {
+	snap, err := OpenSnapshot(path)
+	if err != nil {
+		return History{}, err
+	}
+	defer snap.Close()
+	return itemHistory(snap, vaultID, keys, headSeq, headMAC, itemID, since, limit, nil)
+}
+
+// itemHistory is ItemHistory with the current log read from snap; stop
+// (optional) is checked before every read of any log, and its error ends
+// the call.
+func itemHistory(snap *Snapshot, vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte, itemID string,
+	since time.Time, limit int, stop func() error) (History, error) {
 	if itemID == "" {
 		return History{}, errors.New("audit: history needs an item id")
 	}
+	path := snap.path
 	var cur logView
-	f, err := openSide(path)
-	switch {
-	case err == nil:
-		cur, err = scanLog(f, vaultID, keys, headSeq, headMAC, itemID, since, verifyOpts{})
-		f.Close()
-	case errors.Is(err, os.ErrNotExist) && headSeq == 0:
-		err = nil
-	case errors.Is(err, os.ErrNotExist):
-		err = tampered(headSeq, "log file missing")
+	var err error
+	if snap.f == nil {
+		err = missingLog(headSeq)
+	} else {
+		cur, err = scanLog(snap.reader(stop), vaultID, keys, headSeq, headMAC, itemID, since, verifyOpts{})
 	}
 	if err != nil {
 		return History{}, err
@@ -573,9 +584,12 @@ func ItemHistory(path string, vaultID []byte, keys [][]byte, headSeq uint64, hea
 		var out sideOutcome
 		var g sideGroup
 		if i < 0 {
-			out = unanchoredSide(p, keys, budget)
+			out = unanchoredSide(p, keys, budget, stop)
 		} else {
-			g, out = anchoredSide(p, cur.anchors[i], vaultID, keys, itemID, since, budget)
+			g, out = anchoredSide(p, cur.anchors[i], vaultID, keys, itemID, since, budget, stop)
+		}
+		if err := stopErr(stop); err != nil {
+			return History{}, unstopped(err) // a side log read stopped: its outcome is no verdict
 		}
 		switch out {
 		case sideUnanchored:

@@ -189,6 +189,9 @@ type Log struct {
 	lastKeys               bool   // newest entry is keyed
 	firstKind              string // kind of entry 1
 	firstItem, firstItemID string // Item/ItemID of entry 1
+	// stop (optional, OpenStop) is checked before every read of the file
+	// by Open, Seal and Rebase.
+	stop func() error
 	// broken: a failed write could not be cut back out of the file, so
 	// the file holds bytes this Log does not account for; every later
 	// write is refused (reopen the log: Open re-reads it).
@@ -232,8 +235,23 @@ func capField(s string) string {
 //
 // The file is streamed, never read whole, and opened only if it is a
 // regular file (openSide, openAppend).
-func Open(path string, vaultID []byte) (*Log, error) {
-	l := &Log{path: path, vaultID: bytes.Clone(vaultID)}
+func Open(path string, vaultID []byte) (*Log, error) { return OpenStop(path, vaultID, nil) }
+
+// OpenStop is Open with stop checked before every read of the file, by
+// Open and by the Log's later Seal and Rebase: its first non-nil error
+// ends the read and is returned as is, never as ErrTampered (so a stopped
+// read never leads to a quarantine). The agent stops the log reads of an
+// unlock that a lock request has overtaken.
+func OpenStop(path string, vaultID []byte, stop func() error) (*Log, error) {
+	l, err := openLog(path, vaultID, stop)
+	if serr := unstopped(err); serr != nil {
+		return nil, serr
+	}
+	return l, err
+}
+
+func openLog(path string, vaultID []byte, stop func() error) (*Log, error) {
+	l := &Log{path: path, vaultID: bytes.Clone(vaultID), stop: stop}
 	var fragLen int64
 	var fragSum []byte
 	r, err := openSide(path)
@@ -277,14 +295,14 @@ func (l *Log) scanFile(f *os.File) (cut, fragLen int64, fragSum []byte, err erro
 		return 0, 0, nil, err
 	}
 	size := fi.Size()
-	if cut, err = lineEnd(f, size); err != nil {
+	if cut, err = lineEnd(f, size, l.stop); err != nil {
 		return 0, 0, nil, err
 	}
-	if err := l.scan(io.NewSectionReader(f, 0, cut)); err != nil {
+	if err := l.scan(stopReader(io.NewSectionReader(f, 0, cut), l.stop)); err != nil {
 		return 0, 0, nil, err
 	}
 	h := sha256.New()
-	n, err := io.Copy(h, io.NewSectionReader(f, cut, size-cut))
+	n, err := io.Copy(h, stopReader(io.NewSectionReader(f, cut, size-cut), l.stop))
 	if err != nil {
 		return 0, 0, nil, err
 	}
@@ -292,11 +310,15 @@ func (l *Log) scanFile(f *os.File) (cut, fragLen int64, fragSum []byte, err erro
 }
 
 // lineEnd returns the offset just after the last "\n" in the first size
-// bytes of r (0 if there is none), reading backwards in chunks.
-func lineEnd(r io.ReaderAt, size int64) (int64, error) {
+// bytes of r (0 if there is none), reading backwards in chunks, each
+// after a check of stop (optional).
+func lineEnd(r io.ReaderAt, size int64, stop func() error) (int64, error) {
 	const chunk = 32 << 10
 	buf := make([]byte, chunk)
 	for end := size; end > 0; {
+		if err := stopErr(stop); err != nil {
+			return 0, err
+		}
 		start := max(end-chunk, 0)
 		b := buf[:end-start]
 		if n, err := r.ReadAt(b, start); n < len(b) {
@@ -317,14 +339,21 @@ func lineEnd(r io.ReaderAt, size int64) (int64, error) {
 // <path>.tampered-<UTC timestamp> and starts a fresh log at path whose first
 // (unkeyed) entry is log-quarantined, recording the old file's name and
 // SHA-256. The caller then Opens the new log.
-func Quarantine(path string) (string, error) {
+func Quarantine(path string) (string, error) { return QuarantineStop(path, nil) }
+
+// QuarantineStop is Quarantine with stop checked before every read of the
+// old file (as OpenStop); a stopped Quarantine moves nothing.
+func QuarantineStop(path string, stop func() error) (string, error) {
 	f, err := openSide(path)
 	if err != nil {
 		return "", err
 	}
 	h := sha256.New()
-	_, err = io.Copy(h, f) // streamed
+	_, err = io.Copy(h, stopReader(f, stop)) // streamed
 	f.Close()
+	if serr := unstopped(err); serr != nil {
+		return "", serr
+	}
 	if err != nil {
 		return "", err
 	}
@@ -410,6 +439,9 @@ func scanEntries(r io.Reader, fn func(*Event) error, tail func() (uint64, string
 		}
 	}
 	if err := sc.Err(); err != nil {
+		if serr := unstopped(err); serr != nil {
+			return serr // the reader was stopped: not a verdict on the log
+		}
 		seq, _ := tail()
 		return tampered(seq+1, "unreadable: "+err.Error())
 	}
@@ -564,7 +596,7 @@ func (l *Log) Seal(keys [][]byte, headSeq uint64, headMAC []byte) (uint64, []byt
 	if len(keys) == 0 {
 		return 0, nil, errors.New("audit: no keys")
 	}
-	res, err := verifyFile(l.path, l.vaultID, keys, headSeq, headMAC)
+	res, err := verifyPath(l.path, l.vaultID, keys, headSeq, headMAC, verifyOpts{stop: l.stop})
 	if err != nil {
 		return 0, nil, err
 	}
@@ -609,7 +641,7 @@ func (l *Log) Rebase(keys [][]byte, oldHeadSeq uint64, oldHeadMAC []byte) (uint6
 	if l.seq != 1 || l.firstKind != KindLogQuarantined {
 		return 0, nil, errors.New("audit: rebase only valid on a freshly quarantined log")
 	}
-	res, err := verifyFile(l.path, l.vaultID, keys, 0, nil)
+	res, err := verifyPath(l.path, l.vaultID, keys, 0, nil, verifyOpts{stop: l.stop})
 	if err != nil {
 		return 0, nil, err
 	}
@@ -694,6 +726,8 @@ type verifyOpts struct {
 	// check. The verdict on the whole log comes only when verifyEntries
 	// returns: a caller keeps what it saw only if that is nil.
 	visit func(*Event)
+	// stop (optional) is checked before every read (stopReader).
+	stop func() error
 }
 
 // verifyPath verifies the log file at path; a missing file is an empty log.
@@ -709,7 +743,7 @@ func verifyPath(path string, vaultID []byte, keys [][]byte, headSeq uint64, head
 		return fileResult{}, err
 	}
 	defer f.Close()
-	return verifyEntries(f, vaultID, keys, headSeq, headMAC, o)
+	return verifyEntries(stopReader(f, o.stop), vaultID, keys, headSeq, headMAC, o)
 }
 
 // verifyEntries is Verify over the log read from r.
