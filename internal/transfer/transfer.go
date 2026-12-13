@@ -291,14 +291,6 @@ type hwKeyFile struct {
 	Expires     int64  `json:"expires"`
 }
 
-// pendingKeyID is the 16-byte "vault id" the temporary request key is
-// enrolled for (backends bind keys to a vault id; Windows Hello wants 16
-// bytes).
-func pendingKeyID() []byte {
-	h := sha256.Sum256([]byte("coffer pending-enroll key v1"))
-	return h[:16]
-}
-
 func pendingPrompt() hw.Prompt {
 	return hw.SanitizePrompt(hw.Prompt{Item: "pending enrollment request", Reason: "open"}, hw.CleanText)
 }
@@ -319,9 +311,11 @@ func newSeedKey(be hw.Backend, r *Request) (keyFile, seedKey []byte, err error) 
 		if _, err := rand.Read(hk.Auth); err != nil {
 			return nil, nil, err
 		}
-		hk.Handle, err = ab.EnrollAuth(pendingKeyID(), hk.Auth)
+		hk.Handle, err = ab.EnrollAuth(hw.PendingEnrollKeyID(), hk.Auth)
 	} else {
-		hk.Handle, err = be.Enroll(pendingKeyID())
+		// A backend that implements hw.RequestKeyDeleter keeps this key
+		// apart from vault keys (for example under its own name).
+		hk.Handle, err = be.Enroll(hw.PendingEnrollKeyID())
 	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("transfer: create the request's %s key: %w", be.Name(), err)
@@ -331,7 +325,7 @@ func newSeedKey(be hw.Backend, r *Request) (keyFile, seedKey []byte, err error) 
 		keyFile, err = json.Marshal(hk)
 	}
 	if err != nil {
-		_ = be.Delete(hk.Handle)
+		_ = deleteRequestKey(be, hk.Handle)
 		secmem.Wipe(seedKey)
 		return nil, nil, err
 	}
@@ -397,7 +391,10 @@ type keyIdentifier interface {
 // coffer's). pending-enroll.key is not authenticated, and the request key
 // is enrolled by the same backend as the vault's device key, so it refuses
 // (audit finding A-02, fail closed) to delete a key that is, or might be,
-// the device key of the vault at store.VaultPath(): see guardVaultKey.
+// the device key of the vault at store.VaultPath(): see guardVaultKey. A
+// backend that tells request keys apart (hw.RequestKeyDeleter: Windows
+// Hello, Secure Enclave, the fake) then deletes only a request key, so a
+// planted handle cannot name any other vault key of the user either.
 func deleteHWKey(known hw.Backend, hk hwKeyFile) error {
 	be, err := backendFor(known, hk.Backend)
 	if err != nil {
@@ -406,10 +403,20 @@ func deleteHWKey(known hw.Backend, hk hwKeyFile) error {
 	if err := guardVaultKey(be, hk); err != nil {
 		return err
 	}
-	if err := be.Delete(hk.Handle); err != nil {
+	if err := deleteRequestKey(be, hk.Handle); err != nil {
 		return fmt.Errorf("transfer: delete the request's %s key: %w", hk.Backend, err)
 	}
 	return nil
+}
+
+// deleteRequestKey deletes the request key handle names: with
+// DeleteRequestKey when be implements hw.RequestKeyDeleter (it refuses
+// every key that is not a request key), else with Delete.
+func deleteRequestKey(be hw.Backend, handle []byte) error {
+	if d, ok := be.(hw.RequestKeyDeleter); ok {
+		return d.DeleteRequestKey(handle)
+	}
+	return be.Delete(handle)
 }
 
 // guardVaultKey returns an error if deleting hk.Handle on be could delete

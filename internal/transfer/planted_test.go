@@ -284,3 +284,51 @@ func TestShredRegularFile(t *testing.T) {
 		t.Fatalf("shred of a missing file = %v, want not-exist", err)
 	}
 }
+
+// A-02 hardening (F-A/F-C handoff): with a backend that tells request keys
+// apart (hw.RequestKeyDeleter), a planted pending-enroll.key naming any
+// other vault key of the user, not only this data directory's, deletes
+// nothing.
+func TestPlantedHandleOfAnotherVaultKeyNotDeleted(t *testing.T) {
+	m := newMachine(t)
+	m.use()
+	fake := m.be
+	hw.Register(fake.Name(), func(string) (hw.Backend, error) { return fake, nil })
+	v := oldVault(t, m)
+	v.Close()
+	// A vault key of another vault (another data directory).
+	otherKey, err := fake.Enroll(bytes.Repeat([]byte{0x77}, 16))
+	if err != nil {
+		t.Fatal(err)
+	}
+	kf, _ := json.Marshal(map[string]any{"backend": fake.Name(), "handle": otherKey, "fingerprint": "AAAAAAAA", "expires": 1})
+	if err := os.WriteFile(filepath.Join(m.dir, pendingKeyName), kf, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(m.dir, pendingName), []byte("junk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ClearPendingWith(fake); !errors.Is(err, hw.ErrNotRequestKey) {
+		t.Fatalf("ClearPendingWith = %v, want ErrNotRequestKey", err)
+	}
+	if n := countCalls(fake.Calls(), "Delete"); n != 0 {
+		t.Fatalf("%d Delete calls", n)
+	}
+	if _, err := fake.Secret(otherKey, hw.Prompt{}); err != nil {
+		t.Fatalf("the other vault's key was deleted: %v", err)
+	}
+	for _, f := range []string{pendingName, pendingKeyName} {
+		if _, err := os.Lstat(filepath.Join(m.dir, f)); !os.IsNotExist(err) {
+			t.Fatalf("%s kept: %v", f, err)
+		}
+	}
+}
+
+// The request key is enrolled for hw.PendingEnrollKeyID (the value
+// transfer used before it moved to hw).
+func TestPendingKeyIDIsHw(t *testing.T) {
+	h := sha256.Sum256([]byte("coffer pending-enroll key v1"))
+	if !bytes.Equal(hw.PendingEnrollKeyID(), h[:16]) {
+		t.Fatal("hw.PendingEnrollKeyID changed: pending requests of older builds would not open")
+	}
+}

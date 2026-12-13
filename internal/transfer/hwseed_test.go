@@ -107,6 +107,11 @@ func TestPendingSeedSealedWithHardware(t *testing.T) {
 	if c := fake.Calls(); count(c, "Delete") != 3 || count(c, "Secret:") != secrets {
 		t.Fatalf("after expiry: %q", c)
 	}
+	// Every deletion of a request key went through DeleteRequestKey, which
+	// refuses vault keys (A-02 hardening): never the plain Delete.
+	if c := fake.Calls(); countCalls(c, "DeleteRequestKey") != 3 || countCalls(c, "Delete") != 0 {
+		t.Fatalf("request keys deleted with Delete: %q", c)
+	}
 	for _, f := range []string{pendingName, pendingKeyName} {
 		if _, err := os.Stat(filepath.Join(m.dir, f)); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("%s left after expiry: %v", f, err)
