@@ -102,12 +102,27 @@ func tag(key, hdr, out []byte) {
 	m.Sum(out[:0])
 }
 
-// Bind returns HMAC-SHA-256(key, "coffer knock bind" ‖ ekm). The caller
-// gets ekm from ExportKeyingMaterial("coffer knock bind", nonce[:], 32) on
-// the TLS connection that followed the knock.
-func Bind(key []byte, ekm []byte) [32]byte {
+// Direction says which side of the TLS connection sends a Bind value. It is
+// MACed into the value, so a value echoed back by the peer never verifies.
+type Direction byte
+
+const (
+	// ClientToServer is the value the client sends.
+	ClientToServer Direction = 1
+	// ServerToClient is the value the server sends.
+	ServerToClient Direction = 2
+)
+
+// Bind returns HMAC-SHA-256(key, "coffer knock bind" ‖ dir ‖ ekm), with dir
+// as one byte. The caller gets ekm from
+// ExportKeyingMaterial("coffer knock bind", nonce[:], 32) on the TLS
+// connection that followed the knock. Each side sends the value for its own
+// direction and checks the peer's against the other direction, with
+// hmac.Equal.
+func Bind(key, ekm []byte, dir Direction) [32]byte {
 	m := hmac.New(sha256.New, key)
 	m.Write([]byte(bindLabel))
+	m.Write([]byte{byte(dir)})
 	m.Write(ekm)
 	var out [32]byte
 	m.Sum(out[:0])
@@ -115,7 +130,10 @@ func Bind(key []byte, ekm []byte) [32]byte {
 }
 
 // Checker verifies knocks on the server. It is safe for concurrent use.
-// Set Keys and Now before the first Check; do not change them afterwards.
+// Build it with NewChecker: a Checker not built that way (a literal, the
+// zero value or nil) refuses every knock. Keys and Now may be replaced
+// before the first Check, not afterwards; if either is nil, every knock is
+// refused.
 type Checker struct {
 	// Keys returns the currently valid knock keys (current first, then
 	// previous ones still in their grace period). It is called once per
@@ -129,6 +147,9 @@ type Checker struct {
 	hmacHook func()
 	// maxTotal is the global cap (MaxNonces; lowered by tests).
 	maxTotal int
+
+	// ready is set only by NewChecker.
+	ready bool
 
 	mu        sync.Mutex
 	seen      map[[32]byte]struct{}
@@ -148,6 +169,7 @@ func NewChecker(keys func() [][]byte) *Checker {
 	return &Checker{
 		Keys:      keys,
 		Now:       time.Now,
+		ready:     true,
 		maxTotal:  MaxNonces,
 		seen:      make(map[[32]byte]struct{}),
 		perSource: make(map[netip.Addr]int),
@@ -159,6 +181,9 @@ func NewChecker(keys func() [][]byte) *Checker {
 // Bind). Any failure returns ok = false and no detail: the server must
 // close the connection silently whatever the reason.
 func (c *Checker) Check(pkt [Size]byte, src netip.Addr) (nonce [32]byte, key []byte, ok bool) {
+	if c == nil || !c.ready || c.Keys == nil || c.Now == nil {
+		return nonce, nil, false
+	}
 	// Cheap header checks first: no HMAC for a malformed packet.
 	if pkt[0] != Version {
 		return nonce, nil, false

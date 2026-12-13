@@ -359,15 +359,52 @@ func TestCheckConcurrent(t *testing.T) {
 
 func TestBind(t *testing.T) {
 	ekm := bytes.Repeat([]byte{7}, 32)
-	m := hmac.New(sha256.New, key1)
-	m.Write([]byte("coffer knock bind"))
-	m.Write(ekm)
-	var want [32]byte
-	copy(want[:], m.Sum(nil))
-	if Bind(key1, ekm) != want {
+	want := func(key []byte, dir byte) [32]byte {
+		m := hmac.New(sha256.New, key)
+		m.Write([]byte("coffer knock bind"))
+		m.Write([]byte{dir})
+		m.Write(ekm)
+		var w [32]byte
+		copy(w[:], m.Sum(nil))
+		return w
+	}
+	c2s, s2c := Bind(key1, ekm, ClientToServer), Bind(key1, ekm, ServerToClient)
+	if c2s != want(key1, 1) || s2c != want(key1, 2) {
 		t.Fatal("Bind mismatch")
 	}
-	if Bind(key2, ekm) == want {
+	// An echo is useless: each value verifies only for its own direction.
+	if c2s == s2c {
+		t.Fatal("directions give the same value")
+	}
+	if Bind(key2, ekm, ClientToServer) == c2s {
 		t.Fatal("Bind ignores key")
+	}
+	if Bind(key1, bytes.Repeat([]byte{8}, 32), ClientToServer) == c2s {
+		t.Fatal("Bind ignores ekm")
+	}
+}
+
+// TestCheckerNotFromNewChecker: a Checker literal or nil pointer must
+// refuse every knock without panicking.
+func TestCheckerNotFromNewChecker(t *testing.T) {
+	p, _ := mustMake(t, key1, t0)
+	for name, c := range map[string]*Checker{
+		"nil":     nil,
+		"zero":    {},
+		"literal": {Keys: func() [][]byte { return [][]byte{key1} }, Now: func() time.Time { return t0 }},
+	} {
+		if _, _, ok := c.Check(p, srcA); ok {
+			t.Errorf("%s Checker accepted a knock", name)
+		}
+	}
+	// NewChecker with nil hooks refuses too.
+	c := NewChecker(nil)
+	if _, _, ok := c.Check(p, srcA); ok {
+		t.Error("nil Keys accepted")
+	}
+	c = NewChecker(func() [][]byte { return [][]byte{key1} })
+	c.Now = nil
+	if _, _, ok := c.Check(p, srcA); ok {
+		t.Error("nil Now accepted")
 	}
 }
