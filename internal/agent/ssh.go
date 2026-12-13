@@ -369,12 +369,13 @@ type refusal struct {
 
 // refusalState is the limiter's state (s.mu).
 type refusalState struct {
-	buckets map[refusalKey]*refusal
-	start   time.Time      // start of the current window
-	n       int            // entries written in the window
-	perExe  map[string]int // entries written per executable in the window
-	noticed bool           // the cap notice was written in the window
-	timer   *time.Timer    // flushes at the end of a window with suppressions
+	buckets  map[refusalKey]*refusal
+	start    time.Time      // start of the current window
+	n        int            // entries written in the window
+	perExe   map[string]int // entries written per executable in the window
+	noticed  bool           // the cap notice was written in the window
+	timer    *time.Timer    // flushes at the end of a window with suppressions
+	timerGen uint64         // bumped for every timer scheduled; a callback with an older one is stale
 }
 
 func (s *Server) refusalNow() time.Time {
@@ -470,9 +471,17 @@ func (s *Server) suppressRefusal(rf *refusal, subject, capExe string) {
 	}
 	if rs.timer == nil && !s.stopping {
 		left := refusalWindow - s.refusalNow().Sub(rs.start)
+		rs.timerGen++
+		gen := rs.timerGen
 		rs.timer = time.AfterFunc(max(left, 0), func() {
 			s.mu.Lock()
 			defer s.mu.Unlock()
+			if s.refusals.timerGen != gen || s.refusals.timer == nil {
+				// Stale (V-AB-04): it fired while a flush already ended
+				// its window (Stop came too late); a later window may
+				// have its own timer now.
+				return
+			}
 			s.refusals.timer = nil
 			s.flushRefusals()
 		})

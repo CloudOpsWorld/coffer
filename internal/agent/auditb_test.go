@@ -646,3 +646,38 @@ func TestIdleExpiryCheckedOnRequest(t *testing.T) {
 		t.Fatalf("lock entry %+v", ev)
 	}
 }
+
+// V-AB-04: a flush timer callback that fired but was still waiting for
+// s.mu when the window was flushed (Stop returned false) is stale: it must
+// neither drop the next window's timer nor flush that window early.
+func TestStaleRefusalTimerIgnored(t *testing.T) {
+	e := newEnv(t, soft.NewPresence(true), 0)
+	now := time.Now().Round(0)
+	s := e.srv
+	s.mu.Lock()
+	s.refusalClock = func() time.Time { return now }
+	rs := &s.refusals
+	rs.buckets, rs.perExe = map[refusalKey]*refusal{}, map[string]int{}
+	k := refusalKey{"/bin/a", "unknown-key"}
+	// A window that has already ended: its timer fires at once and blocks
+	// on s.mu.
+	rs.start = now.Add(-refusalWindow)
+	rs.buckets[k] = &refusal{}
+	s.suppressRefusal(rs.buckets[k], "SHA256:x", "")
+	time.Sleep(100 * time.Millisecond)
+	s.flushRefusals() // the stale callback is now waiting
+	rs.buckets[k] = &refusal{}
+	s.suppressRefusal(rs.buckets[k], "SHA256:y", "") // the new window's timer
+	next := rs.timer
+	s.mu.Unlock()
+	time.Sleep(100 * time.Millisecond)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if next == nil || rs.timer != next {
+		t.Fatal("the new window's flush timer was dropped by a stale callback")
+	}
+	if rf := rs.buckets[k]; rf == nil || rf.suppressed != 1 {
+		t.Fatalf("the new window was flushed early: %+v", rf)
+	}
+	rs.timer.Stop()
+}
