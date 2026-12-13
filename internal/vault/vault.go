@@ -1422,7 +1422,13 @@ func fieldSource(f Field) string {
 // and secret file values count by size; an item with a locked file field
 // counts its whole lock blob. Caller holds the lock.
 func (v *Vault) checkFileTotal(idx int, rec *itemJSON) error {
-	total := fileBytes(rec)
+	return v.checkFileBytes(idx, fileBytes(rec))
+}
+
+// checkFileBytes is checkFileTotal with the file bytes n of the item that
+// replaces the one at idx. Caller holds the lock.
+func (v *Vault) checkFileBytes(idx, n int) error {
+	total := n
 	for i := range v.items {
 		if i != idx {
 			total += fileBytes(&v.items[i])

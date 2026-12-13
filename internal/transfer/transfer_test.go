@@ -642,3 +642,48 @@ func TestPendingStatusTouchesNothing(t *testing.T) {
 		t.Errorf("files created: %v", ents)
 	}
 }
+
+// A locked item crosses a device transfer with its lock (blob byte for
+// byte: internal/vault TestLockBlobSurvivesTransfer) and still opens with
+// its item lock password on the new machine.
+func TestTransferKeepsItemLock(t *testing.T) {
+	oldM, newM := newMachine(t), newMachine(t)
+	v := oldVault(t, oldM)
+	defer v.Close()
+	lockPw := []byte("Tr0ub4dor&3 lock")
+	kdf := vault.LockKDF{Memory: 8192, Time: 1, Threads: 1}
+	c, err := v.PreparePut(vault.Item{Name: "card", Type: vault.TypeCard, Fields: []vault.Field{
+		{Name: "pin", Kind: vault.KindPIN, Level: vault.LevelLocked},
+	}}, map[string][]byte{"pin": []byte("9731")}, nil, lockPw, kdf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.ApplyChange(c); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := v.Get("card")
+	req, copied := approveAndCopy(t, oldM, newM, v, time.Now())
+	defer req.Wipe()
+	w, _, err := Complete(copied, req, fpOf(v), newPass, newM.be, newM.ctr, nil)
+	if err != nil {
+		t.Fatalf("Complete: %v", err)
+	}
+	defer w.Close()
+	it, err := w.Get("card")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if it.Lock == nil || *it.Lock != *before.Lock {
+		t.Fatalf("lock after transfer %+v, before %+v", it.Lock, before.Lock)
+	}
+	s, err := w.RevealLocked(it.ID, it.Version, "pin", lockPw)
+	if err != nil || string(s) != "9731" {
+		t.Fatalf("RevealLocked after transfer: %q %v", s, err)
+	}
+	if _, err := w.RevealLocked(it.ID, it.Version, "pin", []byte("zebra-quartz-lamp")); !errors.Is(err, vault.ErrWrongLockPassword) {
+		t.Fatalf("wrong password after transfer: %v", err)
+	}
+}

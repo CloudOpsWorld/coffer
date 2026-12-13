@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -636,6 +637,9 @@ func TestLockBlobTooLargeRefused(t *testing.T) {
 		fields = append(fields, Field{Name: name, Kind: KindFile, Level: LevelLocked, FileName: name + ".bin"})
 		vals[name] = big
 	}
+	if err := v.CheckPut(Item{Name: "files", Type: TypeCustom, Fields: fields}, vals, nil, lockPw, testLockKDF); err == nil || !strings.Contains(err.Error(), "lock blob") {
+		t.Fatalf("CheckPut of an oversized new lock: %v", err)
+	}
 	_, err := v.PreparePut(Item{Name: "files", Type: TypeCustom, Fields: fields}, vals, nil, lockPw, testLockKDF)
 	if err == nil || !strings.Contains(err.Error(), "lock blob") {
 		t.Fatalf("oversized new lock: %v", err)
@@ -648,6 +652,14 @@ func TestLockBlobTooLargeRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	it := mustGet(t, v, "files")
+	raised := it
+	raised.Fields = slices.Clone(it.Fields)
+	for i := range raised.Fields {
+		raised.Fields[i].Level = LevelLocked
+	}
+	if err := v.CheckPut(raised, nil, nil, lockPw, testLockKDF); err == nil || !strings.Contains(err.Error(), "lock blob") {
+		t.Fatalf("CheckPut raising secret files into an oversized lock: %v", err)
+	}
 	if _, err := v.PrepareLockSet(it.ID, it.Version, []string{"f1", "f2", "f3"}, lockPw, testLockKDF); err == nil || !strings.Contains(err.Error(), "lock blob") {
 		t.Fatalf("oversized lock-set: %v", err)
 	}
@@ -802,4 +814,84 @@ func FuzzDecodeLockPlain(f *testing.F) {
 			t.Fatal("decode/encode does not round-trip")
 		}
 	})
+}
+
+// The vault file total is judged from lengths before the prompt (CheckPut)
+// and before any derivation (PreparePut).
+func TestCheckPutFileTotal(t *testing.T) {
+	e := newEnv(t, soft.NewNone())
+	v, _ := e.create(t)
+	file := bytes.Repeat([]byte("f"), MaxFileValue)
+	for i := range MaxVaultFiles / MaxFileValue {
+		it := Item{Name: fmt.Sprintf("file-%d", i), Type: TypeFile, Fields: []Field{{Name: "file", Kind: KindFile, Level: LevelSecret, FileName: "a.bin"}}}
+		if err := v.Put(it, map[string][]byte{"file": file}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n := countDerives(t)
+	for _, level := range []Level{LevelPlain, LevelSecret, LevelLocked} {
+		it := Item{Name: "one-more", Type: TypeFile, Fields: []Field{{Name: "file", Kind: KindFile, Level: level, FileName: "b.bin"}}}
+		vals := map[string][]byte{"file": []byte("x")}
+		var newLock []byte
+		if level == LevelLocked {
+			newLock = lockPw
+		}
+		if err := v.CheckPut(it, vals, nil, newLock, testLockKDF); err == nil || !strings.Contains(err.Error(), "file fields would hold") {
+			t.Fatalf("CheckPut over the file total (%s): %v", level, err)
+		}
+		if _, err := v.PreparePut(it, vals, nil, newLock, testLockKDF); err == nil || !strings.Contains(err.Error(), "file fields would hold") {
+			t.Fatalf("PreparePut over the file total (%s): %v", level, err)
+		}
+	}
+	if n.Load() != 0 {
+		t.Fatalf("%d derivations for changes over the file total", n.Load())
+	}
+	// Replacing a file of the same size stays within the total.
+	it := mustGet(t, v, "file-0")
+	if err := v.CheckPut(it, map[string][]byte{"file": file}, nil, nil, testLockKDF); err != nil {
+		t.Fatalf("CheckPut replacing a file: %v", err)
+	}
+}
+
+// A device transfer (transfer slot, OpenWithTransferKey, SaveNew on the
+// new machine) carries the lock blob byte for byte; it still opens with
+// the item lock password there.
+func TestLockBlobSurvivesTransfer(t *testing.T) {
+	src := newEnv(t, soft.NewFakeHardware())
+	v, _ := src.create(t)
+	it := putLockedCard(t, v, "card")
+	before := lockRec(t, v, it.ID)
+	tk := transferKey(t)
+	if err := v.AddTransferSlot(tk.KEM().Public(), time.Now().Add(15*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	dst := newEnv(t, soft.NewFakeHardware())
+	w, err := OpenWithTransferKey(src.path, tk.KEM(), dst.ctr, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err := w.EnrollDevice(pass, dst.be); err != nil {
+		t.Fatal(err)
+	}
+	w.RemoveTransferSlots()
+	if err := w.SaveNew(dst.path); err != nil {
+		t.Fatalf("SaveNew: %v", err)
+	}
+	x := dst.open(t, pass)
+	xit := mustGet(t, x, "card")
+	after := lockRec(t, x, xit.ID)
+	if !bytes.Equal(before.Blob, after.Blob) || !bytes.Equal(before.Salt, after.Salt) ||
+		before.Version != after.Version || before.KDF != after.KDF {
+		t.Fatal("the transferred lock differs")
+	}
+	if got := revealLocked(t, x, xit, "pin", lockPw); got != pinMark {
+		t.Fatalf("pin after transfer = %q", got)
+	}
+	if _, err := x.RevealLocked(xit.ID, xit.Version, "pin", lockPw2); !errors.Is(err, ErrWrongLockPassword) {
+		t.Fatalf("wrong password after transfer: %v", err)
+	}
 }

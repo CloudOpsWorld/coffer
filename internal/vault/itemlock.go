@@ -446,6 +446,7 @@ type fieldSrc struct {
 	from      string
 	fromLevel Level
 	check     bool // validate the value against the field's (new) kind
+	size      int  // the value's length, from lengths only; -1: in the old blob
 }
 
 // putPlan is the snapshot PreparePut takes under v.mu.
@@ -509,7 +510,12 @@ func (v *Vault) PreparePut(it Item, values map[string][]byte, lockPass, newLockP
 // CheckPut runs the checks of PreparePut that need no secret (none is
 // opened, validated or derived): for callers that must refuse a change
 // before asking for presence. PreparePut runs them again. Errors are those
-// of PreparePut, ErrLockPasswordNeeded included.
+// of PreparePut, ErrLockPasswordNeeded included; sizes (the lock blob and
+// the vault's file total) are judged from lengths. What PreparePut and
+// ApplyChange can still refuse afterwards needs a secret: a wrong lock
+// password, a blob that does not match its fields, a kept secret or
+// locked value that fails its new kind, and sizes that depend on values
+// inside an existing lock blob.
 func (v *Vault) CheckPut(it Item, values map[string][]byte, lockPass, newLockPass []byte, kdf LockKDF) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -552,8 +558,7 @@ func (v *Vault) planPutLocked(it Item, values map[string][]byte, lockPass, newLo
 			s.val = val
 		}
 	}
-	// Kept values entering a new blob are judged before any derivation, and
-	// so is the blob size when every locked value is known.
+	// Kept values entering a new blob are judged before any derivation.
 	if p.newLock || p.old != nil {
 		for i := range c.rec.Fields {
 			f, s := &c.rec.Fields[i], &p.srcs[i]
@@ -562,11 +567,6 @@ func (v *Vault) planPutLocked(it Item, values map[string][]byte, lockPass, newLo
 					return nil, fmt.Errorf("field %q: %w", f.Name, err)
 				}
 				s.check = false
-			}
-		}
-		if es, known := p.lockedKnown(); known && len(es) > 0 {
-			if err := checkLockBlobSize(lockPlainSize(es)); err != nil {
-				return nil, err
 			}
 		}
 	}
@@ -648,6 +648,7 @@ func (v *Vault) checkPutLocked(it Item, values map[string][]byte, lockPass, newL
 			if err := ValidateValue(f.Kind, nv, fj.FileName); err != nil {
 				return nil, nil, fmt.Errorf("field %q: %w", f.Name, err)
 			}
+			p.srcs[i].size = len(nv)
 		} else {
 			switch {
 			case old == nil && f.From != "":
@@ -665,6 +666,14 @@ func (v *Vault) checkPutLocked(it Item, values map[string][]byte, lockPass, newL
 				}
 			}
 			p.srcs[i] = fieldSrc{from: of.Name, fromLevel: of.Level, check: changed && of.Level != LevelPlain}
+			switch of.Level {
+			case LevelPlain:
+				p.srcs[i].size = len(of.Value)
+			case LevelSecret:
+				p.srcs[i].size = max(len(of.Sealed)-gcmOverhead, 0)
+			default:
+				p.srcs[i].size = -1
+			}
 		}
 		finalLocked = finalLocked || f.Level == LevelLocked
 		c.rec.Fields[i] = fj
@@ -701,7 +710,73 @@ func (v *Vault) checkPutLocked(it Item, values map[string][]byte, lockPass, newL
 		}
 		p.newLock = true
 	}
+	if err := v.checkPutSizesLocked(p, old); err != nil {
+		return nil, nil, err
+	}
 	return p, old, nil
+}
+
+// checkPutSizesLocked judges the sizes of a planned Put from lengths only:
+// the new lock blob (MaxLockBlob) when every locked value's size is known
+// (always for a new lock), and the vault's file total (MaxVaultFiles)
+// when the item's file bytes are known. What depends on values inside the
+// old blob is judged after it is opened (finish, ApplyChange). Caller
+// holds v.mu.
+func (v *Vault) checkPutSizesLocked(p *putPlan, old *itemJSON) error {
+	rec := &p.c.rec
+	blob := -1 // the item's lock blob size; -1: unknown
+	switch {
+	case rec.Lock != nil:
+		blob = len(rec.Lock.Blob) // kept as is
+	case p.newLock || p.old != nil:
+		n, nLocked := 3, 0
+		for i := range rec.Fields {
+			f := &rec.Fields[i]
+			if f.Level != LevelLocked {
+				continue
+			}
+			if p.srcs[i].size < 0 {
+				n = -1
+				break
+			}
+			nLocked++
+			n += 2 + len(f.Name) + 2 + len(f.Kind) + 2 + len(f.FileName) + 4 + p.srcs[i].size
+		}
+		switch {
+		case n < 0:
+		case nLocked == 0:
+			blob = 0 // the lock is dropped
+		default:
+			if err := checkLockBlobSize(n); err != nil {
+				return err
+			}
+			blob = n + gcmOverhead
+		}
+	}
+	files, lockedFile := 0, false
+	for i := range rec.Fields {
+		f := &rec.Fields[i]
+		switch {
+		case f.Kind != KindFile:
+		case f.Level == LevelLocked:
+			lockedFile = true
+		case p.srcs[i].size < 0:
+			return nil // a value from the old blob: ApplyChange judges it
+		default:
+			files += p.srcs[i].size
+		}
+	}
+	if lockedFile {
+		if blob < 0 {
+			return nil
+		}
+		files += blob
+	}
+	idx := -1
+	if old != nil {
+		idx = v.findID(old.ID)
+	}
+	return v.checkFileBytes(idx, files)
 }
 
 // finish runs the item-lock crypto of a planned Put without v.mu and
@@ -748,7 +823,10 @@ func (p *putPlan) finish(lockPass, newLockPass []byte, kdf LockKDF) (_ *Change, 
 				s.check = false
 			}
 		}
-		es, _ := p.lockedKnown()
+		es, known := p.lockedKnown()
+		if !known {
+			return nil, formatErr("item lock blob lacks a locked field")
+		}
 		if len(es) == 0 {
 			rec.Lock = nil // no field stays locked
 		} else {
