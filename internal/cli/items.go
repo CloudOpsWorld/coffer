@@ -88,12 +88,111 @@ func cmdAdd(e *Env, args []string) error {
 		return err
 	}
 	defer c.Close()
-	m, err := c.Put(agent.PutArgs{Name: pos[0], Type: *typ, Tags: f.tags, Fields: fields, Policy: pol, GraceMinutes: grace}, secret)
+	main, kind := mainField(*typ)
+	specs := []agent.FieldSpec{{Name: main, Kind: string(kind), Level: string(vault.LevelSecret)}}
+	values := map[string][]byte{main: secret}
+	for _, k := range sortedKeys(fields) {
+		if k == main {
+			return notPlainField(k)
+		}
+		if v := fields[k]; v != "" {
+			specs = append(specs, agent.FieldSpec{Name: k, Kind: plainKind(v), Level: string(vault.LevelPlain)})
+			values[k] = []byte(v)
+		}
+	}
+	m, err := c.Put(agent.PutArgs{Name: pos[0], Type: *typ, Tags: f.tags, Fields: specs, Policy: pol, GraceMinutes: grace},
+		values, nil, nil)
 	if err != nil {
 		return putErr(err)
 	}
 	fmt.Fprintf(e.Stderr, "added %s (%s)\n", clean(m.Name), m.Type)
 	return nil
+}
+
+// mainField returns the Main field of item type typ (a v1 name accepted)
+// and its template kind: what `add` and `edit --secret` set and `get`
+// prints. Custom items have none: they use a secret text field "secret".
+func mainField(typ string) (string, vault.FieldKind) {
+	t, _ := vault.LegacyType(typ)
+	ti, _ := vault.TypeOf(t)
+	for _, f := range ti.Fields {
+		if f.Name == ti.Main {
+			return f.Name, f.Kind
+		}
+	}
+	return "secret", vault.KindText
+}
+
+// plainKind is the kind of a new --field: text, or multiline if the value
+// has a newline.
+func plainKind(v string) string {
+	if strings.Contains(v, "\n") {
+		return string(vault.KindMultiline)
+	}
+	return string(vault.KindText)
+}
+
+func notPlainField(name string) error {
+	return fmt.Errorf("field %q is not a plain field of the item", clean(name))
+}
+
+// editFields applies edit's changes to cur's field list: a type change
+// carries the old Main field's value to the new type's Main field, a new
+// secret goes to the Main field (added, or raised from plain), and --field
+// values set plain fields (new ones are text or multiline; an empty value
+// deletes the field). changed reports whether the list differs from cur's
+// (else the put keeps it: Fields nil).
+func editFields(cur agent.ItemMeta, newType string, fields map[string]string, hasSecret bool) (specs []agent.FieldSpec, main string, changed bool, err error) {
+	for _, f := range cur.Fields {
+		specs = append(specs, agent.FieldSpec{Name: f.Name, Kind: f.Kind, Level: f.Level})
+	}
+	find := func(name string) int {
+		return slices.IndexFunc(specs, func(f agent.FieldSpec) bool { return f.Name == name })
+	}
+	finType := cur.Type
+	if t, ok := vault.LegacyType(newType); ok {
+		finType = string(t)
+	}
+	main, kind := mainField(finType)
+	if finType != cur.Type {
+		oldMain, _ := mainField(cur.Type)
+		if i := find(oldMain); i >= 0 {
+			if j := find(main); j >= 0 && j != i {
+				return nil, "", false, fmt.Errorf("the item already has a field %q", clean(main))
+			}
+			specs[i] = agent.FieldSpec{Name: main, Kind: string(kind), Level: specs[i].Level, From: oldMain}
+			changed = true
+		}
+	}
+	if hasSecret {
+		switch i := find(main); {
+		case i < 0:
+			specs = append(specs, agent.FieldSpec{Name: main, Kind: string(kind), Level: string(vault.LevelSecret)})
+			changed = true
+		case specs[i].Level == string(vault.LevelPlain):
+			// A plain field of that name (a v1 item without a secret
+			// migrated it as a custom field): the secret never goes into a
+			// plain field.
+			specs[i].Level = string(vault.LevelSecret)
+			changed = true
+		}
+	}
+	for _, f := range sortedKeys(fields) {
+		val, i := fields[f], find(f)
+		if f == main || i >= 0 && specs[i].Level != string(vault.LevelPlain) {
+			return nil, "", false, notPlainField(f)
+		}
+		switch {
+		case val == "" && i >= 0:
+			specs = slices.Delete(specs, i, i+1)
+			changed = true
+		case val == "":
+		case i < 0:
+			specs = append(specs, agent.FieldSpec{Name: f, Kind: plainKind(val), Level: string(vault.LevelPlain)})
+			changed = true
+		}
+	}
+	return specs, main, changed, nil
 }
 
 func putErr(err error) error {
@@ -160,7 +259,7 @@ func cmdEdit(e *Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	p := agent.PutArgs{ID: cur.ID, Name: *newName, Type: *typ, Fields: fields}
+	p := agent.PutArgs{ID: cur.ID, Name: *newName, Type: *typ}
 	if len(f.tags) > 0 {
 		p.Tags = f.tags
 	} else if *clearTags {
@@ -177,14 +276,29 @@ func cmdEdit(e *Env, args []string) error {
 	} else if *confirm {
 		p.Policy = vault.PolicyConfirm
 	}
-	var secret []byte
-	if *newSecret || *fromStdin {
-		if secret, err = readItemSecret(e, *fromStdin, cur.Name); err != nil {
+	hasSecret := *newSecret || *fromStdin
+	specs, main, changed, err := editFields(cur, *typ, fields, hasSecret)
+	if err != nil {
+		return err
+	}
+	if changed {
+		p.Fields = specs
+	}
+	values := map[string][]byte{}
+	for k, v := range fields {
+		if v != "" {
+			values[k] = []byte(v)
+		}
+	}
+	if hasSecret {
+		secret, err := readItemSecret(e, *fromStdin, cur.Name)
+		if err != nil {
 			return err
 		}
 		defer secmem.Wipe(secret)
+		values[main] = secret
 	}
-	m, err := c.Put(p, secret)
+	m, err := c.Put(p, values, nil, nil)
 	if err != nil {
 		return putErr(err)
 	}
@@ -236,7 +350,7 @@ func cmdLs(e *Env, args []string) error {
 		return err
 	}
 	defer c.Close()
-	items, err := c.List()
+	items, err := c.List(agent.ListFilter{})
 	if err != nil {
 		return err
 	}
@@ -282,8 +396,14 @@ func cmdShow(e *Env, args []string) error {
 	if len(m.Tags) > 0 {
 		fmt.Fprintf(tw, "tags:\t%s\n", clean(strings.Join(m.Tags, ", ")))
 	}
-	for _, k := range sortedKeys(m.Fields) {
-		fmt.Fprintf(tw, "%s:\t%s\n", clean(k), clean(m.Fields[k]))
+	plain := map[string]string{}
+	for _, f := range m.Fields {
+		if f.Level == string(vault.LevelPlain) && f.Kind != string(vault.KindFile) {
+			plain[f.Name] = f.Value
+		}
+	}
+	for _, k := range sortedKeys(plain) {
+		fmt.Fprintf(tw, "%s:\t%s\n", clean(k), clean(plain[k]))
 	}
 	fmt.Fprintf(tw, "version:\t%d\n", m.Version)
 	fmt.Fprintf(tw, "created:\t%s\n", m.Created.Local().Format(time.RFC3339))
@@ -364,8 +484,11 @@ func putSSHKey(e *Env, name string, tags []string, pol string, grace int, priv [
 		return err
 	}
 	defer c.Close()
-	_, err = c.Put(agent.PutArgs{Name: name, Type: string(vault.TypeSSHKey), Tags: tags,
-		Fields: map[string]string{vault.FieldPublicKey: pub}, Policy: pol, GraceMinutes: grace}, priv)
+	_, err = c.Put(agent.PutArgs{Name: name, Type: string(vault.TypeSSHKey), Tags: tags, Policy: pol, GraceMinutes: grace,
+		Fields: []agent.FieldSpec{
+			{Name: vault.FieldPrivateKey, Kind: string(vault.KindSSHPrivateKey), Level: string(vault.LevelSecret)},
+			{Name: vault.FieldPublicKey, Kind: string(vault.KindSSHPublicKey), Level: string(vault.LevelPlain)},
+		}}, map[string][]byte{vault.FieldPrivateKey: priv, vault.FieldPublicKey: []byte(pub)}, nil, nil)
 	if err != nil {
 		return putErr(err)
 	}

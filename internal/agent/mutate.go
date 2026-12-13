@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -50,24 +49,129 @@ import (
 
 const maxGraceMinutes = 1440
 
-// validArgs checks a mutating request's arguments before anything else.
-func validArgs(q *Request) bool {
-	a := q.Args
-	switch q.Op {
-	case "put":
-		if p := a["policy"]; p != "" && p != vault.PolicyConfirm && p != vault.PolicyGrace {
+// validArgs checks a mutating request's arguments before anything else:
+// ErrBadRequest (for put with a detail) if they are malformed.
+func validArgs(q *Request) error {
+	if q.Op == "put" {
+		if !validPutArgs(q.Args) {
+			return ErrBadRequest
+		}
+		_, err := parsePut(q) // field list and values: parsed again by plan
+		return err
+	}
+	if !validOtherArgs(q) {
+		return ErrBadRequest
+	}
+	return nil
+}
+
+func validPutArgs(a map[string]string) bool {
+	if p := a["policy"]; p != "" && p != vault.PolicyConfirm && p != vault.PolicyGrace {
+		return false
+	}
+	g, hasG := a["grace-minutes"]
+	if hasG {
+		if n, err := strconv.Atoi(g); err != nil || n < 1 || n > maxGraceMinutes {
 			return false
 		}
-		g, hasG := a["grace-minutes"]
-		if hasG {
-			if n, err := strconv.Atoi(g); err != nil || n < 1 || n > maxGraceMinutes {
-				return false
+	}
+	if a["id"] == "" && (a["name"] == "" || a["type"] == "") {
+		return false
+	}
+	return a["id"] != "" || a["policy"] != vault.PolicyGrace || hasG // a new grace item needs its window
+}
+
+// badRequest is ErrBadRequest with a detail (never a value).
+func badRequest(format string, args ...any) error {
+	return fmt.Errorf("%w: "+format, append([]any{ErrBadRequest}, args...)...)
+}
+
+// putFields is a put's parsed field list (nil: unchanged) and values (they
+// alias the request's Secret, which is wiped once the request is done).
+type putFields struct {
+	list   []vault.Field
+	values map[string][]byte
+}
+
+// parsePut parses a put's field list ("fields", "field.NAME",
+// "filename.NAME") and its value parts. Names must pass
+// vault.ValidFieldName, kinds and levels must be known, and every part must
+// be a value ("value.NAME"); item lock passwords are refused until Task 6.
+func parsePut(q *Request) (putFields, error) {
+	a := q.Args
+	var pf putFields
+	listed := map[string]bool{}
+	if names, ok := a[argFields]; ok {
+		pf.list = []vault.Field{}
+		if names != "" {
+			for _, n := range strings.Split(names, ",") {
+				if err := vault.ValidFieldName(n); err != nil {
+					return pf, badRequest("field %q: %v", n, err)
+				}
+				if listed[n] {
+					return pf, badRequest("duplicate field %q", n)
+				}
+				listed[n] = true
+				spec := strings.Split(a[fieldPrefix+n], ":")
+				if len(spec) < 2 || len(spec) > 3 {
+					return pf, badRequest("field %q needs KIND:LEVEL[:FROM]", n)
+				}
+				f := vault.Field{Name: n, Kind: vault.FieldKind(spec[0]), Level: vault.Level(spec[1]),
+					FileName: a[fileNamePrefix+n]}
+				if !f.Kind.Valid() {
+					return pf, badRequest("field %q: unknown kind %q", n, spec[0])
+				}
+				if !f.Level.Valid() {
+					return pf, badRequest("field %q: unknown level %q", n, spec[1])
+				}
+				if len(spec) == 3 {
+					if err := vault.ValidFieldName(spec[2]); err != nil {
+						return pf, badRequest("field %q: from %q: %v", n, spec[2], err)
+					}
+					f.From = spec[2]
+				}
+				if f.FileName != "" && f.Kind != vault.KindFile {
+					return pf, badRequest("field %q: only file fields have a file name", n)
+				}
+				pf.list = append(pf.list, f)
 			}
 		}
-		if a["id"] == "" && (a["name"] == "" || a["type"] == "") {
-			return false
+	}
+	for k := range a {
+		n, ok := strings.CutPrefix(k, fieldPrefix)
+		if !ok {
+			n, ok = strings.CutPrefix(k, fileNamePrefix)
 		}
-		return a["id"] != "" || a["policy"] != vault.PolicyGrace || hasG // a new grace item needs its window
+		if ok && !listed[n] {
+			return pf, badRequest("argument %q names no listed field", k)
+		}
+	}
+	if len(q.Secret) > 0 {
+		parts, ok := decodeParts(q.Secret)
+		if !ok {
+			return pf, badRequest("malformed values")
+		}
+		pf.values = make(map[string][]byte, len(parts))
+		for name, val := range parts {
+			n, ok := strings.CutPrefix(name, partValuePrefix)
+			switch {
+			case name == partLock || name == partNewLock:
+				return pf, badRequest("item lock passwords are not supported yet")
+			case !ok:
+				return pf, badRequest("unknown part %q", name)
+			}
+			if err := vault.ValidFieldName(n); err != nil {
+				return pf, badRequest("value for %q: %v", n, err)
+			}
+			pf.values[n] = val
+		}
+	}
+	return pf, nil
+}
+
+func validOtherArgs(q *Request) bool {
+	a := q.Args
+	switch q.Op {
 	case "delete":
 		return a["name"] != ""
 	case "backup":
@@ -103,9 +207,10 @@ type change struct {
 	fingerprint  string // enroll-approve: the request's fingerprint
 	version      uint64
 	put          vault.Item        // final item for put
-	values       map[string][]byte // put: the new plain values (the Main field's value is the request's Secret)
-	main         string            // put: the Main field the request's Secret goes to
+	values       map[string][]byte // put: the new values (aliasing the request's Secret)
 	summary      string            // put: the full change list, for the audit Method
+	action       string            // put: the audit Action (putAction)
+	field        string            // put: the audit Field (putAction)
 }
 
 // plan resolves q against the unlocked vault (s.mu held).
@@ -113,6 +218,10 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 	a := q.Args
 	switch q.Op {
 	case "put":
+		pf, err := parsePut(q)
+		if err != nil {
+			return change{}, err
+		}
 		var cur vault.Item
 		if id := a["id"]; id != "" {
 			c, err := v.Get(id)
@@ -121,61 +230,26 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 			}
 			cur = c
 		}
-		m, err := mergeItem(cur, a, q.Secret != nil)
+		fin, err := mergeItem(cur, a, pf.list)
 		if err != nil {
 			return change{}, err
 		}
-		fin := m.item
-		// Refuse before prompting what Put would refuse after the prompt
-		// (rulings c5/c7): too many fields, bad field names, new values and
-		// kept values that fail their (new) kind. Errors never carry a value.
-		if len(fin.Fields) > vault.MaxFields {
-			return change{}, fmt.Errorf("an item has at most %d fields", vault.MaxFields)
-		}
-		for _, f := range fin.Fields {
-			val, ok := m.values[f.Name]
-			if f.Name == m.main && q.Secret != nil {
-				val, ok = q.Secret, true
-			}
-			if !ok {
-				if err := checkKept(cur, f); err != nil {
-					return change{}, fmt.Errorf("field %q: %w", f.Name, err)
-				}
-				continue
-			}
-			if err := vault.ValidFieldName(f.Name); err != nil {
-				return change{}, err
-			}
-			if err := vault.ValidateValue(f.Kind, val, f.FileName); err != nil {
-				return change{}, fmt.Errorf("field %q: %w", f.Name, err)
-			}
-		}
-		if fin.Policy.Mode == vault.PolicyGrace && (fin.Policy.GraceMinutes < 1 || fin.Policy.GraceMinutes > maxGraceMinutes) {
-			return change{}, ErrBadRequest
-		}
-		// Refuse before prompting what Put would refuse after the prompt
-		// (e.g. a grace ssh key changed to type password).
-		if err := vault.CheckPolicyType(fin.Policy, fin.Type); err != nil {
+		if err := s.checkPut(v, cur, fin, pf.values); err != nil {
 			return change{}, err
 		}
-		// A name equal to another item's name, or to another item's id
-		// (lookups match ids first, so it would shadow that item), is
-		// taken (B-06).
-		if other, err := v.Get(fin.Name); err == nil && other.ID != cur.ID {
-			return change{}, vault.ErrExists
-		}
+		action, field := putAction(cur, fin)
 		if cur.ID == "" {
 			return change{item: fin.Name, reason: fmt.Sprintf("add %s item (policy %s)", fin.Type, policyText(fin.Policy)), put: fin,
-				values: m.values, main: m.main,
+				values: pf.values, action: action, field: field,
 				summary: fmt.Sprintf("added: type %s, policy %s", fin.Type, policyText(fin.Policy))}, nil
 		}
-		short, full := describe(cur, fin, m.plain, q.Secret != nil)
+		short, full := describe(cur, fin, pf.values)
 		item := cur.Name
 		if fin.Name != cur.Name {
 			item += ", rename to " + fin.Name
 		}
 		return change{item: item, reason: "update: " + short, id: cur.ID, version: cur.Version, put: fin,
-			values: m.values, main: m.main, summary: full}, nil
+			values: pf.values, summary: full, action: action, field: field}, nil
 	case "delete":
 		cur, err := v.Get(a["name"])
 		if err != nil {
@@ -297,49 +371,111 @@ func kindAccepts(to, from vault.FieldKind) bool {
 	return false
 }
 
-// mainField returns the field a put's Secret and get address for items
-// of type t, and its kind: the catalogue Main field, or for custom items
-// (which have none) a secret text field called "secret". Part of the v1
-// compat view of put/get, which Task 5 replaces.
-func mainField(t vault.ItemType) (string, vault.FieldKind) {
-	ti, ok := vault.TypeOf(t)
-	if !ok || ti.Main == "" {
-		return "secret", vault.KindText
+// checkPut refuses, before the prompt, what the put of fin (cur: the
+// current item, zero for a new one) with values would fail on after it
+// (rulings c5/c7), without opening any secret (scan ruling: no validation
+// oracle before presence): every value must name a field of the final list
+// and pass its kind (ErrBadRequest), kept values are judged by checkKept,
+// locked fields are refused (Task 6), and vault.CheckPut runs every other
+// secret-free check (field list, policy, names, sizes). Errors never carry
+// a value. s.mu held.
+func (s *Server) checkPut(v *vault.Vault, cur, fin vault.Item, values map[string][]byte) error {
+	if len(fin.Fields) > vault.MaxFields {
+		return fmt.Errorf("an item has at most %d fields", vault.MaxFields)
 	}
-	for _, f := range ti.Fields {
-		if f.Name == ti.Main {
-			return f.Name, f.Kind
+	for n, val := range values {
+		f, ok := fin.Field(n)
+		if !ok {
+			return badRequest("a value was given for %q, which is not a field of the item", n)
+		}
+		if f.Kind == vault.KindFile && len(val) > vault.MaxFileValue {
+			return badRequest("field %q: a file is at most %d bytes (this one is %d)", n, vault.MaxFileValue, len(val))
+		}
+		fileName := f.FileName
+		if of, ok := cur.Field(fieldSource(f)); ok && fileName == "" && of.Kind == vault.KindFile {
+			fileName = of.FileName // a kept file keeps its name
+		}
+		if err := vault.ValidateValue(f.Kind, val, fileName); err != nil {
+			return badRequest("field %q: %v", n, err)
 		}
 	}
-	return ti.Main, vault.KindText
+	hasLocked := slices.ContainsFunc(fin.Fields, func(f vault.Field) bool { return f.Level == vault.LevelLocked })
+	if vault.TouchesLock(cur, fin, values) || hasLocked && cur.Lock == nil {
+		return badRequest("changing locked fields needs the item lock password, which is not supported yet")
+	}
+	for _, f := range fin.Fields {
+		if _, ok := values[f.Name]; ok {
+			continue
+		}
+		if err := checkKept(cur, f); err != nil {
+			return fmt.Errorf("field %q: %w", f.Name, err)
+		}
+	}
+	if fin.Policy.Mode == vault.PolicyGrace && (fin.Policy.GraceMinutes < 1 || fin.Policy.GraceMinutes > maxGraceMinutes) {
+		return ErrBadRequest
+	}
+	// Refuse before prompting what Put would refuse after the prompt
+	// (e.g. a grace ssh key changed to type password).
+	if err := vault.CheckPolicyType(fin.Policy, fin.Type); err != nil {
+		return err
+	}
+	// A name equal to another item's name, or to another item's id
+	// (lookups match ids first, so it would shadow that item), is taken
+	// (B-06).
+	if other, err := v.Get(fin.Name); err == nil && other.ID != cur.ID {
+		return vault.ErrExists
+	}
+	return v.CheckPut(fin, values, nil, nil, vault.DefaultLockKDF())
 }
 
-// merged is a put's final item: the item, the new plain values, the
-// final compat plain-field view and the Main field name.
-type merged struct {
-	item   vault.Item
-	values map[string][]byte
-	plain  map[string]string
-	main   string
+// fieldSource is the name of the field of the current item whose value f
+// keeps when the put gives it none.
+func fieldSource(f vault.Field) string {
+	if f.From != "" {
+		return f.From
+	}
+	return f.Name
 }
 
-// mergeItem applies put arguments to cur (zero for a new item) through the
-// v1 compat view: field.NAME arguments are plain fields (new ones are text,
-// or multiline if the value has a newline; an empty value deletes), and
-// with hasSecret the request's Secret becomes the type's Main field. A
-// type change carries the old Main field's value to the new type's Main
-// field.
-func mergeItem(cur vault.Item, a map[string]string, hasSecret bool) (merged, error) {
+// putAction is the audit Action of a put of fin over cur (zero for a new
+// item) and its Field: type-change if the type changed, else
+// field-protection-change if a field's level changed (Field: that field,
+// when exactly one did), else put.
+func putAction(cur, fin vault.Item) (action, field string) {
+	if cur.ID == "" {
+		return audit.ActionPut, ""
+	}
+	if cur.Type != fin.Type {
+		return audit.ActionTypeChange, ""
+	}
+	var changed []string
+	for _, f := range fin.Fields {
+		if of, ok := cur.Field(fieldSource(f)); ok && of.Level != f.Level {
+			changed = append(changed, f.Name)
+		}
+	}
+	switch len(changed) {
+	case 0:
+		return audit.ActionPut, ""
+	case 1:
+		return audit.ActionFieldProtectionChange, changed[0]
+	}
+	return audit.ActionFieldProtectionChange, ""
+}
+
+// mergeItem applies put arguments to cur (zero for a new item): a new
+// name, type (v1 names accepted), tags, policy, and the field list (nil:
+// cur's list, kept as it is).
+func mergeItem(cur vault.Item, a map[string]string, list []vault.Field) (vault.Item, error) {
 	it := cur
 	it.Tags = slices.Clone(cur.Tags)
-	it.Fields = slices.Clone(cur.Fields)
 	if a["name"] != "" {
 		it.Name = a["name"]
 	}
 	if a["type"] != "" {
 		t, ok := vault.LegacyType(a["type"])
 		if !ok {
-			return merged{}, fmt.Errorf("unknown item type %q", a["type"])
+			return vault.Item{}, badRequest("unknown item type %q", a["type"])
 		}
 		it.Type = t
 	}
@@ -363,67 +499,15 @@ func mergeItem(cur vault.Item, a map[string]string, hasSecret bool) (merged, err
 	if it.Policy.Mode != vault.PolicyGrace {
 		it.Policy.GraceMinutes = 0
 	}
-	find := func(name string) int {
-		return slices.IndexFunc(it.Fields, func(f vault.Field) bool { return f.Name == name })
-	}
-	main, kind := mainField(it.Type)
-	if cur.ID != "" && it.Type != cur.Type {
-		oldMain, _ := mainField(cur.Type)
-		if i := find(oldMain); i >= 0 {
-			if j := find(main); j >= 0 && j != i {
-				return merged{}, fmt.Errorf("the item already has a field %q", main)
-			}
-			it.Fields[i] = vault.Field{Name: main, Kind: kind, Level: it.Fields[i].Level, From: oldMain}
+	if list != nil {
+		it.Fields = list
+	} else {
+		it.Fields = make([]vault.Field, len(cur.Fields))
+		for i, f := range cur.Fields {
+			it.Fields[i] = vault.Field{Name: f.Name, Kind: f.Kind, Level: f.Level, FileName: f.FileName}
 		}
 	}
-	m := merged{values: map[string][]byte{}, plain: plainFields(cur), main: main}
-	if m.plain == nil {
-		m.plain = map[string]string{}
-	}
-	if hasSecret {
-		switch i := find(main); {
-		case i < 0:
-			it.Fields = append(it.Fields, vault.Field{Name: main, Kind: kind, Level: vault.LevelSecret})
-		case it.Fields[i].Level == vault.LevelPlain:
-			// A plain field of that name (a v1 item without a secret
-			// migrated it as a custom field): the secret never goes into a
-			// plain field.
-			it.Fields[i].Level = vault.LevelSecret
-			delete(m.plain, main)
-		}
-	}
-	var keys []string
-	for k := range a {
-		if f, ok := strings.CutPrefix(k, fieldPrefix); ok {
-			keys = append(keys, f)
-		}
-	}
-	slices.Sort(keys)
-	for _, f := range keys {
-		val := a[fieldPrefix+f]
-		i := find(f)
-		if f == main || i >= 0 && it.Fields[i].Level != vault.LevelPlain {
-			return merged{}, fmt.Errorf("field %q is not a plain field of the item", f)
-		}
-		switch {
-		case val == "" && i >= 0:
-			it.Fields = slices.Delete(it.Fields, i, i+1)
-			delete(m.plain, f)
-		case val == "":
-		default:
-			if i < 0 {
-				k := vault.KindText
-				if strings.Contains(val, "\n") {
-					k = vault.KindMultiline
-				}
-				it.Fields = append(it.Fields, vault.Field{Name: f, Kind: k, Level: vault.LevelPlain})
-			}
-			m.values[f] = []byte(val)
-			m.plain[f] = val
-		}
-	}
-	m.item = it
-	return m, nil
+	return it, nil
 }
 
 func policyText(p vault.Policy) string {
@@ -434,14 +518,38 @@ func policyText(p vault.Policy) string {
 }
 
 // describe lists what an update changes: short, for the prompt's Reason
-// (fixed words, security-relevant first: a new secret, the policy, the
-// type; the new name is shown in the item text), and full, for the audit
-// entry (with the policy's old value and the new name).
-func describe(cur, fin vault.Item, finPlain map[string]string, newSecret bool) (short, full string) {
+// (fixed words, security-relevant first: a new secret value, lowered
+// protection, the policy, the type; the new name is shown in the item
+// text), and full, for the audit entry (with old values of the policy and
+// type, the fields whose protection changed, and the new name). Never a
+// value.
+func describe(cur, fin vault.Item, values map[string][]byte) (short, full string) {
 	var sh, fu []string
 	add := func(s, f string) { sh, fu = append(sh, s), append(fu, f) }
+	newSecret, plainValues := false, false
+	for n := range values {
+		if f, _ := fin.Field(n); f.Level != vault.LevelPlain {
+			newSecret = true
+		} else {
+			plainValues = true
+		}
+	}
 	if newSecret {
 		add("REPLACE SECRET", "REPLACE SECRET")
+	}
+	var lowered, raised []string
+	for _, f := range fin.Fields {
+		of, ok := cur.Field(fieldSource(f))
+		switch {
+		case !ok:
+		case f.Level.Rank() < of.Level.Rank():
+			lowered = append(lowered, f.Name)
+		case f.Level.Rank() > of.Level.Rank():
+			raised = append(raised, f.Name)
+		}
+	}
+	if len(lowered) > 0 {
+		add("LOWER protection", "protection lowered: "+strings.Join(lowered, ", "))
 	}
 	if pc, pf := policyText(cur.Policy), policyText(fin.Policy); pc != pf {
 		add("policy→"+pf, fmt.Sprintf("policy %s→%s", pc, pf))
@@ -449,11 +557,10 @@ func describe(cur, fin vault.Item, finPlain map[string]string, newSecret bool) (
 	if fin.Type != cur.Type {
 		add("type→"+string(fin.Type), fmt.Sprintf("type %s→%s", cur.Type, fin.Type))
 	}
-	curPlain := plainFields(cur)
-	if curPlain == nil {
-		curPlain = map[string]string{}
+	if len(raised) > 0 {
+		add("protection", "protection raised: "+strings.Join(raised, ", "))
 	}
-	if !maps.Equal(curPlain, finPlain) {
+	if plainValues || !sameFieldList(cur.Fields, fin.Fields) {
 		add("fields", "fields changed")
 	}
 	if !slices.Equal(cur.Tags, fin.Tags) {
@@ -468,9 +575,18 @@ func describe(cur, fin vault.Item, finPlain map[string]string, newSecret bool) (
 	return strings.Join(sh, ", "), strings.Join(fu, ", ")
 }
 
+// sameFieldList reports whether fin keeps cur's fields (names, kinds,
+// file names and order, each keeping its own value); levels aside.
+func sameFieldList(cur, fin []vault.Field) bool {
+	return slices.EqualFunc(cur, fin, func(c, f vault.Field) bool {
+		return c.Name == f.Name && c.Kind == f.Kind && fieldSource(f) == f.Name &&
+			(f.FileName == "" || f.FileName == c.FileName)
+	})
+}
+
 func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Response {
-	if !validArgs(q) {
-		return fail(ErrBadRequest)
+	if err := validArgs(q); err != nil {
+		return fail(err)
 	}
 	if q.Op == "device-pin" {
 		s.pinMu.Lock() // one PIN enrollment at a time
@@ -487,7 +603,7 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 	if err != nil {
 		// Refused before any prompt: on record, rate-limited and unkeyed
 		// like other refusals a requester can trigger at will (B-08).
-		s.refusedUnprompted(r, "refused", q.Op, q.Args["name"], err)
+		s.refusedUnpromptedField(r, "refused", q.Op, q.Args["name"], "", opAction(q.Op), err)
 		s.mu.Unlock()
 		return fail(err)
 	}
@@ -537,6 +653,7 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 	refuse := func(decision string, err error) Response {
 		e := event(audit.KindDenied, &r)
 		e.Item, e.ItemID, e.Decision, e.Method = ch.item, ch.id, decision, q.Op
+		e.Action, e.Field = opAction(q.Op), ch.field
 		s.auditBestEffort(e)
 		return fail(err)
 	}
@@ -632,11 +749,7 @@ func (s *Server) opDevicePIN(r *policy.Requester, q *Request, ch change) Respons
 
 func (s *Server) opPut(v *vault.Vault, r *policy.Requester, q *Request, ch change) Response {
 	it := ch.put
-	values := maps.Clone(ch.values)
-	if q.Secret != nil { // nil on update keeps the current Main value
-		values[ch.main] = q.Secret
-	}
-	if err := v.Put(it, values); err != nil {
+	if err := v.Put(it, ch.values); err != nil {
 		return s.failApproved(r, "put", ch, err) // Put changes nothing on error
 	}
 	// Resolve the saved item by id (an update) or by exact name (a new
@@ -649,6 +762,7 @@ func (s *Server) opPut(v *vault.Vault, r *policy.Requester, q *Request, ch chang
 	s.gate.Revoke(saved.ID) // policy or secret may have changed
 	e := event(audit.KindPut, r)
 	e.Item, e.ItemID, e.Method = saved.Name, saved.ID, ch.summary
+	e.Action, e.Field = ch.action, ch.field
 	if err := s.appendKeyed(e); err != nil {
 		s.discardLocked("put", r)
 		return fail(err)
@@ -679,7 +793,7 @@ func (s *Server) opDelete(v *vault.Vault, r *policy.Requester, ch change) Respon
 	}
 	s.gate.Revoke(ch.id)
 	e := event(audit.KindDelete, r)
-	e.Item, e.ItemID = ch.item, ch.id
+	e.Item, e.ItemID, e.Action = ch.item, ch.id, audit.ActionDelete
 	if err := s.appendKeyed(e); err != nil {
 		s.discardLocked("delete", r)
 		return fail(err)
@@ -911,6 +1025,7 @@ func (s *Server) opDeviceUpgrade(v *vault.Vault, r *policy.Requester, ch change,
 func (s *Server) failApproved(r *policy.Requester, op string, ch change, err error) Response {
 	e := event(audit.KindDenied, r)
 	e.Item, e.ItemID, e.Decision, e.Method = ch.item, ch.id, "error", op+": "+hw.CleanText(err.Error())
+	e.Action, e.Field = opAction(op), ch.field
 	if errors.Is(err, ErrConflict) {
 		e.Decision = "conflict"
 	}
@@ -922,12 +1037,19 @@ func (s *Server) failApproved(r *policy.Requester, op string, ch change, err err
 // unknown item, a plan-stage refusal): rate-limited and unkeyed (see
 // refusalWindow), as a requester can trigger it at will; s.mu held.
 func (s *Server) refusedUnprompted(r policy.Requester, decision, op, item string, err error) {
+	s.refusedUnpromptedField(r, decision, op, item, "", "", err)
+}
+
+// refusedUnpromptedField is refusedUnprompted with the audit Field and
+// Action of the refused request.
+func (s *Server) refusedUnpromptedField(r policy.Requester, decision, op, item, field, action string, err error) {
 	write, suppressed := s.limitRefusal(refusalKey{displayExe(r), decision + " " + op}, item)
 	if !write {
 		return
 	}
 	e := event(audit.KindDenied, &r)
 	e.Item, e.Decision, e.Method = item, decision, op
+	e.Field, e.Action = field, action
 	if err != nil {
 		e.Method += ": " + hw.CleanText(err.Error())
 	}
@@ -935,6 +1057,18 @@ func (s *Server) refusedUnprompted(r policy.Requester, decision, op, item string
 		e.Method += fmt.Sprintf(" (+%d similar suppressed)", suppressed)
 	}
 	s.appendRefusal(e)
+}
+
+// opAction is the audit Action of a refused item mutation ("" for other
+// ops).
+func opAction(op string) string {
+	switch op {
+	case "put":
+		return audit.ActionPut
+	case "delete":
+		return audit.ActionDelete
+	}
+	return ""
 }
 
 // doneAfterSave records e for a change already saved to disk. The change

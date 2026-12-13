@@ -32,8 +32,8 @@ var ErrRevoked = fmt.Errorf("policy: item revoked during prompt: %w", hw.ErrUnav
 // signing grant can never release the private key (ActionExport).
 const (
 	ActionSign   = "sign"   // one SSH signature with an ssh-key item
-	ActionReveal = "reveal" // the secret of a non-ssh-key item leaves the agent
-	ActionCopy   = "copy"   // reserved: the secret goes to the clipboard
+	ActionReveal = "reveal" // a secret field's value leaves the agent
+	ActionCopy   = "copy"   // a secret field's value leaves the agent for the clipboard
 	ActionUse    = "use"    // reserved: the secret is used inside the agent
 	ActionExport = "export" // the private key of an ssh-key item leaves the agent
 )
@@ -159,12 +159,12 @@ func reasonFor(it vault.Item, action string) string {
 	case ActionExport:
 		return "EXPORT private key"
 	case ActionCopy:
-		return "copy secret"
+		return "copy field"
 	}
 	if it.Type == vault.TypeSSHKey {
 		return "EXPORT private key" // never let a reveal of a key read like a signature
 	}
-	return "reveal secret"
+	return "reveal field"
 }
 
 func (g *Gate) valid(s Snapshot, itemID string) error {

@@ -1,10 +1,12 @@
 // Package agent implements the coffer agent daemon and its control protocol.
 //
-// Wire format: one JSON Request per line from the client, answered by one
-// JSON Response per line, over the user-only ipc endpoint. Secrets travel
-// only in Request.Secret (unlock / passwd / rotate-recovery passphrases,
-// put value) and Response.Secret (get, rotate-recovery); never in Args,
-// Data or Err.
+// Wire format (v2): one JSON Request per line from the client, answered by
+// one JSON Response per line, over the user-only ipc endpoint. Secrets
+// travel only in Request.Secret (unlock / passwd / rotate-recovery
+// passphrases, put values) and Response.Secret (reveal-field, copy-field,
+// rotate-recovery); never in Args, Data or Err. Several secrets in one
+// Secret are framed as parts (encodeParts): "value.NAME" for the value of
+// field NAME, "lock" and "new-lock" for item lock passwords.
 //
 // Ops and their Args:
 //
@@ -12,10 +14,15 @@
 //	unlock          Secret=pass   Data: UnlockInfo
 //	lock
 //	shutdown                      lock, then stop the agent (after answering)
-//	list                          Data: []ItemMeta
-//	show            name          Data: ItemMeta (no secret)
-//	get             name          Data: ItemMeta, Secret: the value of the type's Main field
-//	put             see PutArgs   Data: ItemMeta; Secret = new Main field value (nil on update keeps it)
+//	types                         Data: []TypeMeta (the type catalogue)
+//	list            [type, tag, text]
+//	                              Data: []ItemMeta (no secret values, no file bytes)
+//	show            name          Data: ItemMeta (no secret values, no file bytes)
+//	reveal-field    name, field, purpose
+//	                              Data: FieldInfo, Secret: the field's value
+//	                              (field "" = the type's Main field)
+//	copy-field      as reveal-field (the client puts the value on the clipboard)
+//	put             see PutArgs   Data: ItemMeta; Secret: parts value.NAME
 //	delete          name
 //	backup          out           (Save, then signed backup to out)
 //	audit-verify                  Data: audit.Report
@@ -104,7 +111,7 @@ var ErrSSHEndpointInUse = errors.New("agent: SSH agent endpoint in use")
 var codes = []error{ErrLocked, ErrDenied, ErrNotFound, ErrExists, ErrWrongPassphrase, ErrNotImplemented, ErrBadRequest, ErrConflict, ErrPresenceUnavailable, ErrAuditTampered, ErrLockedOut, ErrDeviceUnavailable}
 
 // detailCodes are the codes that carry ": <detail>" on the wire.
-var detailCodes = []error{ErrAuditTampered, ErrLockedOut, ErrDeviceUnavailable}
+var detailCodes = []error{ErrAuditTampered, ErrLockedOut, ErrDeviceUnavailable, ErrNotFound, ErrBadRequest}
 
 // Status describes the agent.
 type Status struct {
@@ -147,56 +154,145 @@ type EnrollInfo struct {
 	Expires     time.Time `json:"expires"`       // transfer slot expiry
 }
 
-// ItemMeta is an item's non-secret metadata. Fields is the compat view of
-// the item's plain (non-file) fields; secret and locked fields are not in it.
+// FieldMeta describes one field of an item: its name, kind and level, and
+// for plain non-file fields the value. File bytes never travel in it (a
+// 16 MiB item would exceed maxResponse): reveal-field releases them.
+type FieldMeta struct {
+	Name          string `json:"name"`
+	Kind          string `json:"kind"`
+	Level         string `json:"level"`
+	Value         string `json:"value,omitempty"`     // plain non-file fields (list and show)
+	FileName      string `json:"file_name,omitempty"` // file fields
+	Size          int    `json:"size,omitempty"`      // plain and secret file fields: byte length
+	BelowTemplate bool   `json:"below_template,omitempty"`
+}
+
+// ItemMeta is an item's metadata: every field's descriptor and the values
+// of its plain non-file fields; never a secret or locked value, never file
+// bytes.
 type ItemMeta struct {
-	ID           string            `json:"id"`
-	Name         string            `json:"name"`
-	Type         string            `json:"type"`
-	Tags         []string          `json:"tags,omitempty"`
-	Fields       map[string]string `json:"fields,omitempty"`
-	Policy       string            `json:"policy"`
-	GraceMinutes int               `json:"grace_minutes,omitempty"`
-	Version      uint64            `json:"version"`
-	Created      time.Time         `json:"created"`
-	Updated      time.Time         `json:"updated"`
+	ID           string      `json:"id"`
+	Name         string      `json:"name"`
+	Type         string      `json:"type"`
+	Tags         []string    `json:"tags,omitempty"`
+	Fields       []FieldMeta `json:"fields,omitempty"`
+	Locked       bool        `json:"locked,omitempty"`
+	LockVersion  uint64      `json:"lock_version,omitempty"`
+	Unavailable  []string    `json:"unavailable,omitempty"` // filled in Task 7
+	Policy       string      `json:"policy"`
+	GraceMinutes int         `json:"grace_minutes,omitempty"`
+	Version      uint64      `json:"version"`
+	Created      time.Time   `json:"created"`
+	Updated      time.Time   `json:"updated"`
+}
+
+// Plain returns the value of the plain non-file field called name, or "".
+func (m ItemMeta) Plain(name string) string {
+	f, ok := m.Field(name)
+	if !ok || f.Level != string(vault.LevelPlain) || f.Kind == string(vault.KindFile) {
+		return ""
+	}
+	return f.Value
+}
+
+// Field returns the descriptor of the field called name.
+func (m ItemMeta) Field(name string) (FieldMeta, bool) {
+	for _, f := range m.Fields {
+		if f.Name == name {
+			return f, true
+		}
+	}
+	return FieldMeta{}, false
+}
+
+// fieldMeta describes field f of it; with value, a plain non-file value is
+// included.
+func fieldMeta(it vault.Item, f vault.Field, value bool) FieldMeta {
+	fm := FieldMeta{Name: f.Name, Kind: string(f.Kind), Level: string(f.Level), FileName: f.FileName,
+		BelowTemplate: it.BelowTemplate(f.Name)}
+	if f.Kind == vault.KindFile {
+		fm.Size = f.Size
+	} else if value && f.Level == vault.LevelPlain {
+		fm.Value = string(f.Value)
+	}
+	return fm
 }
 
 func metaOf(it vault.Item) ItemMeta {
-	return ItemMeta{ID: it.ID, Name: it.Name, Type: string(it.Type), Tags: it.Tags, Fields: plainFields(it),
+	m := ItemMeta{ID: it.ID, Name: it.Name, Type: string(it.Type), Tags: it.Tags,
 		Policy: it.Policy.Mode, GraceMinutes: it.Policy.GraceMinutes, Version: it.Version,
 		Created: it.Created, Updated: it.Updated}
-}
-
-// plainFields is the compat view of it's plain, non-file fields (nil if none).
-func plainFields(it vault.Item) map[string]string {
-	var m map[string]string
 	for _, f := range it.Fields {
-		if f.Level == vault.LevelPlain && f.Kind != vault.KindFile {
-			if m == nil {
-				m = map[string]string{}
-			}
-			m[f.Name] = string(f.Value)
-		}
+		m.Fields = append(m.Fields, fieldMeta(it, f, true))
+	}
+	if it.Lock != nil {
+		m.Locked, m.LockVersion = true, it.Lock.Version
 	}
 	return m
 }
 
+// FieldInfo is the Data of reveal-field and copy-field: the item and the
+// released field's descriptor (without a Value: the value is the
+// Response's Secret).
+type FieldInfo struct {
+	Item  ItemMeta  `json:"item"`
+	Field FieldMeta `json:"field"`
+}
+
+// TypeMeta is one catalogue type (Data of types): its Main field and the
+// template fields (Name, Kind and Level only).
+type TypeMeta struct {
+	Type   string      `json:"type"`
+	Main   string      `json:"main,omitempty"`
+	Fields []FieldMeta `json:"fields,omitempty"`
+}
+
+// ListFilter narrows list: Type (a v1 alias is accepted), Tag (exact), and
+// Text, a case-insensitive substring of the name, a tag or a plain non-file
+// value. Empty members do not filter.
+type ListFilter struct{ Type, Tag, Text string }
+
+func (f ListFilter) args() map[string]string {
+	a := map[string]string{}
+	for k, v := range map[string]string{"type": f.Type, "tag": f.Tag, "text": f.Text} {
+		if v != "" {
+			a[k] = v
+		}
+	}
+	return a
+}
+
+// FieldSpec is one field of a put's field list. Kind and Level are vault
+// kind and level names; From (optional) names the existing field whose
+// value this one keeps when the put gives none (a rename); FileName is for
+// file fields ("" keeps the kept file's name).
+type FieldSpec struct{ Name, Kind, Level, From, FileName string }
+
 // PutArgs describes a put. With ID empty a new item is created (Name and
 // Type required; the v1 type names password, note and token are accepted
 // for login, secure-note and api-token). With ID set, the item is updated:
-// empty Name/Type/Policy keep the current value, a non-nil Tags replaces
-// the tags, and Fields (plain fields only) are merged (an empty value
-// deletes the field). The request's Secret is the type's Main field.
+// empty Name/Type/Policy keep the current value and a non-nil Tags
+// replaces the tags. Fields is the item's complete ordered field list
+// (fields not listed are removed); nil keeps the list as it is. Every
+// field value travels in the request's Secret as a part "value.NAME"
+// (plain ones too: they may exceed the argument bound); a field given no
+// value keeps the current value of From, else of its own name.
 type PutArgs struct {
 	ID, Name, Type string
 	Tags           []string
-	Fields         map[string]string
 	Policy         string // "confirm" | "grace"
 	GraceMinutes   int
+	Fields         []FieldSpec
 }
 
-const fieldPrefix = "field."
+// Put argument keys: "fields" (the comma-joined ordered names, present iff
+// Fields is not nil), and for each field "field.NAME" = KIND:LEVEL[:FROM]
+// and, for file fields, "filename.NAME".
+const (
+	argFields      = "fields"
+	fieldPrefix    = "field."
+	fileNamePrefix = "filename."
+)
 
 func (p PutArgs) args() map[string]string {
 	a := map[string]string{}
@@ -215,18 +311,35 @@ func (p PutArgs) args() map[string]string {
 	if p.Tags != nil {
 		a["tags"] = strings.Join(p.Tags, ",")
 	}
-	for k, v := range p.Fields {
-		a[fieldPrefix+k] = v
+	if p.Fields != nil {
+		names := make([]string, len(p.Fields))
+		for i, f := range p.Fields {
+			names[i] = f.Name
+			spec := f.Kind + ":" + f.Level
+			if f.From != "" {
+				spec += ":" + f.From
+			}
+			a[fieldPrefix+f.Name] = spec
+			set(fileNamePrefix+f.Name, f.FileName)
+		}
+		a[argFields] = strings.Join(names, ",")
 	}
 	return a
 }
 
-// maxLine bounds one request line (and what the agent reads). Responses
-// may be up to maxResponse (B-16: a list of many large items, an
-// audit-show tail of escaped entries); the agent refuses to send more.
+// Line and size bounds. maxRequestSecret bounds a request's decoded
+// Secret: one maximum-size file field plus framing and small fields (a
+// put with two large files is refused; add them one per put). maxLine
+// bounds one request line (and what the agent reads): base64 of
+// maxRequestSecret plus 256 KiB of JSON and arguments. Responses may be up
+// to maxResponse (B-16: a list of many large items, an audit-show tail of
+// escaped entries); the agent refuses to send more. auditShowLine is the
+// bound audit-show keeps its answers under (its pre-v2 limit).
 const (
-	maxLine     = 1 << 20
-	maxResponse = 16 << 20
+	maxRequestSecret = vault.MaxFileValue + 64<<10
+	maxLine          = (maxRequestSecret+2)/3*4 + 256<<10
+	maxResponse      = 16 << 20
+	auditShowLine    = 1 << 20
 )
 
 // lineReader reads newline-terminated lines of at most maxLine bytes through

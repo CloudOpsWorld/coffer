@@ -67,7 +67,7 @@ func (e *env) setGrace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Put(agent.PutArgs{ID: m.ID, Policy: "grace", GraceMinutes: 60}, nil); err != nil {
+	if _, err := c.Put(agent.PutArgs{ID: m.ID, Policy: "grace", GraceMinutes: 60}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 }

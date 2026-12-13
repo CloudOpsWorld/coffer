@@ -22,7 +22,7 @@ import (
 // log or a vault lookup. Item names and ids are bounded by the vault's
 // own name limit.
 const (
-	maxArgs     = 256
+	maxArgs     = 320 // a put of MaxFields fields (field.NAME and filename.NAME each) plus its other arguments
 	maxArgKey   = 128
 	maxArgValue = 16 << 10
 )
@@ -45,7 +45,7 @@ func argsBounded(q *Request) bool {
 
 // handle dispatches one request. Requester identity r comes from the OS.
 func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Response {
-	if !argsBounded(q) {
+	if !argsBounded(q) || len(q.Secret) > maxRequestSecret {
 		return fail(ErrBadRequest)
 	}
 	switch q.Op {
@@ -62,14 +62,10 @@ func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Res
 	case "shutdown": // lock, then end Serve once this answer is written (serveConn)
 		s.opShutdown(r)
 		return Response{OK: true}
-	case "get":
-		it, secret, err := s.Use(ctx, q.Args["name"], r, audit.KindReveal)
-		if err != nil {
-			return fail(err)
-		}
-		resp := okData(metaOf(it))
-		resp.Secret = secret // wiped by serveConn after writing
-		return resp
+	case "types":
+		return opTypes()
+	case "reveal-field", "copy-field":
+		return s.opReleaseField(ctx, r, q)
 	case "list":
 		return s.withVault(r, q, s.opList)
 	case "show":
@@ -98,6 +94,10 @@ func fail(err error) Response {
 		err = ErrPresenceUnavailable
 	case errors.Is(err, hw.ErrDenied):
 		err = ErrDenied
+	case errors.Is(err, ErrNotFound), errors.Is(err, ErrBadRequest):
+		// Already a wire error, maybe with a detail.
+	case errors.Is(err, vault.ErrNoField):
+		err = fmt.Errorf("%w: item has no field", ErrNotFound)
 	case errors.Is(err, vault.ErrNotFound):
 		err = ErrNotFound
 	case errors.Is(err, vault.ErrExists):
@@ -292,15 +292,6 @@ func (s *Server) deniedLocked(r policy.Requester, q *Request) {
 	s.lockedRefusal(e)
 }
 
-func (s *Server) opList(v *vault.Vault, _ *policy.Requester, _ *Request) Response {
-	items := v.Items()
-	out := make([]ItemMeta, 0, len(items))
-	for _, it := range items {
-		out = append(out, metaOf(it))
-	}
-	return okData(out)
-}
-
 func (s *Server) opShow(v *vault.Vault, r *policy.Requester, q *Request) Response {
 	it, err := v.Get(q.Args["name"])
 	if err != nil {
@@ -329,10 +320,10 @@ func (s *Server) opAuditVerify(v *vault.Vault, _ *policy.Requester, _ *Request) 
 
 // maxAuditShow bounds the entries one audit-show returns, and
 // maxAuditShowBytes the log tail it reads, so the answer stays well under
-// the protocol's maxLine.
+// auditShowLine (its pre-v2 bound, which older clients rely on).
 const (
 	maxAuditShow      = 1000
-	maxAuditShowBytes = maxLine / 2
+	maxAuditShowBytes = auditShowLine / 2
 )
 
 // opAuditShow returns the newest entries of the audit log (Args "last", default
@@ -361,11 +352,11 @@ func (s *Server) opAuditShow(_ *vault.Vault, _ *policy.Requester, q *Request) Re
 		out = append(out, e)
 	}
 	// Re-encoding escapes characters (up to 6x): drop the oldest entries
-	// until the answer fits in one request line, so older clients and
+	// until the answer fits in auditShowLine, so older clients and
 	// the CLI's limits are never exceeded (B-16).
 	for len(out) > 0 {
 		b, err := json.Marshal(out)
-		if err == nil && len(b) <= maxLine-1024 {
+		if err == nil && len(b) <= auditShowLine-1024 {
 			break
 		}
 		out = out[len(out)/8+1:]

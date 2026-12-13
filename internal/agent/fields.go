@@ -1,0 +1,303 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"coffer/internal/audit"
+	"coffer/internal/hw"
+	"coffer/internal/policy"
+	"coffer/internal/secmem"
+	"coffer/internal/vault"
+)
+
+// fieldReq is one request to release a field's value.
+type fieldReq struct {
+	nameOrID, field string     // field "": the type's Main field
+	kind, action    string     // audit Kind / Action ("": derived, see releaseAction)
+	keyFP           string     // ssh-sign: the key fingerprint, recorded in Key
+	use             policy.Use // Action/Reason/Detail ("": derived); Graceable only for ssh-sign
+	note            string     // appended to the audit Method (e.g. the session binding)
+	lockPass        []byte     // Task 6
+	purpose         string     // "" | "git-credential" (Task 7)
+}
+
+// errNoField is the answer for a field the item does not have (ruling P2:
+// "not found: item has no field \"x\"" on the wire). Field names are
+// checked (vault.ValidFieldName) before they reach it.
+func errNoField(field string) error {
+	if field == "" {
+		return fmt.Errorf("%w: item has no main field", ErrNotFound)
+	}
+	return fmt.Errorf("%w: item has no field %q", ErrNotFound, field)
+}
+
+// releaseAction derives what releasing field name of it means: the policy
+// action (a reveal or copy of an ssh-key's private key is an export: never
+// covered by a signing grant, always prompted as such), the audit action
+// and the prompt reason.
+func releaseAction(q fieldReq, it vault.Item, name string) (polAction, auditAction, reason string) {
+	export := it.Type == vault.TypeSSHKey && name == vault.FieldPrivateKey
+	switch {
+	case q.kind == audit.KindSSHSign:
+		polAction, auditAction = policy.ActionSign, audit.ActionSSHSign
+	case q.action == audit.ActionCopy && export:
+		polAction, auditAction, reason = policy.ActionExport, audit.ActionCopy, "EXPORT private key"
+	case q.action == audit.ActionCopy:
+		polAction, auditAction, reason = policy.ActionCopy, audit.ActionCopy, "copy field"
+	case export:
+		polAction, auditAction, reason = policy.ActionExport, audit.ActionExport, "EXPORT private key"
+	default:
+		polAction, auditAction, reason = policy.ActionReveal, audit.ActionReveal, "reveal field"
+	}
+	if q.action != "" {
+		auditAction = q.action
+	}
+	if q.use.Action != "" {
+		polAction = q.use.Action
+	}
+	if q.use.Reason != "" {
+		reason = q.use.Reason
+	}
+	return polAction, auditAction, reason
+}
+
+// useField releases one field of an item for requester r (the caller wipes
+// the value). Per level:
+//   - plain: answered under s.mu with no prompt and no audit entry (ruling
+//     P7: plain values are shown by list and show anyway); this covers
+//     plain file bytes. An ssh-sign never takes this path: every signature
+//     is confirmed (or graced) and recorded.
+//   - secret: the policy gate (grace, presence) with s.mu released, then a
+//     re-check of the item (B-07), RevealField and a keyed audit entry.
+//   - locked: ErrBadRequest (the lock password comes with Task 6).
+//
+// A request certain to fail (no such item or field, a locked field) is
+// refused before any prompt, on record (rate-limited, unkeyed). With check,
+// the value is handed to check (s.mu held) and wiped, never returned; the
+// allow entry is written only if check succeeds, a denied entry with
+// check's decision otherwise. Nothing is released if the audit entry
+// cannot be written.
+func (s *Server) useField(ctx context.Context, r policy.Requester, q fieldReq, check SecretCheck) (vault.Item, []byte, error) {
+	s.mu.Lock()
+	s.expireIdleLocked()
+	if s.v == nil {
+		e := event(audit.KindDenied, &r)
+		e.Item, e.Decision, e.Method, e.Key = q.nameOrID, "locked", q.kind, q.keyFP
+		e.Field, e.Action = q.field, q.action
+		s.lockedRefusal(e)
+		s.mu.Unlock()
+		return vault.Item{}, nil, ErrLocked
+	}
+	if q.nameOrID == "" { // the SSH agent audits locked attempts with ""; never resolve it
+		s.mu.Unlock()
+		return vault.Item{}, nil, vault.ErrNotFound
+	}
+	v, epoch := s.v, s.epoch
+	s.touchLocked()
+	it, err := v.Get(q.nameOrID)
+	if err == nil && q.kind == audit.KindSSHSign && it.Type != vault.TypeSSHKey {
+		err = vault.ErrNotFound
+	}
+	if err != nil {
+		if errors.Is(err, vault.ErrNotFound) {
+			// Probing is on record (B-08).
+			s.refusedUnpromptedField(r, "not-found", q.kind, q.nameOrID, q.field, q.action, nil)
+		}
+		s.mu.Unlock()
+		return vault.Item{}, nil, err
+	}
+	name := q.field
+	if name == "" {
+		ti, _ := vault.TypeOf(it.Type)
+		name = ti.Main
+	}
+	polAction, auditAction, reason := releaseAction(q, it, name)
+	f, ok := it.Field(name)
+	if name == "" || !ok {
+		// Refused before the prompt (ruling c5): e.g. a migrated v1 item
+		// whose secret was empty has no Main field.
+		err := errNoField(name)
+		s.refusedUnpromptedField(r, "no-field", q.kind, it.Name, name, auditAction, err)
+		s.mu.Unlock()
+		return vault.Item{}, nil, err
+	}
+	switch {
+	case f.Level == vault.LevelLocked:
+		err := fmt.Errorf("%w: field %q is locked; item lock passwords are not supported yet", ErrBadRequest, name)
+		s.refusedUnpromptedField(r, "field-locked", q.kind, it.Name, name, auditAction, err)
+		s.mu.Unlock()
+		return vault.Item{}, nil, err
+	case f.Level == vault.LevelPlain && q.kind != audit.KindSSHSign:
+		val := f.Value // a copy (vault.Get clones plain values)
+		if val == nil {
+			val = []byte{}
+		}
+		s.mu.Unlock()
+		return it, val, nil
+	}
+	u := q.use
+	u.Action, u.Reason = polAction, reason
+	if u.Detail == "" {
+		u.Detail = name + " of"
+	}
+	u.Snap = s.gate.Snapshot(it.ID)
+	s.mu.Unlock()
+
+	if r.Exe == "" {
+		// Unidentified peer: never consult or record a grace grant (they are
+		// keyed by exe); confirm every use.
+		u.Graceable = false
+		r.Exe = displayExe(r)
+	}
+	method, aerr := s.gate.Authorize(s.presenceCtx(ctx), it, r, u) // may prompt: s.mu not held
+	if s.afterAuthorize != nil {
+		s.afterAuthorize()
+	}
+	if q.note != "" {
+		method += "; " + q.note
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	denied := func(decision string) audit.Event {
+		e := event(audit.KindDenied, &r)
+		e.Item, e.ItemID, e.Decision, e.Method, e.Key = it.Name, it.ID, decision, q.kind, q.keyFP
+		e.Field, e.Action = name, auditAction
+		return e
+	}
+	if s.v == nil || s.epoch != epoch || errors.Is(aerr, policy.ErrLocked) {
+		s.auditBestEffort(denied("locked"))
+		return vault.Item{}, nil, ErrLocked
+	}
+	s.touchLocked()
+	if aerr == nil {
+		if cur, err := v.Get(it.ID); err != nil || cur.ID != it.ID || cur.Version != it.Version {
+			aerr = policy.ErrRevoked // changed since it was read (B-07)
+		}
+	}
+	if errors.Is(aerr, policy.ErrRevoked) {
+		// The item was edited or deleted while the prompt was open: a
+		// conflict (retry), not a presence failure (M-new-1).
+		s.auditBestEffort(denied("revoked"))
+		return vault.Item{}, nil, ErrConflict
+	}
+	if aerr != nil {
+		e := denied("denied")
+		var ret error = ErrDenied
+		var le *hw.LockoutError
+		if errors.As(aerr, &le) {
+			e.Decision, ret = "lockout", aerr
+		} else if errors.Is(aerr, hw.ErrUnavailable) {
+			e.Decision, ret = "unavailable", ErrPresenceUnavailable
+			if ctx.Err() == nil {
+				presenceUnavailable(aerr)
+			}
+		}
+		s.auditBestEffort(e)
+		return vault.Item{}, nil, ret
+	}
+	secret, err := v.RevealField(it.ID, name)
+	if err != nil {
+		e := denied("error")
+		e.Method = q.kind + ": " + hw.CleanText(err.Error())
+		s.auditBestEffort(e)
+		return vault.Item{}, nil, err
+	}
+	if check != nil {
+		dec, cerr := check(secret)
+		secmem.Wipe(secret)
+		secret = nil
+		if cerr != nil {
+			s.auditBestEffort(denied(dec))
+			return vault.Item{}, nil, cerr
+		}
+	}
+	e := event(q.kind, &r)
+	e.Item, e.ItemID, e.Decision, e.Method, e.Key = it.Name, it.ID, "allow", method, q.keyFP
+	e.Field, e.Action = name, auditAction
+	if err := s.appendKeyed(e); err != nil {
+		secmem.Wipe(secret)
+		return vault.Item{}, nil, err
+	}
+	return it, secret, nil
+}
+
+// opReleaseField answers reveal-field and copy-field.
+func (s *Server) opReleaseField(ctx context.Context, r policy.Requester, q *Request) Response {
+	a := q.Args
+	field := a["field"]
+	if a["name"] == "" || field != "" && vault.ValidFieldName(field) != nil || a["purpose"] != "" || len(q.Secret) > 0 {
+		// purpose (Task 7) and a lock password part (Task 6) are not
+		// supported yet.
+		return fail(ErrBadRequest)
+	}
+	fq := fieldReq{nameOrID: a["name"], field: field, kind: audit.KindReveal}
+	if q.Op == "copy-field" {
+		fq.action = audit.ActionCopy
+	}
+	it, val, err := s.useField(ctx, r, fq, nil)
+	if err != nil {
+		return fail(err)
+	}
+	if field == "" {
+		ti, _ := vault.TypeOf(it.Type)
+		field = ti.Main
+	}
+	f, _ := it.Field(field)
+	resp := okData(FieldInfo{Item: metaOf(it), Field: fieldMeta(it, f, false)})
+	resp.Secret = val // wiped by serveConn after writing
+	return resp
+}
+
+// opList answers list, narrowed by the optional args type, tag and text
+// (see ListFilter). Text never looks at secret or locked values (they are
+// not in the vault's Items) nor at file bytes.
+func (s *Server) opList(v *vault.Vault, _ *policy.Requester, q *Request) Response {
+	typ := q.Args["type"]
+	if t, ok := vault.LegacyType(typ); ok {
+		typ = string(t)
+	}
+	tag, text := q.Args["tag"], strings.ToLower(q.Args["text"])
+	items := v.Items()
+	out := make([]ItemMeta, 0, len(items))
+	for _, it := range items {
+		if typ != "" && string(it.Type) != typ || tag != "" && !slices.Contains(it.Tags, tag) ||
+			text != "" && !matchesText(it, text) {
+			continue
+		}
+		out = append(out, metaOf(it))
+	}
+	return okData(out)
+}
+
+// matchesText reports whether lower-case text is a substring of it's name,
+// a tag or a plain non-file value, case-insensitively.
+func matchesText(it vault.Item, text string) bool {
+	has := func(s string) bool { return strings.Contains(strings.ToLower(s), text) }
+	if has(it.Name) || slices.ContainsFunc(it.Tags, has) {
+		return true
+	}
+	for _, f := range it.Fields {
+		if f.Level == vault.LevelPlain && f.Kind != vault.KindFile && has(string(f.Value)) {
+			return true
+		}
+	}
+	return false
+}
+
+// opTypes answers types: the catalogue (no vault needed).
+func opTypes() Response {
+	var out []TypeMeta
+	for _, ti := range vault.Catalogue() {
+		tm := TypeMeta{Type: string(ti.Type), Main: ti.Main}
+		for _, f := range ti.Fields {
+			tm.Fields = append(tm.Fields, FieldMeta{Name: f.Name, Kind: string(f.Kind), Level: string(f.Level)})
+		}
+		out = append(out, tm)
+	}
+	return okData(out)
+}

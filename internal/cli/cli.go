@@ -235,7 +235,11 @@ func report(e *Env, cmd string, err error) int {
 		fmt.Fprintf(e.Stderr, "coffer %s: the vault is locked; run `coffer unlock`\n", cmd)
 		return ExitLocked
 	case errors.Is(err, agent.ErrNotFound):
-		fmt.Fprintf(e.Stderr, "coffer %s: no such item\n", cmd)
+		msg := "no such item"
+		if d, ok := strings.CutPrefix(err.Error(), agent.ErrNotFound.Error()+": "); ok {
+			msg = d // e.g. item has no field "x"
+		}
+		fmt.Fprintf(e.Stderr, "coffer %s: %s\n", cmd, clean(msg))
 		return ExitError
 	}
 	fmt.Fprintf(e.Stderr, "coffer %s: %s\n", cmd, clean(err.Error()))

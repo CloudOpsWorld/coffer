@@ -17,7 +17,7 @@ import (
 
 // cmdGitCredential implements a git credential helper
 // (git config credential.helper "coffer git-credential"). get answers from
-// token / password items whose Fields["url"] host (and Fields["username"],
+// token / password items whose plain url field host (and username field,
 // if git sends a username) match; no match prints nothing, so git falls back
 // to its next helper or prompt. An item url with a path answers only
 // requests under that path, and the item with the longest matching path
@@ -52,7 +52,7 @@ func cmdGitCredential(e *Env, args []string) error {
 		return err
 	}
 	defer c.Close()
-	items, err := c.List()
+	items, err := c.List(agent.ListFilter{})
 	if err != nil {
 		return err
 	}
@@ -65,7 +65,7 @@ func cmdGitCredential(e *Env, args []string) error {
 		return nil
 	}
 	if ok {
-		user := m.Fields["username"]
+		user := m.Plain("username")
 		if user == "" {
 			user = req["username"]
 		}
@@ -108,7 +108,7 @@ func pickCredential(items []agent.ItemMeta, req map[string]string) (m agent.Item
 		if !credentialMatch(it, req) {
 			continue
 		}
-		p := normPath(urlPath(it.Fields["url"]))
+		p := normPath(urlPath(it.Plain("url")))
 		if !hasReqPath {
 			paths[p] = true
 			if !ok {
@@ -178,7 +178,7 @@ func credentialMatch(m agent.ItemMeta, req map[string]string) bool {
 	if m.Type != string(vault.TypeAPIToken) && m.Type != string(vault.TypeLogin) {
 		return false
 	}
-	scheme, host := urlHost(m.Fields["url"])
+	scheme, host := urlHost(m.Plain("url"))
 	if host == "" || !strings.EqualFold(host, req["host"]) {
 		return false
 	}
@@ -188,7 +188,7 @@ func credentialMatch(m agent.ItemMeta, req map[string]string) bool {
 	if !strings.EqualFold(scheme, req["protocol"]) {
 		return false
 	}
-	if u := req["username"]; u != "" && u != m.Fields["username"] {
+	if u := req["username"]; u != "" && u != m.Plain("username") {
 		return false
 	}
 	return true

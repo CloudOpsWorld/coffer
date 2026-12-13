@@ -1275,8 +1275,12 @@ func (it *itemJSON) public() Item {
 		out.Fields = make([]Field, len(it.Fields))
 		for i, f := range it.Fields {
 			out.Fields[i] = Field{Name: f.Name, Kind: f.Kind, Level: f.Level, FileName: f.FileName}
-			if f.Level == LevelPlain {
+			switch f.Level {
+			case LevelPlain:
 				out.Fields[i].Value = slices.Clone(f.Value)
+				out.Fields[i].Size = len(f.Value)
+			case LevelSecret:
+				out.Fields[i].Size = max(len(f.Sealed)-gcmOverhead, 0)
 			}
 		}
 	}

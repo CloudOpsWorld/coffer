@@ -331,6 +331,51 @@ func TestRunInjectsEnv(t *testing.T) {
 	}
 }
 
+// `run --env X=item:field` releases a secret field through reveal-field
+// (prompted and audited as a reveal of that field); a field the item does
+// not have is the agent's refusal (ruling P2), never an empty value.
+func TestRunEnvSecretField(t *testing.T) {
+	h := newHarness(t)
+	h.initUnlocked()
+	h.stdin = "pw-secret\n"
+	h.mustRun("add", "web", "--type", "password", "--stdin", "--field", "username=bob")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("COFFER_CLI_TEST_HELPER", "1")
+	t.Setenv("TOKEN", "")
+	h.mustRun("run", "--env", "TOKEN=web:password", "--", exe)
+	sum := sha256.Sum256([]byte("pw-secret"))
+	if !strings.Contains(h.out.String(), "present=true sha256="+hex.EncodeToString(sum[:])) {
+		t.Fatalf("secret field not passed: %q", h.out.String())
+	}
+	c, err := agent.Dial(h.sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	evs, err := c.AuditShow(5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := evs[len(evs)-1]
+	if last.Kind != "reveal" || last.Field != "password" || last.Action != "reveal" || last.Decision != "allow" {
+		t.Fatalf("last audit entry: %+v", last)
+	}
+	// A field that does not exist: the agent's answer, through the client
+	// and through run.
+	if _, _, err := c.RevealField("web", "nosuch", nil); !errors.Is(err, agent.ErrNotFound) ||
+		err.Error() != `not found: item has no field "nosuch"` {
+		t.Fatalf("client round trip: %v", err)
+	}
+	t.Setenv("TOKEN", "")
+	if code := h.run("run", "--env", "TOKEN=web:nosuch", "--", exe); code != ExitRunFailed ||
+		!strings.Contains(h.errb.String(), `item has no field "nosuch"`) || strings.Contains(h.out.String(), "present=") {
+		t.Fatalf("missing field: exit %d, stdout %q, stderr %q", code, h.out.String(), h.errb.String())
+	}
+}
+
 func TestGitCredentialGet(t *testing.T) {
 	h := newHarness(t)
 	h.initUnlocked()

@@ -15,6 +15,7 @@ import (
 
 	"coffer/internal/agent"
 	"coffer/internal/secmem"
+	"coffer/internal/vault"
 )
 
 func cmdGet(e *Env, args []string) error {
@@ -42,10 +43,11 @@ func cmdGet(e *Env, args []string) error {
 		if err != nil {
 			return err
 		}
-		v, ok := m.Fields[*field]
-		if !ok {
+		f, ok := m.Field(*field)
+		if !ok || f.Level != string(vault.LevelPlain) || f.Kind == string(vault.KindFile) {
 			return fmt.Errorf("item has no field %q", *field)
 		}
+		v := f.Value
 		if tty {
 			fmt.Fprintln(e.Stdout, clean(v))
 		} else {
@@ -191,7 +193,7 @@ func resolveEnvSpec(c *agent.Client, sp envSpec) (envSpec, error) {
 	if sErr != nil && !errors.Is(sErr, agent.ErrNotFound) {
 		return sp, sErr
 	}
-	_, hasField := m.Fields[sp.field]
+	_, hasField := m.Field(sp.field)
 	split := sErr == nil && hasField
 	switch {
 	case wErr == nil && split:
@@ -202,9 +204,32 @@ func resolveEnvSpec(c *agent.Client, sp envSpec) (envSpec, error) {
 	case split:
 		return sp, nil
 	case sErr == nil:
-		return sp, fmt.Errorf("item %q has no field %q", clean(sp.item), clean(sp.field))
+		// The item exists without that field: the agent refuses the field
+		// (not found: item has no field "x"), which runCommand reports.
+		return sp, nil
 	}
 	return sp, sErr
+}
+
+// envField returns the value of field sp.field of item sp.item for run: a
+// plain non-file field from show, any other through reveal-field (a secret
+// field prompted and audited; a field the item does not have is the
+// agent's refusal, never an empty value). The caller wipes it.
+func envField(c *agent.Client, sp envSpec) ([]byte, error) {
+	m, err := c.Show(sp.item)
+	if err != nil {
+		return nil, err
+	}
+	f, ok := m.Field(sp.field)
+	switch {
+	case ok && f.Level == string(vault.LevelPlain) && f.Kind != string(vault.KindFile):
+		return []byte(f.Value), nil
+	case ok && f.Level == string(vault.LevelLocked):
+		return nil, fmt.Errorf("field %q of item %q is locked with an item lock; coffer run cannot use it yet",
+			clean(sp.field), clean(sp.item))
+	}
+	v, _, err := c.RevealField(m.ID, sp.field, nil)
+	return v, err
 }
 
 // cmdRun runs a command with secrets in its environment only. The values
@@ -263,13 +288,11 @@ func runCommand(e *Env, args []string) error {
 			}
 		}
 		if sp.field != "" {
-			m, err := c.Show(sp.item)
-			if err != nil {
-				c.Close()
-				return err
-			}
-			val = []byte(m.Fields[sp.field])
-		} else if val, err = c.Get(sp.item); err != nil {
+			val, err = envField(c, sp)
+		} else {
+			val, err = c.Get(sp.item)
+		}
+		if err != nil {
 			c.Close()
 			return err
 		}

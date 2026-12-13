@@ -59,7 +59,7 @@ func TestSignGrantNeverCoversExport(t *testing.T) {
 	if _, err := c.Unlock(pass); err != nil {
 		t.Fatal(err)
 	}
-	m, err := c.Put(PutArgs{Name: "deploy", Type: "ssh-key", Policy: "grace", GraceMinutes: 1440}, testKey("PRIVATE KEY"))
+	m, err := putMain(c, PutArgs{Name: "deploy", Type: "ssh-key", Policy: "grace", GraceMinutes: 1440}, testKey("PRIVATE KEY"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +109,7 @@ func TestUseRechecksItemAfterAuthorize(t *testing.T) {
 	e.srv.afterAuthorize = func() {
 		once.Do(func() {
 			c2 := e.client(t)
-			if _, err := c2.Put(PutArgs{ID: mustShow(t, c2, "github").ID}, []byte("NEW SECRET")); err != nil {
+			if _, err := putMain(c2, PutArgs{ID: mustShow(t, c2, "github").ID}, []byte("NEW SECRET")); err != nil {
 				t.Errorf("put: %v", err)
 			}
 		})
@@ -261,12 +261,12 @@ func TestPromptKeepsSecurityChangesVisible(t *testing.T) {
 	if _, err := c.Unlock(pass); err != nil {
 		t.Fatal(err)
 	}
-	m, err := c.Put(PutArgs{Name: "deploy", Type: "ssh-key"}, testKey("k"))
+	m, err := putMain(c, PutArgs{Name: "deploy", Type: "ssh-key"}, testKey("k"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	long := "deploy-old-2026-key-" + strings.Repeat("x", 200)
-	if _, err := c.Put(PutArgs{ID: m.ID, Name: long, Policy: "grace", GraceMinutes: 1440}, testKey("new")); err != nil {
+	if _, err := putMain(c, PutArgs{ID: m.ID, Name: long, Policy: "grace", GraceMinutes: 1440}, testKey("new")); err != nil {
 		t.Fatal(err)
 	}
 	ps := p.all()
@@ -302,7 +302,7 @@ func TestLockedRefusalsBounded(t *testing.T) {
 		{"name": strings.Repeat("<", 300)},
 		{"out": strings.Repeat("a", 20<<10)},
 	} {
-		resp, err := c.Call(Request{Op: "get", Args: a})
+		resp, err := c.Call(Request{Op: "reveal-field", Args: a})
 		if err != nil || resp.Err != ErrBadRequest.Error() {
 			t.Fatalf("oversized argument: %+v %v", resp, err)
 		}
@@ -344,17 +344,17 @@ func TestPutNameEqualsOtherID(t *testing.T) {
 		t.Fatal(err)
 	}
 	gh := mustShow(t, c, "github")
-	other, err := c.Put(PutArgs{Name: "other", Type: "password"}, []byte("o1"))
+	other, err := putMain(c, PutArgs{Name: "other", Type: "password"}, []byte("o1"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Put(PutArgs{ID: other.ID, Name: gh.ID}, []byte("o2")); !errors.Is(err, ErrExists) {
+	if _, err := putMain(c, PutArgs{ID: other.ID, Name: gh.ID}, []byte("o2")); !errors.Is(err, ErrExists) {
 		t.Fatalf("rename to another item's id: %v, want ErrExists", err)
 	}
-	if _, err := c.Put(PutArgs{Name: gh.ID, Type: "password"}, []byte("x")); !errors.Is(err, ErrExists) {
+	if _, err := putMain(c, PutArgs{Name: gh.ID, Type: "password"}, []byte("x")); !errors.Is(err, ErrExists) {
 		t.Fatalf("new item named like another item's id: %v, want ErrExists", err)
 	}
-	m, err := c.Put(PutArgs{ID: other.ID, Name: "other2"}, []byte("o3"))
+	m, err := putMain(c, PutArgs{ID: other.ID, Name: "other2"}, []byte("o3"))
 	if err != nil || m.ID != other.ID {
 		t.Fatalf("rename: %+v %v", m, err)
 	}
@@ -600,11 +600,11 @@ func TestLargeResponses(t *testing.T) {
 	}
 	big := strings.Repeat("<", 15<<10) // JSON-escaped to 6x
 	for i := 0; i < 20; i++ {
-		if _, err := c.Put(PutArgs{Name: fmt.Sprintf("big-%d", i), Type: "note", Fields: map[string]string{"notes": big}}, []byte("x")); err != nil {
+		if _, err := putMain(c, PutArgs{Name: fmt.Sprintf("big-%d", i), Type: "note"}, []byte("x"), map[string]string{"notes": big}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	items, err := c.List()
+	items, err := c.List(ListFilter{})
 	if err != nil || len(items) != 21 {
 		t.Fatalf("list of large items: %d %v", len(items), err)
 	}

@@ -294,7 +294,8 @@ func (s *Server) SSHKeys(_ policy.Requester) ([]vault.Item, error) {
 // an unbound one is always prompted too, and its prompt says so. The audit
 // Method records the binding after "grace"/"presence".
 func (s *Server) UseSSHKey(ctx context.Context, id, fingerprint string, r policy.Requester, b sshagent.Binding, sign func(secret []byte) (string, error)) error {
-	spec := useSpec{keyFP: fingerprint, use: policy.Use{Action: policy.ActionSign, Graceable: b.Graceable(), Destination: b.HostKey}}
+	spec := fieldReq{nameOrID: id, field: vault.FieldPrivateKey, kind: audit.KindSSHSign, action: audit.ActionSSHSign,
+		keyFP: fingerprint, use: policy.Use{Action: policy.ActionSign, Graceable: b.Graceable(), Destination: b.HostKey}}
 	switch {
 	case b.Forwarded:
 		spec.use.Reason = "FORWARDED ssh sign to"
@@ -309,7 +310,7 @@ func (s *Server) UseSSHKey(ctx context.Context, id, fingerprint string, r policy
 		spec.use.Detail = "no session-bind, key"
 		spec.note = "no session-bind"
 	}
-	_, _, err := s.use(ctx, id, r, audit.KindSSHSign, spec, sign)
+	_, _, err := s.useField(ctx, r, spec, sign)
 	return err
 }
 

@@ -134,7 +134,7 @@ func TestUnlockGetLock(t *testing.T) {
 		t.Fatalf("Unlock: %v", err)
 	}
 	// A client-supplied pid must be ignored: identity comes from the OS.
-	resp, err := c.Call(Request{Op: "get", Args: map[string]string{"name": "github", "pid": "1", "exe": "/bin/evil"}})
+	resp, err := c.Call(Request{Op: "reveal-field", Args: map[string]string{"name": "github", "pid": "1", "exe": "/bin/evil"}})
 	if err != nil || !resp.OK || string(resp.Secret) != "hunter2" {
 		t.Fatalf("get: %+v %v", resp, err)
 	}
@@ -170,7 +170,7 @@ func TestUnlockGetLock(t *testing.T) {
 func TestGetWhileLocked(t *testing.T) {
 	e := newEnv(t, soft.NewPresence(true), 0)
 	c := e.client(t)
-	resp, err := c.Call(Request{Op: "get", Args: map[string]string{"name": "github"}})
+	resp, err := c.Call(Request{Op: "reveal-field", Args: map[string]string{"name": "github"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -310,30 +310,30 @@ func TestPutListShowDelete(t *testing.T) {
 	if _, err := c.Unlock(pass); err != nil {
 		t.Fatal(err)
 	}
-	m, err := c.Put(PutArgs{Name: "aws", Type: "token", Tags: []string{"cloud", "prod"},
-		Fields: map[string]string{"account": "123"}}, []byte("AKIA-secret"))
+	m, err := putMain(c, PutArgs{Name: "aws", Type: "token", Tags: []string{"cloud", "prod"}},
+		[]byte("AKIA-secret"), map[string]string{"account": "123"})
 	if err != nil || m.ID == "" || m.Name != "aws" {
 		t.Fatalf("Put: %+v %v", m, err)
 	}
-	if _, err := c.Put(PutArgs{Name: "aws", Type: "token"}, []byte("x")); !errors.Is(err, ErrExists) {
+	if _, err := putMain(c, PutArgs{Name: "aws", Type: "token"}, []byte("x")); !errors.Is(err, ErrExists) {
 		t.Fatalf("duplicate Put: %v", err)
 	}
-	items, err := c.List()
+	items, err := c.List(ListFilter{})
 	if err != nil || len(items) != 2 {
 		t.Fatalf("List: %+v %v", items, err)
 	}
 	sh, err := c.Show("aws")
-	if err != nil || sh.Fields["account"] != "123" || len(sh.Tags) != 2 || sh.Type != "api-token" {
+	if err != nil || sh.Plain("account") != "123" || len(sh.Tags) != 2 || sh.Type != "api-token" {
 		t.Fatalf("Show: %+v %v", sh, err)
 	}
 	// Update keeps the secret when none is sent, and merges fields.
-	if _, err := c.Put(PutArgs{ID: m.ID, Fields: map[string]string{"region": "eu"}}, nil); err != nil {
+	if _, err := putMain(c, PutArgs{ID: m.ID}, nil, map[string]string{"region": "eu"}); err != nil {
 		t.Fatalf("update: %v", err)
 	}
 	if s, err := c.Get("aws"); err != nil || string(s) != "AKIA-secret" {
 		t.Fatalf("Get after update: %q %v", s, err)
 	}
-	if sh, _ := c.Show(m.ID); sh.Fields["region"] != "eu" || sh.Fields["account"] != "123" || sh.Version != 2 {
+	if sh, _ := c.Show(m.ID); sh.Plain("region") != "eu" || sh.Plain("account") != "123" || sh.Version != 2 {
 		t.Fatalf("Show after update: %+v", sh)
 	}
 	if err := c.Delete("aws"); err != nil {
@@ -349,7 +349,7 @@ func TestPutListShowDelete(t *testing.T) {
 	if _, err := c.Unlock(pass); err != nil {
 		t.Fatal(err)
 	}
-	if items, _ := c.List(); len(items) != 1 {
+	if items, _ := c.List(ListFilter{}); len(items) != 1 {
 		t.Fatalf("after relock: %+v", items)
 	}
 	evs := e.events(t)
@@ -595,12 +595,12 @@ func TestPolicyTypeCheckedBeforePrompt(t *testing.T) {
 	if _, err := c.Unlock(pass); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Put(PutArgs{Name: "deploy", Type: "ssh-key", Policy: "grace", GraceMinutes: 5}, testKey("k")); err != nil {
+	if _, err := putMain(c, PutArgs{Name: "deploy", Type: "ssh-key", Policy: "grace", GraceMinutes: 5}, testKey("k")); err != nil {
 		t.Fatal(err)
 	}
 	m, _ := c.Show("deploy")
 	n := p.count()
-	if _, err := c.Put(PutArgs{ID: m.ID, Type: "password"}, nil); err == nil || !strings.Contains(err.Error(), "grace") {
+	if _, err := putMain(c, PutArgs{ID: m.ID, Type: "password"}, nil); err == nil || !strings.Contains(err.Error(), "grace") {
 		t.Fatalf("type change of a grace item: %v", err)
 	}
 	if p.count() != n {
@@ -616,7 +616,7 @@ func TestLockedRefusalsRateLimited(t *testing.T) {
 	c := e.client(t)
 	for i := 0; i < 50; i++ {
 		c.Get("github")
-		c.List()
+		c.List(ListFilter{})
 	}
 	evs := e.events(t)
 	if n := countKind(evs, audit.KindDenied); n != 2 {
@@ -683,7 +683,7 @@ func TestUnknownExeNeverGraced(t *testing.T) {
 	if _, err := c.Unlock(pass); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Put(PutArgs{Name: "deploy", Type: "ssh-key", Policy: "grace", GraceMinutes: 10}, testKey("k")); err != nil {
+	if _, err := putMain(c, PutArgs{Name: "deploy", Type: "ssh-key", Policy: "grace", GraceMinutes: 10}, testKey("k")); err != nil {
 		t.Fatal(err)
 	}
 	base := p.count() // the put itself was confirmed
@@ -785,13 +785,13 @@ func TestMutationsNeedPresence(t *testing.T) {
 	if _, err := c.Unlock(pass); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Put(PutArgs{Name: "deploy", Type: "ssh-key"}, testKey("key-v1")); err != nil {
+	if _, err := putMain(c, PutArgs{Name: "deploy", Type: "ssh-key"}, testKey("key-v1")); err != nil {
 		t.Fatal(err)
 	}
 	before, _ := c.Show("deploy")
 	p.set(true)
 	// Policy downgrade and secret overwrite refused, item unchanged.
-	if _, err := c.Put(PutArgs{ID: before.ID, Policy: "grace", GraceMinutes: 60}, testKey("evil")); !errors.Is(err, ErrDenied) {
+	if _, err := putMain(c, PutArgs{ID: before.ID, Policy: "grace", GraceMinutes: 60}, testKey("evil")); !errors.Is(err, ErrDenied) {
 		t.Fatalf("put with denied presence: %v", err)
 	}
 	if err := c.Delete("deploy"); !errors.Is(err, ErrDenied) {
@@ -849,7 +849,7 @@ func TestPutPolicyValidation(t *testing.T) {
 		{Name: "k3", Type: "ssh-key", Policy: "grace", GraceMinutes: -5},
 		{Name: "k4", Type: "ssh-key", Policy: "always"},
 	} {
-		if _, err := c.Put(a, []byte("x")); !errors.Is(err, ErrBadRequest) {
+		if _, err := putMain(c, a, []byte("x")); !errors.Is(err, ErrBadRequest) {
 			t.Fatalf("Put %+v: %v, want ErrBadRequest", a, err)
 		}
 	}
@@ -859,7 +859,7 @@ func TestPutPolicyValidation(t *testing.T) {
 	if n != 0 {
 		t.Fatalf("%d prompts for invalid requests, want 0", n)
 	}
-	if _, err := c.Put(PutArgs{Name: "ok", Type: "ssh-key", Policy: "grace", GraceMinutes: 1440}, testKey("x")); err != nil {
+	if _, err := putMain(c, PutArgs{Name: "ok", Type: "ssh-key", Policy: "grace", GraceMinutes: 1440}, testKey("x")); err != nil {
 		t.Fatalf("valid grace put: %v", err)
 	}
 }
@@ -900,11 +900,11 @@ func TestUpdatePromptNamesStoredItem(t *testing.T) {
 	if _, err := c.Unlock(pass); err != nil {
 		t.Fatal(err)
 	}
-	m, err := c.Put(PutArgs{Name: "deploy", Type: "ssh-key"}, testKey("k"))
+	m, err := putMain(c, PutArgs{Name: "deploy", Type: "ssh-key"}, testKey("k"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Put(PutArgs{ID: m.ID, Name: "github\x1b[2Jx\u202e", Policy: "grace", GraceMinutes: 1440}, testKey("new")); err != nil {
+	if _, err := putMain(c, PutArgs{ID: m.ID, Name: "github\x1b[2Jx\u202e", Policy: "grace", GraceMinutes: 1440}, testKey("new")); err != nil {
 		t.Fatal(err)
 	}
 	p.mu.Lock()
@@ -942,7 +942,7 @@ func TestConcurrentModificationDuringPromptAborts(t *testing.T) {
 	if _, err := c.Unlock(pass); err != nil {
 		t.Fatal(err)
 	}
-	m, err := c.Put(PutArgs{Name: "deploy", Type: "ssh-key"}, testKey("k1"))
+	m, err := putMain(c, PutArgs{Name: "deploy", Type: "ssh-key"}, testKey("k1"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -956,12 +956,12 @@ func TestConcurrentModificationDuringPromptAborts(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	_, err = c.Put(PutArgs{ID: m.ID, Policy: "grace", GraceMinutes: 60}, nil)
+	_, err = putMain(c, PutArgs{ID: m.ID, Policy: "grace", GraceMinutes: 60}, nil)
 	if !errors.Is(err, ErrConflict) {
 		t.Fatalf("update during concurrent change: %v, want ErrConflict", err)
 	}
 	sh, _ := c.Show(m.ID)
-	if sh.Policy != "confirm" || sh.Fields["comment"] != "changed meanwhile" {
+	if sh.Policy != "confirm" || sh.Plain("comment") != "changed meanwhile" {
 		t.Fatalf("item after aborted update: %+v", sh)
 	}
 	if ev, ok := lastOfKind(e.events(t), audit.KindDenied); !ok || ev.Decision != "conflict" {
@@ -1047,7 +1047,7 @@ func TestGetWithholdsSecretWhenAuditFails(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	resp, err := c.Call(Request{Op: "get", Args: map[string]string{"name": "github"}})
+	resp, err := c.Call(Request{Op: "reveal-field", Args: map[string]string{"name": "github"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1079,88 +1079,56 @@ func testKey(s string) []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: "OPENSSH PRIVATE KEY", Bytes: []byte(s)})
 }
 
-// The v1 compat view of put/get/show (until Task 5): v1 type names map to
-// their v2 types, Fields are the plain fields, the request's Secret is the
-// Main field, and a type change carries the Main value along.
-func TestPutCompatView(t *testing.T) {
-	e := newEnv(t, soft.NewPresence(true), 0)
+// put takes the v1 type names, a field list with kinds and levels, and
+// every value as a part; a value its kind refuses is refused before the
+// prompt; From keeps a value under a new name and kind.
+func TestPutFieldList(t *testing.T) {
+	p := &countingPresence{}
+	e := newEnv(t, p, 0)
 	c := e.client(t)
 	if _, err := c.Unlock(pass); err != nil {
 		t.Fatal(err)
 	}
-	m, err := c.Put(PutArgs{Name: "web", Type: "password",
-		Fields: map[string]string{"username": "alice", "url": "https://git.example.test", "memo": "a\nb"}}, []byte("pw"))
+	m, err := c.Put(PutArgs{Name: "web", Type: "password", Fields: []FieldSpec{
+		fs("username", vault.KindText, vault.LevelPlain), fs("password", vault.KindPassword, vault.LevelSecret),
+		fs("memo", vault.KindMultiline, vault.LevelPlain)}},
+		map[string][]byte{"username": []byte("alice"), "password": []byte("pw"), "memo": []byte("a\nb")}, nil, nil)
 	if err != nil || m.Type != "login" {
 		t.Fatalf("Put: %+v %v", m, err)
 	}
-	if len(m.Fields) != 3 || m.Fields["username"] != "alice" || m.Fields["memo"] != "a\nb" {
-		t.Fatalf("Fields: %+v (the password must not be there)", m.Fields)
+	if len(m.Fields) != 3 || m.Plain("username") != "alice" || m.Plain("memo") != "a\nb" || m.Plain("password") != "" {
+		t.Fatalf("Fields: %+v (the password value must not be there)", m.Fields)
 	}
 	it, err := e.srv.v.Get(m.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if f, _ := it.Field("password"); f.Level != vault.LevelSecret || f.Kind != vault.KindPassword {
-		t.Fatalf("Main field: %+v", f)
+		t.Fatalf("password field: %+v", f)
 	}
-	if f, _ := it.Field("memo"); f.Kind != vault.KindMultiline {
-		t.Fatalf("multi-line field kind: %+v", f)
-	}
-	// The Main field and other non-plain fields are not compat fields.
-	for _, f := range []string{"password"} {
-		if _, err := c.Put(PutArgs{ID: m.ID, Fields: map[string]string{f: ""}}, nil); err == nil {
-			t.Fatalf("field %s changed through Fields", f)
-		}
-	}
-	// A value the field's kind refuses is refused before the prompt.
-	if _, err := c.Put(PutArgs{Name: "k", Type: "ssh-key"}, []byte("not a PEM key")); err == nil ||
+	n := p.count()
+	if _, err := putMain(c, PutArgs{Name: "k", Type: "ssh-key"}, []byte("not a PEM key")); !errors.Is(err, ErrBadRequest) ||
 		!strings.Contains(err.Error(), "PEM") {
 		t.Fatalf("bad ssh key: %v", err)
 	}
-	if _, err := c.Put(PutArgs{ID: m.ID, Type: "nonsense"}, nil); err == nil {
+	if _, err := c.Put(PutArgs{ID: m.ID, Type: "nonsense"}, nil, nil, nil); err == nil {
 		t.Fatal("unknown type accepted")
 	}
-	// A type change keeps the Main value; an empty value deletes a field.
-	if _, err := c.Put(PutArgs{ID: m.ID, Type: "note", Fields: map[string]string{"url": ""}}, nil); err != nil {
+	if p.count() != n {
+		t.Fatal("prompted for a refused put")
+	}
+	// A type change keeping the password as the note's body; url dropped.
+	if _, err := c.Put(PutArgs{ID: m.ID, Type: "note", Fields: []FieldSpec{
+		fs("username", vault.KindText, vault.LevelPlain),
+		{Name: "body", Kind: "multiline", Level: "secret", From: "password"}}}, nil, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if s, err := c.Get("web"); err != nil || string(s) != "pw" {
 		t.Fatalf("Get after type change: %q %v", s, err)
 	}
 	sh, _ := c.Show("web")
-	if sh.Type != "secure-note" || sh.Fields["url"] != "" || sh.Fields["username"] != "alice" {
+	if sh.Type != "secure-note" || len(sh.Fields) != 2 || sh.Plain("username") != "alice" {
 		t.Fatalf("after type change: %+v", sh)
-	}
-	// A custom item's put Secret is its "secret" field.
-	if _, err := c.Put(PutArgs{Name: "c", Type: "custom"}, []byte("cs")); err != nil {
-		t.Fatal(err)
-	}
-	if s, err := c.Get("c"); err != nil || string(s) != "cs" {
-		t.Fatalf("custom Get: %q %v", s, err)
-	}
-}
-
-// A put Secret never lands in a plain field that happens to have the Main
-// field's name (a v1 item without a secret migrates such a key as plain).
-func TestPutSecretNeverPlain(t *testing.T) {
-	e := newEnv(t, soft.NewPresence(true), 0)
-	c := e.client(t)
-	if _, err := c.Unlock(pass); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.srv.v.Put(vault.Item{Name: "t", Type: vault.TypeAPIToken, Fields: []vault.Field{
-		{Name: "token", Kind: vault.KindText, Level: vault.LevelPlain}}}, map[string][]byte{"token": []byte("old")}); err != nil {
-		t.Fatal(err)
-	}
-	sh, _ := c.Show("t")
-	if _, err := c.Put(PutArgs{ID: sh.ID}, []byte("s3cret")); err != nil {
-		t.Fatal(err)
-	}
-	if sh, _ := c.Show("t"); len(sh.Fields) != 0 {
-		t.Fatalf("the secret is shown as a plain field: %+v", sh.Fields)
-	}
-	if s, err := c.Get("t"); err != nil || string(s) != "s3cret" {
-		t.Fatalf("Get: %q %v", s, err)
 	}
 }
 
@@ -1189,22 +1157,25 @@ func TestCertainFailuresRefusedBeforePrompt(t *testing.T) {
 	if err := e.srv.v.Put(vault.Item{Name: "full", Type: vault.TypeCustom, Fields: many}, vals); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Put(PutArgs{Name: "tok", Type: "token"}, []byte("not a key")); err != nil {
+	if _, err := putMain(c, PutArgs{Name: "tok", Type: "token"}, []byte("not a key")); err != nil {
 		t.Fatal(err)
 	}
 	full, _ := c.Show("full")
 	tok, _ := c.Show("tok")
 	n := p.count()
-	if _, err := c.Get("nomain"); err == nil {
-		t.Fatal("get of an item without its Main field succeeded")
+	if _, err := c.Get("nomain"); !errors.Is(err, ErrNotFound) || !strings.Contains(err.Error(), "no field") {
+		t.Fatalf("get of an item without its Main field: %v", err)
 	}
-	if _, err := c.Put(PutArgs{ID: full.ID, Fields: map[string]string{"one-more": "v"}}, nil); err == nil {
+	if _, err := putMain(c, PutArgs{ID: full.ID}, nil, map[string]string{"one-more": "v"}); err == nil {
 		t.Fatal("field 129 accepted")
 	}
 	// A type change whose kept secret's kind the new kind may not fit
 	// (judged by kinds only, never by the value: TestKeptSecretJudgedByKindOnly).
-	for _, ty := range []string{"ssh-key", "file"} {
-		if _, err := c.Put(PutArgs{ID: tok.ID, Type: ty}, nil); err == nil {
+	for ty, f := range map[string]FieldSpec{
+		"ssh-key": {Name: "private-key", Kind: "ssh-private-key", Level: "secret", From: "token"},
+		"file":    {Name: "file", Kind: "file", Level: "secret", From: "token", FileName: "f"},
+	} {
+		if _, err := c.Put(PutArgs{ID: tok.ID, Type: ty, Fields: []FieldSpec{f}}, nil, nil, nil); err == nil {
 			t.Fatalf("type change to %s accepted", ty)
 		}
 	}
@@ -1258,16 +1229,18 @@ func TestKeptSecretJudgedByKindOnly(t *testing.T) {
 	}
 	var ids []string
 	for _, s := range []string{"4111111111111111", "not a card"} {
-		m, err := c.Put(PutArgs{Name: "tok-" + s[:3], Type: "token"}, []byte(s))
+		m, err := putMain(c, PutArgs{Name: "tok-" + s[:3], Type: "token"}, []byte(s))
 		if err != nil {
 			t.Fatal(err)
 		}
 		ids = append(ids, m.ID)
 	}
 	var errs []string
+	asCard := []FieldSpec{{Name: "number", Kind: "card-number", Level: "secret", From: "token"}}
+	asNote := []FieldSpec{{Name: "body", Kind: "multiline", Level: "secret", From: "token"}}
 	for _, id := range ids {
 		n := p.count()
-		_, err := c.Put(PutArgs{ID: id, Type: "card"}, nil) // password -> card-number: not a superset
+		_, err := c.Put(PutArgs{ID: id, Type: "card", Fields: asCard}, nil, nil, nil) // password -> card-number: not a superset
 		if err == nil || p.count() != n {
 			t.Fatalf("password->card-number: err %v, prompts %d", err, p.count()-n)
 		}
@@ -1278,7 +1251,7 @@ func TestKeptSecretJudgedByKindOnly(t *testing.T) {
 	}
 	for _, id := range ids {
 		n := p.count()
-		if _, err := c.Put(PutArgs{ID: id, Type: "note"}, nil); err != nil || p.count() != n+1 { // password -> multiline
+		if _, err := c.Put(PutArgs{ID: id, Type: "note", Fields: asNote}, nil, nil, nil); err != nil || p.count() != n+1 { // password -> multiline
 			t.Fatalf("password->multiline: err %v, prompts %d", err, p.count()-n)
 		}
 	}

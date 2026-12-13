@@ -59,6 +59,10 @@ type Field struct {
 	// Put ignores it: values are passed to Put separately.
 	Value    []byte
 	FileName string // KindFile only
+	// Size is the byte length of a plain or secret field's value (of a
+	// secret one judged from its seal, nothing is opened); 0 for locked
+	// fields. Output only: Put ignores it.
+	Size int
 	// From is Put input only: the existing field whose value this one
 	// keeps when Put gets no new value for it ("" = the field of the same
 	// Name). It renames a field without its value passing through the

@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -121,8 +123,10 @@ func (c *Client) Lock() error { _, err := c.do("lock", nil, nil, nil); return er
 // Shutdown locks the vault and stops the agent.
 func (c *Client) Shutdown() error { _, err := c.do("shutdown", nil, nil, nil); return err }
 
-func (c *Client) List() (items []ItemMeta, err error) {
-	_, err = c.do("list", nil, nil, &items)
+// List returns the items matching f (the zero ListFilter: all), with no
+// secret values and no file bytes.
+func (c *Client) List(f ListFilter) (items []ItemMeta, err error) {
+	_, err = c.do("list", f.args(), nil, &items)
 	return
 }
 
@@ -131,14 +135,85 @@ func (c *Client) Show(nameOrID string) (m ItemMeta, err error) {
 	return
 }
 
-// Get returns the item's secret; the caller must wipe it.
-func (c *Client) Get(nameOrID string) ([]byte, error) {
-	return c.do("get", name(nameOrID), nil, nil)
+// Types returns the item type catalogue.
+func (c *Client) Types() (ts []TypeMeta, err error) {
+	_, err = c.do("types", nil, nil, &ts)
+	return
 }
 
-// Put creates or updates an item (see PutArgs). The caller keeps secret.
-func (c *Client) Put(p PutArgs, secret []byte) (m ItemMeta, err error) {
-	_, err = c.do("put", p.args(), secret, &m)
+// Get returns the value of the item's Main field (see RevealField); the
+// caller must wipe it.
+func (c *Client) Get(nameOrID string) ([]byte, error) {
+	v, _, err := c.RevealField(nameOrID, "", nil)
+	return v, err
+}
+
+// RevealField returns the value of one field of an item (field "": the
+// type's Main field) and its descriptor; the caller must wipe the value.
+// lockPass is the item lock password for a locked field (nil otherwise);
+// the caller keeps it.
+func (c *Client) RevealField(nameOrID, field string, lockPass []byte) ([]byte, FieldInfo, error) {
+	return c.releaseField("reveal-field", nameOrID, field, lockPass)
+}
+
+// CopyField is RevealField for a value the caller puts on the clipboard
+// (prompted and audited as a copy).
+func (c *Client) CopyField(nameOrID, field string, lockPass []byte) ([]byte, FieldInfo, error) {
+	return c.releaseField("copy-field", nameOrID, field, lockPass)
+}
+
+func (c *Client) releaseField(op, nameOrID, field string, lockPass []byte) ([]byte, FieldInfo, error) {
+	var sec []byte
+	if lockPass != nil {
+		sec = encodeParts([]Part{{Name: partLock, Value: lockPass}})
+		defer secmem.Wipe(sec)
+	}
+	var info FieldInfo
+	v, err := c.do(op, map[string]string{"name": nameOrID, "field": field}, sec, &info)
+	if err != nil {
+		return nil, FieldInfo{}, err
+	}
+	if v == nil {
+		v = []byte{}
+	}
+	return v, info, nil
+}
+
+// Put creates or updates an item (see PutArgs). values maps field names
+// to their new values (plain ones too); lockPass is the item lock password
+// when the change touches locked fields, newLockPass a new one for an
+// item that gets its first locked field (both nil otherwise). The caller
+// keeps all of them. Values that cannot travel in one request (over
+// maxRequestSecret in all: e.g. two large files) are refused here with
+// ErrBadRequest, before anything is sent.
+func (c *Client) Put(p PutArgs, values map[string][]byte, lockPass, newLockPass []byte) (m ItemMeta, err error) {
+	var ps []Part
+	for _, k := range slices.Sorted(maps.Keys(values)) {
+		ps = append(ps, Part{Name: partValuePrefix + k, Value: values[k]})
+	}
+	if lockPass != nil {
+		ps = append(ps, Part{Name: partLock, Value: lockPass})
+	}
+	if newLockPass != nil {
+		ps = append(ps, Part{Name: partNewLock, Value: newLockPass})
+	}
+	var sec []byte
+	if ps != nil {
+		n := 2
+		for _, pt := range ps {
+			if len(pt.Name) > maxPartName {
+				return m, fmt.Errorf("%w: field name too long", ErrBadRequest)
+			}
+			n += 1 + len(pt.Name) + 4 + len(pt.Value)
+		}
+		if n > maxRequestSecret || len(ps) > maxParts {
+			return m, fmt.Errorf("%w: the values are %d bytes in all, more than one request carries (%d); "+
+				"add large files one per put", ErrBadRequest, n, maxRequestSecret)
+		}
+		sec = encodeParts(ps)
+		defer secmem.Wipe(sec)
+	}
+	_, err = c.do("put", p.args(), sec, &m)
 	return
 }
 
