@@ -3,6 +3,7 @@ package merkle
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"testing"
 )
@@ -202,7 +203,7 @@ func TestMaxProofBoundaryNotRefused(t *testing.T) {
 	if err == nil {
 		t.Fatal("garbage accepted")
 	}
-	if err == ErrProofTooLong {
+	if errors.Is(err, ErrProofTooLong) {
 		t.Fatal("64-element proof refused for length")
 	}
 }

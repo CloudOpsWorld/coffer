@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"fmt"
+	"maps"
 	"slices"
 	"unicode/utf8"
 
@@ -43,22 +44,14 @@ func (st *State) Clone() *State {
 	n := *st
 	n.Members = make(map[[32]byte]Member, len(st.Members))
 	for k, m := range st.Members {
-		n.Members[k] = Member{
-			Public: identity.Public{Sign: bytes.Clone(m.Public.Sign), Enc: bytes.Clone(m.Public.Enc)},
-			Name:   m.Name,
-			Scopes: slices.Clone(m.Scopes),
-		}
+		n.Members[k] = Member{Public: m.Public.Clone(), Name: m.Name, Scopes: slices.Clone(m.Scopes)}
 	}
 	n.TeamAdmins = make(map[[32]byte]bool, len(st.TeamAdmins))
-	for k, v := range st.TeamAdmins {
-		n.TeamAdmins[k] = v
-	}
+	maps.Copy(n.TeamAdmins, st.TeamAdmins)
 	n.Scopes = make(map[string]map[[32]byte]bool, len(st.Scopes))
 	for s, as := range st.Scopes {
 		c := make(map[[32]byte]bool, len(as))
-		for k, v := range as {
-			c[k] = v
-		}
+		maps.Copy(c, as)
 		n.Scopes[s] = c
 	}
 	n.Nodes = make([]Node, len(st.Nodes))
@@ -72,9 +65,16 @@ func (st *State) Clone() *State {
 	return &n
 }
 
-func rule(format string, a ...any) error {
-	return fmt.Errorf("%w: %s", ErrRule, fmt.Sprintf(format, a...))
+// errf builds every error in this package: base, then the formatted detail.
+func errf(base error, format string, a ...any) error {
+	return fmt.Errorf("%w: %s", base, fmt.Sprintf(format, a...))
 }
+
+func rule(format string, a ...any) error { return errf(ErrRule, format, a...) }
+
+// unknownKind is the one error for a kind this version does not know, from
+// both UnmarshalEntry and Apply.
+func unknownKind(k Kind) error { return fmt.Errorf("%w: %w %d", ErrRule, ErrKind, k) }
 
 // Replay applies entries from the empty state.
 func Replay(entries []Entry) (*State, error) {
@@ -96,43 +96,51 @@ func Replay(entries []Entry) (*State, error) {
 // and returns the new state. st is never modified.
 func Apply(st *State, e Entry) (*State, error) {
 	if !e.Kind.Known() {
-		return nil, rule("unknown entry kind %d", e.Kind)
+		return nil, unknownKind(e.Kind)
 	}
-	if st == nil {
-		if e.Kind != KindGenesis {
-			return nil, rule("the first entry must be genesis")
-		}
-		return applyGenesis(e)
-	}
-	if e.Kind == KindGenesis {
-		return nil, rule("genesis: exactly once")
-	}
-	ns := st.Clone()
-	var err error
-	switch e.Kind {
-	case KindMemberAdd:
-		err = ns.memberAdd(st, e)
-	case KindMemberRemove:
-		err = ns.memberRemove(st, e)
-	case KindScopeAdminAdd, KindScopeAdminRemove:
-		err = ns.scopeAdmin(st, e)
-	case KindTeamAdminAdd, KindTeamAdminRemove:
-		err = ns.teamAdmin(st, e)
-	case KindScopeCreate, KindScopeDelete:
-		err = ns.scope(st, e)
-	case KindNodeSet:
-		err = ns.nodeSet(st, e)
-	case KindWitnessSet:
-		err = ns.witnessSet(st, e)
+	var (
+		ns  *State
+		seq uint64 // entries before e
+		err error
+	)
+	switch {
+	case st == nil && e.Kind != KindGenesis:
+		err = rule("the first entry must be genesis")
+	case st == nil:
+		ns, err = applyGenesis(e)
+	case e.Kind == KindGenesis:
+		err = rule("genesis: exactly once")
 	default:
-		err = rule("unknown entry kind %d", e.Kind)
+		ns, seq = st.Clone(), st.Seq
+		err = ns.apply(st, e)
 	}
 	if err != nil {
 		return nil, err
 	}
-	ns.Seq = st.Seq + 1
+	ns.Seq = seq + 1
 	ns.LastHash = EntryHash(e.Kind, e.Body)
 	return ns, nil
+}
+
+// apply dispatches a non-genesis entry to its rule.
+func (ns *State) apply(st *State, e Entry) error {
+	switch e.Kind {
+	case KindMemberAdd:
+		return ns.memberAdd(st, e)
+	case KindMemberRemove:
+		return ns.memberRemove(st, e)
+	case KindScopeAdminAdd, KindScopeAdminRemove:
+		return ns.scopeAdmin(st, e)
+	case KindTeamAdminAdd, KindTeamAdminRemove:
+		return ns.teamAdmin(st, e)
+	case KindScopeCreate, KindScopeDelete:
+		return ns.scope(st, e)
+	case KindNodeSet:
+		return ns.nodeSet(st, e)
+	case KindWitnessSet:
+		return ns.witnessSet(st, e)
+	}
+	return unknownKind(e.Kind) // unreachable after Known(); kept for new kinds
 }
 
 // checkHeader binds the entry to this team and this exact log position.
@@ -149,7 +157,22 @@ func checkHeader(st *State, h Header) error {
 	return nil
 }
 
-// countSigs enforces the multi-signature rule. The signature list must be
+// body is an entry body: every body type embeds Header.
+type body interface {
+	Unmarshal([]byte) error
+	hdr() Header
+}
+
+// openBody decodes e.Body into b and binds it to st's team and log position
+// (checkHeader, the R7 replay protection).
+func openBody(st *State, e Entry, b body, what string) error {
+	if err := b.Unmarshal(e.Body); err != nil {
+		return rule("%s: malformed body: %v", what, err)
+	}
+	return checkHeader(st, b.hdr())
+}
+
+// checkSigs enforces the multi-signature rule. The signature list must be
 // canonical, so that an entry has one encoding (and one Merkle leaf) per
 // signer set:
 //   - 1 to MaxSigs signatures;
@@ -160,12 +183,12 @@ func checkHeader(st *State, h Header) error {
 //   - at least need signers, and the proposer is one of them.
 //
 // Any violation rejects the whole entry.
-func countSigs(e Entry, eligible map[[32]byte]ed25519.PublicKey, proposer [32]byte, need int, what string) error {
+func checkSigs(e Entry, eligible map[[32]byte]ed25519.PublicKey, proposer [32]byte, need int, what string) error {
 	if len(e.Sigs) == 0 || len(e.Sigs) > MaxSigs {
 		return rule("%s: %d signatures", what, len(e.Sigs))
 	}
 	dom := e.Kind.Domain()
-	counted := make(map[[32]byte]bool)
+	proposerSigned := false
 	for i, s := range e.Sigs {
 		if s.Domain != dom {
 			return rule("%s: signature under domain %q", what, s.Domain)
@@ -173,6 +196,8 @@ func countSigs(e Entry, eligible map[[32]byte]ed25519.PublicKey, proposer [32]by
 		if !bytes.Equal(s.Body, e.Body) {
 			return rule("%s: signature over a different body", what)
 		}
+		// Strictly increasing signers: this is what makes them distinct, so
+		// len(e.Sigs) below counts distinct signers.
 		if i > 0 && bytes.Compare(e.Sigs[i-1].Signer[:], s.Signer[:]) >= 0 {
 			return rule("%s: signers not distinct and sorted by key id", what)
 		}
@@ -183,13 +208,13 @@ func countSigs(e Entry, eligible map[[32]byte]ed25519.PublicKey, proposer [32]by
 		if err := s.Verify(pub); err != nil {
 			return rule("%s: bad signature: %v", what, err)
 		}
-		counted[s.Signer] = true
+		proposerSigned = proposerSigned || s.Signer == proposer
 	}
-	if !counted[proposer] {
+	if !proposerSigned {
 		return rule("%s: the proposer has not signed", what)
 	}
-	if len(counted) < need {
-		return rule("%s: needs %d distinct signers, has %d", what, need, len(counted))
+	if len(e.Sigs) < need {
+		return rule("%s: needs %d distinct signers, has %d", what, need, len(e.Sigs))
 	}
 	return nil
 }
@@ -212,11 +237,6 @@ func (st *State) scopeAdminKeys(s string) map[[32]byte]ed25519.PublicKey {
 }
 
 func validText(s string) bool { return s != "" && utf8.ValidString(s) }
-
-func validPublic(p identity.Public) bool {
-	_, err := identity.UnmarshalPublic(p.Marshal())
-	return err == nil
-}
 
 func samePublic(a, b identity.Public) bool {
 	return bytes.Equal(a.Sign, b.Sign) && bytes.Equal(a.Enc, b.Enc)
@@ -288,7 +308,7 @@ func applyGenesis(e Entry) (*State, error) {
 	}
 	founders := make(map[[32]byte]ed25519.PublicKey)
 	for _, f := range g.Founders {
-		if !validPublic(f.Public) || !validText(f.Name) {
+		if !f.Public.Valid() || !validText(f.Name) {
 			return nil, rule("genesis: bad founder")
 		}
 		founders[wire.KeyID(f.Public.Sign)] = f.Public.Sign
@@ -299,7 +319,7 @@ func applyGenesis(e Entry) (*State, error) {
 	if err := checkNetwork(g.Nodes, g.Witnesses, g.Quorum); err != nil {
 		return nil, err
 	}
-	if err := countSigs(e, founders, g.Proposer, 2, "genesis"); err != nil {
+	if err := checkSigs(e, founders, g.Proposer, 2, "genesis"); err != nil {
 		return nil, err
 	}
 	st := &State{
@@ -319,10 +339,9 @@ func applyGenesis(e Entry) (*State, error) {
 		st.Members[id] = Member{Public: f.Public, Name: f.Name, Scopes: []string{}}
 		st.TeamAdmins[id] = true
 	}
-	st.Seq = 1
-	st.LastHash = EntryHash(KindGenesis, e.Body)
-	// Return a deep copy so the state shares nothing with the decoded body.
-	return st.Clone(), nil
+	// The decoded body shares nothing with e.Body (wire.Dec copies every
+	// byte string), so st needs no Clone.
+	return st, nil
 }
 
 // isAdmin reports whether id holds any admin role.
@@ -341,19 +360,16 @@ func (st *State) isAdmin(id [32]byte) bool {
 // memberAdd: 2 distinct admins of the scope (team admins count).
 func (ns *State) memberAdd(st *State, e Entry) error {
 	var b MemberAdd
-	if err := b.Unmarshal(e.Body); err != nil {
-		return rule("member add: malformed body: %v", err)
-	}
-	if err := checkHeader(st, b.Header); err != nil {
+	if err := openBody(st, e, &b, "member add"); err != nil {
 		return err
 	}
 	if _, ok := st.Scopes[b.Scope]; !ok {
 		return rule("member add: no scope %q", b.Scope)
 	}
-	if !validPublic(b.Member) || !validText(b.Name) {
+	if !b.Member.Valid() || !validText(b.Name) {
 		return rule("member add: bad member")
 	}
-	if err := countSigs(e, st.scopeAdminKeys(b.Scope), b.Proposer, 2, "member add"); err != nil {
+	if err := checkSigs(e, st.scopeAdminKeys(b.Scope), b.Proposer, 2, "member add"); err != nil {
 		return err
 	}
 	id := wire.KeyID(b.Member.Sign)
@@ -379,37 +395,26 @@ func (ns *State) memberAdd(st *State, e Entry) error {
 // member who is in no scope and holds no admin role.
 func (ns *State) memberRemove(st *State, e Entry) error {
 	var b MemberRemove
-	if err := b.Unmarshal(e.Body); err != nil {
-		return rule("member remove: malformed body: %v", err)
-	}
-	if err := checkHeader(st, b.Header); err != nil {
+	if err := openBody(st, e, &b, "member remove"); err != nil {
 		return err
 	}
-	if b.Scope == "" {
-		if err := countSigs(e, st.teamAdminKeys(), b.Proposer, 2, "member remove (team)"); err != nil {
-			return err
+	eligible, what := st.teamAdminKeys(), "member remove (team)"
+	if b.Scope != "" {
+		if _, ok := st.Scopes[b.Scope]; !ok {
+			return rule("member remove: no scope %q", b.Scope)
 		}
-		m, ok := ns.Members[b.Key]
-		if !ok {
-			return rule("member remove (team): not a member")
-		}
-		if len(m.Scopes) != 0 {
-			return rule("member remove (team): member is still in a scope")
-		}
-		if st.isAdmin(b.Key) {
-			return rule("member remove: member holds an admin role; remove the role first")
-		}
-		delete(ns.Members, b.Key)
-		return nil
+		eligible, what = st.scopeAdminKeys(b.Scope), "member remove"
 	}
-	if _, ok := st.Scopes[b.Scope]; !ok {
-		return rule("member remove: no scope %q", b.Scope)
-	}
-	if err := countSigs(e, st.scopeAdminKeys(b.Scope), b.Proposer, 2, "member remove"); err != nil {
+	if err := checkSigs(e, eligible, b.Proposer, 2, what); err != nil {
 		return err
 	}
 	m, ok := ns.Members[b.Key]
-	if !ok || !slices.Contains(m.Scopes, b.Scope) {
+	switch {
+	case b.Scope == "" && !ok:
+		return rule("member remove (team): not a member")
+	case b.Scope == "" && len(m.Scopes) != 0:
+		return rule("member remove (team): member is still in a scope")
+	case b.Scope != "" && (!ok || !slices.Contains(m.Scopes, b.Scope)):
 		return rule("member remove: not a member of scope %q", b.Scope)
 	}
 	if st.isAdmin(b.Key) {
@@ -427,13 +432,10 @@ func (ns *State) memberRemove(st *State, e Entry) error {
 // scopeAdmin: 2 distinct team admins.
 func (ns *State) scopeAdmin(st *State, e Entry) error {
 	var b ScopeAdminChange
-	if err := b.Unmarshal(e.Body); err != nil {
-		return rule("scope admin: malformed body: %v", err)
-	}
-	if err := checkHeader(st, b.Header); err != nil {
+	if err := openBody(st, e, &b, "scope admin"); err != nil {
 		return err
 	}
-	if err := countSigs(e, st.teamAdminKeys(), b.Proposer, 2, "scope admin"); err != nil {
+	if err := checkSigs(e, st.teamAdminKeys(), b.Proposer, 2, "scope admin"); err != nil {
 		return err
 	}
 	as, ok := ns.Scopes[b.Scope]
@@ -460,13 +462,10 @@ func (ns *State) scopeAdmin(st *State, e Entry) error {
 // teamAdmin: 2 distinct team admins; never fewer than 2 team admins.
 func (ns *State) teamAdmin(st *State, e Entry) error {
 	var b TeamAdminChange
-	if err := b.Unmarshal(e.Body); err != nil {
-		return rule("team admin: malformed body: %v", err)
-	}
-	if err := checkHeader(st, b.Header); err != nil {
+	if err := openBody(st, e, &b, "team admin"); err != nil {
 		return err
 	}
-	if err := countSigs(e, st.teamAdminKeys(), b.Proposer, 2, "team admin"); err != nil {
+	if err := checkSigs(e, st.teamAdminKeys(), b.Proposer, 2, "team admin"); err != nil {
 		return err
 	}
 	if e.Kind == KindTeamAdminAdd {
@@ -493,13 +492,10 @@ func (ns *State) teamAdmin(st *State, e Entry) error {
 // scope (no members, no scope admins).
 func (ns *State) scope(st *State, e Entry) error {
 	var b ScopeChange
-	if err := b.Unmarshal(e.Body); err != nil {
-		return rule("scope: malformed body: %v", err)
-	}
-	if err := checkHeader(st, b.Header); err != nil {
+	if err := openBody(st, e, &b, "scope"); err != nil {
 		return err
 	}
-	if err := countSigs(e, st.teamAdminKeys(), b.Proposer, 2, "scope"); err != nil {
+	if err := checkSigs(e, st.teamAdminKeys(), b.Proposer, 2, "scope"); err != nil {
 		return err
 	}
 	_, exists := ns.Scopes[b.Scope]
@@ -531,13 +527,10 @@ func (ns *State) scope(st *State, e Entry) error {
 // nodeSet: 2 distinct team admins.
 func (ns *State) nodeSet(st *State, e Entry) error {
 	var b NodeSet
-	if err := b.Unmarshal(e.Body); err != nil {
-		return rule("node set: malformed body: %v", err)
-	}
-	if err := checkHeader(st, b.Header); err != nil {
+	if err := openBody(st, e, &b, "node set"); err != nil {
 		return err
 	}
-	if err := countSigs(e, st.teamAdminKeys(), b.Proposer, 2, "node set"); err != nil {
+	if err := checkSigs(e, st.teamAdminKeys(), b.Proposer, 2, "node set"); err != nil {
 		return err
 	}
 	if err := checkNetwork(b.Nodes, st.Witnesses, st.Quorum); err != nil {
@@ -551,89 +544,19 @@ func (ns *State) nodeSet(st *State, e Entry) error {
 // keys (§9.1), which this version cannot check, so it is refused.
 func (ns *State) witnessSet(st *State, e Entry) error {
 	var b WitnessSet
-	if err := b.Unmarshal(e.Body); err != nil {
-		return rule("witness set: malformed body: %v", err)
-	}
-	if err := checkHeader(st, b.Header); err != nil {
+	if err := openBody(st, e, &b, "witness set"); err != nil {
 		return err
 	}
-	if err := countSigs(e, st.teamAdminKeys(), b.Proposer, 2, "witness set"); err != nil {
+	if err := checkSigs(e, st.teamAdminKeys(), b.Proposer, 2, "witness set"); err != nil {
 		return err
 	}
 	if err := checkNetwork(st.Nodes, b.Witnesses, b.Quorum); err != nil {
 		return err
 	}
 	if b.Quorum < st.Quorum {
-		return fmt.Errorf("%w: witness set: lowering the quorum from %d to %d", ErrNeedsKeyCheck, st.Quorum, b.Quorum)
+		return errf(ErrNeedsKeyCheck, "witness set: lowering the quorum from %d to %d", st.Quorum, b.Quorum)
 	}
 	ns.Witnesses = b.Witnesses
 	ns.Quorum = b.Quorum
-	return nil
-}
-
-// CheckHead accepts a co-signed tree head only if it is for this team, the
-// server signature is by a node-set key with the log role, and at least
-// Quorum distinct witness-set keys signed the same head.
-//
-// st must be the state as of the head's size, i.e. after replaying exactly
-// Head.Size entries: its node set, witness set and quorum are the ones that
-// apply. CheckHead checks signatures only. Relating Head.Size to anything,
-// refusing rollback to an older head, and verifying inclusion and
-// consistency proofs (merkle.VerifyInclusion / VerifyConsistency against
-// previously accepted heads) are the caller's job.
-func (st *State) CheckHead(ch CoSigned) error {
-	if ch.Head.TeamID != st.TeamID {
-		return fmt.Errorf("%w: head is for another team", ErrHead)
-	}
-	want := ch.Head.Marshal()
-	check := func(s wire.Signed) error {
-		if s.Domain != HeadDomain {
-			return fmt.Errorf("%w: signature under domain %q", ErrHead, s.Domain)
-		}
-		if !bytes.Equal(s.Body, want) {
-			return fmt.Errorf("%w: signature over a different head", ErrHead)
-		}
-		return nil
-	}
-	if err := check(ch.Server); err != nil {
-		return err
-	}
-	var server ed25519.PublicKey
-	for _, n := range st.Nodes {
-		if n.Role == RoleLog && wire.KeyID(n.Key) == ch.Server.Signer {
-			server = n.Key
-			break
-		}
-	}
-	if server == nil {
-		return fmt.Errorf("%w: server signer is not a log node", ErrHead)
-	}
-	if err := ch.Server.Verify(server); err != nil {
-		return fmt.Errorf("%w: server signature: %v", ErrHead, err)
-	}
-	if len(ch.Witnesses) > maxWitnesses*2 {
-		return fmt.Errorf("%w: too many witness signatures", ErrHead)
-	}
-	wits := make(map[[32]byte]ed25519.PublicKey, len(st.Witnesses))
-	for _, w := range st.Witnesses {
-		wits[wire.KeyID(w)] = w
-	}
-	counted := make(map[[32]byte]bool)
-	for _, s := range ch.Witnesses {
-		if err := check(s); err != nil {
-			return err
-		}
-		pub, ok := wits[s.Signer]
-		if !ok {
-			continue
-		}
-		if err := s.Verify(pub); err != nil {
-			return fmt.Errorf("%w: witness signature: %v", ErrHead, err)
-		}
-		counted[s.Signer] = true
-	}
-	if len(counted) < int(st.Quorum) || len(counted) == 0 {
-		return fmt.Errorf("%w: %d witness signatures, quorum %d", ErrHead, len(counted), st.Quorum)
-	}
 	return nil
 }

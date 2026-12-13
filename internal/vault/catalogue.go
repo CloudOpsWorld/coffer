@@ -3,6 +3,7 @@ package vault
 import (
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // Limits (spec §4, §10).
@@ -81,13 +82,15 @@ var internalCatalogue = []TypeInfo{
 
 // IsInternalType reports whether t is an internal type: hidden from
 // `types` and `list` and not creatable by name through the CLI.
-func IsInternalType(t ItemType) bool {
-	for _, ti := range internalCatalogue {
-		if ti.Type == t {
-			return true
-		}
+func IsInternalType(t ItemType) bool { _, ok := find(internalCatalogue, t); return ok }
+
+// find returns the entry for t in list.
+func find(list []TypeInfo, t ItemType) (TypeInfo, bool) {
+	i := slices.IndexFunc(list, func(ti TypeInfo) bool { return ti.Type == t })
+	if i < 0 {
+		return TypeInfo{}, false
 	}
-	return false
+	return list[i], true
 }
 
 func (ti TypeInfo) clone() TypeInfo {
@@ -108,15 +111,11 @@ func Catalogue() []TypeInfo {
 
 // TypeOf returns a copy of the catalogue entry for t.
 func TypeOf(t ItemType) (TypeInfo, bool) {
-	for _, ti := range catalogue {
-		if ti.Type == t {
-			return ti.clone(), true
-		}
+	if ti, ok := find(catalogue, t); ok {
+		return ti.clone(), true
 	}
-	for _, ti := range internalCatalogue {
-		if ti.Type == t {
-			return ti.clone(), true
-		}
+	if ti, ok := find(internalCatalogue, t); ok {
+		return ti.clone(), true
 	}
 	return TypeInfo{}, false
 }
@@ -132,10 +131,8 @@ func LegacyType(s string) (ItemType, bool) {
 	case "token":
 		return TypeAPIToken, true
 	}
-	for _, ti := range catalogue { // public types only: never the internal ones
-		if ti.Type == ItemType(s) {
-			return ti.Type, true
-		}
+	if ti, ok := find(catalogue, ItemType(s)); ok { // public types only: never the internal ones
+		return ti.Type, true
 	}
 	return "", false
 }

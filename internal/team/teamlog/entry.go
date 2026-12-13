@@ -13,7 +13,6 @@ import (
 	"crypto/sha256"
 	"errors"
 
-	"coffer/internal/crypto/xwing"
 	"coffer/internal/team/identity"
 	"coffer/internal/team/wire"
 )
@@ -80,7 +79,6 @@ const (
 	maxAddr      = 256
 	maxNodes     = 256
 	maxWitnesses = 32
-	maxPublic    = 2*4 + ed25519.PublicKeySize + xwing.PublicKeySize
 )
 
 var (
@@ -163,7 +161,7 @@ func UnmarshalEntry(b []byte) (Entry, error) {
 		return Entry{}, err
 	}
 	if !e.Kind.Known() {
-		return Entry{}, ErrKind
+		return Entry{}, unknownKind(e.Kind)
 	}
 	return e, nil
 }
@@ -184,6 +182,9 @@ func (h Header) enc(e *wire.Enc) {
 	e.Fixed(h.Prev[:])
 	e.Fixed(h.Proposer[:])
 }
+
+// hdr gives every body type (they all embed Header) a way to reach it.
+func (h Header) hdr() Header { return h }
 
 func (h *Header) dec(d *wire.Dec) {
 	copy(h.TeamID[:], d.Fixed(16))
@@ -207,15 +208,12 @@ type Founder struct {
 
 func encPublic(e *wire.Enc, p identity.Public) { e.Bytes(p.Marshal()) }
 
+// decPublic decodes and checks a Public (identity.UnmarshalPublic); a bad
+// one fails the decoder.
 func decPublic(d *wire.Dec) identity.Public {
-	b := d.Bytes(maxPublic)
-	if b == nil {
-		return identity.Public{}
-	}
-	p, err := identity.UnmarshalPublic(b)
+	p, err := identity.UnmarshalPublic(d.Bytes(identity.PublicSize))
 	if err != nil {
-		d.Fixed(-1) // poison the decoder
-		return identity.Public{}
+		d.Fail(err)
 	}
 	return p
 }
@@ -227,19 +225,20 @@ func encKeys(e *wire.Enc, ks []ed25519.PublicKey) {
 	}
 }
 
-func decKeys(d *wire.Dec, max int) []ed25519.PublicKey {
+// decCount reads a U16 count; a count over max fails the decoder.
+func decCount(d *wire.Dec, max int) int {
 	n := int(d.U16())
 	if n > max {
-		d.Fixed(-1)
-		return nil
+		d.Fail(wire.ErrTooLong)
+		return 0
 	}
+	return n
+}
+
+func decKeys(d *wire.Dec, max int) []ed25519.PublicKey {
 	var out []ed25519.PublicKey
-	for i := 0; i < n; i++ {
-		k := d.Fixed(ed25519.PublicKeySize)
-		if k == nil {
-			return nil
-		}
-		out = append(out, ed25519.PublicKey(k))
+	for range decCount(d, max) {
+		out = append(out, ed25519.PublicKey(d.Fixed(ed25519.PublicKeySize)))
 	}
 	return out
 }
@@ -254,13 +253,8 @@ func encNodes(e *wire.Enc, ns []Node) {
 }
 
 func decNodes(d *wire.Dec) []Node {
-	n := int(d.U16())
-	if n > maxNodes {
-		d.Fixed(-1)
-		return nil
-	}
 	var out []Node
-	for i := 0; i < n; i++ {
+	for range decCount(d, maxNodes) {
 		var nd Node
 		nd.Key = ed25519.PublicKey(d.Fixed(ed25519.PublicKeySize))
 		nd.Role = d.U8()
@@ -268,6 +262,28 @@ func decNodes(d *wire.Dec) []Node {
 		out = append(out, nd)
 	}
 	return out
+}
+
+// encode is the canonical body encoding: the header, then fields.
+func encode(h Header, fields func(*wire.Enc)) []byte {
+	var e wire.Enc
+	h.enc(&e)
+	fields(&e)
+	return e.Out()
+}
+
+// decode decodes body b into a fresh T with fields (which reads the header
+// first) and stores it in *dst only on success, so a failed Unmarshal leaves
+// *dst unchanged.
+func decode[T any](dst *T, b []byte, fields func(*T, *wire.Dec)) error {
+	var x T
+	d := wire.NewDec(b, maxBody)
+	fields(&x, d)
+	if err := d.Done(); err != nil {
+		return err
+	}
+	*dst = x
+	return nil
 }
 
 // Genesis creates the team.
@@ -283,40 +299,34 @@ type Genesis struct {
 }
 
 func (g Genesis) Marshal() []byte {
-	var e wire.Enc
-	g.Header.enc(&e)
-	e.String(g.Name)
-	for _, f := range g.Founders {
-		encPublic(&e, f.Public)
-		e.String(f.Name)
-	}
-	encNodes(&e, g.Nodes)
-	encKeys(&e, g.Witnesses)
-	e.U8(g.Quorum)
-	e.U16(g.KnockPort)
-	e.U64(uint64(g.Created))
-	return e.Out()
+	return encode(g.Header, func(e *wire.Enc) {
+		e.String(g.Name)
+		for _, f := range g.Founders {
+			encPublic(e, f.Public)
+			e.String(f.Name)
+		}
+		encNodes(e, g.Nodes)
+		encKeys(e, g.Witnesses)
+		e.U8(g.Quorum)
+		e.U16(g.KnockPort)
+		e.U64(uint64(g.Created))
+	})
 }
 
 func (g *Genesis) Unmarshal(b []byte) error {
-	d := wire.NewDec(b, maxBody)
-	var x Genesis
-	x.Header.dec(d)
-	x.Name = d.String(maxName)
-	for i := range x.Founders {
-		x.Founders[i].Public = decPublic(d)
-		x.Founders[i].Name = d.String(maxName)
-	}
-	x.Nodes = decNodes(d)
-	x.Witnesses = decKeys(d, maxWitnesses)
-	x.Quorum = d.U8()
-	x.KnockPort = d.U16()
-	x.Created = int64(d.U64())
-	if err := d.Done(); err != nil {
-		return err
-	}
-	*g = x
-	return nil
+	return decode(g, b, func(x *Genesis, d *wire.Dec) {
+		x.Header.dec(d)
+		x.Name = d.String(maxName)
+		for i := range x.Founders {
+			x.Founders[i].Public = decPublic(d)
+			x.Founders[i].Name = d.String(maxName)
+		}
+		x.Nodes = decNodes(d)
+		x.Witnesses = decKeys(d, maxWitnesses)
+		x.Quorum = d.U8()
+		x.KnockPort = d.U16()
+		x.Created = int64(d.U64())
+	})
 }
 
 // MemberAdd adds a member to one scope.
@@ -328,26 +338,20 @@ type MemberAdd struct {
 }
 
 func (m MemberAdd) Marshal() []byte {
-	var e wire.Enc
-	m.Header.enc(&e)
-	encPublic(&e, m.Member)
-	e.String(m.Name)
-	e.String(m.Scope)
-	return e.Out()
+	return encode(m.Header, func(e *wire.Enc) {
+		encPublic(e, m.Member)
+		e.String(m.Name)
+		e.String(m.Scope)
+	})
 }
 
 func (m *MemberAdd) Unmarshal(b []byte) error {
-	d := wire.NewDec(b, maxBody)
-	var x MemberAdd
-	x.Header.dec(d)
-	x.Member = decPublic(d)
-	x.Name = d.String(maxName)
-	x.Scope = d.String(maxScope)
-	if err := d.Done(); err != nil {
-		return err
-	}
-	*m = x
-	return nil
+	return decode(m, b, func(x *MemberAdd, d *wire.Dec) {
+		x.Header.dec(d)
+		x.Member = decPublic(d)
+		x.Name = d.String(maxName)
+		x.Scope = d.String(maxScope)
+	})
 }
 
 // MemberRemove removes a member from one scope. An empty Scope (a zero-length
@@ -360,27 +364,21 @@ type MemberRemove struct {
 }
 
 func (m MemberRemove) Marshal() []byte {
-	var e wire.Enc
-	m.Header.enc(&e)
-	e.Fixed(m.Key[:])
-	e.String(m.Scope)
-	return e.Out()
+	return encode(m.Header, func(e *wire.Enc) {
+		e.Fixed(m.Key[:])
+		e.String(m.Scope)
+	})
 }
 
 func (m *MemberRemove) Unmarshal(b []byte) error {
-	d := wire.NewDec(b, maxBody)
-	var x MemberRemove
-	x.Header.dec(d)
-	copy(x.Key[:], d.Fixed(32))
-	x.Scope = d.String(maxScope)
-	if err := d.Done(); err != nil {
-		return err
-	}
-	*m = x
-	return nil
+	return decode(m, b, func(x *MemberRemove, d *wire.Dec) {
+		x.Header.dec(d)
+		copy(x.Key[:], d.Fixed(32))
+		x.Scope = d.String(maxScope)
+	})
 }
 
-// ScopeAdminChange is the body shared by ScopeAdminAdd and ScopeAdminRemove.
+// ScopeAdminChange is the body of KindScopeAdminAdd and KindScopeAdminRemove.
 type ScopeAdminChange struct {
 	Header
 	Scope string
@@ -388,84 +386,53 @@ type ScopeAdminChange struct {
 }
 
 func (s ScopeAdminChange) Marshal() []byte {
-	var e wire.Enc
-	s.Header.enc(&e)
-	e.String(s.Scope)
-	e.Fixed(s.Key[:])
-	return e.Out()
+	return encode(s.Header, func(e *wire.Enc) {
+		e.String(s.Scope)
+		e.Fixed(s.Key[:])
+	})
 }
 
 func (s *ScopeAdminChange) Unmarshal(b []byte) error {
-	d := wire.NewDec(b, maxBody)
-	var x ScopeAdminChange
-	x.Header.dec(d)
-	x.Scope = d.String(maxScope)
-	copy(x.Key[:], d.Fixed(32))
-	if err := d.Done(); err != nil {
-		return err
-	}
-	*s = x
-	return nil
+	return decode(s, b, func(x *ScopeAdminChange, d *wire.Dec) {
+		x.Header.dec(d)
+		x.Scope = d.String(maxScope)
+		copy(x.Key[:], d.Fixed(32))
+	})
 }
 
-type ScopeAdminAdd struct{ ScopeAdminChange }
-type ScopeAdminRemove struct{ ScopeAdminChange }
-
-// TeamAdminChange is the body shared by TeamAdminAdd and TeamAdminRemove.
+// TeamAdminChange is the body of KindTeamAdminAdd and KindTeamAdminRemove.
 type TeamAdminChange struct {
 	Header
 	Key [32]byte
 }
 
 func (s TeamAdminChange) Marshal() []byte {
-	var e wire.Enc
-	s.Header.enc(&e)
-	e.Fixed(s.Key[:])
-	return e.Out()
+	return encode(s.Header, func(e *wire.Enc) { e.Fixed(s.Key[:]) })
 }
 
 func (s *TeamAdminChange) Unmarshal(b []byte) error {
-	d := wire.NewDec(b, maxBody)
-	var x TeamAdminChange
-	x.Header.dec(d)
-	copy(x.Key[:], d.Fixed(32))
-	if err := d.Done(); err != nil {
-		return err
-	}
-	*s = x
-	return nil
+	return decode(s, b, func(x *TeamAdminChange, d *wire.Dec) {
+		x.Header.dec(d)
+		copy(x.Key[:], d.Fixed(32))
+	})
 }
 
-type TeamAdminAdd struct{ TeamAdminChange }
-type TeamAdminRemove struct{ TeamAdminChange }
-
-// ScopeChange is the body shared by ScopeCreate and ScopeDelete.
+// ScopeChange is the body of KindScopeCreate and KindScopeDelete.
 type ScopeChange struct {
 	Header
 	Scope string
 }
 
 func (s ScopeChange) Marshal() []byte {
-	var e wire.Enc
-	s.Header.enc(&e)
-	e.String(s.Scope)
-	return e.Out()
+	return encode(s.Header, func(e *wire.Enc) { e.String(s.Scope) })
 }
 
 func (s *ScopeChange) Unmarshal(b []byte) error {
-	d := wire.NewDec(b, maxBody)
-	var x ScopeChange
-	x.Header.dec(d)
-	x.Scope = d.String(maxScope)
-	if err := d.Done(); err != nil {
-		return err
-	}
-	*s = x
-	return nil
+	return decode(s, b, func(x *ScopeChange, d *wire.Dec) {
+		x.Header.dec(d)
+		x.Scope = d.String(maxScope)
+	})
 }
-
-type ScopeCreate struct{ ScopeChange }
-type ScopeDelete struct{ ScopeChange }
 
 // NodeSet replaces the node set.
 type NodeSet struct {
@@ -474,22 +441,14 @@ type NodeSet struct {
 }
 
 func (n NodeSet) Marshal() []byte {
-	var e wire.Enc
-	n.Header.enc(&e)
-	encNodes(&e, n.Nodes)
-	return e.Out()
+	return encode(n.Header, func(e *wire.Enc) { encNodes(e, n.Nodes) })
 }
 
 func (n *NodeSet) Unmarshal(b []byte) error {
-	d := wire.NewDec(b, maxBody)
-	var x NodeSet
-	x.Header.dec(d)
-	x.Nodes = decNodes(d)
-	if err := d.Done(); err != nil {
-		return err
-	}
-	*n = x
-	return nil
+	return decode(n, b, func(x *NodeSet, d *wire.Dec) {
+		x.Header.dec(d)
+		x.Nodes = decNodes(d)
+	})
 }
 
 // WitnessSet replaces the witness set and quorum.
@@ -500,62 +459,16 @@ type WitnessSet struct {
 }
 
 func (w WitnessSet) Marshal() []byte {
-	var e wire.Enc
-	w.Header.enc(&e)
-	encKeys(&e, w.Witnesses)
-	e.U8(w.Quorum)
-	return e.Out()
+	return encode(w.Header, func(e *wire.Enc) {
+		encKeys(e, w.Witnesses)
+		e.U8(w.Quorum)
+	})
 }
 
 func (w *WitnessSet) Unmarshal(b []byte) error {
-	d := wire.NewDec(b, maxBody)
-	var x WitnessSet
-	x.Header.dec(d)
-	x.Witnesses = decKeys(d, maxWitnesses)
-	x.Quorum = d.U8()
-	if err := d.Done(); err != nil {
-		return err
-	}
-	*w = x
-	return nil
-}
-
-// HeadDomain is the signature domain of tree heads (server and witnesses).
-const HeadDomain = "teamlog/head"
-
-// TreeHead is a signed statement of the log's size and Merkle root.
-type TreeHead struct {
-	TeamID [16]byte
-	Size   uint64
-	Root   [32]byte
-	Time   int64
-}
-
-func (h TreeHead) Marshal() []byte {
-	var e wire.Enc
-	e.Fixed(h.TeamID[:])
-	e.U64(h.Size)
-	e.Fixed(h.Root[:])
-	e.U64(uint64(h.Time))
-	return e.Out()
-}
-
-func UnmarshalTreeHead(b []byte) (TreeHead, error) {
-	d := wire.NewDec(b, 16+8+32+8)
-	var h TreeHead
-	copy(h.TeamID[:], d.Fixed(16))
-	h.Size = d.U64()
-	copy(h.Root[:], d.Fixed(32))
-	h.Time = int64(d.U64())
-	if err := d.Done(); err != nil {
-		return TreeHead{}, err
-	}
-	return h, nil
-}
-
-// CoSigned is a tree head with the log server's and witnesses' signatures.
-type CoSigned struct {
-	Head      TreeHead
-	Server    wire.Signed
-	Witnesses []wire.Signed
+	return decode(w, b, func(x *WitnessSet, d *wire.Dec) {
+		x.Header.dec(d)
+		x.Witnesses = decKeys(d, maxWitnesses)
+		x.Quorum = d.U8()
+	})
 }

@@ -123,25 +123,21 @@ func TestSignVerify(t *testing.T) {
 		c[i/8] ^= 1 << (i % 8)
 		return c
 	}
-	for i := 0; i < len(s.Body)*8; i++ {
-		x := s
-		x.Body = flip(s.Body, i)
-		if !errors.Is(x.Verify(pub), ErrBadSig) {
-			t.Fatalf("body bit %d", i)
-		}
-	}
-	for i := 0; i < len(s.Domain)*8; i++ {
-		x := s
-		x.Domain = string(flip([]byte(s.Domain), i))
-		if !errors.Is(x.Verify(pub), ErrBadSig) {
-			t.Fatalf("domain bit %d", i)
-		}
-	}
-	for i := 0; i < len(s.Sig)*8; i++ {
-		x := s
-		x.Sig = flip(s.Sig, i)
-		if !errors.Is(x.Verify(pub), ErrBadSig) {
-			t.Fatalf("sig bit %d", i)
+	for _, f := range []struct {
+		name string
+		get  func(Signed) []byte
+		set  func(*Signed, []byte)
+	}{
+		{"body", func(s Signed) []byte { return s.Body }, func(s *Signed, b []byte) { s.Body = b }},
+		{"domain", func(s Signed) []byte { return []byte(s.Domain) }, func(s *Signed, b []byte) { s.Domain = string(b) }},
+		{"sig", func(s Signed) []byte { return s.Sig }, func(s *Signed, b []byte) { s.Sig = b }},
+	} {
+		for i := 0; i < len(f.get(s))*8; i++ {
+			x := s
+			f.set(&x, flip(f.get(s), i))
+			if !errors.Is(x.Verify(pub), ErrBadSig) {
+				t.Fatalf("%s bit %d", f.name, i)
+			}
 		}
 	}
 	short := s
@@ -165,11 +161,6 @@ func TestSignVerify(t *testing.T) {
 
 func TestSignedDomainSeparation(t *testing.T) {
 	pub, priv := newKey(t)
-	s := Sign(priv, "a", []byte("x"))
-	s.Domain = "b"
-	if !errors.Is(s.Verify(pub), ErrBadSig) {
-		t.Fatal("domain b verified")
-	}
 	// length-prefixed domain: moving a byte between domain and body must not verify
 	s1 := Sign(priv, "ab", []byte("c"))
 	s1.Domain, s1.Body = "a", []byte("bc")
@@ -196,5 +187,19 @@ func TestSignedMarshalRoundTrip(t *testing.T) {
 		if _, err := UnmarshalSigned(m[:i]); err == nil {
 			t.Fatalf("truncation %d accepted", i)
 		}
+	}
+}
+
+func TestDecFail(t *testing.T) {
+	d := NewDec([]byte{1, 2}, 16)
+	d.Fail(ErrTooLong)
+	if d.U8() != 0 || !errors.Is(d.Done(), ErrTooLong) {
+		t.Fatal("Fail must stop decoding and be reported by Done")
+	}
+	d = NewDec([]byte{1}, 16)
+	d.U32()
+	d.Fail(ErrTooLong)
+	if !errors.Is(d.Done(), ErrTruncated) {
+		t.Fatal("Fail must not replace an earlier error")
 	}
 }

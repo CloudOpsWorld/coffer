@@ -7,6 +7,7 @@
 package wire
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 )
@@ -116,22 +117,22 @@ func (d *Dec) Bytes(max int) []byte {
 		d.b = nil
 		return nil
 	}
-	p := d.take(int(n))
-	if p == nil {
-		return nil
-	}
-	return append(make([]byte, 0, len(p)), p...)
+	return bytes.Clone(d.take(int(n)))
 }
 
 func (d *Dec) String(max int) string { return string(d.Bytes(max)) }
 
 // Fixed reads exactly n bytes.
-func (d *Dec) Fixed(n int) []byte {
-	p := d.take(n)
-	if p == nil {
-		return nil
+func (d *Dec) Fixed(n int) []byte { return bytes.Clone(d.take(n)) }
+
+// Fail records err as the decoder's error unless one is already recorded;
+// every later read then returns a zero value. Callers use it for checks the
+// decoder cannot see, such as a count over its cap.
+func (d *Dec) Fail(err error) {
+	if d.err == nil {
+		d.err = err
+		d.b = nil
 	}
-	return append(make([]byte, 0, n), p...)
 }
 
 // Done reports the first error, or ErrTrailing if input remains.

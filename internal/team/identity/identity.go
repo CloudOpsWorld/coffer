@@ -4,6 +4,7 @@
 package identity
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ed25519"
@@ -12,6 +13,7 @@ import (
 	"crypto/sha256"
 	"encoding/base32"
 	"errors"
+	"slices"
 
 	"coffer/internal/crypto/xwing"
 	"coffer/internal/secmem"
@@ -21,12 +23,17 @@ import (
 var (
 	ErrPublic = errors.New("identity: malformed public identity")
 	ErrOpen   = errors.New("identity: cannot open")
+	ErrKey    = errors.New("identity: bad key")
 )
 
 const (
 	fpDomain  = "coffer-team-fp"
 	sealLabel = "coffer team seal\x00"
 	nonceSize = 12
+
+	// PublicSize is the size of an encoded Public: two u32 length prefixes
+	// and the two keys.
+	PublicSize = 2*4 + ed25519.PublicKeySize + xwing.PublicKeySize
 )
 
 var b32 = base32.StdEncoding.WithPadding(base32.NoPadding)
@@ -65,7 +72,7 @@ func (id *Identity) Public() Public {
 	if err != nil || len(id.Sign) != ed25519.PrivateKeySize {
 		return Public{}
 	}
-	return Public{Sign: append(ed25519.PublicKey(nil), id.Sign.Public().(ed25519.PublicKey)...), Enc: k.Public()}
+	return Public{Sign: id.Sign.Public().(ed25519.PublicKey), Enc: k.Public()}
 }
 
 // Wipe zeroes the private bytes. It is safe on nil and idempotent. (The
@@ -87,19 +94,28 @@ func (p Public) Marshal() []byte {
 	return e.Out()
 }
 
-// UnmarshalPublic decodes and checks a Public: exact key lengths, no trailing
-// bytes.
+// Valid reports whether p has exact key lengths.
+func (p Public) Valid() bool {
+	return len(p.Sign) == ed25519.PublicKeySize && len(p.Enc) == xwing.PublicKeySize
+}
+
+// Clone returns a deep copy of p.
+func (p Public) Clone() Public {
+	return Public{Sign: bytes.Clone(p.Sign), Enc: bytes.Clone(p.Enc)}
+}
+
+// UnmarshalPublic decodes a Public, refusing trailing bytes and any p for
+// which Valid is false.
 func UnmarshalPublic(b []byte) (Public, error) {
-	d := wire.NewDec(b, 32+xwing.PublicKeySize+16)
-	sign := d.Bytes(ed25519.PublicKeySize)
-	enc := d.Bytes(xwing.PublicKeySize)
+	d := wire.NewDec(b, PublicSize)
+	p := Public{Sign: d.Bytes(ed25519.PublicKeySize), Enc: d.Bytes(xwing.PublicKeySize)}
 	if err := d.Done(); err != nil {
 		return Public{}, err
 	}
-	if len(sign) != ed25519.PublicKeySize || len(enc) != xwing.PublicKeySize {
+	if !p.Valid() {
 		return Public{}, ErrPublic
 	}
-	return Public{Sign: ed25519.PublicKey(sign), Enc: enc}, nil
+	return p, nil
 }
 
 // Fingerprint is the first 20 bytes of SHA-256("coffer-team-fp" ‖ teamID ‖
@@ -114,14 +130,20 @@ func Fingerprint(teamID [16]byte, p Public) string {
 	return s[0:8] + "-" + s[8:16] + "-" + s[16:24] + "-" + s[24:32]
 }
 
-func sealKey(ss []byte, info string) ([]byte, error) {
-	return hkdf.Key(sha256.New, ss, nil, sealLabel+info, 32)
-}
-
-func aad(kemCT, recipientEnc []byte) []byte {
-	a := make([]byte, 0, len(kemCT)+len(recipientEnc))
-	a = append(append(a, kemCT...), recipientEnc...)
-	return a
+// sealAEAD derives the AES-256-GCM key for (ss, info) and returns the AEAD.
+// The derived key is wiped before return (AES keeps its own expanded
+// schedule, which cannot be wiped from here).
+func sealAEAD(ss []byte, info string) (cipher.AEAD, error) {
+	key, err := hkdf.Key(sha256.New, ss, nil, sealLabel+info, 32)
+	if err != nil {
+		return nil, err
+	}
+	defer secmem.Wipe(key)
+	b, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.NewGCM(b)
 }
 
 // SealTo encrypts plain to an X-Wing public key. The result is
@@ -133,12 +155,7 @@ func SealTo(recipientEnc []byte, info string, plain []byte) ([]byte, error) {
 		return nil, err
 	}
 	defer secmem.Wipe(ss)
-	key, err := sealKey(ss, info)
-	if err != nil {
-		return nil, err
-	}
-	defer secmem.Wipe(key)
-	gcm, err := newGCM(key)
+	gcm, err := sealAEAD(ss, info)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +164,7 @@ func SealTo(recipientEnc []byte, info string, plain []byte) ([]byte, error) {
 	if _, err := rand.Read(out[len(ct):]); err != nil {
 		return nil, err
 	}
-	return gcm.Seal(out, out[len(ct):], plain, aad(ct, recipientEnc)), nil
+	return gcm.Seal(out, out[len(ct):], plain, slices.Concat(ct, recipientEnc)), nil
 }
 
 // Open decrypts a SealTo output addressed to this identity.
@@ -165,27 +182,14 @@ func (id *Identity) Open(info string, sealed []byte) ([]byte, error) {
 		return nil, ErrOpen
 	}
 	defer secmem.Wipe(ss)
-	key, err := sealKey(ss, info)
-	if err != nil {
-		return nil, err
-	}
-	defer secmem.Wipe(key)
-	gcm, err := newGCM(key)
+	gcm, err := sealAEAD(ss, info)
 	if err != nil {
 		return nil, err
 	}
 	nonce := sealed[xwing.CiphertextSize : xwing.CiphertextSize+nonceSize]
-	plain, err := gcm.Open(nil, nonce, sealed[xwing.CiphertextSize+nonceSize:], aad(ct, k.Public()))
+	plain, err := gcm.Open(nil, nonce, sealed[xwing.CiphertextSize+nonceSize:], slices.Concat(ct, k.Public()))
 	if err != nil {
 		return nil, ErrOpen
 	}
 	return plain, nil
-}
-
-func newGCM(key []byte) (cipher.AEAD, error) {
-	b, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	return cipher.NewGCM(b)
 }

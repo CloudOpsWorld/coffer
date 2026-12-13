@@ -138,7 +138,7 @@ func wantRule(t testing.TB, err error) {
 }
 
 func scopeCreate(st *State, name string, p key, signers ...key) Entry {
-	b := ScopeCreate{ScopeChange{Header: header(st, p), Scope: name}}
+	b := ScopeChange{Header: header(st, p), Scope: name}
 	return mkEntry(KindScopeCreate, b.Marshal(), privs(signers)...)
 }
 
@@ -153,22 +153,22 @@ func memberRemove(st *State, m key, scope string, p key, signers ...key) Entry {
 }
 
 func scopeAdminAdd(st *State, m key, scope string, p key, signers ...key) Entry {
-	b := ScopeAdminAdd{ScopeAdminChange{Header: header(st, p), Scope: scope, Key: m.kid()}}
+	b := ScopeAdminChange{Header: header(st, p), Scope: scope, Key: m.kid()}
 	return mkEntry(KindScopeAdminAdd, b.Marshal(), privs(signers)...)
 }
 
 func scopeAdminRemove(st *State, m key, scope string, p key, signers ...key) Entry {
-	b := ScopeAdminRemove{ScopeAdminChange{Header: header(st, p), Scope: scope, Key: m.kid()}}
+	b := ScopeAdminChange{Header: header(st, p), Scope: scope, Key: m.kid()}
 	return mkEntry(KindScopeAdminRemove, b.Marshal(), privs(signers)...)
 }
 
 func teamAdminAdd(st *State, m key, p key, signers ...key) Entry {
-	b := TeamAdminAdd{TeamAdminChange{Header: header(st, p), Key: m.kid()}}
+	b := TeamAdminChange{Header: header(st, p), Key: m.kid()}
 	return mkEntry(KindTeamAdminAdd, b.Marshal(), privs(signers)...)
 }
 
 func teamAdminRemove(st *State, m key, p key, signers ...key) Entry {
-	b := TeamAdminRemove{TeamAdminChange{Header: header(st, p), Key: m.kid()}}
+	b := TeamAdminChange{Header: header(st, p), Key: m.kid()}
 	return mkEntry(KindTeamAdminRemove, b.Marshal(), privs(signers)...)
 }
 
@@ -218,38 +218,36 @@ func TestGenesisNeedsTwoFounders(t *testing.T) {
 	wantRule(t, err)
 }
 
-func TestGenesisNeedsWitness(t *testing.T) {
+func TestGenesisRefused(t *testing.T) {
 	w := newWorld(t, 1, 1)
 	a, b := w.founders[0].id.Sign, w.founders[1].id.Sign
-
-	g := w.genesis
-	g.Witnesses = nil
-	_, err := Apply(nil, mkEntry(KindGenesis, g.Marshal(), a, b))
-	wantRule(t, err)
-
-	g = w.genesis
-	g.Quorum = 0
-	_, err = Apply(nil, mkEntry(KindGenesis, g.Marshal(), a, b))
-	wantRule(t, err)
-
-	// Quorum larger than the witness set could never be met.
-	g = w.genesis
-	g.Quorum = 2
-	_, err = Apply(nil, mkEntry(KindGenesis, g.Marshal(), a, b))
-	wantRule(t, err)
-
-	// A duplicated witness key must not satisfy a quorum of 2.
-	g = w.genesis
-	g.Witnesses = []ed25519.PublicKey{w.wits[0].pub, w.wits[0].pub}
-	g.Quorum = 2
-	_, err = Apply(nil, mkEntry(KindGenesis, g.Marshal(), a, b))
-	wantRule(t, err)
-
-	// No log node.
-	g = w.genesis
-	g.Nodes = g.Nodes[1:]
-	_, err = Apply(nil, mkEntry(KindGenesis, g.Marshal(), a, b))
-	wantRule(t, err)
+	// Each mut must reassign slices, never write into them: g shares them
+	// with w.genesis.
+	for _, c := range []struct {
+		name string
+		mut  func(*Genesis)
+	}{
+		{"no witnesses", func(g *Genesis) { g.Witnesses = nil }},
+		{"quorum 0", func(g *Genesis) { g.Quorum = 0 }},
+		{"quorum above witness count", func(g *Genesis) { g.Quorum = 2 }},
+		{"duplicate witness", func(g *Genesis) {
+			g.Witnesses = []ed25519.PublicKey{w.wits[0].pub, w.wits[0].pub}
+			g.Quorum = 2
+		}},
+		{"no log node", func(g *Genesis) { g.Nodes = g.Nodes[1:] }},
+		{"zero team id", func(g *Genesis) { g.TeamID = [16]byte{} }},
+		{"zero knock port", func(g *Genesis) { g.KnockPort = 0 }},
+		{"seq 1", func(g *Genesis) { g.Seq = 1 }},
+		{"prev set", func(g *Genesis) { g.Prev[0] = 1 }},
+		{"empty name", func(g *Genesis) { g.Name = "" }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			g := w.genesis
+			c.mut(&g)
+			_, err := Apply(nil, mkEntry(KindGenesis, g.Marshal(), a, b))
+			wantRule(t, err)
+		})
+	}
 }
 
 func TestSecondGenesisRefused(t *testing.T) {
@@ -261,19 +259,6 @@ func TestSecondGenesisRefused(t *testing.T) {
 	wantRule(t, err)
 	// A non-genesis first entry is refused too.
 	_, err = Apply(nil, scopeCreate(st, "eng", w.founders[0], w.founders[0], w.founders[1]))
-	wantRule(t, err)
-}
-
-func TestGenesisRefusesZeroIDAndPort(t *testing.T) {
-	w := newWorld(t, 1, 1)
-	a, b := w.founders[0].id.Sign, w.founders[1].id.Sign
-	g := w.genesis
-	g.TeamID = [16]byte{}
-	_, err := Apply(nil, mkEntry(KindGenesis, g.Marshal(), a, b))
-	wantRule(t, err)
-	g = w.genesis
-	g.KnockPort = 0
-	_, err = Apply(nil, mkEntry(KindGenesis, g.Marshal(), a, b))
 	wantRule(t, err)
 }
 
@@ -325,19 +310,6 @@ func TestSignatureListCanonical(t *testing.T) {
 	if err != nil || !bytes.Equal(d.Marshal(), good.Marshal()) {
 		t.Fatalf("round trip: %v", err)
 	}
-}
-
-func TestGenesisHeaderMustBeZero(t *testing.T) {
-	w := newWorld(t, 1, 1)
-	a, b := w.founders[0].id.Sign, w.founders[1].id.Sign
-	g := w.genesis
-	g.Seq = 1
-	_, err := Apply(nil, mkEntry(KindGenesis, g.Marshal(), a, b))
-	wantRule(t, err)
-	g = w.genesis
-	g.Prev[0] = 1
-	_, err = Apply(nil, mkEntry(KindGenesis, g.Marshal(), a, b))
-	wantRule(t, err)
 }
 
 // ---- membership ----
@@ -584,28 +556,24 @@ func TestHeaderBinding(t *testing.T) {
 	A, B := w.founders[0], w.founders[1]
 	st := w.start(t)
 	sign := func(h Header) Entry {
-		b := ScopeCreate{ScopeChange{Header: h, Scope: "eng"}}
+		b := ScopeChange{Header: h, Scope: "eng"}
 		return mkEntry(KindScopeCreate, b.Marshal(), A.id.Sign, B.id.Sign)
 	}
-	h := header(st, A)
-	h.Prev[5] ^= 1
-	_, err := Apply(st, sign(h))
-	wantRule(t, err)
-
-	h = header(st, A)
-	h.Seq++
-	_, err = Apply(st, sign(h))
-	wantRule(t, err)
-
-	h = header(st, A)
-	h.Seq = 0
-	_, err = Apply(st, sign(h))
-	wantRule(t, err)
-
-	h = header(st, A)
-	h.TeamID[0] ^= 1
-	_, err = Apply(st, sign(h))
-	wantRule(t, err)
+	for _, c := range []struct {
+		name string
+		mut  func(*Header)
+	}{
+		{"prev", func(h *Header) { h.Prev[5] ^= 1 }},
+		{"seq ahead", func(h *Header) { h.Seq++ }},
+		{"seq 0", func(h *Header) { h.Seq = 0 }},
+		{"team", func(h *Header) { h.TeamID[0] ^= 1 }},
+	} {
+		h := header(st, A)
+		c.mut(&h)
+		if _, err := Apply(st, sign(h)); !errors.Is(err, ErrRule) {
+			t.Fatalf("%s: want ErrRule, got %v", c.name, err)
+		}
+	}
 
 	ns := mustApply(t, st, sign(header(st, A)))
 	if ns.Seq != st.Seq+1 || ns.LastHash == st.LastHash {
@@ -692,7 +660,7 @@ func TestScopeDeleteMustBeEmpty(t *testing.T) {
 	wantRule(t, err)
 	st = mustApply(t, st, memberAdd(st, m, "m", "eng", A, A, B))
 	del := func(st *State) Entry {
-		b := ScopeDelete{ScopeChange{Header: header(st, A), Scope: "eng"}}
+		b := ScopeChange{Header: header(st, A), Scope: "eng"}
 		return mkEntry(KindScopeDelete, b.Marshal(), A.id.Sign, B.id.Sign)
 	}
 	_, err = Apply(st, del(st))
@@ -813,36 +781,29 @@ func TestCheckHeadQuorum(t *testing.T) {
 	h := TreeHead{TeamID: testTeam, Size: 1, Root: [32]byte{9}, Time: 1765584001}
 	srv := signHead(w.log.priv, h)
 	w0, w1 := signHead(w.wits[0].priv, h), signHead(w.wits[1].priv, h)
-
-	if err := st.CheckHead(CoSigned{Head: h, Server: srv, Witnesses: []wire.Signed{w0}}); err == nil {
-		t.Fatal("1 of quorum 2 accepted")
-	}
-	if err := st.CheckHead(CoSigned{Head: h, Server: srv, Witnesses: []wire.Signed{w0, w1}}); err != nil {
-		t.Fatalf("2 of 2: %v", err)
-	}
-	// Duplicates count once.
-	if err := st.CheckHead(CoSigned{Head: h, Server: srv, Witnesses: []wire.Signed{w0, w0}}); err == nil {
-		t.Fatal("duplicate witness counted twice")
-	}
-	// A non-witness signature does not count.
-	stranger := signHead(newEd(t).priv, h)
-	if err := st.CheckHead(CoSigned{Head: h, Server: srv, Witnesses: []wire.Signed{w0, stranger}}); err == nil {
-		t.Fatal("non-witness counted")
-	}
-	// The server signature must be by a log-role node.
-	if err := st.CheckHead(CoSigned{Head: h, Server: signHead(w.front.priv, h), Witnesses: []wire.Signed{w0, w1}}); err == nil {
-		t.Fatal("front node accepted as log server")
-	}
-	// A witness signature over a different head.
 	h2 := h
 	h2.Size = 2
-	if err := st.CheckHead(CoSigned{Head: h, Server: srv, Witnesses: []wire.Signed{w0, signHead(w.wits[1].priv, h2)}}); err == nil {
-		t.Fatal("witness sig over another head accepted")
-	}
-	// Wrong domain.
-	bad := wire.Sign(w.wits[1].priv, "teamlog/other", h.Marshal())
-	if err := st.CheckHead(CoSigned{Head: h, Server: srv, Witnesses: []wire.Signed{w0, bad}}); err == nil {
-		t.Fatal("wrong-domain witness sig accepted")
+	for _, c := range []struct {
+		name   string
+		server wire.Signed
+		wits   []wire.Signed
+		ok     bool
+	}{
+		{"1 of quorum 2", srv, []wire.Signed{w0}, false},
+		{"2 of 2", srv, []wire.Signed{w0, w1}, true},
+		{"duplicates count once", srv, []wire.Signed{w0, w0}, false},
+		{"non-witness does not count", srv, []wire.Signed{w0, signHead(newEd(t).priv, h)}, false},
+		{"front node as server", signHead(w.front.priv, h), []wire.Signed{w0, w1}, false},
+		{"witness sig over another head", srv, []wire.Signed{w0, signHead(w.wits[1].priv, h2)}, false},
+		{"wrong domain", srv, []wire.Signed{w0, wire.Sign(w.wits[1].priv, "teamlog/other", h.Marshal())}, false},
+	} {
+		err := st.CheckHead(CoSigned{Head: h, Server: c.server, Witnesses: c.wits})
+		if c.ok && err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if !c.ok && !errors.Is(err, ErrHead) {
+			t.Fatalf("%s: want ErrHead, got %v", c.name, err)
+		}
 	}
 }
 
@@ -865,5 +826,43 @@ func TestTreeHeadRoundTrip(t *testing.T) {
 	}
 	if _, err := UnmarshalTreeHead(append(h.Marshal(), 0)); err == nil {
 		t.Fatal("trailing byte accepted")
+	}
+}
+
+// ---- encoding errors ----
+
+func TestOverCapCountIsTooLong(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	wits := make([]ed25519.PublicKey, maxWitnesses+1)
+	for i := range wits {
+		wits[i] = w.wits[0].pub
+	}
+	var ws WitnessSet
+	if err := ws.Unmarshal(WitnessSet{Witnesses: wits, Quorum: 1}.Marshal()); !errors.Is(err, wire.ErrTooLong) {
+		t.Fatalf("witnesses: want ErrTooLong, got %v", err)
+	}
+	nodes := make([]Node, maxNodes+1)
+	for i := range nodes {
+		nodes[i] = w.genesis.Nodes[0]
+	}
+	var ns NodeSet
+	if err := ns.Unmarshal(NodeSet{Nodes: nodes}.Marshal()); !errors.Is(err, wire.ErrTooLong) {
+		t.Fatalf("nodes: want ErrTooLong, got %v", err)
+	}
+}
+
+func TestUnknownKindError(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	A, B := w.founders[0], w.founders[1]
+	st := w.start(t)
+	e := scopeCreate(st, "eng", A, A, B)
+	e.Kind = 200
+	_, err := Apply(st, e)
+	if !errors.Is(err, ErrRule) || !errors.Is(err, ErrKind) {
+		t.Fatalf("Apply: want ErrRule and ErrKind, got %v", err)
+	}
+	_, err = UnmarshalEntry(e.Marshal())
+	if !errors.Is(err, ErrRule) || !errors.Is(err, ErrKind) {
+		t.Fatalf("UnmarshalEntry: want ErrRule and ErrKind, got %v", err)
 	}
 }

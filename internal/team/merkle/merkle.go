@@ -24,11 +24,15 @@ var (
 // hashHook, when non-nil, is called once per SHA-256 invocation. Tests only.
 var hashHook func()
 
-// LeafHash returns SHA-256(0x00 || data).
-func LeafHash(data []byte) [32]byte {
+func countHash() {
 	if hashHook != nil {
 		hashHook()
 	}
+}
+
+// LeafHash returns SHA-256(0x00 || data).
+func LeafHash(data []byte) [32]byte {
+	countHash()
 	h := sha256.New()
 	h.Write([]byte{0x00})
 	h.Write(data)
@@ -38,9 +42,7 @@ func LeafHash(data []byte) [32]byte {
 }
 
 func nodeHash(l, r [32]byte) [32]byte {
-	if hashHook != nil {
-		hashHook()
-	}
+	countHash()
 	var buf [65]byte
 	buf[0] = 0x01
 	copy(buf[1:], l[:])
@@ -58,9 +60,7 @@ func split(n uint64) uint64 {
 func Root(leaves [][32]byte) [32]byte {
 	switch len(leaves) {
 	case 0:
-		if hashHook != nil {
-			hashHook()
-		}
+		countHash()
 		return sha256.Sum256(nil)
 	case 1:
 		return leaves[0]

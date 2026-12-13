@@ -3,13 +3,14 @@ package identity
 import (
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
-	"errors"
+	"fmt"
 	"math/big"
 	"time"
+
+	"coffer/internal/team/wire"
 )
 
 // SelfCertDER returns the DER of a self-issued certificate for priv, valid for 10 years,
@@ -19,10 +20,10 @@ import (
 // imports no network code and is checked against the verified team state.
 func SelfCertDER(priv ed25519.PrivateKey) ([]byte, error) {
 	if len(priv) != ed25519.PrivateKeySize {
-		return nil, errors.New("identity: bad signing key")
+		return nil, fmt.Errorf("%w: signing key length %d", ErrKey, len(priv))
 	}
 	pub := priv.Public().(ed25519.PublicKey)
-	kid := sha256.Sum256(pub)
+	kid := wire.KeyID(pub)
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 120))
 	if err != nil {
 		return nil, err
@@ -48,7 +49,7 @@ func CertKey(raw []byte) (ed25519.PublicKey, error) {
 	}
 	k, ok := c.PublicKey.(ed25519.PublicKey)
 	if !ok || len(k) != ed25519.PublicKeySize {
-		return nil, errors.New("identity: certificate key is not Ed25519")
+		return nil, fmt.Errorf("%w: certificate key is not Ed25519", ErrKey)
 	}
 	return k, nil
 }
