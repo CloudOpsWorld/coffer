@@ -65,6 +65,7 @@ numbers (code comments cite them); Plan 2 items start at §14.
 | 29 | Recovery key output | audit C-07: fixed (no recovery key to a pipe) |
 | 30 | git credential helper: item paths | audit C-20: fixed |
 | 31 | CLI findings declined or partly fixed (audit C) | new in audit F-C |
+| 32 | Windows Hello and macOS backend findings declined or partly fixed (audit E) | new in audit F-E |
 
 ## 1. Presence prompts need an open terminal
 
@@ -297,12 +298,16 @@ identified or the vault file cannot be read. The backend name must be well
 formed. The pending files are wiped and removed through one handle opened
 without following links (Windows: no reparse-point following; Unix:
 `O_NOFOLLOW` and `fstat`), so a link planted there is removed, never
-written through (A-12). A planted file can
-still name some other key of that backend that carries coffer's prefix
-(another data directory's vault key, for example); distinct request-key
-names that the backends can check are a backend change, not made yet. The
-attacker needs write access to the data directory, which same-user code
-has anyway.
+written through (A-12). The request key also has a name of its own:
+Windows Hello and the Secure Enclave name it `coffer-enroll-…` (vault keys
+are `coffer-vault-…`), and coffer deletes it only through
+`DeleteRequestKey`, which refuses every handle that is not such a key
+(audit E handoff). So a planted file cannot name any vault key of the user
+for deletion, not even another data directory's. The TPM backend
+(`tpm2-linux`) keeps no key beyond the handle, so there the guard above
+(byte equality with this vault's handle) is all there is; the
+passphrase-only fallback has no key at all. The attacker needs write
+access to the data directory, which same-user code has anyway.
 
 ## 4. Rollback counter is a plain file
 
@@ -736,6 +741,14 @@ TBS blocks `TPM2_NV_DefineSpace` for standard users (probe result
   of a vault that names the old store id (or a header written before the
   ids) is refused from then on as an older copy (`hw.ErrCounterReplaced`):
   putting the old file back does not revive old vault copies.
+- The counter is one per machine, but coffer's file lock covers one vault
+  path. Creating the store therefore never replaces an existing file: if
+  two coffer processes working on different vaults create it at the same
+  moment, the second one fails ("try again") instead of silently replacing
+  the first one's store id (audit E-10). Updates of an existing store are
+  not serialised across vault paths: two processes stepping the counter at
+  the same moment can lose one step, which only widens the rollback window
+  of §14 by one.
 
 **Possible upgrade.** A one-time elevated NV define, so that the TPM holds
 the counter; not planned yet.
@@ -890,6 +903,24 @@ imminent sleep. It can miss them:
 - **Events during an unlock.** A lock event that arrives while an unlock
   is opening the vault (key derivation, a device prompt) makes that unlock
   fail (`unlock-failed`, decision `locked`); the user unlocks again.
+- **Windows sleep is not delayed** (audit E-06, declined). The watcher
+  window answers `PBT_APMSUSPEND` at once after queuing the event, so
+  Windows may suspend before the agent's goroutine has closed the vault:
+  the keys can stay in RAM through the sleep, and the keyed `sleep` lock
+  entry is written after resume. Holding the suspend until the vault is
+  closed needs an acknowledgement from the agent, which the lock-event
+  interface (`hw.Events`, a plain channel) does not have; the same gap is
+  declined for Linux above. Mitigation: lock the screen (Win+L, which
+  re-locks the vault) before closing the lid; BitLocker protects a
+  hibernation image.
+- **Windows logon gap** (audit E-08, declined). When the agent starts
+  before Remote Desktop Services is ready (an agent started early at
+  logon), the session-notification registration is retried once a second
+  for up to 2 minutes; screen locks in that window are not seen, and
+  `coffer status` does not say so. Blocking the watcher's start for up to
+  2 minutes would hold up the agent itself (a client waits 10 seconds for
+  an auto-started agent), and reporting the state needs an agent change.
+  The gap exists only while RDS starts; the idle timeout still applies.
 - **macOS** (untested, §16): sleep is acknowledged to the OS right away, so
   the machine may sleep before the agent has re-locked; screen lock is
   detected by polling every 2 seconds.
@@ -1225,7 +1256,30 @@ answers as before, so a single per-host token keeps working.
   characters (§2). There is no strength estimator, and a passphrase-only
   vault has no stricter minimum.
 - **Clipboard on macOS and Linux (C-02, open).** §28.
-- **Consistent `y/N` text in the e2e test comments.** `e2e/e2e_test.go`
-  still describes the soft terminal prompt as a `y/N` question in two
-  comments; the tests themselves drive the test-hook presence and are
-  unaffected.
+
+## 32. Windows Hello and macOS backend findings declined or partly fixed (audit E)
+
+**Status: new in audit F-E.**
+
+- **Windows sleep and the logon gap (E-06, E-08, declined).** See §20.
+- **Abandoned Windows Hello prompt (E-04, partly).** NCrypt calls cannot
+  be cancelled. When a command gives up waiting for a confirmation, the
+  agent destroys the prompt's owner window, but whether Windows then
+  closes the dialog is not measured; until NCryptDecrypt returns, an
+  unlock or enrollment waits at most 60 seconds and then fails with
+  "another Windows Hello prompt of the coffer agent is still open".
+- **Prompt focus (E-05).** The agent no longer lets every process take the
+  foreground (`AllowSetForegroundWindow(ASFW_ANY)`). Only the coffer client
+  allows the agent's own process. Whether the Windows Hello dialog still
+  comes to the front without that grant is checked on real hardware; if it
+  does not, Windows shows it without focus and flashes its taskbar button.
+- **What "Windows Hello unavailable" covers (E-03).** Only an unusable
+  Windows Hello (provider missing, device not ready, PIN change required,
+  a Remote Desktop session) is reported as unavailable, the condition for
+  which the CLI may offer a passphrase-only vault (with consent, §2). Other
+  NCrypt faults are plain errors. A presence confirmation still reports any
+  failure as "presence unavailable" (it fails closed: nothing is revealed).
+- **macOS fixes untested (E-11 to E-14).** The lock-event pipe, the power
+  watcher's shutdown order, the Secure Enclave key cleanup and probe, and
+  the Keychain move-aside name were changed without a Mac (§16):
+  `scripts/mac-test.sh` compiles and runs them.
