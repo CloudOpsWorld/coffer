@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -796,25 +797,34 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 // may have been replaced: also when the enrollment reports an error after
 // writing it, or the audit append fails.
 func (s *Server) opDevicePIN(r *policy.Requester, q *Request, ch change, closes uint64) Response {
-	// The PIN is a private copy (withSecret), so a lock cannot tear it. A
+	// Only the PIN is cloned out of a step of the request's secret (the
+	// step's copy, the passphrase too, is zeroed as it ends), so no copy
+	// of the passphrase crosses the enrollment's TPM call and file write;
+	// the clone cannot be torn by a lock, and EnrollPIN consumes it. A
 	// lock since the operation began (closes moved: every lock bumps it
 	// before it wipes; s.v wiped; the request's secret wiped) stops here,
 	// before the PIN object is touched.
-	var enrollErr error
+	var pin []byte
 	err := q.withSecret(func() error {
-		_, pin, _ := decodePair(q.Secret)
+		_, p, _ := decodePair(q.Secret)
+		pin = bytes.Clone(p)
+		return nil
+	})
+	defer secmem.Wipe(pin)
+	var enrollErr error
+	if err == nil {
 		if s.beforePINEnroll != nil {
 			s.beforePINEnroll()
 		}
-		if s.closes.Load() != closes || s.v == nil || s.v.Wiped() || q.box != nil && q.box.isWiped() {
-			return ErrLocked
+		switch {
+		case s.closes.Load() != closes || s.v == nil || s.v.Wiped() || q.box != nil && q.box.isWiped():
+			err = ErrLocked
+		case allZero(pin):
+			err = ErrBadRequest
+		default:
+			enrollErr = s.EnrollPIN(pin)
 		}
-		if allZero(pin) {
-			return ErrBadRequest
-		}
-		enrollErr = s.EnrollPIN(pin)
-		return nil
-	})
+	}
 	if err != nil {
 		return fail(err) // the PIN object was not touched
 	}

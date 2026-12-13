@@ -1326,3 +1326,45 @@ func TestPreparedLockChangeWipedBehindStuckSave(t *testing.T) {
 		t.Fatalf("an item lock was set across the lock: %+v", m)
 	}
 }
+
+// Ruling r4f / N1: device-pin's enrollment (a TPM call, then a file
+// write) runs with no copy of the request's secret live: only the PIN,
+// cloned out of a step that has ended (the passphrase copy is zeroed).
+func TestDevicePINEnrollHoldsNoRequestCopy(t *testing.T) {
+	var cmu sync.Mutex
+	var copies [][]byte
+	var got []byte
+	live := -1
+	e := newEnv(t, &switchPresence{}, 0, func(s *Server) {
+		s.secretCopied = func(b []byte) {
+			cmu.Lock()
+			copies = append(copies, b)
+			cmu.Unlock()
+		}
+		s.EnrollPIN = func(pin []byte) error {
+			got = bytes.Clone(pin)
+			cmu.Lock()
+			live = 0
+			for _, b := range copies {
+				if !allZero(b) {
+					live++
+				}
+			}
+			cmu.Unlock()
+			return nil
+		}
+	})
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.DevicePIN(pass, []byte("123456")); err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "123456" {
+		t.Fatalf("enrolled PIN %q", got)
+	}
+	if live != 0 {
+		t.Fatalf("%d copies of the request's secret live during the enrollment", live)
+	}
+}
