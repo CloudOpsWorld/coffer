@@ -20,47 +20,61 @@ import (
 
 func cmdGet(e *Env, args []string) error {
 	fs := flags(e, "get")
-	field := fs.String("field", "", "print this non-secret metadata field instead of the secret")
-	reveal := fs.Bool("reveal", false, "allow printing the secret to a terminal")
+	field := fs.String("field", "", "print this field instead of the item's main field")
+	reveal := fs.Bool("reveal", false, "allow printing a secret to a terminal")
+	toClip := fs.Bool("copy", false, "copy the value to the clipboard instead (as coffer copy)")
+	noClear := fs.Bool("no-clear", false, "with --copy: do not clear the clipboard after 30 s")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
 	}
-	if len(pos) != 1 {
-		return usagef("usage: coffer get <name> [--field f] [--reveal]")
+	if len(pos) != 1 || *reveal && *toClip || *noClear && !*toClip {
+		return usagef("usage: coffer get <name> [--field f] [--reveal|--copy [--no-clear]]")
+	}
+	if *toClip {
+		return copyField(e, pos[0], *field, *noClear)
 	}
 	tty := e.StdoutTTY()
+	refuse := errors.New("refusing to print a secret to a terminal: pipe or redirect the output, use `coffer copy`, or add --reveal")
 	if tty && *field == "" && !*reveal {
-		return errors.New("refusing to print a secret to a terminal: pipe or redirect the output, use `coffer copy`, or add --reveal")
+		return refuse
 	}
 	c, err := connect(e)
 	if err != nil {
 		return err
 	}
 	defer c.Close()
-	if *field != "" {
-		m, err := c.Show(pos[0])
-		if err != nil {
-			return err
-		}
-		f, ok := m.Field(*field)
-		if !ok || f.Level != string(vault.LevelPlain) || f.Kind == string(vault.KindFile) {
-			return fmt.Errorf("item has no field %q", *field)
-		}
-		v := f.Value
-		if tty {
-			fmt.Fprintln(e.Stdout, clean(v))
-		} else {
-			fmt.Fprint(e.Stdout, v)
-		}
-		return nil
-	}
-	secret, err := getMain(c, pos[0])
+	t, err := resolveTarget(c, pos[0], *field, mainFieldOf)
 	if err != nil {
 		return err
 	}
-	defer secmem.Wipe(secret)
-	if _, err := e.Stdout.Write(secret); err != nil {
+	if t.known && t.f.Level == string(vault.LevelPlain) && t.f.Kind != string(vault.KindFile) {
+		// Shown by list and show anyway: printed from the metadata, no
+		// release (ruling P7).
+		if tty {
+			fmt.Fprintln(e.Stdout, clean(t.f.Value))
+		} else {
+			fmt.Fprint(e.Stdout, t.f.Value)
+		}
+		return nil
+	}
+	if tty && !*reveal && t.known {
+		return refuse // before anything is released
+	}
+	lock, err := lockFor(e, t.meta, t.f, t.known)
+	if err != nil {
+		return err
+	}
+	v, info, err := c.RevealField(t.item, t.field, lock)
+	secmem.Wipe(lock)
+	if err != nil {
+		return err
+	}
+	defer secmem.Wipe(v)
+	if tty && !*reveal && info.Field.Level != string(vault.LevelPlain) {
+		return refuse // the item appeared after the lookup: still never printed
+	}
+	if _, err := e.Stdout.Write(v); err != nil {
 		return err
 	}
 	if tty {
@@ -69,20 +83,128 @@ func cmdGet(e *Env, args []string) error {
 	return nil
 }
 
-// getMain returns the value of an item's Main field (the caller wipes it)
-// through Get, so the agent records a refusal as the attempted reveal.
-// Custom items have no Main field in the catalogue: the agent answers
-// "item has no main field", and then their Main field is "secret"
-// (mainField), where put stored a custom item's secret before typed fields
-// and where edit --type custom moves it.
-func getMain(c *agent.Client, nameOrID string) ([]byte, error) {
-	v, err := c.Get(nameOrID)
-	if err == nil || !errors.Is(err, agent.ErrNotFound) || !strings.HasSuffix(err.Error(), ": item has no main field") {
-		return v, err
+// target is what a release asks the agent for: the item (its id when the
+// lookup found it) and the field. With known, meta and f are the item's
+// and the field's descriptors.
+type target struct {
+	item, field string
+	meta        agent.ItemMeta
+	f           agent.FieldMeta
+	known       bool
+}
+
+// resolveTarget looks nameOrID up without an audited request (status, then
+// list: neither is recorded while the vault is unlocked), so a release can
+// name the right field and ask for a lock password before it is sent. The
+// field "" is main(item). When the vault is locked, the item does not exist
+// or has no such field, the target is the request as given: the agent
+// refuses it and records the refusal as the attempted action (reveal,
+// copy, totp), never as a show.
+func resolveTarget(c *agent.Client, nameOrID, field string, main func(agent.ItemMeta) string) (target, error) {
+	t := target{item: nameOrID, field: field}
+	m, ok, err := lookup(c, nameOrID)
+	if err != nil || !ok {
+		return t, err
 	}
-	main, _ := mainField(string(vault.TypeCustom))
-	v, _, err = c.RevealField(nameOrID, main, nil)
-	return v, err
+	t.item, t.meta = m.ID, m
+	if t.field == "" {
+		t.field = main(m)
+	}
+	t.f, t.known = m.Field(t.field)
+	return t, nil
+}
+
+// lookup returns the metadata of the item nameOrID (an id first, then a
+// name, as the vault resolves it); ok is false when the vault is locked or
+// there is no such item.
+func lookup(c *agent.Client, nameOrID string) (agent.ItemMeta, bool, error) {
+	st, err := c.Status()
+	if err != nil || !st.Unlocked {
+		return agent.ItemMeta{}, false, err
+	}
+	items, err := c.List(agent.ListFilter{})
+	if errors.Is(err, agent.ErrLocked) {
+		return agent.ItemMeta{}, false, nil // locked since: the release is refused and recorded
+	}
+	if err != nil {
+		return agent.ItemMeta{}, false, err
+	}
+	for _, by := range []func(agent.ItemMeta) string{
+		func(m agent.ItemMeta) string { return m.ID },
+		func(m agent.ItemMeta) string { return m.Name },
+	} {
+		for _, m := range items {
+			if by(m) == nameOrID {
+				return m, true, nil
+			}
+		}
+	}
+	return agent.ItemMeta{}, false, nil
+}
+
+// mainFieldOf is the field `get NAME`, `copy NAME` and `run` release: the
+// type's Main field. A custom item has none in the catalogue: its field
+// "secret" (where items stored their secret before typed fields, and where
+// `edit --type custom` keeps the old main value) if it has one, else ""
+// (the agent refuses: "item has no main field").
+func mainFieldOf(m agent.ItemMeta) string {
+	if m.Type != string(vault.TypeCustom) {
+		main, _ := mainField(m.Type)
+		return main
+	}
+	if _, ok := m.Field(customMain); ok {
+		return customMain
+	}
+	return ""
+}
+
+// firstTOTPField is the field `totp NAME` uses: the item's first totp
+// field ("" if none: the agent then refuses).
+func firstTOTPField(m agent.ItemMeta) string {
+	for _, f := range m.Fields {
+		if f.Kind == string(vault.KindTOTP) {
+			return f.Name
+		}
+	}
+	return ""
+}
+
+func cmdTOTP(e *Env, args []string) error {
+	fs := flags(e, "totp")
+	field := fs.String("field", "", "the totp field (default: the item's first one)")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return usagef("usage: coffer totp <name> [--field f]")
+	}
+	c, err := connect(e)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	t, err := resolveTarget(c, pos[0], *field, firstTOTPField)
+	if err != nil {
+		return err
+	}
+	lock, err := lockFor(e, t.meta, t.f, t.known)
+	if err != nil {
+		return err
+	}
+	code, info, err := c.TOTP(t.item, t.field, lock)
+	secmem.Wipe(lock)
+	if err != nil {
+		return err
+	}
+	defer secmem.Wipe(code)
+	if _, err := e.Stdout.Write(code); err != nil {
+		return err
+	}
+	if e.StdoutTTY() {
+		fmt.Fprintf(e.Stdout, " (%d s left)\n", info.SecondsLeft)
+	}
+	return nil
 }
 
 // Clipboard is the system clipboard.
@@ -108,17 +230,24 @@ var copySignals = func() (<-chan os.Signal, func()) {
 
 func cmdCopy(e *Env, args []string) error {
 	fs := flags(e, "copy")
+	field := fs.String("field", "", "copy this field instead of the item's main field")
 	noClear := fs.Bool("no-clear", false, "do not clear the clipboard after 30 s")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
-		return usagef("usage: coffer copy <name> [--no-clear]")
+		return usagef("usage: coffer copy <name> [--field f] [--no-clear]")
 	}
+	return copyField(e, pos[0], *field, *noClear)
+}
+
+// copyField releases field (""= the main field) of item nameOrID through
+// copy-field (prompted and audited as a copy) and puts it on the clipboard.
+func copyField(e *Env, nameOrID, field string, noClear bool) error {
 	if a, ok := e.Clipboard.(interface{ Available() error }); ok {
 		if err := a.Available(); err != nil {
-			return err // before revealing anything
+			return err // before releasing anything
 		}
 	}
 	c, err := connect(e)
@@ -126,19 +255,40 @@ func cmdCopy(e *Env, args []string) error {
 		return err
 	}
 	defer c.Close()
-	secret, err := getMain(c, pos[0])
+	t, err := resolveTarget(c, nameOrID, field, mainFieldOf)
 	if err != nil {
 		return err
 	}
+	lock, err := lockFor(e, t.meta, t.f, t.known)
+	if err != nil {
+		return err
+	}
+	v, _, err := c.CopyField(t.item, t.field, lock)
+	secmem.Wipe(lock)
+	if err != nil {
+		return err
+	}
+	if err := copyToClipboard(e, v, noClear); err != nil {
+		var xe exitError
+		if errors.As(err, &xe) {
+			return err
+		}
+		return fmt.Errorf("item %q: %w", clean(nameOrID), err)
+	}
+	return nil
+}
+
+// copyToClipboard puts secret on the clipboard (and wipes it) and, unless
+// noClear, clears it after e.ClearAfter, or at once on an interrupt.
+func copyToClipboard(e *Env, secret []byte, noClear bool) error {
 	// Signals are caught before the secret is placed, so an interrupt at
 	// any point after it clears the clipboard (C-06).
 	if bytes.IndexByte(secret, 0) >= 0 || !utf8.Valid(secret) {
 		// The clipboard carries text: a NUL would cut it, invalid UTF-8
 		// would be altered (audit C-14).
 		secmem.Wipe(secret)
-		return fmt.Errorf("item %q: its secret was revealed (and audited) but NOT copied: it contains a NUL or is "+
-			"not valid UTF-8 text, which the clipboard cannot carry unchanged; use `coffer get` or `coffer run`",
-			clean(pos[0]))
+		return errors.New("its value was released (and audited) but NOT copied: it contains a NUL or is " +
+			"not valid UTF-8 text, which the clipboard cannot carry unchanged; use `coffer get` or `coffer run`")
 	}
 	sig, stopSignals := copySignals()
 	defer stopSignals()
@@ -147,7 +297,7 @@ func cmdCopy(e *Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	if *noClear {
+	if noClear {
 		fmt.Fprintln(e.Stderr, "copied to the clipboard (it will NOT be cleared automatically)")
 		return nil
 	}
@@ -248,6 +398,22 @@ func envField(c *agent.Client, sp envSpec) ([]byte, error) {
 	return v, err
 }
 
+// runMain releases the main field of item for run through reveal-field
+// (prompted and audited as a reveal). A locked one is refused: run cannot
+// ask for a lock password yet. The caller wipes the value.
+func runMain(c *agent.Client, item string) ([]byte, error) {
+	t, err := resolveTarget(c, item, "", mainFieldOf)
+	if err != nil {
+		return nil, err
+	}
+	if t.known && t.f.Level == string(vault.LevelLocked) {
+		return nil, fmt.Errorf("field %q of item %q is locked with an item lock; coffer run cannot use it yet",
+			clean(t.field), clean(t.meta.Name))
+	}
+	v, _, err := c.RevealField(t.item, t.field, nil)
+	return v, err
+}
+
 // cmdRun runs a command with secrets in its environment only. The values
 // are built in buffers that are wiped once the child has started; the child
 // exit code is propagated, and coffer's own failures exit 125, 126 or 127
@@ -306,7 +472,7 @@ func runCommand(e *Env, args []string) error {
 		if sp.field != "" {
 			val, err = envField(c, sp)
 		} else {
-			val, err = getMain(c, sp.item)
+			val, err = runMain(c, sp.item)
 		}
 		if err != nil {
 			c.Close()

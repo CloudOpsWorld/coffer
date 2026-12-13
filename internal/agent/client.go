@@ -217,10 +217,7 @@ func (c *Client) TOTP(nameOrID, field string, lockPass []byte) (code []byte, inf
 // maxRequestSecret in all: e.g. two large files) are refused here with
 // ErrBadRequest, before anything is sent.
 func (c *Client) Put(p PutArgs, values map[string][]byte, lockPass, newLockPass []byte) (m ItemMeta, err error) {
-	var ps []Part
-	for _, k := range slices.Sorted(maps.Keys(values)) {
-		ps = append(ps, Part{Name: partValuePrefix + k, Value: values[k]})
-	}
+	ps := valueParts(values)
 	if lockPass != nil {
 		ps = append(ps, Part{Name: partLock, Value: lockPass})
 	}
@@ -229,22 +226,47 @@ func (c *Client) Put(p PutArgs, values map[string][]byte, lockPass, newLockPass 
 	}
 	var sec []byte
 	if ps != nil {
-		n := 2
-		for _, pt := range ps {
-			if len(pt.Name) > maxPartName {
-				return m, fmt.Errorf("%w: field name too long", ErrBadRequest)
-			}
-			n += 1 + len(pt.Name) + 4 + len(pt.Value)
-		}
-		if n > maxRequestSecret || len(ps) > maxParts {
-			return m, fmt.Errorf("%w: the values are %d bytes in all, more than one request carries (%d); "+
-				"add large files one per put", ErrBadRequest, n, maxRequestSecret)
+		if err := checkParts(ps); err != nil {
+			return m, err
 		}
 		sec = encodeParts(ps)
 		defer secmem.Wipe(sec)
 	}
 	_, err = c.do("put", p.args(), sec, &m)
 	return
+}
+
+// ErrPutTooLarge: a put's values cannot travel in one request (e.g. two
+// large files). It matches ErrBadRequest too.
+var ErrPutTooLarge = fmt.Errorf("%w: the values are more than one request carries", ErrBadRequest)
+
+// CheckPutValues refuses values that Put could not send in one request
+// (ErrPutTooLarge), so a caller can refuse before asking for anything else.
+// Put checks again with its lock passwords.
+func CheckPutValues(values map[string][]byte) error { return checkParts(valueParts(values)) }
+
+func valueParts(values map[string][]byte) []Part {
+	var ps []Part
+	for _, k := range slices.Sorted(maps.Keys(values)) {
+		ps = append(ps, Part{Name: partValuePrefix + k, Value: values[k]})
+	}
+	return ps
+}
+
+// checkParts refuses parts that encodeParts cannot frame or that exceed
+// what one request carries.
+func checkParts(ps []Part) error {
+	n := 2
+	for _, pt := range ps {
+		if len(pt.Name) > maxPartName {
+			return fmt.Errorf("%w: field name too long", ErrBadRequest)
+		}
+		n += 1 + len(pt.Name) + 4 + len(pt.Value)
+	}
+	if n > maxRequestSecret || len(ps) > maxParts {
+		return fmt.Errorf("%w (%d bytes in all, at most %d); add large files one per put", ErrPutTooLarge, n, maxRequestSecret)
+	}
+	return nil
 }
 
 // ItemLockSet locks the named fields of an item under a new item lock

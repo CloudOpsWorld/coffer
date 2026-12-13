@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -47,71 +48,207 @@ func policyArgs(grace int, typ string) (string, int, error) {
 	return vault.PolicyGrace, grace, nil
 }
 
+// Usage of add and edit (also in `coffer help`).
+const (
+	addArgs = "<name> --type T [--field f=v]... [--file f=PATH]... [--level f=plain|secret|locked]... " +
+		"[--custom f:kind[:level]]... [--stdin] [--no-lock] [--tag t]... [--grace N]"
+	editArgs = "<name> [--name N] [--type T] [--field f=v]... [--file f=PATH]... [--set f]... [--level f=L]... " +
+		"[--custom f:kind[:level]]... [--rm-field f]... [--rename-field old=new]... [--tag t]... [--grace N|--confirm] " +
+		"[--secret|--stdin]"
+)
+
+// customMain is the field a custom item's "main" value lives in (see
+// mainFieldOf): where items stored their secret before typed fields.
+const customMain = "secret"
+
+// findSpec returns the index of the field called name in specs, or -1.
+func findSpec(specs []agent.FieldSpec, name string) int {
+	return slices.IndexFunc(specs, func(f agent.FieldSpec) bool { return f.Name == name })
+}
+
 func cmdAdd(e *Env, args []string) error {
 	var f itemFlags
-	fs := f.register(e, "add", true)
-	typ := fs.String("type", "", "item type: password, token or note (for SSH keys use gen-ssh-key / import-ssh-key)")
-	fromStdin := fs.Bool("stdin", false, "read the secret from stdin instead of the terminal")
+	var tf typedFlags
+	fs := f.register(e, "add", false)
+	tf.register(fs, false)
+	typ := fs.String("type", "", "item type (see `coffer types`; the v1 names password, token and note are accepted)")
+	fromStdin := fs.Bool("stdin", false, "read the main field's value from stdin; nothing is asked, other fields come only "+
+		"from --field and --file")
+	noLock := fs.Bool("no-lock", false, "store the type's locked fields as secret instead of asking for a lock password")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
-		return usagef("usage: coffer add <name> --type T [--field k=v]... [--tag t]... [--stdin]")
+		return usagef("usage: coffer add %s", addArgs)
 	}
-	// The v1 type names; the agent stores them as login, api-token and
-	// secure-note (vault.LegacyType).
-	switch *typ {
-	case "password", "token", "note":
-	case string(vault.TypeSSHKey):
+	name := pos[0]
+	t, ok := vault.LegacyType(*typ)
+	switch {
+	case *typ == "":
+		return usagef("--type is required (see `coffer types`)")
+	case !ok:
+		return usagef("unknown --type %q (see `coffer types`)", *typ)
+	case t == vault.TypeSSHKey:
 		return usagef("for SSH keys use `coffer gen-ssh-key` or `coffer import-ssh-key`")
-	case "":
-		return usagef("--type is required (password, token or note)")
-	default:
-		return usagef("unknown --type %q (password, token or note)", *typ)
 	}
-	pol, grace, err := policyArgs(f.grace, *typ)
+	pol, grace, err := policyArgs(f.grace, string(t))
 	if err != nil {
 		return err
 	}
-	fields, err := keyValues(f.fields)
+	levels, err := parseLevels(tf.levels)
 	if err != nil {
 		return err
 	}
-	secret, err := readItemSecret(e, *fromStdin, pos[0])
+	customs, err := parseCustoms(tf.customs)
 	if err != nil {
 		return err
 	}
-	defer secmem.Wipe(secret)
+	plainVals, err := keyValues(tf.fields)
+	if err != nil {
+		return err
+	}
+	files, err := parseFiles(tf.files)
+	if err != nil {
+		return err
+	}
+
+	// The field list: the template's fields, then --custom ones, then
+	// new plain fields from --field (ruling P6), each with its level.
+	ti, _ := vault.TypeOf(t)
+	var specs []agent.FieldSpec
+	for _, tmpl := range ti.Fields {
+		specs = append(specs, templateSpec(tmpl))
+	}
+	explicitLock := false
+	for _, c := range customs {
+		if findSpec(specs, c.Name) >= 0 {
+			return usagef("%q is a field of the %s type: change its protection with --level", c.Name, t)
+		}
+		specs = append(specs, c)
+		explicitLock = explicitLock || c.Level == string(vault.LevelLocked)
+	}
+	for _, l := range levels {
+		i := findSpec(specs, l.name)
+		if i < 0 {
+			return usagef("--level %s: the %s type has no field %q (add one with --custom)", l.name, t, l.name)
+		}
+		specs[i].Level = string(l.level)
+		explicitLock = explicitLock || l.level == vault.LevelLocked
+	}
+	if explicitLock && *noLock {
+		return usagef("--no-lock conflicts with a field made locked by --level or --custom")
+	}
+	values := map[string][]byte{}
+	defer wipeValues(values)
+	for _, k := range sortedKeys(plainVals) {
+		v := plainVals[k]
+		switch i := findSpec(specs, k); {
+		case i < 0:
+			specs = append(specs, agent.FieldSpec{Name: k, Kind: plainKind(v), Level: string(vault.LevelPlain)})
+		case specs[i].Level != string(vault.LevelPlain):
+			return errSecretFlag(k)
+		}
+		if v != "" {
+			values[k] = []byte(v)
+		}
+	}
+	for _, fa := range files {
+		i := findSpec(specs, fa.name)
+		if i < 0 {
+			specs = append(specs, agent.FieldSpec{Name: fa.name, Kind: string(vault.KindFile), Level: string(vault.LevelSecret)})
+			i = len(specs) - 1
+		}
+		if _, dup := values[fa.name]; dup {
+			return usagef("field %q is given twice", fa.name)
+		}
+		v, err := readFileValue(fa.path)
+		if err != nil {
+			return err
+		}
+		values[fa.name] = v
+		if specs[i].Kind == string(vault.KindFile) {
+			specs[i].FileName = filepath.Base(fa.path)
+		}
+	}
+	if *fromStdin {
+		if ti.Main == "" {
+			return usagef("a %s item has no main field to read from --stdin: give its fields with --custom (they are asked for)", t)
+		}
+		if _, dup := values[ti.Main]; dup {
+			return usagef("field %q is given twice (--stdin sets it)", ti.Main)
+		}
+		v, err := readItemSecret(e, true, name)
+		if err != nil {
+			return err
+		}
+		values[ti.Main] = v
+	} else {
+		// Ask, in template order, for each field no flag gave (file
+		// fields only come from --file).
+		for _, s := range specs {
+			_, given := values[s.Name]
+			_, empty := plainVals[s.Name]
+			if given || empty || s.Kind == string(vault.KindFile) {
+				continue
+			}
+			v, err := promptValue(e, name, s, true)
+			if err != nil {
+				return err
+			}
+			if v != nil {
+				values[s.Name] = v
+			}
+		}
+	}
+
+	// Only fields with a value are stored. With --no-lock, the template's
+	// locked fields are stored secret (show notes it).
+	var kept []agent.FieldSpec
+	var lowered []string
+	for _, s := range specs {
+		if _, ok := values[s.Name]; !ok {
+			continue
+		}
+		if s.Level == string(vault.LevelLocked) && *noLock {
+			s.Level = string(vault.LevelSecret)
+			lowered = append(lowered, s.Name)
+		}
+		kept = append(kept, s)
+	}
+	if len(kept) == 0 {
+		return errors.New("no field has a value: nothing to add")
+	}
+	if err := checkPutSize(values); err != nil {
+		return err
+	}
+	var newLock []byte
+	if hasLocked(kept) {
+		if newLock, err = readNewLockPassword(e, name); err != nil {
+			return err
+		}
+		defer secmem.Wipe(newLock)
+	}
 	c, err := connect(e)
 	if err != nil {
 		return err
 	}
 	defer c.Close()
-	main, kind := mainField(*typ)
-	specs := []agent.FieldSpec{{Name: main, Kind: string(kind), Level: string(vault.LevelSecret)}}
-	values := map[string][]byte{main: secret}
-	for _, k := range sortedKeys(fields) {
-		if k == main {
-			return notPlainField(k)
-		}
-		if v := fields[k]; v != "" {
-			specs = append(specs, agent.FieldSpec{Name: k, Kind: plainKind(v), Level: string(vault.LevelPlain)})
-			values[k] = []byte(v)
-		}
-	}
-	m, err := c.Put(agent.PutArgs{Name: pos[0], Type: *typ, Tags: f.tags, Fields: specs, Policy: pol, GraceMinutes: grace},
-		values, nil, nil)
+	m, err := c.Put(agent.PutArgs{Name: name, Type: string(t), Tags: f.tags, Fields: kept, Policy: pol, GraceMinutes: grace},
+		values, nil, newLock)
 	if err != nil {
 		return putErr(err)
 	}
 	fmt.Fprintf(e.Stderr, "added %s (%s)\n", clean(m.Name), m.Type)
+	for _, n := range lowered {
+		fmt.Fprintf(e.Stderr, "%s is stored secret, below its template level (locked)\n", clean(n))
+	}
 	return nil
 }
 
 // mainField returns the Main field of item type typ (a v1 name accepted)
-// and its template kind: what `add` and `edit --secret` set and `get`
-// prints. Custom items have none: they use a secret text field "secret".
+// and its template kind: what `add --stdin` and `edit --secret` set.
+// Custom items have none: they use a secret text field "secret".
 func mainField(typ string) (string, vault.FieldKind) {
 	t, _ := vault.LegacyType(typ)
 	ti, _ := vault.TypeOf(t)
@@ -120,7 +257,7 @@ func mainField(typ string) (string, vault.FieldKind) {
 			return f.Name, f.Kind
 		}
 	}
-	return "secret", vault.KindText
+	return customMain, vault.KindText
 }
 
 // plainKind is the kind of a new --field: text, or multiline if the value
@@ -132,23 +269,15 @@ func plainKind(v string) string {
 	return string(vault.KindText)
 }
 
-func notPlainField(name string) error {
-	return fmt.Errorf("field %q is not a plain field of the item", clean(name))
-}
-
 // editFields applies edit's changes to cur's field list: a type change
-// carries the old Main field's value to the new type's Main field, a new
+// carries the old Main field's value to the new type's Main field (to
+// custom: as the field "secret", keeping its kind and level), a new
 // secret goes to the Main field (added, or raised from plain), and --field
-// values set plain fields (new ones are text or multiline; an empty value
-// deletes the field). changed reports whether the list differs from cur's
-// (else the put keeps it: Fields nil).
+// values set plain fields (a new one takes its template kind, else text or
+// multiline; an empty value deletes the field). changed reports whether
+// the list differs from cur's (else the put keeps it: Fields nil).
 func editFields(cur agent.ItemMeta, newType string, fields map[string]string, hasSecret bool) (specs []agent.FieldSpec, main string, changed bool, err error) {
-	for _, f := range cur.Fields {
-		specs = append(specs, agent.FieldSpec{Name: f.Name, Kind: f.Kind, Level: f.Level})
-	}
-	find := func(name string) int {
-		return slices.IndexFunc(specs, func(f agent.FieldSpec) bool { return f.Name == name })
-	}
+	specs = metaSpecs(cur)
 	finType := cur.Type
 	if t, ok := vault.LegacyType(newType); ok {
 		finType = string(t)
@@ -156,16 +285,20 @@ func editFields(cur agent.ItemMeta, newType string, fields map[string]string, ha
 	main, kind := mainField(finType)
 	if finType != cur.Type {
 		oldMain, _ := mainField(cur.Type)
-		if i := find(oldMain); i >= 0 {
-			if j := find(main); j >= 0 && j != i {
+		if i := findSpec(specs, oldMain); i >= 0 {
+			if j := findSpec(specs, main); j >= 0 && j != i {
 				return nil, "", false, fmt.Errorf("the item already has a field %q", clean(main))
 			}
-			specs[i] = agent.FieldSpec{Name: main, Kind: string(kind), Level: specs[i].Level, From: oldMain}
+			k := string(kind)
+			if finType == string(vault.TypeCustom) {
+				k = specs[i].Kind // a custom field may be of any kind: the value is kept as it is
+			}
+			specs[i] = agent.FieldSpec{Name: main, Kind: k, Level: specs[i].Level, From: oldMain, FileName: specs[i].FileName}
 			changed = true
 		}
 	}
 	if hasSecret {
-		switch i := find(main); {
+		switch i := findSpec(specs, main); {
 		case i < 0:
 			specs = append(specs, agent.FieldSpec{Name: main, Kind: string(kind), Level: string(vault.LevelSecret)})
 			changed = true
@@ -178,15 +311,20 @@ func editFields(cur agent.ItemMeta, newType string, fields map[string]string, ha
 		}
 	}
 	for _, f := range sortedKeys(fields) {
-		val, i := fields[f], find(f)
-		if f == main || i >= 0 && specs[i].Level != string(vault.LevelPlain) {
-			return nil, "", false, notPlainField(f)
+		val, i := fields[f], findSpec(specs, f)
+		tf, isTemplate := templateField(finType, f)
+		if f == main || i >= 0 && specs[i].Level != string(vault.LevelPlain) ||
+			i < 0 && isTemplate && tf.Level != vault.LevelPlain {
+			return nil, "", false, errSecretFlag(f)
 		}
 		switch {
 		case val == "" && i >= 0:
 			specs = slices.Delete(specs, i, i+1)
 			changed = true
 		case val == "":
+		case i < 0 && isTemplate:
+			specs = append(specs, templateSpec(tf))
+			changed = true
 		case i < 0:
 			specs = append(specs, agent.FieldSpec{Name: f, Kind: plainKind(val), Level: string(vault.LevelPlain)})
 			changed = true
@@ -196,8 +334,11 @@ func editFields(cur agent.ItemMeta, newType string, fields map[string]string, ha
 }
 
 func putErr(err error) error {
-	if errors.Is(err, agent.ErrExists) {
+	switch {
+	case errors.Is(err, agent.ErrExists):
 		return errors.New("an item with that name already exists")
+	case errors.Is(err, agent.ErrPutTooLarge):
+		return errPutTooLarge
 	}
 	return err
 }
@@ -222,19 +363,21 @@ func readItemSecret(e *Env, fromStdin bool, name string) ([]byte, error) {
 
 func cmdEdit(e *Env, args []string) error {
 	var f itemFlags
-	fs := f.register(e, "edit", true)
+	var tf typedFlags
+	fs := f.register(e, "edit", false)
+	tf.register(fs, true)
 	newName := fs.String("name", "", "rename the item")
-	typ := fs.String("type", "", "change the item type")
+	typ := fs.String("type", "", "change the item type (to custom: the main value is kept as the field \"secret\")")
 	clearTags := fs.Bool("clear-tags", false, "remove all tags")
 	confirm := fs.Bool("confirm", false, "set the policy to confirm every use")
-	newSecret := fs.Bool("secret", false, "replace the secret (asked on the terminal)")
-	fromStdin := fs.Bool("stdin", false, "replace the secret with stdin")
+	newSecret := fs.Bool("secret", false, "replace the main field's value (asked on the terminal)")
+	fromStdin := fs.Bool("stdin", false, "replace the main field's value with stdin")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
-		return usagef("usage: coffer edit <name> [flags]")
+		return usagef("usage: coffer edit %s", editArgs)
 	}
 	if *confirm && f.grace != 0 {
 		return usagef("--confirm and --grace are mutually exclusive")
@@ -242,12 +385,28 @@ func cmdEdit(e *Env, args []string) error {
 	if *newSecret && *fromStdin {
 		return usagef("--secret and --stdin are mutually exclusive")
 	}
-	fields, err := keyValues(f.fields)
+	levels, err := parseLevels(tf.levels)
+	if err != nil {
+		return err
+	}
+	customs, err := parseCustoms(tf.customs)
+	if err != nil {
+		return err
+	}
+	fields, err := keyValues(tf.fields)
+	if err != nil {
+		return err
+	}
+	files, err := parseFiles(tf.files)
+	if err != nil {
+		return err
+	}
+	renames, err := keyValuesOrdered("--rename-field", tf.renames)
 	if err != nil {
 		return err
 	}
 	if *newName == "" && *typ == "" && len(f.tags) == 0 && !*clearTags && !*confirm && f.grace == 0 &&
-		!*newSecret && !*fromStdin && len(fields) == 0 {
+		!*newSecret && !*fromStdin && !tf.any() {
 		return usagef("nothing to change")
 	}
 	c, err := connect(e)
@@ -265,29 +424,149 @@ func cmdEdit(e *Env, args []string) error {
 	} else if *clearTags {
 		p.Tags = []string{}
 	}
-	finalType := cur.Type
-	if *typ != "" {
-		finalType = *typ
+	finType := cur.Type
+	if t, ok := vault.LegacyType(*typ); ok {
+		finType = string(t)
 	}
 	if f.grace != 0 {
-		if p.Policy, p.GraceMinutes, err = policyArgs(f.grace, finalType); err != nil {
+		if p.Policy, p.GraceMinutes, err = policyArgs(f.grace, finType); err != nil {
 			return err
 		}
 	} else if *confirm {
 		p.Policy = vault.PolicyConfirm
+	}
+	// --field values of --custom fields are those fields' values.
+	customVals := map[string]string{}
+	for _, cs := range customs {
+		if v, ok := fields[cs.Name]; ok {
+			if cs.Level != string(vault.LevelPlain) {
+				return errSecretFlag(cs.Name)
+			}
+			customVals[cs.Name] = v
+			delete(fields, cs.Name)
+		}
 	}
 	hasSecret := *newSecret || *fromStdin
 	specs, main, changed, err := editFields(cur, *typ, fields, hasSecret)
 	if err != nil {
 		return err
 	}
-	if changed {
-		p.Fields = specs
+	for _, cs := range customs {
+		if findSpec(specs, cs.Name) >= 0 {
+			return fmt.Errorf("the item already has a field %q", clean(cs.Name))
+		}
+		specs = append(specs, cs)
+		changed = true
+	}
+	for _, r := range renames {
+		i := findSpec(specs, r[0])
+		switch {
+		case i < 0:
+			return fmt.Errorf("item has no field %q", clean(r[0]))
+		case findSpec(specs, r[1]) >= 0:
+			return fmt.Errorf("the item already has a field %q", clean(r[1]))
+		}
+		if specs[i].From == "" {
+			specs[i].From = specs[i].Name
+		}
+		specs[i].Name = r[1]
+		changed = true
+	}
+	for _, n := range tf.rmFields {
+		i := findSpec(specs, n)
+		if i < 0 {
+			return fmt.Errorf("item has no field %q", clean(n))
+		}
+		specs = slices.Delete(specs, i, i+1)
+		changed = true
+	}
+	for _, l := range levels {
+		i := findSpec(specs, l.name)
+		if i < 0 {
+			return fmt.Errorf("item has no field %q", clean(l.name))
+		}
+		if specs[i].Level != string(l.level) {
+			specs[i].Level = string(l.level)
+			changed = true
+		}
 	}
 	values := map[string][]byte{}
+	defer wipeValues(values)
 	for k, v := range fields {
 		if v != "" {
 			values[k] = []byte(v)
+		}
+	}
+	for k, v := range customVals {
+		if v != "" {
+			values[k] = []byte(v)
+		}
+	}
+	setValue := func(name string, v []byte) error {
+		if _, dup := values[name]; dup {
+			secmem.Wipe(v)
+			return usagef("field %q is given twice", name)
+		}
+		values[name] = v
+		return nil
+	}
+	// addTemplate adds the final type's template field name (absent from
+	// the item) to the list; false if the type has no such field.
+	addTemplate := func(name string) bool {
+		tfl, ok := templateField(finType, name)
+		if ok {
+			specs = append(specs, templateSpec(tfl))
+			changed = true
+		}
+		return ok
+	}
+	for _, fa := range files {
+		i := findSpec(specs, fa.name)
+		if i < 0 {
+			if !addTemplate(fa.name) {
+				specs = append(specs, agent.FieldSpec{Name: fa.name, Kind: string(vault.KindFile), Level: string(vault.LevelSecret)})
+				changed = true
+			}
+			i = len(specs) - 1
+		}
+		v, err := readFileValue(fa.path)
+		if err != nil {
+			return err
+		}
+		if err := setValue(fa.name, v); err != nil {
+			return err
+		}
+		if specs[i].Kind == string(vault.KindFile) {
+			specs[i].FileName = filepath.Base(fa.path)
+			changed = true
+		}
+	}
+	// --set fields, and --custom fields no flag gave a value: asked for.
+	sets := slices.Clone([]string(tf.sets))
+	for _, cs := range customs {
+		if _, given := customVals[cs.Name]; !given && !slices.Contains(sets, cs.Name) {
+			if _, given := values[cs.Name]; !given {
+				sets = append(sets, cs.Name)
+			}
+		}
+	}
+	for _, n := range sets {
+		i := findSpec(specs, n)
+		if i < 0 {
+			if !addTemplate(n) {
+				return fmt.Errorf("item has no field %q (add one with --custom %s:KIND)", clean(n), clean(n))
+			}
+			i = len(specs) - 1
+		}
+		if specs[i].Kind == string(vault.KindFile) {
+			return usagef("field %q is a file field: set it with --file %s=PATH", n, n)
+		}
+		v, err := promptValue(e, cur.Name, specs[i], false)
+		if err != nil {
+			return err
+		}
+		if err := setValue(n, v); err != nil {
+			return err
 		}
 	}
 	if hasSecret {
@@ -295,15 +574,52 @@ func cmdEdit(e *Env, args []string) error {
 		if err != nil {
 			return err
 		}
-		defer secmem.Wipe(secret)
-		values[main] = secret
+		if err := setValue(main, secret); err != nil {
+			return err
+		}
 	}
-	m, err := c.Put(p, values, nil, nil)
+	if changed {
+		p.Fields = specs
+	}
+	if err := checkPutSize(values); err != nil {
+		return err
+	}
+	// The lock password the change needs, judged from metadata as the
+	// agent judges it (vault.TouchesLock): the current one for a change
+	// touching the item's lock, a new one when the item gets its first
+	// locked field.
+	var lockPass, newLock []byte
+	switch {
+	case cur.Locked && vault.TouchesLock(metaItem(cur), specsItem(finType, specs), values):
+		if lockPass, err = readLockPassword(e, cur.Name); err != nil {
+			return err
+		}
+		defer secmem.Wipe(lockPass)
+	case !cur.Locked && hasLocked(specs):
+		if newLock, err = readNewLockPassword(e, cur.Name); err != nil {
+			return err
+		}
+		defer secmem.Wipe(newLock)
+	}
+	m, err := c.Put(p, values, lockPass, newLock)
 	if err != nil {
 		return putErr(err)
 	}
 	fmt.Fprintf(e.Stderr, "updated %s\n", clean(m.Name))
 	return nil
+}
+
+// keyValuesOrdered parses old=new pairs of flag name, in order.
+func keyValuesOrdered(name string, kvs []string) ([][2]string, error) {
+	var out [][2]string
+	for _, kv := range kvs {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || k == "" || v == "" {
+			return nil, usagef("%s wants old=new, got %q", name, kv)
+		}
+		out = append(out, [2]string{k, v})
+	}
+	return out, nil
 }
 
 func cmdRm(e *Env, args []string) error {
@@ -356,7 +672,7 @@ func cmdLs(e *Env, args []string) error {
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].Name < items[j].Name })
 	tw := tabwriter.NewWriter(e.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "NAME\tTYPE\tPOLICY\tTAGS")
+	fmt.Fprintln(tw, "NAME\tTYPE\tPOLICY\tLOCK\tTAGS")
 	want := *typ
 	if t, ok := vault.LegacyType(want); ok {
 		want = string(t) // a v1 type name lists its v2 type
@@ -365,7 +681,12 @@ func cmdLs(e *Env, args []string) error {
 		if (want != "" && m.Type != want) || (*tag != "" && !slices.Contains(m.Tags, *tag)) {
 			continue
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", clean(m.Name), clean(m.Type), clean(policyText(m)), clean(strings.Join(m.Tags, ",")))
+		lock := "-"
+		if m.Locked {
+			lock = "locked"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", clean(m.Name), clean(m.Type), clean(policyText(m)), lock,
+			clean(strings.Join(m.Tags, ",")))
 	}
 	return tw.Flush()
 }
@@ -396,22 +717,52 @@ func cmdShow(e *Env, args []string) error {
 	if len(m.Tags) > 0 {
 		fmt.Fprintf(tw, "tags:\t%s\n", clean(strings.Join(m.Tags, ", ")))
 	}
-	plain := map[string]string{}
-	for _, f := range m.Fields {
-		if f.Level == string(vault.LevelPlain) && f.Kind != string(vault.KindFile) {
-			plain[f.Name] = f.Value
-		}
+	if m.Locked {
+		fmt.Fprintf(tw, "lock:\titem lock set (version %d)\n", m.LockVersion)
 	}
-	for _, k := range sortedKeys(plain) {
-		fmt.Fprintf(tw, "%s:\t%s\n", clean(k), clean(plain[k]))
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	if len(m.Fields) > 0 {
+		fmt.Fprintln(e.Stdout, "fields:")
+	}
+	for _, f := range m.Fields {
+		fmt.Fprintf(e.Stdout, "  %s\n", fieldLine(m, f))
 	}
 	for _, u := range m.Unavailable {
-		fmt.Fprintf(tw, "unavailable:\t%s\n", clean(u))
+		fmt.Fprintf(e.Stdout, "unavailable: %s\n", clean(u))
 	}
 	fmt.Fprintf(tw, "version:\t%d\n", m.Version)
 	fmt.Fprintf(tw, "created:\t%s\n", m.Created.Local().Format(time.RFC3339))
 	fmt.Fprintf(tw, "updated:\t%s\n", m.Updated.Local().Format(time.RFC3339))
 	return tw.Flush()
+}
+
+// fieldLine is one field of show: "name (level): value", "(secret)" or
+// "(locked)", a file's name and size, and a note when the field is below
+// its template level.
+func fieldLine(m agent.ItemMeta, f agent.FieldMeta) string {
+	var val string
+	switch {
+	case f.Level == string(vault.LevelLocked):
+		val = "(locked)"
+	case f.Level != string(vault.LevelPlain):
+		val = "(secret)"
+	case f.Kind == string(vault.KindFile):
+		val = fmt.Sprintf("(file %s, %d bytes)", clean(f.FileName), f.Size)
+	default:
+		val = clean(f.Value)
+	}
+	line := fmt.Sprintf("%s (%s): %s", clean(f.Name), clean(f.Level), val)
+	if f.Level != string(vault.LevelPlain) && f.Kind == string(vault.KindFile) && f.FileName != "" {
+		line += fmt.Sprintf(" (file %s, %d bytes)", clean(f.FileName), f.Size)
+	}
+	if f.BelowTemplate {
+		if tf, ok := templateField(m.Type, f.Name); ok {
+			line += fmt.Sprintf("  below its template level (%s)", tf.Level)
+		}
+	}
+	return line
 }
 
 func cmdGenSSHKey(e *Env, args []string) error {

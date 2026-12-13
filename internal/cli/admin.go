@@ -607,7 +607,8 @@ func serveAgent(ctx context.Context, e *Env, dir string, noSSH bool, noSSHReason
 		}
 	}
 	srv := &agent.Server{Backend: sel.Backend, Presence: sel.Presence, Counter: sel.Counter, Events: events,
-		Notes: sel.Notes, PresenceName: sel.PresenceName, EnrollPIN: sel.EnrollPIN, NoSSH: noSSH, NoSSHReason: noSSHReason}
+		Notes: sel.Notes, PresenceName: sel.PresenceName, EnrollPIN: sel.EnrollPIN, NoSSH: noSSH, NoSSHReason: noSSHReason,
+		LockKDF: e.LockKDF}
 	return srv.Serve(ctx)
 }
 

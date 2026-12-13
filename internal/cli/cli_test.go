@@ -70,6 +70,8 @@ type harness struct {
 	out, errb bytes.Buffer
 	stdin     string
 	secrets   []string // queued answers for ReadSecret
+	lines     []string // queued answers for ReadLine (before the recovery-key confirmation)
+	prompts   []string // every ReadSecret and ReadLine prompt, in order
 	stdoutTTY bool
 	clip      *fakeClipboard
 	initOut   string              // output of init (holds the recovery key)
@@ -141,6 +143,7 @@ func (h *harness) env() *Env {
 		StdinTTY:  func() bool { return h.stdinTTY },
 		StdoutTTY: func() bool { return h.stdoutTTY },
 		ReadSecret: func(prompt string) ([]byte, error) {
+			h.prompts = append(h.prompts, prompt)
 			if len(h.secrets) == 0 {
 				return nil, errors.New("test: no secret queued")
 			}
@@ -149,6 +152,12 @@ func (h *harness) env() *Env {
 			return []byte(s), nil
 		},
 		ReadLine: func(prompt string) (string, error) {
+			h.prompts = append(h.prompts, prompt)
+			if len(h.lines) > 0 {
+				l := h.lines[0]
+				h.lines = h.lines[1:]
+				return l, nil
+			}
 			// Confirmation of the recovery key: echo back its last group.
 			if h.confirm != nil {
 				return *h.confirm, nil

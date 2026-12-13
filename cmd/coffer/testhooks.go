@@ -11,6 +11,8 @@
 //	                           socket P (testhooks_linux.go; Task 12)
 //	COFFER_TEST_BACKEND=fake   file-backed fake hardware key (below)
 //	COFFER_TEST_PRESENCE=auto  presence prompts approve immediately
+//	COFFER_TEST_LOCK_KDF=min   item locks use the cheapest Argon2id
+//	                           parameters (8 MiB, t=1, p=1) instead of 256 MiB
 //
 // and passphrases / confirmations may be piped on stdin. COFFER_HOME (data
 // directory) is honoured by every build; a test-hook build refuses to run
@@ -31,11 +33,15 @@ import (
 	"coffer/internal/hw"
 	"coffer/internal/hw/platform"
 	"coffer/internal/hw/soft"
+	"coffer/internal/vault"
 )
 
 func init() {
 	Version += "+testhooks"
 	pipedSecrets = true
+	if os.Getenv("COFFER_TEST_LOCK_KDF") == "min" {
+		lockKDF = vault.LockKDF{Memory: 8192, Time: 1, Threads: 1}
+	}
 	preRun = func() error {
 		if len(os.Args) == 2 && os.Args[1] == "version" { // touches no data directory
 			return nil

@@ -26,6 +26,7 @@ import (
 	"coffer/internal/hw"
 	"coffer/internal/policy"
 	"coffer/internal/store"
+	"coffer/internal/vault"
 )
 
 // Exit codes.
@@ -107,6 +108,11 @@ type Env struct {
 	// key to a stdout that is not a terminal. Only test-hook builds set it;
 	// otherwise the key goes to a terminal or to --recovery-key-out (C-07).
 	RecoveryKeyToPipe bool
+
+	// LockKDF is the Argon2id parameters of new item locks, passed to the
+	// agent this process runs (`coffer agent`); zero: the default
+	// (vault.DefaultLockKDF). Only test-hook builds set it.
+	LockKDF vault.LockKDF
 }
 
 // usageError makes Run exit with ExitUsage.
@@ -142,15 +148,19 @@ func init() {
 		{"unlock", "", "unlock the vault in the agent", cmdUnlock},
 		{"lock", "", "lock the vault", cmdLock},
 		{"status", "", "show agent and vault state", cmdStatus},
-		{"add", "<name> --type T [--field k=v]... [--tag t]... [--grace N] [--stdin]", "add an item (secret from the terminal, or stdin with --stdin)", cmdAdd},
-		{"edit", "<name> [--name N] [--type T] [--field k=v]... [--tag t]... [--grace N|--confirm] [--secret|--stdin]", "change an item", cmdEdit},
+		{"add", addArgs, "add an item of a type (see types): each field not given by a flag is asked for (secret ones without echo); --stdin reads the main field instead", cmdAdd},
+		{"edit", editArgs, "change an item: fields, their protection, its type, name, tags or policy", cmdEdit},
 		{"rm", "<name>", "delete an item", cmdRm},
 		{"ls", "[--type T] [--tag t]", "list items (no secrets)", cmdLs},
-		{"show", "<name>", "show an item's metadata (no secret)", cmdShow},
+		{"show", "<name>", "show an item's metadata and fields (no secret or locked value)", cmdShow},
+		{"types", "", "list the item types with their fields' kind and protection", cmdTypes},
 		{"gen-ssh-key", "<name> [--kind ed25519|ecdsa-p256|rsa-4096] [--grace N] [--tag t]...", "generate an SSH key in the vault; prints the public key", cmdGenSSHKey},
 		{"import-ssh-key", "<name> <file> [--grace N] [--tag t]...", "import an SSH private key file", cmdImportSSHKey},
-		{"get", "<name> [--field f] [--reveal]", "write a secret (or a metadata field) to stdout", cmdGet},
-		{"copy", "<name> [--no-clear]", "copy a secret to the clipboard (cleared after 30 s, or at once on Ctrl-C)", cmdCopy},
+		{"get", "<name> [--field f] [--reveal|--copy [--no-clear]]", "write a field (default: the main one) to stdout, or copy it", cmdGet},
+		{"copy", "<name> [--field f] [--no-clear]", "copy a field (default: the main one) to the clipboard (cleared after 30 s, or at once on Ctrl-C)", cmdCopy},
+		{"totp", "<name> [--field f]", "show the current TOTP code (the seed never leaves the agent)", cmdTOTP},
+		{"item-lock", "<name> [--fields f,g] | --change | --remove", "lock fields with an item lock password (no recovery if forgotten), change it, or remove the lock", cmdItemLock},
+		{"history", "<name>|<id> [--since RFC3339|duration] [--limit N]", historyHelp, cmdHistory},
 		{"run", "--env NAME=item[:field]... -- cmd [args]", "run a command with secrets in its environment", cmdRun},
 		{"git-credential", "get|store|erase", "git credential helper", cmdGitCredential},
 		{"backup", "--out F | verify F [--deep]", "write or verify a signed backup", cmdBackup},
@@ -215,6 +225,13 @@ func report(e *Env, cmd string, err error) int {
 		return ExitUsage
 	case errors.As(err, &xe):
 		return xe.code
+	case errors.Is(err, agent.ErrWrongLockPassword):
+		fmt.Fprintf(e.Stderr, "coffer %s: wrong lock password\n", cmd)
+		return ExitDenied
+	case errors.Is(err, agent.ErrItemLocked):
+		msg, _ := strings.CutPrefix(err.Error(), agent.ErrItemLocked.Error()+": ")
+		fmt.Fprintf(e.Stderr, "coffer %s: %s\n", cmd, clean(msg))
+		return ExitDenied
 	case errors.Is(err, agent.ErrLockedOut), errors.As(err, new(*hw.LockoutError)):
 		// Before ErrUnavailable: a presence may wrap a lockout in it.
 		fmt.Fprintf(e.Stderr, "coffer %s: %s\n", cmd, clean(err.Error()))

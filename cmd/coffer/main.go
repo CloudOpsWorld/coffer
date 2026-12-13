@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"coffer/internal/cli"
+	"coffer/internal/vault"
 
 	"coffer/internal/hw/platform"
 )
@@ -30,6 +31,11 @@ var pipedSecrets = false
 // exit 1. Only test-hook builds set it (testHookHomeGuard).
 var preRun func() error
 
+// lockKDF is the item-lock Argon2id parameters of the agent this process
+// runs; zero: the default. Only test-hook builds set it
+// (COFFER_TEST_LOCK_KDF=min).
+var lockKDF vault.LockKDF
+
 func main() {
 	if preRun != nil {
 		if err := preRun(); err != nil {
@@ -39,6 +45,7 @@ func main() {
 	}
 	args := os.Args[1:]
 	env := cli.DefaultEnv(Version, backends, pipedSecrets)
+	env.LockKDF = lockKDF
 	os.Exit(runMain(args, func() int { return cli.Run(args, env) }))
 }
 
