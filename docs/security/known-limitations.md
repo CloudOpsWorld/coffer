@@ -1394,7 +1394,6 @@ attacker normally gets only from a running, unlocked agent.
   start the count over; each guess still costs a gesture and is audited.
 - A request in backoff or blocked is refused before any prompt and exits
   with code 6 (`coffer help`: "item lock backoff or block").
-
 - Those refusals are audited like other refusals before a prompt: they are
   rate-limited and unkeyed (§8, §37), so a burst is written once and the
   rest only counted ("+N similar suppressed"), not recorded one by one.
@@ -1482,9 +1481,9 @@ survives renames and works for a deleted item's ID). Its reach is limited:
 
 - **Other machines.** The audit log is per machine. Events on other machines
   that hold a copy of the vault are out of reach. History marks this only
-  where the log shows it: a restored or adopted vault (a restore or enroll
-  entry) gets a gap marker for the time before. A machine that merely holds a
-  copy gets no marker.
+  where the log shows it: a restored or adopted vault (a restore or
+  enroll-complete entry) gets a gap marker for the time before. A machine
+  that merely holds a copy gets no marker.
 - **Side logs that do not verify are not shown.** The current log is read
   after verification. A side log (`.tampered-*`, `.before-restore-*`,
   `.previous-*`) is shown only if its SHA-256 equals one recorded in a
