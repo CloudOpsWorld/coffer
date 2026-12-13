@@ -1576,11 +1576,20 @@ survives renames and works for a deleted item's ID). Its reach is limited:
   unlock from starting the new log; that new log is read only up to 64 KiB
   (it holds a few entries), and a larger file found there makes the unlock
   fail. But a lock wipes the vault being unlocked at once (§41): then the
-  new log cannot be anchored, the unlock is refused, and the next unlock
-  moves that new log aside as well. Every move is noted in agent.log at
-  once and reported by the next successful unlock (the newest as its own,
-  the others as earlier), also when the move itself or the unlock entry
-  after it failed.
+  new log is not anchored and the unlock is refused. The agent keeps its
+  own record of that move (in memory: the side file's name and SHA-256 and
+  the vault head). At the next unlock, if the log is still exactly that
+  new, never-anchored log (no keyed entry but its own rebase), the vault
+  head is unchanged and the first side file is still there with that
+  SHA-256, the new log is moved aside too and the log is rebased on the
+  FIRST side file, which so keeps its anchor and its history. The
+  identity is never taken from the log itself (its first entry is not
+  keyed): a planted log is quarantined as usual. After an agent restart the
+  record is gone: the next unlock then rebases on the second side file and
+  the first one is reported by history as not anchored. Every move is
+  noted in agent.log at once and reported by the next successful unlock
+  (the newest as its own, the others as earlier), also when the move
+  itself or the unlock entry after it failed.
   A `coffer lock`, a screen lock or sleep, the loss of the lock-event
   watcher and a shutdown count the lock before they wait for the agent's
   lock (idle locking needs no count: it only fires while the vault is
@@ -1667,19 +1676,37 @@ the lock-event watcher, `coffer shutdown` or a stop of the service) wipes,
 before any vault or audit-log file I/O of its own and without waiting for
 any I/O in progress:
 - the vault's keys (VDK, key-encryption key, item keys, the log keys and
-  previous log keys) and its decrypted items and fields, of the unlocked
-  vault and of a vault an unlock is opening;
+  previous log keys) and its field records (plain values and sealed
+  secret fields are zeroed), of the unlocked vault and of a vault an
+  unlock is opening, also one whose key derivation the lock interrupted;
 - the copies of the log keys held by a whole-log read (history, `audit
   verify`) or an unlock's log check, which then stop;
+- the secret a request carries (a put's values, item lock passwords,
+  passphrases, a PIN) for as long as its operation runs; the operation
+  then answers "locked" and changes nothing (anything it would apply finds
+  the vault already wiped);
+- a prepared device key-encryption key (passphrase change, device
+  upgrade), and a new recovery key (see below);
 - a revealed value or field an operation holds while it writes its audit
-  entry (that operation then answers "locked").
+  entry.
+
+The unlock passphrase is wiped by the unlock itself as soon as the vault
+is opened (wiping it during the key derivation would count as a wrong
+passphrase).
 
 The agent does this through a registry whose lock is never held across
 I/O, a key derivation or a prompt; the vault's secrets have their own lock
 with the same rule. An operation that is stuck in a file write (a slow or
 hung filesystem, a FUSE mount, a network share) therefore does not delay
-the wipe, and its own write then fails ("locked"). The vault is reported
-locked from then on.
+the wipe, and its own write then fails. `coffer status` answers within
+1 s even then (saying only whether the vault is unlocked).
+
+**A new recovery key wiped by a lock.** If a lock lands while
+`rotate-recovery` saves or records the rotation, the new key is wiped and
+not shown. If the rotation was already saved it stands: the audit log
+says the key was not delivered, and the command fails telling the user
+to rotate again. Until then the vault has no recovery key the user
+holds; it still opens with the passphrase and device.
 
 **What is best-effort, with a deadline.** The writes after the wipe:
 - The lock entry is MAC'd with the log key before the wipe and written
@@ -1687,23 +1714,34 @@ locked from then on.
   If the write has not finished, agent.log says so; the entry is recorded
   if the write completes later, else lost (and noted in agent.log). Until
   that write returns, events are queued in memory and unlock is refused as
-  "busy: the audit log is not responding".
+  "busy: the audit log is not responding" (if that persists, the log's
+  disk is hung: fix it and restart the agent).
 - If the agent is busy (an operation holds its lock, for example in a hung
   write) the lock cannot use the log key without waiting, so it wipes at
   once and records the lock later, unkeyed (§8), once the agent is free.
+  Such a lock is decided without re-checking the idle time, so an idle
+  lock can come slightly early then.
 - Shutdown wipes first, then waits at most 3 s for each of: open
-  connections, the agent's lock, an audit write or log open in progress,
-  and closing the log. It exits after that whatever their state; the
-  shutdown entry may then be missing (agent.log says so).
+  connections, the agent's lock, its final audit writes (entries queued
+  earlier, refusal summaries, the shutdown entry, closing the log), and an
+  audit write or log open in progress. It exits after that whatever their
+  state; those entries may then be missing (agent.log says so).
 - A lock does not write the vault file. The lock entry is anchored in the
   vault's head at the next unlock, so until then it is like the newest
   entries of §37 ("Truncation"): it can be cut off without a marker.
 
 **Limits.**
-- A secret an operation is copying in memory (between reading it from the
-  vault and handing it to the audit write, or after the audit write while
-  the answer is encoded) is wiped by that operation when it ends, not by
-  the lock; this is a CPU-only window, never an I/O wait.
+- An operation's own working copies of a secret are wiped by that
+  operation when it ends, not by the lock. These are: a value it read
+  from the vault before it hands it to its audit write (parked from then
+  on) and the answer being encoded and sent (the connection's watchdog
+  bounds the send); and, for an item lock, the Argon2id derivation itself
+  (about a second, 256 MiB): a lock zeroes the password it was given, but
+  the derivation's internal state and the derived key live until it ends,
+  and the operation then fails ("locked").
+- A request that arrives after a lock while an operation holds the
+  agent's lock waits with its secret until it can run; a later lock
+  zeroes it.
 - The answer already sent (a value or a copied field) is outside the
   agent.
 - Go may keep copies the agent cannot reach (§6).
