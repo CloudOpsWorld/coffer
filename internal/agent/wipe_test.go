@@ -2,8 +2,11 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"log"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -11,6 +14,7 @@ import (
 	"time"
 
 	"coffer/internal/audit"
+	"coffer/internal/ipc"
 	"coffer/internal/vault"
 )
 
@@ -447,4 +451,108 @@ func containsStr(ss []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// A use between the idle timer's decision and its lock (the timer then
+// finds the vault in use and does not lock) must re-arm the timer: the
+// vault still locks one idle timeout after that use.
+func TestIdleRearmedAfterUseDuringCheck(t *testing.T) {
+	const idle = 400 * time.Millisecond
+	e := newEnv(t, &countingPresence{}, idle)
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	var once atomic.Bool
+	idleDecided = func() {
+		if once.CompareAndSwap(false, true) {
+			// A use lands after the decision (as an operation's
+			// touchLocked under s.mu would).
+			e.srv.mu.Lock()
+			e.srv.touchLocked()
+			e.srv.mu.Unlock()
+		}
+	}
+	t.Cleanup(func() { idleDecided = func() {} })
+	deadline := time.Now().Add(idle*2 + 3*time.Second)
+	for time.Now().Before(deadline) {
+		if st, err := c.Status(); err == nil && !st.Unlocked {
+			if !once.Load() {
+				t.Fatal("the hook did not run")
+			}
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("still unlocked well past the idle timeout (%s) after the last use: the idle timer was not re-armed", idle)
+}
+
+// A stop of the service (Serve's context cancelled, not the shutdown op)
+// while a Save is stuck: the vault is wiped at once and Serve returns
+// within its bounded waits, the Save still stuck.
+func TestServeStopWhileSaveStuck(t *testing.T) {
+	old := shutdownWait
+	shutdownWait = 300 * time.Millisecond
+	t.Cleanup(func() { shutdownWait = old })
+	g := newGate()
+	dir := t.TempDir()
+	e := newEnv(t, &countingPresence{}, 0) // only for a vault to copy
+	b, err := os.ReadFile(e.vaultPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vp := filepath.Join(dir, "vault.coffer")
+	if err := os.WriteFile(vp, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sock := endpoint(t, dir)
+	l, err := ipc.Listen(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{Vault: vp, Log: filepath.Join(dir, "audit.log"), Socket: sock, Listener: l,
+		Backend: e.be, Presence: &countingPresence{}, Counter: e.ctr}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+	c, err := Dial(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	vs := stuckSaves(t, g)
+	getDone := make(chan struct{})
+	go func() { _, _ = c.Get("github"); close(getDone) }()
+	// Serve returned with the stuck operation still holding the log (the
+	// process would exit): release it and close the log so the directory
+	// can be removed.
+	defer func() {
+		close(g.release)
+		<-getDone
+		srv.mu.Lock()
+		if srv.log != nil {
+			srv.log.Close()
+			srv.log = nil
+		}
+		srv.mu.Unlock()
+	}()
+	g.wait(t)
+	v := <-vs
+	start := time.Now()
+	cancel()
+	deadline := time.Now().Add(prompt)
+	for !v.Wiped() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !v.Wiped() {
+		t.Fatal("stopping the service did not wipe the vault while a Save was stuck")
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * shutdownWait):
+		t.Fatalf("Serve did not return within its bounded waits (%s)", time.Since(start))
+	}
 }

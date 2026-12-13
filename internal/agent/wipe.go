@@ -133,6 +133,13 @@ func (w *wipeSet) unpark(p *parked) bool {
 // (optional) is a lock entry to record later (recordWipesLocked).
 // Registrations stay until their owners drop them; wiping is idempotent.
 func (w *wipeSet) all(e *audit.Event) {
+	if w.wipeAll(e) {
+		auditDropped(*e, errTooManyWipes) // after w.mu: agent.log is file I/O
+	}
+}
+
+// wipeAll is all under w.mu; true: e was not queued (too many).
+func (w *wipeSet) wipeAll(e *audit.Event) (overflow bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for v := range w.vaults {
@@ -148,12 +155,12 @@ func (w *wipeSet) all(e *audit.Event) {
 		p.wiped = true
 	}
 	if e != nil {
-		if len(w.pending) < maxPendingWipes {
-			w.pending = append(w.pending, *e)
-		} else {
-			auditDropped(*e, errTooManyWipes)
+		if len(w.pending) >= maxPendingWipes {
+			return true
 		}
+		w.pending = append(w.pending, *e)
 	}
+	return false
 }
 
 func (w *wipeSet) takePending() []audit.Event {
@@ -233,12 +240,19 @@ func (s *Server) reconcileLocked() {
 // written after it; idle re-checks the timeout first). If s.mu is busy,
 // possibly with file I/O that never returns, it wipes every secret at
 // once and leaves the rest to the settler (wipeOutside). It never waits
-// for s.mu.
+// for s.mu. If s.mu is busy on an idle lock, the wipe is done at once, so
+// the idle timer needs no re-arming.
 func (s *Server) lockAll(reason string, r *policy.Requester, idle bool) {
 	if s.mu.TryLock() {
 		s.reconcileLocked()
 		if idle {
 			s.expireIdleLocked()
+			if s.v != nil {
+				// Used since the timer decided: re-arm it, or the vault
+				// would never idle-lock again in this session.
+				left := s.IdleTimeout - wallNow().Sub(s.lastUseTime())
+				s.idle.Reset(max(left, 10*time.Millisecond))
+			}
 		} else {
 			s.lockLocked(reason, r)
 		}

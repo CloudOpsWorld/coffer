@@ -210,11 +210,11 @@ func (s *Server) opShutdown(r policy.Requester) {
 			}
 		}
 	}()
-	s.recordWipesLocked() // wipeOutside's entry, before stopping drops it
-	if s.v != nil {
+	if s.v != nil { // first: no write before the wipe
 		s.lockLocked("shutdown", &r)
 		recorded = true
 	}
+	s.recordWipesLocked() // wipeOutside's entry, before stopping drops it
 	s.flushRefusals()
 	if !recorded {
 		if _, err := os.Stat(s.Vault); err == nil {

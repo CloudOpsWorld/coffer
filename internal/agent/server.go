@@ -311,12 +311,13 @@ func (s *Server) Serve(ctx context.Context) error {
 	}
 	s.idle.Stop()
 	if !s.lockMuWithin(shutdownWait) {
+		s.wipe.all(nil) // again: an unlock may have finished meanwhile
 		log.Printf("coffer agent: shutdown: the agent is busy (file I/O not returning); the secrets were wiped, " +
 			"the audit log may lack the shutdown entry")
 		return svcErr
 	}
+	s.lockLocked("shutdown", nil) // first, before any write; a no-op if lockAll locked already
 	s.recordWipesLocked()
-	s.lockLocked("shutdown", nil) // a no-op if lockAll locked already
 	s.flushRefusals()
 	s.stopping = true // late writes (a settler) are dropped, reported
 	if s.log != nil {
@@ -404,10 +405,11 @@ const eventsLostNote = "lock events: not watched any more (the OS lock-event wat
 // loss is noted for `coffer status` and every later unlock entry, so
 // screen lock and sleep never silently stop locking the vault.
 func (s *Server) eventsLost() {
-	log.Printf("coffer agent: the OS lock-event watcher stopped; locking the vault. %s", eventsLostNote)
 	s.lockEvents.Add(1) // first: an unlock under way sees it at once
 	unlocked := s.installed.Load() != nil
 	s.lockAll("lock-events-lost", nil, false) // wipes at once, s.mu free or not
+	// After the wipe: writing agent.log is file I/O.
+	log.Printf("coffer agent: the OS lock-event watcher stopped; the vault was locked. %s", eventsLostNote)
 	s.lockMu()
 	defer s.mu.Unlock()
 	s.Notes = append(slices.Clip(s.Notes), eventsLostNote)
@@ -444,8 +446,12 @@ func (s *Server) idleCheck() {
 		s.idle.Reset(left)
 		return
 	}
+	idleDecided()
 	s.lockAll("idle", nil, true)
 }
+
+// idleDecided (tests) runs when the idle timer has decided to lock.
+var idleDecided = func() {}
 
 // expireIdleLocked locks the vault if its idle timeout has passed by the
 // wall clock; s.mu held. Called at the start of every request that uses
