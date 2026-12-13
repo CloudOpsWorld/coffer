@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+
+	"coffer/internal/secmem"
 )
 
 // FieldKind says how a field's value is validated and presented.
@@ -136,14 +138,21 @@ func ValidateValue(k FieldKind, v []byte, fileName string) error {
 			return errors.New("vault: not an SSH public key")
 		}
 	case KindSSHPrivateKey:
+		// pem.Decode returns the decoded key in a fresh buffer: wipe it.
 		b, _ := pem.Decode(v)
 		if b == nil || !strings.HasSuffix(b.Type, "PRIVATE KEY") {
+			if b != nil {
+				secmem.Wipe(b.Bytes)
+			}
 			return errors.New("vault: not a PEM private key")
 		}
+		secmem.Wipe(b.Bytes)
 	case KindPEM:
-		if b, _ := pem.Decode(v); b == nil {
+		b, _ := pem.Decode(v)
+		if b == nil {
 			return errors.New("vault: not a PEM block")
 		}
+		secmem.Wipe(b.Bytes)
 	case KindFile:
 		if fileName == "" || len(fileName) > MaxFileName || strings.ContainsAny(fileName, "/\\") ||
 			strings.ContainsAny(fileName, "\x00\r\n") {
