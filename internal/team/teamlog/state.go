@@ -153,8 +153,8 @@ func checkHeader(st *State, h Header) error {
 // canonical, so that an entry has one encoding (and one Merkle leaf) per
 // signer set:
 //   - 1 to MaxSigs signatures;
-//   - every signature under e.Kind's domain, over exactly e.Body, and exactly
-//     64 bytes;
+//   - every signature under e.Kind's domain and over exactly e.Body (64-byte
+//     signatures are enforced by the decoder and by Verify);
 //   - signers strictly increasing by key id (so distinct);
 //   - every signer in eligible, and every signature verifies against it;
 //   - at least need signers, and the proposer is one of them.
@@ -172,9 +172,6 @@ func countSigs(e Entry, eligible map[[32]byte]ed25519.PublicKey, proposer [32]by
 		}
 		if !bytes.Equal(s.Body, e.Body) {
 			return rule("%s: signature over a different body", what)
-		}
-		if len(s.Sig) != ed25519.SignatureSize {
-			return rule("%s: signature is %d bytes", what, len(s.Sig))
 		}
 		if i > 0 && bytes.Compare(e.Sigs[i-1].Signer[:], s.Signer[:]) >= 0 {
 			return rule("%s: signers not distinct and sorted by key id", what)
@@ -378,7 +375,8 @@ func (ns *State) memberAdd(st *State, e Entry) error {
 }
 
 // memberRemove: 2 distinct admins of the scope; refused for admin-role
-// holders (R8).
+// holders (R8). With an empty scope (R15): 2 distinct team admins remove a
+// member who is in no scope and holds no admin role.
 func (ns *State) memberRemove(st *State, e Entry) error {
 	var b MemberRemove
 	if err := b.Unmarshal(e.Body); err != nil {
@@ -386,6 +384,23 @@ func (ns *State) memberRemove(st *State, e Entry) error {
 	}
 	if err := checkHeader(st, b.Header); err != nil {
 		return err
+	}
+	if b.Scope == "" {
+		if err := countSigs(e, st.teamAdminKeys(), b.Proposer, 2, "member remove (team)"); err != nil {
+			return err
+		}
+		m, ok := ns.Members[b.Key]
+		if !ok {
+			return rule("member remove (team): not a member")
+		}
+		if len(m.Scopes) != 0 {
+			return rule("member remove (team): member is still in a scope")
+		}
+		if st.isAdmin(b.Key) {
+			return rule("member remove: member holds an admin role; remove the role first")
+		}
+		delete(ns.Members, b.Key)
+		return nil
 	}
 	if _, ok := st.Scopes[b.Scope]; !ok {
 		return rule("member remove: no scope %q", b.Scope)

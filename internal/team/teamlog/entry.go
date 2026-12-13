@@ -350,7 +350,9 @@ func (m *MemberAdd) Unmarshal(b []byte) error {
 	return nil
 }
 
-// MemberRemove removes a member from one scope.
+// MemberRemove removes a member from one scope. An empty Scope (a zero-length
+// string; no scope can have that name) instead removes a member who is in no
+// scope from the team (R15); that needs 2 team admins.
 type MemberRemove struct {
 	Header
 	Key   [32]byte

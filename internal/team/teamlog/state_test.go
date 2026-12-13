@@ -449,6 +449,46 @@ func TestRemoveAdminHolderRefused(t *testing.T) {
 	wantRule(t, err)
 }
 
+func TestRemoveScopelessMember(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	ks := keys(t, 5)
+	A, B, C, s1, x := w.founders[0], w.founders[1], ks[2], ks[3], ks[4]
+	st := w.start(t)
+	st = mustApply(t, st, scopeCreate(st, "eng", A, A, B))
+	st = mustApply(t, st, memberAdd(st, x, "x", "eng", A, A, B))
+	// A plain member still in a scope: refused (use the per-scope removal).
+	_, err0 := Apply(st, memberRemove(st, x, "", A, A, B))
+	wantRule(t, err0)
+	st = mustApply(t, st, memberAdd(st, C, "c", "eng", A, A, B))
+	st = mustApply(t, st, memberAdd(st, s1, "s1", "eng", A, A, B))
+	st = mustApply(t, st, scopeAdminAdd(st, s1, "eng", A, A, B))
+	st = mustApply(t, st, teamAdminAdd(st, C, A, A, B))
+
+	// Still in a scope: refused.
+	_, err := Apply(st, memberRemove(st, s1, "", A, A, B))
+	wantRule(t, err)
+	// Still a team admin (and in a scope): refused.
+	_, err = Apply(st, memberRemove(st, C, "", A, A, B))
+	wantRule(t, err)
+
+	// A founder who was never in a scope loses the team admin role.
+	st = mustApply(t, st, teamAdminRemove(st, B, A, A, C))
+	// One team admin is not enough.
+	_, err = Apply(st, memberRemove(st, B, "", A, A))
+	wantRule(t, err)
+	// A scope admin does not count.
+	_, err = Apply(st, memberRemove(st, B, "", A, A, s1))
+	wantRule(t, err)
+	// Two team admins remove the scopeless former admin.
+	st = mustApply(t, st, memberRemove(st, B, "", A, A, C))
+	if _, ok := st.Members[B.kid()]; ok {
+		t.Fatal("scopeless member not removed")
+	}
+	// Not a member any more: refused.
+	_, err = Apply(st, memberRemove(st, B, "", A, A, C))
+	wantRule(t, err)
+}
+
 func TestTeamAdminFloor(t *testing.T) {
 	w := newWorld(t, 1, 1)
 	ks := keys(t, 3)
