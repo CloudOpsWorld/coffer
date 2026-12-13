@@ -45,7 +45,11 @@ func NewPINPresence(open Opener, dir string, ask func(prompt string) ([]byte, er
 }
 
 // EnrollPIN creates a new PIN object for pin and replaces the stored one.
+// It consumes pin: pin is zeroed as soon as the object's auth is derived
+// from it, and the auth right after the TPM call, so neither is held
+// across the handle file's write.
 func (p *PINPresence) EnrollPIN(pin []byte) error {
+	defer secmem.Wipe(pin)
 	if len(pin) == 0 {
 		return errors.New("tpmhw: empty PIN")
 	}
@@ -59,6 +63,7 @@ func (p *PINPresence) EnrollPIN(pin []byte) error {
 		return errors.New("tpmhw: the PIN is all zero bytes (a wiped buffer); not enrolled")
 	}
 	auth := pinAuth(pin)
+	secmem.Wipe(pin)
 	defer secmem.Wipe(auth)
 	filler := make([]byte, 32) // the object's content is never used
 	defer secmem.Wipe(filler)
@@ -66,6 +71,7 @@ func (p *PINPresence) EnrollPIN(pin []byte) error {
 		return err
 	}
 	h, err := seal(p.open, filler, auth, false)
+	secmem.Wipe(auth)
 	if err != nil {
 		return err
 	}

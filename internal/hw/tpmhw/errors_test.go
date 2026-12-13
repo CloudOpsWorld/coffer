@@ -192,3 +192,17 @@ func TestEnrollPINRefusesAllZero(t *testing.T) {
 		t.Fatal("an all-zero PIN was enrolled")
 	}
 }
+
+// EnrollPIN consumes the PIN: it is zeroed once used, even when the
+// enrollment fails (r4 fix round 3: no PIN copy across the handle write).
+func TestEnrollPINZeroesPIN(t *testing.T) {
+	p := NewPINPresence(func() (*tpm2.TPM, func(), error) { return nil, nil, errors.New("no TPM here") },
+		t.TempDir(), func(string) ([]byte, error) { return nil, nil })
+	pin := []byte("482916")
+	_ = p.EnrollPIN(pin)
+	for _, b := range pin {
+		if b != 0 {
+			t.Fatal("EnrollPIN left the PIN in its buffer")
+		}
+	}
+}
