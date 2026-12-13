@@ -20,7 +20,8 @@ type Member struct {
 }
 
 // State is the team's governance state after a prefix of the log. Apply
-// never modifies a State; use Clone before changing one by hand.
+// never modifies a State; use Clone before changing one by hand. The zero
+// State is the state before genesis.
 type State struct {
 	TeamID    [16]byte
 	Name      string
@@ -39,12 +40,15 @@ type State struct {
 	Quorum    uint8
 }
 
-// Clone returns a deep copy.
+// Clone returns a copy that shares no mutable data with st. Member.Public
+// key slices are shared: they come from a decoded body, are never written
+// by this package, and must not be written by callers either. Sharing them
+// keeps Apply cheap (an X-Wing public key is 1216 bytes per member).
 func (st *State) Clone() *State {
 	n := *st
 	n.Members = make(map[[32]byte]Member, len(st.Members))
 	for k, m := range st.Members {
-		n.Members[k] = Member{Public: m.Public.Clone(), Name: m.Name, Scopes: slices.Clone(m.Scopes)}
+		n.Members[k] = Member{Public: m.Public, Name: m.Name, Scopes: slices.Clone(m.Scopes)}
 	}
 	n.TeamAdmins = make(map[[32]byte]bool, len(st.TeamAdmins))
 	maps.Copy(n.TeamAdmins, st.TeamAdmins)
@@ -76,71 +80,72 @@ func rule(format string, a ...any) error { return errf(ErrRule, format, a...) }
 // both UnmarshalEntry and Apply.
 func unknownKind(k Kind) error { return fmt.Errorf("%w: %w %d", ErrRule, ErrKind, k) }
 
-// Replay applies entries from the empty state.
+// Replay applies entries from the empty state. It applies them in place
+// to one State, so its cost grows with the log, not with log × team size.
 func Replay(entries []Entry) (*State, error) {
 	if len(entries) == 0 {
 		return nil, rule("empty log has no genesis")
 	}
-	var st *State
+	st := new(State)
 	for i, e := range entries {
-		ns, err := Apply(st, e)
-		if err != nil {
+		if err := st.apply(e); err != nil {
 			return nil, fmt.Errorf("entry %d: %w", i, err)
 		}
-		st = ns
 	}
 	return st, nil
 }
 
-// Apply checks e against the §9.1 rules in force in st (nil before genesis)
-// and returns the new state. st is never modified.
+// Apply checks e against the §9.1 rules in force in st (nil or zero before
+// genesis) and returns the new state. st is never modified.
 func Apply(st *State, e Entry) (*State, error) {
-	if !e.Kind.Known() {
-		return nil, unknownKind(e.Kind)
+	ns := new(State)
+	if st != nil {
+		ns = st.Clone()
 	}
-	var (
-		ns  *State
-		seq uint64 // entries before e
-		err error
-	)
-	switch {
-	case st == nil && e.Kind != KindGenesis:
-		err = rule("the first entry must be genesis")
-	case st == nil:
-		ns, err = applyGenesis(e)
-	case e.Kind == KindGenesis:
-		err = rule("genesis: exactly once")
-	default:
-		ns, seq = st.Clone(), st.Seq
-		err = ns.apply(st, e)
-	}
-	if err != nil {
+	if err := ns.apply(e); err != nil {
 		return nil, err
 	}
-	ns.Seq = seq + 1
-	ns.LastHash = EntryHash(e.Kind, e.Body)
 	return ns, nil
 }
 
-// apply dispatches a non-genesis entry to its rule.
-func (ns *State) apply(st *State, e Entry) error {
-	switch e.Kind {
-	case KindMemberAdd:
-		return ns.memberAdd(st, e)
-	case KindMemberRemove:
-		return ns.memberRemove(st, e)
-	case KindScopeAdminAdd, KindScopeAdminRemove:
-		return ns.scopeAdmin(st, e)
-	case KindTeamAdminAdd, KindTeamAdminRemove:
-		return ns.teamAdmin(st, e)
-	case KindScopeCreate, KindScopeDelete:
-		return ns.scope(st, e)
-	case KindNodeSet:
-		return ns.nodeSet(st, e)
-	case KindWitnessSet:
-		return ns.witnessSet(st, e)
+// apply checks e against the rules in force in st and, if it passes,
+// applies it to st in place. Every rule reads st for all of its checks
+// before its first write, but on error the caller must still discard st
+// (Apply works on a clone; Replay returns no state).
+func (st *State) apply(e Entry) error {
+	var err error
+	switch {
+	case !e.Kind.Known():
+		err = unknownKind(e.Kind)
+	case st.Seq == 0 && e.Kind != KindGenesis:
+		err = rule("the first entry must be genesis")
+	case st.Seq == 0:
+		err = st.genesis(e)
+	case e.Kind == KindGenesis:
+		err = rule("genesis: exactly once")
+	case e.Kind == KindMemberAdd:
+		err = st.memberAdd(e)
+	case e.Kind == KindMemberRemove:
+		err = st.memberRemove(e)
+	case e.Kind == KindScopeAdminAdd, e.Kind == KindScopeAdminRemove:
+		err = st.scopeAdmin(e)
+	case e.Kind == KindTeamAdminAdd, e.Kind == KindTeamAdminRemove:
+		err = st.teamAdmin(e)
+	case e.Kind == KindScopeCreate, e.Kind == KindScopeDelete:
+		err = st.scope(e)
+	case e.Kind == KindNodeSet:
+		err = st.nodeSet(e)
+	case e.Kind == KindWitnessSet:
+		err = st.witnessSet(e)
+	default:
+		err = unknownKind(e.Kind) // unreachable after Known(); kept for new kinds
 	}
-	return unknownKind(e.Kind) // unreachable after Known(); kept for new kinds
+	if err != nil {
+		return err
+	}
+	st.Seq++
+	st.LastHash = EntryHash(e.Kind, e.Body)
+	return nil
 }
 
 // checkHeader binds the entry to this team and this exact log position.
@@ -289,40 +294,41 @@ func checkNetwork(nodes []Node, wits []ed25519.PublicKey, quorum uint8) error {
 	return nil
 }
 
-func applyGenesis(e Entry) (*State, error) {
+// genesis fills the zero State st from a genesis entry.
+func (st *State) genesis(e Entry) error {
 	var g Genesis
 	if err := g.Unmarshal(e.Body); err != nil {
-		return nil, rule("genesis: malformed body: %v", err)
+		return rule("genesis: malformed body: %v", err)
 	}
 	if g.Seq != 0 || g.Prev != ([32]byte{}) {
-		return nil, rule("genesis: seq and prev must be zero")
+		return rule("genesis: seq and prev must be zero")
 	}
 	if g.TeamID == ([16]byte{}) {
-		return nil, rule("genesis: zero team id")
+		return rule("genesis: zero team id")
 	}
 	if g.KnockPort == 0 {
-		return nil, rule("genesis: zero knock port")
+		return rule("genesis: zero knock port")
 	}
 	if !validText(g.Name) {
-		return nil, rule("genesis: bad team name")
+		return rule("genesis: bad team name")
 	}
 	founders := make(map[[32]byte]ed25519.PublicKey)
 	for _, f := range g.Founders {
 		if !f.Public.Valid() || !validText(f.Name) {
-			return nil, rule("genesis: bad founder")
+			return rule("genesis: bad founder")
 		}
 		founders[wire.KeyID(f.Public.Sign)] = f.Public.Sign
 	}
 	if len(founders) != 2 {
-		return nil, rule("genesis: the two founders must be distinct")
+		return rule("genesis: the two founders must be distinct")
 	}
 	if err := checkNetwork(g.Nodes, g.Witnesses, g.Quorum); err != nil {
-		return nil, err
+		return err
 	}
 	if err := checkSigs(e, founders, g.Proposer, 2, "genesis"); err != nil {
-		return nil, err
+		return err
 	}
-	st := &State{
+	*st = State{
 		TeamID:     g.TeamID,
 		Name:       g.Name,
 		KnockPort:  g.KnockPort,
@@ -341,7 +347,7 @@ func applyGenesis(e Entry) (*State, error) {
 	}
 	// The decoded body shares nothing with e.Body (wire.Dec copies every
 	// byte string), so st needs no Clone.
-	return st, nil
+	return nil
 }
 
 // isAdmin reports whether id holds any admin role.
@@ -358,7 +364,7 @@ func (st *State) isAdmin(id [32]byte) bool {
 }
 
 // memberAdd: 2 distinct admins of the scope (team admins count).
-func (ns *State) memberAdd(st *State, e Entry) error {
+func (st *State) memberAdd(e Entry) error {
 	var b MemberAdd
 	if err := openBody(st, e, &b, "member add"); err != nil {
 		return err
@@ -373,7 +379,7 @@ func (ns *State) memberAdd(st *State, e Entry) error {
 		return err
 	}
 	id := wire.KeyID(b.Member.Sign)
-	m, ok := ns.Members[id]
+	m, ok := st.Members[id]
 	if ok {
 		if !samePublic(m.Public, b.Member) || m.Name != b.Name {
 			return rule("member add: key id already belongs to a different identity")
@@ -384,16 +390,16 @@ func (ns *State) memberAdd(st *State, e Entry) error {
 	} else {
 		m = Member{Public: b.Member, Name: b.Name}
 	}
-	m.Scopes = append(slices.Clone(m.Scopes), b.Scope)
+	m.Scopes = append(m.Scopes, b.Scope) // st is not shared: Apply cloned it
 	slices.Sort(m.Scopes)
-	ns.Members[id] = m
+	st.Members[id] = m
 	return nil
 }
 
 // memberRemove: 2 distinct admins of the scope; refused for admin-role
 // holders (R8). With an empty scope (R15): 2 distinct team admins remove a
 // member who is in no scope and holds no admin role.
-func (ns *State) memberRemove(st *State, e Entry) error {
+func (st *State) memberRemove(e Entry) error {
 	var b MemberRemove
 	if err := openBody(st, e, &b, "member remove"); err != nil {
 		return err
@@ -408,7 +414,7 @@ func (ns *State) memberRemove(st *State, e Entry) error {
 	if err := checkSigs(e, eligible, b.Proposer, 2, what); err != nil {
 		return err
 	}
-	m, ok := ns.Members[b.Key]
+	m, ok := st.Members[b.Key]
 	switch {
 	case b.Scope == "" && !ok:
 		return rule("member remove (team): not a member")
@@ -420,17 +426,17 @@ func (ns *State) memberRemove(st *State, e Entry) error {
 	if st.isAdmin(b.Key) {
 		return rule("member remove: member holds an admin role; remove the role first")
 	}
-	m.Scopes = slices.DeleteFunc(slices.Clone(m.Scopes), func(s string) bool { return s == b.Scope })
+	m.Scopes = slices.DeleteFunc(m.Scopes, func(s string) bool { return s == b.Scope })
 	if len(m.Scopes) == 0 {
-		delete(ns.Members, b.Key) // R8 guarantees no admin role remains
+		delete(st.Members, b.Key) // R8 guarantees no admin role remains
 	} else {
-		ns.Members[b.Key] = m
+		st.Members[b.Key] = m
 	}
 	return nil
 }
 
 // scopeAdmin: 2 distinct team admins.
-func (ns *State) scopeAdmin(st *State, e Entry) error {
+func (st *State) scopeAdmin(e Entry) error {
 	var b ScopeAdminChange
 	if err := openBody(st, e, &b, "scope admin"); err != nil {
 		return err
@@ -438,12 +444,12 @@ func (ns *State) scopeAdmin(st *State, e Entry) error {
 	if err := checkSigs(e, st.teamAdminKeys(), b.Proposer, 2, "scope admin"); err != nil {
 		return err
 	}
-	as, ok := ns.Scopes[b.Scope]
+	as, ok := st.Scopes[b.Scope]
 	if !ok {
 		return rule("scope admin: no scope %q", b.Scope)
 	}
 	if e.Kind == KindScopeAdminAdd {
-		if _, ok := ns.Members[b.Key]; !ok {
+		if _, ok := st.Members[b.Key]; !ok {
 			return rule("scope admin add: not a member")
 		}
 		if as[b.Key] {
@@ -460,7 +466,7 @@ func (ns *State) scopeAdmin(st *State, e Entry) error {
 }
 
 // teamAdmin: 2 distinct team admins; never fewer than 2 team admins.
-func (ns *State) teamAdmin(st *State, e Entry) error {
+func (st *State) teamAdmin(e Entry) error {
 	var b TeamAdminChange
 	if err := openBody(st, e, &b, "team admin"); err != nil {
 		return err
@@ -469,28 +475,28 @@ func (ns *State) teamAdmin(st *State, e Entry) error {
 		return err
 	}
 	if e.Kind == KindTeamAdminAdd {
-		if _, ok := ns.Members[b.Key]; !ok {
+		if _, ok := st.Members[b.Key]; !ok {
 			return rule("team admin add: not a member")
 		}
-		if ns.TeamAdmins[b.Key] {
+		if st.TeamAdmins[b.Key] {
 			return rule("team admin add: already a team admin")
 		}
-		ns.TeamAdmins[b.Key] = true
+		st.TeamAdmins[b.Key] = true
 		return nil
 	}
-	if !ns.TeamAdmins[b.Key] {
+	if !st.TeamAdmins[b.Key] {
 		return rule("team admin remove: not a team admin")
 	}
-	if len(ns.TeamAdmins) <= 2 {
+	if len(st.TeamAdmins) <= 2 {
 		return rule("team admin remove: a team can never have fewer than 2 team admins")
 	}
-	delete(ns.TeamAdmins, b.Key) // membership is unchanged (R13)
+	delete(st.TeamAdmins, b.Key) // membership is unchanged (R13)
 	return nil
 }
 
 // scope: create or delete, 2 distinct team admins. Delete needs an empty
 // scope (no members, no scope admins).
-func (ns *State) scope(st *State, e Entry) error {
+func (st *State) scope(e Entry) error {
 	var b ScopeChange
 	if err := openBody(st, e, &b, "scope"); err != nil {
 		return err
@@ -498,7 +504,7 @@ func (ns *State) scope(st *State, e Entry) error {
 	if err := checkSigs(e, st.teamAdminKeys(), b.Proposer, 2, "scope"); err != nil {
 		return err
 	}
-	_, exists := ns.Scopes[b.Scope]
+	_, exists := st.Scopes[b.Scope]
 	if e.Kind == KindScopeCreate {
 		if !validText(b.Scope) {
 			return rule("scope create: bad name")
@@ -506,26 +512,26 @@ func (ns *State) scope(st *State, e Entry) error {
 		if exists {
 			return rule("scope create: %q exists", b.Scope)
 		}
-		ns.Scopes[b.Scope] = make(map[[32]byte]bool)
+		st.Scopes[b.Scope] = make(map[[32]byte]bool)
 		return nil
 	}
 	if !exists {
 		return rule("scope delete: no scope %q", b.Scope)
 	}
-	if len(ns.Scopes[b.Scope]) != 0 {
+	if len(st.Scopes[b.Scope]) != 0 {
 		return rule("scope delete: %q still has scope admins", b.Scope)
 	}
-	for _, m := range ns.Members {
+	for _, m := range st.Members {
 		if slices.Contains(m.Scopes, b.Scope) {
 			return rule("scope delete: %q still has members", b.Scope)
 		}
 	}
-	delete(ns.Scopes, b.Scope)
+	delete(st.Scopes, b.Scope)
 	return nil
 }
 
 // nodeSet: 2 distinct team admins.
-func (ns *State) nodeSet(st *State, e Entry) error {
+func (st *State) nodeSet(e Entry) error {
 	var b NodeSet
 	if err := openBody(st, e, &b, "node set"); err != nil {
 		return err
@@ -536,13 +542,13 @@ func (ns *State) nodeSet(st *State, e Entry) error {
 	if err := checkNetwork(b.Nodes, st.Witnesses, st.Quorum); err != nil {
 		return err
 	}
-	ns.Nodes = b.Nodes
+	st.Nodes = b.Nodes
 	return nil
 }
 
 // witnessSet: 2 distinct team admins; lowering the quorum needs security
 // keys (§9.1), which this version cannot check, so it is refused.
-func (ns *State) witnessSet(st *State, e Entry) error {
+func (st *State) witnessSet(e Entry) error {
 	var b WitnessSet
 	if err := openBody(st, e, &b, "witness set"); err != nil {
 		return err
@@ -556,7 +562,7 @@ func (ns *State) witnessSet(st *State, e Entry) error {
 	if b.Quorum < st.Quorum {
 		return errf(ErrNeedsKeyCheck, "witness set: lowering the quorum from %d to %d", st.Quorum, b.Quorum)
 	}
-	ns.Witnesses = b.Witnesses
-	ns.Quorum = b.Quorum
+	st.Witnesses = b.Witnesses
+	st.Quorum = b.Quorum
 	return nil
 }

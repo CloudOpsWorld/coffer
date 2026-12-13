@@ -92,10 +92,15 @@ var (
 const entryHashLabel = "coffer-team-entry"
 
 // EntryHash is SHA-256("coffer-team-entry" ‖ kind ‖ body). The next entry's
-// Header.Prev must equal it. It does NOT cover the signature list: the Merkle
-// leaf of an entry must be merkle.LeafHash(Entry.Marshal()), over the full
-// encoding including signatures. Apply only accepts a canonical signature
-// list (see Entry), so that leaf is unique per (body, signer set).
+// Header.Prev must equal it, and it is the identity of a governance action.
+// It does NOT cover the signature list: the Merkle leaf of an entry is
+// merkle.LeafHash(Entry.Marshal()), over the full encoding including
+// signatures, and the same body can be logged with different signature lists
+// (another eligible signer subset, or a signer signing twice with a
+// different nonce). The leaf is therefore unique only per signature list,
+// which the server chooses. Inclusion checks must compute the leaf from the
+// entry bytes the server returned, after checking that their EntryHash is
+// the expected one, never from a local re-encoding.
 func EntryHash(k Kind, body []byte) [32]byte {
 	h := sha256.New()
 	h.Write([]byte(entryHashLabel))
@@ -110,9 +115,10 @@ func EntryHash(k Kind, body []byte) [32]byte {
 //
 // Apply accepts only a canonical signature list: every signer is eligible for
 // the entry's rule and verifies, signers are distinct and strictly sorted by
-// key id, and every signature is exactly 64 bytes. So one (body, signer set)
-// has exactly one encoding. Prev (EntryHash) excludes the signatures; the
-// Merkle leaf is computed over the full Marshal().
+// key id, and every signature is exactly 64 bytes. So one signature list has
+// exactly one encoding; which list is logged is the server's choice (see
+// EntryHash). Prev (EntryHash) excludes the signatures; the Merkle leaf is
+// computed over the full Marshal().
 type Entry struct {
 	Kind Kind
 	Body []byte

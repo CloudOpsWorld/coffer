@@ -134,6 +134,13 @@ func TestSelfCertKey(t *testing.T) {
 
 func TestWipe(t *testing.T) {
 	id := newID(t, 1)
+	sealed, err := SealTo(id.Public().Enc, "i", []byte("x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := id.Open("i", sealed); err != nil {
+		t.Fatalf("open before Wipe: %v", err)
+	}
 	sign, seed := id.Sign, id.EncSeed
 	id.Wipe()
 	for _, b := range [][]byte{sign, seed} {
@@ -144,7 +151,7 @@ func TestWipe(t *testing.T) {
 		}
 	}
 	(*Identity)(nil).Wipe()
-	if _, err := id.Open("i", make([]byte, 2000)); err == nil {
+	if _, err := id.Open("i", sealed); err == nil {
 		t.Fatal("wiped identity opened")
 	}
 }

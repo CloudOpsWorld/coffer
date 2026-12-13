@@ -121,7 +121,11 @@ func subproof(m uint64, d [][32]byte, b bool) [][32]byte {
 //
 // Caller contract: size and root must come from a signed (co-signed) tree
 // head, never from the server's proof response. leaf must be computed
-// locally with LeafHash from the entry bytes, never taken from the server.
+// locally with LeafHash, never taken from the server as a hash. For a team
+// log entry, hash the entry bytes the server returned, after checking that
+// their teamlog.EntryHash is the expected one: the same entry body can be
+// logged with different signature lists, so a local re-encoding may not
+// match the logged leaf.
 func VerifyInclusion(index, size uint64, leaf [32]byte, proof [][32]byte, root [32]byte) error {
 	if len(proof) > MaxProof {
 		return ErrProofTooLong

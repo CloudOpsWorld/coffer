@@ -53,6 +53,9 @@ func FuzzUnmarshalEntry(f *testing.F) {
 		}
 		_, _ = Apply(nil, e)
 		check(t, st, prefix, e)
+		if !reflect.DeepEqual(st, before) {
+			t.Fatal("Apply mutated its input")
+		}
 
 		// Rewrite the header to match the state and re-sign with both team
 		// admins, so the fuzzed body reaches the rule checks.
