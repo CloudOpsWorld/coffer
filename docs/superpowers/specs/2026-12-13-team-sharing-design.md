@@ -1,0 +1,1045 @@
+# Team sharing: tiered team collections, approvals, and a blind relay server
+
+Status: draft for approval. Project 2 of 3. Project 3 (the Windows desktop
+app) builds on the agent and team APIs defined here and gets its own design.
+
+Parent specs: `2026-12-10-local-vault-design.md` and
+`2026-12-13-vault-items-v2-design.md`. Every rule in them still holds unless
+section 15 of this document changes it. The most important changes are:
+
+- coffer gets network code for the first time, but only in the team module;
+- an item lock can now be opened by admins, but only if its owner opts in;
+- item locks move to a "lock set" key format (§8.1).
+
+Decisions marked *(designer's call)* are ones the owner delegated ("use the
+best approach", "you make the decisions"). Everything else was decided by
+the owner in conversation on 2026-12-13. A builder check (a fresh reviewer
+reading this as if building it) raised 13 questions. Their resolutions are
+folded in here and listed in §18.
+
+## 1. Intent
+
+coffer is moving from one person's vault to a tool for a whole organisation.
+The owner gave sizes from 10–30 people to 1–2000, then asked for the design
+to scale without limit. Teams may change drastically in size over the
+years, so admin arrangements must be **flexible settings, not fixed
+numbers**. People must be able to:
+
+- keep a **personal collection** with every feature coffer has today;
+- use **team credentials managed by admins**, after an admin approves;
+- **share** personal items with each other.
+
+Team credentials come in **tiers**. The more sensitive the tier, the more
+it takes to open:
+
+- a normal user always needs an admin's explicit approval;
+- an admin also needs approval, from a different admin;
+- the top tier also needs real proof of the person: a physical security key.
+
+Anyone can protect a set of items with **their own password**. Admins
+cannot open such a set unless its owner switches that on, which is itself a
+special, audited operation. When someone receives a password-protected item
+in a share, they must set their own password or code before they can open it.
+
+Why: the owner's words were "unbreakable" and "it should never NEVER ever
+end up in a data-leak situation". No honest design can promise "never". This
+one aims at the strongest standard a design can actually meet:
+
+- **No single failure leaks anything.** None of these, on its own, opens
+  anything that person was not already allowed to open:
+  - a stolen server, or a stolen laptop;
+  - a stolen password;
+  - a rogue admin;
+  - a rogue server operator.
+- **Every leak path needs several independent failures**, and each use is
+  detected and attributed.
+- **The blast radius of any one failure is as small as possible**: one item
+  version, one time window, one person.
+
+Section 13 lists honestly what no design can prevent, and how this one
+limits each of those risks.
+
+## 2. Goals
+
+1. **Personal collections, unchanged.** Each user's local vault keeps every
+   feature: typed items, field levels, item locks, history, SSH, git, TOTP.
+2. **Team collections.** Shared spaces of items, organised under **scopes**
+   (a team, department or project). Each item has one of three tiers:
+   `standard`, `sensitive` or `top`.
+3. **Approval-gated access.** The tier's approval policy (§6.5) says how
+   many admins must approve. Which rules are enforced by cryptography and
+   which by the server is stated exactly in §6.3. A modified coffer cannot
+   skip any rule that §6.3 marks as cryptographic.
+4. **Flexible, secure-by-default approval policy.** The number of
+   approving admins, grant ceilings, and reason and security-key
+   requirements are settings per tier and per scope. They change as the
+   team grows or shrinks. The defaults are the most secure that keep the
+   owner's rules (§6.5).
+5. **Time-boxed grants.** The approving admin sets the duration: one use, a
+   number of hours or days, or until revoked. Each tier has a ceiling.
+   Revocation is possible at any time, and the server enforces expiry for
+   anything it has not already delivered.
+6. **Personal item locks for everyone**, in personal collections. They are
+   closed to admins by default. The owner may opt in to admin opening (§8).
+7. **Sharing** of personal items between people. A shared
+   password-protected item forces the recipient to set their own lock
+   password or code before it can be opened. Team items are never
+   re-shared; access to them goes through requests only.
+8. **A blind, silent relay server**:
+   - it never holds anything readable, nor any key that alone grants access;
+   - it gives no reply of any kind to anyone who does not hold the current
+     team knock key.
+9. **Membership you can trust.** Joining needs two admins, each comparing
+   the newcomer's screen fingerprint themselves. The server cannot add,
+   remove or impersonate a member.
+10. **A tamper-evident, attributed audit trail**, on every client and on the
+    server, co-signed by independent witnesses. It covers who asked, who
+    approved, for how long, every use, every revocation and every
+    administrative change.
+11. **Detection and response.** Alerts on unusual patterns, optional decoy
+    items, and a two-admin emergency stop.
+12. **Scale without a built-in ceiling.** No part of the design has a fixed
+    limit: capacity grows by adding server shards (§10.6). The cost of
+    using an item or making a grant does not grow with the team's size.
+    Three things grow, and each is bounded by its own size, not the
+    team's:
+    - changing a group's membership grows with that group;
+    - changing a scope's admins grows with that scope's items;
+    - rotating the knock key grows with the member count, as a background
+      job.
+
+    "Unlimited" is stated precisely: the limit is the hardware deployed,
+    not the design. The tested target is §14's scale test.
+13. **Resilience.** Laptops keep working offline with what they already
+    hold. Each shard has encrypted backups and a standby.
+
+## 3. Non-goals (this project)
+
+- The desktop app. That is project 3; this project delivers the agent API
+  and `coffer team ...` CLI commands it will use.
+- Browser autofill, mobile apps, a web interface of any kind.
+- Directory sync (Active Directory, Entra ID, LDAP, SSO). Membership is
+  managed in coffer only. A later project may import from a directory, but
+  a directory may never vouch for a member on its own.
+- Federation between separate organisations.
+- Recovering a forgotten item lock password that was not opted in to admin
+  opening.
+- Item locks on team items: the tiers do that job (§6.6).
+
+## 4. Anti-goals (failure even if it "works")
+
+- The server, its operator, or anyone who steals it, can read a secret or
+  grant access.
+- Any single person can open a team item without at least one other person
+  having approved it.
+- The server answers a stranger in any way that reveals it is coffer.
+- A home-made cryptographic primitive, or a home-made secure channel where
+  a standard one exists.
+- New outside dependencies beyond the Go standard library and
+  `golang.org/x/{crypto,sys,term}`.
+- Network code in the personal vault, the local agent socket, SSH or git
+  paths.
+- A guarantee claimed as "cryptographic" when it is a server check, or the
+  reverse.
+- Marketing words in the documentation. "Unbreakable" and "untraceable"
+  are not used. Each guarantee is stated with its exact assumption.
+
+## 5. Approaches considered
+
+### 5.1 How requests and approvals travel
+
+| | Approach | Trade-off |
+|---|---|---|
+| A | Shared folder on a company file share | coffer itself opens no connections, but it depends on the file share's security and locking. Approvals propagate slowly, and the server-held key part (§6.3) is impossible without a live service. |
+| B | Files carried by hand (email, USB) | Works offline, but is unusable for daily approvals across thousands of people. |
+| **C** | **A small coffer relay server** | **Chosen by the owner.** It is the only option that can enforce expiry and revocation centrally (§6.3). Its cost is network code, contained as described in §15. |
+
+### 5.2 The encrypted channel
+
+| | Approach | Trade-off |
+|---|---|---|
+| **A** | **TLS 1.3 from Go's standard library, mutual authentication with pinned keys, post-quantum hybrid key exchange, our own non-HTTP framing** | **Chosen by the owner.** No new code to trust, and a construction auditors recognise. |
+| B | A custom protocol on X-Wing (as used by the vault) | The smallest code, but a home-made channel is where real-world breaks happen, and an auditor will flag it. |
+| C | The SSH transport from the vendored `x/crypto/ssh` | Mature and post-quantum, but it carries much machinery we would not use. |
+
+### 5.3 "Use a dynamic port so it can't be traced"
+
+The owner asked for a listening port that changes, so the server is
+neither traceable nor breakable. That is replaced by a **silent server on a
+fixed, deployment-chosen port** *(designer's call; explained to the owner
+2026-12-13)*:
+
+- A port scan of all 65 535 ports takes seconds, so changing ports does not
+  hide a server.
+- The clients must learn the current port, and whatever tells them becomes
+  a new target.
+- Instead, the server answers nothing at all, not even a TLS handshake,
+  until the first bytes prove the sender holds the current team knock key
+  (§10.2). A scanner sees a port that accepts a connection and then never
+  speaks.
+
+### 5.4 Admin access to password-protected sets
+
+Admins could always open every lock, or never open any. The owner chose:
+**never by default; the owner of a set may opt in; opting in and each admin
+opening are special audited operations** (§8).
+
+### 5.5 How many admins must approve
+
+When the item key is shared among admins so that one admin cannot open it,
+every grant needs that many admins, including a member's grant. The owner's
+rule is that one admin approves a member. The owner asked for this to be
+**flexible for each team's admin setup, as secure as possible, keeping
+their rules**. So the number of approvers is a setting per tier and per
+scope, with defaults in §6.5 *(designer's call)*.
+
+## 6. Roles, tiers and the access rule
+
+### 6.1 Roles
+
+- **Member.** Has a personal collection, can be given grants, and can share
+  personal items.
+- **Scope admin.** An admin for one scope (a department, team or project).
+  They approve requests for that scope's items and manage its items.
+- **Team admin.** An admin over all scopes. Team admins also manage scopes,
+  scope admins and team-wide settings. In every rule below, "the admins of
+  a scope" means its scope admins plus the team admins.
+- **Witness.** A process, run by a team admin on a host other than the
+  server's, that checks and co-signs the logs (§9.3). It holds no keys to
+  items.
+- **Server operator.** Runs the server hosts. This is not a coffer role:
+  the operator gets no keys. The organisation should make sure the operator
+  is not also an admin (§13).
+
+A person can be an admin and also a member who uses items. The rules below
+apply to the person, whatever hat they wear.
+
+### 6.2 Tiers
+
+| Tier | What it takes | Default approvers `k` (§6.5) | Default grant ceiling |
+|---|---|---|---|
+| `standard` | `k` admins' grant + the user's usual presence (Windows Hello, Touch ID, fingerprint or PIN) | 1 | until revoked |
+| `sensitive` | as `standard`, plus a written reason in the request and in each approval | 1 | 7 days |
+| `top` | as `sensitive`, plus each approving admin's and the user's **security key** (touch + PIN). Each grant's end flags the item's underlying credential for **rotation**. | 2 | 24 hours |
+
+**Group grants.** A grant may name a group instead of a person. Every
+member of the group then gets the same access. Group membership is
+governed like membership itself (§9.1).
+
+### 6.3 Key layout, and exactly what is cryptographic
+
+Each team item has **versions**. Every edit, tier change, scope move or
+rotation creates a new version with fresh keys *(designer's call, builder
+check Q3)*. Version `v` of an item has three keys:
+
+- **`D_v`, the data key.** 32 random bytes. The version's content is
+  AES-256-GCM under `D_v`. The AAD carries the team id, item id, version
+  and tier, as in the local vault. Field levels from items v2 apply inside.
+- **`a_v`, the admin part.** 32 random bytes, split `k`-of-`N` with Shamir
+  secret sharing over GF(2^8), byte by byte, among the `N` admins of the
+  item's scope. With `k` = 1, each admin's share is `a_v` itself.
+  - Each share is encrypted to that admin's identity key (X-Wing).
+  - For `top`, each share is also encrypted to the admin's top-tier key
+    (§7.3), so the admin's physical security key is needed to open it.
+- **`W_v`, the server part.** `W_v` = AES-256-GCM(HKDF(`a_v`, info = "coffer
+  team wrap" ‖ team-id ‖ item-id ‖ v), `D_v`). The server stores `W_v`
+  (also under its storage key at rest, §10.5). It gives `W_v` out only
+  against a **valid grant**, encrypted end to end to the grantee's key.
+
+Opening version `v` needs `a_v` (from `k` shares) **and** `W_v` (from the
+server). The server is the one who checks grants. A grant is valid when:
+
+- it carries `k` approvals, each signed by a different admin of the scope,
+  none of whom is the grantee or a member of the grantee group;
+- it is within its `not-before` / `not-after` window, under its use count,
+  and not revoked;
+- for `sensitive` and `top`, every approval carries a reason;
+- for `top`, every approval carries a fresh security-key assertion bound to
+  the grant's hash.
+
+Every client checks the same rules again before using a grant.
+
+Which rules hold against whom:
+
+| Rule | Against one dishonest person (or a modified coffer) | Against the server alone | Against an admin **plus** the server host |
+|---|---|---|---|
+| A member without a grant cannot open | cryptographic: no shares, no `W_v` | cryptographic: the server never has `a_v` | `k` = 1: **not held**. `k` ≥ 2: cryptographic (needs `k` shares) |
+| An admin cannot open without other admins | `k` = 1: **server-enforced** (the admin holds `a_v`; the server refuses `W_v` without another admin's approval). `k` ≥ 2: cryptographic for `k`−1 other admins, and the server enforces the full `k` | cryptographic | `k` = 1: **not held**. `k` ≥ 2: cryptographic for `k`−1 other admins |
+| `top` needs the security keys | cryptographic: shares and deliveries are under top-tier keys | cryptographic | cryptographic |
+| Expiry and revocation | server-enforced for anything not yet delivered; see §6.4 for what a delivered version means | — | not held |
+| One admin cannot create a member to grant to | cryptographic: membership needs 2 admins' signatures, checked by every client | cryptographic (the server cannot sign log entries) | cryptographic |
+
+This is why the default for `top` is `k` = 2. No single admin, even one who
+controls the server host, can open a `top` item. For `standard` and
+`sensitive`, the owner's rule (one admin approves a member) means a single
+admin who also compromises the server host could open that scope's items.
+That risk is documented in §13, and §6.5 lets a team raise `k` for those
+tiers too.
+
+### 6.4 How a grant is used
+
+1. The member asks: `coffer team request <item> --for 8h --reason "…"`. The
+   request is signed and lands in the scope admins' inboxes on the server.
+2. Each of `k` admins approves: `coffer team approve <request> --for 4h`. An
+   admin may shorten the duration but not exceed the tier ceiling; the
+   grant's window is the shortest any approver allowed. Each approver's
+   coffer:
+   - opens its share of `a_v` (with presence, plus its security key for
+     `top`);
+   - encrypts the share to the requester's key (for `top`, the requester's
+     top-tier key, §7.3; for a group, the group key);
+   - signs its approval `{item, version, grantee, not-before, not-after,
+     uses, rights, reason, approver}` and uploads it.
+3. When `k` approvals are present, the grant is valid. On use, the
+   member's agent:
+   - combines the shares into `a_v`;
+   - fetches `W_v`, then derives `D_v` and decrypts the item;
+   - serves it through the usual paths (reveal, copy, SSH, git, TOTP).
+
+   Each use raises the usual presence prompt and is audited on both sides.
+4. **Expiry.**
+   - For `top` items and one-use grants, the honest agent fetches `W_v` for
+     each use and keeps nothing afterwards.
+   - For `standard` and `sensitive`, the agent may keep `a_v` and `W_v`
+     encrypted in the local vault until `not-after`, so the item works
+     offline. At `not-after` it deletes them.
+   - **What expiry means against a modified coffer:**
+     - It can keep `D_v`, which is content it was already shown.
+     - It cannot read any later version: each has new keys, and the server
+       will not release them.
+     - It cannot read any other item.
+
+     So a grant exposes at most the versions that were current during the
+     grant. That is why every edit creates a version, and why `top` grants
+     flag the underlying credential (the real password or token) for
+     rotation.
+5. **Revocation.**
+   - Any admin of the scope revokes on the server, and the server stops
+     releasing `W_v` at once.
+   - An honest agent drops its cached parts at its next contact. Clients
+     contact the server at least every 15 minutes while online *(designer's
+     call)*.
+6. **Rotation.** This means a new version, and also changing the credential
+   at its source when the item holds one for another system. coffer lists
+   the items to rotate; it cannot change other systems' passwords by
+   itself.
+
+**Edits.** A grant states its rights: `use` or `use+edit`. An editor holds
+`D_v`, so they create version `v+1`:
+
+- a new `D_{v+1}` and a new `a_{v+1}`, split to the current admin set;
+- the server generates nothing.
+
+The editor knows the new version, because they wrote it. The server
+accepts a new version only from a holder of a valid `use+edit` grant for
+the current version, or from the scope admins in §9.1 operations. It
+records which version each grant covers.
+
+### 6.5 Approval policy: flexible, secure by default
+
+Per scope and per tier, two team admins can set:
+
+| Setting | Default | Allowed |
+|---|---|---|
+| `k`, approving admins needed | `standard` 1, `sensitive` 1, `top` 2 | `standard`/`sensitive`: 1 to `N`−1. `top`: 2 to `N`−1 |
+| Grant ceiling | `standard` until revoked, `sensitive` 7 days, `top` 24 hours | any shorter value; `top` never longer than 7 days |
+| Reason required | `sensitive`, `top` | may be added to `standard` |
+| Security key required | `top` | may be added to `sensitive` |
+| Lock-opening approvers (§8) | 2 | 2 to `N`−1 |
+
+Rules that keep this safe as teams change:
+
+- **There must always be someone to approve.** A scope needs at least
+  `k`+1 admins (with security keys, for `top`) for a tier to accept new
+  grants. If admins leave and the count drops below that, the tier stops
+  accepting new grants. Existing grants keep working. Every admin is told
+  which scopes are stuck. Team admins count as admins of every scope, so a
+  small team can run with only team admins.
+- **Weakening needs more than strengthening.**
+  - Raising `k`, shortening a ceiling or adding a requirement takes 2 team
+    admins.
+  - Lowering any of them takes 2 team admins with their security keys, and
+    every admin is notified.
+  - `top`'s `k` can never go below 2.
+- **Changing `k` or the admin set re-shares the current versions** in the
+  background, with no one ever rebuilding `a_v`:
+  - With `k` ≥ 2, at least `k` current shareholders run the share
+    redistribution protocol of Desmedt–Jajodia (1997), in the verifiable
+    form of Wong–Wang–Wing (2002), on Shamir shares over GF(2^8). Old
+    shares stop combining with new ones.
+  - With `k` = 1, any one admin encrypts `a_v` to an added admin.
+  - The cost grows with the scope's item count. Large scopes are split to
+    bound it (§10.6).
+
+### 6.6 What else a team item cannot do
+
+- **No item locks on team items** *(designer's call, builder check Q13)*.
+  A team item has many grantees and admins; one person's password would
+  shut out the rest. The tiers and `k` do that job.
+- **No re-sharing of team items** *(builder check Q9)*. Honest clients
+  refuse to share a team item; access goes through requests. A modified
+  coffer could copy what its user was granted: §13 covers that.
+
+## 7. Identities and keys
+
+### 7.1 Member identity
+
+When a person joins a team, their coffer creates an **identity**. The
+private halves are items in that person's local vault, under the same
+hardware-bound protection as everything else. The identity has:
+
+- an **encryption key**: X-Wing (ML-KEM-768 + X25519), as already used for
+  recovery and transfer;
+- a **signing key**: Ed25519. Signatures stay classical in this project.
+  - Go's standard library has no post-quantum signature in a public API
+    yet.
+  - A future quantum computer could forge signatures, but it could not
+    read data recorded today. So the "harvest now, decrypt later" risk
+    applies to encryption only, and encryption is post-quantum.
+  - The signature format carries an algorithm field, so a hybrid ML-DSA
+    signature can be added when `crypto/mldsa` (or an equivalent) is public
+    and stable *(designer's call)*.
+- a **TLS client certificate**: self-issued, with the Ed25519 key. It is
+  checked against the team directory, never against a certificate
+  authority.
+
+### 7.2 Security keys (FIDO2)
+
+- Every admin registers **two** security keys, a main and a spare. Members
+  who may be granted `top` items register at least one.
+- Registration uses the operating system's own WebAuthn API, so nothing is
+  added to coffer's dependencies:
+  - **Windows:** `webauthn.dll` (`WebAuthNAuthenticatorMakeCredential` /
+    `WebAuthNAuthenticatorGetAssertion`). It has the `hmac-secret` / PRF
+    extension (`pHmacSecretSaltValues`, `WEBAUTHN_HMAC_SECRET_SALT`).
+  - **macOS:** AuthenticationServices, security-key provider. Whether it
+    supports PRF must be confirmed in the spike (§16).
+  - **Linux:** the OS has no FIDO2 service. coffer will speak CTAP2
+    directly over `/dev/hidraw*`: a minimal hand-written client, like the
+    TPM and D-Bus clients, and no `libfido2`. This is to be confirmed in
+    the spike.
+- Each credential requires user verification (the key's PIN) and presence
+  (touch), and is created with `credProtect` = user verification required.
+- The relying-party id is a fixed per-team string, `coffer:<team-id>`.
+
+### 7.3 Security keys in the encryption, not just as a check
+
+For each registered key, coffer derives
+
+```
+P = PRF(credential, salt = SHA-256("coffer top v1" ‖ team-id ‖ member-id))
+```
+
+through the PRF extension. `P` wraps (AES-256-GCM, via HKDF) a **top-tier
+encryption key**: a separate X-Wing key pair whose private half is useless
+without one of that person's security keys.
+
+- An admin's shares of `a_v` for `top` items are encrypted to that top-tier
+  key, so opening one needs the physical key plus its PIN.
+- A member's `top` grants deliver shares to their top-tier key in the same
+  way.
+- With two registered keys, the private half is wrapped once under each
+  key's `P`.
+
+A modified coffer cannot skip this: without the physical key there is no
+`P`, and without `P` there is no share.
+
+## 8. Item locks and admin opening
+
+Item locks (items v2, §5–6) work in personal collections: an item's lock
+password is the only key, and admins cannot open it.
+
+### 8.1 The lock-set format (a change to items v2)
+
+To let several items share one lock, and to let an opted-in lock be
+escrowed, item locks move to a **lock set** *(builder check Q5)*:
+
+- A lock set has a random 32-byte **set key `L`**.
+- The locked fields of every item in the set are encrypted under keys
+  derived from `L`, using the items-v2 per-field rules with `L` in place of
+  `itemKEK`.
+- `L` is wrapped (AES-256-GCM) under `Argon2id(lock password, set salt)`,
+  with the items-v2 Argon2id parameters and guessing limits.
+- An item lock of today becomes a set of one, converted the next time its
+  owner opens it with its password. A vault that holds sets cannot be
+  opened by an older coffer (as with items-v2 §38).
+
+### 8.2 Opting in to admin opening
+
+The owner of a lock set may switch on **admin-openable**. It is a special
+operation:
+
+- **What it needs:**
+  - the set's lock password;
+  - the owner's presence (Windows Hello or equivalent);
+  - a typed confirmation that names the set ("allow admins to open
+    payroll-keys").
+- **Where it is recorded:** in the set's history and in the team log.
+  Every admin of the owner's scope is notified.
+- **What happens:**
+  - coffer uploads an **escrow copy** of the set to the owner's scope
+    shard. The escrow copy is the set's items, encrypted under `L` as
+    above. This is the only case where personal items leave the laptop,
+    and the server cannot read it.
+  - `L` is split `m`-of-`N` (Shamir, as in §6.3) among that scope's admins
+    with security keys. `m` is the lock-opening approvers setting, default
+    2 and never below 2.
+  - Each share is encrypted to an admin's top-tier key.
+  - When the owner edits the set, coffer refreshes the escrow copy.
+- **Switching it off** is the same operation. coffer deletes the escrow
+  copy and re-keys the set under a fresh `L`, so the shares become useless.
+  An admin who opened the set before already knows what it held then.
+- **When the scope's admins change**, the owner's coffer re-splits `L` the
+  next time the owner opens the set. It asks the owner first.
+  - Until then, the server stops serving the escrow copy to removed
+    admins.
+  - A removed admin who kept their share could still combine it with `m`−1
+    current admins. That is collusion among admins, and §13 lists it.
+
+### 8.3 An admin opening an opted-in set
+
+- One admin, the **opener**, starts a signed, time-limited **open request**
+  that names the set and gives a reason.
+- `m`−1 other admins approve, each touching their security key and entering
+  its PIN. Each sends their share to the opener's top-tier key.
+- The opener's coffer combines the shares into `L`, fetches the escrow
+  copy, and shows the set to the opener only.
+- The owner is notified, and the event is in the set's history and the
+  team log.
+- The set is then marked **opened**. The owner's coffer re-keys it (a new
+  `L`, a new escrow copy, new shares) the next time the owner unlocks it,
+  so the opener's knowledge ends with what the set held then.
+
+Without the owner's opt-in there is no escrow copy and no shares, so admins
+have nothing to combine.
+
+### 8.4 Sharing a locked personal item
+
+When anyone shares a personal item or set that has an item lock:
+
+- the sender opens it with its lock password;
+- the item travels encrypted to the recipient's identity key, marked
+  **must-lock**;
+- the recipient's coffer will not store it, and will not show any of it,
+  until the recipient sets their own lock password or code. The same
+  Argon2id rules and minimum strength as item locks apply. The item is then
+  sealed into a new lock set of the recipient's;
+- the sender's lock password never travels;
+- the share, its acceptance and the new lock are all audited.
+
+Must-lock is enforced by the recipient's honest coffer. A recipient who has
+modified their coffer could open the item without setting a lock. That
+risk is accepted: the item was shared with that person on purpose, and §13
+says so.
+
+## 9. Team governance: who is a member, who is an admin
+
+### 9.1 The team log
+
+All governance changes are entries in an append-only **team log**. Each
+entry is signed by the admins its rule requires. Clients accept only
+entries whose signatures check out against the admin set in force at that
+point in the log. So the server stores and relays the log, but cannot
+write to it. "Admins of the scope" includes team admins.
+
+| Change | Signatures required |
+|---|---|
+| Create the team (first entry) | **2 founding team admins**, who first compare each other's identity fingerprints in person *(builder check Q2)* |
+| Add or remove a member | 2 admins of the member's scope, each having compared the newcomer's fingerprint themselves (§9.2) |
+| Add or remove a group member; create or delete a group | 2 admins of the group's scope |
+| Add or remove a scope admin | 2 team admins |
+| Add or remove a team admin | 2 team admins. A team can never have fewer than 2. |
+| Create, rename, split or delete a scope | 2 team admins |
+| Approval-policy changes (§6.5) | 2 team admins (with security keys when weakening) |
+| The node set and shard map (§10.6) | 2 team admins |
+| Witness keys and the witness quorum (§9.3) | 2 team admins |
+| Create an item | 1 admin of the scope (they know what they create) |
+| Raise an item's tier | 1 admin of the scope, through an edit |
+| Lower an item's tier | 2 admins of the scope; with security keys if it leaves `top` |
+| Move an item to another scope | 2 admins: one of each scope, or team admins |
+| Mark or unmark a decoy (§11.2) | 2 admins of the scope |
+| Emergency stop, and undoing it (§11.3) | 2 team admins with security keys |
+
+Item creation, tier changes and moves are recorded in the scope's shard
+chain (§11.1), not in the team log. Clients check the signatures the same
+way.
+
+### 9.2 Joining the team
+
+This mirrors the device transfer, which people already know:
+
+1. The newcomer runs `coffer team join <invite-code>`.
+   - The invite code is made by an admin. It carries:
+     - the front-node addresses;
+     - the team-id;
+     - the hash of the first log entry;
+     - a recent tree head with its witness co-signatures (§9.3);
+     - a one-time token.
+   - The newcomer's coffer pins all of these, and from them learns the
+     node set (§10.6). It never trusts a server or a team on first use
+     alone.
+2. The newcomer's coffer shows a short fingerprint of their new identity.
+3. **Each of the two admins compares it themselves**, in person or on a
+   video call where they can see each other, and then signs *(builder check
+   Q2: no signing on someone else's comparison)*.
+   - For onboarding at scale, an admin may sign a batch, but only of joins
+     they compared themselves.
+   - The team can appoint more admins for onboarding busy periods, then
+     remove them.
+4. The newcomer's coffer verifies the team log through proofs, without
+   downloading all of it (§9.3).
+
+### 9.3 The log as a verifiable tree, with witnesses
+
+So that verification does not grow with the team, the team log is a
+**Merkle tree** (the append-only structure of RFC 6962 / RFC 9162, built on
+SHA-256 from the standard library):
+
+- The server publishes a signed **tree head** (size, root hash) after each
+  batch of entries.
+- A client proves what it needs with **inclusion proofs** (this entry is in
+  the log) and **consistency proofs** (this log extends the one I saw
+  before). Each proof's size is logarithmic in the log's size.
+- A client keeps the **current state** it needs, each part with an
+  inclusion proof under a tree head it has checked:
+  - the admin set and directory entries for its scopes;
+  - the groups it is in;
+  - the members it shares with.
+- The signature rules of §9.1 are checked on every entry a client relies
+  on.
+
+**Witnesses** stop the server from showing different logs to different
+people (a fork) *(builder check Q10)*:
+
+- A witness is a `coffer-server witness` process. A team admin runs it on a
+  host the server operator does not control. Its key is in the team log.
+- It follows the whole log and checks every entry's signatures against
+  §9.1. It **co-signs** a tree head only if that head is consistent with
+  every head it has co-signed before.
+- Clients accept a tree head only with co-signatures from the **witness
+  quorum**: a team setting, default 1 once any witness exists, 2
+  recommended, on separate hosts.
+- A fork would need honest witnesses to co-sign two inconsistent heads,
+  which they never do. A witness that sees a rule broken raises an alarm
+  to every team admin.
+- The shard chains (§11.1) are co-signed the same way.
+
+### 9.4 Leaving, and losing a laptop
+
+- **Removing a member**:
+  - revokes all their grants and takes them out of every group;
+  - re-keys those groups (§10.6);
+  - flags for rotation every item version they obtained `W_v` for in the
+    last 90 days *(designer's call)*.
+
+  The server records each `W_v` release, so the list is exact *(builder
+  check Q8)*.
+- **Removing an admin**:
+  - re-shares every current version in their scopes, in the background
+    (§6.5);
+  - flags the item versions they obtained `W_v` for, as above.
+
+  Items for which they only held a share are not flagged. With `k` ≥ 2, the
+  re-share makes their old share useless. With `k` = 1, the residual risk is
+  that they still hold `a_v` and could collude with the server host. That
+  is listed in §13, and the scope's admins can rotate those items in bulk.
+- **A lost laptop** is a lost device, not a lost person.
+  - The person's identity sits in their vault, so it is restored from their
+    backup with the recovery key, as today.
+  - If the identity cannot be restored, the person joins again with a new
+    identity (two admins), and their grants are re-approved.
+
+## 10. The relay server
+
+### 10.1 What it is
+
+`coffer-server`: a separate Go binary from the same repository, with the
+same dependency rules. It runs on Linux (preferred: TPM-sealed keys) or
+Windows, as a front node, a shard, the log shard, or a witness.
+
+What it stores:
+
+- the team log;
+- the member directory, derived from the log;
+- encrypted team items, with each version's encrypted shares and `W_v`;
+- escrow copies of opted-in lock sets (§8.2);
+- requests, approvals, grants, shares and notices: **mailboxes**, all
+  signed and mostly end-to-end encrypted;
+- its own shard audit chains.
+
+What it can see, unencrypted (metadata):
+
+- who connects and when;
+- the opaque item, version and grant ids each request touches;
+- sizes;
+- each grant's not-before, not-after and use count;
+- tiers, scope ids and roles.
+
+What stays encrypted from it:
+
+- item names, field names and contents;
+- request and approval reasons;
+- share and escrow contents.
+
+*(Designer's call: the server needs tiers and times to enforce expiry and
+ceilings; it does not need names.)*
+
+### 10.2 Silence: the knock
+
+Before TLS, a client sends exactly **one fixed-size, 96-byte "knock"**:
+
+```
+version (1) ‖ reserved (7) ‖ unix-time-seconds (8) ‖ random nonce (32) ‖ tag (48)
+tag = HMAC-SHA-384(knock-key, first 48 bytes)
+```
+
+- **The knock key** is a team-wide symmetric key. Because every member
+  shares it, a knock does not reveal *which* member is connecting.
+- **Who makes and holds it** *(builder check Q6)*:
+  - The log shard generates it and gives it to the front nodes over their
+    mutual-TLS link.
+  - It puts it in each member's mailbox, encrypted to that member's
+    identity key. That costs one wrap per member, as a background job.
+    Nothing goes into the team log.
+- **When it rotates:**
+  - every 30 days;
+  - at an emergency stop;
+  - within an hour of any member removal. Removals in the same hour share
+    one rotation.
+
+  Old keys stay valid for 24 hours, so offline laptops can catch up.
+- **What a removed member can still do:** pass the knock until the next
+  rotation. Mutual TLS refuses them at once, because their key is no longer
+  in the directory.
+- **How the server checks a knock.** It reads exactly 96 bytes, with a
+  3-second deadline, and accepts the knock only if:
+  - the timestamp is within ±90 seconds of the server clock;
+  - the nonce has not been seen in the last 180 seconds (an in-memory
+    cache per front node, bounded per source address);
+  - the HMAC verifies in constant time against a current key.
+
+  Otherwise it closes the connection **without sending a single byte**.
+  The cost of rejecting a knock is one or two HMACs and one cache lookup.
+- **Binding the session to the knock.** After a valid knock, TLS starts.
+  Once the handshake completes, both sides send `HMAC(knock-key,
+  ExportKeyingMaterial("coffer knock bind", nonce, 32))`. That ties this
+  TLS session to this knock.
+- **Limits.** Per-source rate limits and a global cap on half-open
+  connections apply. Excess connections are closed silently too.
+- **If the knock key leaks**, the only loss is silence: the port answers
+  TLS to whoever has the key, until the next rotation. Mutual TLS and every
+  other check still apply.
+
+### 10.3 TLS
+
+- **Version and key exchange.** `crypto/tls` from the standard library,
+  TLS 1.3 only. `CurvePreferences` is set to `X25519MLKEM768` only, so the
+  key exchange is post-quantum hybrid.
+  - A peer that cannot do it is refused. All peers are coffer, so this
+    costs nothing.
+  - The certificate signatures are Ed25519, which is classical (§7.1).
+- **Authentication.** Both sides present Ed25519 self-issued certificates.
+  Verification is custom (`VerifyPeerCertificate` and
+  `VerifyConnection`):
+  - the server's key must be in the current **node set** (§10.6);
+  - the client's key must be a current member's key in the verified
+    directory.
+
+  No certificate authorities and no system roots are used.
+- **ALPN** `coffer/1`. There is no HTTP anywhere.
+- **Framing.** Length-prefixed binary messages, capped at 1 MiB for control
+  messages. Item blobs are capped at the vault's item limits. Every message
+  is a signed envelope from its author, so messages relayed through the
+  server stay attributable and checkable end to end.
+
+### 10.4 The port
+
+One TCP port, set in the deployment's configuration, defaulting to a
+randomly chosen high port at install time. Clients learn it from the
+invite code and the node set. Moving it is a node-set change.
+
+### 10.5 Server keys and storage
+
+- **Node TLS keys:** each node has its own Ed25519 key, sealed by the
+  host's TPM when available (the Linux TPM client already exists),
+  otherwise a file readable only by the service account.
+- **Storage key**, one per shard: 32 bytes that protect `W_v` and escrow
+  copies at rest, sealed the same way.
+- **Backups** of each shard are complete and encrypted.
+  - The shard's storage key is included only as 2-of-N shares among the
+    team admins, encrypted to their top-tier keys. So a restore that can
+    release `W_v` needs two team admins with their security keys.
+  - A backup without the shares restores the logs and the ciphertext, but
+    no `W_v`. The items' admins then re-issue them as new versions.
+- **Standby.** Each shard has a standby that receives a signed copy of
+  every write. A standby is read-only until 2 team admins promote it.
+
+### 10.6 Scaling out
+
+There is no single node that every operation must pass through, and no
+per-use step whose cost grows with the team's size *(designer's call)*:
+
+- **Shards by scope.** Each scope lives on one **shard**: a primary and a
+  standby.
+  - A shard holds that scope's items, versions, `W_v`, grants, mailboxes,
+    escrow copies and its audit chain.
+  - Adding capacity means adding shards and moving scopes onto them.
+  - Large scopes are split into sub-scopes. That keeps both load and
+    admin-change re-sharing (§6.5) bounded.
+- **The log shard** holds the team log and the knock key. It sees only
+  governance changes, so its write rate grows with joins and admin changes,
+  not with use.
+- **Each shard has its own storage key**, so compromising one shard's host
+  exposes only that shard's encrypted `W_v`. That is still useless without
+  shares.
+- **Front nodes** accept connections, handle the knock and TLS, and forward
+  each request to its shard over mutual TLS between nodes.
+  - They are stateless, so any number can run behind a plain TCP (layer-4)
+    load balancer, which never sees inside TLS.
+  - A knock replayed to another front node gets past its knock check, but
+    the session binding and mutual TLS still refuse it.
+- **The node set** lists every front node, shard and witness, with each
+  one's key and role. It is in the team log, signed by 2 team admins, and
+  it is what clients pin *(builder check Q7)*. **The shard map**, which
+  scope lives on which shard, is part of it. So no node or attacker can
+  redirect a client to a fake node.
+- **A compromised front node is in the threat model.** It sees metadata and
+  can drop or delay traffic. It cannot read secrets, because `W_v`, shares
+  and shares-to-groups are all encrypted end to end to their recipients.
+  It cannot forge anything, because every message is signed by its author.
+- **Clients cache** their own grants, the directory slices they need, and
+  co-signed tree heads. Sync fetches only what changed since the client's
+  last tree head and mailbox cursor.
+- **Groups** have one X-Wing key pair each, whose private half is wrapped
+  to every member.
+  - A grant to a group delivers each approver's share once, to the group
+    key. So a grant to 50 000 people costs the same as a grant to one.
+  - Removing a member makes a new group key, with one wrap per remaining
+    member, and re-wraps the shares of the group's current grants.
+  - That cost grows with the group's size and its grant count, not the
+    team's. It runs as a background job.
+- **Failover.** Promoting a standby takes 2 team admins. Automatic failover
+  would need a consensus protocol, which is a large amount of home-made
+  distributed code. It is left out on purpose and recorded as a ruling.
+  The cost: a shard is read-only until promoted. Cached grants keep working
+  meanwhile.
+
+### 10.7 Clients when the server is unreachable
+
+- Local items, SSH and git keep working.
+- `standard` and `sensitive` grants with cached parts keep working until
+  their not-after.
+- `top` items and one-use grants do not work while offline. That is the
+  price of server-enforced expiry.
+
+## 11. Detection and response
+
+### 11.1 Audit
+
+- Every client keeps its existing keyed local audit chain, with new event
+  types: request, approve, deny, grant used, revoke, share, accept, opt-in,
+  admin open, membership change, version created.
+- Each shard keeps an append-only Merkle **shard chain** of every
+  authenticated action on its scopes. Its tree heads are co-signed by the
+  witnesses, like the team log's (§9.3).
+- Every client entry about a team item is also sent to the shard, signed by
+  the member. So an auditor can see the same use from both sides.
+- Admins can export the team history of one item, one person or one scope
+  as a signed report for auditors.
+
+### 11.2 Alerts
+
+The server raises alerts to every admin of the scope. Each rule has a
+threshold that 2 team admins can tune:
+
+- a member requests many items in a short time;
+- a grant is used outside the member's usual hours;
+- most of a grant's uses happen just before its expiry;
+- the same item is requested repeatedly after denials;
+- many failed knocks or TLS refusals from one source;
+- a `top` item is used;
+- a scope's tier stops accepting grants for lack of admins (§6.5);
+- a witness raises an alarm.
+
+**Decoy items** (optional): two admins mark an item as a decoy. Any request
+or use of it raises an alert at once, and it is never shown in any normal
+list.
+
+### 11.3 Emergency stop
+
+Two team admins, each with their security key, can trigger it. Then:
+
+- every shard stops releasing `W_v` and escrow copies at once;
+- every grant is revoked, and the knock key rotates;
+- every client is told, at its next contact, to drop all cached parts and
+  lock its vault;
+- a rotation list of every item version released in the last 90 days is
+  produced.
+
+Undoing the stop takes 2 team admins with their security keys.
+
+## 12. Client side
+
+- The agent gains a **team module**, in a new package tree under
+  `internal/team/...`. It is the only code that opens network connections.
+  - The local agent socket, the vault file format, SSH and git paths do
+    not open connections.
+  - The team module reaches the vault only through the agent's existing
+    internal interfaces.
+- **CLI**:
+  - `coffer team join | status | list | request | approve | deny | revoke
+    | grants | share | accept | lock-optin | lock-optout | admin-open |
+    members | admins | scopes | groups | policy | log | report |
+    rotate-list | emergency-stop`;
+  - `coffer-server init | serve | witness | backup | restore | promote`.
+- **Agent API.** The same operations go on the control socket, for project
+  3's app. Approve, deny and every policy change raise their own presence
+  prompt, which the app cannot answer for the user.
+- **Presence and keys.** Every operation that opens a share, signs an
+  approval or log entry, or opens a share from another person raises a
+  presence prompt. Operations that touch `top` items, weaken policy, or
+  open an opted-in set also need the security key.
+
+## 13. What this design cannot prevent, and how it limits each risk
+
+| Risk | Why no design can stop it | How this design limits it |
+|---|---|---|
+| An approved person copies or photographs a secret during their grant | They were allowed to see it | Short grants, written reasons, use without display (copy, SSH, git, TOTP), rotation after `top` grants, alerts |
+| Malware on an approved person's laptop during use | Whatever can read the screen or memory sees the secret | Per-use presence prompts, items decrypted only on use, secrets wiped on lock (existing §41), screen-capture exclusion in project 3 |
+| A modified coffer keeps `D_v` past expiry | Anything once shown can be kept | It gets only the versions current during the grant: every edit is a new version with new keys, and no other item. `top` flags the real credential for rotation. |
+| **An admin plus the server host**, for tiers with `k` = 1 | With one approver, the server is the second party (§6.3) | `top` defaults to `k` = 2, and any tier can be raised (§6.5). The server operator must not be an admin. Witnesses co-sign every release in the shard chain, so releases cannot be hidden. |
+| `k` admins collude; or an admin approves an accomplice | Any `k`-person rule falls to `k` people | Every action is signed and attributed. `top` needs every colluder's security key. Alerts and audit reports. |
+| A removed admin keeps an old share and colludes with current admins (re-share pending, or `k` = 1) | They held it legitimately before | Background re-share; bulk rotation; alerts |
+| Someone is coerced into unlocking | Cryptography cannot tell consent from coercion | The emergency stop; per-use audit; short grants |
+| A recipient bypasses must-lock, or copies a team item, with a modified coffer | Must-lock and no-reshare run on the recipient's machine | Only what that person was given on purpose; shares and grants are audited |
+| Metadata seen by the server and front nodes | They must know who may access what, and when, to enforce the rules | Names, fields, contents and reasons stay encrypted; only ids, times, tiers and scopes are visible |
+| A flaw in our own code | All code can have bugs | Standard primitives and published protocols only. Every rule is checked by both server and client. An **independent cryptographic review and penetration test** is a release requirement (§16). |
+
+## 14. Testing
+
+- **Unit:** every cryptographic step, against known vectors where they
+  exist:
+  - `D_v` / `a_v` / `W_v` derivation and wrapping;
+  - Shamir split and combine over GF(2^8), and redistribution;
+  - approval, grant and log-entry signing;
+  - knock MAC, replay cache and export binding;
+  - Merkle inclusion and consistency proofs (RFC 9162 vectors).
+- **Property tests** for the access rule: for random teams, admins, scopes,
+  tiers, `k`, groups and grants, `D_v` is recoverable exactly when §6.3
+  says.
+  - A harness plays a malicious client that skips every app-level check.
+    It must still fail wherever §6.3 says "cryptographic".
+  - A second harness plays a malicious server plus one admin. It must
+    succeed only where §6.3 says "not held".
+- **Policy changes:** raising and lowering `k`, adding and removing admins,
+  and dropping below `k`+1 admins. Each re-shares correctly, old shares stop
+  combining, and stuck tiers are reported.
+- **Server silence:** connecting with nothing, garbage, an old knock, a
+  replayed knock, a knock with a skewed clock, or a knock under a retired
+  key. Each must get zero bytes back, and the server must close within its
+  deadline. A removed member must be refused at TLS at once, and at the
+  knock after the next rotation. Fuzz the knock reader and the frame
+  reader.
+- **TLS:** refuse TLS 1.2, refuse classical-only key exchange, refuse an
+  unknown client key, refuse a node key not in the node set.
+- **Witnesses:** a forked server is detected; a witness refuses an
+  inconsistent head; clients refuse heads below the quorum.
+- **End to end**, with real processes and loopback nodes: join, request,
+  approve (`k` = 1 and 2), use, expiry, revoke, edit and version, rotation,
+  share and must-lock, opt-in and admin open with re-key, emergency stop,
+  shard restore with and without shares, standby promotion, adding a shard
+  and moving a scope.
+- **Security keys:**
+  - On Windows, against a real key, with the user present and test-named
+    credentials only, which are deleted afterwards. As with Windows Hello,
+    the user is told each prompt in order beforehand.
+  - Linux CTAP2 against a real key, and a software authenticator in tests.
+  - Never a wrong-PIN test on a user's real key, as with the TPM.
+- **Race:** `go test -race` on Linux (WSL) for every package, as part of
+  the definition of done.
+- **Scale:** a synthetic team of 100 000 members, 2 000 scopes on 8 shards,
+  1 000 000 items and a 10 000-member group. Pass criteria:
+  - using an item, making a grant, sync and log verification stay within a
+    small constant of their 1 000-member times;
+  - adding a shard raises total throughput roughly in proportion;
+  - group, admin-set and knock-key changes complete as background jobs
+    whose cost matches §2 goal 12.
+
+  The results are recorded as the design's tested target.
+
+## 15. For auditors: guarantees this project changes
+
+| Earlier statement | Where | Change |
+|---|---|---|
+| "No network code" (R16); transfers by carried files only | local-vault design §3, §5 transfer channel; items-v2 header | **Changed.** Network code is allowed only in `internal/team/...` and `coffer-server`. It is TLS 1.3 over TCP, with no HTTP and no other protocol. The personal vault, the agent socket, SSH and git still open no connections. Device transfer is unchanged. |
+| Non-goals: central server, shared team secrets, admin-assisted recovery, a GUI | local-vault design §2 | Server and shared secrets are **now in scope** (this project). Admin-assisted opening exists only for owner-opted-in lock sets (§8). The GUI is project 3. |
+| "No escrow for item lock passwords" | known-limitations §35; items-v2 goal 3 | **Narrowed.** No escrow unless the owner opts in for that set (§8.2). Unchanged for sets that do not opt in. |
+| Item lock key derived directly from the password (`itemKEK`) | items-v2 §5–6 | **Changed** to lock sets: a random `L` wrapped under the password-derived key (§8.1). Existing locks are converted when next opened. |
+| Personal items never leave the laptop except in backups and transfers | local-vault design | **Narrowed.** An opted-in lock set's escrow copy, encrypted under `L`, is stored on the owner's scope shard (§8.2). |
+| Locked items unusable by SSH or git; a desktop-app unlock left to project 2 | known-limitations §36 | Unchanged by this project. Project 3 may add a one-use unlock prompt. |
+| Allowed dependencies | local-vault design §3 | Unchanged: the standard library (`crypto/tls` is part of it) plus vendored `x/crypto`, `x/sys`, `x/term`. FIDO2 goes through OS APIs on Windows and macOS, and a hand-written CTAP2 client on Linux. |
+| Signature algorithms | — | Ed25519 for identities, approvals, logs and TLS certificates: classical. Encryption and key exchange are post-quantum hybrid. Recorded in the compliance notes, with the migration path in §7.1. |
+
+The known-limitations document gains new sections for the residual risks in
+§13, written alongside the code. Each rule's enforcement class
+(cryptographic, server-enforced, or not held) is copied from §6.3 into the
+auditor pack.
+
+## 16. Delivery order and release requirements
+
+1. **Spike** (throwaway, before the plan is final):
+   - Windows `webauthn.dll` MakeCredential and GetAssertion with PRF, from
+     a Go program with no cgo, using a real security key;
+   - Linux CTAP2 over hidraw, with PRF/hmac-secret;
+   - macOS AuthenticationServices security-key PRF;
+   - `crypto/tls` with `X25519MLKEM768` only, plus self-issued Ed25519
+     certificates and exported keying material.
+
+   The results decide whether any platform needs a different route. Each
+   one is recorded as a ruling.
+2. Team log, Merkle proofs, witnesses, identities, joining.
+3. The server: knock, TLS, mailboxes, storage, backup; then front nodes,
+   shards, the node set and the shard map.
+4. Team items: versions, `D_v` / `a_v` / `W_v`, approvals and grants with
+   `k` = 1, expiry, revocation, rotation lists.
+5. Shamir with `k` ≥ 2, redistribution, policy settings.
+6. Security keys and the `top` tier.
+7. Groups.
+8. Lock sets, sharing and must-lock, opt-in and admin opening.
+9. Detection: alerts, decoys, shard chains, emergency stop.
+10. Scale test, docs, auditor pack.
+
+**Release requirement:** an independent cryptographic design review and a
+penetration test of the server and client, by a party outside the team,
+before any real credential is stored in a team collection. Findings are
+fixed or documented as rulings.
+
+## 17. Left to the builder
+
+- Wire formats: message types, field encodings, version numbers.
+- Storage layout on the server: files or an embedded store written with
+  the standard library. No database dependency.
+- Default alert thresholds.
+- CLI wording and output layout, within the existing CLI's style.
+- Shard placement and scope-moving mechanics, within §10.6's rules.
+- Sync scheduling details, within the 15-minute contact rule.
+- How redistribution jobs are scheduled among admins' agents, provided no
+  agent ever reconstructs `a_v`.
+
+## 18. Builder-check resolutions (2026-12-13)
+
+| # | Question | Resolution |
+|---|---|---|
+| 1 | Two-person rule: cryptographic or server? | §6.3 states the class of every rule. `k` is a flexible setting (§6.5): `top` defaults to 2 (cryptographic against an admin plus the server); other tiers default to 1 (the owner's rule), and a team may raise them. |
+| 2 | One person acting as two admins | Two founders with mutual fingerprint checks; both join signers check the newcomer themselves; groups need 2 admins; approvers may not be in the grantee group. |
+| 3 | `s` fixed per item, so "never cached" did not hold | Every edit or rotation is a new version with new keys; the claim is restated in §6.4 and §13. |
+| 4 | Who creates keys for new versions | The creator or editor generates `D` and `a`; the server only stores `W`; uploads need a valid `use+edit` grant or §9.1 rights. |
+| 5 | Opt-in did not fit the items-v2 lock format | The lock-set format (§8.1); escrow copy on the shard; the opener combines the shares and the set is re-keyed afterwards; re-split after admin changes. |
+| 6 | Knock key versus removed members | Rotation within an hour of removals, every 30 days, and at emergency stop; delivered by mailbox, not the log; the silence test was reworded. |
+| 7 | TLS identity with front nodes | A node set in the team log; a front node's compromise is in the threat model. |
+| 8 | Rotating everything when an admin leaves | Only versions they obtained `W` for; re-share for the rest. |
+| 9 | Re-sharing team items | Not allowed. |
+| 10 | Comparing tree heads independently of the server | Witnesses with a co-signature quorum. |
+| 11 | Group re-key cost against the scale claim | The claim is restated; the cost is bounded by group size and runs in the background. |
+| 12 | Item creation, tier changes, decoys and moves | Added to the §9.1 table. |
+| 13 | Item locks on team items | Not allowed; tiers replace them. |
