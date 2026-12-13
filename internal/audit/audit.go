@@ -229,33 +229,38 @@ func capField(s string) string {
 // the dropped byte count and the fragment's SHA-256; complete lines are never
 // dropped. Any other malformed content yields an ErrTampered error and the
 // file is left untouched (see Quarantine).
+//
+// The file is streamed, never read whole, and opened only if it is a
+// regular file (openSide, openAppend).
 func Open(path string, vaultID []byte) (*Log, error) {
 	l := &Log{path: path, vaultID: bytes.Clone(vaultID)}
-	var frag []byte
-	b, err := os.ReadFile(path)
+	var fragLen int64
+	var fragSum []byte
+	r, err := openSide(path)
 	switch {
 	case err == nil:
-		cut := bytes.LastIndexByte(b, '\n') + 1
-		frag = b[cut:]
-		if err := l.scan(bytes.NewReader(b[:cut])); err != nil {
+		var cut int64
+		cut, fragLen, fragSum, err = l.scanFile(r)
+		r.Close()
+		if err != nil {
 			return nil, err
 		}
-		if len(frag) > 0 {
-			if err := os.Truncate(path, int64(cut)); err != nil {
+		if fragLen > 0 {
+			if err := os.Truncate(path, cut); err != nil {
 				return nil, err
 			}
 		}
 	case !errors.Is(err, os.ErrNotExist):
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	f, err := openAppend(path)
 	if err != nil {
 		return nil, err
 	}
 	l.f = f
-	if len(frag) > 0 {
-		sum := sha256.Sum256(frag)
-		if _, _, err := l.write(nil, Event{Kind: KindLogRecovered, ItemID: hex.EncodeToString(sum[:]), Method: "dropped-bytes=" + strconv.Itoa(len(frag))}); err != nil {
+	if fragLen > 0 {
+		if _, _, err := l.write(nil, Event{Kind: KindLogRecovered, ItemID: hex.EncodeToString(fragSum),
+			Method: "dropped-bytes=" + strconv.FormatInt(fragLen, 10)}); err != nil {
 			f.Close()
 			return nil, err
 		}
@@ -263,16 +268,67 @@ func Open(path string, vaultID []byte) (*Log, error) {
 	return l, nil
 }
 
+// scanFile scans the complete lines of the log in f (streamed) and
+// measures and hashes the fragment after the last "\n" (a torn write).
+// cut is the length of the complete lines.
+func (l *Log) scanFile(f *os.File) (cut, fragLen int64, fragSum []byte, err error) {
+	fi, err := f.Stat()
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	size := fi.Size()
+	if cut, err = lineEnd(f, size); err != nil {
+		return 0, 0, nil, err
+	}
+	if err := l.scan(io.NewSectionReader(f, 0, cut)); err != nil {
+		return 0, 0, nil, err
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.NewSectionReader(f, cut, size-cut))
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	return cut, n, h.Sum(nil), nil
+}
+
+// lineEnd returns the offset just after the last "\n" in the first size
+// bytes of r (0 if there is none), reading backwards in chunks.
+func lineEnd(r io.ReaderAt, size int64) (int64, error) {
+	const chunk = 32 << 10
+	buf := make([]byte, chunk)
+	for end := size; end > 0; {
+		start := max(end-chunk, 0)
+		b := buf[:end-start]
+		if n, err := r.ReadAt(b, start); n < len(b) {
+			if err == nil || err == io.EOF {
+				err = io.ErrUnexpectedEOF // shrank while being read
+			}
+			return 0, err
+		}
+		if i := bytes.LastIndexByte(b, '\n'); i >= 0 {
+			return start + int64(i) + 1, nil
+		}
+		end = start
+	}
+	return 0, nil
+}
+
 // Quarantine moves a log that failed to open aside as
 // <path>.tampered-<UTC timestamp> and starts a fresh log at path whose first
 // (unkeyed) entry is log-quarantined, recording the old file's name and
 // SHA-256. The caller then Opens the new log.
 func Quarantine(path string) (string, error) {
-	old, err := os.ReadFile(path)
+	f, err := openSide(path)
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(old)
+	h := sha256.New()
+	_, err = io.Copy(h, f) // streamed
+	f.Close()
+	if err != nil {
+		return "", err
+	}
+	sum := h.Sum(nil)
 	np := path + ".tampered-" + time.Now().UTC().Format("20060102T150405.000000000Z")
 	if _, err := os.Lstat(np); err == nil {
 		return "", errors.New("audit: quarantine target exists")
@@ -642,7 +698,7 @@ type verifyOpts struct {
 
 // verifyPath verifies the log file at path; a missing file is an empty log.
 func verifyPath(path string, vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte, o verifyOpts) (fileResult, error) {
-	f, err := os.Open(path)
+	f, err := openSide(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if headSeq == 0 {

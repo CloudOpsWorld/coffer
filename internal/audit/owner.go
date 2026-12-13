@@ -17,7 +17,7 @@ import (
 // is how a vault recognises its own log (tampered or not) as opposed to
 // another vault's. A missing file holds no such entry.
 func KeyedBy(path string, keys [][]byte) (bool, error) {
-	f, err := os.Open(path)
+	f, err := openSide(path)
 	if os.IsNotExist(err) {
 		return false, nil
 	}

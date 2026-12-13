@@ -210,6 +210,19 @@ func bookkeeping(kind string) bool {
 	return kind == KindLogQuarantined || kind == KindLogRebased || kind == KindLogRecovered
 }
 
+// clipped is e with every string field cut to the writer's cap
+// (capField). Readers accept lines of up to 1 MiB, so an entry the agent
+// did not write can carry far larger fields; what history keeps is
+// clipped (final review FR-2). Verification has already run on the raw
+// line, so the verdict is unchanged.
+func clipped(e *Event) Event {
+	c := *e
+	for _, p := range []*string{&c.Kind, &c.Item, &c.ItemID, &c.Requester, &c.Decision, &c.Method, &c.Key, &c.Field, &c.Action} {
+		*p = capField(*p)
+	}
+	return c
+}
+
 // scanLog verifies the log read from r and returns what history needs of
 // it. Nothing is returned unless the whole log verifies.
 func scanLog(r io.Reader, vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte, itemID string, since time.Time, o verifyOpts) (logView, error) {
@@ -217,17 +230,17 @@ func scanLog(r io.Reader, vaultID []byte, keys [][]byte, headSeq uint64, headMAC
 	o.visit = func(e *Event) {
 		switch e.Seq {
 		case 1:
-			c := *e
+			c := clipped(e)
 			v.first = &c
 		case 2:
-			c := *e
+			c := clipped(e)
 			v.second = &c
 		}
 		if e.ItemID == itemID && !bookkeeping(e.Kind) && !e.Time.Before(since) {
 			if e.Keyed {
-				v.verified.push(*e)
+				v.verified.push(clipped(e))
 			} else {
-				v.unsealed.push(*e)
+				v.unsealed.push(clipped(e))
 			}
 		}
 		if !e.Keyed {
@@ -341,32 +354,32 @@ func (v *logView) records(source string) []Record {
 // are streamed, never held in memory whole. A variable for tests.
 var maxSideLogBytes int64 = 256 << 20
 
-var errNotRegular = errors.New("not a regular file")
+// maxSideLogsTotal bounds the bytes one ItemHistory call reads from all
+// side logs together (an anchored one is read twice), so many copies or
+// hard links of a large file cannot multiply the per-file bound (ledger
+// N-1). Side logs it leaves unread are named by a marker. A variable for
+// tests.
+var maxSideLogsTotal int64 = 1 << 30
 
-// openSide opens the side log at p for reading only if it is a regular
-// file: not a symlink, FIFO, device or other special file, checked before
-// and after the open (the same file), so a swap in between is refused.
-func openSide(p string) (*os.File, error) {
-	li, err := os.Lstat(p)
-	if err != nil {
-		return nil, err
+// readBudget is what is left of maxSideLogsTotal in one ItemHistory call.
+type readBudget struct{ left int64 }
+
+// take reports whether n more bytes may be read, and counts them if so.
+func (b *readBudget) take(n int64) bool {
+	if n > b.left {
+		return false
 	}
-	if !li.Mode().IsRegular() {
-		return nil, errNotRegular
-	}
-	f, err := openNoFollow(p)
-	if err != nil {
-		return nil, err
-	}
+	b.left -= n
+	return true
+}
+
+// sideSize returns the size of the open side log f, or an error.
+func sideSize(f *os.File) (int64, error) {
 	fi, err := f.Stat()
-	if err == nil && (!fi.Mode().IsRegular() || !os.SameFile(li, fi)) {
-		err = errNotRegular
-	}
 	if err != nil {
-		f.Close()
-		return nil, err
+		return 0, err
 	}
-	return f, nil
+	return fi.Size(), nil
 }
 
 // boundedHash streams r (at most maxSideLogBytes+1 bytes) to fn through a
@@ -418,18 +431,26 @@ const (
 	sideSkip       sideOutcome = iota // another vault's log: nothing
 	sideUnanchored                    // counted into one marker
 	sideRecords                       // the group's records
+	sideUnread                        // left unread: the read budget is spent
 )
 
 // unanchoredSide classifies the side log at p that no anchor names: it
 // is never shown, so it is only streamed (bounded). Another vault's log,
 // read to its end, is skipped; anything else (this vault's, too large,
 // unreadable, not a regular file) is counted as unanchored.
-func unanchoredSide(p string, keys [][]byte) sideOutcome {
+func unanchoredSide(p string, keys [][]byte, b *readBudget) sideOutcome {
 	f, err := openSide(p)
 	if err != nil {
 		return sideUnanchored
 	}
 	defer f.Close()
+	size, err := sideSize(f)
+	switch {
+	case err != nil, size > maxSideLogBytes:
+		return sideUnanchored
+	case !b.take(size):
+		return sideUnread
+	}
 	lr := &io.LimitedReader{R: f, N: maxSideLogBytes + 1}
 	if ours, err := keyedBy(lr, keys); ours || err != nil || lr.N == 0 {
 		return sideUnanchored
@@ -444,13 +465,22 @@ func unanchoredSide(p string, keys [][]byte) sideOutcome {
 // file a log was rebased from, which is this vault's. The file is opened
 // once and read in two bounded passes; the second (verify and collect)
 // pass is hashed again, so what is shown is exactly what is anchored.
-func anchoredSide(p string, a anchor, vaultID []byte, keys [][]byte, itemID string, since time.Time) (sideGroup, sideOutcome) {
+func anchoredSide(p string, a anchor, vaultID []byte, keys [][]byte, itemID string, since time.Time, b *readBudget) (sideGroup, sideOutcome) {
 	name := filepath.Base(p)
 	f, err := openSide(p)
 	if err != nil {
 		return notVerifying(name, err), sideRecords
 	}
 	defer f.Close()
+	size, err := sideSize(f)
+	switch {
+	case err != nil:
+		return notVerifying(name, err), sideRecords
+	case size > maxSideLogBytes:
+		return tooLarge(name), sideRecords
+	case !b.take(2 * size): // two passes
+		return sideGroup{}, sideUnread
+	}
 	var ours bool
 	var kerr error
 	sum, big, err := boundedHash(f, func(r io.Reader) { ours, kerr = keyedBy(r, keys) })
@@ -512,7 +542,7 @@ func ItemHistory(path string, vaultID []byte, keys [][]byte, headSeq uint64, hea
 		return History{}, errors.New("audit: history needs an item id")
 	}
 	var cur logView
-	f, err := os.Open(path)
+	f, err := openSide(path)
 	switch {
 	case err == nil:
 		cur, err = scanLog(f, vaultID, keys, headSeq, headMAC, itemID, since, verifyOpts{})
@@ -530,20 +560,27 @@ func ItemHistory(path string, vaultID []byte, keys [][]byte, headSeq uint64, hea
 		return History{}, err
 	}
 	var groups []sideGroup
-	var unanchored []string
+	var unanchored, unread []string
 	present := map[string]bool{}
 	dropped := cur.dropped()
+	budget := &readBudget{left: maxSideLogsTotal}
 	for _, p := range sides {
 		name := filepath.Base(p)
 		present[name] = true
 		i := slices.IndexFunc(cur.anchors, func(a anchor) bool { return a.name == name })
+		var out sideOutcome
+		var g sideGroup
 		if i < 0 {
-			if unanchoredSide(p, keys) == sideUnanchored {
-				unanchored = append(unanchored, name)
-			}
-			continue
+			out = unanchoredSide(p, keys, budget)
+		} else {
+			g, out = anchoredSide(p, cur.anchors[i], vaultID, keys, itemID, since, budget)
 		}
-		if g, out := anchoredSide(p, cur.anchors[i], vaultID, keys, itemID, since); out == sideRecords {
+		switch out {
+		case sideUnanchored:
+			unanchored = append(unanchored, name)
+		case sideUnread:
+			unread = append(unread, name)
+		case sideRecords:
 			groups = append(groups, g)
 			dropped = dropped || g.dropped
 		}
@@ -551,6 +588,15 @@ func ItemHistory(path string, vaultID []byte, keys [][]byte, headSeq uint64, hea
 	slices.SortStableFunc(groups, func(a, b sideGroup) int { return a.at.Compare(b.at) })
 	src := filepath.Base(path)
 	var recs []Record
+	switch len(unread) {
+	case 0:
+	case 1:
+		recs = append(recs, Record{Source: unread[0], Gap: fmt.Sprintf("%s: not read: this request's side-log read "+
+			"budget of %d bytes is spent; its entries are not shown", unread[0], maxSideLogsTotal)})
+	default:
+		recs = append(recs, Record{Source: src, Gap: fmt.Sprintf("%d side logs were not read: this request's side-log "+
+			"read budget of %d bytes is spent (the first: %s)", len(unread), maxSideLogsTotal, unread[0])})
+	}
 	switch len(unanchored) {
 	case 0:
 	case 1:

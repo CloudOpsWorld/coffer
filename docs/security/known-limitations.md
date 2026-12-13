@@ -1526,7 +1526,21 @@ survives renames and works for a deleted item's ID). Its reach is limited:
   of the output, so they cannot push verified events out. The marker counts
   all of them, also those beyond the share.
 - **Side-log reads are capped.** At most 256 MiB of one side log is read; a
-  larger one is reported as a gap.
+  larger one is reported as a gap. One history request reads at most 1 GiB
+  from all side logs together (an anchored side log is read twice and
+  counts twice), so copies or hard links of a large file cannot multiply
+  the per-file cap; side logs left unread then are named by a gap marker.
+- **Oversized entries are clipped.** Readers accept lines of up to 1 MiB,
+  but the agent writes text fields of at most 4 KiB. History keeps at most
+  that much of each text field of an event (marked `…[truncated]`), so
+  forged oversized lines cannot inflate the agent's memory or the answer.
+- **Only regular files are read.** The log and side logs are opened only if
+  they are regular files, never through a symlink, and never waiting on a
+  FIFO. A FIFO, device or directory at the log path makes history,
+  `audit show`, `audit verify` and unlock fail with an error instead of
+  hanging the agent (which holds its lock while it reads the log). The
+  agent still reads the log with its lock held: a very large log slows
+  every other request while it is read.
 - **Truncation of the newest entries.** Keyed entries after the vault's
   persisted head can be cut off while the agent is stopped, and verification
   does not notice (a neighbour of §14, which covers the rollback of the vault

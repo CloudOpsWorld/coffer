@@ -495,9 +495,10 @@ func fitHistory(h *audit.History, max int) ([]byte, error) {
 // tailLines returns the last n complete lines of the file at path (without
 // their newlines), reading backwards in chunks and at most maxBytes. A
 // missing file has no lines. If the limit cuts a line, that partial line is
-// dropped.
+// dropped. Only a regular file is read (audit.OpenRegular): a FIFO or
+// other special file at the path is an error, never waited on.
 func tailLines(path string, n, maxBytes int) ([][]byte, error) {
-	f, err := os.Open(path)
+	f, err := audit.OpenRegular(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}

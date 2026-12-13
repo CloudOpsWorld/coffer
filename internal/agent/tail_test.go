@@ -38,3 +38,16 @@ func TestTailLines(t *testing.T) {
 		}
 	}
 }
+
+// FR-2: audit-show reads the log through the regular-file opener: a
+// directory (or, on unix, a FIFO: tail_unix_test.go) at the log path is
+// an error, never read or waited on.
+func TestTailLinesRefusesNonRegular(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "audit.log")
+	if err := os.Mkdir(p, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := tailLines(p, 5, 1<<20); err == nil {
+		t.Fatalf("directory at the log path: %q, no error", got)
+	}
+}
