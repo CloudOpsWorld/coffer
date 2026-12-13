@@ -444,7 +444,7 @@ func (s *Server) opList(v *vault.Vault, _ *policy.Requester, q *Request) Respons
 	items := v.Items()
 	out := make([]ItemMeta, 0, len(items))
 	for _, it := range items {
-		if typ != "" && string(it.Type) != typ || tag != "" && !slices.Contains(it.Tags, tag) ||
+		if vault.IsInternalType(it.Type) || typ != "" && string(it.Type) != typ || tag != "" && !slices.Contains(it.Tags, tag) ||
 			text != "" && !matchesText(it, text) {
 			continue
 		}

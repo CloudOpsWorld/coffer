@@ -29,6 +29,10 @@ const (
 	TypeSoftwareLicence ItemType = "software-licence"
 	TypeFile            ItemType = "file"
 	TypeCustom          ItemType = "custom"
+
+	// TypeTeamIdentity is internal: a member's team identity keys. It is not
+	// in Catalogue, LegacyType (so no CLI/agent add) or any list.
+	TypeTeamIdentity ItemType = "team-identity"
 )
 
 // valid reports whether t is a catalogue type.

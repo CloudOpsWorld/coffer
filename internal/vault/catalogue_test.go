@@ -112,3 +112,35 @@ func TestLevelAndKindValid(t *testing.T) {
 		t.Error("FieldKind.Valid wrong")
 	}
 }
+
+func TestTeamIdentityHidden(t *testing.T) {
+	for _, ti := range Catalogue() {
+		if ti.Type == TypeTeamIdentity {
+			t.Fatal("Catalogue lists the internal team-identity type")
+		}
+	}
+	if !IsInternalType(TypeTeamIdentity) || IsInternalType(TypeLogin) {
+		t.Fatal("IsInternalType wrong")
+	}
+	// The vault itself must still accept items of the type.
+	ti, ok := TypeOf(TypeTeamIdentity)
+	if !ok {
+		t.Fatal("TypeOf must know the internal type so stored items validate")
+	}
+	want := map[string]Level{"team-id": LevelSecret, "sign-key": LevelSecret, "enc-seed": LevelSecret, "server": LevelPlain, "team-name": LevelPlain}
+	if len(ti.Fields) != len(want) {
+		t.Fatalf("fields: %+v", ti.Fields)
+	}
+	for _, f := range ti.Fields {
+		if l, ok := want[f.Name]; !ok || l != f.Level {
+			t.Errorf("field %+v unexpected", f)
+		}
+	}
+	// SSH refuses it, and the CLI type list (LegacyType) does not resolve it.
+	if ok, _ := SSHUsable(Item{Type: TypeTeamIdentity}); ok {
+		t.Fatal("SSHUsable accepted a team-identity item")
+	}
+	if _, ok := LegacyType(string(TypeTeamIdentity)); ok {
+		t.Fatal("LegacyType resolves the internal type, so put/add would accept it")
+	}
+}

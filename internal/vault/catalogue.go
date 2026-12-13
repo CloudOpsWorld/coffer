@@ -71,6 +71,25 @@ var catalogue = []TypeInfo{
 	{TypeCustom, "", nil},
 }
 
+// internalCatalogue holds types that exist only for coffer's own use. They
+// are valid in a vault (TypeOf knows them, so stored items load and
+// validate) but are not in Catalogue, are not resolved by LegacyType, and
+// are never SSH-usable.
+var internalCatalogue = []TypeInfo{
+	{TypeTeamIdentity, "", []FieldTemplate{ft("team-id", KindText, ls), ft("sign-key", KindText, ls), ft("enc-seed", KindText, ls), ft("server", KindText, lp), ft("team-name", KindText, lp)}},
+}
+
+// IsInternalType reports whether t is an internal type: hidden from
+// `types` and `list` and not creatable by name through the CLI.
+func IsInternalType(t ItemType) bool {
+	for _, ti := range internalCatalogue {
+		if ti.Type == t {
+			return true
+		}
+	}
+	return false
+}
+
 func (ti TypeInfo) clone() TypeInfo {
 	if ti.Fields != nil {
 		ti.Fields = append([]FieldTemplate(nil), ti.Fields...)
@@ -94,6 +113,11 @@ func TypeOf(t ItemType) (TypeInfo, bool) {
 			return ti.clone(), true
 		}
 	}
+	for _, ti := range internalCatalogue {
+		if ti.Type == t {
+			return ti.clone(), true
+		}
+	}
 	return TypeInfo{}, false
 }
 
@@ -108,8 +132,10 @@ func LegacyType(s string) (ItemType, bool) {
 	case "token":
 		return TypeAPIToken, true
 	}
-	if ti, ok := TypeOf(ItemType(s)); ok {
-		return ti.Type, true
+	for _, ti := range catalogue { // public types only: never the internal ones
+		if ti.Type == ItemType(s) {
+			return ti.Type, true
+		}
 	}
 	return "", false
 }
