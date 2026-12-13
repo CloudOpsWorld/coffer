@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"coffer/internal/agent"
 	"coffer/internal/audit"
@@ -241,7 +242,13 @@ func TestGetLockedFieldAsksPassword(t *testing.T) {
 }
 
 func TestWrongLockPasswordExitCode(t *testing.T) {
-	h := newHarnessOpt(t, cheapLocks)
+	// A frozen item-lock clock: the 1 s backoff after the wrong password
+	// cannot run out between the two calls (review I2).
+	frozen := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	h := newHarnessOpt(t, func(s *agent.Server) {
+		cheapLocks(s)
+		s.SetLockClock(func() time.Time { return frozen })
+	})
 	h.initUnlocked()
 	addLockedCard(h)
 	h.secrets = []string{"not-the-password"}
@@ -252,7 +259,7 @@ func TestWrongLockPasswordExitCode(t *testing.T) {
 	// Ruling P8: the backoff keeps exit 6, and the message names the wait.
 	h.secrets = []string{lockPassA}
 	if code := h.run("get", "visa", "--field", "pin"); code != ExitLockedOut ||
-		!regexp.MustCompile(`wait \d+s`).MatchString(h.errb.String()) {
+		!strings.Contains(h.errb.String(), "wait 1s") {
 		t.Fatalf("in backoff: exit %d, stderr %q", code, h.errb.String())
 	}
 }
@@ -481,5 +488,67 @@ func TestUsageListsItemCommands(t *testing.T) {
 		if !strings.Contains(h.out.String(), want) {
 			t.Fatalf("help lacks %q", want)
 		}
+	}
+}
+
+// Review I1: a --field value is judged against the field's FINAL level: a
+// --level (or --custom) that raises it makes it a value from the command
+// line for a secret or locked field, refused before anything is asked or
+// stored.
+func TestEditFieldThenRaiseLevelRefused(t *testing.T) {
+	h := newHarnessOpt(t, cheapLocks)
+	h.initUnlocked()
+	h.stdin = "pw-1\n"
+	h.mustRun("add", "web", "--type", "login", "--stdin", "--field", "username=bob")
+	for _, args := range [][]string{
+		{"edit", "web", "--field", "username=hunter2", "--level", "username=secret"},
+		{"edit", "web", "--field", "username=hunter2", "--level", "username=locked"},
+		{"edit", "web", "--field", "extra=hunter2", "--level", "extra=secret"},
+		{"edit", "web", "--custom", "c1:text:plain", "--field", "c1=hunter2", "--level", "c1=secret"},
+		{"edit", "web", "--custom", "c2:text:plain", "--field", "c2=hunter2", "--level", "c2=locked"},
+	} {
+		h.prompts = nil
+		h.secrets = []string{lockPassA, lockPassA}
+		h.lines = []string{iUnderstand}
+		if code := h.run(args...); code == 0 || !strings.Contains(h.errb.String(), "use the prompt, --stdin or --set") {
+			t.Fatalf("%v: exit %d, stderr %q", args, code, h.errb.String())
+		}
+		if len(h.prompts) != 0 {
+			t.Fatalf("%v asked %q before refusing", args, h.prompts)
+		}
+		m := h.show("web")
+		if m.Locked || m.Plain("username") != "bob" || mustField(t, m, "username").Level != "plain" {
+			t.Fatalf("%v changed the item: %+v", args, m)
+		}
+		for _, n := range []string{"extra", "c1", "c2"} {
+			if _, ok := m.Field(n); ok {
+				t.Fatalf("%v stored field %s", args, n)
+			}
+		}
+	}
+	// Lowering to plain with a value is fine.
+	h.mustRun("edit", "web", "--field", "note=x", "--level", "username=plain")
+}
+
+// --file refuses anything but a regular file (a FIFO would hang the read)
+// before opening it; item-lock --fields refuses empty names.
+func TestFileAndFieldsArgsChecked(t *testing.T) {
+	h := newHarnessOpt(t, cheapLocks)
+	h.initUnlocked()
+	h.stdin = "pw-1\n"
+	h.mustRun("add", "web", "--type", "login", "--stdin")
+	if code := h.run("edit", "web", "--file", "blob="+t.TempDir()); code == 0 ||
+		!strings.Contains(h.errb.String(), "not a regular file") {
+		t.Fatalf("--file of a directory: exit %d, stderr %q", code, h.errb.String())
+	}
+	h.secrets = []string{lockPassA, lockPassA}
+	h.lines = []string{iUnderstand}
+	if code := h.run("item-lock", "web", "--fields", "password,,"); code != ExitUsage ||
+		!strings.Contains(h.errb.String(), "empty field name") || len(h.secrets) != 2 {
+		t.Fatalf("--fields with an empty name: exit %d, stderr %q", code, h.errb.String())
+	}
+	h.mustRun("item-lock", "web", "--fields", " password ")
+	if f := mustField(t, h.show("web"), "password"); f.Level != "locked" {
+		t.Fatalf("--fields with spaces: %+v", f)
 	}
 }

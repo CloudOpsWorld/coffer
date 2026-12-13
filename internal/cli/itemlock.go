@@ -126,7 +126,12 @@ func cmdItemLock(e *Env, args []string) error {
 	}
 	var fields []string
 	if *fieldList != "" {
-		fields = strings.Split(*fieldList, ",")
+		for _, n := range strings.Split(*fieldList, ",") {
+			if n = strings.TrimSpace(n); n == "" {
+				return usagef("--fields has an empty field name: %q", *fieldList)
+			}
+			fields = append(fields, n)
+		}
 	} else {
 		for _, f := range m.Fields {
 			if f.Level == string(vault.LevelSecret) {

@@ -62,6 +62,11 @@ func lockBackoff(n int) time.Duration {
 	return min(time.Second<<(n-1), maxLockBackoff)
 }
 
+// SetLockClock makes the item-lock backoff read now instead of the wall
+// clock (tests, so a backoff neither expires nor needs a sleep). Call it
+// before Serve.
+func (s *Server) SetLockClock(now func() time.Time) { s.lockNow = now }
+
 func (s *Server) lockClock() time.Time {
 	if s.lockNow != nil {
 		return s.lockNow()

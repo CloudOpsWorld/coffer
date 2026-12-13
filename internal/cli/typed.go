@@ -122,6 +122,12 @@ func parseFiles(list []string) ([]fileArg, error) {
 // into a buffer of its exact size (no growth leaves unwiped copies). The
 // caller wipes it.
 func readFileValue(path string) ([]byte, error) {
+	// Refused before opening: opening a FIFO blocks until a writer comes.
+	if st, err := os.Stat(path); err != nil {
+		return nil, err
+	} else if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s: not a regular file", path)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err

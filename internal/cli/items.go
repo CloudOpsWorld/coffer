@@ -490,6 +490,23 @@ func cmdEdit(e *Env, args []string) error {
 			changed = true
 		}
 	}
+	// Values from the command line go only into fields that are plain in
+	// the FINAL list (after --custom, --rename-field and --level): a
+	// --level raising a --field target would store an argv value as
+	// secret or locked (spec §12).
+	for _, vals := range []map[string]string{fields, customVals} {
+		for _, k := range sortedKeys(vals) {
+			if vals[k] == "" {
+				continue // a deletion carries no value
+			}
+			switch i := findSpec(specs, k); {
+			case i < 0:
+				return fmt.Errorf("--field %s: the item has no field %q after this edit", clean(k), clean(k))
+			case specs[i].Level != string(vault.LevelPlain):
+				return errSecretFlag(k)
+			}
+		}
+	}
 	values := map[string][]byte{}
 	defer wipeValues(values)
 	for k, v := range fields {
