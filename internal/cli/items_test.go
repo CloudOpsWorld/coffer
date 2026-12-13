@@ -2,6 +2,8 @@ package cli
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -147,5 +149,41 @@ func TestEditSecretNeverPlain(t *testing.T) {
 	// --field never touches the secret Main field.
 	if _, _, _, err := editFields(cur, "", map[string]string{"token": "x"}, false); err == nil {
 		t.Fatal("--field set the Main field")
+	}
+}
+
+// Review fix 2 (ruling a): a custom item keeps its secret in the field
+// "secret" (as put stored it before typed fields, and as edit --type custom
+// moves it), and get, copy and run still use it.
+func TestCustomItemGetRunCopy(t *testing.T) {
+	h := newHarness(t)
+	h.initUnlocked()
+	c, err := agent.Dial(h.sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.Put(agent.PutArgs{Name: "x", Type: "custom", Fields: []agent.FieldSpec{
+		{Name: "secret", Kind: "text", Level: "secret"}}}, map[string][]byte{"secret": []byte("tok-custom")}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	h.mustRun("get", "x")
+	if h.out.String() != "tok-custom" {
+		t.Fatalf("get of a custom item: %q", h.out.String())
+	}
+	h.mustRun("copy", "x", "--no-clear")
+	if string(h.clip.data) != "tok-custom" {
+		t.Fatalf("copy of a custom item: %q", h.clip.data)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("COFFER_CLI_TEST_HELPER", "1")
+	t.Setenv("TOKEN", "")
+	h.mustRun("run", "--env", "TOKEN=x", "--", exe)
+	sum := sha256.Sum256([]byte("tok-custom"))
+	if !strings.Contains(h.out.String(), "present=true sha256="+hex.EncodeToString(sum[:])) {
+		t.Fatalf("run with a custom item: %q", h.out.String())
 	}
 }

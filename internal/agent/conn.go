@@ -128,6 +128,9 @@ func (s *Server) serveConn(parent context.Context, c net.Conn) {
 		err = writeResponse(c, resp)
 		wd.Stop()
 		secmem.Wipe(resp.Secret)
+		if s.afterResponse != nil {
+			s.afterResponse(resp)
+		}
 		if q.Op == "shutdown" && resp.OK {
 			// After the answer (written or not: a client that went away
 			// must not leave the agent stopping but still running).

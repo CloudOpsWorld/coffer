@@ -234,10 +234,11 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 		if err != nil {
 			return change{}, err
 		}
-		if err := s.checkPut(v, cur, fin, pf.values); err != nil {
-			return change{}, err
-		}
 		action, field := putAction(cur, fin)
+		if err := s.checkPut(v, cur, fin, pf.values); err != nil {
+			// The refusal records what was attempted (audit table).
+			return change{action: action, field: field}, err
+		}
 		if cur.ID == "" {
 			return change{item: fin.Name, reason: fmt.Sprintf("add %s item (policy %s)", fin.Type, policyText(fin.Policy)), put: fin,
 				values: pf.values, action: action, field: field,
@@ -603,7 +604,7 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 	if err != nil {
 		// Refused before any prompt: on record, rate-limited and unkeyed
 		// like other refusals a requester can trigger at will (B-08).
-		s.refusedUnpromptedField(r, "refused", q.Op, q.Args["name"], "", opAction(q.Op), err)
+		s.refusedUnpromptedField(r, "refused", q.Op, q.Args["name"], ch.field, ch.auditAction(q.Op), err)
 		s.mu.Unlock()
 		return fail(err)
 	}

@@ -100,6 +100,9 @@ type Server struct {
 	beforeKeyOp     func(ctx context.Context)
 	afterRotateSave func(ctx context.Context)
 	logHandoverErr  func() error
+	// afterResponse (tests) sees each response after serveConn wrote it
+	// and wiped its Secret.
+	afterResponse func(Response)
 	// mu serialises all vault and audit-log mutations. It is not held across
 	// presence prompts, unlock's vault.Open, or passwd's PreparePassphrase
 	// (backend secret + KDF); those re-check epoch afterwards.

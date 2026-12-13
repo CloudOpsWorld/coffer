@@ -55,7 +55,7 @@ func cmdGet(e *Env, args []string) error {
 		}
 		return nil
 	}
-	secret, err := c.Get(pos[0])
+	secret, err := getMain(c, pos[0])
 	if err != nil {
 		return err
 	}
@@ -67,6 +67,23 @@ func cmdGet(e *Env, args []string) error {
 		fmt.Fprintln(e.Stdout)
 	}
 	return nil
+}
+
+// getMain returns the value of an item's Main field (the caller wipes it).
+// Custom items have no Main field in the catalogue: theirs is the field
+// "secret" (mainField), where put stored a custom item's secret before
+// typed fields and where edit --type custom moves it.
+func getMain(c *agent.Client, nameOrID string) ([]byte, error) {
+	m, err := c.Show(nameOrID)
+	if err != nil {
+		return nil, err
+	}
+	if m.Type != string(vault.TypeCustom) {
+		return c.Get(m.ID)
+	}
+	main, _ := mainField(m.Type)
+	v, _, err := c.RevealField(m.ID, main, nil)
+	return v, err
 }
 
 // Clipboard is the system clipboard.
@@ -110,7 +127,7 @@ func cmdCopy(e *Env, args []string) error {
 		return err
 	}
 	defer c.Close()
-	secret, err := c.Get(pos[0])
+	secret, err := getMain(c, pos[0])
 	if err != nil {
 		return err
 	}
@@ -290,7 +307,7 @@ func runCommand(e *Env, args []string) error {
 		if sp.field != "" {
 			val, err = envField(c, sp)
 		} else {
-			val, err = c.Get(sp.item)
+			val, err = getMain(c, sp.item)
 		}
 		if err != nil {
 			c.Close()

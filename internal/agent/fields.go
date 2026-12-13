@@ -84,10 +84,20 @@ func releaseAction(q fieldReq, it vault.Item, name string) (polAction, auditActi
 func (s *Server) useField(ctx context.Context, r policy.Requester, q fieldReq, check SecretCheck) (vault.Item, []byte, error) {
 	s.mu.Lock()
 	s.expireIdleLocked()
+	// The attempted action, for refusals before the item is resolved (the
+	// export of an ssh-key's private key needs the item: releaseAction).
+	attempted := q.action
+	switch {
+	case attempted != "":
+	case q.kind == audit.KindSSHSign:
+		attempted = audit.ActionSSHSign
+	default:
+		attempted = audit.ActionReveal
+	}
 	if s.v == nil {
 		e := event(audit.KindDenied, &r)
 		e.Item, e.Decision, e.Method, e.Key = q.nameOrID, "locked", q.kind, q.keyFP
-		e.Field, e.Action = q.field, q.action
+		e.Field, e.Action = q.field, attempted
 		s.lockedRefusal(e)
 		s.mu.Unlock()
 		return vault.Item{}, nil, ErrLocked
@@ -105,7 +115,7 @@ func (s *Server) useField(ctx context.Context, r policy.Requester, q fieldReq, c
 	if err != nil {
 		if errors.Is(err, vault.ErrNotFound) {
 			// Probing is on record (B-08).
-			s.refusedUnpromptedField(r, "not-found", q.kind, q.nameOrID, q.field, q.action, nil)
+			s.refusedUnpromptedField(r, "not-found", q.kind, q.nameOrID, q.field, attempted, nil)
 		}
 		s.mu.Unlock()
 		return vault.Item{}, nil, err

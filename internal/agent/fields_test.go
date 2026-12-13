@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"coffer/internal/audit"
 	"coffer/internal/hw"
@@ -495,4 +497,138 @@ func putMain(c *Client, p PutArgs, secret []byte, plain ...map[string]string) (I
 		p.Fields = list
 	}
 	return c.Put(p, values, nil, nil)
+}
+
+// Review fix 1: every refusal records the attempted action (audit table,
+// refusals row), also before the item is resolved and before the prompt.
+func TestRefusalsRecordAttemptedAction(t *testing.T) {
+	p := &countingPresence{}
+	now := time.Now() // each refusal in a fresh rate-limit window (s.mu held)
+	e := newEnv(t, p, 0, func(s *Server) {
+		s.refusalClock = func() time.Time { now = now.Add(time.Hour); return now }
+	})
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	// No such item: a reveal and a copy.
+	c.RevealField("nosuch", "password", nil)
+	c.CopyField("nosuch2", "password", nil)
+	c.Get("nosuch3")
+	want := map[string]string{"nosuch": audit.ActionReveal, "nosuch2": audit.ActionCopy, "nosuch3": audit.ActionReveal}
+	for _, ev := range e.events(t) {
+		if a, ok := want[ev.Item]; ok && ev.Kind == audit.KindDenied {
+			if ev.Action != a {
+				t.Fatalf("not-found refusal of %s: %+v", ev.Item, ev)
+			}
+			delete(want, ev.Item)
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("no refusal entries for %v", want)
+	}
+	// A type change refused before the prompt: password -> card-number.
+	m, err := putMain(c, PutArgs{Name: "tok", Type: "token"}, []byte("abc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := p.count()
+	if _, err := c.Put(PutArgs{ID: m.ID, Type: "card", Fields: []FieldSpec{
+		{Name: "number", Kind: "card-number", Level: "secret", From: "token"}}}, nil, nil, nil); err == nil || p.count() != n {
+		t.Fatalf("type change: %v, %d prompts", err, p.count()-n)
+	}
+	ev, _ := lastOfKind(e.events(t), audit.KindDenied)
+	if ev.Action != audit.ActionTypeChange || ev.Decision != "refused" {
+		t.Fatalf("pre-prompt type change refusal: %+v", ev)
+	}
+	// A lowering refused before the prompt (a value its kind refuses).
+	if _, err := c.Put(PutArgs{ID: mustShow(t, c, "github").ID, Fields: []FieldSpec{
+		fs("username", vault.KindURL, vault.LevelPlain), fs("password", vault.KindPassword, vault.LevelPlain)}},
+		nil, nil, nil); err == nil {
+		t.Fatal("username kept as url accepted")
+	}
+	ev, _ = lastOfKind(e.events(t), audit.KindDenied)
+	if ev.Action != audit.ActionFieldProtectionChange || ev.Field != "password" {
+		t.Fatalf("pre-prompt lowering refusal: %+v", ev)
+	}
+	// While locked.
+	if err := c.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	c.CopyField("github", "password", nil)
+	ev, _ = lastOfKind(e.events(t), audit.KindDenied)
+	if ev.Decision != "locked" || ev.Action != audit.ActionCopy || ev.Field != "password" {
+		t.Fatalf("locked refusal: %+v", ev)
+	}
+}
+
+// Review item 3: a put keeps the values of fields it gives none (Fields
+// nil, or listed without a value) and of From fields.
+func TestPutKeepsUnsentValues(t *testing.T) {
+	_, c := unlockedEnv(t, soft.NewPresence(true))
+	id := mustShow(t, c, "github").ID
+	if _, err := c.Put(PutArgs{ID: id}, map[string][]byte{"username": []byte("carol")}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if v, _, err := c.RevealField("github", "password", nil); err != nil || string(v) != "hunter2" {
+		t.Fatalf("unsent secret after Fields-nil put: %q %v", v, err)
+	}
+	if _, err := c.Put(PutArgs{ID: id, Fields: []FieldSpec{fs("username", vault.KindText, vault.LevelPlain),
+		fs("password", vault.KindPassword, vault.LevelSecret), fs("note", vault.KindText, vault.LevelPlain)}},
+		map[string][]byte{"note": []byte("n")}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if v, _, err := c.RevealField("github", "password", nil); err != nil || string(v) != "hunter2" {
+		t.Fatalf("listed secret without a value: %q %v", v, err)
+	}
+	if m := mustShow(t, c, "github"); m.Plain("username") != "carol" || m.Plain("note") != "n" {
+		t.Fatalf("plain values: %+v", m)
+	}
+	if _, err := c.Put(PutArgs{ID: id, Fields: []FieldSpec{{Name: "login", Kind: "text", Level: "plain", From: "username"},
+		{Name: "pw", Kind: "password", Level: "secret", From: "password"}}}, nil, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if v, _, err := c.RevealField("github", "pw", nil); err != nil || string(v) != "hunter2" {
+		t.Fatalf("From secret: %q %v", v, err)
+	}
+	if m := mustShow(t, c, "github"); m.Plain("login") != "carol" || len(m.Fields) != 2 {
+		t.Fatalf("From plain: %+v", m)
+	}
+}
+
+// Review item 3: serveConn wipes a released value once it is written.
+func TestResponseSecretWiped(t *testing.T) {
+	var got [][]byte
+	var mu sync.Mutex
+	e := newEnv(t, soft.NewPresence(true), 0, func(s *Server) {
+		s.afterResponse = func(resp Response) {
+			mu.Lock()
+			got = append(got, resp.Secret)
+			mu.Unlock()
+		}
+	})
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"username", "password"} { // plain (a clone) and secret
+		if v, _, err := c.RevealField("github", f, nil); err != nil || len(v) == 0 {
+			t.Fatalf("%s: %q %v", f, v, err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	n := 0
+	for _, s := range got {
+		if len(s) == 0 {
+			continue
+		}
+		n++
+		if !bytes.Equal(s, make([]byte, len(s))) {
+			t.Fatalf("response secret not wiped: %q", s)
+		}
+	}
+	if n != 2 {
+		t.Fatalf("%d responses with a secret, want 2", n)
+	}
 }
