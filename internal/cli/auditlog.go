@@ -61,9 +61,9 @@ func moveAsideLog(path, label string) (*asideLog, error) {
 	return &asideLog{name: filepath.Base(np), sha256: hex.EncodeToString(sum[:])}, nil
 }
 
-func (a *asideLog) describe() string {
-	return "previous audit.log moved aside to " + a.name + " (sha256 " + a.sha256 + ")"
-}
+// describe is the Key of the entry that starts the new log: per-item
+// history reads the name and SHA-256 back to anchor the moved-aside file.
+func (a *asideLog) describe() string { return audit.MovedAsideText(a.name, a.sha256) }
 
 // startLog creates the audit log at path (which must not exist: see
 // moveAsideLog) for v, writes first as its keyed first entry, anchors it

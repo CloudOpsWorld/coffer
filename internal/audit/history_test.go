@@ -1,0 +1,571 @@
+package audit
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+const (
+	itemA = "0123456789abcdef0123456789abcdef"
+	itemB = "fedcba9876543210fedcba9876543210"
+)
+
+var keyX = bytes.Repeat([]byte{9}, 32) // another vault's log key
+
+func use(id, name, action string) Event {
+	return Event{Kind: KindReveal, Item: name, ItemID: id, Decision: "allow", Field: "password", Action: action}
+}
+
+// appendAll opens the log at p, appends evs under key (nil: unkeyed) and
+// returns the newest keyed head.
+func appendAll(t *testing.T, p string, key []byte, evs ...Event) (uint64, []byte) {
+	t.Helper()
+	l, err := Open(p, vid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	var seq uint64
+	var mac []byte
+	for _, e := range evs {
+		if key == nil {
+			if err := l.AppendLocked(e); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if seq, mac, err = l.Append(key, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return seq, mac
+}
+
+func history(t *testing.T, p string, keys [][]byte, hs uint64, hm []byte, id string) History {
+	t.Helper()
+	h, err := ItemHistory(p, vid, keys, hs, hm, id, time.Time{}, 0)
+	if err != nil {
+		t.Fatalf("ItemHistory: %v", err)
+	}
+	if h.ItemID != id {
+		t.Fatalf("ItemID %q", h.ItemID)
+	}
+	return h
+}
+
+// shape renders records as "source|gap" or "source|kind/action/item".
+func shape(h History) []string {
+	var out []string
+	for _, r := range h.Records {
+		if r.Event == nil {
+			out = append(out, r.Source+"|"+r.Gap)
+			continue
+		}
+		out = append(out, r.Source+"|"+r.Event.Kind+"/"+r.Event.Action+"/"+r.Event.Item)
+	}
+	return out
+}
+
+func wantShape(t *testing.T, h History, want ...string) {
+	t.Helper()
+	if got := shape(h); !reflect.DeepEqual(got, want) {
+		t.Fatalf("history:\n  %s\nwant:\n  %s", strings.Join(got, "\n  "), strings.Join(want, "\n  "))
+	}
+}
+
+func fileSHA(t *testing.T, p string) string {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
+}
+
+func rfc(t time.Time) string { return t.UTC().Format(time.RFC3339) }
+
+var created = Event{Kind: KindEnroll, Item: "vault created", Decision: "init"}
+
+// History is keyed by item ID, so a rename keeps one history; other items
+// and the log's own bookkeeping entries are not in it.
+func TestHistoryFiltersByItemID(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "audit.log")
+	hs, hm := appendAll(t, p, key1, created,
+		Event{Kind: KindPut, Item: "web", ItemID: itemA, Action: ActionPut},
+		use(itemA, "web", ActionReveal),
+		use(itemB, "other", ActionReveal),
+		Event{Kind: KindPut, Item: "web2", ItemID: itemA, Action: ActionPut, Method: "rename"},
+		use(itemA, "web2", ActionCopy),
+		Event{Kind: KindDelete, Item: "web2", ItemID: itemA, Action: ActionDelete})
+	h := history(t, p, [][]byte{key1}, hs, hm, itemA)
+	wantShape(t, h,
+		"audit.log|put/put/web", "audit.log|reveal/reveal/web", "audit.log|put/put/web2",
+		"audit.log|reveal/copy/web2", "audit.log|delete/delete/web2")
+	for _, r := range h.Records {
+		if r.Time.IsZero() || !r.Time.Equal(r.Event.Time) {
+			t.Fatalf("record time %v, event time %v", r.Time, r.Event.Time)
+		}
+	}
+	if h.Truncated {
+		t.Fatal("truncated")
+	}
+	if _, err := ItemHistory(p, vid, [][]byte{key1}, hs, hm, "", time.Time{}, 0); err == nil {
+		t.Fatal("empty item id accepted")
+	}
+}
+
+// A log-recovered / log-quarantined entry carries a SHA-256 in ItemID: it
+// is never an item's history even if asked for by that value.
+func TestHistoryIgnoresLogBookkeeping(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "audit.log")
+	appendAll(t, p, key1, created)
+	np, err := Quarantine(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sha := fileSHA(t, np)
+	l, err := Open(p, vid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hs, hm, err := l.Rebase([][]byte{key1}, 0, nil)
+	l.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := history(t, p, [][]byte{key1}, hs, hm, sha)
+	for _, r := range h.Records {
+		if r.Event != nil {
+			t.Fatalf("bookkeeping entry in history: %+v", r.Event)
+		}
+	}
+}
+
+func TestHistoryTamperedLogReported(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "audit.log")
+	hs, hm := appendAll(t, p, key1, created, use(itemA, "web", ActionReveal), use(itemA, "web", ActionCopy))
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, bytes.Replace(b, []byte(`"action":"copy"`), []byte(`"action":"cop9"`), 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h, err := ItemHistory(p, vid, [][]byte{key1}, hs, hm, itemA, time.Time{}, 0)
+	if !errors.Is(err, ErrTampered) || len(h.Records) != 0 {
+		t.Fatalf("tampered: %+v, %v", h, err)
+	}
+	// Truncation (the head entry gone) as well.
+	if err := os.WriteFile(p, b[:bytes.LastIndexByte(b[:len(b)-1], '\n')+1], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h, err = ItemHistory(p, vid, [][]byte{key1}, hs, hm, itemA, time.Time{}, 0)
+	if !errors.Is(err, ErrTampered) || len(h.Records) != 0 {
+		t.Fatalf("truncated: %+v, %v", h, err)
+	}
+}
+
+// quarantineRebase quarantines the log at p and rebases the fresh log on
+// head (hs, hm) under keys; it returns the quarantined file and new head.
+func quarantineRebase(t *testing.T, p string, keys [][]byte, hs uint64, hm []byte) (string, uint64, []byte) {
+	t.Helper()
+	np, err := Quarantine(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l, err := Open(p, vid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	seq, mac, err := l.Rebase(keys, hs, hm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return np, seq, mac
+}
+
+// A quarantined file that verifies against the old head recorded by the
+// log-rebased entry is shown, labelled with its name, before the current
+// log's gap marker.
+func TestHistoryQuarantinedIncludedAndLabelled(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "audit.log")
+	hs, hm := appendAll(t, p, key1, created, use(itemA, "web", ActionReveal))
+	np, hs, hm := quarantineRebase(t, p, [][]byte{key1}, hs, hm)
+	qs, qm := appendAll(t, p, key1, use(itemA, "web", ActionCopy))
+	if qs == 0 {
+		t.Fatal("no head")
+	}
+	hs, hm = qs, qm
+	name := filepath.Base(np)
+	h := history(t, p, [][]byte{key1}, hs, hm, itemA)
+	q := entries(t, p)[0]
+	wantShape(t, h,
+		name+"|reveal/reveal/web",
+		"audit.log|log quarantined at "+rfc(q.Time)+"; earlier history is in "+name,
+		"audit.log|reveal/copy/web")
+	if !h.Records[1].Time.Equal(q.Time) {
+		t.Fatalf("gap time %v, want %v", h.Records[1].Time, q.Time)
+	}
+}
+
+// A quarantined file that does not verify against the old head gives one
+// "does not verify" marker and none of its entries.
+func TestHistoryQuarantinedNotVerifying(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "audit.log")
+	hs, hm := appendAll(t, p, key1, created, use(itemA, "web", ActionReveal), use(itemA, "web", ActionCopy))
+	b, _ := os.ReadFile(p)
+	if err := os.WriteFile(p, bytes.Replace(b, []byte(`"item":"web"`), []byte(`"item":"wex"`), 1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	np, hs, hm := quarantineRebase(t, p, [][]byte{key1}, hs, hm)
+	hs, hm = appendAll(t, p, key1, use(itemA, "web", ActionCopy))
+	name := filepath.Base(np)
+	h := history(t, p, [][]byte{key1}, hs, hm, itemA)
+	q := entries(t, p)[0]
+	wantShape(t, h,
+		name+"|"+name+": does not verify (seq 2: MAC mismatch); its entries are not shown",
+		"audit.log|log quarantined at "+rfc(q.Time)+"; earlier history is in "+name,
+		"audit.log|reveal/copy/web")
+	if !h.Records[0].Time.IsZero() {
+		t.Fatalf("unverified side log gave a time: %v", h.Records[0].Time)
+	}
+
+	// Truncated before the quarantine: chain and MAC still verify, the old
+	// head (recorded by the rebase) does not.
+	p = filepath.Join(t.TempDir(), "audit.log")
+	hs, hm = appendAll(t, p, key1, created, use(itemA, "web", ActionReveal), use(itemA, "web", ActionCopy))
+	ls := lines(t, p)
+	writeLines(t, p, ls[:len(ls)-1])
+	np, hs, hm = quarantineRebase(t, p, [][]byte{key1}, hs, hm)
+	name = filepath.Base(np)
+	h = history(t, p, [][]byte{key1}, hs, hm, itemA)
+	q = entries(t, p)[0]
+	wantShape(t, h,
+		name+"|"+name+": does not verify (seq 3: head entry missing (log truncated)); its entries are not shown",
+		"audit.log|log quarantined at "+rfc(q.Time)+"; earlier history is in "+name)
+}
+
+// The quarantined file named by the rebase is gone.
+func TestHistoryQuarantinedMissing(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "audit.log")
+	hs, hm := appendAll(t, p, key1, created, use(itemA, "web", ActionReveal))
+	np, hs, hm := quarantineRebase(t, p, [][]byte{key1}, hs, hm)
+	if err := os.Remove(np); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Base(np)
+	h := history(t, p, [][]byte{key1}, hs, hm, itemA)
+	q := entries(t, p)[0]
+	wantShape(t, h,
+		"audit.log|earlier history was in "+name+", which is not here",
+		"audit.log|log quarantined at "+rfc(q.Time)+"; earlier history is in "+name)
+}
+
+// A side log written before two rekeys ends on the oldest key: it still
+// verifies (rotations in it are checked, the end key is not) and is shown.
+func TestHistoryQuarantinedBeforeRekey(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "audit.log")
+	hs, hm := appendAll(t, p, key1, created, use(itemA, "web", ActionReveal))
+	np, _, _ := quarantineRebase(t, p, [][]byte{key1}, hs, hm)
+	l, err := Open(p, vid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := l.RotateKey(key1, key2); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := l.RotateKey(key2, key3); err != nil {
+		t.Fatal(err)
+	}
+	hs, hm, err = l.Append(key3, use(itemA, "web", ActionCopy))
+	l.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := [][]byte{key1, key2, key3}
+	if err := Verify(np, vid, keys, 0, nil); err == nil {
+		t.Fatal("precondition: the side log should fail the end-key rule of Verify")
+	}
+	name := filepath.Base(np)
+	h := history(t, p, keys, hs, hm, itemA)
+	q := entries(t, p)[0]
+	wantShape(t, h,
+		name+"|reveal/reveal/web",
+		"audit.log|log quarantined at "+rfc(q.Time)+"; earlier history is in "+name,
+		"audit.log|reveal/copy/web")
+}
+
+func TestHistoryGapAfterRestoreGenesis(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "audit.log")
+	hs, hm := appendAll(t, p, key1, Event{Kind: KindRestore, Item: "b.coffer"}, use(itemA, "web", ActionReveal))
+	h := history(t, p, [][]byte{key1}, hs, hm, itemA)
+	wantShape(t, h,
+		"audit.log|log started fresh at a restore from backup; history between the backup and the restore is in the log of the machine the backup came from",
+		"audit.log|reveal/reveal/web")
+	if want := entries(t, p)[0].Time; !h.Records[0].Time.Equal(want) {
+		t.Fatalf("gap time %v, want %v", h.Records[0].Time, want)
+	}
+}
+
+const adopted = "vault adopted from another machine (device transfer); earlier history is in that machine's log, not reachable from here"
+
+func TestHistoryGapAfterEnrollComplete(t *testing.T) {
+	// A new machine: the log starts with enroll-complete.
+	p := filepath.Join(t.TempDir(), "audit.log")
+	hs, hm := appendAll(t, p, key1, Event{Kind: KindEnrollComplete, Item: "device x"}, use(itemA, "web", ActionReveal))
+	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA), "audit.log|"+adopted, "audit.log|reveal/reveal/web")
+
+	// A machine with a leftover log (another vault's): it is quarantined
+	// (entry 1 log-quarantined, entry 2 enroll-complete). The adoption is
+	// the gap; the leftover is another vault's and is skipped.
+	p = filepath.Join(t.TempDir(), "audit.log")
+	appendAll(t, p, keyX, created, use(itemA, "web", ActionCopy))
+	if _, err := Quarantine(p); err != nil {
+		t.Fatal(err)
+	}
+	hs, hm = appendAll(t, p, key1, Event{Kind: KindEnrollComplete, Item: "device x"}, use(itemA, "web", ActionReveal))
+	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA), "audit.log|"+adopted, "audit.log|reveal/reveal/web")
+}
+
+func TestHistoryGapOtherStarts(t *testing.T) {
+	// Created here: no gap.
+	p := filepath.Join(t.TempDir(), "audit.log")
+	hs, hm := appendAll(t, p, key1, created, use(itemA, "web", ActionReveal))
+	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA), "audit.log|reveal/reveal/web")
+	// Any other first entry.
+	p = filepath.Join(t.TempDir(), "audit.log")
+	hs, hm = appendAll(t, p, key1, use(itemA, "web", ActionReveal))
+	first := entries(t, p)[0].Time
+	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA),
+		"audit.log|history before "+rfc(first)+" is not in this log", "audit.log|reveal/reveal/web")
+	// An empty log: nothing.
+	p = filepath.Join(t.TempDir(), "audit.log")
+	wantShape(t, history(t, p, [][]byte{key1}, 0, nil, itemA))
+}
+
+// Another vault's side logs (no entry keyed by this vault) are skipped
+// without a marker.
+func TestHistoryOtherVaultSideLogSkipped(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "audit.log")
+	for _, suf := range []string{".tampered-20260101T000000.000000000Z", ".previous-20260101T000000.000000000Z", ".before-restore-20260101T000000.000000000Z"} {
+		appendAll(t, p+suf, keyX, created, use(itemA, "web", ActionCopy))
+	}
+	hs, hm := appendAll(t, p, key1, created, use(itemA, "web", ActionReveal))
+	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA), "audit.log|reveal/reveal/web")
+}
+
+// movedAside moves the log at p aside as p.<label>-<ts> and returns its
+// name and SHA-256 (as the CLI does for init and restore).
+func movedAside(t *testing.T, p, label, ts string) (string, string) {
+	t.Helper()
+	np := p + "." + label + "-" + ts
+	if err := os.Rename(p, np); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Base(np), fileSHA(t, np)
+}
+
+// P5: a moved-aside log of this vault whose SHA-256 is recorded in the
+// current log (restore entry) is shown; a later truncation of it breaks
+// the anchor, and then none of its entries are shown.
+func TestHistoryBeforeRestoreAnchored(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "audit.log")
+	appendAll(t, p, key1, created, use(itemA, "web", ActionReveal), use(itemA, "web", ActionCopy))
+	name, sha := movedAside(t, p, "before-restore", "20260101T000000.000000000Z")
+	hs, hm := appendAll(t, p, key1,
+		Event{Kind: KindRestore, Item: "b.coffer", Key: MovedAsideText(name, sha)}, use(itemA, "web", ActionExport))
+	restore := "log started fresh at a restore from backup; history between the backup and the restore is in the log of the machine the backup came from"
+	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA),
+		name+"|reveal/reveal/web", name+"|reveal/copy/web", "audit.log|"+restore, "audit.log|reveal/export/web")
+
+	// Truncated: the last entry cut off (keyed entries remain, so it is
+	// still recognised as this vault's).
+	sp := filepath.Join(filepath.Dir(p), name)
+	ls := lines(t, sp)
+	writeLines(t, sp, ls[:len(ls)-1])
+	if ok, err := KeyedBy(sp, [][]byte{key1}); !ok || err != nil {
+		t.Fatalf("precondition: truncated side log not keyed by the vault: %v %v", ok, err)
+	}
+	if err := Verify(sp, vid, [][]byte{key1}, 0, nil); err != nil {
+		t.Fatalf("precondition: the truncated side log still verifies chain and MAC: %v", err)
+	}
+	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA),
+		name+"|side log is not anchored by the current log; its tail cannot be verified",
+		"audit.log|"+restore, "audit.log|reveal/export/web")
+}
+
+// Init's previous-* move-aside (enroll entry Key) anchors the same way.
+func TestHistoryPreviousAnchoredByEnroll(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "audit.log")
+	appendAll(t, p, key1, created, use(itemA, "web", ActionReveal))
+	name, sha := movedAside(t, p, "previous", "20260101T000000.000000000Z")
+	ev := created
+	ev.Key = MovedAsideText(name, sha)
+	hs, hm := appendAll(t, p, key1, ev, use(itemA, "web", ActionCopy))
+	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA), name+"|reveal/reveal/web", "audit.log|reveal/copy/web")
+}
+
+// A side log of this vault that nothing in the current log records is not
+// shown, even if it verifies; nor is one recorded only by an unkeyed tail
+// entry (which anyone can append).
+func TestHistoryUnanchoredSideLog(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "audit.log")
+	appendAll(t, p, key1, created, use(itemA, "web", ActionReveal))
+	name, sha := movedAside(t, p, "tampered", "20260101T000000.000000000Z")
+	hs, hm := appendAll(t, p, key1, created, use(itemA, "web", ActionCopy))
+	appendAll(t, p, nil, Event{Kind: KindRestore, Key: MovedAsideText(name, sha)})
+	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA),
+		name+"|side log is not anchored by the current log; its tail cannot be verified", "audit.log|reveal/copy/web")
+	// Sealed by a keyed entry, the same anchor counts.
+	hs, hm = appendAll(t, p, key1, Event{Kind: KindSeal})
+	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA), name+"|reveal/reveal/web", "audit.log|reveal/copy/web")
+}
+
+func TestHistorySinceLimit(t *testing.T) {
+	saved := syncFile
+	syncFile = func(*os.File) error { return nil }
+	t.Cleanup(func() { syncFile = saved })
+	p := filepath.Join(t.TempDir(), "audit.log")
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	evs := []Event{{Kind: KindRestore, Item: "b.coffer", Time: t0}}
+	for i := 0; i < 1100; i++ {
+		e := use(itemA, "web", ActionReveal)
+		e.Time = t0.Add(time.Duration(i+1) * time.Minute)
+		evs = append(evs, e)
+	}
+	hs, hm := appendAll(t, p, key1, evs...)
+	keys := [][]byte{key1}
+	get := func(since time.Time, limit int) History {
+		t.Helper()
+		h, err := ItemHistory(p, vid, keys, hs, hm, itemA, since, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	count := func(h History) (gaps, events int) {
+		for _, r := range h.Records {
+			if r.Event == nil {
+				gaps++
+			} else {
+				events++
+			}
+		}
+		return
+	}
+	// Default 100: the newest, and the gap marker kept.
+	h := get(time.Time{}, 0)
+	if g, n := count(h); g != 1 || n != DefaultHistoryLimit || !h.Truncated || h.Records[0].Event != nil {
+		t.Fatalf("default: %d gaps, %d events, truncated %v", g, n, h.Truncated)
+	}
+	if last := h.Records[len(h.Records)-1].Event; !last.Time.Equal(t0.Add(1100 * time.Minute)) {
+		t.Fatalf("newest event not kept: %v", last.Time)
+	}
+	if first := h.Records[1].Event; !first.Time.Equal(t0.Add(1001 * time.Minute)) {
+		t.Fatalf("oldest kept %v", first.Time)
+	}
+	// At most 1000.
+	if g, n := count(get(time.Time{}, 5000)); g != 1 || n != MaxHistoryLimit {
+		t.Fatalf("cap: %d gaps, %d events", g, n)
+	}
+	// since: events at or after it; the gap marker is still kept.
+	h = get(t0.Add(1095*time.Minute), 0)
+	if g, n := count(h); g != 1 || n != 6 || h.Truncated {
+		t.Fatalf("since: %d gaps, %d events, truncated %v", g, n, h.Truncated)
+	}
+	h = get(t0.Add(2000*time.Minute), 3)
+	if g, n := count(h); g != 1 || n != 0 || h.Truncated {
+		t.Fatalf("since after all: %d gaps, %d events", g, n)
+	}
+	// since and limit together.
+	h = get(t0.Add(1095*time.Minute), 2)
+	if g, n := count(h); g != 1 || n != 2 || !h.Truncated || !h.Records[2].Event.Time.Equal(t0.Add(1100*time.Minute)) {
+		t.Fatalf("since+limit: %d gaps, %d events, truncated %v", g, n, h.Truncated)
+	}
+}
+
+// Side logs come first, ordered by their first entry's time.
+func TestHistorySideLogOrder(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "audit.log")
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	mk := func(at time.Time, label string) string {
+		c := created
+		c.Time = at
+		r := use(itemA, "web", ActionReveal)
+		r.Time = at.Add(time.Second)
+		appendAll(t, p, key1, c, r)
+		name, sha := movedAside(t, p, label, at.Format("20060102T150405.000000000Z"))
+		return MovedAsideText(name, sha) + "\n" + name
+	}
+	// The newer one gets the name that sorts first.
+	newer := strings.Split(mk(t0.Add(time.Hour), "before-restore"), "\n")
+	older := strings.Split(mk(t0, "previous"), "\n")
+	hs, hm := appendAll(t, p, key1,
+		Event{Kind: KindRestore, Key: newer[0]}, Event{Kind: KindRestore, Key: older[0]})
+	h := history(t, p, [][]byte{key1}, hs, hm, itemA)
+	restore := "log started fresh at a restore from backup; history between the backup and the restore is in the log of the machine the backup came from"
+	wantShape(t, h, older[1]+"|reveal/reveal/web", newer[1]+"|reveal/reveal/web", "audit.log|"+restore)
+}
+
+func TestSideLogs(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "audit.log")
+	for _, n := range []string{
+		"audit.log.tampered-2", "audit.log.previous-1", "audit.log.before-restore-3",
+		"audit.log", "audit.log.replaced-1", "audit.logx", "other.log.tampered-1", "audit.log.tampered",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte("x\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(dir, "audit.log.previous-9"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	got, err := SideLogs(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, g := range got {
+		if filepath.Dir(g) != dir {
+			t.Fatalf("not a path in the log's directory: %s", g)
+		}
+		names = append(names, filepath.Base(g))
+	}
+	want := []string{"audit.log.before-restore-3", "audit.log.previous-1", "audit.log.tampered-2"}
+	if !reflect.DeepEqual(names, want) {
+		t.Fatalf("SideLogs = %v, want %v", names, want)
+	}
+}
+
+func TestMovedAsideTextRoundTrip(t *testing.T) {
+	sha := strings.Repeat("ab", 32)
+	n, s, ok := parseMovedAside(MovedAsideText("audit.log.previous-x", sha))
+	if !ok || n != "audit.log.previous-x" || s != sha {
+		t.Fatalf("parse: %q %q %v", n, s, ok)
+	}
+	for _, bad := range []string{
+		"", "previous audit.log moved aside to x (sha256 abc)",
+		"previous audit.log moved aside to  (sha256 " + sha + ")",
+		"previous audit.log moved aside to x (sha256 " + strings.ToUpper(sha) + ")",
+		"previous audit.log moved aside to x (sha256 " + sha + ") ",
+		"xprevious audit.log moved aside to x (sha256 " + sha + ")",
+	} {
+		if _, _, ok := parseMovedAside(bad); ok {
+			t.Fatalf("parsed %q", bad)
+		}
+	}
+}

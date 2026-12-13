@@ -37,6 +37,12 @@
 //	backup          out           (Save, then signed backup to out)
 //	audit-verify                  Data: audit.Report
 //	audit-show      last          Data: []audit.Event (newest `last`, default 20; unverified)
+//	item-history    name, since, limit
+//	                              Data: audit.History (name: a name or id, also a
+//	                              deleted item's id; since: RFC 3339; limit: default
+//	                              100, at most 1000; from the verified chain, with
+//	                              anchored side logs and gap markers; no presence,
+//	                              not audited)
 //	passwd          Secret=len16(current)|current|new (encodePair)
 //	rotate-recovery Secret=current passphrase
 //	                              Secret: the new recovery key (display form)

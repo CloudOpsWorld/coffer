@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"coffer/internal/audit"
 	"coffer/internal/hw"
@@ -76,6 +78,8 @@ func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Res
 		return s.withVault(r, q, s.opAuditVerify)
 	case "audit-show":
 		return s.withVault(r, q, s.opAuditShow)
+	case "item-history":
+		return s.withVault(r, q, s.opItemHistory)
 	case "put", "delete", "backup", "passwd", "rotate-recovery", "rekey", "enroll-approve", "device-upgrade", "device-pin",
 		opLockSet, opLockChange, opLockRemove:
 		return s.mutate(ctx, r, q)
@@ -385,6 +389,98 @@ func (s *Server) opAuditShow(_ *vault.Vault, _ *policy.Requester, q *Request) Re
 		out = out[len(out)/8+1:]
 	}
 	return okData(out)
+}
+
+// maxHistoryBytes bounds an item-history answer, well under maxResponse.
+const maxHistoryBytes = maxResponse / 2
+
+// isItemID reports whether s has the form of an item id (16 random bytes,
+// lowercase hex).
+func isItemID(s string) bool {
+	return len(s) == 32 && strings.Trim(s, "0123456789abcdef") == ""
+}
+
+// opItemHistory returns an item's history (audit.ItemHistory) from the
+// verified chain: Args "name" (a name or id; the id of a deleted item is
+// accepted), "since" (RFC 3339) and "limit". Like audit-show it needs no
+// presence and is not audited: the log holds no secret values. A log that
+// does not verify is ErrAuditTampered with its detail, and no records.
+func (s *Server) opItemHistory(v *vault.Vault, _ *policy.Requester, q *Request) Response {
+	nameOrID := q.Args["name"]
+	if nameOrID == "" {
+		return fail(ErrBadRequest)
+	}
+	var since time.Time
+	if a := q.Args["since"]; a != "" {
+		t, err := time.Parse(time.RFC3339, a)
+		if err != nil {
+			return fail(ErrBadRequest)
+		}
+		since = t
+	}
+	limit := 0
+	if a := q.Args["limit"]; a != "" {
+		n, err := strconv.Atoi(a)
+		if err != nil || n < 1 {
+			return fail(ErrBadRequest)
+		}
+		limit = n
+	}
+	id := nameOrID
+	if it, err := v.Get(nameOrID); err == nil {
+		id = it.ID
+	} else if !errors.Is(err, vault.ErrNotFound) || !isItemID(nameOrID) {
+		return fail(err)
+	}
+	keys := v.LogKeys()
+	defer func() {
+		for _, k := range keys {
+			secmem.Wipe(k)
+		}
+	}()
+	hs, hm := v.LogHead()
+	h, err := audit.ItemHistory(s.Log, s.vaultID, keys, hs, hm, id, since, limit)
+	if err != nil {
+		return fail(err)
+	}
+	b, err := fitHistory(&h, maxHistoryBytes)
+	if err != nil {
+		return fail(err)
+	}
+	return Response{OK: true, Data: b}
+}
+
+// fitHistory encodes h, first dropping its oldest events (never a gap
+// marker) until the encoding is at most max bytes: escaped fields can make
+// an answer large (as audit-show, B-16).
+func fitHistory(h *audit.History, max int) ([]byte, error) {
+	for {
+		b, err := json.Marshal(h)
+		if err != nil {
+			return nil, err
+		}
+		if len(b) <= max {
+			return b, nil
+		}
+		n := 0
+		for _, r := range h.Records {
+			if r.Event != nil {
+				n++
+			}
+		}
+		if n == 0 {
+			return nil, errors.New("agent: history too large")
+		}
+		drop := n/8 + 1
+		h.Records = slices.DeleteFunc(h.Records, func(r audit.Record) bool {
+			if r.Event != nil && drop > 0 {
+				drop--
+				return true
+			}
+			return false
+		})
+		h.Truncated = true
+	}
 }
 
 // tailLines returns the last n complete lines of the file at path (without

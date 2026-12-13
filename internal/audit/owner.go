@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"os"
 )
 
@@ -24,7 +25,12 @@ func KeyedBy(path string, keys [][]byte) (bool, error) {
 		return false, err
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
+	return keyedBy(f, keys)
+}
+
+// keyedBy is KeyedBy over the log read from r.
+func keyedBy(r io.Reader, keys [][]byte) (bool, error) {
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64<<10), 1<<20)
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())

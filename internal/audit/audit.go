@@ -620,23 +620,45 @@ type fileResult struct {
 }
 
 func verifyFile(path string, vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte) (fileResult, error) {
-	var res fileResult
+	return verifyPath(path, vaultID, keys, headSeq, headMAC, verifyOpts{})
+}
+
+// verifyOpts are verifyEntries' internal options.
+type verifyOpts struct {
+	// anyEndKey: the log may end on any of keys (rotations in it are still
+	// checked). Side logs predate later rekeys of the vault, so the end-key
+	// rule of the current log does not fit them.
+	anyEndKey bool
+	// visit is called with each entry once the entry itself has passed every
+	// check. The verdict on the whole log comes only when verifyEntries
+	// returns: a caller keeps what it saw only if that is nil.
+	visit func(*Event)
+}
+
+// verifyPath verifies the log file at path; a missing file is an empty log.
+func verifyPath(path string, vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte, o verifyOpts) (fileResult, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if headSeq == 0 {
-				return res, nil
+				return fileResult{}, nil
 			}
-			return res, tampered(headSeq, "log file missing")
+			return fileResult{}, tampered(headSeq, "log file missing")
 		}
-		return res, err
+		return fileResult{}, err
 	}
 	defer f.Close()
+	return verifyEntries(f, vaultID, keys, headSeq, headMAC, o)
+}
+
+// verifyEntries is Verify over the log read from r.
+func verifyEntries(r io.Reader, vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte, o verifyOpts) (fileResult, error) {
+	var res fileResult
 	idx := 0
 	var seq uint64
 	var last, firstKind, firstItem, firstItemID string
 	headOK := headSeq == 0
-	err = scanEntries(f, func(e *Event) error {
+	err := scanEntries(r, func(e *Event) error {
 		seq, last = e.Seq, e.MAC
 		res.Entries++
 		if e.Seq == 2 && e.Kind == KindLogRebased && firstKind == KindLogQuarantined {
@@ -704,6 +726,9 @@ func verifyFile(path string, vaultID []byte, keys [][]byte, headSeq uint64, head
 			}
 			headOK = true
 		}
+		if o.visit != nil {
+			o.visit(e)
+		}
 		return nil
 	}, func() (uint64, string) { return seq, last })
 	if err != nil {
@@ -712,7 +737,7 @@ func verifyFile(path string, vaultID []byte, keys [][]byte, headSeq uint64, head
 	if !headOK {
 		return fileResult{}, tampered(headSeq, "head entry missing (log truncated)")
 	}
-	if seq > 0 && idx != len(keys)-1 && idx != len(keys)-2 {
+	if seq > 0 && !o.anyEndKey && idx != len(keys)-1 && idx != len(keys)-2 {
 		return fileResult{}, tampered(seq, "key list does not match the log's rotations")
 	}
 	res.seq, res.mac, res.idx = seq, last, idx

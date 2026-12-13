@@ -315,6 +315,22 @@ func (c *Client) AuditShow(n int) (evs []audit.Event, err error) {
 	return
 }
 
+// ItemHistory returns the history of one item (by name, or by id, which
+// may be a deleted item's) from the verified audit chain and the side logs
+// it anchors: events at or after since (zero: all), the newest limit
+// (<= 0: the agent's default), with gap markers.
+func (c *Client) ItemHistory(nameOrID string, since time.Time, limit int) (h audit.History, err error) {
+	args := name(nameOrID)
+	if !since.IsZero() {
+		args["since"] = since.UTC().Format(time.RFC3339Nano)
+	}
+	if limit > 0 {
+		args["limit"] = strconv.Itoa(limit)
+	}
+	_, err = c.do("item-history", args, nil, &h)
+	return
+}
+
 // Passwd changes the vault passphrase from current (checked by the
 // agent) to newPass. The caller keeps both.
 func (c *Client) Passwd(current, newPass []byte) error {
