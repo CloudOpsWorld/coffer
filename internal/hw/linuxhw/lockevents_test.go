@@ -240,3 +240,38 @@ func TestLockEventsResolveErrorLocksAndKeeps(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+// V-CDE-03 (fail closed): a LockedHint or Active that is only invalidated
+// and cannot be read again is a lock; so is a LockedHint that cannot be
+// read after logind restarts (new owner).
+func TestLockEventsUnreadablePropertyLocks(t *testing.T) {
+	f := local()
+	sys := newFakeSystem(t, f)
+	ev, err := LockEvents(sys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := f.bus
+	// Readable and not locked: nothing.
+	propsChanged(b, fakeLogind, fakeSession, sessIface, map[string]dbus.Variant{}, "Active")
+	propsChanged(b, fakeLogind, fakeSession, sessIface, map[string]dbus.Variant{}, "LockedHint")
+	noEvent(t, ev)
+	f.mu.Lock()
+	f.propErr = true
+	f.mu.Unlock()
+	for _, name := range []string{"LockedHint", "Active"} {
+		propsChanged(b, fakeLogind, fakeSession, sessIface, map[string]dbus.Variant{}, name)
+		if got := next(t, ev); got != EventScreenLock {
+			t.Fatalf("%s unreadable: %q", name, got)
+		}
+	}
+	// Other invalidated properties are not re-read.
+	propsChanged(b, fakeLogind, fakeSession, sessIface, map[string]dbus.Variant{}, "IdleHint")
+	noEvent(t, ev)
+	// logind restarts and its LockedHint cannot be read: a lock.
+	b.SetOwner("org.freedesktop.login1", ":1.77")
+	b.Emit(dbus.BusName, dbus.BusPath, dbus.BusInterface, "NameOwnerChanged", "org.freedesktop.login1", fakeLogind, ":1.77")
+	if got := next(t, ev); got != EventScreenLock {
+		t.Fatalf("owner change, LockedHint unreadable: %q", got)
+	}
+}

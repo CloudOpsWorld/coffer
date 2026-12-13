@@ -886,7 +886,9 @@ imminent sleep. It can miss them:
   removal of the watched session, failing closed: moving off a watched
   session, a newly watched session that is already locked, and a
   resolution that fails while a session is watched (the old subscriptions
-  are kept) all re-lock. A desktop whose locker neither calls logind's
+  are kept) all re-lock. So does a `LockedHint` or `Active` that has to be
+  read again from logind (only invalidated in a change, a newly watched
+  session, a restarted logind) and cannot be read (V-CDE-03). A desktop whose locker neither calls logind's
   `Lock` nor sets `LockedHint` is not seen (only the idle timeout then
   applies). Without any session of coffer's user, only sleep and new
   sessions are watched.

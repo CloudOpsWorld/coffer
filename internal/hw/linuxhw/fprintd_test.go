@@ -47,6 +47,7 @@ type fakeSystem struct {
 	locked    bool            // Session.LockedHint
 	otherUser bool            // fakeSession2 belongs to another user
 	noUser    bool            // GetUser fails (logind cannot resolve the user)
+	propErr   bool            // Get of Session.LockedHint / Session.Active fails (logind busy)
 }
 
 func (f *fakeSystem) handle(m *dbus.Message) ([]any, *dbus.Error) {
@@ -81,8 +82,17 @@ func (f *fakeSystem) handle(m *dbus.Message) ([]any, *dbus.Error) {
 			}
 			return []any{dbus.Variant{Sig: "(uo)", Value: []any{uid, dbus.ObjectPath("/org/freedesktop/login1/user/_1000")}}}, nil
 		}
-		if reflect.DeepEqual(m.Body, []any{"org.freedesktop.login1.Session", "LockedHint"}) && (m.Path() == fakeSession || m.Path() == fakeSession2) {
-			return []any{dbus.Variant{Sig: "b", Value: f.locked}}, nil
+		for _, name := range []string{"LockedHint", "Active"} {
+			if reflect.DeepEqual(m.Body, []any{"org.freedesktop.login1.Session", name}) && (m.Path() == fakeSession || m.Path() == fakeSession2) {
+				if f.propErr {
+					return nil, &dbus.Error{Name: "org.freedesktop.DBus.Error.NoReply", Body: []any{"timeout (test)"}}
+				}
+				v := f.locked
+				if name == "Active" {
+					v = f.active
+				}
+				return []any{dbus.Variant{Sig: "b", Value: v}}, nil
+			}
 		}
 		if reflect.DeepEqual(m.Body, []any{"org.freedesktop.login1.Session", "Class"}) {
 			switch m.Path() {

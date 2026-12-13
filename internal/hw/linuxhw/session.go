@@ -284,8 +284,9 @@ func (w *lockWatch) unsubscribe() {
 	w.unsubscribeSession()
 }
 
-// lockedNow reads the session's LockedHint (false if it cannot be read:
-// the subscriptions report later changes either way).
+// lockedNow reads the session's LockedHint. One that cannot be read
+// counts as locked (fail closed, V-CDE-03): a re-lock costs an unlock,
+// a missed lock leaves the vault open.
 func (w *lockWatch) lockedNow() bool {
 	if w.owner == "" || w.sess == "" {
 		return false
@@ -294,7 +295,7 @@ func (w *lockWatch) lockedNow() bool {
 	defer cancel()
 	v, err := getProp(ctx, w.sys, w.owner, w.sess, login1Session, "LockedHint")
 	if err != nil {
-		return false
+		return true
 	}
 	b, ok := v.Value.(bool)
 	return ok && v.Sig == "b" && b
@@ -349,7 +350,8 @@ func (w *lockWatch) ownUser(path dbus.ObjectPath) bool {
 
 // propsLock reports whether a PropertiesChanged of the session interface
 // (body sa{sv}as) means a lock: LockedHint true or Active false, given in
-// the change or, when only invalidated, read again from logind.
+// the change or, when only invalidated, read again from logind; a re-read
+// that fails is a lock too (fail closed, V-CDE-03).
 func (w *lockWatch) propsLock(body []any) bool {
 	if len(body) != 3 || body[0] != any(login1Session) {
 		return false
@@ -376,7 +378,7 @@ func (w *lockWatch) propsLock(body []any) bool {
 		ctx, cancel := context.WithTimeout(context.Background(), dbus.DefaultTimeout)
 		v, err := getProp(ctx, w.sys, w.owner, w.sess, login1Session, name)
 		cancel()
-		if err == nil && isBool(v, name == "LockedHint") {
+		if err != nil || isBool(v, name == "LockedHint") {
 			return true
 		}
 	}
