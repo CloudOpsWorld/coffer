@@ -59,9 +59,11 @@ func cmdAdd(e *Env, args []string) error {
 	if len(pos) != 1 {
 		return usagef("usage: coffer add <name> --type T [--field k=v]... [--tag t]... [--stdin]")
 	}
-	switch vault.ItemType(*typ) {
-	case vault.TypePassword, vault.TypeToken, vault.TypeNote:
-	case vault.TypeSSHKey:
+	// The v1 type names; the agent stores them as login, api-token and
+	// secure-note (vault.LegacyType).
+	switch *typ {
+	case "password", "token", "note":
+	case string(vault.TypeSSHKey):
 		return usagef("for SSH keys use `coffer gen-ssh-key` or `coffer import-ssh-key`")
 	case "":
 		return usagef("--type is required (password, token or note)")
@@ -241,8 +243,12 @@ func cmdLs(e *Env, args []string) error {
 	sort.Slice(items, func(i, j int) bool { return items[i].Name < items[j].Name })
 	tw := tabwriter.NewWriter(e.Stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "NAME\tTYPE\tPOLICY\tTAGS")
+	want := *typ
+	if t, ok := vault.LegacyType(want); ok {
+		want = string(t) // a v1 type name lists its v2 type
+	}
 	for _, m := range items {
-		if (*typ != "" && m.Type != *typ) || (*tag != "" && !slices.Contains(m.Tags, *tag)) {
+		if (want != "" && m.Type != want) || (*tag != "" && !slices.Contains(m.Tags, *tag)) {
 			continue
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", clean(m.Name), clean(m.Type), clean(policyText(m)), clean(strings.Join(m.Tags, ",")))
@@ -350,8 +356,8 @@ func cmdImportSSHKey(e *Env, args []string) error {
 	return nil
 }
 
-// putSSHKey stores an SSH key item (public half in Fields["public"], where
-// the SSH agent looks for it) and prints the public key.
+// putSSHKey stores an SSH key item (public half in the plain field
+// public-key, where the SSH agent looks for it) and prints the public key.
 func putSSHKey(e *Env, name string, tags []string, pol string, grace int, priv []byte, pub string) error {
 	c, err := connect(e)
 	if err != nil {
@@ -359,7 +365,7 @@ func putSSHKey(e *Env, name string, tags []string, pol string, grace int, priv [
 	}
 	defer c.Close()
 	_, err = c.Put(agent.PutArgs{Name: name, Type: string(vault.TypeSSHKey), Tags: tags,
-		Fields: map[string]string{"public": pub}, Policy: pol, GraceMinutes: grace}, priv)
+		Fields: map[string]string{vault.FieldPublicKey: pub}, Policy: pol, GraceMinutes: grace}, priv)
 	if err != nil {
 		return putErr(err)
 	}

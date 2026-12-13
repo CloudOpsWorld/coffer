@@ -139,7 +139,7 @@ func (a *sshAgent) List() ([]*xagent.Key, error) {
 	}
 	out := []*xagent.Key{}
 	for _, it := range items {
-		pk, err := ParsePublic(it.Fields["public"])
+		pk, err := ParsePublic(it.Plain(vault.FieldPublicKey))
 		if err != nil {
 			continue
 		}
@@ -186,7 +186,7 @@ func (a *sshAgent) SignWithFlags(key ssh.PublicKey, data []byte, flags xagent.Si
 	}
 	var ids []string
 	for _, it := range items {
-		if pk, err := ParsePublic(it.Fields["public"]); err == nil && bytes.Equal(pk.Marshal(), want) {
+		if pk, err := ParsePublic(it.Plain(vault.FieldPublicKey)); err == nil && bytes.Equal(pk.Marshal(), want) {
 			ids = append(ids, it.ID)
 		}
 	}

@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io/fs"
 	"os"
@@ -41,12 +42,45 @@ func newMachine(t *testing.T) *machine {
 
 func (m *machine) path(name string) string { return filepath.Join(m.dir, name) }
 
-func sampleItems() []vault.Item {
-	return []vault.Item{
-		{Name: "github", Type: vault.TypePassword, Fields: map[string]string{"username": "alice"}, Secret: []byte("hunter2")},
-		{Name: "deploy-key", Type: vault.TypeSSHKey, Policy: vault.Policy{Mode: vault.PolicyGrace, GraceMinutes: 5}, Secret: []byte("ssh private key bytes")},
-		{Name: "notes", Type: vault.TypeNote, Tags: []string{"misc"}, Secret: []byte("some note")},
+// sample is a sample item with the value of its Main field.
+type sample struct {
+	vault.Item
+	main   string
+	secret []byte
+}
+
+func sampleItems() []sample {
+	sec := func(n string, k vault.FieldKind) vault.Field {
+		return vault.Field{Name: n, Kind: k, Level: vault.LevelSecret}
 	}
+	return []sample{
+		{vault.Item{Name: "github", Type: vault.TypeLogin, Fields: []vault.Field{
+			{Name: "username", Kind: vault.KindText, Level: vault.LevelPlain}, sec("password", vault.KindPassword)}},
+			"password", []byte("hunter2")},
+		{vault.Item{Name: "deploy-key", Type: vault.TypeSSHKey, Policy: vault.Policy{Mode: vault.PolicyGrace, GraceMinutes: 5},
+			Fields: []vault.Field{sec("private-key", vault.KindSSHPrivateKey)}},
+			"private-key", pem.EncodeToMemory(&pem.Block{Type: "OPENSSH PRIVATE KEY", Bytes: []byte("ssh private key bytes")})},
+		{vault.Item{Name: "notes", Type: vault.TypeSecureNote, Tags: []string{"misc"}, Fields: []vault.Field{sec("body", vault.KindMultiline)}},
+			"body", []byte("some note")},
+	}
+}
+
+func (s sample) values() map[string][]byte {
+	m := map[string][]byte{s.main: s.secret}
+	if _, ok := s.Field("username"); ok {
+		m["username"] = []byte("alice")
+	}
+	return m
+}
+
+// putNote adds a secure-note item (body as given; none if body is nil).
+func putNote(v *vault.Vault, name string, body []byte) error {
+	if body == nil {
+		return v.Put(vault.Item{Name: name, Type: vault.TypeSecureNote}, nil)
+	}
+	return v.Put(vault.Item{Name: name, Type: vault.TypeSecureNote,
+		Fields: []vault.Field{{Name: "body", Kind: vault.KindMultiline, Level: vault.LevelSecret}}},
+		map[string][]byte{"body": body})
 }
 
 // newVault creates a saved vault with sample items on m.
@@ -59,7 +93,7 @@ func newVault(t *testing.T, m *machine) (*vault.Vault, *recovery.Key, string) {
 	}
 	t.Cleanup(func() { v.Close(); rk.Wipe() })
 	for _, it := range sampleItems() {
-		if err := v.Put(it); err != nil {
+		if err := v.Put(it.Item, it.values()); err != nil {
 			t.Fatalf("Put: %v", err)
 		}
 	}
@@ -100,14 +134,14 @@ func checkItems(t *testing.T, v *vault.Vault) {
 			wp.Mode = vault.PolicyConfirm
 		}
 		if it.Type != w.Type || len(it.Tags) != len(w.Tags) || (len(w.Tags) > 0 && !slices.Equal(it.Tags, w.Tags)) ||
-			it.Policy != wp || it.Fields["username"] != w.Fields["username"] {
+			it.Policy != wp || it.Plain("username") != string(w.values()["username"]) {
 			t.Fatalf("item %s metadata mismatch: %+v", w.Name, it)
 		}
-		s, err := v.Reveal(it.ID)
+		s, err := v.RevealField(it.ID, w.main)
 		if err != nil {
-			t.Fatalf("Reveal %s: %v", w.Name, err)
+			t.Fatalf("RevealField %s: %v", w.Name, err)
 		}
-		if !bytes.Equal(s, w.Secret) {
+		if !bytes.Equal(s, w.secret) {
 			t.Fatalf("secret of %s mismatch", w.Name)
 		}
 	}
@@ -481,7 +515,8 @@ func TestRestoreOlderBackupOnSameMachine(t *testing.T) {
 	out := writeBackup(t, v, m)
 	backupGen := v.Generation()
 	// Change content after the backup.
-	if err := v.Put(vault.Item{Name: "added-later", Type: vault.TypeToken, Secret: []byte("new")}); err != nil {
+	if err := v.Put(vault.Item{Name: "added-later", Type: vault.TypeAPIToken,
+		Fields: []vault.Field{{Name: "token", Kind: vault.KindPassword, Level: vault.LevelSecret}}}, map[string][]byte{"token": []byte("new")}); err != nil {
 		t.Fatal(err)
 	}
 	notes, _ := v.Get("notes")
@@ -626,7 +661,7 @@ func TestNormalOpenStillRejectsRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A structural change (R20: only these step the counter).
-	if err := v.Put(vault.Item{Name: "later", Type: vault.TypeNote}); err != nil {
+	if err := putNote(v, "later", nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := v.Save(); err != nil {
@@ -649,7 +684,7 @@ func TestEmbeddedVaultCopiedOutIsRefused(t *testing.T) {
 	v, rk, _ := newVault(t, m)
 	out := writeBackup(t, v, m)
 	// A structural change puts the counter ahead of the backup (R20).
-	if err := v.Put(vault.Item{Name: "later", Type: vault.TypeNote}); err != nil {
+	if err := putNote(v, "later", nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := v.Save(); err != nil {
@@ -795,7 +830,7 @@ func mustInspectBackup(t *testing.T, out string) vault.FileInfo {
 func TestWriteRefusesUnsavedChanges(t *testing.T) {
 	m := newMachine(t)
 	v, _, _ := newVault(t, m)
-	if err := v.Put(vault.Item{Name: "unsaved", Type: vault.TypeNote, Secret: []byte("x")}); err != nil {
+	if err := putNote(v, "unsaved", []byte("x")); err != nil {
 		t.Fatal(err)
 	}
 	out := m.path("snap" + Ext)

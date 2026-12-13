@@ -251,6 +251,11 @@ func (s *Server) unlockMethod(v *vault.Vault) string {
 		// the machine rollback counter into the header (R20).
 		m += "; migrated to the machine rollback counter"
 	}
+	if v.ItemsMigrated() {
+		// A v1 body: its items were migrated to typed fields, written
+		// (v2) by this session's first save.
+		m += "; items migrated to the v2 body format"
+	}
 	if k := v.CounterUpgrade(); k != "" {
 		// Guarded by the earlier (soft) counter; `coffer device upgrade`
 		// moves it (never automatic: see vault.RebaseCounter).

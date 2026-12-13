@@ -668,7 +668,8 @@ func (s *Server) use(ctx context.Context, nameOrID string, r policy.Requester, k
 		s.auditBestEffort(e)
 		return vault.Item{}, nil, ret
 	}
-	secret, err := v.Reveal(it.ID)
+	main, _ := mainField(it.Type)
+	secret, err := v.RevealField(it.ID, main)
 	if err != nil {
 		e := event(audit.KindDenied, &r)
 		e.Item, e.ItemID, e.Decision, e.Key = it.Name, it.ID, "error", keyFP

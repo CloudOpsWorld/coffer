@@ -25,7 +25,7 @@ func mustRead(t *testing.T, p string) []byte {
 func TestRotateRecoveryRevokesOldKeyAndBackups(t *testing.T) {
 	e := newEnv(t, soft.NewFakeHardware())
 	v, oldRK := e.create(t)
-	if err := v.Put(Item{Name: "before", Type: TypeToken, Secret: []byte("OLD-SECRET")}); err != nil {
+	if err := v.Put(tokenItem("before"), tokenValue("OLD-SECRET")); err != nil {
 		t.Fatal(err)
 	}
 	if err := v.Save(); err != nil {
@@ -50,7 +50,7 @@ func TestRotateRecoveryRevokesOldKeyAndBackups(t *testing.T) {
 	if err := v.Save(); err != nil {
 		t.Fatal(err)
 	}
-	if err := v.Put(Item{Name: "after", Type: TypeToken, Secret: []byte("NEW-SECRET-42")}); err != nil {
+	if err := v.Put(tokenItem("after"), tokenValue("NEW-SECRET-42")); err != nil {
 		t.Fatal(err)
 	}
 	if err := v.Save(); err != nil {
@@ -99,7 +99,7 @@ func TestRotateRecoveryRevokesOldKeyAndBackups(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s, err := w.Reveal(it.ID)
+		s, err := w.RevealField(it.ID, FieldToken)
 		if err != nil || string(s) != want {
 			t.Fatalf("%s: %q %v", name, s, err)
 		}
@@ -145,7 +145,7 @@ func TestForgedVaultRefusedByRecoveryKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ark.Wipe()
-	if err := a.Put(Item{Name: "planted", Type: TypeToken, Secret: []byte("attacker-known")}); err != nil {
+	if err := a.Put(tokenItem("planted"), tokenValue("attacker-known")); err != nil {
 		t.Fatal(err)
 	}
 	rs, err := newKEMSlot(slotRecovery, a.hdr.VaultID, victimPub, a.vdk, nil)
@@ -178,10 +178,10 @@ func TestPutBoundsName(t *testing.T) {
 	e := newEnv(t, soft.NewNone())
 	v, _ := e.create(t)
 	long := string(bytes.Repeat([]byte("n"), MaxNameLen+1))
-	if err := v.Put(Item{Name: long, Type: TypeToken}); err == nil {
+	if err := v.Put(Item{Name: long, Type: TypeAPIToken}, nil); err == nil {
 		t.Fatal("Put accepted an over-long name")
 	}
-	if err := v.Put(Item{Name: long[:MaxNameLen], Type: TypeToken}); err != nil {
+	if err := v.Put(Item{Name: long[:MaxNameLen], Type: TypeAPIToken}, nil); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -168,14 +168,14 @@ func readCredentialRequest(r io.Reader) (map[string]string, error) {
 	return req, sc.Err()
 }
 
-// credentialMatch reports whether item m answers request req: a token or
-// password item whose url host[:port] equals req's host exactly
+// credentialMatch reports whether item m answers request req: an api-token
+// or login item (v1 token and password items migrate to those) whose url host[:port] equals req's host exactly
 // (case-insensitive; no suffix/prefix matching, ports must agree), whose url
 // scheme equals req's protocol (a scheme-less url means https, so a secret
 // is never sent over plain http unless the item says http), and whose
 // username equals req's username (if git sent one).
 func credentialMatch(m agent.ItemMeta, req map[string]string) bool {
-	if m.Type != string(vault.TypeToken) && m.Type != string(vault.TypePassword) {
+	if m.Type != string(vault.TypeAPIToken) && m.Type != string(vault.TypeLogin) {
 		return false
 	}
 	scheme, host := urlHost(m.Fields["url"])

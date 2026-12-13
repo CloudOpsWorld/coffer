@@ -14,8 +14,8 @@
 //	shutdown                      lock, then stop the agent (after answering)
 //	list                          Data: []ItemMeta
 //	show            name          Data: ItemMeta (no secret)
-//	get             name          Data: ItemMeta, Secret: the item secret
-//	put             see PutArgs   Data: ItemMeta; Secret = new value (nil on update keeps it)
+//	get             name          Data: ItemMeta, Secret: the value of the type's Main field
+//	put             see PutArgs   Data: ItemMeta; Secret = new Main field value (nil on update keeps it)
 //	delete          name
 //	backup          out           (Save, then signed backup to out)
 //	audit-verify                  Data: audit.Report
@@ -147,7 +147,8 @@ type EnrollInfo struct {
 	Expires     time.Time `json:"expires"`       // transfer slot expiry
 }
 
-// ItemMeta is an item's non-secret metadata.
+// ItemMeta is an item's non-secret metadata. Fields is the compat view of
+// the item's plain (non-file) fields; secret and locked fields are not in it.
 type ItemMeta struct {
 	ID           string            `json:"id"`
 	Name         string            `json:"name"`
@@ -162,15 +163,31 @@ type ItemMeta struct {
 }
 
 func metaOf(it vault.Item) ItemMeta {
-	return ItemMeta{ID: it.ID, Name: it.Name, Type: string(it.Type), Tags: it.Tags, Fields: it.Fields,
+	return ItemMeta{ID: it.ID, Name: it.Name, Type: string(it.Type), Tags: it.Tags, Fields: plainFields(it),
 		Policy: it.Policy.Mode, GraceMinutes: it.Policy.GraceMinutes, Version: it.Version,
 		Created: it.Created, Updated: it.Updated}
 }
 
+// plainFields is the compat view of it's plain, non-file fields (nil if none).
+func plainFields(it vault.Item) map[string]string {
+	var m map[string]string
+	for _, f := range it.Fields {
+		if f.Level == vault.LevelPlain && f.Kind != vault.KindFile {
+			if m == nil {
+				m = map[string]string{}
+			}
+			m[f.Name] = string(f.Value)
+		}
+	}
+	return m
+}
+
 // PutArgs describes a put. With ID empty a new item is created (Name and
-// Type required). With ID set, the item is updated: empty Name/Type/Policy
-// keep the current value, a non-nil Tags replaces the tags, and Fields are
-// merged (an empty value deletes the field).
+// Type required; the v1 type names password, note and token are accepted
+// for login, secure-note and api-token). With ID set, the item is updated:
+// empty Name/Type/Policy keep the current value, a non-nil Tags replaces
+// the tags, and Fields (plain fields only) are merged (an empty value
+// deletes the field). The request's Secret is the type's Main field.
 type PutArgs struct {
 	ID, Name, Type string
 	Tags           []string

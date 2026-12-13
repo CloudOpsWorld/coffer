@@ -233,8 +233,9 @@ type CheckedBackup struct {
 }
 
 // CheckBackup opens an exported vault in memory with the recovery key and
-// decrypts every item secret (a full test restore without touching disk,
-// a device backend or the rollback counter).
+// decrypts every secret field (a full test restore without touching disk,
+// a device backend or the rollback counter). A v1 backup is migrated in
+// memory as on open, which opens every v1 item secret.
 func CheckBackup(data []byte, rk *recovery.Key) (CheckedBackup, error) {
 	v, _, err := openExport(data, rk, "", nil)
 	if err != nil {
@@ -242,11 +243,17 @@ func CheckBackup(data []byte, rk *recovery.Key) (CheckedBackup, error) {
 	}
 	defer v.Close()
 	for i := range v.items {
-		s, err := openItem(v.vdk, v.hdr.VaultID, &v.items[i])
-		if err != nil {
-			return CheckedBackup{}, err
+		it := &v.items[i]
+		for j := range it.Fields {
+			if it.Fields[j].Level != LevelSecret {
+				continue
+			}
+			s, err := openField(v.vdk, v.hdr.VaultID, it, &it.Fields[j])
+			if err != nil {
+				return CheckedBackup{}, err
+			}
+			secmem.Wipe(s)
 		}
-		secmem.Wipe(s)
 	}
 	return CheckedBackup{VaultID: slices.Clone(v.hdr.VaultID), Generation: v.hdr.Generation, ItemCount: len(v.items)}, nil
 }
@@ -383,6 +390,9 @@ func restore(data []byte, rk *recovery.Key, dest string, pass []byte, be hw.Back
 		return nil, err
 	}
 	v.setWritten(gen, c+1)
+	// The file just written holds everything (a v1 backup's items are
+	// written migrated, at a counter checkpoint): nothing is unsaved.
+	v.dirty, v.structural = false, false
 	if err := increment(ctr, c+1); err != nil {
 		if !force {
 			os.Remove(dest)

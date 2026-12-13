@@ -45,7 +45,7 @@ var reqA = Requester{PID: 1, Exe: "/bin/ssh", Chain: []string{"zsh", "tmux"}}
 
 func TestConfirmEveryUsePromptsEachTime(t *testing.T) {
 	g, fp, _ := setup(nil)
-	it := vault.Item{ID: "p", Name: "pw", Type: vault.TypePassword, Policy: vault.Policy{Mode: vault.PolicyConfirm}}
+	it := vault.Item{ID: "p", Name: "pw", Type: vault.TypeLogin, Policy: vault.Policy{Mode: vault.PolicyConfirm}}
 	for i := 0; i < 2; i++ {
 		m, err := g.Authorize(context.Background(), it, reqA, sign)
 		if err != nil || m != "presence" {
@@ -96,7 +96,7 @@ func TestGraceIsPerExecutable(t *testing.T) {
 
 func TestGraceIgnoredForToken(t *testing.T) {
 	g, fp, _ := setup(nil)
-	it := vault.Item{ID: "t", Name: "tok", Type: vault.TypeToken, Policy: vault.Policy{Mode: vault.PolicyGrace, GraceMinutes: 5}}
+	it := vault.Item{ID: "t", Name: "tok", Type: vault.TypeAPIToken, Policy: vault.Policy{Mode: vault.PolicyGrace, GraceMinutes: 5}}
 	must(t, g, context.Background(), it, reqA)
 	must(t, g, context.Background(), it, reqA)
 	if fp.n() != 2 {
@@ -263,7 +263,7 @@ func TestCleanBidiAndZeroWidth(t *testing.T) {
 func TestPromptItemCleaned(t *testing.T) {
 	g, fp, _ := setup(nil)
 	name := "pw" + string(rune(0x202E)) + "txt.exe" + string(rune(0x200B))
-	it := vault.Item{ID: "p", Name: name, Type: vault.TypePassword, Policy: vault.Policy{Mode: vault.PolicyConfirm}}
+	it := vault.Item{ID: "p", Name: name, Type: vault.TypeLogin, Policy: vault.Policy{Mode: vault.PolicyConfirm}}
 	if _, err := g.Authorize(context.Background(), it, reqA, sign); err != nil {
 		t.Fatal(err)
 	}
@@ -277,7 +277,7 @@ func TestAuthorizePromptCapped(t *testing.T) {
 	p := presenceFunc(func(_ context.Context, pr hw.Prompt) error { got = pr; return nil })
 	g := New(p, time.Now)
 	chain := []string{strings.Repeat("a", 200), strings.Repeat("b", 200)}
-	if _, err := g.Authorize(context.Background(), vault.Item{ID: "i", Name: "n", Type: vault.TypePassword},
+	if _, err := g.Authorize(context.Background(), vault.Item{ID: "i", Name: "n", Type: vault.TypeLogin},
 		Requester{Exe: strings.Repeat("e", 200), Chain: chain}, sign); err != nil {
 		t.Fatal(err)
 	}

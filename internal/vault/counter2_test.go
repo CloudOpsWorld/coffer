@@ -75,7 +75,7 @@ func TestStructuralSaveIncrements(t *testing.T) {
 		name string
 		do   func() error
 	}{
-		{"Put", func() error { return v.Put(sampleItems()[0]) }},
+		{"Put", func() error { it := sampleItems()[0]; return v.Put(it, sampleValues(it)) }},
 		{"Delete", func() error { return v.Delete(v.Items()[0].ID) }},
 		{"ChangePassphrase", func() error { return v.ChangePassphrase(pass) }},
 		{"EnrollDevice", func() error { return v.EnrollDevice(pass, e.be) }},

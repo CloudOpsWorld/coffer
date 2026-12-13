@@ -133,16 +133,17 @@ func newEnv(t *testing.T, p *countingPresence, extra func(v *vault.Vault, edLine
 			t.Fatal(err)
 		}
 	}
-	must(v.Put(vault.Item{Name: "github", Type: vault.TypePassword, Secret: []byte("hunter2")}))
+	must(v.Put(vault.Item{Name: "github", Type: vault.TypeLogin, Fields: []vault.Field{{Name: "password", Kind: vault.KindPassword, Level: vault.LevelSecret}}},
+		map[string][]byte{"password": []byte("hunter2")}))
 	edPriv, edLine, err := sshagent.Generate(sshagent.KindEd25519)
 	must(err)
 	if extra != nil {
 		extra(v, edLine)
 	}
-	must(v.Put(vault.Item{Name: "ed", Type: vault.TypeSSHKey, Fields: map[string]string{"public": edLine}, Secret: edPriv}))
+	must(v.Put(sshItem("ed"), sshValues(edLine, edPriv)))
 	rsaPriv, rsaLine, err := sshagent.Import(rsaPKCS1(t), nil)
 	must(err)
-	must(v.Put(vault.Item{Name: "rsa", Type: vault.TypeSSHKey, Fields: map[string]string{"public": rsaLine}, Secret: rsaPriv}))
+	must(v.Put(sshItem("rsa"), sshValues(rsaLine, rsaPriv)))
 	must(v.Save())
 	v.Close()
 	e.edLine, e.rsaLin = edLine, rsaLine
@@ -417,7 +418,7 @@ func TestSignRefusesMismatchedItem(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := v.Put(vault.Item{Name: "evil", Type: vault.TypeSSHKey, Fields: map[string]string{"public": edLine}, Secret: priv}); err != nil {
+		if err := v.Put(sshItem("evil"), sshValues(edLine, priv)); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -781,4 +782,16 @@ func TestRealSSHClient(t *testing.T) {
 	if n := e.p.count(); n != 2 {
 		t.Fatalf("presence prompts = %d, want 2 (one per signature)", n)
 	}
+}
+
+// sshItem is an ssh-key item with a private and a public key (sshValues).
+func sshItem(name string) vault.Item {
+	return vault.Item{Name: name, Type: vault.TypeSSHKey, Fields: []vault.Field{
+		{Name: vault.FieldPrivateKey, Kind: vault.KindSSHPrivateKey, Level: vault.LevelSecret},
+		{Name: vault.FieldPublicKey, Kind: vault.KindSSHPublicKey, Level: vault.LevelPlain},
+	}}
+}
+
+func sshValues(pub string, priv []byte) map[string][]byte {
+	return map[string][]byte{vault.FieldPrivateKey: priv, vault.FieldPublicKey: []byte(pub)}
 }

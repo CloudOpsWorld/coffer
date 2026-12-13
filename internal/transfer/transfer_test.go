@@ -49,7 +49,7 @@ func oldVault(t *testing.T, m *machine) *vault.Vault {
 		t.Fatalf("Create: %v", err)
 	}
 	rk.Wipe()
-	if err := v.Put(vault.Item{Name: "gh", Type: vault.TypeToken, Secret: []byte("tok-123")}); err != nil {
+	if err := v.Put(vault.Item{Name: "gh", Type: vault.TypeAPIToken, Fields: []vault.Field{{Name: "token", Kind: vault.KindPassword, Level: vault.LevelSecret}}}, map[string][]byte{"token": []byte("tok-123")}); err != nil {
 		t.Fatal(err)
 	}
 	// An audit anchor and a rekey (two log keys), as a used vault has.
@@ -100,9 +100,9 @@ func revealByName(t *testing.T, v *vault.Vault, name string) string {
 	if err != nil {
 		t.Fatalf("Get %s: %v", name, err)
 	}
-	s, err := v.Reveal(it.ID)
+	s, err := v.RevealField(it.ID, "token")
 	if err != nil {
-		t.Fatalf("Reveal: %v", err)
+		t.Fatalf("RevealField: %v", err)
 	}
 	return string(s)
 }
@@ -480,7 +480,7 @@ func TestCompleteRejectsAttackerVault(t *testing.T) {
 	}
 	rk.Wipe()
 	defer ev.Close()
-	if err := ev.Put(vault.Item{Name: "gh", Type: vault.TypeToken, Secret: []byte("attacker-token")}); err != nil {
+	if err := ev.Put(vault.Item{Name: "gh", Type: vault.TypeAPIToken, Fields: []vault.Field{{Name: "token", Kind: vault.KindPassword, Level: vault.LevelSecret}}}, map[string][]byte{"token": []byte("attacker-token")}); err != nil {
 		t.Fatal(err)
 	}
 	pub, _, err := DecodeCode(req.Encode()) // only the public code is needed

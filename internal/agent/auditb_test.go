@@ -59,7 +59,7 @@ func TestSignGrantNeverCoversExport(t *testing.T) {
 	if _, err := c.Unlock(pass); err != nil {
 		t.Fatal(err)
 	}
-	m, err := c.Put(PutArgs{Name: "deploy", Type: "ssh-key", Policy: "grace", GraceMinutes: 1440}, []byte("PRIVATE KEY"))
+	m, err := c.Put(PutArgs{Name: "deploy", Type: "ssh-key", Policy: "grace", GraceMinutes: 1440}, testKey("PRIVATE KEY"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +78,7 @@ func TestSignGrantNeverCoversExport(t *testing.T) {
 	}
 	for i := 0; i < 2; i++ {
 		sec, err := c.Get("deploy")
-		if err != nil || string(sec) != "PRIVATE KEY" {
+		if err != nil || string(sec) != string(testKey("PRIVATE KEY")) {
 			t.Fatalf("get: %q %v", sec, err)
 		}
 	}
@@ -261,12 +261,12 @@ func TestPromptKeepsSecurityChangesVisible(t *testing.T) {
 	if _, err := c.Unlock(pass); err != nil {
 		t.Fatal(err)
 	}
-	m, err := c.Put(PutArgs{Name: "deploy", Type: "ssh-key"}, []byte("k"))
+	m, err := c.Put(PutArgs{Name: "deploy", Type: "ssh-key"}, testKey("k"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	long := "deploy-old-2026-key-" + strings.Repeat("x", 200)
-	if _, err := c.Put(PutArgs{ID: m.ID, Name: long, Policy: "grace", GraceMinutes: 1440}, []byte("new")); err != nil {
+	if _, err := c.Put(PutArgs{ID: m.ID, Name: long, Policy: "grace", GraceMinutes: 1440}, testKey("new")); err != nil {
 		t.Fatal(err)
 	}
 	ps := p.all()

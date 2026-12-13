@@ -114,10 +114,16 @@ type header struct {
 	LogHead       *logHead `json:"log_head,omitempty"`
 }
 
-// body is the plaintext of sealedBody. Item secrets inside it are sealed a
-// second time under per-item keys; the log key and backup-signing key are
-// sealed under their own VDK-derived keys.
+// BodyVersion is the body format written (body_version). A body without
+// body_version is v1 (single sealed secret per item, migrate.go) and is
+// migrated in memory on open.
+const BodyVersion = 2
+
+// body is the plaintext of sealedBody. Secret fields inside it are sealed a
+// second time under per-item keys (fields.go); the log key and
+// backup-signing key are sealed under their own VDK-derived keys.
 type body struct {
+	Version              int        `json:"body_version"`
 	Generation           uint64     `json:"generation"`
 	Items                []itemJSON `json:"items"`
 	LogKeySealed         []byte     `json:"log_key_sealed"`
@@ -126,17 +132,40 @@ type body struct {
 	BackupSignPrivSealed []byte     `json:"backup_sign_priv_sealed"`
 }
 
+// itemJSON is one v2 item record.
 type itemJSON struct {
-	ID      string            `json:"id"`
-	Name    string            `json:"name"`
-	Type    ItemType          `json:"type"`
-	Tags    []string          `json:"tags,omitempty"`
-	Fields  map[string]string `json:"fields,omitempty"`
-	Secret  []byte            `json:"secret"` // sealed
-	Policy  Policy            `json:"policy"`
-	Version uint64            `json:"version"`
-	Created time.Time         `json:"created"`
-	Updated time.Time         `json:"updated"`
+	ID      string      `json:"id"`
+	Name    string      `json:"name"`
+	Type    ItemType    `json:"type"`
+	Tags    []string    `json:"tags,omitempty"`
+	Fields  []fieldJSON `json:"fields"`
+	Lock    *lockJSON   `json:"lock,omitempty"`
+	Policy  Policy      `json:"policy"`
+	Version uint64      `json:"version"`
+	Created time.Time   `json:"created"`
+	Updated time.Time   `json:"updated"`
+}
+
+// fieldJSON is one field record: a plain field carries Value, a secret
+// field Sealed (sealField), a locked field neither (its value is in the
+// item lock's blob).
+type fieldJSON struct {
+	Name     string    `json:"name"`
+	Kind     FieldKind `json:"kind"`
+	Level    Level     `json:"level"`
+	Value    []byte    `json:"value,omitempty"`
+	Sealed   []byte    `json:"sealed,omitempty"`
+	FileName string    `json:"file_name,omitempty"`
+}
+
+// lockJSON is an item lock: the Argon2id parameters and salt of the lock
+// key, the lock version and the sealed blob of the locked fields (Task 3
+// adds the cryptography).
+type lockJSON struct {
+	KDF     LockKDF `json:"kdf"`
+	Salt    []byte  `json:"salt"`
+	Version uint64  `json:"version"`
+	Blob    []byte  `json:"blob"`
 }
 
 func formatErr(why string) error { return fmt.Errorf("%w: %s", ErrFormat, why) }
@@ -332,8 +361,11 @@ func validDecimal(s string) bool {
 	return err == nil
 }
 
-// validate checks body structure after decryption.
+// validate checks the structure of a v2 body after decryption.
 func (b *body) validate() error {
+	if b.Version != BodyVersion {
+		return formatErr("body version")
+	}
 	ids := make(map[string]bool, len(b.Items))
 	names := make(map[string]bool, len(b.Items))
 	for i := range b.Items {
@@ -344,10 +376,77 @@ func (b *body) validate() error {
 		if err := it.Policy.validate(); err != nil || checkPolicyType(it.Policy, it.Type) != nil {
 			return formatErr("item policy")
 		}
+		if err := it.validateFields(); err != nil {
+			return err
+		}
 		ids[it.ID], names[it.Name] = true, true
 	}
 	if len(b.LogKeyCheck) != 32 || len(b.LogKeySealed) == 0 || len(b.BackupSignPrivSealed) == 0 {
 		return formatErr("body keys")
+	}
+	return nil
+}
+
+// validateFields checks an item's field records and lock. Values are not
+// validated against their kinds (ValidateValue runs on Put only), so data
+// stored by an older version always opens.
+func (it *itemJSON) validateFields() error {
+	if len(it.Fields) > MaxFields {
+		return formatErr("too many fields")
+	}
+	seen := make(map[string]bool, len(it.Fields))
+	locked := false
+	for i := range it.Fields {
+		f := &it.Fields[i]
+		if ValidFieldName(f.Name) != nil || seen[f.Name] || !f.Kind.Valid() {
+			return formatErr("field record")
+		}
+		seen[f.Name] = true
+		if (f.Kind == KindFile) != (f.FileName != "") || len(f.FileName) > MaxFileName {
+			return formatErr("field file name")
+		}
+		switch f.Level {
+		case LevelPlain:
+			if len(f.Value) == 0 || f.Sealed != nil {
+				return formatErr("plain field")
+			}
+		case LevelSecret:
+			if len(f.Sealed) == 0 || f.Value != nil {
+				return formatErr("secret field")
+			}
+		case LevelLocked:
+			if f.Value != nil || f.Sealed != nil {
+				return formatErr("locked field")
+			}
+			locked = true
+		default:
+			return formatErr("field level")
+		}
+	}
+	if locked != (it.Lock != nil) {
+		return formatErr("item lock without locked fields, or locked fields without a lock")
+	}
+	if it.Lock != nil {
+		return it.Lock.validate()
+	}
+	return nil
+}
+
+func (l *lockJSON) validate() error {
+	k := l.KDF
+	switch {
+	case k.Time < 1 || k.Time > maxTime:
+		return formatErr("lock kdf time out of range")
+	case k.Threads < 1 || k.Threads > maxThreads:
+		return formatErr("lock kdf threads out of range")
+	case k.Memory < minMemKiB || k.Memory > maxMemKiB:
+		return formatErr("lock kdf memory out of range")
+	case len(l.Salt) != saltLen:
+		return formatErr("lock salt length")
+	case l.Version < 1:
+		return formatErr("lock version")
+	case len(l.Blob) == 0 || len(l.Blob) > MaxLockBlob:
+		return formatErr("lock blob length")
 	}
 	return nil
 }

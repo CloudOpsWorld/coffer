@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"coffer/internal/crypto/sym"
 	"coffer/internal/hw"
 	"coffer/internal/hw/soft"
+	"coffer/internal/secmem"
 	"coffer/internal/store"
 )
 
@@ -68,17 +70,25 @@ func (e *env) open(t *testing.T, p []byte) *Vault {
 	return v
 }
 
+// sampleItems returns 16 typed items, four of each of login, ssh-key,
+// secure-note and api-token, each with its Main field and one or two plain
+// fields; sampleValues gives their values.
 func sampleItems() []Item {
 	var out []Item
-	types := []ItemType{TypePassword, TypeSSHKey, TypeNote, TypeToken}
+	types := []ItemType{TypeLogin, TypeSSHKey, TypeSecureNote, TypeAPIToken}
 	for _, ty := range types {
+		ti, _ := TypeOf(ty)
 		for i := 0; i < 4; i++ {
+			c := string(rune('a' + i))
 			it := Item{
-				Name:   string(ty) + "-" + string(rune('a'+i)),
-				Type:   ty,
-				Tags:   []string{"t" + string(rune('0'+i))},
-				Fields: map[string]string{"username": "u" + string(rune('a'+i)), "url": "https://example.test"},
-				Secret: []byte("secret of " + string(ty) + string(rune('a'+i))),
+				Name: string(ty) + "-" + c,
+				Type: ty,
+				Tags: []string{"t" + string(rune('0'+i))},
+				Fields: []Field{
+					{Name: FieldUsername, Kind: KindText, Level: LevelPlain},
+					{Name: ti.Main, Kind: mainKind(ty), Level: LevelSecret},
+					{Name: FieldURL, Kind: KindURL, Level: LevelPlain},
+				},
 			}
 			if ty == TypeSSHKey {
 				it.Policy = Policy{Mode: PolicyGrace, GraceMinutes: 5}
@@ -89,24 +99,61 @@ func sampleItems() []Item {
 	return out
 }
 
+func mainKind(ty ItemType) FieldKind {
+	ti, _ := TypeOf(ty)
+	for _, f := range ti.Fields {
+		if f.Name == ti.Main {
+			return f.Kind
+		}
+	}
+	return KindText
+}
+
+// sampleSecret is the Main value of a sample item (a PEM block for ssh-key).
+func sampleSecret(it Item) []byte {
+	s := []byte("secret of " + it.Name)
+	if it.Type == TypeSSHKey {
+		return pem.EncodeToMemory(&pem.Block{Type: "OPENSSH PRIVATE KEY", Bytes: s})
+	}
+	return s
+}
+
+func sampleValues(it Item) map[string][]byte {
+	ti, _ := TypeOf(it.Type)
+	return map[string][]byte{
+		FieldUsername: []byte("u" + it.Name[len(it.Name)-1:]),
+		ti.Main:       sampleSecret(it),
+		FieldURL:      []byte("https://example.test"),
+	}
+}
+
+// tokenItem is an api-token item whose token is given by tokenValue.
+func tokenItem(name string) Item {
+	return Item{Name: name, Type: TypeAPIToken, Fields: []Field{{Name: FieldToken, Kind: KindPassword, Level: LevelSecret}}}
+}
+
+func tokenValue(s string) map[string][]byte { return map[string][]byte{FieldToken: []byte(s)} }
+
 func putAll(t *testing.T, v *Vault, items []Item) {
 	t.Helper()
 	for _, it := range items {
-		if err := v.Put(it); err != nil {
+		if err := v.Put(it, sampleValues(it)); err != nil {
 			t.Fatalf("Put %s: %v", it.Name, err)
 		}
 	}
 }
 
+// mustReveal reveals the Main field of the item.
 func mustReveal(t *testing.T, v *Vault, nameOrID string) []byte {
 	t.Helper()
 	it, err := v.Get(nameOrID)
 	if err != nil {
 		t.Fatalf("Get %s: %v", nameOrID, err)
 	}
-	s, err := v.Reveal(it.ID)
+	ti, _ := TypeOf(it.Type)
+	s, err := v.RevealField(it.ID, ti.Main)
 	if err != nil {
-		t.Fatalf("Reveal %s: %v", nameOrID, err)
+		t.Fatalf("RevealField %s: %v", nameOrID, err)
 	}
 	return s
 }
@@ -114,7 +161,7 @@ func mustReveal(t *testing.T, v *Vault, nameOrID string) []byte {
 func checkAllSecrets(t *testing.T, v *Vault, items []Item) {
 	t.Helper()
 	for _, it := range items {
-		if got := mustReveal(t, v, it.Name); !bytes.Equal(got, it.Secret) {
+		if got := mustReveal(t, v, it.Name); !bytes.Equal(got, sampleSecret(it)) {
 			t.Fatalf("secret of %s mismatch", it.Name)
 		}
 	}
@@ -141,7 +188,7 @@ func TestCreateOpenRoundTrip(t *testing.T) {
 		if b.ID != a.ID || b.Name != a.Name || b.Type != a.Type || b.Version != a.Version ||
 			!slices.Equal(b.Tags, a.Tags) || b.Policy != a.Policy ||
 			!b.Created.Equal(a.Created) || !b.Updated.Equal(a.Updated) ||
-			len(b.Fields) != len(a.Fields) || b.Fields["username"] != a.Fields["username"] {
+			len(b.Fields) != len(a.Fields) || b.Plain("username") != a.Plain("username") || a.Plain("username") == "" {
 			t.Fatalf("metadata mismatch:\n before %+v\n after  %+v", b, a)
 		}
 		if a.Version != 1 || a.ID == "" || a.Created.IsZero() {
@@ -149,7 +196,7 @@ func TestCreateOpenRoundTrip(t *testing.T) {
 		}
 	}
 	checkAllSecrets(t, w, items)
-	if it, _ := w.Get("note-a"); it.Policy.Mode != PolicyConfirm {
+	if it, _ := w.Get("secure-note-a"); it.Policy.Mode != PolicyConfirm {
 		t.Fatalf("default policy = %q, want confirm", it.Policy.Mode)
 	}
 }
@@ -158,27 +205,25 @@ func TestPutUpdateBumpsVersionAndKeepsSecret(t *testing.T) {
 	e := newEnv(t, soft.NewNone())
 	v, _ := e.create(t)
 	putAll(t, v, sampleItems()[:1])
-	it, _ := v.Get("password-a")
-	it.Fields = map[string]string{"username": "changed"}
-	it.Secret = nil
-	if err := v.Put(it); err != nil {
+	it, _ := v.Get("login-a")
+	if err := v.Put(it, map[string][]byte{"username": []byte("changed")}); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := v.Get(it.ID)
-	if got.Version != 2 || got.Fields["username"] != "changed" {
+	if got.Version != 2 || got.Plain("username") != "changed" {
 		t.Fatalf("update not applied: %+v", got)
 	}
-	if s := mustReveal(t, v, it.ID); string(s) != "secret of passworda" {
+	if s := mustReveal(t, v, it.ID); string(s) != "secret of login-a" {
 		t.Fatal("secret lost on metadata-only update")
 	}
-	dup := Item{Name: "password-a", Type: TypeNote, Secret: []byte("x")}
-	if err := v.Put(dup); err == nil {
+	dup := Item{Name: "login-a", Type: TypeSecureNote}
+	if err := v.Put(dup, nil); err == nil {
 		t.Fatal("duplicate name accepted")
 	}
 	if err := v.Delete(it.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := v.Get("password-a"); !errors.Is(err, ErrNotFound) {
+	if _, err := v.Get("login-a"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("after delete: %v", err)
 	}
 	if err := v.Delete(it.ID); !errors.Is(err, ErrNotFound) {
@@ -395,6 +440,23 @@ func TestItemSwapImpossible(t *testing.T) {
 	if _, err := Open(b.path, pass, b.be, b.ctr); !errors.Is(err, ErrFormat) {
 		t.Fatalf("spliced body: err = %v, want ErrFormat", err)
 	}
+	// An item record of vault A (its secret fields sealed under A's VDK)
+	// planted in vault B's body by someone holding B's VDK opens no field.
+	if err := os.WriteFile(b.path, fb, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec := va.items[0]
+	editBody(t, b.path, vb.vdk, func(m map[string]any) {
+		raw, _ := json.Marshal(rec)
+		var r any
+		json.Unmarshal(raw, &r)
+		m["items"] = append(m["items"].([]any), r)
+	})
+	vb.Close()
+	w := b.open(t, pass)
+	if _, err := w.RevealField(rec.ID, FieldPassword); !errors.Is(err, ErrFormat) {
+		t.Fatalf("planted item: RevealField err = %v, want ErrFormat", err)
+	}
 }
 
 func TestBodyRollbackWithinSameVaultRefused(t *testing.T) {
@@ -406,7 +468,7 @@ func TestBodyRollbackWithinSameVaultRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	old, _ := os.ReadFile(e.path)
-	if err := v.Delete(mustGet(t, v, "password-a").ID); err != nil {
+	if err := v.Delete(mustGet(t, v, "login-a").ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := v.Save(); err != nil {
@@ -483,31 +545,45 @@ func TestItemsDoesNotRevealSecrets(t *testing.T) {
 			t.Fatal("no items")
 		}
 		for _, it := range items {
-			if it.Secret != nil {
-				t.Fatalf("Items() leaked secret of %s", it.Name)
-			}
 			g, _ := vv.Get(it.ID)
-			if g.Secret != nil {
-				t.Fatalf("Get leaked secret of %s", it.Name)
+			for _, got := range []Item{it, g} {
+				for _, f := range got.Fields {
+					if f.Level != LevelPlain && f.Value != nil {
+						t.Fatalf("%s leaked field %s of %s", got.Name, f.Name, it.Name)
+					}
+					if f.Level == LevelPlain && f.Value == nil {
+						t.Fatalf("plain field %s of %s has no value", f.Name, it.Name)
+					}
+				}
 			}
 		}
 	}
-	// Reveal returns a fresh copy: wiping it does not affect the vault.
-	s := mustReveal(t, v, "token-a")
+	// RevealField returns a fresh copy: wiping it does not affect the vault.
+	s := mustReveal(t, v, "api-token-a")
 	for i := range s {
 		s[i] = 0
 	}
-	if string(mustReveal(t, v, "token-a")) != "secret of tokena" {
-		t.Fatal("Reveal returned shared memory")
+	if string(mustReveal(t, v, "api-token-a")) != "secret of api-token-a" {
+		t.Fatal("RevealField returned shared memory")
 	}
-	// Put copies the caller's secret.
-	sec := []byte("mutable")
-	if err := v.Put(Item{Name: "m", Type: TypeNote, Secret: sec}); err != nil {
+	// Items returns copies of plain values.
+	it := mustGet(t, v, "api-token-a")
+	f, _ := it.Field(FieldUsername)
+	f.Value[0] = 'X'
+	if mustGet(t, v, "api-token-a").Plain(FieldUsername) != "ua" {
+		t.Fatal("Get returned shared plain value")
+	}
+	// Put copies the caller's values (secret and plain).
+	sec, pl := []byte("mutable"), []byte("plain")
+	if err := v.Put(Item{Name: "m", Type: TypeSecureNote, Fields: []Field{
+		{Name: FieldBody, Kind: KindMultiline, Level: LevelSecret},
+		{Name: "note", Kind: KindText, Level: LevelPlain},
+	}}, map[string][]byte{FieldBody: sec, "note": pl}); err != nil {
 		t.Fatal(err)
 	}
-	sec[0] = 'X'
-	if string(mustReveal(t, v, "m")) != "mutable" {
-		t.Fatal("Put aliased caller's secret")
+	sec[0], pl[0] = 'X', 'X'
+	if string(mustReveal(t, v, "m")) != "mutable" || mustGet(t, v, "m").Plain("note") != "plain" {
+		t.Fatal("Put aliased caller's values")
 	}
 	// Plaintext secrets must not appear in the file.
 	file, _ := os.ReadFile(e.path)
@@ -525,9 +601,16 @@ func TestRekeyKeepsData(t *testing.T) {
 		t.Fatal(err)
 	}
 	oldVDK := bytes.Clone(v.vdk)
-	oldSecrets := map[string][]byte{}
+	oldSealed := map[string][]byte{}
 	for _, it := range v.items {
-		oldSecrets[it.ID] = bytes.Clone(it.Secret)
+		for _, f := range it.Fields {
+			if f.Level == LevelSecret {
+				oldSealed[it.ID+"/"+f.Name] = bytes.Clone(f.Sealed)
+			}
+		}
+	}
+	if len(oldSealed) != len(items) {
+		t.Fatalf("sealed fields: %d, want %d", len(oldSealed), len(items))
 	}
 	if err := v.Rekey(); err != nil {
 		t.Fatalf("Rekey: %v", err)
@@ -541,7 +624,7 @@ func TestRekeyKeepsData(t *testing.T) {
 		t.Fatal(err)
 	}
 	v.Close()
-	// The old VDK can no longer open the body or any item secret.
+	// The old VDK can no longer open the body or any secret field.
 	cur, _ := os.ReadFile(e.path)
 	h, hb, sealed, err := parseFile(cur)
 	if err != nil {
@@ -558,17 +641,33 @@ func TestRekeyKeepsData(t *testing.T) {
 	if err := json.Unmarshal(newBody, &b); err != nil {
 		t.Fatal(err)
 	}
-	if len(b.Items) != len(items) {
-		t.Fatalf("items in body: %d", len(b.Items))
+	if len(b.Items) != len(items) || b.Version != BodyVersion {
+		t.Fatalf("items in body: %d, body version %d", len(b.Items), b.Version)
 	}
+	n := 0
 	for i := range b.Items {
 		it := &b.Items[i]
-		if bytes.Equal(it.Secret, oldSecrets[it.ID]) {
-			t.Fatalf("item %s ciphertext unchanged", it.Name)
+		for j := range it.Fields {
+			f := &it.Fields[j]
+			if f.Level != LevelSecret {
+				continue
+			}
+			n++
+			if bytes.Equal(f.Sealed, oldSealed[it.ID+"/"+f.Name]) {
+				t.Fatalf("item %s field %s ciphertext unchanged", it.Name, f.Name)
+			}
+			if _, err := openField(oldVDK, h.VaultID, it, f); err == nil {
+				t.Fatalf("old VDK opens item %s field %s", it.Name, f.Name)
+			}
+			pt, err := openField(rekeyedVDK, h.VaultID, it, f)
+			if err != nil {
+				t.Fatalf("new VDK cannot open item %s field %s: %v", it.Name, f.Name, err)
+			}
+			secmem.Wipe(pt)
 		}
-		if _, err := openItem(oldVDK, h.VaultID, it); err == nil {
-			t.Fatalf("old VDK opens item %s", it.Name)
-		}
+	}
+	if n != len(items) {
+		t.Fatalf("secret fields after rekey: %d", n)
 	}
 	w := e.open(t, pass)
 	checkAllSecrets(t, w, items)
@@ -680,8 +779,8 @@ func TestCloseWipes(t *testing.T) {
 	if !bytes.Equal(vdk, make([]byte, len(vdk))) {
 		t.Fatal("VDK not wiped")
 	}
-	if _, err := v.Reveal("x"); !errors.Is(err, ErrClosed) {
-		t.Fatalf("Reveal after Close: %v", err)
+	if _, err := v.RevealField("x", "password"); !errors.Is(err, ErrClosed) {
+		t.Fatalf("RevealField after Close: %v", err)
 	}
 	if err := v.Save(); !errors.Is(err, ErrClosed) {
 		t.Fatalf("Save after Close: %v", err)
@@ -786,18 +885,18 @@ func TestGraceOnlyOnSSHKeys(t *testing.T) {
 	e := newEnv(t, soft.NewNone())
 	v, _ := e.create(t)
 	grace := Policy{Mode: PolicyGrace, GraceMinutes: 5}
-	for _, ty := range []ItemType{TypePassword, TypeNote, TypeToken} {
-		if err := v.Put(Item{Name: "g-" + string(ty), Type: ty, Secret: []byte("s"), Policy: grace}); err == nil {
+	for _, ty := range []ItemType{TypeLogin, TypeSecureNote, TypeAPIToken, TypeCustom} {
+		if err := v.Put(Item{Name: "g-" + string(ty), Type: ty, Policy: grace}, nil); err == nil {
 			t.Fatalf("grace accepted on %s", ty)
 		}
 	}
-	if err := v.Put(Item{Name: "key", Type: TypeSSHKey, Secret: []byte("s"), Policy: grace}); err != nil {
+	if err := v.Put(Item{Name: "key", Type: TypeSSHKey, Policy: grace}, nil); err != nil {
 		t.Fatalf("grace on ssh-key: %v", err)
 	}
 	it := mustGet(t, v, "key")
-	it.Type = TypeNote
-	if err := v.Put(it); err == nil {
-		t.Fatal("changing a grace ssh-key item to note was accepted")
+	it.Type = TypeSecureNote
+	if err := v.Put(it, nil); err == nil {
+		t.Fatal("changing a grace ssh-key item to secure-note was accepted")
 	}
 	if got := mustGet(t, v, "key"); got.Type != TypeSSHKey || got.Version != 1 {
 		t.Fatalf("rejected update modified the item: %+v", got)
@@ -806,7 +905,8 @@ func TestGraceOnlyOnSSHKeys(t *testing.T) {
 
 func TestGraceOnNonSSHInBodyRejected(t *testing.T) {
 	b := body{
-		Items:                []itemJSON{{ID: "x", Name: "n", Type: TypeNote, Version: 1, Policy: Policy{Mode: PolicyGrace, GraceMinutes: 1}}},
+		Version:              BodyVersion,
+		Items:                []itemJSON{{ID: "x", Name: "n", Type: TypeSecureNote, Version: 1, Policy: Policy{Mode: PolicyGrace, GraceMinutes: 1}}},
 		LogKeySealed:         []byte{1},
 		LogKeyCheck:          make([]byte, 32),
 		BackupSignPrivSealed: []byte{1},

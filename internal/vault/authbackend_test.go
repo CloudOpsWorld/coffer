@@ -110,7 +110,7 @@ func TestOpenUsesSlotBackend(t *testing.T) {
 	hw.Register("fake-hardware", func(string) (hw.Backend, error) { return fh, nil })
 	e := newEnv(t, fh)
 	v, _ := e.create(t)
-	if err := v.Put(Item{Name: "x", Type: TypePassword, Secret: []byte("s")}); err != nil {
+	if err := v.Put(tokenItem("x"), tokenValue("s")); err != nil {
 		t.Fatal(err)
 	}
 	if err := v.Save(); err != nil {

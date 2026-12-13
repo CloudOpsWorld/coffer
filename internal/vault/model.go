@@ -8,20 +8,14 @@ import (
 	"time"
 )
 
-// ItemType classifies an item.
+// ItemType classifies an item (see Catalogue).
 type ItemType string
 
-const (
-	TypePassword ItemType = "password"
-	TypeSSHKey   ItemType = "ssh-key"
-	TypeNote     ItemType = "note"
-	TypeToken    ItemType = "token"
-)
-
-// The v2 item types (see Catalogue). TypeSSHKey is declared above and is
-// shared with v1. The v1 TypePassword/TypeNote/TypeToken go in Task 2.
+// The item types (see Catalogue). The v1 type names (password, note,
+// token) survive only in migrate.go and as CLI aliases (LegacyType).
 const (
 	TypeLogin           ItemType = "login"
+	TypeSSHKey          ItemType = "ssh-key"
 	TypeAPIToken        ItemType = "api-token"
 	TypeSecureNote      ItemType = "secure-note"
 	TypeCard            ItemType = "card"
@@ -37,12 +31,10 @@ const (
 	TypeCustom          ItemType = "custom"
 )
 
+// valid reports whether t is a catalogue type.
 func (t ItemType) valid() bool {
-	switch t {
-	case TypePassword, TypeSSHKey, TypeNote, TypeToken:
-		return true
-	}
-	return false
+	_, ok := TypeOf(t)
+	return ok
 }
 
 // Policy modes.
@@ -57,20 +49,91 @@ type Policy struct {
 	GraceMinutes int    `json:"grace_minutes,omitempty"`
 }
 
-// Item is one vault entry. Fields holds only non-secret metadata (username,
-// url, ssh public key, comment). Secret is nil everywhere except in the slice
-// returned by Vault.Reveal and in an Item passed to Vault.Put.
+// Field is one field of an item.
+type Field struct {
+	Name  string
+	Kind  FieldKind
+	Level Level
+	// Value is the value of a plain field; nil for secret and locked
+	// fields in every Item the vault returns (RevealField releases those).
+	// Put ignores it: values are passed to Put separately.
+	Value    []byte
+	FileName string // KindFile only
+	// From is Put input only: the existing field whose value this one
+	// keeps when Put gets no new value for it ("" = the field of the same
+	// Name). It renames a field without its value passing through the
+	// caller.
+	From string
+}
+
+// LockInfo describes an item lock (without its salt or blob). nil = no lock.
+type LockInfo struct {
+	Version uint64
+	KDF     LockKDF
+}
+
+// LockKDF holds the Argon2id parameters of an item lock. Memory is in KiB.
+type LockKDF struct {
+	Memory  uint32 `json:"memory"`
+	Time    uint32 `json:"time"`
+	Threads uint8  `json:"threads"`
+}
+
+// DefaultLockKDF returns the item-lock Argon2id parameters (spec §6):
+// 256 MiB, t=4, p=4.
+func DefaultLockKDF() LockKDF { return LockKDF{Memory: 262144, Time: 4, Threads: 4} }
+
+// Item is one vault entry: an ordered list of typed fields, each plain,
+// secret (sealed per field under the VDK) or locked (inside the item lock).
 type Item struct {
 	ID      string
 	Name    string
 	Type    ItemType
 	Tags    []string
-	Fields  map[string]string
-	Secret  []byte
+	Fields  []Field // ordered
+	Lock    *LockInfo
 	Policy  Policy
 	Version uint64
 	Created time.Time
 	Updated time.Time
+}
+
+// Field returns the field called name.
+func (it Item) Field(name string) (Field, bool) {
+	for _, f := range it.Fields {
+		if f.Name == name {
+			return f, true
+		}
+	}
+	return Field{}, false
+}
+
+// Plain returns the value of the plain, non-file field called name, or "".
+func (it Item) Plain(name string) string {
+	f, ok := it.Field(name)
+	if !ok || f.Level != LevelPlain || f.Kind == KindFile {
+		return ""
+	}
+	return string(f.Value)
+}
+
+// BelowTemplate reports whether the field called name has a lower
+// protection level than its type's template gives a field of that name.
+func (it Item) BelowTemplate(name string) bool {
+	f, ok := it.Field(name)
+	if !ok {
+		return false
+	}
+	ti, ok := TypeOf(it.Type)
+	if !ok {
+		return false
+	}
+	for _, tf := range ti.Fields {
+		if tf.Name == name {
+			return f.Level.Rank() < tf.Level.Rank()
+		}
+	}
+	return false
 }
 
 var (
@@ -87,4 +150,8 @@ var (
 	ErrClosed = errors.New("vault: closed")
 	// ErrNoSlot: no usable slot for the supplied credential.
 	ErrNoSlot = errors.New("vault: no usable slot for this credential")
+	// ErrFieldLocked: the field is inside the item lock.
+	ErrFieldLocked = errors.New("vault: the field is locked (item lock password needed)")
+	// ErrNoField: the item has no field of that name.
+	ErrNoField = errors.New("vault: the item has no such field")
 )

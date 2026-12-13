@@ -102,8 +102,10 @@ type change struct {
 	id           string // target item ("" for vault-wide ops and new items)
 	fingerprint  string // enroll-approve: the request's fingerprint
 	version      uint64
-	put          vault.Item // final item for put (Secret not set)
-	summary      string     // put: the full change list, for the audit Method
+	put          vault.Item        // final item for put
+	values       map[string][]byte // put: the new plain values (the Main field's value is the request's Secret)
+	main         string            // put: the Main field the request's Secret goes to
+	summary      string            // put: the full change list, for the audit Method
 }
 
 // plan resolves q against the unlocked vault (s.mu held).
@@ -119,7 +121,28 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 			}
 			cur = c
 		}
-		fin := mergeItem(cur, a)
+		m, err := mergeItem(cur, a, q.Secret != nil)
+		if err != nil {
+			return change{}, err
+		}
+		fin := m.item
+		// Refuse before prompting what Put would refuse after the prompt:
+		// bad field names and values (errors never carry the value).
+		for _, f := range fin.Fields {
+			val, ok := m.values[f.Name]
+			if f.Name == m.main && q.Secret != nil {
+				val, ok = q.Secret, true
+			}
+			if !ok {
+				continue
+			}
+			if err := vault.ValidFieldName(f.Name); err != nil {
+				return change{}, err
+			}
+			if err := vault.ValidateValue(f.Kind, val, f.FileName); err != nil {
+				return change{}, fmt.Errorf("field %q: %w", f.Name, err)
+			}
+		}
 		if fin.Policy.Mode == vault.PolicyGrace && (fin.Policy.GraceMinutes < 1 || fin.Policy.GraceMinutes > maxGraceMinutes) {
 			return change{}, ErrBadRequest
 		}
@@ -136,14 +159,16 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 		}
 		if cur.ID == "" {
 			return change{item: fin.Name, reason: fmt.Sprintf("add %s item (policy %s)", fin.Type, policyText(fin.Policy)), put: fin,
+				values: m.values, main: m.main,
 				summary: fmt.Sprintf("added: type %s, policy %s", fin.Type, policyText(fin.Policy))}, nil
 		}
-		short, full := describe(cur, fin, q.Secret != nil)
+		short, full := describe(cur, fin, m.plain, q.Secret != nil)
 		item := cur.Name
 		if fin.Name != cur.Name {
 			item += ", rename to " + fin.Name
 		}
-		return change{item: item, reason: "update: " + short, id: cur.ID, version: cur.Version, put: fin, summary: full}, nil
+		return change{item: item, reason: "update: " + short, id: cur.ID, version: cur.Version, put: fin,
+			values: m.values, main: m.main, summary: full}, nil
 	case "delete":
 		cur, err := v.Get(a["name"])
 		if err != nil {
@@ -202,16 +227,51 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 	return change{}, ErrBadRequest
 }
 
-// mergeItem applies put arguments to cur (zero for a new item).
-func mergeItem(cur vault.Item, a map[string]string) vault.Item {
+// mainField returns the field a put's Secret and get address for items
+// of type t, and its kind: the catalogue Main field, or for custom items
+// (which have none) a secret text field called "secret". Part of the v1
+// compat view of put/get, which Task 5 replaces.
+func mainField(t vault.ItemType) (string, vault.FieldKind) {
+	ti, ok := vault.TypeOf(t)
+	if !ok || ti.Main == "" {
+		return "secret", vault.KindText
+	}
+	for _, f := range ti.Fields {
+		if f.Name == ti.Main {
+			return f.Name, f.Kind
+		}
+	}
+	return ti.Main, vault.KindText
+}
+
+// merged is a put's final item: the item, the new plain values, the
+// final compat plain-field view and the Main field name.
+type merged struct {
+	item   vault.Item
+	values map[string][]byte
+	plain  map[string]string
+	main   string
+}
+
+// mergeItem applies put arguments to cur (zero for a new item) through the
+// v1 compat view: field.NAME arguments are plain fields (new ones are text,
+// or multiline if the value has a newline; an empty value deletes), and
+// with hasSecret the request's Secret becomes the type's Main field. A
+// type change carries the old Main field's value to the new type's Main
+// field.
+func mergeItem(cur vault.Item, a map[string]string, hasSecret bool) (merged, error) {
 	it := cur
 	it.Tags = slices.Clone(cur.Tags)
-	it.Fields = maps.Clone(cur.Fields)
+	it.Fields = slices.Clone(cur.Fields)
 	if a["name"] != "" {
 		it.Name = a["name"]
 	}
 	if a["type"] != "" {
-		it.Type = vault.ItemType(a["type"])
+		t, ok := vault.LegacyType(a["type"])
+		if !ok {
+			return merged{}, fmt.Errorf("unknown item type %q", a["type"])
+		}
+		it.Type = t
 	}
 	if t, ok := a["tags"]; ok {
 		it.Tags = nil
@@ -233,19 +293,67 @@ func mergeItem(cur vault.Item, a map[string]string) vault.Item {
 	if it.Policy.Mode != vault.PolicyGrace {
 		it.Policy.GraceMinutes = 0
 	}
-	for k, val := range a {
-		if f, ok := strings.CutPrefix(k, fieldPrefix); ok {
-			if it.Fields == nil {
-				it.Fields = map[string]string{}
+	find := func(name string) int {
+		return slices.IndexFunc(it.Fields, func(f vault.Field) bool { return f.Name == name })
+	}
+	main, kind := mainField(it.Type)
+	if cur.ID != "" && it.Type != cur.Type {
+		oldMain, _ := mainField(cur.Type)
+		if i := find(oldMain); i >= 0 {
+			if j := find(main); j >= 0 && j != i {
+				return merged{}, fmt.Errorf("the item already has a field %q", main)
 			}
-			if val == "" {
-				delete(it.Fields, f)
-			} else {
-				it.Fields[f] = val
-			}
+			it.Fields[i] = vault.Field{Name: main, Kind: kind, Level: it.Fields[i].Level, From: oldMain}
 		}
 	}
-	return it
+	m := merged{values: map[string][]byte{}, plain: plainFields(cur), main: main}
+	if m.plain == nil {
+		m.plain = map[string]string{}
+	}
+	if hasSecret {
+		switch i := find(main); {
+		case i < 0:
+			it.Fields = append(it.Fields, vault.Field{Name: main, Kind: kind, Level: vault.LevelSecret})
+		case it.Fields[i].Level == vault.LevelPlain:
+			// A plain field of that name (a v1 item without a secret
+			// migrated it as a custom field): the secret never goes into a
+			// plain field.
+			it.Fields[i].Level = vault.LevelSecret
+			delete(m.plain, main)
+		}
+	}
+	var keys []string
+	for k := range a {
+		if f, ok := strings.CutPrefix(k, fieldPrefix); ok {
+			keys = append(keys, f)
+		}
+	}
+	slices.Sort(keys)
+	for _, f := range keys {
+		val := a[fieldPrefix+f]
+		i := find(f)
+		if f == main || i >= 0 && it.Fields[i].Level != vault.LevelPlain {
+			return merged{}, fmt.Errorf("field %q is not a plain field of the item", f)
+		}
+		switch {
+		case val == "" && i >= 0:
+			it.Fields = slices.Delete(it.Fields, i, i+1)
+			delete(m.plain, f)
+		case val == "":
+		default:
+			if i < 0 {
+				k := vault.KindText
+				if strings.Contains(val, "\n") {
+					k = vault.KindMultiline
+				}
+				it.Fields = append(it.Fields, vault.Field{Name: f, Kind: k, Level: vault.LevelPlain})
+			}
+			m.values[f] = []byte(val)
+			m.plain[f] = val
+		}
+	}
+	m.item = it
+	return m, nil
 }
 
 func policyText(p vault.Policy) string {
@@ -259,7 +367,7 @@ func policyText(p vault.Policy) string {
 // (fixed words, security-relevant first: a new secret, the policy, the
 // type; the new name is shown in the item text), and full, for the audit
 // entry (with the policy's old value and the new name).
-func describe(cur, fin vault.Item, newSecret bool) (short, full string) {
+func describe(cur, fin vault.Item, finPlain map[string]string, newSecret bool) (short, full string) {
 	var sh, fu []string
 	add := func(s, f string) { sh, fu = append(sh, s), append(fu, f) }
 	if newSecret {
@@ -271,7 +379,11 @@ func describe(cur, fin vault.Item, newSecret bool) (short, full string) {
 	if fin.Type != cur.Type {
 		add("type→"+string(fin.Type), fmt.Sprintf("type %s→%s", cur.Type, fin.Type))
 	}
-	if !maps.Equal(cur.Fields, fin.Fields) {
+	curPlain := plainFields(cur)
+	if curPlain == nil {
+		curPlain = map[string]string{}
+	}
+	if !maps.Equal(curPlain, finPlain) {
 		add("fields", "fields changed")
 	}
 	if !slices.Equal(cur.Tags, fin.Tags) {
@@ -450,8 +562,11 @@ func (s *Server) opDevicePIN(r *policy.Requester, q *Request, ch change) Respons
 
 func (s *Server) opPut(v *vault.Vault, r *policy.Requester, q *Request, ch change) Response {
 	it := ch.put
-	it.Secret = q.Secret // nil on update keeps the current secret
-	if err := v.Put(it); err != nil {
+	values := maps.Clone(ch.values)
+	if q.Secret != nil { // nil on update keeps the current Main value
+		values[ch.main] = q.Secret
+	}
+	if err := v.Put(it, values); err != nil {
 		return s.failApproved(r, "put", ch, err) // Put changes nothing on error
 	}
 	// Resolve the saved item by id (an update) or by exact name (a new
