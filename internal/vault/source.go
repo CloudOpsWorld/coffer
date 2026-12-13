@@ -15,6 +15,12 @@ func PlainPass(pass []byte) PassSource {
 
 // LockSource is a PassSource for an item change: its values and its lock
 // passwords (current, new; nil if not given).
+//
+// Unlike a PassSource, a LockSource may be called with v.mu and v.sec
+// held (the plan of PreparePutFrom, PrepareLockSetFrom and
+// PrepareLockRemoveFrom reads the values and checks the passwords there):
+// it must do no I/O, must not block, and may take only a leaf lock held
+// for the copy (the agent's secretBox), never one that can wait for v.sec.
 type LockSource func(use func(values map[string][]byte, lockPass, newLockPass []byte) error) error
 
 // PlainLock is a LockSource for values and passwords the caller holds.

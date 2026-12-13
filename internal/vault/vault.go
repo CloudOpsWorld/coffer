@@ -140,7 +140,11 @@ type Vault struct {
 //   - sec guards the secrets: keys (vdk, kek, logKey, prevLogKey), hasKEK,
 //     hasPrevLog, oldLogKeys, items, backupSignSealed and wiped. It is
 //     never held across file, counter or device I/O, a KDF or a prompt,
-//     so Wipe (sec only) never waits for those.
+//     so Wipe (sec only) never waits for those. It also guards a prepared
+//     Change's bytes and wiped flag (WipeChange). The only lock taken
+//     under it is a secret source's (PreparePutFrom and the lock-set and
+//     lock-remove plans call the source under lock()), which must be a
+//     leaf held for a copy only (see LockSource).
 //   - mu guards everything else and serialises the methods; Save and
 //     SaveNew hold it across their I/O and take sec only to seal.
 // Most methods hold both for their whole run (lock/unlock): their work is

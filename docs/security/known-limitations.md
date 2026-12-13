@@ -1754,9 +1754,9 @@ holds; it still opens with the passphrase and device.
     copy. It never waits with a copy for a lock that another operation's
     file write can hold (the vault's lock during a save, the agent's
     lock). Steps that take their copy while holding the agent's lock (the
-    checks before the prompt, sealing a plain put's values, the device
-    PIN's enrollment) cannot meet a save of the open vault, which always
-    runs under that lock.
+    checks before the prompt, sealing a plain put's values, cloning the
+    device PIN out of the request) cannot meet a save of the open vault,
+    which always runs under that lock.
   - The step is CPU work: a parse, sealing values, or an Argon2id
     derivation (about a second at 256 MiB for the vault passphrase; an
     item lock's per its parameters). Its internal state and the derived
