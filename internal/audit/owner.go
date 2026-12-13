@@ -25,11 +25,12 @@ func KeyedBy(path string, keys [][]byte) (bool, error) {
 		return false, err
 	}
 	defer f.Close()
-	return keyedBy(f, keys)
+	return keyedBy(f, KeyList(keys))
 }
 
 // keyedBy is KeyedBy over the log read from r.
-func keyedBy(r io.Reader, keys [][]byte) (bool, error) {
+// A failure of keys (wiped) ends it with that error.
+func keyedBy(r io.Reader, keys Keys) (bool, error) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64<<10), 1<<20)
 	for sc.Scan() {
@@ -42,8 +43,12 @@ func keyedBy(r io.Reader, keys [][]byte) (bool, error) {
 		if err != nil {
 			continue
 		}
-		for _, k := range keys {
-			if want, err := macOf(k, e); err == nil && hmac.Equal(got, want) {
+		for i := range keys.Len() {
+			want, err := entryMAC(keysMAC(keys, i), e)
+			if unstopped(err) != nil {
+				return false, err
+			}
+			if err == nil && hmac.Equal(got, want) {
 				return true, nil
 			}
 		}

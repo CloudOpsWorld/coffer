@@ -56,6 +56,12 @@ func (s *Snapshot) reader(stop func() error) io.Reader {
 // checked before every read; its first non-nil error ends the read and is
 // returned as is (never as ErrTampered).
 func (s *Snapshot) VerifyReport(vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte, stop func() error) (Report, error) {
+	return s.VerifyReportWith(vaultID, KeyList(keys), headSeq, headMAC, stop)
+}
+
+// VerifyReportWith is VerifyReport with keys used only through Keys: once
+// they are wiped the read ends with their error (see SealWith).
+func (s *Snapshot) VerifyReportWith(vaultID []byte, keys Keys, headSeq uint64, headMAC []byte, stop func() error) (Report, error) {
 	if s.f == nil {
 		return Report{}, missingLog(headSeq)
 	}
@@ -72,6 +78,13 @@ func (s *Snapshot) VerifyReport(vaultID []byte, keys [][]byte, headSeq uint64, h
 // unlock (quarantine), which in the agent follows a vault close that stops
 // the read. stop as for VerifyReport; it also ends the reads of side logs.
 func (s *Snapshot) ItemHistory(vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte, itemID string,
+	since time.Time, limit int, stop func() error) (History, error) {
+	return itemHistory(s, vaultID, KeyList(keys), headSeq, headMAC, itemID, since, limit, stop)
+}
+
+// ItemHistoryWith is ItemHistory with keys used only through Keys: once
+// they are wiped the read ends with their error (see SealWith).
+func (s *Snapshot) ItemHistoryWith(vaultID []byte, keys Keys, headSeq uint64, headMAC []byte, itemID string,
 	since time.Time, limit int, stop func() error) (History, error) {
 	return itemHistory(s, vaultID, keys, headSeq, headMAC, itemID, since, limit, stop)
 }

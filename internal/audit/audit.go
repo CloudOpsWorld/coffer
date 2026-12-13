@@ -448,7 +448,8 @@ var renameLog = store.Rename
 func Quarantine(path string) (string, error) { return QuarantineStop(path, nil) }
 
 // QuarantineStop is Quarantine with stop checked before every read of the
-// old file (as OpenStop); a stopped Quarantine moves nothing.
+// old file (as OpenStop); a stopped Quarantine moves nothing. Once the log
+// has been moved, the side file's path is returned even with an error.
 func QuarantineStop(path string, stop func() error) (string, error) {
 	f, err := openSide(path)
 	if err != nil {
@@ -474,9 +475,11 @@ func QuarantineStop(path string, stop func() error) (string, error) {
 	// Whatever is at path now is read only up to MaxFreshLog: another
 	// process may have put a large file there after the move, and no stop
 	// applies from here on (a half-done quarantine must not be left).
+	// From here on the log is moved: every failure returns the side file
+	// too, so the caller can still say where the log went.
 	l, err := OpenFresh(path, nil)
 	if err != nil {
-		return "", err
+		return np, err
 	}
 	defer l.Close()
 	_, _, err = l.write(nil, Event{Kind: KindLogQuarantined, Item: filepath.Base(np), ItemID: hex.EncodeToString(sum[:])})
@@ -581,35 +584,93 @@ func (l *Log) Close() error {
 	return err
 }
 
+// Keys is a vault's log keys, oldest..current, used only through MAC
+// (HMAC-SHA-256 of msg under key i), so that a holder can keep the raw
+// keys to itself and wipe them while a read or Seal is running (an agent
+// locking): from then on MAC fails, and the read or Seal ends with that
+// error, passed through as a stop (never as ErrTampered, so it never
+// causes a quarantine) and writing nothing. MAC must be CPU-only.
+type Keys interface {
+	Len() int
+	MAC(i int, msg []byte) ([]byte, error)
+}
+
+// KeyList is Keys over raw keys the caller owns.
+type KeyList [][]byte
+
+// Len returns the number of keys.
+func (k KeyList) Len() int { return len(k) }
+
+// MAC returns HMAC-SHA-256(k[i], msg).
+func (k KeyList) MAC(i int, msg []byte) ([]byte, error) {
+	m := hmac.New(sha256.New, k[i])
+	m.Write(msg)
+	return m.Sum(nil), nil
+}
+
+// macFunc MACs an entry's canonical bytes; nil selects the unkeyed
+// SHA-256 chain.
+type macFunc func(msg []byte) ([]byte, error)
+
+// rawMAC is the macFunc of key (nil: unkeyed). It is used only while the
+// call that was given key runs.
+func rawMAC(key []byte) macFunc {
+	if key == nil {
+		return nil
+	}
+	return keysMAC(KeyList{key}, 0)
+}
+
+// keysMAC is the macFunc of key i of k; a failure of k.MAC (keys wiped)
+// is passed through as a stop.
+func keysMAC(k Keys, i int) macFunc {
+	return func(msg []byte) ([]byte, error) {
+		m, err := k.MAC(i, msg)
+		if err != nil {
+			return nil, &stopped{err}
+		}
+		return m, nil
+	}
+}
+
 // macOf computes the entry MAC over the canonical JSON of e with MAC cleared.
 // key == nil selects the unkeyed SHA-256 chain.
-func macOf(key []byte, e Event) ([]byte, error) {
+func macOf(key []byte, e Event) ([]byte, error) { return entryMAC(rawMAC(key), e) }
+
+// entryMAC is macOf under mf (nil: the unkeyed SHA-256 chain).
+func entryMAC(mf macFunc, e Event) ([]byte, error) {
 	e.MAC = ""
 	b, err := json.Marshal(&e)
 	if err != nil {
 		return nil, err
 	}
-	if key == nil {
+	if mf == nil {
 		s := sha256.Sum256(b)
 		return s[:], nil
 	}
-	m := hmac.New(sha256.New, key)
-	m.Write(b)
-	return m.Sum(nil), nil
+	return mf(b)
 }
 
 // commit returns hex(HMAC-SHA-256(key, commitLabel || vaultID)).
-func commit(key, vaultID []byte) string { return labelled(key, commitLabel, vaultID) }
+func commit(key, vaultID []byte) string {
+	s, _ := labelledBy(KeyList{key}, 0, commitLabel, vaultID)
+	return s
+}
 
 // keyID returns hex(HMAC-SHA-256(key, keyIDLabel || vaultID)): it identifies
 // key among the vault's log keys without revealing it.
-func keyID(key, vaultID []byte) string { return labelled(key, keyIDLabel, vaultID) }
+func keyID(key, vaultID []byte) string {
+	s, _ := labelledBy(KeyList{key}, 0, keyIDLabel, vaultID)
+	return s
+}
 
-func labelled(key []byte, label string, vaultID []byte) string {
-	m := hmac.New(sha256.New, key)
-	m.Write([]byte(label))
-	m.Write(vaultID)
-	return hex.EncodeToString(m.Sum(nil))
+// labelledBy returns hex(HMAC-SHA-256(key i of k, label || vaultID)).
+func labelledBy(k Keys, i int, label string, vaultID []byte) (string, error) {
+	m, err := keysMAC(k, i)(append([]byte(label), vaultID...))
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(m), nil
 }
 
 // write finalises e (seq, time, prev, mac), appends and fsyncs it. String
@@ -617,52 +678,149 @@ func labelled(key []byte, label string, vaultID []byte) string {
 // cut back to its previous size, so no partial or unaccounted entry
 // follows; if even that fails the Log is broken (A-06). Caller holds l.mu.
 func (l *Log) write(key []byte, e Event) (uint64, []byte, error) {
+	return l.writeWith(rawMAC(key), e)
+}
+
+// writeWith is write under mf (nil: unkeyed). Caller holds l.mu.
+func (l *Log) writeWith(mf macFunc, e Event) (uint64, []byte, error) {
+	p, err := l.prepareLocked(mf, []Event{e})
+	if err != nil {
+		return 0, nil, err
+	}
+	return l.commitLocked(p)
+}
+
+// Pending is a run of entries finalised and MAC'd in memory by Prepare,
+// chained after the log's tail as it was then, and not yet written. It
+// holds no key: only the lines as they will be written.
+type Pending struct {
+	l                  *Log
+	afterSeq           uint64 // the tail it chains to
+	afterMAC           string
+	data               []byte // the lines, each ending in "\n"
+	seq                uint64 // its last entry
+	mac                []byte
+	macHex             string
+	keyed              bool
+	firstKind          string // entry 1's, if the run starts the log
+	firstItem, firstID string
+	startsLog          bool
+}
+
+// Prepare finalises es (in order, each after the previous) under key (nil:
+// unkeyed) after the log's current tail, in memory only: no file I/O, and
+// key is not kept, so the caller may wipe it before Commit. A tail-only Log
+// refuses keyed entries, as Append does.
+func (l *Log) Prepare(key []byte, es ...Event) (*Pending, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if key != nil && len(key) == 0 {
+		return nil, errors.New("audit: empty key")
+	}
+	return l.prepareLocked(rawMAC(key), es)
+}
+
+// Commit appends and fsyncs what Prepare sealed, as one write, if the
+// log's tail is still the one p was prepared after (else it writes nothing
+// and fails), and returns the seq and MAC of its last entry. On a failed
+// write the file is cut back as for Append.
+func (l *Log) Commit(p *Pending) (uint64, []byte, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.commitLocked(p)
+}
+
+// prepareLocked is Prepare under mf. Caller holds l.mu.
+func (l *Log) prepareLocked(mf macFunc, es []Event) (*Pending, error) {
+	if l.f == nil {
+		return nil, errors.New("audit: log closed")
+	}
+	if l.broken != nil {
+		return nil, l.broken
+	}
+	if l.tailOnly && mf != nil {
+		return nil, errors.New("audit: a log opened at its tail only takes unkeyed entries")
+	}
+	return l.extend(&Pending{l: l, afterSeq: l.seq, afterMAC: l.lastMAC, seq: l.seq, macHex: l.lastMAC}, mf, es)
+}
+
+// prepareAfter returns p followed by es under mf, as one run (p itself is
+// unchanged). Caller holds l.mu.
+func (l *Log) prepareAfter(p *Pending, mf macFunc, es ...Event) (*Pending, error) {
+	q := *p
+	q.data = bytes.Clone(p.data)
+	return l.extend(&q, mf, es)
+}
+
+// extend appends es under mf to the run p, chained after its last entry.
+func (l *Log) extend(p *Pending, mf macFunc, es []Event) (*Pending, error) {
+	if len(es) == 0 {
+		return nil, errors.New("audit: no entries")
+	}
+	p.keyed = mf != nil
+	seq, prev := p.seq, p.macHex
+	for _, e := range es {
+		if e.Time.IsZero() {
+			e.Time = time.Now()
+		}
+		e.Time = e.Time.UTC().Round(0)
+		// Invalid UTF-8 (e.g. exe paths) would not survive a JSON round trip.
+		for _, f := range []*string{&e.Kind, &e.Item, &e.ItemID, &e.Requester, &e.Decision, &e.Method, &e.Key, &e.Field, &e.Action} {
+			*f = capField(strings.ToValidUTF8(*f, "\uFFFD"))
+		}
+		e.V = entryVersion
+		e.Seq = seq + 1
+		e.Prev = prev
+		e.Keyed = mf != nil
+		mac, err := entryMAC(mf, e)
+		if err != nil {
+			return nil, err
+		}
+		e.MAC = hex.EncodeToString(mac)
+		b, err := json.Marshal(&e)
+		if err != nil {
+			return nil, err
+		}
+		p.data = append(append(p.data, b...), '\n')
+		if e.Seq == 1 {
+			p.startsLog, p.firstKind, p.firstItem, p.firstID = true, e.Kind, e.Item, e.ItemID
+		}
+		seq, prev, p.mac = e.Seq, e.MAC, mac
+	}
+	p.seq, p.macHex = seq, prev
+	return p, nil
+}
+
+// commitLocked is Commit. Caller holds l.mu.
+func (l *Log) commitLocked(p *Pending) (uint64, []byte, error) {
+	if p == nil || p.l != l {
+		return 0, nil, errors.New("audit: entries prepared for another log")
+	}
 	if l.f == nil {
 		return 0, nil, errors.New("audit: log closed")
 	}
 	if l.broken != nil {
 		return 0, nil, l.broken
 	}
-	if l.tailOnly && key != nil {
-		return 0, nil, errors.New("audit: a log opened at its tail only takes unkeyed entries")
-	}
-	if e.Time.IsZero() {
-		e.Time = time.Now()
-	}
-	e.Time = e.Time.UTC().Round(0)
-	// Invalid UTF-8 (e.g. exe paths) would not survive a JSON round trip.
-	for _, p := range []*string{&e.Kind, &e.Item, &e.ItemID, &e.Requester, &e.Decision, &e.Method, &e.Key, &e.Field, &e.Action} {
-		*p = capField(strings.ToValidUTF8(*p, "\uFFFD"))
-	}
-	e.V = entryVersion
-	e.Seq = l.seq + 1
-	e.Prev = l.lastMAC
-	e.Keyed = key != nil
-	mac, err := macOf(key, e)
-	if err != nil {
-		return 0, nil, err
-	}
-	e.MAC = hex.EncodeToString(mac)
-	b, err := json.Marshal(&e)
-	if err != nil {
-		return 0, nil, err
+	if l.seq != p.afterSeq || l.lastMAC != p.afterMAC {
+		return 0, nil, errors.New("audit: the log moved on since the entries were prepared")
 	}
 	fi, err := l.f.Stat()
 	if err != nil {
 		return 0, nil, err
 	}
 	size := fi.Size()
-	if _, err := l.f.Write(append(b, '\n')); err != nil {
+	if _, err := l.f.Write(p.data); err != nil {
 		return 0, nil, l.rollback(size, err)
 	}
 	if err := syncFile(l.f); err != nil {
 		return 0, nil, l.rollback(size, err)
 	}
-	l.seq, l.lastMAC, l.lastKeys = e.Seq, e.MAC, e.Keyed
-	if e.Seq == 1 {
-		l.firstKind, l.firstItem, l.firstItemID = e.Kind, e.Item, e.ItemID
+	l.seq, l.lastMAC, l.lastKeys = p.seq, p.macHex, p.keyed
+	if p.startsLog {
+		l.firstKind, l.firstItem, l.firstItemID = p.firstKind, p.firstItem, p.firstID
 	}
-	return e.Seq, mac, nil
+	return p.seq, p.mac, nil
 }
 
 // rollback cuts the file back to size after a failed write (err). Caller
@@ -712,12 +870,19 @@ func (l *Log) Append(key []byte, e Event) (uint64, []byte, error) {
 // usual); the caller quarantines and rebases it, which names the current
 // key (audit finding A-07).
 func (l *Log) Seal(keys [][]byte, headSeq uint64, headMAC []byte) (uint64, []byte, error) {
+	return l.SealWith(KeyList(keys), headSeq, headMAC)
+}
+
+// SealWith is Seal with keys used only through Keys: once they are wiped
+// it fails with their error (a stop, not ErrTampered), writing nothing.
+func (l *Log) SealWith(keys Keys, headSeq uint64, headMAC []byte) (uint64, []byte, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.f == nil {
 		return 0, nil, errors.New("audit: log closed")
 	}
-	if len(keys) == 0 {
+	n := keys.Len()
+	if n == 0 {
 		return 0, nil, errors.New("audit: no keys")
 	}
 	if l.tailOnly {
@@ -731,21 +896,31 @@ func (l *Log) Seal(keys [][]byte, headSeq uint64, headMAC []byte) (uint64, []byt
 	if res.seq != l.seq || res.mac != l.lastMAC {
 		return 0, nil, tampered(l.seq, "file tail differs from the running log")
 	}
-	if res.keyed == 0 && !res.Rebased && len(keys) > 2 {
-		return 0, nil, tampered(l.seq+1, fmt.Sprintf("log holds no keyed entry but the vault has %d log keys: rebase it", len(keys)))
+	if res.keyed == 0 && !res.Rebased && n > 2 {
+		return 0, nil, tampered(l.seq+1, fmt.Sprintf("log holds no keyed entry but the vault has %d log keys: rebase it", n))
 	}
-	if idx == len(keys)-2 {
+	if idx == n-2 {
 		// Pending rotation (vault rekeyed, entry not yet written): complete the
-		// hand-off under the old key, then seal under the new one.
-		if _, _, err := l.write(keys[idx], Event{Kind: KindLogKeyRotated, Item: commit(keys[idx+1], l.vaultID)}); err != nil {
+		// hand-off under the old key, then seal under the new one. Both
+		// entries are MAC'd before either is written.
+		c, err := labelledBy(keys, idx+1, commitLabel, l.vaultID)
+		if err != nil {
 			return 0, nil, err
 		}
-		idx++
+		rot, err := l.prepareLocked(keysMAC(keys, idx), []Event{{Kind: KindLogKeyRotated, Item: c}})
+		if err != nil {
+			return 0, nil, err
+		}
+		run, err := l.prepareAfter(rot, keysMAC(keys, idx+1), Event{Kind: KindSeal})
+		if err != nil {
+			return 0, nil, err
+		}
+		return l.commitLocked(run)
 	} else if l.seq > 0 && l.lastKeys {
 		m, err := hex.DecodeString(l.lastMAC)
 		return l.seq, m, err
 	}
-	return l.write(keys[idx], Event{Kind: KindSeal})
+	return l.writeWith(keysMAC(keys, idx), Event{Kind: KindSeal})
 }
 
 // Rebase re-anchors a freshly quarantined log. keys are the vault's log keys
@@ -757,7 +932,13 @@ func (l *Log) Seal(keys [][]byte, headSeq uint64, headMAC []byte) (uint64, []byt
 // rebased log starts on after later rotations) and returns the new head for
 // the vault's SetLogHead.
 func (l *Log) Rebase(keys [][]byte, oldHeadSeq uint64, oldHeadMAC []byte) (uint64, []byte, error) {
-	if len(keys) == 0 {
+	return l.RebaseWith(KeyList(keys), oldHeadSeq, oldHeadMAC)
+}
+
+// RebaseWith is Rebase with keys used only through Keys (see SealWith).
+func (l *Log) RebaseWith(keys Keys, oldHeadSeq uint64, oldHeadMAC []byte) (uint64, []byte, error) {
+	n := keys.Len()
+	if n == 0 {
 		return 0, nil, errors.New("audit: no keys")
 	}
 	l.mu.Lock()
@@ -778,9 +959,12 @@ func (l *Log) Rebase(keys [][]byte, oldHeadSeq uint64, oldHeadMAC []byte) (uint6
 	if res.seq != l.seq || res.mac != l.lastMAC {
 		return 0, nil, tampered(l.seq, "file tail differs from the running log")
 	}
-	cur := keys[len(keys)-1]
-	return l.write(cur, Event{
-		Kind: KindLogRebased, Item: l.firstItem, ItemID: l.firstItemID, Requester: keyID(cur, l.vaultID),
+	kid, err := labelledBy(keys, n-1, keyIDLabel, l.vaultID)
+	if err != nil {
+		return 0, nil, err
+	}
+	return l.writeWith(keysMAC(keys, n-1), Event{
+		Kind: KindLogRebased, Item: l.firstItem, ItemID: l.firstItemID, Requester: kid,
 		Decision: strconv.FormatUint(oldHeadSeq, 10), Method: hex.EncodeToString(oldHeadMAC),
 	})
 }
@@ -843,7 +1027,7 @@ type fileResult struct {
 }
 
 func verifyFile(path string, vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte) (fileResult, error) {
-	return verifyPath(path, vaultID, keys, headSeq, headMAC, verifyOpts{})
+	return verifyPath(path, vaultID, KeyList(keys), headSeq, headMAC, verifyOpts{})
 }
 
 // verifyOpts are verifyEntries' internal options.
@@ -864,7 +1048,7 @@ type verifyOpts struct {
 }
 
 // verifyPath verifies the log file at path; a missing file is an empty log.
-func verifyPath(path string, vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte, o verifyOpts) (fileResult, error) {
+func verifyPath(path string, vaultID []byte, keys Keys, headSeq uint64, headMAC []byte, o verifyOpts) (fileResult, error) {
 	f, err := openSide(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -880,7 +1064,7 @@ func verifyPath(path string, vaultID []byte, keys [][]byte, headSeq uint64, head
 }
 
 // verifyEntries is Verify over the log read from r.
-func verifyEntries(r io.Reader, vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte, o verifyOpts) (fileResult, error) {
+func verifyEntries(r io.Reader, vaultID []byte, keys Keys, headSeq uint64, headMAC []byte, o verifyOpts) (fileResult, error) {
 	var res fileResult
 	idx := 0
 	var seq uint64
@@ -893,8 +1077,12 @@ func verifyEntries(r io.Reader, vaultID []byte, keys [][]byte, headSeq uint64, h
 			// A rebased log starts on the key named by the rebase entry,
 			// which may be older than the current one after later rekeys.
 			n := 0
-			for i, k := range keys {
-				if hmac.Equal([]byte(e.Requester), []byte(keyID(k, vaultID))) {
+			for i := range keys.Len() {
+				kid, err := labelledBy(keys, i, keyIDLabel, vaultID)
+				if err != nil {
+					return err
+				}
+				if hmac.Equal([]byte(e.Requester), []byte(kid)) {
 					idx, n = i, n+1
 				}
 			}
@@ -902,15 +1090,15 @@ func verifyEntries(r io.Reader, vaultID []byte, keys [][]byte, headSeq uint64, h
 				return tampered(e.Seq, "log-rebased key id matches no single vault key")
 			}
 		}
-		var key []byte
+		var mf macFunc
 		if e.Keyed {
 			res.keyed++
-			if idx >= len(keys) {
+			if idx >= keys.Len() {
 				return tampered(e.Seq, "no key available")
 			}
-			key = keys[idx]
+			mf = keysMAC(keys, idx)
 		}
-		want, err := macOf(key, *e)
+		want, err := entryMAC(mf, *e)
 		if err != nil {
 			return err
 		}
@@ -938,18 +1126,22 @@ func verifyEntries(r io.Reader, vaultID []byte, keys [][]byte, headSeq uint64, h
 		}
 		if e.Seq == 1 {
 			firstKind, firstItem, firstItemID = e.Kind, e.Item, e.ItemID
-			if e.Kind == KindLogQuarantined && len(keys) > 0 {
-				idx = len(keys) - 1 // until a log-rebased entry names its key
+			if e.Kind == KindLogQuarantined && keys.Len() > 0 {
+				idx = keys.Len() - 1 // until a log-rebased entry names its key
 			}
 		}
 		if e.Kind == KindLogKeyRotated {
 			if !e.Keyed {
 				return tampered(e.Seq, "unkeyed key rotation")
 			}
-			if idx+1 >= len(keys) {
+			if idx+1 >= keys.Len() {
 				return tampered(e.Seq, "rotation entry but no successor key (vault not saved after RotateKey?)")
 			}
-			if !hmac.Equal([]byte(e.Item), []byte(commit(keys[idx+1], vaultID))) {
+			c, err := labelledBy(keys, idx+1, commitLabel, vaultID)
+			if err != nil {
+				return err
+			}
+			if !hmac.Equal([]byte(e.Item), []byte(c)) {
 				return tampered(e.Seq, "rotation commitment mismatch")
 			}
 			idx++
@@ -971,7 +1163,7 @@ func verifyEntries(r io.Reader, vaultID []byte, keys [][]byte, headSeq uint64, h
 	if !headOK {
 		return fileResult{}, tampered(headSeq, "head entry missing (log truncated)")
 	}
-	if seq > 0 && !o.anyEndKey && idx != len(keys)-1 && idx != len(keys)-2 {
+	if seq > 0 && !o.anyEndKey && idx != keys.Len()-1 && idx != keys.Len()-2 {
 		return fileResult{}, tampered(seq, "key list does not match the log's rotations")
 	}
 	res.seq, res.mac, res.idx = seq, last, idx

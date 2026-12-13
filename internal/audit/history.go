@@ -225,7 +225,7 @@ func clipped(e *Event) Event {
 
 // scanLog verifies the log read from r and returns what history needs of
 // it. Nothing is returned unless the whole log verifies.
-func scanLog(r io.Reader, vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte, itemID string, since time.Time, o verifyOpts) (logView, error) {
+func scanLog(r io.Reader, vaultID []byte, keys Keys, headSeq uint64, headMAC []byte, itemID string, since time.Time, o verifyOpts) (logView, error) {
 	var v logView
 	o.visit = func(e *Event) {
 		switch e.Seq {
@@ -438,7 +438,7 @@ const (
 // is never shown, so it is only streamed (bounded). Another vault's log,
 // read to its end, is skipped; anything else (this vault's, too large,
 // unreadable, not a regular file) is counted as unanchored.
-func unanchoredSide(p string, keys [][]byte, b *readBudget, stop func() error) sideOutcome {
+func unanchoredSide(p string, keys Keys, b *readBudget, stop func() error) sideOutcome {
 	f, err := openSide(p)
 	if err != nil {
 		return sideUnanchored
@@ -465,7 +465,7 @@ func unanchoredSide(p string, keys [][]byte, b *readBudget, stop func() error) s
 // file a log was rebased from, which is this vault's. The file is opened
 // once and read in two bounded passes; the second (verify and collect)
 // pass is hashed again, so what is shown is exactly what is anchored.
-func anchoredSide(p string, a anchor, vaultID []byte, keys [][]byte, itemID string, since time.Time, b *readBudget,
+func anchoredSide(p string, a anchor, vaultID []byte, keys Keys, itemID string, since time.Time, b *readBudget,
 	stop func() error) (sideGroup, sideOutcome) {
 	name := filepath.Base(p)
 	f, err := openSide(p)
@@ -546,13 +546,13 @@ func ItemHistory(path string, vaultID []byte, keys [][]byte, headSeq uint64, hea
 		return History{}, err
 	}
 	defer snap.Close()
-	return itemHistory(snap, vaultID, keys, headSeq, headMAC, itemID, since, limit, nil)
+	return itemHistory(snap, vaultID, KeyList(keys), headSeq, headMAC, itemID, since, limit, nil)
 }
 
 // itemHistory is ItemHistory with the current log read from snap; stop
 // (optional) is checked before every read of any log, and its error ends
 // the call.
-func itemHistory(snap *Snapshot, vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte, itemID string,
+func itemHistory(snap *Snapshot, vaultID []byte, keys Keys, headSeq uint64, headMAC []byte, itemID string,
 	since time.Time, limit int, stop func() error) (History, error) {
 	if itemID == "" {
 		return History{}, errors.New("audit: history needs an item id")
