@@ -75,7 +75,13 @@ func printHistory(w io.Writer, h audit.History) error {
 	}
 	for _, r := range h.Records {
 		if r.Event == nil {
-			fmt.Fprintf(tw, "---- gap: %s\n", clean(r.Gap))
+			// The text as the agent wrote it, then where and when (spec §7:
+			// a gap says why and when).
+			where := "source " + clean(r.Source)
+			if !r.Time.IsZero() {
+				where += ", at " + r.Time.Local().Format(time.RFC3339)
+			}
+			fmt.Fprintf(tw, "---- gap: %s (%s)\n", clean(r.Gap), where)
 			continue
 		}
 		ev := r.Event

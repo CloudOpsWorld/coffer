@@ -51,9 +51,18 @@ func TestHistoryOutputShowsGaps(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := b.String()
-	if !strings.Contains(got, "---- gap: "+gap+"\n") ||
-		!strings.Contains(got, "---- gap: 2 of this item's entries after seq 9 are not sealed by the log key and cannot be verified\n") {
-		t.Fatalf("gap markers not verbatim:\n%s", got)
+	at := when.Local().Format(time.RFC3339)
+	if !strings.Contains(got, "---- gap: "+gap+" (source audit.log, at "+at+")\n") ||
+		!strings.Contains(got, "---- gap: 2 of this item's entries after seq 9 are not sealed by the log key and cannot be verified (source audit.log, at "+at+")\n") {
+		t.Fatalf("gap markers not verbatim with their source and time:\n%s", got)
+	}
+	// A marker without a time (e.g. an unanchored side log) names its source.
+	b.Reset()
+	if err := printHistory(&b, audit.History{Records: []audit.Record{{Source: "audit.log.tampered-1", Gap: "side log is not anchored"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(b.String(), "---- gap: side log is not anchored (source audit.log.tampered-1)\n") {
+		t.Fatalf("timeless gap:\n%s", b.String())
 	}
 	lines := strings.Split(strings.TrimSpace(got), "\n")
 	var unver []string
