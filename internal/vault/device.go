@@ -40,6 +40,15 @@ func (dc *DeviceChange) Discard() {
 	}
 }
 
+// WipeKEK zeroes the prepared KEK only (CPU, no device call): for a lock
+// that must not wait. Apply then fails closed (the vault is wiped first).
+// Safe on nil.
+func (dc *DeviceChange) WipeKEK() {
+	if dc != nil {
+		secmem.Wipe(dc.kek)
+	}
+}
+
 // PrepareDevice checks pass against the current device slot
 // (ErrWrongPassphrase if it does not unwrap the vault key) and enrolls a
 // device key on be under pass with fresh KDF parameters. be must be another

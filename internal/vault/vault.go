@@ -1614,6 +1614,15 @@ func (pc *PassphraseChange) Discard() {
 	}
 }
 
+// WipeKEK zeroes the prepared KEK only (CPU, no device call): for a lock
+// that must not wait. Apply then fails closed (the vault is wiped first).
+// Safe on nil.
+func (pc *PassphraseChange) WipeKEK() {
+	if pc != nil {
+		secmem.Wipe(pc.kek)
+	}
+}
+
 // ChangePassphrase rewraps the device slot under a new passphrase (fresh
 // salt): PreparePassphrase then ApplyPassphrase.
 func (v *Vault) ChangePassphrase(newPass []byte) error {
@@ -1921,9 +1930,11 @@ func resealItem(oldVDK, newVDK, vaultID []byte, it *itemJSON) (itemJSON, error) 
 // the last Rekey in this session, or nil if there was none. The caller must
 // wipe it.
 func (v *Vault) PrevLogKey() []byte {
-	v.lock()
-	defer v.unlock()
-	if v.dead() || !v.hasPrevLog {
+	// v.sec only (M-6): a lock path reads the key without waiting for an
+	// operation's v.mu; a closed vault is wiped too.
+	v.sec.Lock()
+	defer v.sec.Unlock()
+	if v.wiped || !v.hasPrevLog {
 		return nil
 	}
 	return bytes.Clone(v.prevLogKey)
@@ -1931,9 +1942,11 @@ func (v *Vault) PrevLogKey() []byte {
 
 // LogKey returns a copy of the current audit-log key. The caller must wipe it.
 func (v *Vault) LogKey() []byte {
-	v.lock()
-	defer v.unlock()
-	if v.dead() {
+	// v.sec only (M-6): a lock path reads the key without waiting for an
+	// operation's v.mu; a closed vault is wiped too.
+	v.sec.Lock()
+	defer v.sec.Unlock()
+	if v.wiped {
 		return nil
 	}
 	return bytes.Clone(v.logKey)
@@ -1942,9 +1955,11 @@ func (v *Vault) LogKey() []byte {
 // LogKeys returns copies of every audit-log key, oldest first, current last
 // (previous keys are persisted in the sealed body). The caller must wipe them.
 func (v *Vault) LogKeys() [][]byte {
-	v.lock()
-	defer v.unlock()
-	if v.dead() {
+	// v.sec only (M-6): a lock path reads the key without waiting for an
+	// operation's v.mu; a closed vault is wiped too.
+	v.sec.Lock()
+	defer v.sec.Unlock()
+	if v.wiped {
 		return nil
 	}
 	var out [][]byte
