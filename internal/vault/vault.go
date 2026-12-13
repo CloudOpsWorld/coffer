@@ -2245,6 +2245,16 @@ func (v *Vault) wipeLocked() {
 	v.hasKEK, v.hasPrevLog = false, false
 	secmem.Wipe(v.oldLogKeys)
 	v.oldLogKeys = nil
+	// Field records: plain values are plaintext, sealed ones ciphertext
+	// under item keys; both are zeroed, not only dropped. Readers get
+	// clones (Get, Field), so no caller's buffer is touched.
+	for i := range v.items {
+		for j := range v.items[i].Fields {
+			f := &v.items[i].Fields[j]
+			secmem.Wipe(f.Value)
+			secmem.Wipe(f.Sealed)
+		}
+	}
 	v.items = nil
 	v.backupSignSealed = nil
 }

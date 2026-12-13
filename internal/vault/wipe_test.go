@@ -22,6 +22,50 @@ func secretsGone(v *Vault) bool {
 	return v.wiped && v.items == nil && v.oldLogKeys == nil && !v.hasKEK && !v.hasPrevLog
 }
 
+// fieldBufs returns the in-memory field buffers of v (plain values and
+// sealed secret fields), to check after a wipe that they were zeroed.
+func fieldBufs(v *Vault) [][]byte {
+	v.sec.Lock()
+	defer v.sec.Unlock()
+	var out [][]byte
+	for _, it := range v.items {
+		for _, f := range it.Fields {
+			for _, b := range [][]byte{f.Value, f.Sealed} {
+				if len(b) > 0 {
+					out = append(out, b)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// TestWipeZeroesFields: a wipe zeroes the decrypted field records (plain
+// values and sealed secret fields), not only drops them.
+func TestWipeZeroesFields(t *testing.T) {
+	e := newEnv(t, soft.NewFakeHardware())
+	v, _ := e.create(t)
+	it := tokenItem("a")
+	it.Fields = append(it.Fields, Field{Name: "note", Kind: KindText, Level: LevelPlain})
+	vals := tokenValue("s3cret")
+	vals["note"] = []byte("plain text")
+	if err := v.Put(it, vals); err != nil {
+		t.Fatal(err)
+	}
+	bufs := fieldBufs(v)
+	if len(bufs) == 0 {
+		t.Fatal("no field buffers")
+	}
+	v.Wipe()
+	for i, b := range bufs {
+		for _, x := range b {
+			if x != 0 {
+				t.Fatalf("field buffer %d not zeroed by Wipe", i)
+			}
+		}
+	}
+}
+
 // stallOnDisk makes Save's on-disk check block (a stalled filesystem)
 // until release is closed; entered is closed once it blocks.
 func stallOnDisk(t *testing.T) (entered, release chan struct{}) {
