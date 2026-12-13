@@ -133,6 +133,22 @@ func deviceKEK(be hw.Backend, handle, pass []byte, kdf kdfJSON, reason string) (
 // wraps vdk. It returns the slot, the KDF params and the KEK (caller owns
 // and wipes the KEK). On error any handle it enrolled is deleted.
 func newDeviceSlot(vaultID, vdk, pass []byte, be hw.Backend, reason string) (slot, kdfJSON, []byte, error) {
+	s, kdf, kek, err := enrollSlot(vaultID, pass, be, reason)
+	if err != nil {
+		return slot{}, kdfJSON{}, nil, err
+	}
+	if err := s.sealDevice(vaultID, kek, vdk); err != nil {
+		secmem.Wipe(kek)
+		be.Delete(s.Handle)
+		return slot{}, kdfJSON{}, nil, err
+	}
+	return s, kdf, kek, nil
+}
+
+// enrollSlot is newDeviceSlot without the VDK: the KDF and the device
+// backend calls, which never run under v.sec; the caller seals the VDK
+// (sealDevice) and on failure wipes kek and deletes the handle.
+func enrollSlot(vaultID, pass []byte, be hw.Backend, reason string) (slot, kdfJSON, []byte, error) {
 	p := newKDFParams()
 	kdf := kdfJSON{Memory: p.Memory, Time: p.Time, Threads: p.Threads, Salt: p.Salt}
 	passKey := passKeyFor(pass, kdf)
@@ -149,11 +165,6 @@ func newDeviceSlot(vaultID, vdk, pass []byte, be hw.Backend, reason string) (slo
 	kek := sym.KEK(hwSecret, passKey)
 	secmem.Wipe(hwSecret)
 	s := slot{Type: slotDevice, Backend: be.Name(), Strength: strengthString(be.Strength()), Handle: handle}
-	if err := s.sealDevice(vaultID, kek, vdk); err != nil {
-		secmem.Wipe(kek)
-		be.Delete(handle)
-		return slot{}, kdfJSON{}, nil, err
-	}
 	return s, kdf, kek, nil
 }
 
@@ -231,9 +242,9 @@ func (v *Vault) AddTransferSlot(pub []byte, expires time.Time) error {
 }
 
 func (v *Vault) addTransferSlot(pub []byte, expires time.Time) error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.closed {
+	v.lock()
+	defer v.unlock()
+	if v.dead() {
 		return ErrClosed
 	}
 	if len(v.hdr.Slots) >= maxSlots {
@@ -251,9 +262,9 @@ func (v *Vault) addTransferSlot(pub []byte, expires time.Time) error {
 
 // RemoveTransferSlots drops every transfer slot (persisted by the next Save).
 func (v *Vault) RemoveTransferSlots() {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.closed {
+	v.lock()
+	defer v.unlock()
+	if v.dead() {
 		return
 	}
 	if v.dropTransferSlots(func(*slot) bool { return true }) {

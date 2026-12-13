@@ -61,8 +61,10 @@ type pendingDelete struct {
 // log key are held in plaintext (in locked memory); item secrets stay sealed
 // until Reveal. All methods are safe for concurrent use.
 type Vault struct {
-	mu     sync.Mutex
-	closed bool
+	mu     sync.Mutex // see lock
+	sec    sync.Mutex // guards the secrets; see lock
+	wiped  bool       // sec: Wipe ran
+	closed bool       // mu: Close ran
 	path   string
 	ctr    hw.Counter
 	be     hw.Backend // nil when opened via a KEM slot until EnrollDevice
@@ -132,6 +134,34 @@ type Vault struct {
 	fresh bool
 }
 
+// ---- locks ----
+//
+// Two mutexes guard a Vault (lock order: mu, then sec):
+//   - sec guards the secrets: keys (vdk, kek, logKey, prevLogKey), hasKEK,
+//     hasPrevLog, oldLogKeys, items, backupSignSealed and wiped. It is
+//     never held across file, counter or device I/O, a KDF or a prompt,
+//     so Wipe (sec only) never waits for those.
+//   - mu guards everything else and serialises the methods; Save and
+//     SaveNew hold it across their I/O and take sec only to seal.
+// Most methods hold both for their whole run (lock/unlock): their work is
+// CPU only. The ones with I/O hold mu and take sec around each secret
+// access, re-checking wiped each time.
+
+// lock takes both mutexes.
+func (v *Vault) lock() {
+	v.mu.Lock()
+	v.sec.Lock()
+}
+
+// unlock releases both mutexes.
+func (v *Vault) unlock() {
+	v.sec.Unlock()
+	v.mu.Unlock()
+}
+
+// dead reports whether v was closed or wiped. Caller holds both mutexes.
+func (v *Vault) dead() bool { return v.closed || v.wiped }
+
 // ---- locked-memory helpers ----
 
 func newVault(path string, ctr hw.Counter) *Vault {
@@ -165,6 +195,9 @@ func openUnder(vdk []byte, info string, ct, aad []byte) ([]byte, error) {
 	defer secmem.Wipe(k)
 	return sym.Open(k, ct, aad)
 }
+
+// writeAtomic replaces the vault file (a variable for tests).
+var writeAtomic = store.WriteAtomic
 
 // syncDir makes a new directory entry durable (a test hook).
 var syncDir = store.SyncDir
@@ -969,10 +1002,14 @@ func (v *Vault) encodeBody(hb, vaultID []byte, bodyGen uint64, logKey, oldLogKey
 // the current vault refused as an older copy (final-review I2). If Save
 // fails after such a record was written, Generation has moved; the
 // rebase stays pending (Save again, or AbortRebase).
+//
+// Save holds v.mu across its file and counter I/O but takes v.sec only to
+// seal the body (sealLocked), so a Wipe meanwhile never waits for the I/O;
+// the Save then fails with ErrClosed, or writes what it sealed before.
 func (v *Vault) Save() error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.closed {
+	if v.closed || v.Wiped() {
 		return ErrClosed
 	}
 	v.fresh = false // any Save (even a no-op one) ends Discard eligibility
@@ -997,8 +1034,20 @@ func (v *Vault) Save() error {
 	return v.saveLocked()
 }
 
+// sealLocked runs encode (which reads the secrets) under v.sec, failing
+// with ErrClosed if v was wiped. Caller holds v.mu but not v.sec: the
+// I/O around it runs without v.sec.
+func (v *Vault) sealLocked(encode func() ([]byte, error)) ([]byte, error) {
+	v.sec.Lock()
+	defer v.sec.Unlock()
+	if v.wiped {
+		return nil, ErrClosed
+	}
+	return encode()
+}
+
 // saveLocked is Save once the lock is held and the file checked. Caller
-// holds v.mu and store.Lock.
+// holds v.mu (not v.sec) and store.Lock.
 func (v *Vault) saveLocked() error {
 	c, err := v.syncCounterLocked()
 	if err != nil {
@@ -1013,11 +1062,11 @@ func (v *Vault) saveLocked() error {
 		hc = c + 1
 	}
 	gen := v.hdr.Generation + 1
-	data, err := v.encodeAt(gen, hc)
+	data, err := v.sealLocked(func() ([]byte, error) { return v.encodeAt(gen, hc) })
 	if err != nil {
 		return err
 	}
-	if err := store.WriteAtomic(v.path, data); err != nil {
+	if err := writeAtomic(v.path, data); err != nil {
 		return err
 	}
 	v.setWritten(gen, hc)
@@ -1249,10 +1298,12 @@ func (v *Vault) rebaseCounterLocked() (uint64, error) {
 // On failure nothing is left behind: no dest, no lock file created by this
 // call; a device key enrolled since the last write stays pending and is
 // deleted by Close.
+//
+// Like Save it holds v.mu across its I/O and v.sec only to seal.
 func (v *Vault) SaveNew(dest string) (err error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.closed {
+	if v.closed || v.Wiped() {
 		return ErrClosed
 	}
 	v.fresh = false
@@ -1291,7 +1342,7 @@ func (v *Vault) SaveNew(dest string) (err error) {
 	v.pruneExpiredTransfers(now())
 	v.hdr.CounterMove = "" // another machine's counter move means nothing here
 	gen := v.hdr.Generation + 1
-	data, err := v.encodeAt(gen, c+1)
+	data, err := v.sealLocked(func() ([]byte, error) { return v.encodeAt(gen, c+1) })
 	if err != nil {
 		return err
 	}
@@ -1373,8 +1424,8 @@ func (v *Vault) findID(id string) int {
 
 // Items returns all items. Only plain fields carry a Value (a copy).
 func (v *Vault) Items() []Item {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	v.lock()
+	defer v.unlock()
 	out := make([]Item, 0, len(v.items))
 	for i := range v.items {
 		out = append(out, v.items[i].public())
@@ -1384,9 +1435,9 @@ func (v *Vault) Items() []Item {
 
 // Get looks an item up by id, then by name. Only plain fields carry a Value.
 func (v *Vault) Get(nameOrID string) (Item, error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.closed {
+	v.lock()
+	defer v.unlock()
+	if v.dead() {
 		return Item{}, ErrClosed
 	}
 	i := v.find(nameOrID)
@@ -1400,9 +1451,9 @@ func (v *Vault) Get(nameOrID string) (Item, error) {
 // that id, as a fresh slice that the caller must wipe. A locked field is
 // ErrFieldLocked; a missing field ErrNoField.
 func (v *Vault) RevealField(id, field string) ([]byte, error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.closed {
+	v.lock()
+	defer v.unlock()
+	if v.dead() {
 		return nil, ErrClosed
 	}
 	i := v.findID(id)
@@ -1426,8 +1477,8 @@ func (v *Vault) RevealField(id, field string) ([]byte, error) {
 // session (its items were migrated to v2 in memory; the first Save wrote
 // v2). Callers record it in the audit entry's Method.
 func (v *Vault) ItemsMigrated() bool {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	v.lock()
+	defer v.unlock()
 	return v.itemsMigrated
 }
 
@@ -1517,9 +1568,9 @@ func fileBytes(it *itemJSON) int {
 
 // Delete removes the item with that id.
 func (v *Vault) Delete(id string) error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.closed {
+	v.lock()
+	defer v.unlock()
+	if v.dead() {
 		return ErrClosed
 	}
 	i := v.findID(id)
@@ -1581,19 +1632,19 @@ func (v *Vault) ChangePassphrase(newPass []byte) error {
 // passphrase, a new object is enrolled under the new auth; the old one is
 // deleted only after the next successful Save (see ApplyPassphrase).
 func (v *Vault) PreparePassphrase(newPass []byte) (*PassphraseChange, error) {
-	v.mu.Lock()
-	if v.closed {
-		v.mu.Unlock()
+	v.lock()
+	if v.dead() {
+		v.unlock()
 		return nil, ErrClosed
 	}
 	ds := v.hdr.deviceSlot()
 	if ds == nil || v.be == nil || v.be.Name() != ds.Backend {
-		v.mu.Unlock()
+		v.unlock()
 		return nil, errors.New("vault: no device backend for this vault; enroll a device instead")
 	}
 	pc := &PassphraseChange{be: v.be, backend: ds.Backend, oldHandle: bytes.Clone(ds.Handle)}
 	vaultID := bytes.Clone(v.hdr.VaultID)
-	v.mu.Unlock()
+	v.unlock()
 
 	p := newKDFParams()
 	pc.kdf = kdfJSON{Memory: p.Memory, Time: p.Time, Threads: p.Threads, Salt: p.Salt}
@@ -1621,12 +1672,14 @@ func (v *Vault) PreparePassphrase(newPass []byte) (*PassphraseChange, error) {
 // Save). It fails with ErrSlotChanged, applying nothing, if the device slot
 // or backend changed since PreparePassphrase.
 func (v *Vault) ApplyPassphrase(pc *PassphraseChange) error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	var del *pendingDelete
+	defer func() { deleteNow(del) }() // last: after both locks are released
+	v.lock()
+	defer v.unlock()
 	if pc == nil || pc.applied || pc.discarded {
 		return errors.New("vault: passphrase change already used")
 	}
-	if v.closed {
+	if v.dead() {
 		return ErrClosed
 	}
 	ds := v.hdr.deviceSlot()
@@ -1641,7 +1694,7 @@ func (v *Vault) ApplyPassphrase(pc *PassphraseChange) error {
 		return err
 	}
 	if pc.newHandle != nil {
-		v.retireLocked(ds)
+		del = v.retireLocked(ds)
 		v.unsaved = &pendingDelete{be: pc.be, handle: pc.newHandle}
 	}
 	*ds = ns
@@ -1652,35 +1705,62 @@ func (v *Vault) ApplyPassphrase(pc *PassphraseChange) error {
 	return nil
 }
 
-// retireLocked queues the device handle of old for deletion: at once if it
-// was never saved, else after the next successful Save (the file on disk
-// still needs it until then). Caller holds the lock.
-func (v *Vault) retireLocked(old *slot) {
+// retireLocked queues the device handle of old for deletion after the next
+// successful Save (the file on disk still needs it until then), or, if it
+// was never saved, returns it for the caller to delete at once once it has
+// released both locks (device I/O never runs under v.sec). Caller holds
+// v.mu.
+func (v *Vault) retireLocked(old *slot) *pendingDelete {
 	switch {
 	case v.unsaved != nil && bytes.Equal(v.unsaved.handle, old.Handle):
 		// Never saved: nothing on disk needs it.
-		_ = v.unsaved.be.Delete(v.unsaved.handle)
+		d := v.unsaved
 		v.unsaved = nil
+		return d
 	case v.be != nil && v.be.Name() == old.Backend:
 		v.pending = append(v.pending, pendingDelete{be: v.be, handle: old.Handle})
+	}
+	return nil
+}
+
+// deleteNow deletes d's device handle (nil: nothing); called with no lock.
+func deleteNow(d *pendingDelete) {
+	if d != nil {
+		_ = d.be.Delete(d.handle)
 	}
 }
 
 // EnrollDevice replaces the device slot with one for be/pass. The previous
 // device key is deleted from its backend after the next successful Save.
+// The KDF and the backend calls run with v.mu only (not v.sec), so a Wipe
+// meanwhile does not wait for them; the enrollment then fails closed.
 func (v *Vault) EnrollDevice(pass []byte, be hw.Backend) error {
+	var del *pendingDelete
+	defer func() { deleteNow(del) }() // last: after v.mu is released
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.closed {
+	if v.closed || v.Wiped() {
 		return ErrClosed
 	}
-	ns, kdf, kek, err := newDeviceSlot(v.hdr.VaultID, v.vdk, pass, be, "enroll device")
+	ns, kdf, kek, err := enrollSlot(v.hdr.VaultID, pass, be, "enroll device")
 	if err != nil {
 		return err
 	}
 	defer secmem.Wipe(kek)
+	v.sec.Lock()
+	err = ErrClosed
+	if !v.wiped {
+		if err = ns.sealDevice(v.hdr.VaultID, kek, v.vdk); err == nil {
+			v.setKEK(kek)
+		}
+	}
+	v.sec.Unlock()
+	if err != nil {
+		be.Delete(ns.Handle)
+		return err
+	}
 	if old := v.hdr.deviceSlot(); old != nil {
-		v.retireLocked(old)
+		del = v.retireLocked(old)
 		*old = ns
 	} else {
 		v.hdr.Slots = append([]slot{ns}, v.hdr.Slots...)
@@ -1688,7 +1768,6 @@ func (v *Vault) EnrollDevice(pass []byte, be hw.Backend) error {
 	v.hdr.KDF = kdf
 	v.be = be
 	v.unsaved = &pendingDelete{be: be, handle: ns.Handle}
-	v.setKEK(kek)
 	v.dirty, v.structural = true, true
 	return nil
 }
@@ -1710,9 +1789,9 @@ func (v *Vault) EnrollDevice(pass []byte, be hw.Backend) error {
 // the audit log exactly as for Rekey (Save, then audit.Log.RotateKey with
 // PrevLogKey and LogKey, SetLogHead, Save).
 func (v *Vault) RotateRecovery() (*recovery.Key, error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.closed {
+	v.lock()
+	defer v.unlock()
+	if v.dead() {
 		return nil, ErrClosed
 	}
 	return v.rekeyLocked(true)
@@ -1725,9 +1804,9 @@ func (v *Vault) RotateRecovery() (*recovery.Key, error) {
 // device slot whose KEK is unknown (opened via recovery), Rekey fails:
 // enroll a device first.
 func (v *Vault) Rekey() error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.closed {
+	v.lock()
+	defer v.unlock()
+	if v.dead() {
 		return ErrClosed
 	}
 	_, err := v.rekeyLocked(false)
@@ -1842,9 +1921,9 @@ func resealItem(oldVDK, newVDK, vaultID []byte, it *itemJSON) (itemJSON, error) 
 // the last Rekey in this session, or nil if there was none. The caller must
 // wipe it.
 func (v *Vault) PrevLogKey() []byte {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.closed || !v.hasPrevLog {
+	v.lock()
+	defer v.unlock()
+	if v.dead() || !v.hasPrevLog {
 		return nil
 	}
 	return bytes.Clone(v.prevLogKey)
@@ -1852,9 +1931,9 @@ func (v *Vault) PrevLogKey() []byte {
 
 // LogKey returns a copy of the current audit-log key. The caller must wipe it.
 func (v *Vault) LogKey() []byte {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.closed {
+	v.lock()
+	defer v.unlock()
+	if v.dead() {
 		return nil
 	}
 	return bytes.Clone(v.logKey)
@@ -1863,9 +1942,9 @@ func (v *Vault) LogKey() []byte {
 // LogKeys returns copies of every audit-log key, oldest first, current last
 // (previous keys are persisted in the sealed body). The caller must wipe them.
 func (v *Vault) LogKeys() [][]byte {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.closed {
+	v.lock()
+	defer v.unlock()
+	if v.dead() {
 		return nil
 	}
 	var out [][]byte
@@ -1881,9 +1960,9 @@ func (v *Vault) LogKeys() [][]byte {
 // anchor, forgets every previous log key and installs a fresh random log
 // key. Persisted by the next Save / SaveNew.
 func (v *Vault) StartNewLog() (srcSeq uint64, srcMAC []byte, err error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.closed {
+	v.lock()
+	defer v.unlock()
+	if v.dead() {
 		return 0, nil, ErrClosed
 	}
 	nk := make([]byte, 32)
@@ -1906,16 +1985,16 @@ func (v *Vault) StartNewLog() (srcSeq uint64, srcMAC []byte, err error) {
 
 // ID returns a copy of the vault id (authenticated once the vault is open).
 func (v *Vault) ID() []byte {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	v.lock()
+	defer v.unlock()
 	return bytes.Clone(v.hdr.VaultID)
 }
 
 // LogHead returns the audit-log anchor stored in the header (0, nil if none).
 func (v *Vault) LogHead() (seq uint64, mac []byte) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.closed || v.hdr.LogHead == nil {
+	v.lock()
+	defer v.unlock()
+	if v.dead() || v.hdr.LogHead == nil {
 		return 0, nil
 	}
 	return v.hdr.LogHead.Seq, bytes.Clone(v.hdr.LogHead.MAC)
@@ -1927,9 +2006,9 @@ func (v *Vault) LogHead() (seq uint64, mac []byte) {
 // head does not step the machine counter (R20; see the limitations doc,
 // "Audit rollback window").
 func (v *Vault) SetLogHead(seq uint64, mac []byte) error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.closed {
+	v.lock()
+	defer v.unlock()
+	if v.dead() {
 		return ErrClosed
 	}
 	if len(mac) != 32 {
@@ -1944,8 +2023,8 @@ func (v *Vault) SetLogHead(seq uint64, mac []byte) error {
 // machine counter in its header); its first Save wrote the counter. Callers
 // record "migrated" in the audit entry's Method.
 func (v *Vault) Migrated() bool {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	v.lock()
+	defer v.unlock()
 	return v.migrated
 }
 
@@ -1966,8 +2045,8 @@ func (v *Vault) retireCounterLocked() {
 // after a counter rebase (nil if it was, or nothing is pending); every
 // Save retries it.
 func (v *Vault) RetireError() error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	v.lock()
+	defer v.unlock()
 	if v.retire == nil {
 		return nil
 	}
@@ -1978,8 +2057,8 @@ func (v *Vault) RetireError() error {
 // RebaseCounter ("" if none): it was opened under the earlier (soft)
 // counter while the machine's counter succeeds it and is not in use yet.
 func (v *Vault) CounterUpgrade() string {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	v.lock()
+	defer v.unlock()
 	if v.upgradeCtr == nil {
 		return ""
 	}
@@ -1995,9 +2074,9 @@ func (v *Vault) CounterUpgrade() string {
 // cannot be told apart from one that was deleted, so creating it is left
 // to a deliberate, authenticated user action.
 func (v *Vault) RebaseCounter() error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.closed {
+	v.lock()
+	defer v.unlock()
+	if v.dead() {
 		return ErrClosed
 	}
 	if v.upgradeCtr == nil || v.needRebase {
@@ -2016,8 +2095,8 @@ func (v *Vault) RebaseCounter() error {
 // under the earlier counter until a later rebase completes it. A no-op if
 // no rebase is pending.
 func (v *Vault) AbortRebase() {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	v.lock()
+	defer v.unlock()
 	if !v.needRebase {
 		return
 	}
@@ -2028,8 +2107,8 @@ func (v *Vault) AbortRebase() {
 // RebasePending reports whether a RebaseCounter is still to be written
 // (its Save has not written the file under the new counter yet).
 func (v *Vault) RebasePending() bool {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	v.lock()
+	defer v.unlock()
 	return v.needRebase
 }
 
@@ -2037,8 +2116,8 @@ func (v *Vault) RebasePending() bool {
 // this file was moving it to ("" if none): the file records the move
 // (CounterMove) and is still on the earlier counter.
 func (v *Vault) CounterMovePending() string {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	v.lock()
+	defer v.unlock()
 	if v.hdr.CounterMove == "" || v.hdr.CounterKind != "" {
 		return ""
 	}
@@ -2049,8 +2128,8 @@ func (v *Vault) CounterMovePending() string {
 // CounterRebased names the counter move ("soft → dpapi") done by this
 // session's RebaseCounter, or "".
 func (v *Vault) CounterRebased() string {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	v.lock()
+	defer v.unlock()
 	if v.rebasedFrom == "" {
 		return ""
 	}
@@ -2060,8 +2139,8 @@ func (v *Vault) CounterRebased() string {
 // Weak reports whether the device slot is passphrase-only (StrengthNone) or
 // there is no device slot.
 func (v *Vault) Weak() bool {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	v.lock()
+	defer v.unlock()
 	ds := v.hdr.deviceSlot()
 	return ds == nil || ds.Strength == strengthNone
 }
@@ -2070,8 +2149,8 @@ func (v *Vault) Weak() bool {
 // "<backend> backend, <strength>", e.g. "none backend, passphrase-only
 // (weak)"; "no device slot, passphrase-only (weak)" if there is none.
 func (v *Vault) Protection() string {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	v.lock()
+	defer v.unlock()
 	ds := v.hdr.deviceSlot()
 	if ds == nil {
 		return "no device slot, " + hw.StrengthName(hw.StrengthNone)
@@ -2099,13 +2178,13 @@ var ErrNotFresh = errors.New("vault: only a just-created, unchanged vault can be
 // Errors from both steps are returned; the caller should tell the user what
 // to remove by hand.
 func (v *Vault) Discard() error {
-	v.mu.Lock()
-	if v.closed {
-		v.mu.Unlock()
+	v.lock()
+	if v.dead() {
+		v.unlock()
 		return ErrClosed
 	}
 	if !v.fresh || v.dirty {
-		v.mu.Unlock()
+		v.unlock()
 		return ErrNotFresh
 	}
 	path, be, id, gen := v.path, v.be, bytes.Clone(v.hdr.VaultID), v.hdr.Generation
@@ -2113,7 +2192,7 @@ func (v *Vault) Discard() error {
 	if ds := v.hdr.deviceSlot(); ds != nil {
 		handle = bytes.Clone(ds.Handle)
 	}
-	v.mu.Unlock()
+	v.unlock()
 
 	unlock, err := store.Lock(path)
 	if err != nil {
@@ -2141,8 +2220,48 @@ func (v *Vault) Discard() error {
 	return errors.Join(errs...)
 }
 
-// Close wipes all key material. The Vault is unusable afterwards.
+// Wipe wipes the key material (VDK, device KEK, audit-log keys, retired
+// log keys) and drops the decrypted items and the sealed backup-signing
+// key, without waiting for anything but CPU work: it takes only v.sec,
+// which no method holds across file, counter or device I/O, a KDF or a
+// prompt (v.mu, which Save holds across its I/O, is not needed). Every
+// later use fails with ErrClosed; a Save stuck in I/O meanwhile fails
+// closed at its next step that needs the keys, or writes the ciphertext it
+// sealed before the Wipe. Idempotent. Close it afterwards as usual.
+func (v *Vault) Wipe() {
+	v.sec.Lock()
+	defer v.sec.Unlock()
+	v.wipeLocked()
+}
+
+// wipeLocked is Wipe; caller holds v.sec.
+func (v *Vault) wipeLocked() {
+	if v.wiped {
+		return
+	}
+	v.wiped = true
+	secmem.Wipe(v.keys)
+	_ = secmem.Unlock(v.keys)
+	v.hasKEK, v.hasPrevLog = false, false
+	secmem.Wipe(v.oldLogKeys)
+	v.oldLogKeys = nil
+	v.items = nil
+	v.backupSignSealed = nil
+}
+
+// Wiped reports whether v's secrets have been wiped (Wipe or Close).
+// Like Wipe it takes only v.sec, so it never waits for I/O.
+func (v *Vault) Wiped() bool {
+	v.sec.Lock()
+	defer v.sec.Unlock()
+	return v.wiped
+}
+
+// Close wipes all key material (Wipe, first) and deletes a device key
+// enrolled in this session that no saved file references. The Vault is
+// unusable afterwards.
 func (v *Vault) Close() {
+	v.Wipe()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.closed {
@@ -2153,13 +2272,6 @@ func (v *Vault) Close() {
 		_ = v.unsaved.be.Delete(v.unsaved.handle)
 		v.unsaved = nil
 	}
-	secmem.Wipe(v.keys)
-	_ = secmem.Unlock(v.keys)
-	v.hasKEK, v.hasPrevLog = false, false
-	secmem.Wipe(v.oldLogKeys)
-	v.oldLogKeys = nil
-	v.items = nil
-	v.backupSignSealed = nil
 	v.pending = nil
 }
 

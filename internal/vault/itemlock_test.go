@@ -82,8 +82,8 @@ func revealLocked(t *testing.T, v *Vault, it Item, field string, pw []byte) stri
 // lockRec returns a copy of the stored lock of item id.
 func lockRec(t *testing.T, v *Vault, id string) lockJSON {
 	t.Helper()
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	v.lock()
+	defer v.unlock()
 	i := v.findID(id)
 	if i < 0 || v.items[i].Lock == nil {
 		t.Fatalf("item %s has no lock", id)
@@ -228,9 +228,9 @@ func TestLockBlobBoundToItem(t *testing.T) {
 	a := putLockedCard(t, v, "a")
 	b := putLockedCard(t, v, "b")
 	la := lockRec(t, v, a.ID)
-	v.mu.Lock()
+	v.lock()
 	v.items[v.findID(b.ID)].Lock = &la
-	v.mu.Unlock()
+	v.unlock()
 	if _, err := v.RevealLocked(b.ID, b.Version, "pin", lockPw); !errors.Is(err, ErrWrongLockPassword) {
 		t.Fatalf("moved blob: %v", err)
 	}
@@ -246,18 +246,18 @@ func TestLockBlobBoundToVault(t *testing.T) {
 	e := newEnv(t, soft.NewNone())
 	v, _ := e.create(t)
 	a := putLockedCard(t, v, "a")
-	v.mu.Lock()
+	v.lock()
 	id := v.hdr.VaultID
 	other := bytes.Clone(id)
 	other[0] ^= 0xff
 	v.hdr.VaultID = other
-	v.mu.Unlock()
+	v.unlock()
 	if _, err := v.RevealLocked(a.ID, a.Version, "pin", lockPw); !errors.Is(err, ErrWrongLockPassword) {
 		t.Fatalf("blob under another vault id: %v", err)
 	}
-	v.mu.Lock()
+	v.lock()
 	v.hdr.VaultID = id
-	v.mu.Unlock()
+	v.unlock()
 	if got := revealLocked(t, v, a, "pin", lockPw); got != pinMark {
 		t.Fatal("blob no longer opens in its own vault")
 	}
@@ -267,9 +267,9 @@ func TestLockBlobBoundToVersion(t *testing.T) {
 	e := newEnv(t, soft.NewNone())
 	v, _ := e.create(t)
 	a := putLockedCard(t, v, "a")
-	v.mu.Lock()
+	v.lock()
 	v.items[v.findID(a.ID)].Lock.Version++
-	v.mu.Unlock()
+	v.unlock()
 	if _, err := v.RevealLocked(a.ID, a.Version, "pin", lockPw); !errors.Is(err, ErrWrongLockPassword) {
 		t.Fatalf("bumped lock version: %v", err)
 	}
@@ -300,10 +300,10 @@ func TestLockDescriptorTamperDetected(t *testing.T) {
 			cc, err := v.PreparePut(Item{Name: "card", Type: TypeCard, Fields: twoLocked()}, cardValues(), nil, lockPw, testLockKDF)
 			apply(t, v, cc, err)
 			it := mustGet(t, v, "card")
-			v.mu.Lock()
+			v.lock()
 			rec := &v.items[v.findID(it.ID)]
 			rec.Fields = c.edit(slices.Clone(rec.Fields))
-			v.mu.Unlock()
+			v.unlock()
 			if _, err := v.RevealLocked(it.ID, it.Version, c.field, lockPw); !errors.Is(err, ErrFormat) {
 				t.Fatalf("RevealLocked after %s: %v", name, err)
 			}

@@ -34,23 +34,23 @@ var (
 
 // Path returns the file path the vault was opened from or written to.
 func (v *Vault) Path() string {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	v.lock()
+	defer v.unlock()
 	return v.path
 }
 
 // Generation returns the generation of the vault as last read or saved.
 func (v *Vault) Generation() uint64 {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	v.lock()
+	defer v.unlock()
 	return v.hdr.Generation
 }
 
 // BackupSigningPublic returns the public half of the backup-signing key
 // (header backup_sign_pub).
 func (v *Vault) BackupSigningPublic() ed25519.PublicKey {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	v.lock()
+	defer v.unlock()
 	return slices.Clone(ed25519.PublicKey(v.hdr.BackupSignPub))
 }
 
@@ -69,8 +69,8 @@ type BackupSnapshot struct {
 // re-sealed under the VDK with the new header bytes as AAD, so the export
 // opens with the recovery key only. The live vault is not modified.
 func (v *Vault) Snapshot() (BackupSnapshot, error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	v.lock()
+	defer v.unlock()
 	data, h, err := v.exportLocked(func(s *slot) bool { return s.Type == slotRecovery }, false)
 	if err != nil {
 		return BackupSnapshot{}, err
@@ -90,7 +90,7 @@ func (v *Vault) Snapshot() (BackupSnapshot, error) {
 // and no retired ones instead of this vault's. It refuses with ErrUnsaved
 // if the vault has unsaved changes.
 func (v *Vault) exportLocked(keep func(*slot) bool, noLogKeys bool) ([]byte, header, error) {
-	if v.closed {
+	if v.dead() {
 		return nil, header{}, ErrClosed
 	}
 	if v.dirty {
@@ -137,8 +137,8 @@ func (v *Vault) exportLocked(keep func(*slot) bool, noLogKeys bool) ([]byte, hea
 // A-10). Backups (Snapshot) keep them. Refuses with ErrUnsaved if the vault
 // has unsaved changes.
 func (v *Vault) ExportForTransfer() ([]byte, error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	v.lock()
+	defer v.unlock()
 	data, _, err := v.exportLocked(func(s *slot) bool { return s.Type == slotRecovery || s.Type == slotTransfer }, true)
 	return data, err
 }
@@ -152,9 +152,9 @@ func (v *Vault) SignBackup(msg []byte) ([]byte, error) {
 	if !bytes.HasPrefix(msg, []byte(BackupMagic)) {
 		return nil, errors.New("vault: SignBackup only signs backup containers")
 	}
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.closed {
+	v.lock()
+	defer v.unlock()
+	if v.dead() {
 		return nil, ErrClosed
 	}
 	sk, err := openUnder(v.vdk, infoBackupSign, v.backupSignSealed, v.hdr.VaultID)
@@ -437,8 +437,8 @@ func prepareRestoreCounter(v *Vault, ctr hw.Counter, force bool) (hw.Counter, er
 // CounterReplaced says where a forced restore moved this machine's
 // unreadable counter store ("" if it did not).
 func (v *Vault) CounterReplaced() string {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	v.lock()
+	defer v.unlock()
 	return v.counterAside
 }
 

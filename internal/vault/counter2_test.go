@@ -342,7 +342,7 @@ type plan1Header struct {
 // per-vault counter.json {"<hex id>": legacy} into dir.
 func writePlan1Fixture(t *testing.T, v *Vault, path, dir string, legacy uint64) {
 	t.Helper()
-	v.mu.Lock()
+	v.lock()
 	h := v.hdr
 	hb, err := json.Marshal(plan1Header{h.VaultID, h.Generation, h.KDF, h.Slots, h.RecoveryPub, h.BackupSignPub, h.LogHead})
 	if err == nil {
@@ -352,7 +352,7 @@ func writePlan1Fixture(t *testing.T, v *Vault, path, dir string, legacy uint64) 
 			err = os.WriteFile(path, data, 0o600)
 		}
 	}
-	v.mu.Unlock()
+	v.unlock()
 	if err != nil {
 		t.Fatal(err)
 	}

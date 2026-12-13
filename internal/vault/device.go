@@ -81,14 +81,14 @@ func (v *Vault) VerifyPassphrase(pass []byte) error {
 // a copy of the slot and the vault id. With be set, the slot must use
 // another backend than be.
 func (v *Vault) verifyPassphrase(pass []byte, be hw.Backend) (slot, []byte, error) {
-	v.mu.Lock()
-	if v.closed {
-		v.mu.Unlock()
+	v.lock()
+	if v.dead() {
+		v.unlock()
 		return slot{}, nil, ErrClosed
 	}
 	ds := v.hdr.deviceSlot()
 	if ds == nil || v.be == nil || v.be.Name() != ds.Backend {
-		v.mu.Unlock()
+		v.unlock()
 		return slot{}, nil, errors.New("vault: no device backend for this vault; unlock it with its passphrase first")
 	}
 	cur := *ds
@@ -96,7 +96,7 @@ func (v *Vault) verifyPassphrase(pass []byte, be hw.Backend) (slot, []byte, erro
 	oldBe, oldKDF := v.be, v.hdr.KDF
 	oldKDF.Salt = bytes.Clone(oldKDF.Salt)
 	vaultID := bytes.Clone(v.hdr.VaultID)
-	v.mu.Unlock()
+	v.unlock()
 
 	if be != nil && be.Name() == cur.Backend {
 		return slot{}, nil, fmt.Errorf("vault: the device slot already uses the %s backend", be.Name())
@@ -122,12 +122,14 @@ func (v *Vault) verifyPassphrase(pass []byte, be hw.Backend) (slot, []byte, erro
 // backend after the next successful Save. It fails with ErrSlotChanged,
 // applying nothing, if the device slot changed since PrepareDevice.
 func (v *Vault) ApplyDevice(dc *DeviceChange) error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	var del *pendingDelete
+	defer func() { deleteNow(del) }() // last: after both locks are released
+	v.lock()
+	defer v.unlock()
 	if dc == nil || dc.applied || dc.discarded {
 		return errors.New("vault: device change already used")
 	}
-	if v.closed {
+	if v.dead() {
 		return ErrClosed
 	}
 	ds := v.hdr.deviceSlot()
@@ -139,7 +141,7 @@ func (v *Vault) ApplyDevice(dc *DeviceChange) error {
 	if err := ns.sealDevice(v.hdr.VaultID, dc.kek, v.vdk); err != nil {
 		return err
 	}
-	v.retireLocked(ds) // v.be is still the old backend
+	del = v.retireLocked(ds) // v.be is still the old backend
 	*ds = ns
 	v.hdr.KDF = dc.kdf
 	v.be = dc.be

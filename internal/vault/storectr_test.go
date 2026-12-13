@@ -102,9 +102,9 @@ func TestUnreadableCounterStoreRestore(t *testing.T) {
 	fam := storeCounter{Counter: storectr.New("dpapi", st, hw.StrengthSoftware), prev: e.ctr}
 	// A vault guarded by a store from before store ids (bare kind).
 	bare, _ := fam.Bind("dpapi")
-	v.mu.Lock()
+	v.lock()
 	v.ctr = bare
-	v.mu.Unlock()
+	v.unlock()
 	putAll(t, v, sampleItems()[:1])
 	if err := v.Save(); err != nil {
 		t.Fatal(err)

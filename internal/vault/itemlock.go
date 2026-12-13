@@ -370,13 +370,13 @@ func (v *Vault) ApplyChange(c *Change) error {
 	if c == nil {
 		return errors.New("vault: no change")
 	}
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	v.lock()
+	defer v.unlock()
 	defer c.Discard()
 	if c.used {
 		return errors.New("vault: the change was already applied or discarded")
 	}
-	if v.closed {
+	if v.dead() {
 		return ErrClosed
 	}
 	idx := -1
@@ -498,9 +498,9 @@ func (p *putPlan) lockedKnown() (es []lockEntry, ok bool) {
 // lock or no field is locked. Everything that needs no secret is checked
 // before any key is derived, including the blob size when it is known.
 func (v *Vault) PreparePut(it Item, values map[string][]byte, lockPass, newLockPass []byte, kdf LockKDF) (*Change, error) {
-	v.mu.Lock()
+	v.lock()
 	p, err := v.planPutLocked(it, values, lockPass, newLockPass, kdf)
-	v.mu.Unlock()
+	v.unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -517,8 +517,8 @@ func (v *Vault) PreparePut(it Item, values map[string][]byte, lockPass, newLockP
 // locked value that fails its new kind, and sizes that depend on values
 // inside an existing lock blob.
 func (v *Vault) CheckPut(it Item, values map[string][]byte, lockPass, newLockPass []byte, kdf LockKDF) error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	v.lock()
+	defer v.unlock()
 	_, _, err := v.checkPutLocked(it, values, lockPass, newLockPass, kdf)
 	return err
 }
@@ -578,7 +578,7 @@ func (v *Vault) planPutLocked(it Item, values map[string][]byte, lockPass, newLo
 // the plan without values, and the current record (nil: a new item).
 // Caller holds v.mu.
 func (v *Vault) checkPutLocked(it Item, values map[string][]byte, lockPass, newLockPass []byte, kdf LockKDF) (*putPlan, *itemJSON, error) {
-	if v.closed {
+	if v.dead() {
 		return nil, nil, ErrClosed
 	}
 	if it.Name == "" || !it.Type.valid() {
@@ -892,7 +892,7 @@ func (v *Vault) Put(it Item, values map[string][]byte) error {
 
 // itemAtLocked returns the item with id at version. Caller holds v.mu.
 func (v *Vault) itemAtLocked(id string, version uint64) (*itemJSON, error) {
-	if v.closed {
+	if v.dead() {
 		return nil, ErrClosed
 	}
 	i := v.findID(id)
@@ -909,7 +909,7 @@ func (v *Vault) itemAtLocked(id string, version uint64) (*itemJSON, error) {
 // version under a new lock (newPass, kdf; lock version 1, a new salt). The
 // fields must exist and the item must have no lock yet (else: change it).
 func (v *Vault) PrepareLockSet(id string, version uint64, fields []string, newPass []byte, kdf LockKDF) (*Change, error) {
-	v.mu.Lock()
+	v.lock()
 	p, err := func() (*putPlan, error) {
 		old, err := v.itemAtLocked(id, version)
 		if err != nil {
@@ -934,7 +934,7 @@ func (v *Vault) PrepareLockSet(id string, version uint64, fields []string, newPa
 		}
 		return v.planPutLocked(it, nil, nil, newPass, kdf)
 	}()
-	v.mu.Unlock()
+	v.unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -944,7 +944,7 @@ func (v *Vault) PrepareLockSet(id string, version uint64, fields []string, newPa
 // PrepareLockRemove prepares removing the lock of the item with id at
 // version (pass is its lock password): every locked field becomes secret.
 func (v *Vault) PrepareLockRemove(id string, version uint64, pass []byte) (*Change, error) {
-	v.mu.Lock()
+	v.lock()
 	p, err := func() (*putPlan, error) {
 		old, err := v.itemAtLocked(id, version)
 		if err != nil {
@@ -961,7 +961,7 @@ func (v *Vault) PrepareLockRemove(id string, version uint64, pass []byte) (*Chan
 		}
 		return v.planPutLocked(it, nil, pass, nil, DefaultLockKDF())
 	}()
-	v.mu.Unlock()
+	v.unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -982,7 +982,7 @@ func (v *Vault) PrepareLockChange(id string, version uint64, oldPass, newPass []
 	if !kdf.valid() {
 		return nil, errLockKDF
 	}
-	v.mu.Lock()
+	v.lock()
 	c, old, vaultID, err := func() (*Change, lockJSON, []byte, error) {
 		o, err := v.itemAtLocked(id, version)
 		if err != nil {
@@ -1009,7 +1009,7 @@ func (v *Vault) PrepareLockChange(id string, version uint64, oldPass, newPass []
 		l.Salt, l.Blob = slices.Clone(l.Salt), slices.Clone(l.Blob)
 		return c, l, slices.Clone(v.hdr.VaultID), nil
 	}()
-	v.mu.Unlock()
+	v.unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -1043,7 +1043,7 @@ func (v *Vault) PrepareLockChange(id string, version uint64, oldPass, newPass []
 // id at version, opened with its lock password pass, as a fresh slice the
 // caller must wipe. The key is derived without v.mu and never kept.
 func (v *Vault) RevealLocked(id string, version uint64, field string, pass []byte) ([]byte, error) {
-	v.mu.Lock()
+	v.lock()
 	itemID, l, fields, vaultID, err := func() (string, lockJSON, []fieldJSON, []byte, error) {
 		it, err := v.itemAtLocked(id, version)
 		if err != nil {
@@ -1060,7 +1060,7 @@ func (v *Vault) RevealLocked(id string, version uint64, field string, pass []byt
 		l.Salt, l.Blob = slices.Clone(l.Salt), slices.Clone(l.Blob)
 		return it.ID, l, slices.Clone(it.Fields), slices.Clone(v.hdr.VaultID), nil
 	}()
-	v.mu.Unlock()
+	v.unlock()
 	if err != nil {
 		return nil, err
 	}
