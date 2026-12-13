@@ -62,7 +62,7 @@ func headAt(st *State) TreeHead {
 }
 
 func checkHead(prev, cur *State, ch CoSigned) error {
-	return CheckHead(prev, cur, ch, headNow, DefaultMaxHeadAge)
+	return CheckHead(prev, cur, ch, headNow)
 }
 
 func wantHead(t *testing.T, what string, err error, ok bool) {
@@ -148,7 +148,6 @@ func TestHeadFreshness(t *testing.T) {
 	wantHead(t, "too old", checkHead(st, st, at(-DefaultMaxHeadAge-time.Second)), false)
 	wantHead(t, "max skew", checkHead(st, st, at(MaxHeadSkew)), true)
 	wantHead(t, "future", checkHead(st, st, at(MaxHeadSkew+time.Second)), false)
-	wantHead(t, "caller's max age", CheckHead(st, st, at(-2*time.Minute), headNow, time.Minute), false)
 }
 
 func TestTreeHeadGenesisRoundTrip(t *testing.T) {
@@ -162,10 +161,9 @@ func TestTreeHeadGenesisRoundTrip(t *testing.T) {
 	}
 }
 
-// TestHeadCatchUpAcrossWitnessChanges: a client two witness changes behind
-// catches up head by head. The intermediate (handover) head is historical,
-// so the caller checks it with a relaxed maxAge; the head it adopts as
-// current is checked at the default.
+// TestHeadCatchUpAcrossWitnessChanges (R20): a client two witness changes
+// behind walks the handover heads, which may be years old, then checks the
+// newest head for freshness.
 func TestHeadCatchUpAcrossWitnessChanges(t *testing.T) {
 	w := newWorld(t, 1, 1)
 	A, B := w.founders[0], w.founders[1]
@@ -176,9 +174,30 @@ func TestHeadCatchUpAcrossWitnessChanges(t *testing.T) {
 
 	wantHead(t, "both changes at once", checkHead(e0, e2, cosign(headAt(e2), w.log.priv, w0.priv, w1.priv, w2.priv)), false)
 	old := headAt(e1)
-	old.Time = headNow.Add(-20 * time.Minute).Unix()
+	old.Time = headNow.AddDate(-3, 0, 0).Unix()
 	handover := cosign(old, w.log.priv, w0.priv, w1.priv)
-	wantHead(t, "handover head at default age", checkHead(e0, e1, handover), false)
-	wantHead(t, "handover head, relaxed age", CheckHead(e0, e1, handover, headNow, 365*24*time.Hour), true)
-	wantHead(t, "current head", checkHead(e1, e2, cosign(headAt(e2), w.log.priv, w1.priv, w2.priv)), true)
+	wantHead(t, "old handover head as newest", checkHead(e0, e1, handover), false)
+	wantHead(t, "old handover head", CheckHandoverHead(e0, e1, handover, headNow), true)
+	wantHead(t, "handover head without the old set", CheckHandoverHead(e0, e1, cosign(old, w.log.priv, w1.priv), headNow), false)
+	future := headAt(e1)
+	future.Time = headNow.Add(MaxHeadSkew + time.Second).Unix()
+	wantHead(t, "handover head in the future", CheckHandoverHead(e0, e1, cosign(future, w.log.priv, w0.priv, w1.priv), headNow), false)
+	wantHead(t, "newest head", checkHead(e1, e2, cosign(headAt(e2), w.log.priv, w1.priv, w2.priv)), true)
+}
+
+// TestHandoverHeadNeedsOneChange: CheckHandoverHead only accepts a span with
+// exactly one witness change from a known previous state.
+func TestHandoverHeadNeedsOneChange(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	A, B := w.founders[0], w.founders[1]
+	w0, w1, w2 := w.wits[0], newEd(t), newEd(t)
+	e0 := w.start(t)
+	e0b := mustApply(t, e0, scopeCreate(e0, "eng", A, A, B))
+	e1 := mustApply(t, e0b, witnessSet(e0b, []ed25519.PublicKey{w1.pub}, 1, A, A, B))
+	e2 := mustApply(t, e1, witnessSet(e1, []ed25519.PublicKey{w2.pub}, 1, A, A, B))
+	all := []ed25519.PrivateKey{w0.priv, w1.priv, w2.priv}
+	wantHead(t, "no change", CheckHandoverHead(e0, e0b, cosign(headAt(e0b), w.log.priv, all...), headNow), false)
+	wantHead(t, "two changes", CheckHandoverHead(e0b, e2, cosign(headAt(e2), w.log.priv, all...), headNow), false)
+	wantHead(t, "nil prev", CheckHandoverHead(nil, e1, cosign(headAt(e1), w.log.priv, all...), headNow), false)
+	wantHead(t, "one change", CheckHandoverHead(e0b, e1, cosign(headAt(e1), w.log.priv, all...), headNow), true)
 }

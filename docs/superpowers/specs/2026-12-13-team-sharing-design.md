@@ -649,6 +649,15 @@ no entry was added, and a witness refuses to co-sign a head whose time is
 more than 5 minutes from its own clock. A client that cannot get a fresh head
 treats its team state as stale (the offline rules of §10.7 apply).
 
+The age limit applies only to the newest head a client acts on. Each
+witness change needs a head co-signed by both the old and the new witness
+quorum, and the server keeps every such handover head. A client that is
+behind (or joining, starting from the state after the genesis entry) walks
+the handover heads in order. It checks their signatures, quorums and
+consistency with no age limit, but still refuses one dated more than
+5 minutes in the future. It then checks the newest head, which must be
+fresh.
+
 ### 9.4 Leaving, and losing a laptop
 
 - **Removing a member**:

@@ -4,7 +4,6 @@
 package identity
 
 import (
-	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ed25519"
@@ -100,11 +99,6 @@ func (p Public) Marshal() []byte {
 // added.
 func (p Public) Valid() bool {
 	return wire.ValidEd25519(p.Sign) && len(p.Enc) == xwing.PublicKeySize
-}
-
-// Clone returns a deep copy of p.
-func (p Public) Clone() Public {
-	return Public{Sign: bytes.Clone(p.Sign), Enc: bytes.Clone(p.Enc)}
 }
 
 // UnmarshalPublic decodes a Public, refusing trailing bytes and any p for

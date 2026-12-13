@@ -148,8 +148,6 @@ func (st *State) apply(e Entry) error {
 		err = st.nodeSet(e)
 	case e.Kind == KindWitnessSet:
 		err = st.witnessSet(e)
-	default:
-		err = unknownKind(e.Kind) // unreachable after Known(); kept for new kinds
 	}
 	if err != nil {
 		return err
@@ -487,7 +485,9 @@ func (st *State) memberRemove(e Entry) error {
 	m.Scopes = slices.DeleteFunc(m.Scopes, func(s string) bool { return s == b.Scope })
 	if len(m.Scopes) == 0 {
 		delete(st.Members, b.Key) // R8 guarantees no admin role remains
-		delete(st.names, fold(m.Name))
+		if f := fold(m.Name); st.names[f] == b.Key {
+			delete(st.names, f)
+		}
 	} else {
 		st.Members[b.Key] = m
 	}

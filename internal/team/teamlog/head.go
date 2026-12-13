@@ -21,8 +21,8 @@ const (
 	// than MaxHeadSkew from the witness's clock, in either direction.
 	MaxHeadSkew = 5 * time.Minute
 
-	// DefaultMaxHeadAge is the oldest head CheckHead accepts when the
-	// caller passes no maximum age.
+	// DefaultMaxHeadAge is the oldest head CheckHead accepts as the newest
+	// head (handover heads have no age limit, R20).
 	//
 	// TODO(Task 8, server): publish a fresh co-signed head at least every
 	// 5 minutes, even when no entry was appended, so that an honest head is
@@ -75,42 +75,71 @@ type CoSigned struct {
 	Witnesses []wire.Signed
 }
 
-// CheckHead accepts the co-signed head ch for the log state cur. It checks:
-//   - the head is for cur's team and genesis, and Head.Size == cur.Seq;
-//   - freshness (R18): Time is no older than maxAge (DefaultMaxHeadAge if
-//     maxAge <= 0) and no more than MaxHeadSkew ahead of now;
-//   - the server signature is by a node of cur with the log role;
-//   - witness quorum (R17): prev is the state at the last head the caller
-//     accepted, or nil if there is none (the span then starts at genesis).
-//     If the span (prev, cur] contains a KindWitnessSet entry, the head
-//     needs a quorum of prev's witness set AND of cur's; a span with more
-//     than one is refused, so the server must publish a head after each
-//     witness change. With prev nil, the genesis witness set applies; cur's
-//     state no longer holds it once a witness change has happened, so such
-//     a head is refused: check it against an earlier state instead.
-//     Duplicate witness signatures count once; non-witness ones are ignored.
+// CheckHead accepts the co-signed head ch as the newest head the caller
+// acts on: checkHeadChain, plus freshness (R18): Time is no older than
+// DefaultMaxHeadAge and no more than MaxHeadSkew ahead of now.
 //
-// cur must be the state after replaying exactly the head's entries, and
-// prev an earlier state of the same log. Refusing rollback to an older head
-// and verifying inclusion and consistency proofs (merkle.VerifyInclusion /
-// VerifyConsistency against previously accepted heads) stay the caller's
-// job.
-func CheckHead(prev, cur *State, ch CoSigned, now time.Time, maxAge time.Duration) error {
+// prev is the state at the last head the caller accepted, or nil if there
+// is none (the span then starts at genesis and must contain no witness
+// change). To catch up across witness changes (R20), walk the server's
+// handover heads in order with CheckHandoverHead (no age limit), each
+// accepted one becoming the next prev, and finish with CheckHead on the
+// newest head. A joiner replays from genesis and starts the walk with the
+// state after the genesis entry as prev.
+func CheckHead(prev, cur *State, ch CoSigned, now time.Time) error {
+	if err := checkHeadChain(prev, cur, ch); err != nil {
+		return err
+	}
+	switch t := time.Unix(ch.Head.Time, 0); {
+	case t.Before(now.Add(-DefaultMaxHeadAge)):
+		return errf(ErrHead, "head is older than %v", DefaultMaxHeadAge)
+	case t.After(now.Add(MaxHeadSkew)):
+		return errf(ErrHead, "head time is in the future")
+	}
+	return nil
+}
+
+// CheckHandoverHead accepts a historical head published right after a
+// witness change (R20): checkHeadChain with no age limit, but still no more
+// than MaxHeadSkew in the future. prev must be non-nil and the span must
+// contain exactly one witness change, so the head carries a quorum of both
+// the old and the new witness set. See CheckHead for the catch-up walk.
+func CheckHandoverHead(prev, cur *State, ch CoSigned, now time.Time) error {
+	if prev == nil || cur.WitnessEpoch != prev.WitnessEpoch+1 {
+		return errf(ErrHead, "not a handover head: needs exactly one witness change since a known state")
+	}
+	if err := checkHeadChain(prev, cur, ch); err != nil {
+		return err
+	}
+	if time.Unix(ch.Head.Time, 0).After(now.Add(MaxHeadSkew)) {
+		return errf(ErrHead, "head time is in the future")
+	}
+	return nil
+}
+
+// checkHeadChain checks everything about ch except its time:
+//   - the head is for cur's team and genesis, and Head.Size == cur.Seq;
+//   - prev (nil, or an earlier state of the same log) relates to cur;
+//   - the server signature is by a node of cur with the log role;
+//   - witness quorum (R17): if the span (prev, cur] contains a
+//     KindWitnessSet entry, the head needs a quorum of prev's witness set
+//     AND of cur's; a span with more than one is refused, so the server must
+//     publish a head after each witness change. With prev nil, the genesis
+//     witness set applies; cur no longer holds it once a witness change has
+//     happened, so such a head is refused. Duplicate witness signatures
+//     count once; non-witness ones are ignored.
+//
+// cur must be the state after replaying exactly the head's entries.
+// Refusing rollback to an older head and verifying inclusion and
+// consistency proofs (merkle.VerifyInclusion / VerifyConsistency against
+// previously accepted heads) stay the caller's job.
+func checkHeadChain(prev, cur *State, ch CoSigned) error {
 	h := ch.Head
 	if h.TeamID != cur.TeamID || h.GenesisHash != cur.GenesisHash {
 		return errf(ErrHead, "head is for another team or log")
 	}
 	if h.Size != cur.Seq {
 		return errf(ErrHead, "head size %d, state has %d entries", h.Size, cur.Seq)
-	}
-	if maxAge <= 0 {
-		maxAge = DefaultMaxHeadAge
-	}
-	switch t := time.Unix(h.Time, 0); {
-	case t.Before(now.Add(-maxAge)):
-		return errf(ErrHead, "head is older than %v", maxAge)
-	case t.After(now.Add(MaxHeadSkew)):
-		return errf(ErrHead, "head time is in the future")
 	}
 	sets := []*State{cur}
 	switch {
