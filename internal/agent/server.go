@@ -146,6 +146,9 @@ type Server struct {
 	wipe wipeSet
 	// settling: the settler (settle) is running.
 	settling atomic.Bool
+	// pendingMove (s.mu): the agent's record of a quarantine move whose
+	// fresh log was not anchored (auditlog.go moveRecord).
+	pendingMove *moveRecord
 	// logReadMu is held (TryLock, never waited for) by the one whole-log
 	// read that may run at a time; see withLogRead.
 	logReadMu sync.Mutex
@@ -317,14 +320,15 @@ func (s *Server) Serve(ctx context.Context) error {
 		return svcErr
 	}
 	s.lockLocked("shutdown", nil) // first, before any write; a no-op if lockAll locked already
-	s.recordWipesLocked()
-	s.flushRefusals()
-	s.stopping = true // late writes (a settler) are dropped, reported
-	if s.log != nil {
-		closeLogBounded(s.log)
-		s.log = nil
-	}
-	s.mu.Unlock()
+	s.finishBounded("service stop", func() {
+		s.recordWipesLocked()
+		s.flushRefusals()
+		s.stopping = true // late writes (a settler) are dropped, reported
+		if s.log != nil {
+			s.log.Close()
+			s.log = nil
+		}
+	})
 	return svcErr
 }
 
@@ -635,9 +639,10 @@ func (s *Server) lockLocked(reason string, r *policy.Requester) {
 	run, err := s.sealLockRun(sums, e)
 	s.closeVault()
 	if err != nil {
-		for _, x := range sums {
-			s.appendRefusal(x)
-		}
+		// Written by the settler once s.mu is free, not now: the lock
+		// answers without waiting for a write (M-1).
+		s.wipe.queue(sums...)
+		s.settle()
 		auditDropped(e, err)
 		return
 	}
@@ -662,12 +667,12 @@ func (s *Server) discardLocked(op string, r *policy.Requester) {
 // Save of s.v can hold its v.mu meanwhile (they all run under s.mu).
 func (s *Server) closeVault() {
 	v := s.v
+	s.closes.Add(1) // first: see wipeOutside
 	s.wipe.all(nil)
 	s.installed.Store(nil)
 	s.v = nil
 	s.vaultID = nil
 	s.epoch++
-	s.closes.Add(1)
 	s.gate.Reset()
 	s.idle.Stop()
 	v.Close()
@@ -693,21 +698,26 @@ func (s *Server) openLogUnlocked(v *vault.Vault, lockEvents uint64) (quarantined
 	// while it reads without s.mu, as v itself is (opUnlock registered it).
 	ring := newKeyRing(v.LogKeys())
 	s.wipe.addRing(ring)
+	pending := s.pendingMove
 	s.mu.Unlock()
 	if hook != nil {
 		hook()
 	}
-	l, quarantined, err := openLog(v, s.Log, func() error {
+	l, quarantined, moved, err := openLog(v, s.Log, func() error {
 		if s.lockEvents.Load() != lockEvents {
 			return ErrLocked
 		}
 		return nil
-	}, ring)
+	}, ring, pending)
 	ring.wipe()
 	s.wipe.dropRing(ring)
 	s.lockMu()
-	if err == nil {
+	switch {
+	case err == nil:
 		s.log = l
+		s.pendingMove = nil // anchored
+	case moved != nil:
+		s.pendingMove = moved // moved, not anchored: the next unlock may reuse it
 	}
 	return quarantined, err
 }

@@ -3,6 +3,8 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"log"
 	"os"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"coffer/internal/audit"
+	"coffer/internal/hw"
 	"coffer/internal/ipc"
 	"coffer/internal/vault"
 )
@@ -415,12 +418,12 @@ func TestQuarantineFailsAfterMoveKeepsNotice(t *testing.T) {
 	c := e.client(t)
 	tamperLog(t, e, c)
 	real := quarantineLogFile
-	quarantineLogFile = func(p string, stop func() error) (string, error) {
-		np, err := real(p, stop)
+	quarantineLogFile = func(p string, stop func() error) (string, string, error) {
+		np, sum, err := real(p, stop)
 		if err != nil {
-			return np, err
+			return np, sum, err
 		}
-		return np, errors.New("planted failure after the move")
+		return np, sum, errors.New("planted failure after the move")
 	}
 	t.Cleanup(func() { quarantineLogFile = real })
 	_, err := c.Unlock(pass)
@@ -554,5 +557,390 @@ func TestServeStopWhileSaveStuck(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * shutdownWait):
 		t.Fatalf("Serve did not return within its bounded waits (%s)", time.Since(start))
+	}
+}
+
+// A lock during an unlock's vault.Open (the KDF), while s.mu is held by
+// stuck I/O, must still wipe the vault that Open then returns: the unlock
+// registers it and checks for the lock before it waits for s.mu (I-1).
+func TestLockDuringUnlockKDFWhileBusy(t *testing.T) {
+	e := newEnv(t, &countingPresence{}, 0)
+	c, c2 := e.client(t), e.client(t)
+	opened := make(chan *vault.Vault, 1)
+	real := openVault
+	openVault = func(p string, pass []byte, be hw.Backend, ctr hw.Counter) (*vault.Vault, error) {
+		e.srv.mu.Lock() // s.mu stuck (as in hung log I/O)
+		if err := c2.Lock(); err != nil {
+			t.Errorf("lock: %v", err)
+		}
+		v, err := real(p, pass, be, ctr)
+		opened <- v
+		return v, err
+	}
+	t.Cleanup(func() { openVault = real })
+	res := make(chan error, 1)
+	go func() { _, err := c.Unlock(pass); res <- err }()
+	v := <-opened
+	deadline := time.Now().Add(prompt)
+	for v != nil && !v.Wiped() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	wiped := v != nil && v.Wiped()
+	e.srv.mu.Unlock()
+	if err := <-res; !errors.Is(err, ErrLocked) {
+		t.Errorf("unlock = %v, want ErrLocked", err)
+	}
+	if !wiped {
+		t.Fatal("the vault opened during a lock stayed decrypted while s.mu was busy")
+	}
+}
+
+// hangTailOpens makes every locked-time open of the audit log (a hung log
+// directory) block until the returned release is called (test cleanup
+// calls it too).
+func hangTailOpens(t *testing.T) (entered chan struct{}, release func()) {
+	t.Helper()
+	real := openTailLog
+	gate := make(chan struct{})
+	entered = make(chan struct{}, 16)
+	var once sync.Once
+	release = func() { once.Do(func() { close(gate) }) }
+	openTailLog = func(p string, id []byte) (*audit.Log, error) {
+		entered <- struct{}{}
+		<-gate
+		return real(p, id)
+	}
+	t.Cleanup(func() { release(); openTailLog = real })
+	return entered, release
+}
+
+// Shutdown with the vault locked and the log directory hung: its final
+// audit write is bounded, so it still answers (I-2).
+func TestShutdownBoundedWhenLogHung(t *testing.T) {
+	old := shutdownWait
+	shutdownWait = 300 * time.Millisecond
+	t.Cleanup(func() { shutdownWait = old })
+	e := newEnv(t, &countingPresence{}, 0)
+	c := e.client(t)
+	_, release := hangTailOpens(t)
+	defer release()
+	done := make(chan error, 1)
+	go func() { done <- c.Shutdown() }()
+	select {
+	case <-done:
+	case <-time.After(10 * shutdownWait):
+		t.Fatal("shutdown waited for a hung audit-log write")
+	}
+}
+
+// A service stop with a queued audit entry and the log directory hung:
+// Serve still returns within its bounded waits (I-2).
+func TestServeStopBoundedWhenLogHung(t *testing.T) {
+	old := shutdownWait
+	shutdownWait = 300 * time.Millisecond
+	t.Cleanup(func() { shutdownWait = old })
+	dir := t.TempDir()
+	e := newEnv(t, &countingPresence{}, 0)
+	b, err := os.ReadFile(e.vaultPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vp := filepath.Join(dir, "vault.coffer")
+	if err := os.WriteFile(vp, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sock := endpoint(t, dir)
+	l, err := ipc.Listen(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{Vault: vp, Log: filepath.Join(dir, "audit.log"), Socket: sock, Listener: l,
+		Backend: e.be, Presence: &countingPresence{}, Counter: e.ctr}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx) }()
+	entered, release := hangTailOpens(t)
+	srv.wipe.queue(audit.Event{Kind: audit.KindLock, Method: "test"})
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * shutdownWait):
+		t.Fatal("Serve waited for a hung audit-log write")
+	}
+	select {
+	case <-entered:
+	default:
+		t.Fatal("the queued entry's write was not attempted")
+	}
+	release()
+	// Let the background write end and the log close before cleanup.
+	srv.mu.Lock()
+	if srv.log != nil {
+		srv.log.Close()
+		srv.log = nil
+	}
+	srv.mu.Unlock()
+}
+
+// A planted "fresh quarantine" log naming a side file of the planter's
+// choice (here the genuine log, renamed) must not make the agent anchor
+// that file: only the agent's own record of a move it made is trusted
+// (security review of r4d). The unlock quarantines the planted log as
+// usual and rebases on it.
+func TestPlantedFreshLogNotAnchored(t *testing.T) {
+	e := newEnv(t, &countingPresence{}, 0)
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Get("github"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(e.logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The genuine log, under a side-file name; then a lone "fresh" log
+	// naming it written over audit.log (built elsewhere: the agent holds
+	// the log open).
+	forged := e.logPath + ".tampered-20000101T000000.000000000Z"
+	if err := os.WriteFile(forged, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tmp := filepath.Join(t.TempDir(), "audit.log")
+	if err := os.WriteFile(tmp, []byte("x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(b)
+	if _, err := audit.RequarantineStop(tmp, nil, filepath.Base(forged), hex.EncodeToString(sum[:])); err != nil {
+		t.Fatal(err)
+	}
+	planted, err := os.ReadFile(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e.logPath, planted, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := c.Unlock(pass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := c.AuditVerify()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.QuarantinedName == filepath.Base(forged) {
+		t.Fatalf("the agent anchored the planted log's side file %s", rep.QuarantinedName)
+	}
+	if info.LogQuarantined == "" || rep.QuarantinedName != filepath.Base(info.LogQuarantined) {
+		t.Fatalf("unlock %q, verify rebased from %q: want the planted log quarantined and rebased on",
+			info.LogQuarantined, rep.QuarantinedName)
+	}
+}
+
+// parkedNow returns what the wipe set holds parked: request/plaintext
+// buffers and, for function-registered secrets, whether they were wiped.
+func parkedNow(s *Server) (bufs [][]byte, fnWiped []bool) {
+	s.wipe.mu.Lock()
+	defer s.wipe.mu.Unlock()
+	for p := range s.wipe.parked {
+		bufs = append(bufs, p.bufs...)
+		if len(p.fns) > 0 {
+			fnWiped = append(fnWiped, p.wiped)
+		}
+	}
+	return bufs, fnWiped
+}
+
+// A put whose Save is stuck: a lock zeroes the request's secret values at
+// once (I-3b); the put fails and stores nothing.
+func TestPutSecretWipedByLockDuringSave(t *testing.T) {
+	g := newGate()
+	e, c := wipeEnv(t)
+	vs := stuckSaves(t, g)
+	defer func() {
+		select {
+		case <-g.release:
+		default:
+			close(g.release)
+		}
+	}()
+	res := make(chan error, 1)
+	go func() {
+		_, err := putMain(c, PutArgs{Name: "aws", Type: "token"}, []byte("topsecret-value"))
+		res <- err
+	}()
+	g.wait(t)
+	<-vs
+	if err := promptlyG(t, g, "lock", e.client(t).Lock); err != nil {
+		t.Fatal(err)
+	}
+	bufs, _ := parkedNow(e.srv)
+	if len(bufs) == 0 {
+		t.Fatal("the put's secret is not in the wipe set")
+	}
+	for _, b := range bufs {
+		if len(b) == 0 || !bytes.Equal(b, make([]byte, len(b))) {
+			t.Fatalf("parked request secret not zeroed by the lock (%d bytes)", len(b))
+		}
+	}
+	close(g.release)
+	if err := <-res; err == nil {
+		t.Fatal("the put succeeded across the lock")
+	}
+	saveVault = func(v *vault.Vault) error { return v.Save() }
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Show("aws"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("show aws after the failed put: %v, want ErrNotFound", err)
+	}
+}
+
+// passwd whose Save is stuck: the prepared device KEK is registered and
+// wiped by a lock (I-3a); the passphrase is unchanged.
+func TestPasswdKEKWipedByLock(t *testing.T) {
+	g := newGate()
+	e, c := wipeEnv(t)
+	vs := stuckSaves(t, g)
+	defer func() {
+		select {
+		case <-g.release:
+		default:
+			close(g.release)
+		}
+	}()
+	res := make(chan error, 1)
+	go func() { res <- c.Passwd(pass, []byte("another long passphrase 42")) }()
+	g.wait(t)
+	<-vs
+	if err := promptlyG(t, g, "lock", e.client(t).Lock); err != nil {
+		t.Fatal(err)
+	}
+	_, fw := parkedNow(e.srv)
+	if len(fw) == 0 {
+		t.Fatal("the prepared KEK is not in the wipe set")
+	}
+	for _, w := range fw {
+		if !w {
+			t.Fatal("the prepared KEK was not wiped by the lock")
+		}
+	}
+	close(g.release)
+	if err := <-res; err == nil {
+		t.Fatal("passwd succeeded across the lock")
+	}
+	saveVault = func(v *vault.Vault) error { return v.Save() }
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatalf("unlock with the old passphrase: %v", err)
+	}
+}
+
+// rotate-recovery locked after its Save committed (ruling r4c): the new
+// key is wiped, not returned; the rotation stands and the log says the key
+// was not delivered, so the user rotates again.
+func TestRotateRecoveryKeyWipedByLock(t *testing.T) {
+	e := newEnv(t, &recPresence{}, 0)
+	c, c2 := e.client(t), e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	before := recoveryPub(t, e)
+	e.srv.afterRotateSave = func(context.Context) {
+		if err := c2.Lock(); err != nil { // s.mu is held: wiped out of band
+			t.Errorf("lock: %v", err)
+		}
+	}
+	k, err := c.RotateRecovery(pass)
+	if err == nil || len(k) != 0 || !strings.Contains(err.Error(), "rotate-recovery` again") {
+		t.Fatalf("rotate-recovery across a lock = %d bytes, %v; want no key and the rotate-again error", len(k), err)
+	}
+	if recoveryPub(t, e) == before {
+		t.Fatal("the rotation does not stand")
+	}
+	found := false
+	for _, ev := range e.events(t) {
+		if ev.Kind == audit.KindRotateRecovery && strings.Contains(ev.Method, "not delivered (wiped by a lock") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("no audit entry says the key was not delivered")
+	}
+}
+
+// A lock just before an item lock's derivation zeroes the new lock
+// password (parked request secret); the operation then fails closed: no
+// lock under a zeroed password is ever set (I-3b).
+func TestItemLockSetFailsClosedWhenPasswordWiped(t *testing.T) {
+	le := newLockEnv(t, &countingPresence{})
+	c2 := le.client(t)
+	var once atomic.Bool
+	zeroed := false
+	le.srv.lockDeriveHook = func() {
+		if !once.CompareAndSwap(false, true) {
+			return
+		}
+		if err := c2.Lock(); err != nil {
+			t.Errorf("lock: %v", err)
+		}
+		bufs, _ := parkedNow(le.srv)
+		zeroed = len(bufs) > 0
+		for _, b := range bufs {
+			if !bytes.Equal(b, make([]byte, len(b))) {
+				zeroed = false
+			}
+		}
+	}
+	if err := le.c.ItemLockSet("github", []string{"password"}, lockPW); err == nil {
+		t.Fatal("lock-set succeeded across a lock")
+	}
+	if !zeroed {
+		t.Fatal("the lock password was not zeroed by the lock before the derivation")
+	}
+	if _, err := le.c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	if m := mustShow(t, le.c, "github"); m.Locked {
+		t.Fatalf("an item lock was set across the lock: %+v", m)
+	}
+	if v, _, err := le.c.RevealField("github", "password", nil); err != nil || string(v) != "hunter2" {
+		t.Fatalf("password after the refused lock-set: %q, %v", v, err)
+	}
+}
+
+// status while an operation is stuck in file I/O after a lock: it answers
+// within its bound, saying locked (M-3).
+func TestStatusWhileSaveStuck(t *testing.T) {
+	old := statusWait
+	statusWait = 200 * time.Millisecond
+	t.Cleanup(func() { statusWait = old })
+	g := newGate()
+	e, c := wipeEnv(t)
+	vs := stuckSaves(t, g)
+	defer close(g.release)
+	go func() { _, _ = c.Get("github") }()
+	g.wait(t)
+	<-vs
+	if err := e.client(t).Lock(); err != nil {
+		t.Fatal(err)
+	}
+	type res struct {
+		st  Status
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() { st, err := e.client(t).Status(); ch <- res{st, err} }()
+	select {
+	case r := <-ch:
+		if r.err != nil || r.st.Unlocked {
+			t.Fatalf("status = unlocked %v, %v; want locked", r.st.Unlocked, r.err)
+		}
+	case <-time.After(prompt):
+		t.Fatal("status waited for the stuck operation")
 	}
 }

@@ -43,12 +43,23 @@ var (
 	// shutdownWait bounds each wait of a shutdown (s.mu, connections, an
 	// audit-log open or write in progress).
 	shutdownWait = 3 * time.Second
+	// statusWait bounds how long status waits for the agent's lock
+	// before it answers from what it can read without it.
+	statusWait = time.Second
 )
+
+// openVault opens the vault (a variable for tests).
+var openVault = vault.Open
 
 // saveVault saves v (a variable for tests).
 var saveVault = (*vault.Vault).Save
 
 var (
+	// errRecoveryNotDelivered: rotate-recovery's new key was wiped by a
+	// lock before it could be shown (ruling r4c).
+	errRecoveryNotDelivered = errors.New("agent: the vault was locked before the new recovery key could be shown; " +
+		"the rotation is in effect but the key was wiped and is lost: unlock and run `coffer rotate-recovery` again " +
+		"(the vault still opens with your passphrase and device)")
 	errNoLog        = errors.New("agent: audit: no log open")
 	errTooManyWipes = errors.New("too many locks while the agent was busy")
 )
@@ -105,6 +116,7 @@ func (w *wipeSet) dropRing(r *keyRing) {
 // write: a lock meanwhile wipes it. Its fields are guarded by wipeSet.mu.
 type parked struct {
 	bufs  [][]byte
+	fns   []func() // wipe functions (CPU only) of secrets held elsewhere
 	wiped bool
 }
 
@@ -119,6 +131,26 @@ func (w *wipeSet) park(bufs ...[]byte) *parked {
 	p := &parked{bufs: bufs}
 	w.parked[p] = struct{}{}
 	return p
+}
+
+// parkFuncs is park for secrets this package cannot reach as buffers:
+// a lock calls each fn (it must only zero memory, never do I/O or block).
+func (w *wipeSet) parkFuncs(fns ...func()) *parked {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.parked == nil {
+		w.parked = map[*parked]struct{}{}
+	}
+	p := &parked{fns: fns}
+	w.parked[p] = struct{}{}
+	return p
+}
+
+// isWiped reports whether a lock wiped p (p stays parked).
+func (w *wipeSet) isWiped(p *parked) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return p.wiped
 }
 
 // unpark takes p's buffers back; false if a lock wiped them meanwhile.
@@ -152,6 +184,9 @@ func (w *wipeSet) wipeAll(e *audit.Event) (overflow bool) {
 		for _, b := range p.bufs {
 			secmem.Wipe(b)
 		}
+		for _, f := range p.fns {
+			f()
+		}
 		p.wiped = true
 	}
 	if e != nil {
@@ -161,6 +196,23 @@ func (w *wipeSet) wipeAll(e *audit.Event) (overflow bool) {
 		w.pending = append(w.pending, *e)
 	}
 	return false
+}
+
+// queue adds entries for recordWipesLocked (beyond the cap: agent.log).
+func (w *wipeSet) queue(es ...audit.Event) {
+	var over []audit.Event
+	w.mu.Lock()
+	for _, e := range es {
+		if len(w.pending) < maxPendingWipes {
+			w.pending = append(w.pending, e)
+		} else {
+			over = append(over, e)
+		}
+	}
+	w.mu.Unlock()
+	for _, e := range over {
+		auditDropped(e, errTooManyWipes)
+	}
 }
 
 func (w *wipeSet) takePending() []audit.Event {
@@ -275,8 +327,10 @@ func (s *Server) wipeOutside(reason string, r *policy.Requester) bool {
 		ev.Time = wallNow()
 		e = &ev
 	}
-	s.wipe.all(e)
+	// closes first: an operation that registers a secret after this
+	// wipe sees the bump (and wipes it itself), or is reached by it.
 	s.closes.Add(1)
+	s.wipe.all(e)
 	s.settle()
 	return e != nil
 }
@@ -425,6 +479,30 @@ func (s *Server) lockMuWithin(d time.Duration) bool {
 	return true
 }
 
+// finishBounded runs fn (a shutdown's final writes) with s.mu, which the
+// caller holds and hands over: fn's goroutine releases it when fn ends.
+// It waits at most shutdownWait; false (noted in agent.log) if fn is still
+// running then, e.g. in a write to a hung log. The secrets are wiped
+// before this is called.
+func (s *Server) finishBounded(what string, fn func()) bool {
+	done := make(chan struct{})
+	go func() {
+		defer s.mu.Unlock()
+		defer close(done)
+		fn()
+	}()
+	t := time.NewTimer(shutdownWait)
+	defer t.Stop()
+	select {
+	case <-done:
+		return true
+	case <-t.C:
+		log.Printf("coffer agent: %s: the final audit writes did not finish within %s (the secrets were wiped "+
+			"first); they complete or fail in the background", what, shutdownWait)
+		return false
+	}
+}
+
 // waitWithin waits for wg at most d; false if it is still running.
 func waitWithin(wg *sync.WaitGroup, d time.Duration) bool {
 	done := make(chan struct{})
@@ -439,22 +517,6 @@ func waitWithin(wg *sync.WaitGroup, d time.Duration) bool {
 		return true
 	case <-t.C:
 		return false
-	}
-}
-
-// closeLogBounded closes l, waiting at most shutdownWait.
-func closeLogBounded(l *audit.Log) {
-	done := make(chan struct{})
-	go func() {
-		l.Close()
-		close(done)
-	}()
-	t := time.NewTimer(shutdownWait)
-	defer t.Stop()
-	select {
-	case <-done:
-	case <-t.C:
-		log.Printf("coffer agent: closing the audit log did not finish within %s", shutdownWait)
 	}
 }
 

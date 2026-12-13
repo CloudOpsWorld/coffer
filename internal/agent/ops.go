@@ -16,6 +16,7 @@ import (
 	"coffer/internal/audit"
 	"coffer/internal/hw"
 	"coffer/internal/policy"
+	"coffer/internal/secmem"
 	"coffer/internal/vault"
 )
 
@@ -46,9 +47,31 @@ func argsBounded(q *Request) bool {
 }
 
 // handle dispatches one request. Requester identity r comes from the OS.
-func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Response {
+//
+// The request's secret (values of a put, item lock passwords, passphrases,
+// a PIN) is parked in the wipe set while the operation runs (I-3b): a lock
+// meanwhile zeroes it, even while the operation waits on audited I/O, and
+// the answer is then ErrLocked, whatever the operation returned. The
+// operation fails closed before that: a lock wipes every registered vault
+// before any parked buffer, so anything it would apply with a (partly)
+// zeroed secret finds the vault wiped (ErrClosed). Unlock is not parked:
+// it wipes the passphrase itself right after vault.Open (zeroing it
+// during the KDF would count as a wrong passphrase).
+func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) (resp Response) {
 	if !argsBounded(q) || len(q.Secret) > maxRequestSecret {
 		return fail(ErrBadRequest)
+	}
+	if len(q.Secret) > 0 && q.Op != "unlock" {
+		p := s.wipe.park(q.Secret)
+		defer func() {
+			// A failed operation keeps its own error (it changed nothing
+			// or failed closed); a success whose secret a lock zeroed
+			// meanwhile is not reported as one.
+			if !s.wipe.unpark(p) && resp.Err == "" && !resp.kept {
+				secmem.Wipe(resp.Secret)
+				resp = fail(ErrLocked)
+			}
+		}()
 	}
 	switch q.Op {
 	case "status":
@@ -131,7 +154,15 @@ func okData(v any) Response {
 }
 
 func (s *Server) opStatus() Response {
-	s.lockMu()
+	if !s.lockMuWithin(statusWait) {
+		// The agent is busy (an operation stuck in file I/O): say only
+		// whether the vault is unlocked, from state read without s.mu
+		// (M-3); a lock meanwhile has wiped it.
+		v := s.installed.Load()
+		return okData(Status{Unlocked: v != nil && !v.Wiped(), Vault: s.Vault, IdleTimeout: s.IdleTimeout.String(),
+			PID: os.Getpid(), Notes: []string{"the agent is busy (an operation's file I/O is not returning); " +
+				"other details are unavailable"}})
+	}
 	defer s.mu.Unlock()
 	st := Status{Unlocked: s.v != nil, Vault: s.Vault, IdleTimeout: s.IdleTimeout.String(), PID: os.Getpid()}
 	if s.v != nil {
@@ -197,36 +228,40 @@ func (s *Server) opShutdown(r policy.Requester) {
 	} else {
 		s.reconcileLocked()
 	}
-	defer func() {
-		opening := s.logOpening
-		s.mu.Unlock()
-		if opening != nil {
-			t := time.NewTimer(shutdownWait)
-			defer t.Stop()
-			select {
-			case <-opening:
-			case <-t.C:
-				log.Printf("coffer agent: shutdown: the audit log did not finish its open or write within %s", shutdownWait)
-			}
-		}
-	}()
-	if s.v != nil { // first: no write before the wipe
+	if s.v != nil { // first: no write before the wipe (its own write is bounded)
 		s.lockLocked("shutdown", &r)
 		recorded = true
 	}
-	s.recordWipesLocked() // wipeOutside's entry, before stopping drops it
-	s.flushRefusals()
-	if !recorded {
-		if _, err := os.Stat(s.Vault); err == nil {
-			e := event(audit.KindLock, &r)
-			e.Method = "shutdown (vault already locked)"
-			s.appendLocked(e)
+	// The final writes may hit a hung log: bounded (finishBounded releases
+	// s.mu when they end).
+	var opening chan struct{}
+	if !s.finishBounded("shutdown", func() {
+		s.recordWipesLocked() // wipeOutside's entry, before stopping drops it
+		s.flushRefusals()
+		if !recorded {
+			if _, err := os.Stat(s.Vault); err == nil {
+				e := event(audit.KindLock, &r)
+				e.Method = "shutdown (vault already locked)"
+				s.appendLocked(e)
+			}
 		}
+		s.stopping = true
+		opening = s.logOpening
+		if s.log != nil {
+			s.log.Close()
+			s.log = nil
+		}
+	}) {
+		return
 	}
-	s.stopping = true
-	if s.log != nil {
-		closeLogBounded(s.log)
-		s.log = nil
+	if opening != nil {
+		t := time.NewTimer(shutdownWait)
+		defer t.Stop()
+		select {
+		case <-opening:
+		case <-t.C:
+			log.Printf("coffer agent: shutdown: the audit log did not finish its open or write within %s", shutdownWait)
+		}
 	}
 }
 
@@ -257,17 +292,24 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 	}
 	lockEvents := s.lockEvents.Load()
 	s.mu.Unlock()
-	v, err := vault.Open(s.Vault, pass, s.Backend, s.Counter) // KDF: s.mu not held
+	v, err := openVault(s.Vault, pass, s.Backend, s.Counter) // KDF: s.mu not held
+	secmem.Wipe(pass)                                        // not needed any more (handle wipes it again)
 	opened := err == nil
-	if opened {
-		// From now until it is installed or closed, a lock reaches the
-		// decrypted vault without s.mu (wipe.go); a lock bumps lockEvents
-		// before it wipes, so if the wipe missed it, aborted() sees it.
-		s.wipe.addVault(v)
-	}
 	closeV := func() {
 		v.Close()
 		s.wipe.dropVault(v)
+	}
+	if opened {
+		// From now until it is installed or closed, a lock reaches the
+		// decrypted vault without s.mu (wipe.go). A lock that came during
+		// Open (before this registration) is seen here, without s.mu,
+		// which stuck I/O may hold: every lock bumps lockEvents before it
+		// wipes, so a lock either is counted by this check or finds v
+		// registered.
+		s.wipe.addVault(v)
+		if s.lockEvents.Load() != lockEvents {
+			v.Wipe()
+		}
 	}
 
 	s.lockMu()

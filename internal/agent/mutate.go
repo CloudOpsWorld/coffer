@@ -679,7 +679,7 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 		s.mu.Unlock()
 		return fail(err)
 	}
-	v, epoch := s.v, s.epoch
+	v, epoch, closes := s.v, s.epoch, s.closes.Load()
 	s.touchLocked()
 	s.mu.Unlock()
 
@@ -719,6 +719,15 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 	}
 	defer pc.Discard() // after s.mu is released; a no-op once applied
 	defer dc.Discard()
+	// The prepared KEKs are reachable by a lock without s.mu from here
+	// until Discard (I-3a); a lock since the prompt began is seen by the
+	// closes check (every lock bumps closes before it wipes).
+	kp := s.wipe.parkFuncs(pc.WipeKEK, dc.WipeKEK)
+	defer s.wipe.unpark(kp)
+	if s.closes.Load() != closes {
+		pc.WipeKEK()
+		dc.WipeKEK()
+	}
 
 	s.lockMu()
 	defer s.mu.Unlock()
@@ -927,6 +936,15 @@ func (s *Server) keyOp(ctx context.Context, v *vault.Vault, r *policy.Requester,
 			return s.failApproved(r, q.Op, ch, err) // nothing changed
 		}
 		defer rk.Wipe()
+		// The new key is wiped by a lock like every other secret (ruling
+		// r4c), even while the Save or the audit write below is stuck. A
+		// lock that wiped the vault before this registration is seen by
+		// the Wiped check (wipe.all wipes vaults and parked secrets in one
+		// section).
+		kp := s.wipe.parkFuncs(rk.Wipe)
+		if v.Wiped() {
+			rk.Wipe()
+		}
 		if err := saveVault(v); err != nil {
 			s.discardLocked(q.Op, r)
 			return fail(err)
@@ -941,22 +959,31 @@ func (s *Server) keyOp(ctx context.Context, v *vault.Vault, r *policy.Requester,
 		if ctx.Err() != nil {
 			delivery = "key not delivered (requester gone)"
 		}
+		if s.wipe.isWiped(kp) {
+			delivery = "key not delivered (wiped by a lock before it was shown; rotate again)"
+		}
 		// RotateRecovery also rekeyed (A-01): hand the audit log over to
 		// the new log key exactly as rekey does. Return the key even if
 		// this or the audit record fails (withholding it would lose the
 		// key; Seal completes a missing hand-off at the next unlock).
 		var resp Response
+		lost := false // a lock wiped the key (before the close below)
 		if err := s.rotateLogKey(v); err != nil {
 			// No keyed append before the hand-off entry is anchored: lock
 			// the vault (nothing unsaved is lost: the rotation is saved)
 			// and record the rotation, which stands, unkeyed with the
-			// hand-off error.
+			// hand-off error. This close is the operation's own, not a lock:
+			// the key is kept out of it (re-registered after it), and the
+			// answer stands (kept).
+			lost = !s.wipe.unpark(kp)
 			s.closeVault()
+			kp = s.wipe.parkFuncs(rk.Wipe)
 			e := event(audit.KindRotateRecovery, r)
 			e.Method = "rotated; new recovery key in effect; " + delivery +
 				"; audit log hand-off failed (completed at the next unlock), vault locked: " + hw.CleanText(err.Error())
 			s.appendLocked(e)
 			resp = okData(map[string]string{"audit_error": err.Error()})
+			resp.kept = true
 		} else {
 			e := event(audit.KindRotateRecovery, r)
 			e.Method = delivery
@@ -964,6 +991,16 @@ func (s *Server) keyOp(ctx context.Context, v *vault.Vault, r *policy.Requester,
 				e.Method = "rotated; " + delivery
 			}
 			resp = s.doneAfterSave(e)
+		}
+		if !s.wipe.unpark(kp) || lost {
+			if !strings.Contains(delivery, "wiped by a lock") {
+				// Wiped during the audit write above: record it too.
+				e := event(audit.KindRotateRecovery, r)
+				e.Method = "rotated; key not delivered (wiped by a lock before it was shown; rotate again)"
+				s.appendLocked(e)
+			}
+			secmem.Wipe(resp.Secret)
+			return fail(errRecoveryNotDelivered)
 		}
 		resp.Secret = []byte(rk.String())
 		return resp

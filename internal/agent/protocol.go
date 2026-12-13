@@ -89,6 +89,10 @@ type Response struct {
 	Err    string          `json:"err,omitempty"`
 	Data   json.RawMessage `json:"data,omitempty"`
 	Secret []byte          `json:"secret,omitempty"`
+	// kept (not sent): the operation closed the vault itself (not a lock),
+	// so its answer stands although that close wiped the request's secret
+	// (handle).
+	kept bool
 }
 
 // Error codes carried in Response.Err; Client methods return these values.
@@ -130,7 +134,8 @@ var (
 	// ErrBusy: another whole-log read (item-history, audit-verify) is
 	// running; retry when it has ended. Nothing was read or released.
 	ErrBusy       = errors.New("busy: another audit log read is running; retry when it has ended")
-	ErrLogStalled = errors.New("busy: the audit log is not responding (an earlier write has not completed); retry later")
+	ErrLogStalled = errors.New("busy: the audit log is not responding (an earlier write has not completed); " +
+		"retry later, or if it persists, check the log's disk and restart the agent (`coffer agent stop`)")
 )
 
 // ErrSSHEndpointInUse is returned by Serve when the SSH agent endpoint is

@@ -451,44 +451,71 @@ func Quarantine(path string) (string, error) { return QuarantineStop(path, nil) 
 // old file (as OpenStop); a stopped Quarantine moves nothing. Once the log
 // has been moved, the side file's path is returned even with an error.
 func QuarantineStop(path string, stop func() error) (string, error) {
+	np, _, err := quarantine(path, stop, "", "")
+	return np, err
+}
+
+// QuarantineStopSum is QuarantineStop that also returns the hex SHA-256 of
+// the moved file (as recorded in the fresh log's first entry), so the
+// caller can keep its own record of the move (the entry is unkeyed).
+func QuarantineStopSum(path string, stop func() error) (string, string, error) {
 	return quarantine(path, stop, "", "")
+}
+
+// SideSHA256 returns the hex SHA-256 of the regular file at path (never
+// through a symlink), checking stop before every read.
+func SideSHA256(path string, stop func() error) (string, error) {
+	f, err := openSide(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, stopReader(f, stop)); err != nil {
+		if serr := unstopped(err); serr != nil {
+			return "", serr
+		}
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // RequarantineStop is QuarantineStop for a log that a quarantine started
 // and that was never anchored (UnanchoredFresh): it moves that log aside
 // too, but the fresh log's first entry names the EARLIER side file
-// (name, sha: the moved log's own first entry), so the rebase that follows
-// anchors the earlier side file, whose entries keep their verified
-// history. The moved log holds only unkeyed entries (and at most its own
-// rebase entry); it is reported like any quarantine.
+// (name, sha), so the rebase that follows anchors the earlier side file,
+// whose entries keep their history. name and sha must come from the
+// caller's own record of the earlier move, never from the log (its first
+// entry is unkeyed). The moved log is reported like any quarantine.
 func RequarantineStop(path string, stop func() error, name, sha string) (string, error) {
 	if name == "" || sha == "" {
 		return "", errors.New("audit: requarantine needs the earlier side file")
 	}
-	return quarantine(path, stop, name, sha)
+	np, _, err := quarantine(path, stop, name, sha)
+	return np, err
 }
 
-func quarantine(path string, stop func() error, firstName, firstSHA string) (string, error) {
+func quarantine(path string, stop func() error, firstName, firstSHA string) (string, string, error) {
 	f, err := openSide(path)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	h := sha256.New()
 	_, err = io.Copy(h, stopReader(f, stop)) // streamed
 	f.Close()
 	if serr := unstopped(err); serr != nil {
-		return "", serr
+		return "", "", serr
 	}
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	sum := h.Sum(nil)
 	np := path + ".tampered-" + time.Now().UTC().Format("20060102T150405.000000000Z")
 	if _, err := os.Lstat(np); err == nil {
-		return "", errors.New("audit: quarantine target exists")
+		return "", "", errors.New("audit: quarantine target exists")
 	}
 	if err := renameLog(path, np); err != nil {
-		return "", err
+		return "", "", err
 	}
 	// Whatever is at path now is read only up to MaxFreshLog: another
 	// process may have put a large file there after the move, and no stop
@@ -497,7 +524,7 @@ func quarantine(path string, stop func() error, firstName, firstSHA string) (str
 	// too, so the caller can still say where the log went.
 	l, err := OpenFresh(path, nil)
 	if err != nil {
-		return np, err
+		return np, hex.EncodeToString(sum[:]), err
 	}
 	defer l.Close()
 	name, id := filepath.Base(np), hex.EncodeToString(sum[:])
@@ -505,7 +532,7 @@ func quarantine(path string, stop func() error, firstName, firstSHA string) (str
 		name, id = firstName, firstSHA
 	}
 	_, _, err = l.write(nil, Event{Kind: KindLogQuarantined, Item: name, ItemID: id})
-	return np, err
+	return np, hex.EncodeToString(sum[:]), err
 }
 
 // UnanchoredFresh reports whether l is a log a quarantine started that
@@ -513,8 +540,9 @@ func quarantine(path string, stop func() error, firstName, firstSHA string) (str
 // verifies under keys (read with l's stop), and its only keyed entry, if
 // any, is its seq-2 log-rebased entry naming the vault head
 // (headSeq, headMAC): an unlock that was locked after the move, before or
-// during its rebase. Then it returns entry 1's Item and ItemID (the
-// earlier side file) for RequarantineStop. Every other log: ok false.
+// during its rebase. Then it returns entry 1's Item and ItemID, which are
+// unkeyed: a caller compares them with its own record of the move, never
+// uses them as such. Every other log: ok false.
 func (l *Log) UnanchoredFresh(keys Keys, headSeq uint64, headMAC []byte) (name, sha string, ok bool, err error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()

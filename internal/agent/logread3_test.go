@@ -41,8 +41,8 @@ func tamperLog(t *testing.T, e *env, c *Client) {
 func plantAfterMove(t *testing.T, then func()) {
 	t.Helper()
 	real := quarantineLogFile
-	quarantineLogFile = func(p string, stop func() error) (string, error) {
-		np, err := real(p, stop)
+	quarantineLogFile = func(p string, stop func() error) (string, string, error) {
+		np, sum, err := real(p, stop)
 		if err == nil {
 			if werr := os.WriteFile(p, bytes.Repeat([]byte("x"), 4*audit.MaxFreshLog), 0o600); werr != nil {
 				t.Error(werr)
@@ -51,7 +51,7 @@ func plantAfterMove(t *testing.T, then func()) {
 				then()
 			}
 		}
-		return np, err
+		return np, sum, err
 	}
 	t.Cleanup(func() { quarantineLogFile = real })
 }
@@ -81,7 +81,7 @@ func TestLargeFileAfterQuarantineMoveRefused(t *testing.T) {
 	}
 	// The next unlock quarantines the planted file in its turn and reports
 	// both moves: its own and the carried one (N2, N3).
-	quarantineLogFile = audit.QuarantineStop
+	quarantineLogFile = audit.QuarantineStopSum
 	info, err := c.Unlock(pass)
 	if err != nil {
 		t.Fatal(err)

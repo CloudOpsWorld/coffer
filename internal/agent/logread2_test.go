@@ -187,15 +187,15 @@ func TestLockAfterQuarantineMoveKeepsRebase(t *testing.T) {
 	}
 	real := quarantineLogFile
 	var moved string
-	quarantineLogFile = func(p string, stop func() error) (string, error) {
-		np, err := real(p, stop)
+	quarantineLogFile = func(p string, stop func() error) (string, string, error) {
+		np, sum, err := real(p, stop)
 		moved = np
 		if err == nil {
 			if lerr := c2.Lock(); lerr != nil {
 				t.Errorf("lock: %v", lerr)
 			}
 		}
-		return np, err
+		return np, sum, err
 	}
 	t.Cleanup(func() { quarantineLogFile = real })
 	if _, err := c.Unlock(pass); !errors.Is(err, ErrLocked) {
