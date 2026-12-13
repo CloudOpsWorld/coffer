@@ -123,8 +123,9 @@ type Server struct {
 	// lockEvents counts OS lock events (and the loss of their stream),
 	// user lock and shutdown requests, locked or not: an unlock that was
 	// under way when one arrived is refused (final-review M2, B-09).
-	// Atomic, so an unlock's log open, which runs without s.mu, stops at
-	// its next read once it changes.
+	// Atomic, and bumped BEFORE taking s.mu on every lock path, so an
+	// unlock under way sees it at once, and its log open, which runs
+	// without s.mu, stops at its next read.
 	lockEvents atomic.Uint64
 	// closes counts vault closes (closeVault; written under s.mu): a
 	// whole-log read that runs without s.mu stops at its next read once
@@ -353,8 +354,8 @@ func (s *Server) watchEvents(ctx context.Context) {
 			if ev != hw.EventScreenLock && ev != hw.EventSleep {
 				continue
 			}
+			s.lockEvents.Add(1) // before s.mu: an unlock under way sees it at once
 			s.mu.Lock()
-			s.lockEvents.Add(1)
 			s.lockLocked(ev, nil)
 			s.mu.Unlock()
 		}
@@ -373,9 +374,9 @@ const eventsLostNote = "lock events: not watched any more (the OS lock-event wat
 // screen lock and sleep never silently stop locking the vault.
 func (s *Server) eventsLost() {
 	log.Printf("coffer agent: the OS lock-event watcher stopped; locking the vault. %s", eventsLostNote)
+	s.lockEvents.Add(1) // before s.mu: an unlock under way sees it at once
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.lockEvents.Add(1)
 	s.Notes = append(slices.Clip(s.Notes), eventsLostNote)
 	if s.v != nil {
 		s.lockLocked("lock-events-lost", nil)
@@ -479,26 +480,33 @@ func (s *Server) appendLocked(e audit.Event) {
 	s.writeLocked(e)
 }
 
+// openTailLog opens the log for locked-time appends (a variable for tests).
+var openTailLog = audit.OpenTail
+
 // writeLocked is appendLocked without the shutdown and log-open checks.
-func (s *Server) writeLocked(e audit.Event) {
+// It reports whether the log could be opened. With no log open it opens
+// one at its tail only (audit.OpenTail): it runs under s.mu, so it must
+// never read the whole log; the next unlock checks all of it.
+func (s *Server) writeLocked(e audit.Event) bool {
 	if s.log == nil {
 		b, err := os.ReadFile(s.Vault)
 		if err != nil {
-			return
+			return false
 		}
 		fi, err := vault.InspectFile(b)
 		if err != nil {
-			return
+			return false
 		}
-		if s.log, err = audit.Open(s.Log, fi.VaultID); err != nil {
+		if s.log, err = openTailLog(s.Log, fi.VaultID); err != nil {
 			s.log = nil
 			auditDropped(e, err)
-			return
+			return false
 		}
 	}
 	if err := s.log.AppendLocked(e); err != nil {
 		auditDropped(e, err)
 	}
+	return true
 }
 
 // auditDropped reports an audit event that could not be written on a path
@@ -598,19 +606,17 @@ func (s *Server) closeVault() {
 // openLogUnlocked (re)opens the audit log for the freshly opened vault v
 // (see OpenLog) WITHOUT s.mu: the open reads the whole log (twice), and a
 // lock request must never wait for that. Called and returning with s.mu
-// held. Meanwhile s.log is nil and appendLocked queues events; they are
-// written here once the log is open (or, if it could not be opened, by
-// appendLocked's own open). The open stops at its next read once
+// held, and with logOpening still set: the caller closes v first if the
+// unlock is refused, then calls endLogOpen. Meanwhile s.log is nil and
+// appendLocked queues events. The open stops at its next read once
 // lockEvents moves past lockEvents (a lock, lock event or shutdown
-// arrived); the caller then refuses the unlock. On shutdown the log is
-// left closed before logOpening is closed, so shutdown answers only then.
+// arrived); the caller then refuses the unlock.
 func (s *Server) openLogUnlocked(v *vault.Vault, lockEvents uint64) (quarantined string, err error) {
 	if s.log != nil {
 		s.log.Close() // reopen: Open re-reads and checks the whole file
 		s.log = nil
 	}
-	done := make(chan struct{})
-	s.logOpening = done
+	s.logOpening = make(chan struct{})
 	hook := s.beforeOpenLog
 	s.mu.Unlock()
 	if hook != nil {
@@ -623,14 +629,28 @@ func (s *Server) openLogUnlocked(v *vault.Vault, lockEvents uint64) (quarantined
 		return nil
 	})
 	s.mu.Lock()
-	s.logOpening = nil
 	if err == nil {
 		s.log = l
 	}
+	return quarantined, err
+}
+
+// endLogOpen ends the log-open window of openLogUnlocked (s.mu held): it
+// writes the events queued meanwhile, unkeyed, then closes the log if the
+// agent is shutting down, then lets a waiting shutdown answer. Every step
+// is bounded: if the open did not complete, the events go through
+// appendLocked's tail-only open (audit.OpenTail), never a whole-log read,
+// and once that fails the rest are reported dropped.
+func (s *Server) endLogOpen() {
+	done := s.logOpening
+	s.logOpening = nil
 	pending, dropped := s.pendingLocked, s.pendingDropped
 	s.pendingLocked, s.pendingDropped = nil, 0
-	for _, e := range pending {
-		s.writeLocked(e) // also on shutdown: these were queued before it
+	for i, e := range pending {
+		if !s.writeLocked(e) { // also on shutdown: these were queued before it
+			dropped += len(pending) - i - 1
+			break
+		}
 	}
 	if dropped > 0 {
 		log.Printf("coffer agent: %d audit events not recorded while the log was being opened", dropped)
@@ -639,8 +659,9 @@ func (s *Server) openLogUnlocked(v *vault.Vault, lockEvents uint64) (quarantined
 		s.log.Close()
 		s.log = nil
 	}
-	close(done)
-	return quarantined, err
+	if done != nil {
+		close(done)
+	}
 }
 
 // attach installs a freshly opened vault whose audit log is open (see

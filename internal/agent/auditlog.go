@@ -10,6 +10,13 @@ import (
 	"coffer/internal/vault"
 )
 
+// Opens of the log that read it whole, and the quarantine move (variables
+// so tests can observe and slow them).
+var (
+	openFullLog       = audit.OpenStop
+	quarantineLogFile = audit.QuarantineStop
+)
+
 // OpenLog opens the audit log at path for the unlocked vault v: it
 // quarantines and rebases the log if it fails verification, seals
 // locked-time events, and anchors (SetLogHead + Save) the resulting head in
@@ -31,7 +38,7 @@ func openLog(v *vault.Vault, path string, stop func() error) (l *audit.Log, quar
 		}
 	}()
 	hs, hm := v.LogHead()
-	l, err = audit.OpenStop(path, vaultID, stop)
+	l, err = openFullLog(path, vaultID, stop)
 	if errors.Is(err, audit.ErrTampered) {
 		l, quarantined, hs, hm, err = quarantineLog(path, v, keys, hs, hm, vaultID, stop)
 	}
@@ -71,11 +78,15 @@ func openLog(v *vault.Vault, path string, stop func() error) (l *audit.Log, quar
 // what happened), and saves the new head.
 func quarantineLog(path string, v *vault.Vault, keys [][]byte, hs uint64, hm []byte, vaultID []byte,
 	stop func() error) (*audit.Log, string, uint64, []byte, error) {
-	np, err := audit.QuarantineStop(path, stop)
+	np, err := quarantineLogFile(path, stop)
 	if err != nil {
 		return nil, "", 0, nil, fmt.Errorf("agent: quarantine audit log: %w", err)
 	}
-	l, err := audit.OpenStop(path, vaultID, stop)
+	// The log has been moved: finish without the stop (the fresh log is two
+	// entries), so a lock now cannot leave it un-rebased with no saved head,
+	// which the next unlock would quarantine again, losing the anchor of
+	// the first quarantined file.
+	l, err := openFullLog(path, vaultID, nil)
 	if err != nil {
 		return nil, "", 0, nil, err
 	}

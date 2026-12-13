@@ -56,8 +56,8 @@ func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Res
 	case "unlock":
 		return s.opUnlock(r, q.Secret)
 	case "lock":
+		s.lockEvents.Add(1) // an unlock under way is refused (B-09); before s.mu, so at once
 		s.mu.Lock()
-		s.lockEvents.Add(1) // an unlock under way is refused (B-09)
 		s.lockLocked("user", &r)
 		s.mu.Unlock()
 		return Response{OK: true}
@@ -182,6 +182,7 @@ func (s *Server) opStatus() Response {
 // lockEvents stops that open at its next read, and it leaves the log
 // closed (openLogUnlocked).
 func (s *Server) opShutdown(r policy.Requester) {
+	s.lockEvents.Add(1) // an unlock under way is refused (B-09); before s.mu, so at once
 	s.mu.Lock()
 	opening := s.logOpening
 	defer func() {
@@ -190,7 +191,6 @@ func (s *Server) opShutdown(r policy.Requester) {
 			<-opening
 		}
 	}()
-	s.lockEvents.Add(1) // an unlock under way is refused (B-09)
 	s.flushRefusals()
 	if s.v != nil {
 		s.lockLocked("shutdown", &r)
@@ -238,10 +238,18 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 		// lock request is not held up by it; s.v is still nil, so nothing
 		// is unlocked meanwhile. A lock request stops the open.
 		quarantined, err = s.openLogUnlocked(v, lockEvents)
-		if err != nil && !aborted() {
-			v.Close()
+		if ab := aborted(); err != nil || ab {
+			v.Close() // first: no decrypted vault while the queued events are written
+			if ab {
+				e := event(audit.KindUnlockFailed, &r)
+				e.Decision, e.Method = "locked", "a lock event, lock or shutdown arrived during the unlock"
+				s.appendLocked(e) // queued; dropped on shutdown
+				err = ErrLocked
+			}
+			s.endLogOpen()
 			return fail(err)
 		}
+		s.endLogOpen()
 	}
 	if opened && aborted() {
 		// The screen locked, the machine went to sleep, or a lock or
@@ -417,15 +425,19 @@ func (s *Server) takeLogSnap(r policy.Requester, q *Request, op logReadOp) (*log
 	if !s.logReadMu.TryLock() {
 		return nil, nil, fail(ErrBusy)
 	}
+	held := true
+	defer func() {
+		if held { // every return but the one handing the read over, panics too
+			s.logReadMu.Unlock()
+		}
+	}()
 	s.touchLocked()
 	read, resp := op(s.v, q)
 	if read == nil {
-		s.logReadMu.Unlock()
 		return nil, nil, resp
 	}
 	snap, err := audit.OpenSnapshot(s.Log)
 	if err != nil {
-		s.logReadMu.Unlock()
 		return nil, nil, fail(err)
 	}
 	closes := s.closes.Load()
@@ -440,6 +452,7 @@ func (s *Server) takeLogSnap(r policy.Requester, q *Request, op logReadOp) (*log
 		inner := read
 		read = func(ls *logSnap) Response { hook(); return inner(ls) }
 	}
+	held = false
 	return ls, read, Response{}
 }
 

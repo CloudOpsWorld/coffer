@@ -1570,12 +1570,18 @@ survives renames and works for a deleted item's ID). Its reach is limited:
   request meanwhile is refused at once as "busy" (not queued, and not
   audited, as it reads and releases nothing). Unlock also reads the whole
   log (to check and seal it), also outside the agent's lock and before the
-  vault is usable, and a lock request stops it and refuses the unlock.
-  Writing an entry never re-reads the log (the running log keeps the
-  newest sequence number and MAC in memory). Only `audit show`, which reads
-  a bounded tail, and the first write to the log after the agent starts
-  locked (an open that scans the log, while no vault is unlocked) still
-  read under the lock.
+  vault is usable; a lock request stops it and refuses the unlock, and the
+  opened vault is closed before anything else is written. Once the old log
+  has been moved aside (quarantine), the unlock finishes starting the new
+  one even if a lock arrives, so the moved log keeps its anchor. Every lock
+  path counts the lock before it waits for the agent's lock. Writing an
+  entry never re-reads the log (the running log keeps the newest sequence
+  number and MAC in memory). While the vault is locked the agent opens the
+  log at its last line only (the next unlock checks all of it); a log that
+  does not end in a complete line is then not written to, and those
+  locked-time entries are dropped (noted in agent.log) until the next
+  unlock repairs it. Only `audit show` still reads the log under the
+  agent's lock, and only a bounded tail.
 - **Truncation of the newest entries.** Keyed entries after the vault's
   persisted head can be cut off while the agent is stopped, and verification
   does not notice (a neighbour of §14, which covers the rollback of the vault
