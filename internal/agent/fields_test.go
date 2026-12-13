@@ -263,7 +263,6 @@ func TestPutTypedItemAndLevelChange(t *testing.T) {
 		"bad field name":     {PutArgs{ID: m.ID, Fields: []FieldSpec{{Name: "a,b", Kind: "text", Level: "plain"}}}, map[string][]byte{"a,b": []byte("x")}},
 		"value for no field": {PutArgs{ID: m.ID}, map[string][]byte{"nosuch": []byte("x")}},
 		"invalid value":      {PutArgs{ID: m.ID}, map[string][]byte{"username": []byte("a\nb")}},
-		"locked field":       {PutArgs{ID: m.ID, Fields: []FieldSpec{fs("password", vault.KindPassword, vault.LevelLocked)}}, nil},
 	} {
 		if _, err := c.Put(tc.p, tc.v, nil, nil); !errors.Is(err, ErrBadRequest) {
 			t.Errorf("%s: %v", name, err)
@@ -417,35 +416,6 @@ func TestRevealMissingFieldRoundTrip(t *testing.T) {
 	}
 	if _, _, err := c.RevealField("nosuch", "password", nil); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing item: %v", err)
-	}
-	if p.count() != 0 {
-		t.Fatal("prompted")
-	}
-}
-
-// Locked fields need the lock password (Task 6): refused, never released.
-func TestLockedFieldRefusedForNow(t *testing.T) {
-	p := &countingPresence{}
-	e, c := unlockedEnv(t, p)
-	if err := e.srv.v.Put(vault.Item{Name: "card", Type: vault.TypeCustom, Fields: []vault.Field{
-		{Name: "pin", Kind: vault.KindPIN, Level: vault.LevelSecret}}}, map[string][]byte{"pin": []byte("1234")}); err != nil {
-		t.Fatal(err)
-	}
-	it, _ := e.srv.v.Get("card")
-	ch, err := e.srv.v.PreparePut(vault.Item{ID: it.ID, Name: "card", Type: vault.TypeCustom, Fields: []vault.Field{
-		{Name: "pin", Kind: vault.KindPIN, Level: vault.LevelLocked}}}, nil, nil, []byte("a long lock password"),
-		vault.LockKDF{Memory: 8192, Time: 1, Threads: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := e.srv.v.ApplyChange(ch); err != nil {
-		t.Fatal(err)
-	}
-	if v, _, err := c.RevealField("card", "pin", nil); !errors.Is(err, ErrBadRequest) || v != nil {
-		t.Fatalf("locked reveal: %q %v", v, err)
-	}
-	if _, _, err := c.RevealField("card", "pin", []byte("a long lock password")); !errors.Is(err, ErrBadRequest) {
-		t.Fatalf("locked reveal with password: %v", err)
 	}
 	if p.count() != 0 {
 		t.Fatal("prompted")

@@ -18,11 +18,17 @@
 //	list            [type, tag, text]
 //	                              Data: []ItemMeta (no secret values, no file bytes)
 //	show            name          Data: ItemMeta (no secret values, no file bytes)
-//	reveal-field    name, field, purpose
+//	reveal-field    name, field, purpose; Secret: part lock for a locked field
 //	                              Data: FieldInfo, Secret: the field's value
 //	                              (field "" = the type's Main field)
 //	copy-field      as reveal-field (the client puts the value on the clipboard)
-//	put             see PutArgs   Data: ItemMeta; Secret: parts value.NAME
+//	put             see PutArgs   Data: ItemMeta; Secret: parts value.NAME, and
+//	                              lock (a change touching the item lock) or
+//	                              new-lock (the item gets its first locked field)
+//	item-lock-set   name, fields (comma-joined)
+//	                              Secret: part new-lock; lock the named fields
+//	item-lock-change name         Secret: parts lock, new-lock
+//	item-lock-remove name         Secret: part lock; the locked fields become secret
 //	delete          name
 //	backup          out           (Save, then signed backup to out)
 //	audit-verify                  Data: audit.Report
@@ -97,6 +103,17 @@ var (
 	// ErrDeviceUnavailable: the vault's device backend cannot be used to
 	// unlock (not the presence prompt). Followed by ": <detail>".
 	ErrDeviceUnavailable = errors.New("device unavailable")
+	// ErrLockPasswordRequired: the request needs an item lock password (a
+	// locked field, a change that touches an item lock, a new lock) and
+	// carried none. No prompt was shown.
+	ErrLockPasswordRequired = errors.New("lock password required")
+	// ErrWrongLockPassword: the item lock password did not open the lock
+	// (after an approved prompt; counted toward the item's backoff).
+	ErrWrongLockPassword = errors.New("wrong lock password")
+	// ErrItemLocked: a locked field was asked for over a channel that
+	// cannot carry a lock password (SSH agent, git). Followed by
+	// ": <why>".
+	ErrItemLocked = errors.New("item locked")
 )
 
 // ErrSSHEndpointInUse is returned by Serve when the SSH agent endpoint is
@@ -108,10 +125,12 @@ var ErrSSHEndpointInUse = errors.New("agent: SSH agent endpoint in use")
 // (errors.Is) that carries the detail. Every other code is matched exactly,
 // so a free-form error that happens to start with a code word is not
 // mistaken for it.
-var codes = []error{ErrLocked, ErrDenied, ErrNotFound, ErrExists, ErrWrongPassphrase, ErrNotImplemented, ErrBadRequest, ErrConflict, ErrPresenceUnavailable, ErrAuditTampered, ErrLockedOut, ErrDeviceUnavailable}
+var codes = []error{ErrLocked, ErrDenied, ErrNotFound, ErrExists, ErrWrongPassphrase, ErrNotImplemented, ErrBadRequest,
+	ErrConflict, ErrPresenceUnavailable, ErrAuditTampered, ErrLockedOut, ErrDeviceUnavailable,
+	ErrLockPasswordRequired, ErrWrongLockPassword, ErrItemLocked}
 
 // detailCodes are the codes that carry ": <detail>" on the wire.
-var detailCodes = []error{ErrAuditTampered, ErrLockedOut, ErrDeviceUnavailable, ErrNotFound, ErrBadRequest}
+var detailCodes = []error{ErrAuditTampered, ErrLockedOut, ErrDeviceUnavailable, ErrNotFound, ErrBadRequest, ErrItemLocked}
 
 // Status describes the agent.
 type Status struct {

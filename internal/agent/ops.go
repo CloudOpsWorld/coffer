@@ -74,7 +74,8 @@ func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Res
 		return s.withVault(r, q, s.opAuditVerify)
 	case "audit-show":
 		return s.withVault(r, q, s.opAuditShow)
-	case "put", "delete", "backup", "passwd", "rotate-recovery", "rekey", "enroll-approve", "device-upgrade", "device-pin":
+	case "put", "delete", "backup", "passwd", "rotate-recovery", "rekey", "enroll-approve", "device-upgrade", "device-pin",
+		opLockSet, opLockChange, opLockRemove:
 		return s.mutate(ctx, r, q)
 	}
 	return fail(ErrBadRequest)
@@ -83,8 +84,15 @@ func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Res
 func fail(err error) Response {
 	var le *hw.LockoutError
 	switch {
-	case errors.Is(err, ErrLockedOut), errors.Is(err, ErrDeviceUnavailable):
+	case errors.Is(err, ErrLockedOut), errors.Is(err, ErrDeviceUnavailable), errors.Is(err, ErrItemLocked):
 		return Response{Err: hw.CleanText(err.Error())} // already a wire error
+	case errors.Is(err, ErrLockPasswordRequired), errors.Is(err, vault.ErrLockPasswordNeeded),
+		errors.Is(err, vault.ErrFieldLocked):
+		err = ErrLockPasswordRequired // exact code, no detail
+	case errors.Is(err, ErrWrongLockPassword), errors.Is(err, vault.ErrWrongLockPassword):
+		err = ErrWrongLockPassword
+	case errors.Is(err, vault.ErrItemChanged):
+		err = ErrConflict
 	case errors.As(err, &le):
 		// Before ErrUnavailable: a presence wraps a lockout in it.
 		return Response{Err: ErrLockedOut.Error() + ": " + hw.CleanText(err.Error())}
@@ -289,6 +297,7 @@ func (s *Server) withVault(r policy.Requester, q *Request, op vaultOp) Response 
 func (s *Server) deniedLocked(r policy.Requester, q *Request) {
 	e := event(audit.KindDenied, &r)
 	e.Item, e.Decision, e.Method = q.Args["name"], "locked", q.Op
+	e.Action = opAction(q.Op)
 	s.lockedRefusal(e)
 }
 

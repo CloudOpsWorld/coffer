@@ -20,8 +20,8 @@ import (
 	"coffer/internal/vault"
 )
 
-// Every mutating op (put, delete, backup, passwd, rotate-recovery, rekey,
-// enroll-approve, device-upgrade) runs as:
+// Every mutating op (put, delete, item-lock-set/change/remove, backup,
+// passwd, rotate-recovery, rekey, enroll-approve, device-upgrade) runs as:
 //  1. validate the arguments (no prompt for a request rejected anyway);
 //  2. under s.mu: resolve the target item and build the exact change (for
 //     put, the final item), so the prompt names the STORED item and lists
@@ -40,7 +40,10 @@ import (
 //     only (unaudited) approval. Both are rare, deliberate admin ops;
 //  4. under s.mu: re-check the lock epoch and the item's id+version (a
 //     concurrent change aborts with ErrConflict, nothing applied), then
-//     apply, Save and audit. Refusals are audited.
+//     apply, Save and audit. Refusals are audited. A change that derives
+//     an item-lock key (a put touching or creating a lock, the item-lock
+//     ops) continues in mutateLocked, which releases s.mu across the
+//     derivation (see itemlock.go).
 //
 // Partial failure: if a step fails after the vault changed in memory, the
 // vault is locked without saving (discardLocked), so a change the user was
@@ -52,12 +55,18 @@ const maxGraceMinutes = 1440
 // validArgs checks a mutating request's arguments before anything else:
 // ErrBadRequest (for put with a detail) if they are malformed.
 func validArgs(q *Request) error {
-	if q.Op == "put" {
+	switch q.Op {
+	case "put":
 		if !validPutArgs(q.Args) {
 			return ErrBadRequest
 		}
-		_, err := parsePut(q) // field list and values: parsed again by plan
-		return err
+		pf, err := parsePut(q) // field list and values: parsed again by plan
+		if err != nil {
+			return err
+		}
+		return checkNewLockPassword(pf.newLockPass, pf.lockPass)
+	case opLockSet, opLockChange, opLockRemove:
+		return validLockArgs(q)
 	}
 	if !validOtherArgs(q) {
 		return ErrBadRequest
@@ -86,17 +95,19 @@ func badRequest(format string, args ...any) error {
 	return fmt.Errorf("%w: "+format, append([]any{ErrBadRequest}, args...)...)
 }
 
-// putFields is a put's parsed field list (nil: unchanged) and values (they
-// alias the request's Secret, which is wiped once the request is done).
+// putFields is a put's parsed field list (nil: unchanged), values and item
+// lock passwords (they alias the request's Secret, which is wiped once the
+// request is done; an empty password counts as none).
 type putFields struct {
-	list   []vault.Field
-	values map[string][]byte
+	list                  []vault.Field
+	values                map[string][]byte
+	lockPass, newLockPass []byte
 }
 
 // parsePut parses a put's field list ("fields", "field.NAME",
-// "filename.NAME") and its value parts. Names must pass
-// vault.ValidFieldName, kinds and levels must be known, and every part must
-// be a value ("value.NAME"); item lock passwords are refused until Task 6.
+// "filename.NAME") and its parts. Names must pass vault.ValidFieldName,
+// kinds and levels must be known, and every part must be a value
+// ("value.NAME") or an item lock password ("lock", "new-lock").
 func parsePut(q *Request) (putFields, error) {
 	a := q.Args
 	var pf putFields
@@ -155,8 +166,12 @@ func parsePut(q *Request) (putFields, error) {
 		for name, val := range parts {
 			n, ok := strings.CutPrefix(name, partValuePrefix)
 			switch {
-			case name == partLock || name == partNewLock:
-				return pf, badRequest("item lock passwords are not supported yet")
+			case name == partLock:
+				pf.lockPass = nonEmpty(val)
+				continue
+			case name == partNewLock:
+				pf.newLockPass = nonEmpty(val)
+				continue
 			case !ok:
 				return pf, badRequest("unknown part %q", name)
 			}
@@ -203,14 +218,30 @@ func validOtherArgs(q *Request) bool {
 // output path) goes at the end of item, which is the part that is cut.
 type change struct {
 	item, reason string
+	name         string // the item's name for audit entries, when item says more ("": item)
 	id           string // target item ("" for vault-wide ops and new items)
 	fingerprint  string // enroll-approve: the request's fingerprint
 	version      uint64
 	put          vault.Item        // final item for put
 	values       map[string][]byte // put: the new values (aliasing the request's Secret)
-	summary      string            // put: the full change list, for the audit Method
-	action       string            // put: the audit Action (putAction)
-	field        string            // put: the audit Field (putAction)
+	summary      string            // put, item-lock ops: the full change, for the audit Method
+	action       string            // put: the audit Action (putAction); item-lock ops: theirs
+	field        string            // put: the audit Field (putAction); item-lock-set: the one field
+
+	// Item locks (itemlock.go). The passwords alias the request's Secret.
+	lockPass, newLockPass []byte
+	lockFields            []string // item-lock-set
+	derive                bool     // an item-lock key is derived: mutateLocked
+	lockOld               bool     // the item's current lock password is checked
+	lockNew               bool     // put: creates the item's lock (recorded as lock-set too)
+}
+
+// auditItem is the item name audit entries of ch record.
+func (ch change) auditItem() string {
+	if ch.name != "" {
+		return ch.name
+	}
+	return ch.item
 }
 
 // plan resolves q against the unlocked vault (s.mu held).
@@ -235,22 +266,29 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 			return change{}, err
 		}
 		action, field := putAction(cur, fin)
-		if err := s.checkPut(v, cur, fin, pf.values); err != nil {
+		if err := s.checkPut(v, cur, fin, pf); err != nil {
 			// The refusal records what was attempted (audit table).
-			return change{action: action, field: field}, err
+			return change{action: action, field: field, id: cur.ID}, err
 		}
+		hasLocked := slices.ContainsFunc(fin.Fields, func(f vault.Field) bool { return f.Level == vault.LevelLocked })
+		ch := change{put: fin, values: pf.values, action: action, field: field,
+			lockPass: pf.lockPass, newLockPass: pf.newLockPass,
+			lockOld: cur.Lock != nil && vault.TouchesLock(cur, fin, pf.values), lockNew: cur.Lock == nil && hasLocked}
+		ch.derive = ch.lockOld || ch.lockNew
 		if cur.ID == "" {
-			return change{item: fin.Name, reason: fmt.Sprintf("add %s item (policy %s)", fin.Type, policyText(fin.Policy)), put: fin,
-				values: pf.values, action: action, field: field,
-				summary: fmt.Sprintf("added: type %s, policy %s", fin.Type, policyText(fin.Policy))}, nil
+			ch.item, ch.reason = fin.Name, fmt.Sprintf("add %s item (policy %s)", fin.Type, policyText(fin.Policy))
+			ch.summary = fmt.Sprintf("added: type %s, policy %s", fin.Type, policyText(fin.Policy))
+			return ch, nil
 		}
 		short, full := describe(cur, fin, pf.values)
-		item := cur.Name
+		ch.item = cur.Name
 		if fin.Name != cur.Name {
-			item += ", rename to " + fin.Name
+			ch.item += ", rename to " + fin.Name
 		}
-		return change{item: item, reason: "update: " + short, id: cur.ID, version: cur.Version, put: fin,
-			values: pf.values, summary: full, action: action, field: field}, nil
+		ch.reason, ch.id, ch.version, ch.summary = "update: "+short, cur.ID, cur.Version, full
+		return ch, nil
+	case opLockSet, opLockChange, opLockRemove:
+		return s.planLockOp(v, q)
 	case "delete":
 		cur, err := v.Get(a["name"])
 		if err != nil {
@@ -313,10 +351,10 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 // keeps the value of its source field in cur (From, else its own name)
 // under a new kind or file name. It never decrypts anything (scan ruling:
 // no validation oracle before presence): a plain kept value (shown by
-// `show` anyway) is checked against the new kind; a secret one only by
-// kinds, refused if the new kind does not accept every value of the old
-// one (kindAccepts), else left to Put after the prompt; a locked one is
-// refused.
+// `show` anyway) is checked against the new kind; a secret or locked one
+// only by kinds, refused if the new kind does not accept every value of
+// the old one (kindAccepts), else left to PreparePut after the prompt
+// (and, for a locked one, the lock password).
 func checkKept(cur vault.Item, f vault.Field) error {
 	src := f.From
 	if src == "" {
@@ -336,7 +374,7 @@ func checkKept(cur vault.Item, f vault.Field) error {
 	switch of.Level {
 	case vault.LevelPlain:
 		return vault.ValidateValue(f.Kind, of.Value, fileName)
-	case vault.LevelSecret:
+	case vault.LevelSecret, vault.LevelLocked:
 		if !kindAccepts(f.Kind, of.Kind) {
 			return fmt.Errorf("a %s value cannot be kept as %s", of.Kind, f.Kind)
 		}
@@ -345,7 +383,7 @@ func checkKept(cur vault.Item, f vault.Field) error {
 		}
 		return nil
 	}
-	return vault.ErrFieldLocked
+	return fmt.Errorf("unknown level %q", of.Level)
 }
 
 // singleLineKinds are the kinds whose values ValidateValue keeps to one
@@ -373,14 +411,17 @@ func kindAccepts(to, from vault.FieldKind) bool {
 }
 
 // checkPut refuses, before the prompt, what the put of fin (cur: the
-// current item, zero for a new one) with values would fail on after it
-// (rulings c5/c7), without opening any secret (scan ruling: no validation
-// oracle before presence): every value must name a field of the final list
-// and pass its kind (ErrBadRequest), kept values are judged by checkKept,
-// locked fields are refused (Task 6), and vault.CheckPut runs every other
-// secret-free check (field list, policy, names, sizes). Errors never carry
-// a value. s.mu held.
-func (s *Server) checkPut(v *vault.Vault, cur, fin vault.Item, values map[string][]byte) error {
+// current item, zero for a new one) with pf's values and lock passwords
+// would fail on after it (rulings c5/c7), without opening any secret or
+// deriving anything (scan ruling: no validation oracle before presence):
+// every value must name a field of the final list and pass its kind
+// (ErrBadRequest); a change touching the item's lock needs its password
+// and no backoff (lockGateLocked); kept values are judged by checkKept;
+// and vault.CheckPut runs every other secret-free check (field list,
+// policy, names, sizes, a new lock's password). Errors never carry a value
+// or a password. s.mu held.
+func (s *Server) checkPut(v *vault.Vault, cur, fin vault.Item, pf putFields) error {
+	values := pf.values
 	if len(fin.Fields) > vault.MaxFields {
 		return fmt.Errorf("an item has at most %d fields", vault.MaxFields)
 	}
@@ -400,9 +441,13 @@ func (s *Server) checkPut(v *vault.Vault, cur, fin vault.Item, values map[string
 			return badRequest("field %q: %v", n, err)
 		}
 	}
-	hasLocked := slices.ContainsFunc(fin.Fields, func(f vault.Field) bool { return f.Level == vault.LevelLocked })
-	if vault.TouchesLock(cur, fin, values) || hasLocked && cur.Lock == nil {
-		return badRequest("changing locked fields needs the item lock password, which is not supported yet")
+	if cur.Lock != nil && vault.TouchesLock(cur, fin, values) {
+		if pf.lockPass == nil {
+			return ErrLockPasswordRequired
+		}
+		if err := s.lockGateLocked(cur.ID); err != nil {
+			return err
+		}
 	}
 	for _, f := range fin.Fields {
 		if _, ok := values[f.Name]; ok {
@@ -426,7 +471,7 @@ func (s *Server) checkPut(v *vault.Vault, cur, fin vault.Item, values map[string
 	if other, err := v.Get(fin.Name); err == nil && other.ID != cur.ID {
 		return vault.ErrExists
 	}
-	return v.CheckPut(fin, values, nil, nil, vault.DefaultLockKDF())
+	return v.CheckPut(fin, values, pf.lockPass, pf.newLockPass, s.lockKDF())
 }
 
 // fieldSource is the name of the field of the current item whose value f
@@ -604,7 +649,11 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 	if err != nil {
 		// Refused before any prompt: on record, rate-limited and unkeyed
 		// like other refusals a requester can trigger at will (B-08).
-		s.refusedUnpromptedField(r, "refused", q.Op, q.Args["name"], ch.field, ch.auditAction(q.Op), err)
+		decision := "refused"
+		if errors.Is(err, ErrLockedOut) {
+			decision = lockDecision(err) // lock-backoff, lock-blocked
+		}
+		s.refusedUnpromptedItem(r, decision, q.Op, q.Args["name"], ch.id, ch.field, ch.auditAction(q.Op), err)
 		s.mu.Unlock()
 		return fail(err)
 	}
@@ -653,7 +702,7 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 	defer s.mu.Unlock()
 	refuse := func(decision string, err error) Response {
 		e := event(audit.KindDenied, &r)
-		e.Item, e.ItemID, e.Decision, e.Method = ch.item, ch.id, decision, q.Op
+		e.Item, e.ItemID, e.Decision, e.Method = ch.auditItem(), ch.id, decision, q.Op
 		e.Action, e.Field = ch.auditAction(q.Op), ch.field
 		s.auditBestEffort(e)
 		return fail(err)
@@ -678,6 +727,9 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 		if cur, err := s.v.Get(ch.id); err != nil || cur.ID != ch.id || cur.Version != ch.version {
 			return refuse("conflict", ErrConflict)
 		}
+	}
+	if ch.derive {
+		return s.mutateLocked(&r, q, ch, s.v, epoch, refuse)
 	}
 	switch {
 	case errors.As(pcErr, &le):
@@ -1025,7 +1077,7 @@ func (s *Server) opDeviceUpgrade(v *vault.Vault, r *policy.Requester, ch change,
 // "conflict") and the cleaned error text, and returns the error (B-08).
 func (s *Server) failApproved(r *policy.Requester, op string, ch change, err error) Response {
 	e := event(audit.KindDenied, r)
-	e.Item, e.ItemID, e.Decision, e.Method = ch.item, ch.id, "error", op+": "+hw.CleanText(err.Error())
+	e.Item, e.ItemID, e.Decision, e.Method = ch.auditItem(), ch.id, "error", op+": "+hw.CleanText(err.Error())
 	e.Action, e.Field = ch.auditAction(op), ch.field
 	if errors.Is(err, ErrConflict) {
 		e.Decision = "conflict"
@@ -1044,12 +1096,18 @@ func (s *Server) refusedUnprompted(r policy.Requester, decision, op, item string
 // refusedUnpromptedField is refusedUnprompted with the audit Field and
 // Action of the refused request.
 func (s *Server) refusedUnpromptedField(r policy.Requester, decision, op, item, field, action string, err error) {
+	s.refusedUnpromptedItem(r, decision, op, item, "", field, action, err)
+}
+
+// refusedUnpromptedItem is refusedUnpromptedField with the refused item's
+// id ("" when not resolved).
+func (s *Server) refusedUnpromptedItem(r policy.Requester, decision, op, item, itemID, field, action string, err error) {
 	write, suppressed := s.limitRefusal(refusalKey{displayExe(r), decision + " " + op}, item)
 	if !write {
 		return
 	}
 	e := event(audit.KindDenied, &r)
-	e.Item, e.Decision, e.Method = item, decision, op
+	e.Item, e.ItemID, e.Decision, e.Method = item, itemID, decision, op
 	e.Field, e.Action = field, action
 	if err != nil {
 		e.Method += ": " + hw.CleanText(err.Error())
@@ -1078,6 +1136,12 @@ func opAction(op string) string {
 		return audit.ActionPut
 	case "delete":
 		return audit.ActionDelete
+	case opLockSet:
+		return audit.ActionLockSet
+	case opLockChange:
+		return audit.ActionLockChange
+	case opLockRemove:
+		return audit.ActionLockRemove
 	}
 	return ""
 }

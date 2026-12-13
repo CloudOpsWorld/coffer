@@ -21,7 +21,7 @@ type fieldReq struct {
 	keyFP           string     // ssh-sign: the key fingerprint, recorded in Key
 	use             policy.Use // Action/Reason/Detail ("": derived); Graceable only for ssh-sign
 	note            string     // appended to the audit Method (e.g. the session binding)
-	lockPass        []byte     // Task 6
+	lockPass        []byte     // the item lock password (a locked field); aliases the request's Secret
 	purpose         string     // "" | "git-credential" (Task 7)
 }
 
@@ -73,10 +73,14 @@ func releaseAction(q fieldReq, it vault.Item, name string) (polAction, auditActi
 //     is confirmed (or graced) and recorded.
 //   - secret: the policy gate (grace, presence) with s.mu released, then a
 //     re-check of the item (B-07), RevealField and a keyed audit entry.
-//   - locked: ErrBadRequest (the lock password comes with Task 6).
+//   - locked (spec §5 Q5): without a lock password ErrLockPasswordRequired
+//     (no prompt, no audit entry); while the item is backed off or
+//     blocked ErrLockedOut (on record); else the policy gate with
+//     Use.Locked (never graced, "LOCKED " reason), then revealLocked:
+//     entry A, the lock password under lockKDFMu, entry B.
 //
-// A request certain to fail (no such item or field, a locked field) is
-// refused before any prompt, on record (rate-limited, unkeyed). With check,
+// A request certain to fail (no such item or field) is refused before any
+// prompt, on record (rate-limited, unkeyed). With check,
 // the value is handed to check (s.mu held) and wiped, never returned; the
 // allow entry is written only if check succeeds, a denied entry with
 // check's decision otherwise. Nothing is released if the audit entry
@@ -135,12 +139,17 @@ func (s *Server) useField(ctx context.Context, r policy.Requester, q fieldReq, c
 		s.mu.Unlock()
 		return vault.Item{}, nil, err
 	}
+	locked := f.Level == vault.LevelLocked
 	switch {
-	case f.Level == vault.LevelLocked:
-		err := fmt.Errorf("%w: field %q is locked; item lock passwords are not supported yet", ErrBadRequest, name)
-		s.refusedUnpromptedField(r, "field-locked", q.kind, it.Name, name, auditAction, err)
+	case locked && q.lockPass == nil:
 		s.mu.Unlock()
-		return vault.Item{}, nil, err
+		return vault.Item{}, nil, ErrLockPasswordRequired
+	case locked:
+		if err := s.lockGateLocked(it.ID); err != nil {
+			s.refusedUnpromptedItem(r, lockDecision(err), q.kind, it.Name, it.ID, name, auditAction, err)
+			s.mu.Unlock()
+			return vault.Item{}, nil, err
+		}
 	case f.Level == vault.LevelPlain && q.kind != audit.KindSSHSign:
 		val := f.Value // a copy (vault.Get clones plain values)
 		if val == nil {
@@ -155,6 +164,9 @@ func (s *Server) useField(ctx context.Context, r policy.Requester, q fieldReq, c
 		u.Detail = name + " of"
 	}
 	u.Snap = s.gate.Snapshot(it.ID)
+	if locked {
+		u.Locked, u.Graceable = true, false // every use prompts (spec §5)
+	}
 	s.mu.Unlock()
 
 	if r.Exe == "" {
@@ -210,6 +222,13 @@ func (s *Server) useField(ctx context.Context, r policy.Requester, q fieldReq, c
 		s.auditBestEffort(e)
 		return vault.Item{}, nil, ret
 	}
+	if locked {
+		secret, err := s.revealLocked(v, epoch, r, q, it, name, auditAction, method, check)
+		if err != nil {
+			return vault.Item{}, nil, err
+		}
+		return it, secret, nil
+	}
 	secret, err := v.RevealField(it.ID, name)
 	if err != nil {
 		e := denied("error")
@@ -240,12 +259,15 @@ func (s *Server) useField(ctx context.Context, r policy.Requester, q fieldReq, c
 func (s *Server) opReleaseField(ctx context.Context, r policy.Requester, q *Request) Response {
 	a := q.Args
 	field := a["field"]
-	if a["name"] == "" || field != "" && vault.ValidFieldName(field) != nil || a["purpose"] != "" || len(q.Secret) > 0 {
-		// purpose (Task 7) and a lock password part (Task 6) are not
-		// supported yet.
+	if a["name"] == "" || field != "" && vault.ValidFieldName(field) != nil || a["purpose"] != "" {
+		// purpose (Task 7) is not supported yet.
 		return fail(ErrBadRequest)
 	}
-	fq := fieldReq{nameOrID: a["name"], field: field, kind: audit.KindReveal}
+	lock, newLock, err := lockParts(q) // a lock password for a locked field
+	if err != nil || newLock != nil {
+		return fail(ErrBadRequest)
+	}
+	fq := fieldReq{nameOrID: a["name"], field: field, kind: audit.KindReveal, lockPass: lock}
 	if q.Op == "copy-field" {
 		fq.action = audit.ActionCopy
 	}

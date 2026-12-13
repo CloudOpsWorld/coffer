@@ -5,6 +5,7 @@ package policy
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -65,6 +66,10 @@ type Use struct {
 	// the item (Gate.Snapshot): a revoke or reset after it voids the use.
 	// Zero means "take it now".
 	Snap Snapshot
+	// Locked: the use releases a locked field (spec §5). It is never
+	// graced: no grant covers it and its approval records none, whatever
+	// Graceable says. Its prompt reason starts with "LOCKED ".
+	Locked bool
 }
 
 // Snapshot records the gate's lock generation and an item's revoke
@@ -140,9 +145,9 @@ func clean(s string) string { return Clean(s) }
 
 // graceWindow is the grace window a use may get: only an SSH signature
 // (ActionSign) the caller marked graceable and gave a Destination, with an
-// ssh-key item whose policy is grace.
+// ssh-key item whose policy is grace; never a locked use.
 func graceWindow(it vault.Item, u Use) time.Duration {
-	if u.Action != ActionSign || !u.Graceable || u.Destination == "" {
+	if u.Locked || u.Action != ActionSign || !u.Graceable || u.Destination == "" {
 		return 0
 	}
 	if it.Type != vault.TypeSSHKey || it.Policy.Mode != vault.PolicyGrace || it.Policy.GraceMinutes <= 0 {
@@ -152,6 +157,9 @@ func graceWindow(it vault.Item, u Use) time.Duration {
 }
 
 // reasonFor is the default prompt reason of an action.
+// lockedPrefix starts the prompt reason of a locked use.
+const lockedPrefix = "LOCKED "
+
 func reasonFor(it vault.Item, action string) string {
 	switch action {
 	case ActionSign:
@@ -217,6 +225,9 @@ func (g *Gate) Authorize(ctx context.Context, it vault.Item, r Requester, u Use)
 	reason := u.Reason
 	if reason == "" {
 		reason = reasonFor(it, u.Action)
+	}
+	if u.Locked && !strings.HasPrefix(reason, lockedPrefix) {
+		reason = lockedPrefix + reason
 	}
 	item := it.Name
 	if u.Detail != "" {

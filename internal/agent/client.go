@@ -217,6 +217,42 @@ func (c *Client) Put(p PutArgs, values map[string][]byte, lockPass, newLockPass 
 	return
 }
 
+// ItemLockSet locks the named fields of an item under a new item lock
+// password (the caller keeps and wipes newPass). There is no recovery: a
+// forgotten lock password loses the locked fields.
+func (c *Client) ItemLockSet(nameOrID string, fields []string, newPass []byte) error {
+	return c.lockOp(opLockSet, map[string]string{"name": nameOrID, "fields": strings.Join(fields, ",")}, nil, newPass)
+}
+
+// ItemLockChange changes an item's lock password (the caller keeps and
+// wipes both).
+func (c *Client) ItemLockChange(nameOrID string, oldPass, newPass []byte) error {
+	return c.lockOp(opLockChange, name(nameOrID), oldPass, newPass)
+}
+
+// ItemLockRemove removes an item's lock (pass: its lock password, kept by
+// the caller); the locked fields become secret.
+func (c *Client) ItemLockRemove(nameOrID string, pass []byte) error {
+	return c.lockOp(opLockRemove, name(nameOrID), pass, nil)
+}
+
+func (c *Client) lockOp(op string, args map[string]string, lock, newLock []byte) error {
+	var ps []Part
+	if lock != nil {
+		ps = append(ps, Part{Name: partLock, Value: lock})
+	}
+	if newLock != nil {
+		ps = append(ps, Part{Name: partNewLock, Value: newLock})
+	}
+	var sec []byte
+	if ps != nil {
+		sec = encodeParts(ps)
+		defer secmem.Wipe(sec)
+	}
+	_, err := c.do(op, args, sec, nil)
+	return err
+}
+
 func (c *Client) Delete(nameOrID string) error {
 	_, err := c.do("delete", name(nameOrID), nil, nil)
 	return err

@@ -80,6 +80,11 @@ type Server struct {
 	SSHMaxConns       int           // concurrent SSH agent connections; default DefaultSSHMaxConns
 	SSHRequestTimeout time.Duration // max time per SSH request incl. its prompt; default DefaultSSHRequestTimeout
 
+	// LockKDF is the Argon2id parameters of new item locks; zero:
+	// vault.DefaultLockKDF() (tests and e2e set cheaper ones). A request
+	// never chooses them.
+	LockKDF vault.LockKDF
+
 	gate *policy.Gate
 	idle *time.Timer
 
@@ -123,6 +128,16 @@ type Server struct {
 
 	refusals     refusalState     // rate limiter for unkeyed refusal events (s.mu)
 	refusalClock func() time.Time // tests; nil: wall clock
+
+	// Item locks (itemlock.go). lockFails counts failed lock passwords per
+	// item id (s.mu); it is reset by an unlock with the passphrase
+	// (attach). lockKDFMu lets one item-lock derivation run at a time.
+	// Lock order: lockKDFMu before s.mu; never acquire lockKDFMu while
+	// holding s.mu, and never hold s.mu across a derivation.
+	lockFails      map[string]*lockFail
+	lockKDFMu      sync.Mutex
+	lockNow        func() time.Time // tests; nil: wall clock
+	lockDeriveHook func()           // tests: runs under lockKDFMu (no s.mu) before each derivation
 
 	stop        context.CancelFunc // ends Serve (shutdown op); set before the first Accept
 	sshEndpoint string             // address of the SSH agent listener; "" when SSH is off
@@ -533,6 +548,7 @@ func (s *Server) attach(v *vault.Vault) (quarantined string, err error) {
 		return "", err
 	}
 	s.log, s.v, s.vaultID = l, v, v.ID()
+	s.lockFails = nil // spec §6: an unlock with the passphrase resets item-lock failures
 	s.epoch++
 	s.touchLocked()
 	s.idle.Reset(s.IdleTimeout)

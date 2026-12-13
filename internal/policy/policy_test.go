@@ -408,3 +408,39 @@ func TestGrantIsPerDestination(t *testing.T) {
 		t.Fatalf("prompts=%d, want 4", fp.n())
 	}
 }
+
+// Task 6: a locked use is never graced. A live grant for (item, exe, sign,
+// destination) does not cover it, its approval records no grant, and its
+// prompt reason starts with "LOCKED ".
+func TestLockedUseNeverGraced(t *testing.T) {
+	g, fp, _ := setup(nil)
+	it := sshItem(60)
+	if m, err := g.Authorize(context.Background(), it, reqA, sign); err != nil || m != "presence" {
+		t.Fatalf("first sign: %q %v", m, err)
+	}
+	if m, err := g.Authorize(context.Background(), it, reqA, sign); err != nil || m != "grace" {
+		t.Fatalf("graced sign: %q %v", m, err)
+	}
+	locked := sign
+	locked.Locked = true
+	for i := 0; i < 2; i++ {
+		if m, err := g.Authorize(context.Background(), it, reqA, locked); err != nil || m != "presence" {
+			t.Fatalf("locked use %d: %q %v", i, m, err)
+		}
+	}
+	if fp.n() != 3 {
+		t.Fatalf("prompts=%d, want 3", fp.n())
+	}
+	if r := fp.calls[2].Reason; !strings.HasPrefix(r, "LOCKED ") {
+		t.Fatalf("locked prompt reason %q", r)
+	}
+	// The locked approvals recorded no grant of their own: after a reset of
+	// the sign grant, a sign prompts again.
+	g.Revoke(it.ID)
+	if m, _ := g.Authorize(context.Background(), it, reqA, locked); m != "presence" {
+		t.Fatal(m)
+	}
+	if m, _ := g.Authorize(context.Background(), it, reqA, sign); m != "presence" {
+		t.Fatalf("a locked approval recorded a grant: %q", m)
+	}
+}
