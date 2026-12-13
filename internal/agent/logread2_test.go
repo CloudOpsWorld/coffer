@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -159,10 +160,11 @@ func TestLockEventCountedBeforeMutex(t *testing.T) {
 }
 
 // (d) A lock that lands after the quarantine move wipes the vault being
-// unlocked at once (residual r4: secrets first), so the fresh log cannot be
-// rebased and the next unlock moves it aside too. Neither move is lost:
-// that unlock reports both, and the log verifies as rebased from the
-// second side file.
+// unlocked at once (residual r4: secrets first), so the fresh log is not
+// anchored then. The next unlock moves that never-anchored log aside too,
+// but rebases on the FIRST side file (residual r4d): the log verifies as
+// rebased from it and the history in it stays reachable and verified.
+// Neither move is lost: that unlock reports both.
 func TestLockAfterQuarantineMoveKeepsRebase(t *testing.T) {
 	e := newEnv(t, &countingPresence{}, 0)
 	c, c2 := e.client(t), e.client(t)
@@ -219,7 +221,28 @@ func TestLockAfterQuarantineMoveKeepsRebase(t *testing.T) {
 		t.Fatalf("side logs %v, %v; want two", sides, err)
 	}
 	rep, err := c.AuditVerify()
-	if err != nil || !rep.Rebased || rep.QuarantinedName != filepath.Base(info.LogQuarantined) {
-		t.Fatalf("verify: %+v, %v (want rebased from %s)", rep, err, filepath.Base(info.LogQuarantined))
+	if err != nil || !rep.Rebased || rep.QuarantinedName != filepath.Base(moved) {
+		t.Fatalf("verify: %+v, %v (want rebased from %s)", rep, err, filepath.Base(moved))
+	}
+	// Item history reaches the first side file through the rebase anchor,
+	// exactly as after an uninterrupted quarantine: it is checked against
+	// the old head (this test's edit makes that check fail at the edited
+	// entry), never reported as "not anchored by the current log", which
+	// is what a second rebase on the never-anchored log gave.
+	h, err := c.ItemHistory("github", time.Time{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reached := false
+	for _, r := range h.Records {
+		if strings.Contains(r.Gap, "not anchored") {
+			t.Fatalf("history: %s: %s", r.Source, r.Gap)
+		}
+		if r.Source == filepath.Base(moved) {
+			reached = true
+		}
+	}
+	if !reached {
+		t.Fatalf("history does not reach the first side file %s: %+v", filepath.Base(moved), h.Records)
 	}
 }

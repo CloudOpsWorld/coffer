@@ -451,6 +451,24 @@ func Quarantine(path string) (string, error) { return QuarantineStop(path, nil) 
 // old file (as OpenStop); a stopped Quarantine moves nothing. Once the log
 // has been moved, the side file's path is returned even with an error.
 func QuarantineStop(path string, stop func() error) (string, error) {
+	return quarantine(path, stop, "", "")
+}
+
+// RequarantineStop is QuarantineStop for a log that a quarantine started
+// and that was never anchored (UnanchoredFresh): it moves that log aside
+// too, but the fresh log's first entry names the EARLIER side file
+// (name, sha: the moved log's own first entry), so the rebase that follows
+// anchors the earlier side file, whose entries keep their verified
+// history. The moved log holds only unkeyed entries (and at most its own
+// rebase entry); it is reported like any quarantine.
+func RequarantineStop(path string, stop func() error, name, sha string) (string, error) {
+	if name == "" || sha == "" {
+		return "", errors.New("audit: requarantine needs the earlier side file")
+	}
+	return quarantine(path, stop, name, sha)
+}
+
+func quarantine(path string, stop func() error, firstName, firstSHA string) (string, error) {
 	f, err := openSide(path)
 	if err != nil {
 		return "", err
@@ -482,8 +500,45 @@ func QuarantineStop(path string, stop func() error) (string, error) {
 		return np, err
 	}
 	defer l.Close()
-	_, _, err = l.write(nil, Event{Kind: KindLogQuarantined, Item: filepath.Base(np), ItemID: hex.EncodeToString(sum[:])})
+	name, id := filepath.Base(np), hex.EncodeToString(sum[:])
+	if firstName != "" {
+		name, id = firstName, firstSHA
+	}
+	_, _, err = l.write(nil, Event{Kind: KindLogQuarantined, Item: name, ItemID: id})
 	return np, err
+}
+
+// UnanchoredFresh reports whether l is a log a quarantine started that
+// was never anchored in the vault: its first entry is log-quarantined, it
+// verifies under keys (read with l's stop), and its only keyed entry, if
+// any, is its seq-2 log-rebased entry naming the vault head
+// (headSeq, headMAC): an unlock that was locked after the move, before or
+// during its rebase. Then it returns entry 1's Item and ItemID (the
+// earlier side file) for RequarantineStop. Every other log: ok false.
+func (l *Log) UnanchoredFresh(keys Keys, headSeq uint64, headMAC []byte) (name, sha string, ok bool, err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.f == nil || l.tailOnly || l.firstKind != KindLogQuarantined || l.firstItem == "" || l.firstItemID == "" {
+		return "", "", false, nil
+	}
+	good := true
+	wantSeq, wantMAC := strconv.FormatUint(headSeq, 10), hex.EncodeToString(headMAC)
+	_, err = verifyPath(l.path, l.vaultID, keys, 0, nil, verifyOpts{stop: l.stop, maxSize: l.maxSize,
+		visit: func(e *Event) {
+			if e.Keyed && (e.Seq != 2 || e.Kind != KindLogRebased || e.Decision != wantSeq || e.Method != wantMAC) {
+				good = false
+			}
+		}})
+	if errors.Is(err, ErrTampered) {
+		return "", "", false, nil
+	}
+	if err != nil {
+		return "", "", false, err
+	}
+	if !good {
+		return "", "", false, nil
+	}
+	return l.firstItem, l.firstItemID, true, nil
 }
 
 func (l *Log) scan(r io.Reader) error {

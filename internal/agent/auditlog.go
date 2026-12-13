@@ -16,6 +16,9 @@ var (
 	openFullLog       = audit.OpenStop
 	openFreshLog      = audit.OpenFresh
 	quarantineLogFile = audit.QuarantineStop
+	// requarantineLogFile moves aside a fresh log that was never anchored
+	// (a variable for tests).
+	requarantineLogFile = audit.RequarantineStop
 )
 
 // OpenLog opens the audit log at path for the unlocked vault v: it
@@ -42,7 +45,7 @@ func openLog(v *vault.Vault, path string, stop func() error, keys audit.Keys) (l
 	hs, hm := v.LogHead()
 	l, err = openFullLog(path, vaultID, stop)
 	if errors.Is(err, audit.ErrTampered) {
-		l, quarantined, hs, hm, err = quarantineLog(path, v, keys, hs, hm, vaultID, stop)
+		l, quarantined, hs, hm, err = quarantineLog(path, v, keys, hs, hm, vaultID, stop, nil)
 	}
 	if err != nil {
 		return nil, quarantined, err
@@ -50,8 +53,17 @@ func openLog(v *vault.Vault, path string, stop func() error, keys audit.Keys) (l
 	seq, mac, err := l.SealWith(keys, hs, hm)
 	if errors.Is(err, audit.ErrTampered) && quarantined == "" {
 		// Well-formed but failing MAC/head verification: same treatment.
+		// But a log an earlier quarantine started and that was never
+		// anchored (that unlock was locked after the move: the lock wiped
+		// the keys before the rebase or its Save) is moved aside with the
+		// new log naming the EARLIER side file, so the rebase anchors that
+		// one and its history stays verified (residual r4d).
+		earlier, ferr := freshEarlier(l, keys, hs, hm)
 		l.Close()
-		l, quarantined, hs, hm, err = quarantineLog(path, v, keys, hs, hm, vaultID, stop)
+		if ferr != nil {
+			return nil, "", ferr
+		}
+		l, quarantined, hs, hm, err = quarantineLog(path, v, keys, hs, hm, vaultID, stop, earlier)
 		if err == nil {
 			seq, mac, err = l.SealWith(keys, hs, hm)
 		}
@@ -78,9 +90,28 @@ func openLog(v *vault.Vault, path string, stop func() error, keys audit.Keys) (l
 // quarantineLog moves the failing log aside, starts a fresh one and rebases
 // it on the vault's head (the log-quarantined / log-rebased entries record
 // what happened), and saves the new head.
+// freshEarlier returns the earlier side file (name, SHA-256) l names if l
+// is a never-anchored fresh log (audit.Log.UnanchoredFresh), else nil.
+func freshEarlier(l *audit.Log, keys audit.Keys, hs uint64, hm []byte) (*[2]string, error) {
+	name, sha, ok, err := l.UnanchoredFresh(keys, hs, hm)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return &[2]string{name, sha}, nil
+}
+
+// quarantineLog moves the log aside and rebases a fresh one on the vault
+// head; earlier (optional): the fresh log names that earlier side file
+// instead of the moved one (freshEarlier).
 func quarantineLog(path string, v *vault.Vault, keys audit.Keys, hs uint64, hm []byte, vaultID []byte,
-	stop func() error) (*audit.Log, string, uint64, []byte, error) {
-	np, err := quarantineLogFile(path, stop)
+	stop func() error, earlier *[2]string) (*audit.Log, string, uint64, []byte, error) {
+	var np string
+	var err error
+	if earlier != nil {
+		np, err = requarantineLogFile(path, stop, earlier[0], earlier[1])
+	} else {
+		np, err = quarantineLogFile(path, stop)
+	}
 	// Once the log is moved (np set, even with an error: audit.QuarantineStop
 	// returns it for every failure after its rename), every failure names
 	// the side file and returns its path, so the notice is not lost (logged
