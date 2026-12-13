@@ -93,6 +93,13 @@ type Server struct {
 	// afterAuthorize (tests) runs in use between the authorisation and the
 	// re-check under s.mu.
 	afterAuthorize func()
+	// beforeKeyOp, afterRotateSave and logHandoverErr (tests): run under
+	// s.mu with the request's ctx before a key operation starts, after
+	// rotate-recovery's first Save, and in rotateLogKey (an error fails
+	// the hand-off).
+	beforeKeyOp     func(ctx context.Context)
+	afterRotateSave func(ctx context.Context)
+	logHandoverErr  func() error
 	// mu serialises all vault and audit-log mutations. It is not held across
 	// presence prompts, unlock's vault.Open, or passwd's PreparePassphrase
 	// (backend secret + KDF); those re-check epoch afterwards.

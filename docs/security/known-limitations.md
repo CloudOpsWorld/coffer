@@ -1119,6 +1119,18 @@ only, and expose the secrets as they were at that time, so destroy them or
 guard them like the old key, and make a new backup now; the new key cannot
 restore them, and nothing saved from now on can be read with the old key.
 
+**If the requester goes away** (verification finding V-AB-02). A client
+that disconnects after approving but before the rotation starts gets
+nothing rotated (audited `denied`, decision `cancelled`). If it
+disconnects after the rotation is saved, the rotation stands and the
+audit entry reads `rotated; key not delivered (requester gone)`: the vault
+then has a recovery key nobody holds, so run `coffer rotate-recovery`
+again. A disconnect in the last moment, after that entry is written and
+before the answer is sent, is not detected. If the audit-log hand-off
+fails after the rotation is saved, the vault is locked, the rotation is
+recorded (unkeyed) as in effect together with the hand-off error, and the
+next unlock completes the hand-off.
+
 ## 26. SSH session binding, forwarding and grace
 
 **Status: new in audit F-B (P5); grace keyed on the host key since the

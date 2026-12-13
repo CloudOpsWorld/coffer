@@ -414,7 +414,16 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 	case "device-pin":
 		return s.opDevicePIN(&r, q, ch)
 	}
-	return s.keyOp(s.v, &r, q, ch, pc)
+	if s.beforeKeyOp != nil {
+		s.beforeKeyOp(ctx)
+	}
+	if q.Op == "rotate-recovery" && ctx.Err() != nil {
+		// The requester went away after approving (B-10 cancels ctx on
+		// disconnect): nothing has changed yet, so do not make a recovery
+		// key nobody will receive (V-AB-02).
+		return refuse("cancelled", ctx.Err())
+	}
+	return s.keyOp(ctx, s.v, &r, q, ch, pc)
 }
 
 // opDevicePIN enrolls the presence PIN (outside the vault; s.mu held, the
@@ -515,8 +524,9 @@ func (s *Server) opBackup(v *vault.Vault, r *policy.Requester, q *Request, ch ch
 // keyOp runs passwd / rotate-recovery / rekey (confirmed, s.mu held).
 //
 // passwd applies pc, prepared by mutate without s.mu (KDF and device
-// backend call); the lock epoch was re-checked since.
-func (s *Server) keyOp(v *vault.Vault, r *policy.Requester, q *Request, ch change, pc *vault.PassphraseChange) Response {
+// backend call); the lock epoch was re-checked since. ctx is the
+// request's: it ends when the requester goes away.
+func (s *Server) keyOp(ctx context.Context, v *vault.Vault, r *policy.Requester, q *Request, ch change, pc *vault.PassphraseChange) Response {
 	switch q.Op {
 	case "passwd":
 		if err := v.ApplyPassphrase(pc); err != nil {
@@ -547,18 +557,38 @@ func (s *Server) keyOp(v *vault.Vault, r *policy.Requester, q *Request, ch chang
 			s.discardLocked(q.Op, r)
 			return fail(err)
 		}
+		if s.afterRotateSave != nil {
+			s.afterRotateSave(ctx)
+		}
+		// The new key is in effect on disk now. The audit entry says
+		// whether it can still reach the requester (V-AB-02): the
+		// connection's ctx ends when the requester goes away (B-10).
+		delivery := "new recovery key released to the requester"
+		if ctx.Err() != nil {
+			delivery = "key not delivered (requester gone)"
+		}
 		// RotateRecovery also rekeyed (A-01): hand the audit log over to
-		// the new log key exactly as rekey does. The new key is in effect
-		// on disk now: return it even if this or the audit record fails
-		// (withholding it would lose the key; Seal completes a missing
-		// hand-off at the next unlock).
+		// the new log key exactly as rekey does. Return the key even if
+		// this or the audit record fails (withholding it would lose the
+		// key; Seal completes a missing hand-off at the next unlock).
 		var resp Response
 		if err := s.rotateLogKey(v); err != nil {
-			s.discardLocked(q.Op, r)
+			// No keyed append before the hand-off entry is anchored: lock
+			// the vault (nothing unsaved is lost: the rotation is saved)
+			// and record the rotation, which stands, unkeyed with the
+			// hand-off error.
+			s.closeVault()
+			e := event(audit.KindRotateRecovery, r)
+			e.Method = "rotated; new recovery key in effect; " + delivery +
+				"; audit log hand-off failed (completed at the next unlock), vault locked: " + hw.CleanText(err.Error())
+			s.appendLocked(e)
 			resp = okData(map[string]string{"audit_error": err.Error()})
 		} else {
 			e := event(audit.KindRotateRecovery, r)
-			e.Method = "new recovery key released to the requester"
+			e.Method = delivery
+			if ctx.Err() != nil {
+				e.Method = "rotated; " + delivery
+			}
 			resp = s.doneAfterSave(e)
 		}
 		resp.Secret = []byte(rk.String())
@@ -592,6 +622,11 @@ func (s *Server) keyOp(v *vault.Vault, r *policy.Requester, q *Request, ch chang
 // error the caller discards the vault (no append under the new key before
 // the hand-off entry is anchored).
 func (s *Server) rotateLogKey(v *vault.Vault) error {
+	if s.logHandoverErr != nil {
+		if err := s.logHandoverErr(); err != nil {
+			return err
+		}
+	}
 	oldK, newK := v.PrevLogKey(), v.LogKey()
 	seq, mac, err := s.log.RotateKey(oldK, newK)
 	secmem.Wipe(oldK)
