@@ -5,8 +5,9 @@ package winhw
 // Real Windows Hello tests. They raise Windows Hello prompts, so they run
 // only with build tag realhw AND COFFER_REAL_HW=1, and only by the
 // controller with the user present (global constraints, R21). Every key
-// they create is named coffer-vault-test-… / coffer-presence-test-… and is
-// deleted in t.Cleanup, failure paths included.
+// they create is named coffer-vault-test-… / coffer-enroll-test-… /
+// coffer-presence-test-… and is deleted in t.Cleanup, failure paths
+// included.
 
 import (
 	"bytes"
@@ -16,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -91,6 +93,50 @@ func TestRealHelloEnrollSecretDelete(t *testing.T) {
 	if _, err := b.Secret(h, hw.Prompt{Reason: "unlock"}); !errors.Is(err, hw.ErrHardwareGone) {
 		t.Fatalf("Secret after Delete: %v, want ErrHardwareGone (no prompt expected)", err)
 	}
+}
+
+// Prompts: 1 (create an enrollment-request key). DeleteRequestKey then
+// deletes it without a prompt, after refusing a vault key's handle without
+// touching NCrypt.
+func TestRealHelloRequestKey(t *testing.T) {
+	needRealHW(t)
+	prefix := VaultKeyPrefix + "test-"
+	b := newHello(realNCrypt, prefix)
+	t.Log("PROMPT 1/1: approve 'coffer: create the Windows Hello key for an enrollment request'")
+	h, err := b.Enroll(hw.PendingEnrollKeyID())
+	if err != nil {
+		t.Fatalf("Enroll: %v", err)
+	}
+	dom, err := b.KeyID(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("request key %s (owner window foreground: %v)", dom, lastForeground.Load())
+	deleted := false
+	t.Cleanup(func() {
+		if !deleted {
+			if err := b.DeleteRequestKey(h); err != nil {
+				t.Errorf("LEFTOVER: Windows Hello key %s not deleted: %v", dom, err)
+			}
+		}
+	})
+	if !strings.HasPrefix(dom, RequestKeyPrefix+"test-") {
+		t.Fatalf("request key domain %q", dom)
+	}
+	vaultHandle := mkTestHandle(prefix + strings.Repeat("ab", 16) + "-" + strings.Repeat("cd", 8))
+	if err := b.DeleteRequestKey(vaultHandle); !errors.Is(err, hw.ErrNotRequestKey) {
+		t.Fatalf("DeleteRequestKey(vault handle) = %v, want ErrNotRequestKey", err)
+	}
+	if err := b.DeleteRequestKey(h); err != nil {
+		t.Fatalf("DeleteRequestKey: %v", err)
+	}
+	deleted = true
+}
+
+// mkTestHandle is a v2 handle for dom with a dummy ciphertext.
+func mkTestHandle(dom string) []byte {
+	h := append([]byte{handleVersion, byte(padOAEPSHA256)}, dom...)
+	return append(h, make([]byte, rsaModLen)...)
 }
 
 // probePKCS1 decrypts a PKCS#1 v1.5 ciphertext with the key dom (one

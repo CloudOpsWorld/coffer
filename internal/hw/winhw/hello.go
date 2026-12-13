@@ -42,6 +42,10 @@ const (
 	// VaultKeyPrefix starts every device key's domain component. Delete
 	// refuses any key whose domain does not carry it.
 	VaultKeyPrefix = "coffer-vault-"
+	// RequestKeyPrefix starts the domain of an enrollment-request key (one
+	// enrolled for hw.PendingEnrollKeyID). Only DeleteRequestKey deletes
+	// such keys, and it deletes nothing else (audit A-02 hardening).
+	RequestKeyPrefix = "coffer-enroll-"
 	// presenceKeyName is the per-user presence key's domain component. The
 	// "-v2" keeps it apart from a "coffer-presence" signing-only key an
 	// earlier (sign-based) build may have created.
@@ -133,15 +137,17 @@ func releasePrompt() { <-promptSem }
 // Hello is the Windows Hello device-key backend (hw.Backend).
 //
 // Key name: each Enroll creates a fresh key whose domain component is
-// "coffer-vault-<32 hex vault id>-<16 hex random>", and the slot handle is
-// exactly that ASCII string. The random suffix exists because the vault
+// "coffer-vault-<32 hex vault id>-<16 hex random>" ("coffer-enroll-…" for
+// an enrollment-request key, vault id hw.PendingEnrollKeyID), and the slot
+// handle carries it (see parseHandle). The random suffix exists because the vault
 // re-enrolls the same vault id (passwd, restore over an existing vault)
 // while the old slot's key must stay until the new file is saved; a fixed
 // name would collide (NTE_EXISTS) or, if reused, be deleted by the
 // re-enroll failure paths while the live slot still needs it.
 type Hello struct {
-	t      *ncrypt
-	prefix string
+	t         *ncrypt
+	prefix    string // vault keys
+	reqPrefix string // enrollment-request keys
 
 	once     sync.Once
 	strength hw.Strength
@@ -155,7 +161,7 @@ func newHello(t *ncrypt, prefix string) *Hello {
 	if !strings.HasPrefix(prefix, VaultKeyPrefix) {
 		panic("winhw: device key prefix must start with " + VaultKeyPrefix)
 	}
-	return &Hello{t: t, prefix: prefix}
+	return &Hello{t: t, prefix: prefix, reqPrefix: RequestKeyPrefix + strings.TrimPrefix(prefix, VaultKeyPrefix)}
 }
 
 func (b *Hello) Name() string { return BackendName }
@@ -203,12 +209,16 @@ func (b *Hello) Enroll(vaultID []byte) ([]byte, error) {
 	if _, err := rand.Read(rnd); err != nil {
 		return nil, err
 	}
-	dom := b.prefix + hex.EncodeToString(vaultID) + "-" + hex.EncodeToString(rnd)
+	prefix, text := b.prefix, "coffer: create the Windows Hello key for this vault"
+	if bytes.Equal(vaultID, hw.PendingEnrollKeyID()) {
+		prefix, text = b.reqPrefix, "coffer: create the Windows Hello key for an enrollment request"
+	}
+	dom := prefix + hex.EncodeToString(vaultID) + "-" + hex.EncodeToString(rnd)
 	if err := acquirePrompt(); err != nil {
 		return nil, err
 	}
 	defer releasePrompt()
-	pub, err := createKey(b.t, dom, "coffer: create the Windows Hello key for this vault", nil)
+	pub, err := createKey(b.t, dom, text, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -245,7 +255,7 @@ func encryptTo(pub *rsa.PublicKey, msg []byte, pad padding) ([]byte, error) {
 // Windows Hello prompt) and returns HKDF-SHA256(plaintext, salt vaultID,
 // info "coffer hello secret v2"), 32 bytes.
 func (b *Hello) Secret(handle []byte, p hw.Prompt) ([]byte, error) {
-	hd, err := parseHandle(handle, b.prefix)
+	hd, err := b.parse(handle)
 	if err != nil {
 		return nil, err
 	}
@@ -292,7 +302,7 @@ func (b *Hello) Secret(handle []byte, p hw.Prompt) ([]byte, error) {
 // name the same key, so callers compare keys by KeyID, never by handle
 // bytes (transfer's guard for the vault's own key, audit finding A-02).
 func (b *Hello) KeyID(handle []byte) (string, error) {
-	hd, err := parseHandle(handle, b.prefix)
+	hd, err := b.parse(handle)
 	if err != nil {
 		return "", err
 	}
@@ -301,7 +311,8 @@ func (b *Hello) KeyID(handle []byte) (string, error) {
 
 // Delete deletes the vault's Hello key, only after checking that the
 // handle and the key's own Name carry this user's SID and a domain that
-// starts with "coffer-vault-". A missing key gives hw.ErrHardwareGone.
+// starts with "coffer-vault-" (an enrollment-request key is refused: see
+// DeleteRequestKey). A missing key gives hw.ErrHardwareGone.
 func (b *Hello) Delete(handle []byte) error {
 	hd, err := parseHandle(handle, b.prefix)
 	if err != nil {
@@ -317,6 +328,47 @@ func (b *Hello) Delete(handle []byte) error {
 	}
 	defer releasePrompt()
 	return deleteChecked(b.t, dom)
+}
+
+// DeleteRequestKey implements hw.RequestKeyDeleter: it deletes the key of
+// handle only if it is an enrollment-request key ("coffer-enroll-<hex of
+// hw.PendingEnrollKeyID>-…", checked on the handle and on the key's Name).
+// Every other handle, a vault key's included, gives hw.ErrNotRequestKey
+// before NCrypt is called. A missing key gives hw.ErrHardwareGone.
+func (b *Hello) DeleteRequestKey(handle []byte) error {
+	hd, err := b.parseRequest(handle)
+	if err != nil {
+		return fmt.Errorf("%w (%v)", hw.ErrNotRequestKey, err)
+	}
+	if !strings.HasPrefix(hd.dom, RequestKeyPrefix) { // parseRequest guarantees it; belt and braces
+		return fmt.Errorf("%w (key %q)", hw.ErrNotRequestKey, hd.dom)
+	}
+	if err := acquirePrompt(); err != nil {
+		return err
+	}
+	defer releasePrompt()
+	return deleteChecked(b.t, hd.dom)
+}
+
+// parse parses a vault-key or an enrollment-request-key handle.
+func (b *Hello) parse(h []byte) (devHandle, error) {
+	if len(h) > 2 && bytes.HasPrefix(h[2:], []byte(b.reqPrefix)) {
+		return b.parseRequest(h)
+	}
+	return parseHandle(h, b.prefix)
+}
+
+// parseRequest parses an enrollment-request-key handle: the request prefix
+// and the vault id hw.PendingEnrollKeyID, nothing else.
+func (b *Hello) parseRequest(h []byte) (devHandle, error) {
+	hd, err := parseHandle(h, b.reqPrefix)
+	if err != nil {
+		return devHandle{}, err
+	}
+	if !bytes.Equal(hd.vaultID, hw.PendingEnrollKeyID()) {
+		return devHandle{}, errors.New("winhw: bad device handle: an enrollment-request key name with another vault id")
+	}
+	return hd, nil
 }
 
 // deleteChecked opens <SID>//dom//dom and deletes it if its Name matches.

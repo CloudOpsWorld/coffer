@@ -124,6 +124,8 @@ function Invoke-RealHWTest {
             Say = 'TPM (TBS): sealed device secret, noDA object, correct auth only. No prompt. The test fails if LOCKOUT_COUNTER changes.' },
         @{ Pkg = './internal/hw/winhw'; Run = '^TestRealHelloEnrollSecretDelete$'; Hello = $true
             Say = 'WINDOWS HELLO: 3 prompts. APPROVE all three: (1) create the Windows Hello key for this vault, (2) and (3) unlock test vault (each a decryption). Only if (2) fails: a 4th, diagnostic prompt "PKCS#1 v1.5 probe", APPROVE it. The test key is deleted afterwards.' },
+        @{ Pkg = './internal/hw/winhw'; Run = '^TestRealHelloRequestKey$'; Hello = $true
+            Say = 'WINDOWS HELLO: 1 prompt. APPROVE "create the Windows Hello key for an enrollment request". The key is deleted afterwards without a prompt.' },
         @{ Pkg = './internal/hw/winhw'; Run = '^TestRealHelloPresence$'; Hello = $true
             Say = 'WINDOWS HELLO: 4 prompts. (1) APPROVE the key creation, (2) APPROVE "presence test 1", (3) CANCEL "presence test 2", (4) APPROVE "presence test 3".' }
     )

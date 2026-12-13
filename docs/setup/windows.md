@@ -94,6 +94,7 @@ label, not as proof
 | When | Prompts |
 |---|---|
 | `coffer init`, `restore`, `enroll-complete` | creating the vault's key ("coffer: create the Windows Hello key for this vault"), then using it once to seal the vault (usually two prompts) |
+| `coffer enroll-request` | creating a key for the request ("coffer: create the Windows Hello key for an enrollment request"), then using it once to seal the pending request; `enroll-complete` uses it once more and deletes it |
 | `coffer unlock` | one (the device key decrypts the vault's device secret; this is part of the unlock) |
 | the first confirmation ever | two: creating the per-user `coffer-presence-v2` key, then the confirmation |
 | using a secret (`get`, `run`, `copy`, git, SSH signature) | one, unless the item has a grace period that is still running |
@@ -157,7 +158,9 @@ $c = "$env:TEMP\coffer-rh\coffer.exe"
 
 The test vault's Windows Hello key stays in the key storage provider;
 coffer has no command to delete the key of a discarded vault. Its name is
-`coffer-vault-<32 hex vault id>-<16 hex>`. List the keys with
+`coffer-vault-<32 hex vault id>-<16 hex>` (a pending enrollment request's key
+is `coffer-enroll-…`; coffer deletes it when the request completes, expires
+or is cleared, and never deletes a `coffer-vault-…` key in its place). List the keys with
 `certutil -csp "Microsoft Passport Key Storage Provider" -key` and delete
 that one key with `certutil -csp "Microsoft Passport Key Storage Provider" -delkey <name>`
 (add `-user` if your keys are not listed). Do not delete `coffer-presence-v2`
