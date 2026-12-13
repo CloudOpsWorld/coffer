@@ -1201,8 +1201,8 @@ func TestCertainFailuresRefusedBeforePrompt(t *testing.T) {
 	if _, err := c.Put(PutArgs{ID: full.ID, Fields: map[string]string{"one-more": "v"}}, nil); err == nil {
 		t.Fatal("field 129 accepted")
 	}
-	// A type change whose kept value fails the new kind, or loses the file
-	// name a file field needs.
+	// A type change whose kept secret's kind the new kind may not fit
+	// (judged by kinds only, never by the value: TestKeptSecretJudgedByKindOnly).
 	for _, ty := range []string{"ssh-key", "file"} {
 		if _, err := c.Put(PutArgs{ID: tok.ID, Type: ty}, nil); err == nil {
 			t.Fatalf("type change to %s accepted", ty)
@@ -1241,5 +1241,70 @@ func TestBackupRightAfterV1Unlock(t *testing.T) {
 	}
 	if ev, ok := lastOfKind(e.events(t), audit.KindUnlock); !ok || !strings.Contains(ev.Method, "items migrated") {
 		t.Fatalf("unlock entry: %+v", ev)
+	}
+}
+
+// Scan finding (validation oracle): before the prompt, a secret kept value
+// is judged by its kind only, never decrypted or validated. Two secrets of
+// the same kind, one a valid card number and one not, get the same answer
+// for the same type change; a change the old kind may not fit is refused
+// unprompted for both, one it always fits reaches the prompt for both.
+func TestKeptSecretJudgedByKindOnly(t *testing.T) {
+	p := &countingPresence{}
+	e := newEnv(t, p, 0)
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, s := range []string{"4111111111111111", "not a card"} {
+		m, err := c.Put(PutArgs{Name: "tok-" + s[:3], Type: "token"}, []byte(s))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, m.ID)
+	}
+	var errs []string
+	for _, id := range ids {
+		n := p.count()
+		_, err := c.Put(PutArgs{ID: id, Type: "card"}, nil) // password -> card-number: not a superset
+		if err == nil || p.count() != n {
+			t.Fatalf("password->card-number: err %v, prompts %d", err, p.count()-n)
+		}
+		errs = append(errs, err.Error())
+	}
+	if errs[0] != errs[1] {
+		t.Fatalf("answers depend on the secret value:\n %s\n %s", errs[0], errs[1])
+	}
+	for _, id := range ids {
+		n := p.count()
+		if _, err := c.Put(PutArgs{ID: id, Type: "note"}, nil); err != nil || p.count() != n+1 { // password -> multiline
+			t.Fatalf("password->multiline: err %v, prompts %d", err, p.count()-n)
+		}
+	}
+}
+
+func TestKindAccepts(t *testing.T) {
+	for _, tc := range []struct {
+		to, from vault.FieldKind
+		want     bool
+	}{
+		{vault.KindText, vault.KindText, true},
+		{vault.KindMultiline, vault.KindPassword, true},
+		{vault.KindPassword, vault.KindMultiline, true},
+		{vault.KindPassword, vault.KindSSHPrivateKey, true},
+		{vault.KindText, vault.KindURL, true},
+		{vault.KindText, vault.KindPIN, true},
+		{vault.KindText, vault.KindMultiline, false},
+		{vault.KindText, vault.KindPassword, false},
+		{vault.KindCardNumber, vault.KindPassword, false},
+		{vault.KindSSHPrivateKey, vault.KindPassword, false},
+		{vault.KindMultiline, vault.KindFile, false},
+		{vault.KindFile, vault.KindPassword, false},
+		{vault.KindFile, vault.KindFile, true},
+	} {
+		if got := kindAccepts(tc.to, tc.from); got != tc.want {
+			t.Errorf("kindAccepts(%s, %s) = %v", tc.to, tc.from, got)
+		}
 	}
 }

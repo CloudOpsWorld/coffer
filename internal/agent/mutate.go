@@ -138,7 +138,7 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 				val, ok = q.Secret, true
 			}
 			if !ok {
-				if err := checkKept(v, cur, f); err != nil {
+				if err := checkKept(cur, f); err != nil {
 					return change{}, fmt.Errorf("field %q: %w", f.Name, err)
 				}
 				continue
@@ -234,11 +234,15 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 	return change{}, ErrBadRequest
 }
 
-// checkKept checks, as Put will, a field of the final item that keeps the
-// value of its source field in cur (From, else its own name): if the kind
-// or file name changes, the kept value must pass the new kind, and a file
-// field needs a file name. s.mu is held; the value is wiped.
-func checkKept(v *vault.Vault, cur vault.Item, f vault.Field) error {
+// checkKept judges, before the prompt, a field of the final item that
+// keeps the value of its source field in cur (From, else its own name)
+// under a new kind or file name. It never decrypts anything (scan ruling:
+// no validation oracle before presence): a plain kept value (shown by
+// `show` anyway) is checked against the new kind; a secret one only by
+// kinds, refused if the new kind does not accept every value of the old
+// one (kindAccepts), else left to Put after the prompt; a locked one is
+// refused.
+func checkKept(cur vault.Item, f vault.Field) error {
 	src := f.From
 	if src == "" {
 		src = f.Name
@@ -254,12 +258,43 @@ func checkKept(v *vault.Vault, cur vault.Item, f vault.Field) error {
 	if of.Kind == f.Kind && fileName == of.FileName {
 		return nil // kept as it is
 	}
-	val, err := v.RevealField(cur.ID, src)
-	if err != nil {
-		return err
+	switch of.Level {
+	case vault.LevelPlain:
+		return vault.ValidateValue(f.Kind, of.Value, fileName)
+	case vault.LevelSecret:
+		if !kindAccepts(f.Kind, of.Kind) {
+			return fmt.Errorf("a %s value cannot be kept as %s", of.Kind, f.Kind)
+		}
+		if f.Kind == vault.KindFile && fileName == "" {
+			return errors.New("a file field needs a file name")
+		}
+		return nil
 	}
-	defer secmem.Wipe(val)
-	return vault.ValidateValue(f.Kind, val, fileName)
+	return vault.ErrFieldLocked
+}
+
+// singleLineKinds are the kinds whose values ValidateValue keeps to one
+// line (no \r or \n) and within MaxFieldValue: KindText accepts them all.
+var singleLineKinds = []vault.FieldKind{vault.KindText, vault.KindURL, vault.KindTOTP,
+	vault.KindCardNumber, vault.KindExpiry, vault.KindPIN, vault.KindDate}
+
+// kindAccepts reports whether every value valid for kind from is valid for
+// kind to, judged from ValidateValue's rules (conservative: false when
+// unsure). Same kind: yes. KindPassword and KindMultiline accept any value
+// up to MaxFieldValue (every kind but file); KindText accepts the
+// single-line kinds; nothing else accepts another kind.
+func kindAccepts(to, from vault.FieldKind) bool {
+	switch {
+	case to == from:
+		return true
+	case from == vault.KindFile:
+		return false // up to MaxFileValue, and bytes of any kind
+	case to == vault.KindPassword || to == vault.KindMultiline:
+		return true
+	case to == vault.KindText:
+		return slices.Contains(singleLineKinds, from)
+	}
+	return false
 }
 
 // mainField returns the field a put's Secret and get address for items
