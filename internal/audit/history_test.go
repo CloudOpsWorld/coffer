@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -428,9 +429,76 @@ func TestHistoryUnanchoredSideLog(t *testing.T) {
 	appendAll(t, p, nil, Event{Kind: KindRestore, Key: MovedAsideText(name, sha)})
 	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA),
 		name+"|side log is not anchored by the current log; its tail cannot be verified", "audit.log|reveal/copy/web")
-	// Sealed by a keyed entry, the same anchor counts.
+	// Sealed by a later keyed entry, the unkeyed entry is still no anchor.
 	hs, hm = appendAll(t, p, key1, Event{Kind: KindSeal})
-	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA), name+"|reveal/reveal/web", "audit.log|reveal/copy/web")
+	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA),
+		name+"|side log is not anchored by the current log; its tail cannot be verified", "audit.log|reveal/copy/web")
+}
+
+// A forged unkeyed restore entry that starts the log creates no anchor.
+func TestHistoryForgedUnkeyedStartNoAnchor(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "audit.log")
+	appendAll(t, p, key1, created, use(itemA, "web", ActionReveal))
+	name, sha := movedAside(t, p, "before-restore", "20260101T000000.000000000Z")
+	appendAll(t, p, nil, Event{Kind: KindRestore, Item: "b.coffer", Key: MovedAsideText(name, sha)})
+	hs, hm := appendAll(t, p, key1, use(itemA, "web", ActionCopy))
+	restore := "log started fresh at a restore from backup; history between the backup and the restore is in the log of the machine the backup came from"
+	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA),
+		name+"|"+gapUnanchored, "audit.log|"+restore, "audit.log|reveal/copy/web")
+}
+
+// A keyed restore or enroll entry that does not start the log anchors
+// nothing.
+func TestHistoryMidLogAnchorIgnored(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "audit.log")
+	appendAll(t, p, key1, created, use(itemA, "web", ActionReveal))
+	name, sha := movedAside(t, p, "previous", "20260101T000000.000000000Z")
+	ev := created
+	ev.Key = MovedAsideText(name, sha)
+	hs, hm := appendAll(t, p, key1, created, use(itemA, "web", ActionCopy), ev,
+		Event{Kind: KindRestore, Key: MovedAsideText(name, sha)})
+	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA), name+"|"+gapUnanchored, "audit.log|reveal/copy/web")
+}
+
+// Entries after the last keyed entry are covered by no key: they come
+// after a gap marker, flagged Unverified, in the current log and in side
+// logs.
+func TestHistoryUnsealedTailFlagged(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "audit.log")
+	appendAll(t, p, key1, created, use(itemA, "web", ActionReveal))
+	appendAll(t, p, nil, use(itemA, "web", ActionCopy))
+	name, sha := movedAside(t, p, "previous", "20260101T000000.000000000Z")
+	ev := created
+	ev.Key = MovedAsideText(name, sha)
+	hs, hm := appendAll(t, p, key1, ev, use(itemA, "web", ActionExport))
+	appendAll(t, p, nil, use(itemA, "web", ActionTOTP), use(itemB, "o", ActionTOTP), use(itemA, "web", ActionReveal))
+	h := history(t, p, [][]byte{key1}, hs, hm, itemA)
+	wantShape(t, h,
+		name+"|reveal/reveal/web",
+		name+"|1 entry after seq 2 is not sealed by the log key and cannot be verified",
+		name+"|reveal/copy/web",
+		"audit.log|reveal/export/web",
+		"audit.log|2 entries after seq 2 are not sealed by the log key and cannot be verified",
+		"audit.log|reveal/totp/web",
+		"audit.log|reveal/reveal/web")
+	for i, r := range h.Records {
+		want := i == 2 || i == 5 || i == 6
+		if r.Unverified != want {
+			t.Fatalf("record %d unverified=%v: %+v", i, r.Unverified, r)
+		}
+	}
+	raw, err := json.Marshal(h)
+	if err != nil || bytes.Count(raw, []byte(`"unverified":true`)) != 3 {
+		t.Fatalf("encoding: %s %v", raw, err)
+	}
+	// Sealed by a keyed entry, they are verified.
+	hs, hm = appendAll(t, p, key1, Event{Kind: KindSeal})
+	h = history(t, p, [][]byte{key1}, hs, hm, itemA)
+	for _, r := range h.Records[3:] {
+		if r.Unverified || r.Event == nil {
+			t.Fatalf("after the seal: %v", shape(h))
+		}
+	}
 }
 
 func TestHistorySinceLimit(t *testing.T) {
@@ -501,23 +569,20 @@ func TestHistorySideLogOrder(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "audit.log")
 	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	mk := func(at time.Time, label string) string {
-		c := created
-		c.Time = at
-		r := use(itemA, "web", ActionReveal)
-		r.Time = at.Add(time.Second)
-		appendAll(t, p, key1, c, r)
-		name, sha := movedAside(t, p, label, at.Format("20060102T150405.000000000Z"))
-		return MovedAsideText(name, sha) + "\n" + name
-	}
-	// The newer one gets the name that sorts first.
-	newer := strings.Split(mk(t0.Add(time.Hour), "before-restore"), "\n")
-	older := strings.Split(mk(t0, "previous"), "\n")
-	hs, hm := appendAll(t, p, key1,
-		Event{Kind: KindRestore, Key: newer[0]}, Event{Kind: KindRestore, Key: older[0]})
-	h := history(t, p, [][]byte{key1}, hs, hm, itemA)
-	restore := "log started fresh at a restore from backup; history between the backup and the restore is in the log of the machine the backup came from"
-	wantShape(t, h, older[1]+"|reveal/reveal/web", newer[1]+"|reveal/reveal/web", "audit.log|"+restore)
+	at := func(e Event, d time.Duration) Event { e.Time = t0.Add(d); return e }
+	// The newer log gets the name that sorts first (previous-* <
+	// tampered-*): it is anchored by the restore that starts the rebased
+	// log, the older one is the quarantined file.
+	appendAll(t, p, key1, at(created, time.Hour), at(use(itemA, "web", ActionCopy), time.Hour+time.Second))
+	newer, sha := movedAside(t, p, "previous", "20260101T010000.000000000Z")
+	hs, hm := appendAll(t, p, key1, at(created, 0), at(use(itemA, "web", ActionReveal), time.Second))
+	np, _, _ := quarantineRebase(t, p, [][]byte{key1}, hs, hm)
+	hs, hm = appendAll(t, p, key1, Event{Kind: KindRestore, Key: MovedAsideText(newer, sha)})
+	older := filepath.Base(np)
+	q := entries(t, p)[0]
+	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA),
+		older+"|reveal/reveal/web", newer+"|reveal/copy/web",
+		"audit.log|log quarantined at "+rfc(q.Time)+"; earlier history is in "+older)
 }
 
 func TestSideLogs(t *testing.T) {
@@ -568,4 +633,41 @@ func TestMovedAsideTextRoundTrip(t *testing.T) {
 			t.Fatalf("parsed %q", bad)
 		}
 	}
+}
+
+// The file named by the rebase, replaced by a log no entry of which
+// verifies under this vault's keys, is reported, not skipped.
+func TestHistoryQuarantinedReplaced(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "audit.log")
+	hs, hm := appendAll(t, p, key1, created, use(itemA, "web", ActionReveal))
+	np, hs, hm := quarantineRebase(t, p, [][]byte{key1}, hs, hm)
+	if err := os.Remove(np); err != nil {
+		t.Fatal(err)
+	}
+	appendAll(t, np, keyX, created, use(itemA, "web", ActionReveal))
+	name := filepath.Base(np)
+	q := entries(t, p)[0]
+	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA),
+		name+"|"+name+": does not verify (no entry verifies under this vault's keys); its entries are not shown",
+		"audit.log|log quarantined at "+rfc(q.Time)+"; earlier history is in "+name)
+}
+
+// An anchor names one file: a byte-for-byte copy of an anchored side log
+// under another name is not anchored.
+func TestHistoryAnchorCopyNotShown(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "audit.log")
+	appendAll(t, p, key1, created, use(itemA, "web", ActionReveal))
+	name, sha := movedAside(t, p, "before-restore", "20260101T000000.000000000Z")
+	b, err := os.ReadFile(filepath.Join(filepath.Dir(p), name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp := "audit.log.previous-20260101T000000.000000000Z"
+	if err := os.WriteFile(filepath.Join(filepath.Dir(p), cp), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hs, hm := appendAll(t, p, key1, Event{Kind: KindRestore, Item: "b.coffer", Key: MovedAsideText(name, sha)})
+	restore := "log started fresh at a restore from backup; history between the backup and the restore is in the log of the machine the backup came from"
+	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA),
+		cp+"|"+gapUnanchored, name+"|reveal/reveal/web", "audit.log|"+restore)
 }

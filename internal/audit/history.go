@@ -2,6 +2,7 @@ package audit
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -19,13 +20,16 @@ import (
 // against the vault's head first; a failure is an ErrTampered error and no
 // history at all. Side logs in the same directory (quarantined and
 // moved-aside logs, see SideLogs) of this vault are shown only if the
-// current log anchors them: a verified entry of it, followed by a keyed
-// entry (an unkeyed tail can be appended by anyone), records the side
-// file's SHA-256. That covers the file's tail, which no head covers. The
-// quarantined file named by a log-rebased entry is in addition verified
-// against the old head that entry records. Where a log starts somewhere
-// other than the vault's creation, a gap marker says why history is
-// missing, so a gap is never silent.
+// current log anchors them: a keyed entry of it records the side file's
+// name and SHA-256 (the keyed log-rebased entry, or the keyed restore or
+// enroll entry that starts the log). The SHA-256 covers the file's tail,
+// which no head covers. The quarantined file named by log-rebased is in
+// addition verified against the old head that entry records. Entries after
+// a log's last keyed entry are covered by no key (anyone can append an
+// unkeyed entry): they are shown apart, behind a gap marker, and flagged
+// Unverified. Where a log starts somewhere other than the vault's
+// creation, a gap marker says why history is missing, so a gap is never
+// silent.
 
 // Record is one line of an item's history: an event, or a gap marker
 // saying why history is missing at that point.
@@ -34,6 +38,9 @@ type Record struct {
 	Gap    string    `json:"gap,omitempty"` // set: a gap marker (why history is missing here); Event nil
 	Time   time.Time `json:"time"`
 	Event  *Event    `json:"event,omitempty"`
+	// Unverified: the event follows the log's last keyed entry, so no log
+	// key covers it (shown after a gap marker saying so).
+	Unverified bool `json:"unverified,omitempty"`
 }
 
 // History is the verified history of one item.
@@ -118,11 +125,10 @@ func parseMovedAside(s string) (name, sha256Hex string, ok bool) {
 	return name, sha256Hex, true
 }
 
-// anchor is a side file recorded by a verified entry of the current log.
+// anchor is a side file recorded by a keyed entry of the current log.
 type anchor struct {
 	name, sha string
 	at        time.Time // time of the recording entry
-	seq       uint64    // seq of the recording entry
 	rebased   bool      // named by log-rebased: verified against the old head below
 	headSeq   uint64
 	headMAC   []byte
@@ -132,8 +138,24 @@ type anchor struct {
 // logView is what a verified pass over one log keeps.
 type logView struct {
 	first, second *Event
-	events        []Event  // the item's
-	anchors       []anchor // only those followed by a keyed entry
+	events        []Event // the item's, up to the last keyed entry
+	unsealed      []Event // the item's, after the last keyed entry
+	lastKeyed     uint64  // seq of the last keyed entry (0: none)
+	anchors       []anchor
+}
+
+// startsLog reports whether e is the entry that starts the log: entry 1,
+// or the one after the quarantine marker (and its log-rebased entry).
+func startsLog(e *Event, first, second *Event) bool {
+	switch {
+	case e.Seq == 1:
+		return true
+	case first == nil || first.Kind != KindLogQuarantined:
+		return false
+	case e.Seq == 2:
+		return e.Kind != KindLogRebased
+	}
+	return e.Seq == 3 && second != nil && second.Kind == KindLogRebased
 }
 
 // bookkeeping kinds carry a SHA-256 in ItemID, never an item id.
@@ -161,28 +183,33 @@ func scanLog(r io.Reader, vaultID []byte, keys [][]byte, headSeq uint64, headMAC
 		if e.ItemID == itemID && !bookkeeping(e.Kind) {
 			v.events = append(v.events, *e)
 		}
+		if !e.Keyed {
+			return // an anchor only from an entry the log key authenticates
+		}
 		switch e.Kind {
-		case KindLogQuarantined:
-			v.anchors = append(v.anchors, anchor{name: e.Item, sha: e.ItemID, at: e.Time, seq: e.Seq})
 		case KindLogRebased:
-			// Same name and SHA-256 as the log-quarantined entry (checked by
-			// the verifier): it replaces that anchor, adding the old head.
-			a := anchor{name: e.Item, sha: e.ItemID, at: e.Time, seq: e.Seq, rebased: true}
+			// Its name and SHA-256 equal the log-quarantined entry's (checked
+			// by the verifier); it adds the old head.
+			a := anchor{name: e.Item, sha: e.ItemID, at: e.Time, rebased: true}
 			hs, err1 := strconv.ParseUint(e.Decision, 10, 64)
 			hm, err2 := hex.DecodeString(e.Method)
 			a.headSeq, a.headMAC, a.headErr = hs, hm, err1 != nil || err2 != nil
-			v.anchors = slices.DeleteFunc(v.anchors, func(b anchor) bool { return b.sha == a.sha })
 			v.anchors = append(v.anchors, a)
 		case KindRestore, KindEnroll:
+			if !startsLog(e, v.first, v.second) {
+				break
+			}
 			if n, s, ok := parseMovedAside(e.Key); ok {
-				v.anchors = append(v.anchors, anchor{name: n, sha: s, at: e.Time, seq: e.Seq})
+				v.anchors = append(v.anchors, anchor{name: n, sha: s, at: e.Time})
 			}
 		}
 	}
 	if _, err := verifyEntries(r, vaultID, keys, headSeq, headMAC, o); err != nil {
 		return logView{}, err
 	}
-	v.anchors = slices.DeleteFunc(v.anchors, func(a anchor) bool { return a.seq > lastKeyed })
+	v.lastKeyed = lastKeyed
+	i, _ := slices.BinarySearchFunc(v.events, lastKeyed+1, func(e Event, seq uint64) int { return cmp.Compare(e.Seq, seq) })
+	v.events, v.unsealed = v.events[:i:i], v.events[i:]
 	return v, nil
 }
 
@@ -221,6 +248,17 @@ func (v *logView) records(source string) []Record {
 		e := &v.events[i]
 		out = append(out, Record{Source: source, Time: e.Time, Event: e})
 	}
+	if n := len(v.unsealed); n > 0 {
+		g := fmt.Sprintf("%d entries after seq %d are not sealed by the log key and cannot be verified", n, v.lastKeyed)
+		if n == 1 {
+			g = fmt.Sprintf("1 entry after seq %d is not sealed by the log key and cannot be verified", v.lastKeyed)
+		}
+		out = append(out, Record{Source: source, Gap: g, Time: v.unsealed[0].Time})
+		for i := range v.unsealed {
+			e := &v.unsealed[i]
+			out = append(out, Record{Source: source, Time: e.Time, Event: e, Unverified: true})
+		}
+	}
 	return out
 }
 
@@ -251,15 +289,21 @@ func readSide(p string, vaultID []byte, keys [][]byte, itemID string, anchors []
 	if err != nil {
 		return notVerifying(name, err), true
 	}
+	// An anchor names one file: a copy under another name is not anchored.
+	i := slices.IndexFunc(anchors, func(a anchor) bool { return a.name == name })
 	if ours, err := keyedBy(bytes.NewReader(b), keys); !ours {
-		if err != nil {
+		switch {
+		case err != nil:
 			return notVerifying(name, err), true
+		case i >= 0 && anchors[i].rebased:
+			// The quarantined file this log was rebased from is this
+			// vault's log: replaced or wholly altered, it is reported.
+			return notVerifying(name, errors.New("no entry verifies under this vault's keys")), true
 		}
 		return sideGroup{}, false
 	}
 	sum := sha256.Sum256(b)
-	i := slices.IndexFunc(anchors, func(a anchor) bool { return a.sha == hex.EncodeToString(sum[:]) })
-	if i < 0 {
+	if i < 0 || anchors[i].sha != hex.EncodeToString(sum[:]) {
 		return sideGroup{recs: []Record{{Source: name, Gap: gapUnanchored}}}, true
 	}
 	a := anchors[i]

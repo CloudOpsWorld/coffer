@@ -327,3 +327,45 @@ func TestFitHistory(t *testing.T) {
 		t.Fatalf("an answer that fits was changed: %v", err)
 	}
 }
+
+// An entry after the last keyed one (here appended unkeyed by another
+// writer) reaches the client after a gap marker and flagged Unverified.
+func TestHistoryUnsealedEntryLabelled(t *testing.T) {
+	e, c := unlockedEnv(t, &countingPresence{})
+	m := mustShow(t, c, "github")
+	if _, err := c.Get("github"); err != nil {
+		t.Fatal(err)
+	}
+	l, err := audit.Open(e.logPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = l.AppendLocked(audit.Event{Kind: audit.KindReveal, Item: "github", ItemID: m.ID, Action: audit.ActionCopy})
+	l.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := c.ItemHistory("github", time.Time{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := h.Records
+	if len(r) < 3 {
+		t.Fatalf("records: %+v", r)
+	}
+	gap, last, prev := r[len(r)-2], r[len(r)-1], r[len(r)-3]
+	if gap.Event != nil || !strings.HasPrefix(gap.Gap, "1 entry after seq ") ||
+		!strings.HasSuffix(gap.Gap, " is not sealed by the log key and cannot be verified") {
+		t.Fatalf("gap marker: %+v", gap)
+	}
+	if last.Event == nil || !last.Unverified || last.Event.Action != audit.ActionCopy {
+		t.Fatalf("unsealed event: %+v", last)
+	}
+	if prev.Event == nil || prev.Unverified || prev.Event.Action != audit.ActionReveal {
+		t.Fatalf("sealed event: %+v", prev)
+	}
+	raw, _ := json.Marshal(h)
+	if bytes.Count(raw, []byte(`"unverified":true`)) != 1 {
+		t.Fatalf("wire label: %s", raw)
+	}
+}
