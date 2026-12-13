@@ -742,13 +742,18 @@ func TestPlantedFreshLogNotAnchored(t *testing.T) {
 	}
 }
 
-// parkedNow returns what the wipe set holds parked: request/plaintext
-// buffers and, for function-registered secrets, whether they were wiped.
+// parkedNow returns what the wipe set holds parked: copies of request
+// secrets (boxes, read under their mutex) and plaintext buffers, and, for
+// function-registered secrets, whether they were wiped.
 func parkedNow(s *Server) (bufs [][]byte, fnWiped []bool) {
 	s.wipe.mu.Lock()
 	defer s.wipe.mu.Unlock()
 	for p := range s.wipe.parked {
-		bufs = append(bufs, p.bufs...)
+		if p.box != nil {
+			p.box.mu.Lock()
+			bufs = append(bufs, bytes.Clone(p.box.b))
+			p.box.mu.Unlock()
+		}
 		if len(p.fns) > 0 {
 			fnWiped = append(fnWiped, p.wiped)
 		}
@@ -761,6 +766,13 @@ func parkedNow(s *Server) (bufs [][]byte, fnWiped []bool) {
 func TestPutSecretWipedByLockDuringSave(t *testing.T) {
 	g := newGate()
 	e, c := wipeEnv(t)
+	var cmu sync.Mutex
+	var copies [][]byte // every private copy of the request's secret
+	e.srv.secretCopied = func(b []byte) {
+		cmu.Lock()
+		copies = append(copies, b)
+		cmu.Unlock()
+	}
 	vs := stuckSaves(t, g)
 	defer func() {
 		select {
@@ -776,6 +788,18 @@ func TestPutSecretWipedByLockDuringSave(t *testing.T) {
 	}()
 	g.wait(t)
 	<-vs
+	// No private copy outlives its step: by the time the save runs, every
+	// copy is zeroed (none is held across file I/O, out of a lock's reach).
+	cmu.Lock()
+	if len(copies) == 0 {
+		t.Error("no private copy of the secret was seen")
+	}
+	for _, b := range copies {
+		if !allZero(b) {
+			t.Errorf("a private copy of the request's secret is live during the save (%d bytes)", len(b))
+		}
+	}
+	cmu.Unlock()
 	if err := promptlyG(t, g, "lock", e.client(t).Lock); err != nil {
 		t.Fatal(err)
 	}
@@ -942,5 +966,205 @@ func TestStatusWhileSaveStuck(t *testing.T) {
 		}
 	case <-time.After(prompt):
 		t.Fatal("status waited for the stuck operation")
+	}
+}
+
+// S1: a lock (s.mu busy: out of band) just before device-pin enrolls the
+// PIN: the PIN object is not touched, the answer is "locked"; a PIN is
+// never enrolled from a wiped (zeroed) buffer.
+func TestDevicePINNotEnrolledAfterLock(t *testing.T) {
+	var mu sync.Mutex
+	var enrolled [][]byte
+	var c2 *Client
+	var arm atomic.Bool
+	e := newEnv(t, &switchPresence{}, 0, func(s *Server) {
+		s.EnrollPIN = func(pin []byte) error {
+			mu.Lock()
+			defer mu.Unlock()
+			enrolled = append(enrolled, bytes.Clone(pin))
+			return nil
+		}
+		s.beforePINEnroll = func() {
+			if arm.Load() {
+				if err := c2.Lock(); err != nil { // s.mu held: wiped out of band
+					t.Errorf("lock: %v", err)
+				}
+			}
+		}
+	})
+	c := e.client(t)
+	c2 = e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	arm.Store(true)
+	if err := c.DevicePIN(pass, []byte("123456")); !errors.Is(err, ErrLocked) {
+		t.Fatalf("device-pin across a lock: %v, want ErrLocked", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, p := range enrolled {
+		t.Errorf("PIN enrolled across the lock: %q", p)
+	}
+}
+
+// S2: a lock that wipes the request's secret after passwd's change was
+// saved (during its audit write) does not turn the committed change into
+// "locked": the answer is success with the audit error, and the new
+// passphrase is in effect.
+func TestPasswdCommittedNotReportedLocked(t *testing.T) {
+	e, c := wipeEnv(t)
+	c2 := e.client(t)
+	var arm atomic.Bool
+	e.srv.beforeAppend = func(ev audit.Event) error {
+		if arm.Load() && ev.Kind == audit.KindPasswd {
+			arm.Store(false)
+			if err := c2.Lock(); err != nil { // s.mu held: wiped out of band
+				t.Errorf("lock: %v", err)
+			}
+		}
+		return nil
+	}
+	next := []byte("another long passphrase 42")
+	arm.Store(true)
+	if err := c.Passwd(pass, next); err != nil {
+		t.Fatalf("committed passwd answered %v; want success (with an audit error)", err)
+	}
+	if _, err := c.Unlock(next); err != nil {
+		t.Fatalf("unlock with the new passphrase: %v", err)
+	}
+}
+
+// S2: the same for device-pin: the PIN was enrolled, then a lock wiped
+// the secret during the audit write: success, not "locked".
+func TestDevicePINCommittedNotReportedLocked(t *testing.T) {
+	var c2 *Client
+	var arm atomic.Bool
+	e := newEnv(t, &switchPresence{}, 0, func(s *Server) {
+		s.EnrollPIN = func([]byte) error { return nil }
+		s.beforeAppend = func(ev audit.Event) error {
+			if arm.Load() && ev.Kind == audit.KindDevicePIN {
+				arm.Store(false)
+				if err := c2.Lock(); err != nil {
+					t.Errorf("lock: %v", err)
+				}
+			}
+			return nil
+		}
+	})
+	c := e.client(t)
+	c2 = e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	arm.Store(true)
+	if err := c.DevicePIN(pass, []byte("123456")); err != nil {
+		t.Fatalf("committed device-pin answered %v; want success", err)
+	}
+}
+
+// S2 / ruling r4c: a lock during rotate-recovery's audit write (the key
+// still registered) goes through the r4c path: no key, the rotate-again
+// error, a "not delivered" entry.
+func TestRotateRecoveryLockDuringAuditWrite(t *testing.T) {
+	e := newEnv(t, &recPresence{}, 0)
+	c, c2 := e.client(t), e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	var arm atomic.Bool
+	e.srv.beforeAppend = func(ev audit.Event) error {
+		if arm.Load() && ev.Kind == audit.KindRotateRecovery {
+			arm.Store(false)
+			if err := c2.Lock(); err != nil {
+				t.Errorf("lock: %v", err)
+			}
+		}
+		return nil
+	}
+	arm.Store(true)
+	k, err := c.RotateRecovery(pass)
+	if err == nil || len(k) != 0 || !strings.Contains(err.Error(), "rotate-recovery` again") {
+		t.Fatalf("rotate-recovery = %d bytes, %v; want the rotate-again error", len(k), err)
+	}
+	found := false
+	for _, ev := range e.events(t) {
+		if ev.Kind == audit.KindRotateRecovery && strings.Contains(ev.Method, "not delivered (wiped by a lock") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("no audit entry says the key was not delivered")
+	}
+}
+
+// Ruling r4e: a request's secret is read only as a private copy taken
+// under the box's mutex; the wipe takes the same mutex, held only for that
+// copy, so a lock never waits for a step using the secret (a KDF, a device
+// call) and never zeroes a buffer being read. The step's copy is intact,
+// zeroed when the step ends; every later step fails closed (ErrLocked).
+func TestSecretBoxWipeDoesNotWaitForUse(t *testing.T) {
+	sec := []byte("lock=the item lock password")
+	q := &Request{Op: "put", box: &secretBox{b: sec}}
+	inStep, release := make(chan []byte), make(chan struct{})
+	stepDone := make(chan error, 1)
+	go func() {
+		stepDone <- q.withSecret(func() error {
+			inStep <- q.Secret
+			<-release
+			if string(q.Secret) != "lock=the item lock password" {
+				return errors.New("the step's copy changed under it")
+			}
+			return nil
+		})
+	}()
+	cp := <-inStep
+	wiped := make(chan struct{})
+	go func() { q.box.wipe(); close(wiped) }()
+	select {
+	case <-wiped:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("the wipe waited for a step using the secret")
+	}
+	if !allZero(sec) {
+		t.Error("the request's buffer was not zeroed by the wipe")
+	}
+	close(release)
+	if err := <-stepDone; err != nil {
+		t.Fatal(err)
+	}
+	if !allZero(cp) {
+		t.Error("the step's copy was not zeroed when the step ended")
+	}
+	ran := false
+	if err := q.withSecret(func() error { ran = true; return nil }); !errors.Is(err, ErrLocked) || ran {
+		t.Fatalf("a step after the wipe: ran=%v err=%v, want ErrLocked", ran, err)
+	}
+}
+
+// Minor 4 (r4 re-review): rotate-recovery's own close of the vault spares
+// the recovery key it still delivers, without dropping its registration:
+// the key stays in the wipe set throughout, so a real lock at any moment
+// (here: right after that close) still wipes it and the delivery sees it.
+func TestOwnCloseKeepsKeyRegistered(t *testing.T) {
+	var w wipeSet
+	keyWiped, otherWiped := false, false
+	kp := w.parkFuncs(func() { keyWiped = true })
+	op := w.parkFuncs(func() { otherWiped = true })
+	defer w.unpark(op)
+	w.allExcept(kp) // the operation's own close
+	if keyWiped || !otherWiped {
+		t.Fatalf("own close: key wiped=%v, other wiped=%v; want false, true", keyWiped, otherWiped)
+	}
+	if w.isWiped(kp) {
+		t.Fatal("the kept key is marked wiped")
+	}
+	w.all(nil) // a real lock right after
+	if !keyWiped {
+		t.Fatal("a lock after the own close did not wipe the kept key")
+	}
+	if w.unpark(kp) {
+		t.Fatal("unpark reports the key undelivered-safe although a lock wiped it")
 	}
 }

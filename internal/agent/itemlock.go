@@ -210,10 +210,25 @@ func (s *Server) revealLocked(v *vault.Vault, epoch uint64, r policy.Requester, 
 		return nil, err
 	}
 	s.mu.Unlock()
-	val, err := v.RevealLocked(it.ID, it.Version, name, q.lockPass)
+	// The derivation runs on a private copy of the lock password
+	// (withSecret): a lock meanwhile zeroes the request's secret, never
+	// this copy, so no torn password is derived or counted as wrong.
+	var val []byte
+	var err error
+	if q.req == nil {
+		return nil, ErrLockPasswordRequired // no request carries a password
+	}
+	serr := q.req.withSecret(func() error {
+		lock, _, perr := lockParts(q.req)
+		if perr != nil {
+			return perr
+		}
+		val, err = v.RevealLocked(it.ID, it.Version, name, lock)
+		return nil
+	})
 	s.afterDerive()
 	s.lockMu()
-	if s.v != v || s.epoch != epoch {
+	if s.v != v || s.epoch != epoch || serr != nil {
 		secmem.Wipe(val)
 		s.auditBestEffort(entry(audit.KindDenied, "locked"))
 		return nil, ErrLocked
@@ -465,22 +480,36 @@ func (s *Server) mutateLocked(r *policy.Requester, q *Request, ch change, v *vau
 	s.mu.Unlock()
 	var c *vault.Change
 	var err error
-	switch q.Op {
-	case "put":
-		c, err = v.PreparePut(ch.put, ch.values, ch.lockPass, ch.newLockPass, s.lockKDF())
-	case opLockSet:
-		c, err = v.PrepareLockSet(ch.id, ch.version, ch.lockFields, ch.newLockPass, s.lockKDF())
-	case opLockChange:
-		c, err = v.PrepareLockChange(ch.id, ch.version, ch.lockPass, ch.newLockPass, s.lockKDF())
-	case opLockRemove:
-		c, err = v.PrepareLockRemove(ch.id, ch.version, ch.lockPass)
-	default:
-		err = ErrBadRequest
-	}
+	// The derivation runs on a private copy of the passwords and values
+	// (withSecret): a lock meanwhile zeroes the request's secret, never
+	// this copy (no torn password is derived or counted); a lock before
+	// it stops here (ErrLocked), and the re-check below refuses.
+	serr := q.withSecret(func() error {
+		if err := ch.loadSecrets(q); err != nil {
+			return err
+		}
+		defer ch.dropSecrets()
+		switch q.Op {
+		case "put":
+			c, err = v.PreparePut(ch.put, ch.values, ch.lockPass, ch.newLockPass, s.lockKDF())
+		case opLockSet:
+			c, err = v.PrepareLockSet(ch.id, ch.version, ch.lockFields, ch.newLockPass, s.lockKDF())
+		case opLockChange:
+			c, err = v.PrepareLockChange(ch.id, ch.version, ch.lockPass, ch.newLockPass, s.lockKDF())
+		case opLockRemove:
+			c, err = v.PrepareLockRemove(ch.id, ch.version, ch.lockPass)
+		default:
+			err = ErrBadRequest
+		}
+		return nil
+	})
 	defer c.Discard()
 	s.afterDerive()
 	s.lockMu()
-	if s.v != v || s.epoch != epoch {
+	if serr != nil && !errors.Is(serr, ErrLocked) {
+		return fail(serr)
+	}
+	if s.v != v || s.epoch != epoch || serr != nil {
 		return refuse("locked", ErrLocked)
 	}
 	switch {

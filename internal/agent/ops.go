@@ -49,28 +49,27 @@ func argsBounded(q *Request) bool {
 // handle dispatches one request. Requester identity r comes from the OS.
 //
 // The request's secret (values of a put, item lock passwords, passphrases,
-// a PIN) is parked in the wipe set while the operation runs (I-3b): a lock
-// meanwhile zeroes it, even while the operation waits on audited I/O, and
-// the answer is then ErrLocked, whatever the operation returned. The
-// operation fails closed before that: a lock wipes every registered vault
-// before any parked buffer, so anything it would apply with a (partly)
-// zeroed secret finds the vault wiped (ErrClosed). Unlock is not parked:
-// it wipes the passphrase itself right after vault.Open (zeroing it
-// during the KDF would count as a wrong passphrase).
-func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) (resp Response) {
+// a PIN) is moved into a secretBox registered in the wipe set while the
+// operation runs (I-3b, ruling r4e): a lock zeroes it at once, under the
+// box's mutex, which is held only to copy it. The operation reads it only
+// through q.withSecret, which gives it a private copy for one CPU step (a
+// parse, a vault change, a key derivation, a device call) and zeroes that
+// copy right after, never across file I/O or a wait for s.mu; once the box
+// is wiped, withSecret answers ErrLocked and the operation stops before it
+// changes anything. A committed change is never reported as "locked".
+// Unlock is not boxed: it wipes the passphrase itself right after
+// vault.Open.
+func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Response {
 	if !argsBounded(q) || len(q.Secret) > maxRequestSecret {
 		return fail(ErrBadRequest)
 	}
 	if len(q.Secret) > 0 && q.Op != "unlock" {
-		p := s.wipe.park(q.Secret)
+		q.box = &secretBox{b: q.Secret, onCopy: s.secretCopied}
+		q.Secret = nil
+		p := s.wipe.parkBox(q.box)
 		defer func() {
-			// A failed operation keeps its own error (it changed nothing
-			// or failed closed); a success whose secret a lock zeroed
-			// meanwhile is not reported as one.
-			if !s.wipe.unpark(p) && resp.Err == "" && !resp.kept {
-				secmem.Wipe(resp.Secret)
-				resp = fail(ErrLocked)
-			}
+			s.wipe.unpark(p)
+			q.box.wipe()
 		}()
 	}
 	switch q.Op {

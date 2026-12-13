@@ -81,6 +81,10 @@ type Request struct {
 	Op     string            `json:"op"`
 	Args   map[string]string `json:"args,omitempty"`
 	Secret []byte            `json:"secret,omitempty"`
+	// box (agent side, not sent) holds Secret while the operation runs,
+	// where a lock can wipe it; Secret is then nil outside withSecret
+	// (wipe.go).
+	box *secretBox
 }
 
 // Response is the answer to one Request.
@@ -89,10 +93,6 @@ type Response struct {
 	Err    string          `json:"err,omitempty"`
 	Data   json.RawMessage `json:"data,omitempty"`
 	Secret []byte          `json:"secret,omitempty"`
-	// kept (not sent): the operation closed the vault itself (not a lock),
-	// so its answer stands although that close wiped the request's secret
-	// (handle).
-	kept bool
 }
 
 // Error codes carried in Response.Err; Client methods return these values.

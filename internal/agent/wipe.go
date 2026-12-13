@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"errors"
@@ -116,8 +117,71 @@ func (w *wipeSet) dropRing(r *keyRing) {
 // write: a lock meanwhile wipes it. Its fields are guarded by wipeSet.mu.
 type parked struct {
 	bufs  [][]byte
-	fns   []func() // wipe functions (CPU only) of secrets held elsewhere
+	fns   []func()   // wipe functions (CPU only) of secrets held elsewhere
+	box   *secretBox // a request's secret (handle)
 	wiped bool
+}
+
+// secretBox holds a request's secret while its operation runs. mu guards
+// b and wiped and is held only to copy b or to zero it (CPU, bounded by the
+// request size): a lock's wipe never waits for I/O, and no read of b ever
+// races with its zeroing (ruling r4e). Lock order: wipeSet.mu → box.mu;
+// box.mu takes nothing.
+type secretBox struct {
+	mu     sync.Mutex
+	b      []byte
+	wiped  bool
+	onCopy func([]byte) // tests: sees every private copy (Server.secretCopied)
+}
+
+// wipe zeroes the secret; every later copy fails.
+func (b *secretBox) wipe() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	secmem.Wipe(b.b)
+	b.wiped = true
+}
+
+// copyOut returns a private copy of the secret, or ErrLocked once wiped.
+func (b *secretBox) copyOut() ([]byte, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.wiped {
+		return nil, ErrLocked
+	}
+	return bytes.Clone(b.b), nil
+}
+
+// isWiped reports whether a lock (or the end of the request) wiped b.
+func (b *secretBox) isWiped() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.wiped
+}
+
+// withSecret runs fn with q.Secret set to a private copy of the request's
+// secret, zeroed and cleared when fn returns. fn is one step that needs it
+// (a parse, a vault change, a key derivation, a device call): it must not
+// do file I/O or wait for s.mu, and must not keep the copy or slices of
+// it. Once a lock wiped the secret, fn does not run: ErrLocked. Without a
+// box (unlock; no secret; nested calls) fn runs on q.Secret as it is.
+func (q *Request) withSecret(fn func() error) error {
+	if q.box == nil || q.Secret != nil {
+		return fn()
+	}
+	c, err := q.box.copyOut()
+	if err != nil {
+		return err
+	}
+	if q.box.onCopy != nil {
+		q.box.onCopy(c)
+	}
+	q.Secret = c
+	defer func() {
+		secmem.Wipe(c)
+		q.Secret = nil
+	}()
+	return fn()
 }
 
 // park hands bufs to w until unpark; the caller must not touch them
@@ -129,6 +193,18 @@ func (w *wipeSet) park(bufs ...[]byte) *parked {
 		w.parked = map[*parked]struct{}{}
 	}
 	p := &parked{bufs: bufs}
+	w.parked[p] = struct{}{}
+	return p
+}
+
+// parkBox registers a request's secret box (handle).
+func (w *wipeSet) parkBox(b *secretBox) *parked {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.parked == nil {
+		w.parked = map[*parked]struct{}{}
+	}
+	p := &parked{box: b}
 	w.parked[p] = struct{}{}
 	return p
 }
@@ -165,13 +241,21 @@ func (w *wipeSet) unpark(p *parked) bool {
 // (optional) is a lock entry to record later (recordWipesLocked).
 // Registrations stay until their owners drop them; wiping is idempotent.
 func (w *wipeSet) all(e *audit.Event) {
-	if w.wipeAll(e) {
+	if w.wipeAll(e, nil) {
 		auditDropped(*e, errTooManyWipes) // after w.mu: agent.log is file I/O
 	}
 }
 
-// wipeAll is all under w.mu; true: e was not queued (too many).
-func (w *wipeSet) wipeAll(e *audit.Event) (overflow bool) {
+// allExcept is all(nil) but keeps keep: an operation's own close of the
+// vault (not a lock) that must keep one secret it still delivers. keep
+// stays registered throughout, so a real lock meanwhile still wipes it.
+func (w *wipeSet) allExcept(keep *parked) {
+	w.wipeAll(nil, keep)
+}
+
+// wipeAll is all under w.mu, skipping keep; true: e was not queued (too
+// many).
+func (w *wipeSet) wipeAll(e *audit.Event, keep *parked) (overflow bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for v := range w.vaults {
@@ -181,6 +265,12 @@ func (w *wipeSet) wipeAll(e *audit.Event) (overflow bool) {
 		r.wipe()
 	}
 	for p := range w.parked {
+		if p == keep {
+			continue
+		}
+		if p.box != nil {
+			p.box.wipe()
+		}
 		for _, b := range p.bufs {
 			secmem.Wipe(b)
 		}
@@ -536,6 +626,42 @@ func (k *keyRing) zero() bool {
 			if x != 0 {
 				return false
 			}
+		}
+	}
+	return true
+}
+
+// loadSecrets sets ch's secret parts (a put's values, the lock passwords)
+// from q.Secret, inside withSecret: they alias its private copy, so they
+// are used in that step only (dropSecrets after).
+func (ch *change) loadSecrets(q *Request) error {
+	if q.Op == "put" {
+		pf, err := parsePut(q)
+		if err != nil {
+			return err
+		}
+		ch.values, ch.lockPass, ch.newLockPass = pf.values, pf.lockPass, pf.newLockPass
+		return nil
+	}
+	lock, newLock, err := lockParts(q)
+	if err != nil {
+		return err
+	}
+	ch.lockPass, ch.newLockPass = lock, newLock
+	return nil
+}
+
+// dropSecrets forgets ch's secret parts (their copy is zeroed by
+// withSecret).
+func (ch *change) dropSecrets() {
+	ch.values, ch.lockPass, ch.newLockPass = nil, nil, nil
+}
+
+// allZero reports whether b is all zero bytes (an empty b too).
+func allZero(b []byte) bool {
+	for _, x := range b {
+		if x != 0 {
+			return false
 		}
 	}
 	return true

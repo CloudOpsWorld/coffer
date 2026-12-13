@@ -197,6 +197,12 @@ type Server struct {
 	// beforeLockCommit (tests) runs before a lock writes its sealed
 	// entries, in the writing goroutine (no s.mu).
 	beforeLockCommit func()
+	// beforePINEnroll (tests) runs in device-pin with s.mu held, just
+	// before the last check ahead of EnrollPIN.
+	beforePINEnroll func()
+	// secretCopied (tests) sees every private copy of a request's secret
+	// (withSecret), to check none outlives its step.
+	secretCopied func([]byte)
 
 	stop        context.CancelFunc // ends Serve (shutdown op); set before the first Accept
 	sshEndpoint string             // address of the SSH agent listener; "" when SSH is off
@@ -665,10 +671,18 @@ func (s *Server) discardLocked(op string, r *policy.Requester) {
 // closeVault wipes every secret (the vault, an unlock's, log-read key
 // copies, parked plaintext) first, then closes the vault. s.mu held: no
 // Save of s.v can hold its v.mu meanwhile (they all run under s.mu).
-func (s *Server) closeVault() {
+func (s *Server) closeVault() { s.closeVaultKeeping(nil) }
+
+// closeVaultKeeping is closeVault sparing keep (an operation's own close
+// that still delivers that secret; wipeSet.allExcept).
+func (s *Server) closeVaultKeeping(keep *parked) {
 	v := s.v
 	s.closes.Add(1) // first: see wipeOutside
-	s.wipe.all(nil)
+	if keep != nil {
+		s.wipe.allExcept(keep)
+	} else {
+		s.wipe.all(nil)
+	}
 	s.installed.Store(nil)
 	s.v = nil
 	s.vaultID = nil

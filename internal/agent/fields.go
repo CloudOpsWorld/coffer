@@ -23,7 +23,8 @@ type fieldReq struct {
 	keyFP           string          // ssh-sign: the key fingerprint, recorded in Key
 	use             policy.Use      // Action/Reason/Detail ("": derived); Graceable only for ssh-sign
 	note            string          // appended to the audit Method (e.g. the session binding)
-	lockPass        []byte          // the item lock password (a locked field); aliases the request's Secret
+	hasLock         bool            // the request carries an item lock password (for a locked field)
+	req             *Request        // the request, whose secret holds that password (withSecret)
 	purpose         string          // "" | purposeGit
 	wantKind        vault.FieldKind // "": any; else the field must be of this kind (refused before the prompt) and field "" is the first one of it
 }
@@ -216,7 +217,7 @@ func (s *Server) useField(ctx context.Context, r policy.Requester, q fieldReq, c
 		s.refusedUnpromptedItem(r, "item-locked", q.kind, it.Name, it.ID, name, auditAction, err)
 		s.mu.Unlock()
 		return vault.Item{}, nil, err
-	case locked && q.lockPass == nil:
+	case locked && !q.hasLock:
 		// Certain to fail and decidable without secrets: refused before the
 		// prompt, on record (ruling c4).
 		s.refusedUnpromptedItem(r, decisionLockPasswordRequired, q.kind, it.Name, it.ID, name, auditAction, nil)
@@ -342,11 +343,18 @@ func (s *Server) opReleaseField(ctx context.Context, r policy.Requester, q *Requ
 		purpose != "" && (purpose != purposeGit || field != "" || q.Op != "reveal-field") {
 		return fail(ErrBadRequest)
 	}
-	lock, newLock, err := lockParts(q) // a lock password for a locked field
-	if err != nil || newLock != nil || purpose != "" && lock != nil {
-		return fail(ErrBadRequest)
+	var hasLock bool
+	if err := q.withSecret(func() error {
+		lock, newLock, err := lockParts(q) // a lock password for a locked field
+		if err != nil || newLock != nil || purpose != "" && lock != nil {
+			return ErrBadRequest
+		}
+		hasLock = lock != nil
+		return nil
+	}); err != nil {
+		return fail(err)
 	}
-	fq := fieldReq{nameOrID: a["name"], field: field, kind: audit.KindReveal, lockPass: lock, purpose: purpose}
+	fq := fieldReq{nameOrID: a["name"], field: field, kind: audit.KindReveal, hasLock: hasLock, req: q, purpose: purpose}
 	if q.Op == "copy-field" {
 		fq.action = audit.ActionCopy
 	}
@@ -380,9 +388,16 @@ func (s *Server) opTOTP(ctx context.Context, r policy.Requester, q *Request) Res
 	if a["name"] == "" || field != "" && vault.ValidFieldName(field) != nil {
 		return fail(ErrBadRequest)
 	}
-	lock, newLock, err := lockParts(q)
-	if err != nil || newLock != nil {
-		return fail(ErrBadRequest)
+	var hasLock bool
+	if err := q.withSecret(func() error {
+		lock, newLock, err := lockParts(q)
+		if err != nil || newLock != nil {
+			return ErrBadRequest
+		}
+		hasLock = lock != nil
+		return nil
+	}); err != nil {
+		return fail(err)
 	}
 	var code []byte
 	var info TOTPInfo
@@ -402,7 +417,7 @@ func (s *Server) opTOTP(ctx context.Context, r policy.Requester, q *Request) Res
 		return "", nil
 	}
 	fq := fieldReq{nameOrID: a["name"], field: field, kind: audit.KindReveal, action: audit.ActionTOTP,
-		use: policy.Use{Reason: "show TOTP code"}, lockPass: lock, wantKind: vault.KindTOTP}
+		use: policy.Use{Reason: "show TOTP code"}, hasLock: hasLock, req: q, wantKind: vault.KindTOTP}
 	_, seed, err := s.useField(ctx, r, fq, derive)
 	if err == nil && seed != nil { // plain: no check ran
 		_, err = derive(seed)
