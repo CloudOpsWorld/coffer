@@ -411,7 +411,7 @@ func Open(path string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, erro
 		}
 		be = rb
 	}
-	kek, err := deviceKEK(be, ds.Handle, pass, h.KDF, "unlock vault", nil)
+	kek, err := deviceKEK(be, ds.Handle, PlainPass(pass), h.KDF, "unlock vault", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1641,6 +1641,13 @@ func (v *Vault) ChangePassphrase(newPass []byte) error {
 // passphrase, a new object is enrolled under the new auth; the old one is
 // deleted only after the next successful Save (see ApplyPassphrase).
 func (v *Vault) PreparePassphrase(newPass []byte) (*PassphraseChange, error) {
+	return v.PreparePassphraseFrom(PlainPass(newPass))
+}
+
+// PreparePassphraseFrom is PreparePassphrase with the new passphrase from
+// src, taken for the key derivation only: after the vault's state was read
+// (never while waiting for v.mu) and never across a device call.
+func (v *Vault) PreparePassphraseFrom(src PassSource) (*PassphraseChange, error) {
 	v.lock()
 	if v.dead() {
 		v.unlock()
@@ -1657,23 +1664,17 @@ func (v *Vault) PreparePassphrase(newPass []byte) (*PassphraseChange, error) {
 
 	p := newKDFParams()
 	pc.kdf = kdfJSON{Memory: p.Memory, Time: p.Time, Threads: p.Threads, Salt: p.Salt}
-	passKey := passKeyFor(newPass, pc.kdf)
-	defer secmem.Wipe(passKey)
-	handle := pc.oldHandle
-	if _, ok := pc.be.(hw.AuthBackend); ok {
-		h, err := enrollDevice(pc.be, vaultID, passKey)
-		if err != nil {
-			return nil, err
-		}
-		pc.newHandle, handle = h, h
+	var err error
+	if isAuth(pc.be) {
+		// The object's authValue derives from the passphrase: a new object
+		// under the new one.
+		pc.newHandle, pc.kek, err = enrollKEK(pc.be, vaultID, src, pc.kdf, "change passphrase", v.alive)
+	} else {
+		pc.kek, err = deviceKEK(pc.be, pc.oldHandle, src, pc.kdf, "change passphrase", v.alive)
 	}
-	hwSecret, err := deviceSecret(pc.be, handle, passKey, "change passphrase")
 	if err != nil {
-		pc.Discard()
 		return nil, err
 	}
-	pc.kek = sym.KEK(hwSecret, passKey)
-	secmem.Wipe(hwSecret)
 	return pc, nil
 }
 

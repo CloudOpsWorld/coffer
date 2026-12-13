@@ -19,8 +19,8 @@ func TestVerifyPassphraseNoDeviceCallAfterWipe(t *testing.T) {
 	v, rk := e.create(t)
 	rk.Wipe()
 	before := len(fh.Calls())
-	afterVerifyKDF = func(v *Vault) { v.Wipe() }
-	t.Cleanup(func() { afterVerifyKDF = nil })
+	beforeVerifyDevice = func(v *Vault) { v.Wipe() }
+	t.Cleanup(func() { beforeVerifyDevice = nil })
 	err := v.VerifyPassphrase(pass)
 	if !errors.Is(err, ErrClosed) {
 		t.Errorf("VerifyPassphrase across a wipe: %v, want ErrClosed", err)

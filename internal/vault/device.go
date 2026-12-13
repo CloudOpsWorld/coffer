@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 
-	"coffer/internal/crypto/sym"
 	"coffer/internal/hw"
 	"coffer/internal/secmem"
 )
@@ -55,45 +54,61 @@ func (dc *DeviceChange) WipeKEK() {
 // backend than the slot's. The vault must have been opened with its device
 // slot (Open), so that its current backend is known.
 func (v *Vault) PrepareDevice(pass []byte, be hw.Backend) (*DeviceChange, error) {
-	cur, vaultID, err := v.verifyPassphrase(pass, be)
+	return v.PrepareDeviceFrom(PlainPass(pass), be)
+}
+
+// PrepareDeviceFrom is PrepareDevice with the passphrase from src, taken
+// once per key derivation (the check, then the new slot's), each after
+// the vault's state was read and never across a device call or prompt.
+func (v *Vault) PrepareDeviceFrom(src PassSource, be hw.Backend) (*DeviceChange, error) {
+	cur, vaultID, err := v.verifyPassphrase(src, be)
 	if err != nil {
 		return nil, err
 	}
-
 	p := newKDFParams()
 	dc := &DeviceChange{be: be, oldBackend: cur.Backend, oldHandle: cur.Handle,
 		kdf: kdfJSON{Memory: p.Memory, Time: p.Time, Threads: p.Threads, Salt: p.Salt}}
-	passKey := passKeyFor(pass, dc.kdf)
-	defer secmem.Wipe(passKey)
-	if dc.handle, err = enrollDevice(be, vaultID, passKey); err != nil {
+	if dc.handle, dc.kek, err = enrollKEK(be, vaultID, src, dc.kdf, "enroll device", v.alive); err != nil {
 		return nil, err
 	}
-	hwSecret, err := deviceSecret(be, dc.handle, passKey, "enroll device")
-	if err != nil {
-		dc.Discard()
-		return nil, err
-	}
-	dc.kek = sym.KEK(hwSecret, passKey)
-	secmem.Wipe(hwSecret)
 	return dc, nil
 }
 
-// afterVerifyKDF (tests) runs in verifyPassphrase after the KDF, before
-// the device is asked.
-var afterVerifyKDF func(*Vault)
+// beforeVerifyDevice (tests) runs in verifyPassphrase right before each
+// liveness check (before the device call and before the derivation).
+var beforeVerifyDevice func(*Vault)
+
+// alive fails with ErrClosed once the vault was wiped (a lock): checked
+// before every device call and key derivation made without v.mu, so a
+// lock meanwhile stops them (no device or TPM attempt for a vault that is
+// gone, no derivation on a request's secret after it). wiped, not dead():
+// closed is v.mu's, and Close runs Wipe first.
+func (v *Vault) alive() error {
+	if v.Wiped() {
+		return ErrClosed
+	}
+	return nil
+}
 
 // VerifyPassphrase checks pass against the current device slot
 // (ErrWrongPassphrase if it does not unwrap the vault key; the slot's
 // backend may prompt). Done without holding the vault's lock.
 func (v *Vault) VerifyPassphrase(pass []byte) error {
-	_, _, err := v.verifyPassphrase(pass, nil)
+	return v.VerifyPassphraseFrom(PlainPass(pass))
+}
+
+// VerifyPassphraseFrom is VerifyPassphrase with the passphrase from src,
+// taken for the key derivation only: after the vault's state was read
+// (never while waiting for v.mu) and never across a device call.
+func (v *Vault) VerifyPassphraseFrom(src PassSource) error {
+	_, _, err := v.verifyPassphrase(src, nil)
 	return err
 }
 
-// verifyPassphrase checks pass against the current device slot and returns
-// a copy of the slot and the vault id. With be set, the slot must use
-// another backend than be.
-func (v *Vault) verifyPassphrase(pass []byte, be hw.Backend) (slot, []byte, error) {
+// verifyPassphrase checks the passphrase from src against the current
+// device slot and returns a copy of the slot and the vault id. With be
+// set, the slot must use another backend than be.
+func (v *Vault) verifyPassphrase(src PassSource, be hw.Backend) (slot, []byte, error) {
 	v.lock()
 	if v.dead() {
 		v.unlock()
@@ -117,19 +132,11 @@ func (v *Vault) verifyPassphrase(pass []byte, be hw.Backend) (slot, []byte, erro
 	// The current passphrase must unwrap the vault key through the current
 	// slot: a device upgrade wraps the vault key under this passphrase, so
 	// it must not double as an unchecked passphrase change.
-	kek, err := deviceKEK(oldBe, cur.Handle, pass, oldKDF, "verify passphrase", func() error {
-		// A lock (Wipe, Close) during the KDF stops the check here: the
-		// device is never asked for a vault that is gone (no TPM auth
-		// attempt, so no dictionary-attack count, from a lock).
-		if afterVerifyKDF != nil {
-			afterVerifyKDF(v)
+	kek, err := deviceKEK(oldBe, cur.Handle, src, oldKDF, "verify passphrase", func() error {
+		if beforeVerifyDevice != nil {
+			beforeVerifyDevice(v)
 		}
-		// wiped, not dead(): closed is v.mu's (held by no one here) and
-		// Close runs Wipe first.
-		if v.Wiped() {
-			return ErrClosed
-		}
-		return nil
+		return v.alive()
 	})
 	if err != nil {
 		return slot{}, nil, err

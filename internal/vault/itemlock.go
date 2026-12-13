@@ -335,6 +335,7 @@ type Change struct {
 	base    uint64 // the version of the item it was prepared from
 	pending []pendingValue
 	used    bool
+	wiped   bool // v.sec: a lock zeroed it (WipeChange)
 }
 
 // pendingValue is the value of a plain or secret field of the record that
@@ -376,7 +377,7 @@ func (v *Vault) ApplyChange(c *Change) error {
 	if c.used {
 		return errors.New("vault: the change was already applied or discarded")
 	}
-	if v.dead() {
+	if v.dead() || c.wiped {
 		return ErrClosed
 	}
 	idx := -1
@@ -498,13 +499,51 @@ func (p *putPlan) lockedKnown() (es []lockEntry, ok bool) {
 // lock or no field is locked. Everything that needs no secret is checked
 // before any key is derived, including the blob size when it is known.
 func (v *Vault) PreparePut(it Item, values map[string][]byte, lockPass, newLockPass []byte, kdf LockKDF) (*Change, error) {
+	return v.PreparePutFrom(it, PlainLock(values, lockPass, newLockPass), kdf)
+}
+
+// PreparePutFrom is PreparePut with the values and lock passwords from
+// src. They are taken twice, each time for one CPU step and never while
+// waiting for v.mu: under v.mu once it is held (the checks; the values
+// are copied into the plan), then, if the item lock needs a password,
+// without it for the key derivation.
+func (v *Vault) PreparePutFrom(it Item, src LockSource, kdf LockKDF) (*Change, error) {
+	var p *putPlan
 	v.lock()
-	p, err := v.planPutLocked(it, values, lockPass, newLockPass, kdf)
+	err := src(func(values map[string][]byte, lockPass, newLockPass []byte) error {
+		var err error
+		p, err = v.planPutLocked(it, values, lockPass, newLockPass, kdf)
+		return err
+	})
 	v.unlock()
 	if err != nil {
+		if p != nil {
+			p.wipe()
+		}
 		return nil, err
 	}
-	return p.finish(lockPass, newLockPass, kdf)
+	return p.finishFrom(src, kdf, v.alive)
+}
+
+// finishFrom runs finish with the lock passwords from src (one step, after
+// alive), or without them when the item lock needs no derivation.
+func (p *putPlan) finishFrom(src LockSource, kdf LockKDF, alive func() error) (c *Change, err error) {
+	if p.old == nil && !p.newLock {
+		return p.finish(nil, nil, kdf)
+	}
+	err = src(func(_ map[string][]byte, lockPass, newLockPass []byte) error {
+		if err := call(alive); err != nil {
+			return err
+		}
+		var err error
+		c, err = p.finish(lockPass, newLockPass, kdf) // wipes p on error
+		return err
+	})
+	if err != nil {
+		p.wipe() // idempotent
+		return nil, err
+	}
+	return c, nil
 }
 
 // CheckPut runs the checks of PreparePut that need no secret (none is
@@ -909,6 +948,12 @@ func (v *Vault) itemAtLocked(id string, version uint64) (*itemJSON, error) {
 // version under a new lock (newPass, kdf; lock version 1, a new salt). The
 // fields must exist and the item must have no lock yet (else: change it).
 func (v *Vault) PrepareLockSet(id string, version uint64, fields []string, newPass []byte, kdf LockKDF) (*Change, error) {
+	return v.PrepareLockSetFrom(id, version, fields, PlainLock(nil, nil, newPass), kdf)
+}
+
+// PrepareLockSetFrom is PrepareLockSet with the new password from src
+// (its newLockPass), taken as in PreparePutFrom.
+func (v *Vault) PrepareLockSetFrom(id string, version uint64, fields []string, src LockSource, kdf LockKDF) (*Change, error) {
 	v.lock()
 	p, err := func() (*putPlan, error) {
 		old, err := v.itemAtLocked(id, version)
@@ -932,18 +977,30 @@ func (v *Vault) PrepareLockSet(id string, version uint64, fields []string, newPa
 			}
 			it.Fields[j].Level = LevelLocked
 		}
-		return v.planPutLocked(it, nil, nil, newPass, kdf)
+		var p *putPlan
+		err = src(func(_ map[string][]byte, _, newPass []byte) error {
+			var err error
+			p, err = v.planPutLocked(it, nil, nil, newPass, kdf)
+			return err
+		})
+		return p, err
 	}()
 	v.unlock()
 	if err != nil {
 		return nil, err
 	}
-	return p.finish(nil, newPass, kdf)
+	return p.finishFrom(src, kdf, v.alive)
 }
 
 // PrepareLockRemove prepares removing the lock of the item with id at
 // version (pass is its lock password): every locked field becomes secret.
 func (v *Vault) PrepareLockRemove(id string, version uint64, pass []byte) (*Change, error) {
+	return v.PrepareLockRemoveFrom(id, version, PlainLock(nil, pass, nil))
+}
+
+// PrepareLockRemoveFrom is PrepareLockRemove with the lock password from
+// src (its lockPass), taken as in PreparePutFrom.
+func (v *Vault) PrepareLockRemoveFrom(id string, version uint64, src LockSource) (*Change, error) {
 	v.lock()
 	p, err := func() (*putPlan, error) {
 		old, err := v.itemAtLocked(id, version)
@@ -959,24 +1016,40 @@ func (v *Vault) PrepareLockRemove(id string, version uint64, pass []byte) (*Chan
 				it.Fields[j].Level = LevelSecret
 			}
 		}
-		return v.planPutLocked(it, nil, pass, nil, DefaultLockKDF())
+		var p *putPlan
+		err = src(func(_ map[string][]byte, pass, _ []byte) error {
+			var err error
+			p, err = v.planPutLocked(it, nil, pass, nil, DefaultLockKDF())
+			return err
+		})
+		return p, err
 	}()
 	v.unlock()
 	if err != nil {
 		return nil, err
 	}
-	return p.finish(pass, nil, DefaultLockKDF())
+	return p.finishFrom(src, DefaultLockKDF(), v.alive)
 }
 
 // PrepareLockChange prepares changing the lock password of the item with
 // id at version from oldPass to newPass (CheckLockPassword): the locked
 // fields are sealed again under a new salt, the parameters kdf and lock
 // version+1.
-func (v *Vault) PrepareLockChange(id string, version uint64, oldPass, newPass []byte, kdf LockKDF) (_ *Change, err error) {
-	if err := checkGivenLockPassword(oldPass); err != nil {
-		return nil, err
-	}
-	if err := CheckLockPassword(newPass, oldPass); err != nil {
+func (v *Vault) PrepareLockChange(id string, version uint64, oldPass, newPass []byte, kdf LockKDF) (*Change, error) {
+	return v.PrepareLockChangeFrom(id, version, PlainLock(nil, oldPass, newPass), kdf)
+}
+
+// PrepareLockChangeFrom is PrepareLockChange with the passwords from src
+// (lockPass, newLockPass), taken twice for one CPU step each: the checks
+// before v.mu is waited for (the copy is gone by then), the derivations
+// after the item was read.
+func (v *Vault) PrepareLockChangeFrom(id string, version uint64, src LockSource, kdf LockKDF) (_ *Change, err error) {
+	if err := src(func(_ map[string][]byte, oldPass, newPass []byte) error {
+		if err := checkGivenLockPassword(oldPass); err != nil {
+			return err
+		}
+		return CheckLockPassword(newPass, oldPass)
+	}); err != nil {
 		return nil, err
 	}
 	if !kdf.valid() {
@@ -1013,26 +1086,34 @@ func (v *Vault) PrepareLockChange(id string, version uint64, oldPass, newPass []
 	if err != nil {
 		return nil, err
 	}
-	if lockDeriveHook != nil {
-		lockDeriveHook()
-	}
-	key := deriveLockKey(oldPass, old.Salt, old.KDF)
-	plain, _, err := openLock(key, vaultID, c.rec.ID, &old, c.rec.Fields)
-	secmem.Wipe(key)
-	if err != nil {
-		return nil, err
-	}
-	defer secmem.Wipe(plain)
-	if err := checkLockBlobSize(len(plain)); err != nil {
-		return nil, err
-	}
 	l := &lockJSON{KDF: kdf, Version: old.Version + 1}
 	if l.Salt, err = newLockSalt(); err != nil {
 		return nil, err
 	}
-	key = deriveLockKey(newPass, l.Salt, kdf)
-	defer secmem.Wipe(key)
-	if l.Blob, err = sym.Seal(key, plain, lockAAD(vaultID, c.rec.ID, l.Version)); err != nil {
+	err = src(func(_ map[string][]byte, oldPass, newPass []byte) error {
+		if err := v.alive(); err != nil {
+			return err
+		}
+		if lockDeriveHook != nil {
+			lockDeriveHook()
+		}
+		key := deriveLockKey(oldPass, old.Salt, old.KDF)
+		plain, _, err := openLock(key, vaultID, c.rec.ID, &old, c.rec.Fields)
+		secmem.Wipe(key)
+		if err != nil {
+			return err
+		}
+		defer secmem.Wipe(plain)
+		if err := checkLockBlobSize(len(plain)); err != nil {
+			return err
+		}
+		key = deriveLockKey(newPass, l.Salt, kdf)
+		defer secmem.Wipe(key)
+		l.Blob, err = sym.Seal(key, plain, lockAAD(vaultID, c.rec.ID, l.Version))
+		return err
+	})
+	if err != nil {
+		c.Discard()
 		return nil, err
 	}
 	c.rec.Lock = l
@@ -1043,6 +1124,12 @@ func (v *Vault) PrepareLockChange(id string, version uint64, oldPass, newPass []
 // id at version, opened with its lock password pass, as a fresh slice the
 // caller must wipe. The key is derived without v.mu and never kept.
 func (v *Vault) RevealLocked(id string, version uint64, field string, pass []byte) ([]byte, error) {
+	return v.RevealLockedFrom(id, version, field, PlainPass(pass))
+}
+
+// RevealLockedFrom is RevealLocked with the lock password from src, taken
+// for the derivation only, after the item was read.
+func (v *Vault) RevealLockedFrom(id string, version uint64, field string, src PassSource) (val []byte, err error) {
 	v.lock()
 	itemID, l, fields, vaultID, err := func() (string, lockJSON, []fieldJSON, []byte, error) {
 		it, err := v.itemAtLocked(id, version)
@@ -1064,15 +1151,24 @@ func (v *Vault) RevealLocked(id string, version uint64, field string, pass []byt
 	if err != nil {
 		return nil, err
 	}
-	if err := checkGivenLockPassword(pass); err != nil {
-		return nil, err
-	}
-	if lockDeriveHook != nil {
-		lockDeriveHook()
-	}
-	key := deriveLockKey(pass, l.Salt, l.KDF)
-	plain, es, err := openLock(key, vaultID, itemID, &l, fields)
-	secmem.Wipe(key)
+	var plain []byte
+	var es []lockEntry
+	err = src(func(pass []byte) error {
+		if err := checkGivenLockPassword(pass); err != nil {
+			return err
+		}
+		if err := v.alive(); err != nil {
+			return err
+		}
+		if lockDeriveHook != nil {
+			lockDeriveHook()
+		}
+		key := deriveLockKey(pass, l.Salt, l.KDF)
+		var err error
+		plain, es, err = openLock(key, vaultID, itemID, &l, fields)
+		secmem.Wipe(key)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}

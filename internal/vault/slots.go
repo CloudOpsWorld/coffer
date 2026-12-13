@@ -119,22 +119,105 @@ func deviceSecret(be hw.Backend, handle, passKey []byte, reason string) ([]byte,
 // deviceKEK computes KEK = sym.KEK(hwSecret, Argon2id(pass, kdf)) for the
 // device slot handle on be. kdf must already be validated.
 //
-// before (optional) runs between the KDF and the device call; its error
-// stops the derivation before the device is asked.
-func deviceKEK(be hw.Backend, handle, pass []byte, kdf kdfJSON, reason string, before func() error) ([]byte, error) {
-	passKey := passKeyFor(pass, kdf)
-	defer secmem.Wipe(passKey)
-	if before != nil {
-		if err := before(); err != nil {
+// The passphrase (src) is taken for the key derivation only, never across
+// a device call (ruling r4f): a plain backend, which may prompt (Windows
+// Hello, the Secure Enclave), is asked first and the passphrase taken
+// after; an hw.AuthBackend (a TPM: no prompt), whose auth derives from
+// it, after the derivation, with only the derived key held across that
+// call. alive (optional) runs right before the device call and before the
+// derivation; its error stops both.
+func deviceKEK(be hw.Backend, handle []byte, src PassSource, kdf kdfJSON, reason string, alive func() error) ([]byte, error) {
+	var passKey, hwSecret []byte
+	defer func() { secmem.Wipe(passKey); secmem.Wipe(hwSecret) }()
+	var err error
+	if isAuth(be) {
+		if passKey, err = derivePassKey(src, kdf, alive); err != nil {
+			return nil, err
+		}
+		if err := call(alive); err != nil {
+			return nil, err
+		}
+		if hwSecret, err = deviceSecret(be, handle, passKey, reason); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := call(alive); err != nil {
+			return nil, err
+		}
+		if hwSecret, err = deviceSecret(be, handle, nil, reason); err != nil {
+			return nil, err
+		}
+		if passKey, err = derivePassKey(src, kdf, alive); err != nil {
 			return nil, err
 		}
 	}
-	hwSecret, err := deviceSecret(be, handle, passKey, reason)
-	if err != nil {
-		return nil, err
-	}
-	defer secmem.Wipe(hwSecret)
 	return sym.KEK(hwSecret, passKey), nil
+}
+
+// enrollKEK creates a device key on be and derives its KEK under kdf; the
+// passphrase is taken as in deviceKEK (never across a device call). On
+// error any handle it enrolled is deleted.
+func enrollKEK(be hw.Backend, vaultID []byte, src PassSource, kdf kdfJSON, reason string, alive func() error) (handle, kek []byte, err error) {
+	var passKey, hwSecret []byte
+	defer func() { secmem.Wipe(passKey); secmem.Wipe(hwSecret) }()
+	defer func() {
+		if err != nil && handle != nil {
+			_ = be.Delete(handle)
+			handle = nil
+		}
+	}()
+	if isAuth(be) {
+		if passKey, err = derivePassKey(src, kdf, alive); err != nil {
+			return nil, nil, err
+		}
+	}
+	if err = call(alive); err != nil {
+		return nil, nil, err
+	}
+	if handle, err = enrollDevice(be, vaultID, passKey); err != nil {
+		return nil, nil, err
+	}
+	if err = call(alive); err != nil {
+		return handle, nil, err
+	}
+	if hwSecret, err = deviceSecret(be, handle, passKey, reason); err != nil {
+		return handle, nil, err
+	}
+	if !isAuth(be) {
+		if passKey, err = derivePassKey(src, kdf, alive); err != nil {
+			return handle, nil, err
+		}
+	}
+	return handle, sym.KEK(hwSecret, passKey), nil
+}
+
+// derivePassKey runs the passphrase KDF in one step of src (the copy lives
+// for the derivation only), after alive.
+func derivePassKey(src PassSource, kdf kdfJSON, alive func() error) (passKey []byte, err error) {
+	serr := src(func(pass []byte) error {
+		if err := call(alive); err != nil {
+			return err
+		}
+		passKey = passKeyFor(pass, kdf)
+		return nil
+	})
+	if serr != nil {
+		secmem.Wipe(passKey)
+		return nil, serr
+	}
+	return passKey, nil
+}
+
+func isAuth(be hw.Backend) bool {
+	_, ok := be.(hw.AuthBackend)
+	return ok
+}
+
+func call(f func() error) error {
+	if f == nil {
+		return nil
+	}
+	return f()
 }
 
 // newDeviceSlot enrolls be, derives a KEK with fresh KDF parameters, and
@@ -159,19 +242,10 @@ func newDeviceSlot(vaultID, vdk, pass []byte, be hw.Backend, reason string) (slo
 func enrollSlot(vaultID, pass []byte, be hw.Backend, reason string) (slot, kdfJSON, []byte, error) {
 	p := newKDFParams()
 	kdf := kdfJSON{Memory: p.Memory, Time: p.Time, Threads: p.Threads, Salt: p.Salt}
-	passKey := passKeyFor(pass, kdf)
-	defer secmem.Wipe(passKey)
-	handle, err := enrollDevice(be, vaultID, passKey)
+	handle, kek, err := enrollKEK(be, vaultID, PlainPass(pass), kdf, reason, nil)
 	if err != nil {
 		return slot{}, kdfJSON{}, nil, err
 	}
-	hwSecret, err := deviceSecret(be, handle, passKey, reason)
-	if err != nil {
-		be.Delete(handle)
-		return slot{}, kdfJSON{}, nil, err
-	}
-	kek := sym.KEK(hwSecret, passKey)
-	secmem.Wipe(hwSecret)
 	s := slot{Type: slotDevice, Backend: be.Name(), Strength: strengthString(be.Strength()), Handle: handle}
 	return s, kdf, kek, nil
 }
