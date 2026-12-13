@@ -96,9 +96,10 @@ esac
 # 1. Formatting and the cgo-free build (must fall back to soft).
 step "gofmt -l (clean)" gofmt.log sh -c 'out=$(gofmt -l internal/hw/machw cmd internal); echo "$out"; [ -z "$out" ]'
 step "CGO_ENABLED=0 go build ./..." build-nocgo.log env CGO_ENABLED=0 go build ./...
-# Without cgo only the pure-Go point.go remains (no backend registered).
+# Without cgo only the pure-Go handle.go and point.go remain (no backend
+# registered).
 # A go list error fails the step even when the file lists still print.
-step "CGO_ENABLED=0: machw cgo excluded" nocgo-list.log sh -c 'out=$(CGO_ENABLED=0 go list -f "{{.GoFiles}}{{.CgoFiles}}" ./internal/hw/machw) || { echo "$out"; exit 1; }; echo "$out"; [ "$out" = "[point.go][]" ]'
+step "CGO_ENABLED=0: machw cgo excluded" nocgo-list.log sh -c 'out=$(CGO_ENABLED=0 go list -f "{{.GoFiles}}{{.CgoFiles}}" ./internal/hw/machw) || { echo "$out"; exit 1; }; echo "$out"; [ "$out" = "[handle.go point.go][]" ]'
 
 # 2. cgo build and vet.
 step "CGO_ENABLED=1 go vet ./..." vet.log env CGO_ENABLED=1 go vet ./...

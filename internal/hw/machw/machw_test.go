@@ -11,8 +11,6 @@ package machw
 
 import (
 	"bytes"
-	"crypto/ecdh"
-	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"strings"
@@ -29,71 +27,6 @@ func TestMode(t *testing.T) {
 		t.Fatalf("Mode() = %q", m)
 	}
 	t.Logf("MACHW_MODE=%s", m)
-}
-
-func testPoint(t *testing.T) []byte {
-	t.Helper()
-	k, err := ecdh.P256().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return k.PublicKey().Bytes()
-}
-
-func testHandle(t *testing.T, prefix string, kind byte) *seHandle {
-	t.Helper()
-	id := bytes.Repeat([]byte{0xab}, vaultIDLen)
-	return &seHandle{
-		label:   prefix + strings.Repeat("ab", vaultIDLen) + "-" + strings.Repeat("01", enrollIDLen),
-		vaultID: id,
-		kind:    kind,
-		peer:    testPoint(t),
-		sePub:   testPoint(t),
-	}
-}
-
-func TestHandleRoundTrip(t *testing.T) {
-	for _, kind := range []byte{kindPermanent, kindEphemeral} {
-		h := testHandle(t, VaultKeyPrefix, kind)
-		raw := h.encode()
-		if len(raw) != handleLen(VaultKeyPrefix) {
-			t.Fatalf("encoded handle is %d bytes, handleLen says %d", len(raw), handleLen(VaultKeyPrefix))
-		}
-		got, err := parseHandle(raw, VaultKeyPrefix)
-		if err != nil {
-			t.Fatalf("parseHandle: %v", err)
-		}
-		if got.label != h.label || got.kind != kind || !bytes.Equal(got.vaultID, h.vaultID) ||
-			!bytes.Equal(got.peer, h.peer) || !bytes.Equal(got.sePub, h.sePub) {
-			t.Fatalf("round trip mismatch: %+v vs %+v", got, h)
-		}
-	}
-}
-
-func TestParseHandleStrict(t *testing.T) {
-	good := testHandle(t, VaultKeyPrefix, kindPermanent).encode()
-	mut := func(f func(b []byte) []byte) []byte { return f(bytes.Clone(good)) }
-	notOnCurve := testHandle(t, VaultKeyPrefix, kindPermanent)
-	notOnCurve.peer[64] ^= 1
-	labelEnd := len(VaultKeyPrefix) + 2*vaultIDLen + 1 + 2*enrollIDLen
-	cases := map[string][]byte{
-		"empty":           nil,
-		"short":           good[:len(good)-1],
-		"long":            append(bytes.Clone(good), '0'),
-		"huge":            bytes.Repeat([]byte{'a'}, hw.MaxHandleLen+1),
-		"uppercase hex":   mut(func(b []byte) []byte { b[len(VaultKeyPrefix)] = 'A'; return b }),
-		"bad dash":        mut(func(b []byte) []byte { b[len(VaultKeyPrefix)+2*vaultIDLen] = '_'; return b }),
-		"bad separator":   mut(func(b []byte) []byte { b[labelEnd] = ';'; return b }),
-		"unknown kind":    mut(func(b []byte) []byte { b[labelEnd+1] = 'x'; return b }),
-		"compressed peer": mut(func(b []byte) []byte { b[labelEnd+3] = '0'; b[labelEnd+4] = '2'; return b }),
-		"not on curve":    notOnCurve.encode(),
-		"nul in label":    mut(func(b []byte) []byte { b[3] = 0; return b }),
-	}
-	for name, raw := range cases {
-		if _, err := parseHandle(raw, VaultKeyPrefix); err == nil {
-			t.Errorf("%s: parseHandle accepted it", name)
-		}
-	}
 }
 
 // TestSEDeleteForeignRefused: Delete refuses handles that do not name a
@@ -119,6 +52,29 @@ func TestSEDeleteForeignRefused(t *testing.T) {
 		}
 	}()
 	newSecureEnclave("evil-")
+}
+
+var _ hw.RequestKeyDeleter = (*SecureEnclave)(nil)
+
+// F-A handoff (A-02 hardening): DeleteRequestKey refuses a vault key's
+// handle, and Delete a request key's, before any keychain call.
+func TestSERequestKeyDeleteRefusesVaultKeys(t *testing.T) {
+	b := newSecureEnclave(VaultKeyPrefix)
+	vlt := testHandle(t, VaultKeyPrefix, kindPermanent).encode()
+	req := requestHandle(t, RequestKeyPrefix, hw.PendingEnrollKeyID()).encode()
+	if err := b.DeleteRequestKey(vlt); !errors.Is(err, hw.ErrNotRequestKey) {
+		t.Fatalf("DeleteRequestKey(vault key) = %v, want ErrNotRequestKey", err)
+	}
+	if err := b.Delete(req); err == nil || errors.Is(err, hw.ErrHardwareGone) || !strings.Contains(err.Error(), "bad device handle") {
+		t.Fatalf("Delete(request key) = %v, want a bad-handle refusal", err)
+	}
+	// An ephemeral request key this process does not hold: gone, no
+	// keychain access.
+	eph := requestHandle(t, RequestKeyPrefix, hw.PendingEnrollKeyID())
+	eph.kind = kindEphemeral
+	if err := b.DeleteRequestKey(eph.encode()); !errors.Is(err, hw.ErrHardwareGone) {
+		t.Fatalf("DeleteRequestKey(ephemeral request key) = %v, want ErrHardwareGone", err)
+	}
 }
 
 // An ephemeral-kind handle of a key this process does not hold is gone,

@@ -39,7 +39,9 @@ package machw
 //	<label> ":" <kind> ":" <130 lowercase hex: peer point> ":" <130 lowercase hex: SE public key>
 //
 // label = prefix ‖ 32 lowercase hex vault id ‖ "-" ‖ 16 lowercase hex
-// random; it is the SE key's kSecAttrApplicationTag and kSecAttrLabel.
+// random; it is the SE key's kSecAttrApplicationTag and kSecAttrLabel. The
+// prefix is "coffer-vault-" for a vault key and "coffer-enroll-" for an
+// enrollment-request key (vault id hw.PendingEnrollKeyID).
 // kind is 'p' (a permanent keychain key) or 'e' (a process-lifetime key,
 // only ever created by tests; a later process sees hw.ErrHardwareGone).
 // The peer point is a per-vault P-256 point with no known discrete log
@@ -394,19 +396,9 @@ import (
 // BackendName is the device-slot backend name of the Secure Enclave backend.
 const BackendName = "macos-se"
 
-const (
-	// VaultKeyPrefix starts every SE key's tag/label. Delete refuses any
-	// handle whose label does not carry it.
-	VaultKeyPrefix = "coffer-vault-"
-
-	vaultIDLen  = 16 // the vault's vault_id length (internal/vault)
-	enrollIDLen = 8  // random per-enrollment suffix
-	pointLen    = 65 // uncompressed P-256 point
-	secretInfo  = "coffer se secret v1"
-
-	kindPermanent = 'p'
-	kindEphemeral = 'e'
-)
+// The handle format, VaultKeyPrefix and RequestKeyPrefix are in handle.go
+// (pure Go, tested on every platform).
+const secretInfo = "coffer se secret v1"
 
 // C return codes besides 0 / 1 (COFFER_SE_* in the preamble).
 const (
@@ -427,7 +419,8 @@ var seSem = make(chan struct{}, 1)
 
 // SecureEnclave is the Secure Enclave device-key backend (hw.Backend).
 type SecureEnclave struct {
-	prefix string
+	prefix    string // vault keys
+	reqPrefix string // enrollment-request keys
 	// allowEphemeral (tests only): when the keychain refuses a permanent
 	// key for lack of an entitlement, create a process-lifetime SE key
 	// instead, so an unsigned test binary still exercises the SE, the
@@ -448,7 +441,7 @@ func newSecureEnclave(prefix string) *SecureEnclave {
 	if !strings.HasPrefix(prefix, VaultKeyPrefix) {
 		panic("machw: device key prefix must start with " + VaultKeyPrefix)
 	}
-	return &SecureEnclave{prefix: prefix, ephem: map[string]C.uintptr_t{}}
+	return &SecureEnclave{prefix: prefix, reqPrefix: requestPrefixFor(prefix), ephem: map[string]C.uintptr_t{}}
 }
 
 func (b *SecureEnclave) Name() string { return BackendName }
@@ -498,7 +491,11 @@ func (b *SecureEnclave) enroll(vaultID, peer []byte) ([]byte, error) {
 	if _, err := rand.Read(rnd); err != nil {
 		return nil, err
 	}
-	label := b.prefix + hex.EncodeToString(vaultID) + "-" + hex.EncodeToString(rnd)
+	prefix := b.prefix
+	if bytes.Equal(vaultID, hw.PendingEnrollKeyID()) {
+		prefix = b.reqPrefix // apart from vault keys: see DeleteRequestKey
+	}
+	label := prefix + hex.EncodeToString(vaultID) + "-" + hex.EncodeToString(rnd)
 	seSem <- struct{}{}
 	defer func() { <-seSem }()
 
@@ -552,7 +549,7 @@ func seCreate(label string, permanent bool) (pub []byte, ref C.uintptr_t, err er
 // HKDF-SHA256(shared, salt vaultID, info "coffer se secret v1"), 32 bytes.
 // A missing key gives hw.ErrHardwareGone; a cancelled prompt hw.ErrDenied.
 func (b *SecureEnclave) Secret(handle []byte, p hw.Prompt) ([]byte, error) {
-	h, err := parseHandle(handle, b.prefix)
+	h, err := parseAny(handle, b.prefix, b.reqPrefix)
 	if err != nil {
 		return nil, err
 	}
@@ -585,21 +582,23 @@ func (b *SecureEnclave) Secret(handle []byte, p hw.Prompt) ([]byte, error) {
 	return hkdf.Key(sha256.New, shared, h.vaultID, secretInfo, 32)
 }
 
-// Delete deletes the vault's SE key: only a key whose label carries the
-// coffer prefix (checked on the handle) and whose public key is the
-// handle's (checked on the key). A missing key gives hw.ErrHardwareGone.
 // KeyID names the Secure Enclave key handle refers to: its label, the key
-// Delete deletes. Handles with another peer point or public key can name
-// the same key, so callers compare keys by KeyID, never by handle bytes
-// (transfer's guard for the vault's own key, audit finding A-02).
+// Delete (or DeleteRequestKey) deletes. Handles with another peer point or
+// public key can name the same key, so callers compare keys by KeyID, never
+// by handle bytes (transfer's guard for the vault's own key, audit finding
+// A-02).
 func (b *SecureEnclave) KeyID(handle []byte) (string, error) {
-	h, err := parseHandle(handle, b.prefix)
+	h, err := parseAny(handle, b.prefix, b.reqPrefix)
 	if err != nil {
 		return "", err
 	}
 	return h.label, nil
 }
 
+// Delete deletes the vault's SE key: only a key whose label carries the
+// coffer vault-key prefix (checked on the handle; an enrollment-request
+// key is refused, see DeleteRequestKey) and whose public key is the
+// handle's (checked on the key). A missing key gives hw.ErrHardwareGone.
 func (b *SecureEnclave) Delete(handle []byte) error {
 	h, err := parseHandle(handle, b.prefix)
 	if err != nil {
@@ -608,6 +607,27 @@ func (b *SecureEnclave) Delete(handle []byte) error {
 	if !strings.HasPrefix(h.label, VaultKeyPrefix) { // parseHandle guarantees it; belt and braces
 		return fmt.Errorf("machw: refusing to delete key %q: not a coffer vault key", h.label)
 	}
+	return b.deleteKey(h)
+}
+
+// DeleteRequestKey implements hw.RequestKeyDeleter: it deletes the key of
+// handle only if it is an enrollment-request key ("coffer-enroll-<hex of
+// hw.PendingEnrollKeyID>-…", checked on the handle; the public key is
+// checked on the key as for Delete). Every other handle, a vault key's
+// included, gives hw.ErrNotRequestKey before the keychain is touched.
+func (b *SecureEnclave) DeleteRequestKey(handle []byte) error {
+	h, err := parseRequest(handle, b.reqPrefix)
+	if err != nil {
+		return fmt.Errorf("%w (%v)", hw.ErrNotRequestKey, err)
+	}
+	if !strings.HasPrefix(h.label, RequestKeyPrefix) { // parseRequest guarantees it; belt and braces
+		return fmt.Errorf("%w (key %q)", hw.ErrNotRequestKey, h.label)
+	}
+	return b.deleteKey(h)
+}
+
+// deleteKey deletes the parsed handle's key (an ephemeral one is released).
+func (b *SecureEnclave) deleteKey(h *seHandle) error {
 	if h.kind == kindEphemeral {
 		seSem <- struct{}{}
 		defer func() { <-seSem }()
@@ -643,88 +663,4 @@ func seResult(op string, rc C.int, dom C.int, code C.long) error {
 		return fmt.Errorf("machw: %s: the key agreement did not return 32 bytes", op)
 	}
 	return osErr(op, int(dom), int64(code), hw.ErrHardwareGone)
-}
-
-// seHandle is a parsed device-slot handle (see the file comment).
-type seHandle struct {
-	label   string
-	vaultID []byte
-	kind    byte
-	peer    []byte // 65-byte uncompressed P-256 point
-	sePub   []byte // 65-byte uncompressed P-256 point
-}
-
-func (h *seHandle) encode() []byte {
-	var b strings.Builder
-	b.WriteString(h.label)
-	b.WriteByte(':')
-	b.WriteByte(h.kind)
-	b.WriteByte(':')
-	b.WriteString(hex.EncodeToString(h.peer))
-	b.WriteByte(':')
-	b.WriteString(hex.EncodeToString(h.sePub))
-	return []byte(b.String())
-}
-
-func handleLen(prefix string) int {
-	// label ‖ ":" kind ":" ‖ peer hex ‖ ":" ‖ SE public key hex
-	return len(prefix) + 2*vaultIDLen + 1 + 2*enrollIDLen + 3 + 2*pointLen + 1 + 2*pointLen
-}
-
-// parseHandle strictly parses a device-slot handle (attacker-controlled
-// header data): exact length, the prefix, lowercase hex everywhere, a
-// known kind, and two valid P-256 points (crypto/ecdh rejects anything
-// not on the curve, the point at infinity and compressed forms).
-func parseHandle(raw []byte, prefix string) (*seHandle, error) {
-	bad := func(why string) error { return fmt.Errorf("machw: bad device handle: %s", why) }
-	want := handleLen(prefix)
-	if len(raw) > hw.MaxHandleLen || len(raw) != want {
-		return nil, bad(fmt.Sprintf("%d bytes, want %d", len(raw), want))
-	}
-	if !bytes.HasPrefix(raw, []byte(prefix)) {
-		return nil, bad("not a coffer vault key")
-	}
-	rest := raw[len(prefix):]
-	idHex := rest[:2*vaultIDLen]
-	rest = rest[2*vaultIDLen:]
-	if rest[0] != '-' || !lowerHex(idHex) || !lowerHex(rest[1:1+2*enrollIDLen]) {
-		return nil, bad("malformed key label")
-	}
-	labelEnd := len(prefix) + 2*vaultIDLen + 1 + 2*enrollIDLen
-	rest = rest[1+2*enrollIDLen:]
-	if rest[0] != ':' || rest[2] != ':' || rest[3+2*pointLen] != ':' {
-		return nil, bad("malformed separators")
-	}
-	kind := rest[1]
-	if kind != kindPermanent && kind != kindEphemeral {
-		return nil, bad("unknown key kind")
-	}
-	peerHex := rest[3 : 3+2*pointLen]
-	pubHex := rest[4+2*pointLen:]
-	if !lowerHex(peerHex) || !lowerHex(pubHex) {
-		return nil, bad("malformed points")
-	}
-	id := make([]byte, vaultIDLen)
-	peer := make([]byte, pointLen)
-	sePub := make([]byte, pointLen)
-	for _, d := range []struct{ dst, src []byte }{{id, idHex}, {peer, peerHex}, {sePub, pubHex}} {
-		if _, err := hex.Decode(d.dst, d.src); err != nil {
-			return nil, bad("malformed hex")
-		}
-	}
-	for _, pt := range [][]byte{peer, sePub} {
-		if _, err := ecdh.P256().NewPublicKey(pt); err != nil {
-			return nil, bad("not a P-256 point")
-		}
-	}
-	return &seHandle{label: string(raw[:labelEnd]), vaultID: id, kind: kind, peer: peer, sePub: sePub}, nil
-}
-
-func lowerHex(b []byte) bool {
-	for _, c := range b {
-		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f') {
-			return false
-		}
-	}
-	return len(b) > 0
 }
