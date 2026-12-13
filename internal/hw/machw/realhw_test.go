@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"os"
+	"syscall"
 	"testing"
 	"time"
 
@@ -195,8 +196,6 @@ func TestRealKeychainCounter(t *testing.T) {
 	}
 }
 
-// TestRealLockEvents (manual, COFFER_MANUAL_LOCK=1): lock the screen
-// (Ctrl-Cmd-Q) within 60 s, then unlock.
 // TestWatchStartClose registers and unregisters the sources (IOKit power,
 // the observers); nothing prompts. It runs only here (realhw, with the
 // user at the Mac): registering the AppKit observers from a test
@@ -220,6 +219,31 @@ func TestWatchStartClose(t *testing.T) {
 	w.Close() // idempotent
 }
 
+// TestWatchCloseWithLeakedWriteEnd: a duplicate of the pipe's write end
+// (as a child process that inherited it would hold) does not make Close
+// hang (audit E-11). No prompt.
+func TestWatchCloseWithLeakedWriteEnd(t *testing.T) {
+	needRealHW(t)
+	w, err := WatchLockEvents()
+	if err != nil {
+		t.Fatalf("WatchLockEvents: %v", err)
+	}
+	dup, err := syscall.Dup(w.wfd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(dup)
+	start := time.Now()
+	if err := w.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("Close took %v with the write end still open elsewhere", d)
+	}
+}
+
+// TestRealLockEvents (manual, COFFER_MANUAL_LOCK=1): lock the screen
+// (Ctrl-Cmd-Q) within 60 s, then unlock.
 func TestRealLockEvents(t *testing.T) {
 	needRealHW(t)
 	if os.Getenv("COFFER_MANUAL_LOCK") != "1" {

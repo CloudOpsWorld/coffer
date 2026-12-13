@@ -184,10 +184,17 @@ func (k keychainStore) Put(v []byte, exists bool) error {
 	return nil
 }
 
+// asideAccount is the account a moved-aside counter item gets:
+// "<account>.unreadable-<UTC time to the nanosecond>", as winhw names its
+// file, so two moves within one second do not collide (audit E-14).
+func asideAccount(account string, now time.Time) string {
+	return account + ".unreadable-" + now.UTC().Format("20060102T150405.000000000Z")
+}
+
 // MoveAside renames the item's account to "<account>.unreadable-<UTC
 // time>" (kept, never deleted) and returns a description of it.
 func (k keychainStore) MoveAside() (string, error) {
-	newAcct := k.account + ".unreadable-" + time.Now().UTC().Format("20060102T150405Z")
+	newAcct := asideAccount(k.account, time.Now())
 	svc, acct, na := C.CString(k.service), C.CString(k.account), C.CString(newAcct)
 	defer C.free(unsafe.Pointer(svc))
 	defer C.free(unsafe.Pointer(acct))

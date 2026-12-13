@@ -72,6 +72,10 @@ package machw
 #define COFFER_SE_MISMATCH 3 // keys with the tag exist but none has the handle's public key
 #define COFFER_SE_BADLEN 4   // the ECDH result was not 32 bytes
 
+// coffer_se_create's withACL.
+#define COFFER_SE_ACL_USER 1
+#define COFFER_SE_ACL_USAGE 2
+
 static void coffer_se_wipe(void *p, size_t n) {
 	volatile uint8_t *v = (volatile uint8_t *)p;
 	while (n--) {
@@ -150,9 +154,12 @@ static void coffer_se_delete_tag(const void *tag, int tagLen) {
 
 // coffer_se_create creates a P-256 key in the Secure Enclave. permanent:
 // stored in the data protection keychain under tag (no access group is
-// set). withACL: privateKeyUsage | biometryAny | or | devicePasscode, item
-// accessible when unlocked, this device only. On success the public key is
-// in pubOut and *refOut holds a +1 SecKeyRef the caller must release.
+// set). withACL, item accessible when unlocked, this device only:
+// COFFER_SE_ACL_USER = privateKeyUsage | biometryAny | or | devicePasscode
+// (every use needs Touch ID or the password); COFFER_SE_ACL_USAGE =
+// privateKeyUsage only (no prompt: the availability probe). On success
+// the public key is in pubOut and *refOut holds a +1 SecKeyRef the caller
+// must release.
 static int coffer_se_create(const void *tag, int tagLen, int permanent, int withACL,
                             uint8_t *pubOut, uintptr_t *refOut, int *dom, long *code) {
 	@autoreleasepool {
@@ -161,12 +168,14 @@ static int coffer_se_create(const void *tag, int tagLen, int permanent, int with
 		*code = 0;
 		CFErrorRef err = NULL;
 		SecAccessControlRef acl = NULL;
-		if (withACL) {
+		if (withACL != 0) {
+			SecAccessControlCreateFlags flags = kSecAccessControlPrivateKeyUsage;
+			if (withACL == COFFER_SE_ACL_USER) {
+				flags = kSecAccessControlPrivateKeyUsage | kSecAccessControlBiometryAny |
+					kSecAccessControlOr | kSecAccessControlDevicePasscode;
+			}
 			acl = SecAccessControlCreateWithFlags(kCFAllocatorDefault,
-				kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
-				kSecAccessControlPrivateKeyUsage | kSecAccessControlBiometryAny |
-					kSecAccessControlOr | kSecAccessControlDevicePasscode,
-				&err);
+				kSecAttrAccessibleWhenUnlockedThisDeviceOnly, flags, &err);
 			if (acl == NULL) {
 				coffer_se_cferr(err, dom, code);
 				return 1;
@@ -451,15 +460,17 @@ func (b *SecureEnclave) Name() string { return BackendName }
 func (b *SecureEnclave) Strength() hw.Strength { return hw.StrengthHardware }
 
 // SecureEnclaveAvailable reports whether this Mac can create a Secure
-// Enclave key: it creates a process-lifetime SE key without access control
-// (no prompt, nothing stored) and releases it.
+// Enclave key: it creates a process-lifetime SE key with the
+// privateKeyUsage-only access control (an SE key needs privateKeyUsage to
+// be usable at all; no prompt, nothing stored) and releases it (audit
+// E-13).
 func SecureEnclaveAvailable() bool {
 	tag := []byte("coffer-probe")
 	pub := make([]byte, pointLen)
 	var ref C.uintptr_t
 	var dom C.int
 	var code C.long
-	rc := C.coffer_se_create(unsafe.Pointer(&tag[0]), C.int(len(tag)), 0, 0,
+	rc := C.coffer_se_create(unsafe.Pointer(&tag[0]), C.int(len(tag)), 0, C.COFFER_SE_ACL_USAGE,
 		(*C.uint8_t)(unsafe.Pointer(&pub[0])), &ref, &dom, &code)
 	C.coffer_se_release(ref)
 	return rc == 0
@@ -529,7 +540,7 @@ func seCreate(label string, permanent bool) (pub []byte, ref C.uintptr_t, err er
 	}
 	var dom C.int
 	var code C.long
-	switch rc := C.coffer_se_create(unsafe.Pointer(&tag[0]), C.int(len(tag)), perm, 1,
+	switch rc := C.coffer_se_create(unsafe.Pointer(&tag[0]), C.int(len(tag)), perm, C.COFFER_SE_ACL_USER,
 		(*C.uint8_t)(unsafe.Pointer(&pub[0])), &ref, &dom, &code); rc {
 	case 0:
 	case seBadPub:
@@ -539,6 +550,11 @@ func seCreate(label string, permanent bool) (pub []byte, ref C.uintptr_t, err er
 	}
 	if _, err := ecdh.P256().NewPublicKey(pub); err != nil {
 		C.coffer_se_release(ref)
+		if permanent {
+			// The key is in the keychain: delete it (its tag has a fresh
+			// random suffix, so nothing else carries it; audit E-13).
+			C.coffer_se_delete_tag(unsafe.Pointer(&tag[0]), C.int(len(tag)))
+		}
 		return nil, 0, fmt.Errorf("machw: the Secure Enclave returned an invalid public key: %w", err)
 	}
 	return pub, ref, nil

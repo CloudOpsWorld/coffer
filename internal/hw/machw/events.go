@@ -170,16 +170,20 @@ static void coffer_ev_stop(uintptr_t h) {
 		// Order per IORegisterForSystemPower's documentation: deregister,
 		// then destroy the port (closing the root connection in between,
 		// as Apple's QA1340 sample does). Draining the queue first lets a
-		// callback in flight finish with a valid root port.
+		// callback in flight finish with a valid root port. The queue is
+		// released only after the port that delivers to it is destroyed
+		// (audit E-12): q holds the strong reference until then.
 		IODeregisterForSystemPower(&e->notifier);
+		dispatch_queue_t q = nil;
 		if (e->queue != NULL) {
-			dispatch_queue_t q = (dispatch_queue_t)CFBridgingRelease(e->queue);
-			dispatch_sync(q, ^{});
+			q = (dispatch_queue_t)CFBridgingRelease(e->queue);
 			e->queue = NULL;
+			dispatch_sync(q, ^{});
 		}
 		IOServiceClose(e->root);
 		IONotificationPortDestroy(e->port);
 		e->port = NULL;
+		q = nil; // releases the queue
 	}
 }
 
@@ -246,6 +250,8 @@ const (
 const (
 	eventQueue       = 4
 	lockPollInterval = 2 * time.Second
+	// closeWait bounds how long Close waits for the watcher's goroutines.
+	closeWait = 5 * time.Second
 )
 
 // decodeEvent maps a byte from the C side to a lock event ("" for none).
@@ -283,16 +289,30 @@ func LockEvents() (<-chan string, error) {
 
 // WatchLockEvents starts a lock-event watcher (see the file comment).
 func WatchLockEvents() (*EventWatch, error) {
+	// darwin has no pipe2: create the pipe and mark both ends close-on-exec
+	// under syscall.ForkLock (read side, as os.Pipe does), so a child that
+	// another goroutine forks in between cannot inherit the write end
+	// (audit E-11).
 	var p [2]int
-	if err := syscall.Pipe(p[:]); err != nil {
+	syscall.ForkLock.RLock()
+	err := syscall.Pipe(p[:])
+	if err == nil {
+		syscall.CloseOnExec(p[0])
+		syscall.CloseOnExec(p[1])
+	}
+	syscall.ForkLock.RUnlock()
+	if err != nil {
 		return nil, fmt.Errorf("machw: lock events: pipe: %w", err)
 	}
-	syscall.CloseOnExec(p[0])
-	syscall.CloseOnExec(p[1])
-	if err := syscall.SetNonblock(p[1], true); err != nil {
-		syscall.Close(p[0])
-		syscall.Close(p[1])
-		return nil, fmt.Errorf("machw: lock events: %w", err)
+	// Both ends non-blocking: the write end so a full pipe never blocks a
+	// system thread, the read end so os.NewFile makes it pollable and Close
+	// can interrupt a pending Read.
+	for _, fd := range p {
+		if err := syscall.SetNonblock(fd, true); err != nil {
+			syscall.Close(p[0])
+			syscall.Close(p[1])
+			return nil, fmt.Errorf("machw: lock events: %w", err)
+		}
 	}
 	var why C.int
 	h := C.coffer_ev_start(C.int(p[1]), &why)
@@ -328,15 +348,22 @@ func WatchLockEvents() (*EventWatch, error) {
 func (w *EventWatch) C() <-chan string { return w.ch }
 
 // Close unregisters every source, ends the goroutines and closes the
-// channel. It is idempotent.
+// channel. It is idempotent. The read end is closed too, so the reader
+// stops even if some other process still holds the write end; Close waits
+// at most closeWait for the goroutines.
 func (w *EventWatch) Close() error {
 	w.once.Do(func() {
 		C.coffer_ev_stop(w.h) // no C write to wfd after this returns
 		close(w.stop)
 		syscall.Close(w.wfd) // the reader sees EOF
+		w.r.Close()          // or, if the write end leaked, ErrClosed
 	})
-	<-w.done
-	return nil
+	select {
+	case <-w.done:
+		return nil
+	case <-time.After(closeWait):
+		return errors.New("machw: the lock-event watcher did not stop")
+	}
 }
 
 func (w *EventWatch) emit(ev string) {

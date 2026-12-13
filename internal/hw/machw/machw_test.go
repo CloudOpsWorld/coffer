@@ -15,6 +15,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf16"
 
 	"coffer/internal/hw"
@@ -55,6 +56,15 @@ func TestSEDeleteForeignRefused(t *testing.T) {
 }
 
 var _ hw.RequestKeyDeleter = (*SecureEnclave)(nil)
+
+// Audit E-14: two move-asides within one second get different accounts.
+func TestAsideAccountNanoseconds(t *testing.T) {
+	now := time.Date(2026, 12, 13, 10, 0, 0, 1, time.UTC)
+	a, b := asideAccount("machine", now), asideAccount("machine", now.Add(time.Nanosecond))
+	if a == b || a != "machine.unreadable-20261213T100000.000000001Z" {
+		t.Fatalf("aside accounts %q, %q", a, b)
+	}
+}
 
 // F-A handoff (A-02 hardening): DeleteRequestKey refuses a vault key's
 // handle, and Delete a request key's, before any keychain call.
