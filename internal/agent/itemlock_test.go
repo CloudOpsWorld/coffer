@@ -214,12 +214,17 @@ func TestLockedRevealOrderPresenceThenPassword(t *testing.T) {
 	}
 }
 
-// No lock part (or an empty one): ErrLockPasswordRequired with no prompt,
-// no derivation and no audit entry.
+// No lock part (or an empty one): ErrLockPasswordRequired with no prompt
+// and no derivation, on record (ruling c4: certain to fail, decidable
+// without secrets) with the attempted action and the field.
 func TestLockPasswordRequiredBeforePrompt(t *testing.T) {
 	p := &countingPresence{}
 	le := newLockEnv(t, p)
-	le.lockedItem(t)
+	m := le.lockedItem(t)
+	now := time.Now()
+	le.srv.mu.Lock()
+	le.srv.refusalClock = func() time.Time { now = now.Add(time.Hour); return now } // no rate limiting
+	le.srv.mu.Unlock()
 	n, d, mark := p.count(), le.h.count(), len(le.events(t))
 	if _, _, err := le.c.RevealField("safe", "pin", nil); !errors.Is(err, ErrLockPasswordRequired) {
 		t.Fatalf("reveal: %v", err)
@@ -230,8 +235,17 @@ func TestLockPasswordRequiredBeforePrompt(t *testing.T) {
 	if _, _, err := le.c.RevealField("safe", "pin", []byte{}); !errors.Is(err, ErrLockPasswordRequired) {
 		t.Fatalf("empty password: %v", err)
 	}
-	if p.count() != n || le.h.count() != d || len(le.events(t)) != mark {
-		t.Fatalf("prompts %d, derivations %d, entries %d", p.count()-n, le.h.count()-d, len(le.events(t))-mark)
+	if p.count() != n || le.h.count() != d {
+		t.Fatalf("prompts %d, derivations %d", p.count()-n, le.h.count()-d)
+	}
+	evs := le.since(t, mark)
+	wantEntries(t, evs, [3]string{audit.KindDenied, audit.ActionReveal, "lock-password-required"},
+		[3]string{audit.KindDenied, audit.ActionCopy, "lock-password-required"},
+		[3]string{audit.KindDenied, audit.ActionReveal, "lock-password-required"})
+	for _, e := range evs {
+		if e.Field != "pin" || e.ItemID != m.ID || e.Item != "safe" {
+			t.Fatalf("refusal entry: %+v", e)
+		}
 	}
 	// The plain field of a locked item needs nothing.
 	if v, _, err := le.c.RevealField("safe", "note", nil); err != nil || string(v) != "hello" {
@@ -705,6 +719,49 @@ func TestPutCreatingLockAuditedAsLockSet(t *testing.T) {
 	if v, _, err := le.c.RevealField("github", "password", lockPW); err != nil || string(v) != "hunter2" {
 		t.Fatalf("raised value: %q %v", v, err)
 	}
+}
+
+// Ruling c3 (mirror of P4): a put that drops the item's lock (every
+// locked field lowered) is recorded as the put, then a lock-remove.
+func TestPutDroppingLockAuditedAsLockRemove(t *testing.T) {
+	p := &countingPresence{}
+	le := newLockEnv(t, p)
+	m := le.lockedItem(t)
+	lower := []FieldSpec{fs("note", vault.KindText, vault.LevelPlain), fs("pin", vault.KindPassword, vault.LevelSecret)}
+	mark := len(le.events(t))
+	got, err := le.c.Put(PutArgs{ID: m.ID, Fields: lower}, nil, lockPW, nil)
+	if err != nil || got.Locked {
+		t.Fatalf("lower: %+v %v", got, err)
+	}
+	evs := le.since(t, mark)
+	wantEntries(t, evs, [3]string{audit.KindPut, audit.ActionFieldProtectionChange, "presence-approved"},
+		[3]string{audit.KindPut, audit.ActionFieldProtectionChange, ""},
+		[3]string{audit.KindItemLock, audit.ActionLockRemove, ""})
+	if evs[2].ItemID != m.ID || evs[2].Field != "pin" {
+		t.Fatalf("lock-remove entry: %+v", evs[2])
+	}
+	if v, _, err := le.c.RevealField("safe", "pin", nil); err != nil || !bytes.Equal(v, lockVal) {
+		t.Fatalf("lowered value: %q %v", v, err)
+	}
+	// A put that keeps the lock (a new locked value) writes no lock entry.
+	m2 := le.lockedItem2(t)
+	mark = len(le.events(t))
+	if _, err := le.c.Put(PutArgs{ID: m2.ID}, map[string][]byte{"pin": lockVal2}, lockPW, nil); err != nil {
+		t.Fatal(err)
+	}
+	wantEntries(t, le.since(t, mark), [3]string{audit.KindPut, audit.ActionPut, "presence-approved"},
+		[3]string{audit.KindPut, audit.ActionPut, ""})
+}
+
+// lockedItem2 is lockedItem under the name "safe2".
+func (le *lockEnv) lockedItem2(t *testing.T) ItemMeta {
+	t.Helper()
+	m, err := le.c.Put(PutArgs{Name: "safe2", Type: "custom", Fields: []FieldSpec{
+		fs("pin", vault.KindPassword, vault.LevelLocked)}}, map[string][]byte{"pin": lockVal}, nil, lockPW)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
 }
 
 // validArgs: the new lock password rules are checked before any prompt,

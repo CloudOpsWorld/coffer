@@ -234,6 +234,7 @@ type change struct {
 	derive                bool     // an item-lock key is derived: mutateLocked
 	lockOld               bool     // the item's current lock password is checked
 	lockNew               bool     // put: creates the item's lock (recorded as lock-set too)
+	oldLocked             []string // put with lockOld: the item's locked fields before it
 }
 
 // auditItem is the item name audit entries of ch record.
@@ -275,6 +276,13 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 			lockPass: pf.lockPass, newLockPass: pf.newLockPass,
 			lockOld: cur.Lock != nil && vault.TouchesLock(cur, fin, pf.values), lockNew: cur.Lock == nil && hasLocked}
 		ch.derive = ch.lockOld || ch.lockNew
+		if ch.lockOld {
+			for _, f := range cur.Fields {
+				if f.Level == vault.LevelLocked {
+					ch.oldLocked = append(ch.oldLocked, f.Name)
+				}
+			}
+		}
 		if cur.ID == "" {
 			ch.item, ch.reason = fin.Name, fmt.Sprintf("add %s item (policy %s)", fin.Type, policyText(fin.Policy))
 			ch.summary = fmt.Sprintf("added: type %s, policy %s", fin.Type, policyText(fin.Policy))

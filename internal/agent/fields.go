@@ -74,7 +74,7 @@ func releaseAction(q fieldReq, it vault.Item, name string) (polAction, auditActi
 //   - secret: the policy gate (grace, presence) with s.mu released, then a
 //     re-check of the item (B-07), RevealField and a keyed audit entry.
 //   - locked (spec §5 Q5): without a lock password ErrLockPasswordRequired
-//     (no prompt, no audit entry); while the item is backed off or
+//     (no prompt; a rate-limited unkeyed refusal entry); while the item is backed off or
 //     blocked ErrLockedOut (on record); else the policy gate with
 //     Use.Locked (never graced, "LOCKED " reason), then revealLocked:
 //     entry A, the lock password under lockKDFMu, entry B.
@@ -142,6 +142,9 @@ func (s *Server) useField(ctx context.Context, r policy.Requester, q fieldReq, c
 	locked := f.Level == vault.LevelLocked
 	switch {
 	case locked && q.lockPass == nil:
+		// Certain to fail and decidable without secrets: refused before the
+		// prompt, on record (ruling c4).
+		s.refusedUnpromptedItem(r, "lock-password-required", q.kind, it.Name, it.ID, name, auditAction, nil)
 		s.mu.Unlock()
 		return vault.Item{}, nil, ErrLockPasswordRequired
 	case locked:

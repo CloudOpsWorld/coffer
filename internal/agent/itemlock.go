@@ -381,7 +381,10 @@ func (s *Server) planLockOp(v *vault.Vault, q *Request) (change, error) {
 // under lockKDFMu. A change needing the current lock password (lockOld)
 // writes entry A first and records the password's outcome (backoff,
 // lock-failed); a new lock cannot fail on a password and is recorded by
-// its own entries only (a put: the put entry, then lock-set).
+// its own entries only (a put: the put entry, then lock-set). A put that
+// drops the lock (every locked field lowered or removed) is recorded as the
+// put entry, then lock-remove (ruling c3), so per-item history shows the
+// lock going away.
 func (s *Server) mutateLocked(r *policy.Requester, q *Request, ch change, v *vault.Vault, epoch uint64,
 	refuse func(decision string, err error) Response) Response {
 	kind := audit.KindItemLock
@@ -475,7 +478,19 @@ func (s *Server) mutateLocked(r *policy.Requester, q *Request, ch change, v *vau
 		s.discardLocked("put", r)
 		return fail(err)
 	}
-	if ch.lockNew {
+	lockEntry := func(action, method string, fields []string) {
+		e := event(audit.KindItemLock, r)
+		e.Item, e.ItemID, e.Action = saved.Name, saved.ID, action
+		e.Method = method + strings.Join(fields, ", ")
+		if len(fields) == 1 {
+			e.Field = fields[0]
+		}
+		if err := s.appendKeyed(e); err != nil {
+			auditDropped(e, err) // the change is saved with the put entry
+		}
+	}
+	switch {
+	case ch.lockNew:
 		// P4: the put created the item's lock.
 		var locked []string
 		for _, f := range saved.Fields {
@@ -483,15 +498,10 @@ func (s *Server) mutateLocked(r *policy.Requester, q *Request, ch change, v *vau
 				locked = append(locked, f.Name)
 			}
 		}
-		e := event(audit.KindItemLock, r)
-		e.Item, e.ItemID, e.Action = saved.Name, saved.ID, audit.ActionLockSet
-		e.Method = "locked fields: " + strings.Join(locked, ", ")
-		if len(locked) == 1 {
-			e.Field = locked[0]
-		}
-		if err := s.appendKeyed(e); err != nil {
-			auditDropped(e, err) // the change is saved with the put entry
-		}
+		lockEntry(audit.ActionLockSet, "locked fields: ", locked)
+	case ch.lockOld && saved.Lock == nil:
+		// Ruling c3: the put dropped the item's lock.
+		lockEntry(audit.ActionLockRemove, "lock removed by put; formerly locked: ", ch.oldLocked)
 	}
 	return okData(metaOf(saved))
 }
