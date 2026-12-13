@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"log"
 	"os"
@@ -1543,8 +1544,44 @@ func TestIdleRelockKeyed(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	ev, ok := lastOfKind(e.events(t), audit.KindLock)
-	if !ok || ev.Method != "idle" || !ev.Keyed {
-		t.Fatalf("idle lock event: %+v (%v); want the keyed \"idle\" entry", ev, ok)
+	// The vault is marked locked before the lock entry is written: poll the
+	// log (no s.mu) until the lock entry is there.
+	var ev audit.Event
+	var ok bool
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		if ev, ok = lastLockSoFar(e.logPath); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no lock entry after the idle lock")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
+	if ev.Method != "idle" || !ev.Keyed {
+		t.Fatalf("idle lock event: %+v; want the keyed \"idle\" entry", ev)
+	}
+}
+
+// lastLockSoFar returns the last lock entry among the complete lines of
+// the log at path (a line being written is skipped, not an error).
+func lastLockSoFar(path string) (audit.Event, bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return audit.Event{}, false
+	}
+	if i := bytes.LastIndexByte(b, '\n'); i >= 0 {
+		b = b[:i+1]
+	} else {
+		return audit.Event{}, false
+	}
+	var last audit.Event
+	found := false
+	for _, line := range bytes.Split(bytes.TrimRight(b, "\n"), []byte("\n")) {
+		var ev audit.Event
+		if json.Unmarshal(line, &ev) == nil && ev.Kind == audit.KindLock {
+			last, found = ev, true
+		}
+	}
+	return last, found
 }
