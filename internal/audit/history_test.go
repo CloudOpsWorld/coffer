@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -403,7 +404,7 @@ func TestHistoryBeforeRestoreAnchored(t *testing.T) {
 		t.Fatalf("precondition: the truncated side log still verifies chain and MAC: %v", err)
 	}
 	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA),
-		name+"|side log is not anchored by the current log; its tail cannot be verified",
+		name+"|"+name+": its content does not match the SHA-256 the current log records for it; its entries are not shown",
 		"audit.log|"+restore, "audit.log|reveal/export/web")
 }
 
@@ -475,10 +476,10 @@ func TestHistoryUnsealedTailFlagged(t *testing.T) {
 	h := history(t, p, [][]byte{key1}, hs, hm, itemA)
 	wantShape(t, h,
 		name+"|reveal/reveal/web",
-		name+"|1 entry after seq 2 is not sealed by the log key and cannot be verified",
+		name+"|1 of this item's entries after seq 2 is not sealed by the log key and cannot be verified",
 		name+"|reveal/copy/web",
 		"audit.log|reveal/export/web",
-		"audit.log|2 entries after seq 2 are not sealed by the log key and cannot be verified",
+		"audit.log|2 of this item's entries after seq 2 are not sealed by the log key and cannot be verified",
 		"audit.log|reveal/totp/web",
 		"audit.log|reveal/reveal/web")
 	for i, r := range h.Records {
@@ -635,8 +636,9 @@ func TestMovedAsideTextRoundTrip(t *testing.T) {
 	}
 }
 
-// The file named by the rebase, replaced by a log no entry of which
-// verifies under this vault's keys, is reported, not skipped.
+// The file named by the rebase, replaced by another log, is reported (its
+// SHA-256 is compared first), not skipped; and one that was another
+// vault's log when it was quarantined is reported too.
 func TestHistoryQuarantinedReplaced(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "audit.log")
 	hs, hm := appendAll(t, p, key1, created, use(itemA, "web", ActionReveal))
@@ -647,6 +649,15 @@ func TestHistoryQuarantinedReplaced(t *testing.T) {
 	appendAll(t, np, keyX, created, use(itemA, "web", ActionReveal))
 	name := filepath.Base(np)
 	q := entries(t, p)[0]
+	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA),
+		name+"|"+name+": its content does not match the SHA-256 the current log records for it; its entries are not shown",
+		"audit.log|log quarantined at "+rfc(q.Time)+"; earlier history is in "+name)
+
+	p = filepath.Join(t.TempDir(), "audit.log")
+	appendAll(t, p, keyX, created, use(itemA, "web", ActionReveal))
+	np, hs, hm = quarantineRebase(t, p, [][]byte{key1}, 0, nil)
+	name = filepath.Base(np)
+	q = entries(t, p)[0]
 	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA),
 		name+"|"+name+": does not verify (no entry verifies under this vault's keys); its entries are not shown",
 		"audit.log|log quarantined at "+rfc(q.Time)+"; earlier history is in "+name)
@@ -670,4 +681,173 @@ func TestHistoryAnchorCopyNotShown(t *testing.T) {
 	restore := "log started fresh at a restore from backup; history between the backup and the restore is in the log of the machine the backup came from"
 	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA),
 		cp+"|"+gapUnanchored, name+"|reveal/reveal/web", "audit.log|"+restore)
+}
+
+const restoreGap = "log started fresh at a restore from backup; history between the backup and the restore is in the log of the machine the backup came from"
+
+// anchoredBeforeRestore writes an old log of this vault, moves it aside
+// as before-restore and starts the current log with the restore entry
+// anchoring it. It returns the side file's path and the head.
+func anchoredBeforeRestore(t *testing.T, p string) (string, uint64, []byte) {
+	t.Helper()
+	appendAll(t, p, key1, created, use(itemA, "web", ActionReveal))
+	name, sha := movedAside(t, p, "before-restore", "20260101T000000.000000000Z")
+	hs, hm := appendAll(t, p, key1, Event{Kind: KindRestore, Item: "b.coffer", Key: MovedAsideText(name, sha)})
+	return filepath.Join(filepath.Dir(p), name), hs, hm
+}
+
+// M-0: an anchored file that is gone, or that is not what the current log
+// recorded (another vault's log, an all-unkeyed log), is named by a marker.
+func TestHistoryAnchoredFileMissingOrSwapped(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "audit.log")
+	sp, hs, hm := anchoredBeforeRestore(t, p)
+	name := filepath.Base(sp)
+	keys := [][]byte{key1}
+	wantShape(t, history(t, p, keys, hs, hm, itemA), name+"|reveal/reveal/web", "audit.log|"+restoreGap)
+
+	if err := os.Remove(sp); err != nil {
+		t.Fatal(err)
+	}
+	wantShape(t, history(t, p, keys, hs, hm, itemA),
+		"audit.log|the moved-aside log "+name+", recorded by the current log, is not here", "audit.log|"+restoreGap)
+
+	mismatch := name + "|" + name + ": its content does not match the SHA-256 the current log records for it; its entries are not shown"
+	appendAll(t, sp, keyX, created, use(itemA, "web", ActionReveal)) // another vault's
+	wantShape(t, history(t, p, keys, hs, hm, itemA), mismatch, "audit.log|"+restoreGap)
+
+	if err := os.Remove(sp); err != nil {
+		t.Fatal(err)
+	}
+	appendAll(t, sp, nil, created, use(itemA, "web", ActionReveal)) // no keyed entry at all
+	wantShape(t, history(t, p, keys, hs, hm, itemA), mismatch, "audit.log|"+restoreGap)
+}
+
+func setMaxSide(t *testing.T, n int64) {
+	t.Helper()
+	saved := maxSideLogBytes
+	maxSideLogBytes = n
+	t.Cleanup(func() { maxSideLogBytes = saved })
+}
+
+// I-1: a side log over the size bound is not read: anchored, it gets a
+// "does not verify" marker; unanchored, it is counted as unanchored even
+// if it is another vault's (it cannot be classified without reading it).
+func TestHistorySideLogTooLarge(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "audit.log")
+	sp, hs, hm := anchoredBeforeRestore(t, p)
+	name := filepath.Base(sp)
+	fi, err := os.Stat(sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setMaxSide(t, fi.Size()) // exactly at the bound: read
+	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA), name+"|reveal/reveal/web", "audit.log|"+restoreGap)
+	setMaxSide(t, fi.Size()-1)
+	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA),
+		name+"|"+name+fmt.Sprintf(": does not verify (larger than %d bytes); its entries are not shown", fi.Size()-1),
+		"audit.log|"+restoreGap)
+
+	foreign := p + ".tampered-x"
+	appendAll(t, foreign, keyX, created, use(itemA, "web", ActionReveal))
+	setMaxSide(t, fi.Size()-1)
+	h := history(t, p, [][]byte{key1}, hs, hm, itemA)
+	if h.Records[0].Source != filepath.Base(foreign) || h.Records[0].Gap != gapUnanchored {
+		t.Fatalf("large foreign file: %v", shape(h))
+	}
+	setMaxSide(t, 1<<20)
+	if h := history(t, p, [][]byte{key1}, hs, hm, itemA); len(h.Records) != 2 {
+		t.Fatalf("small foreign file not skipped: %v", shape(h))
+	}
+}
+
+// I-1: openSide refuses what is not a regular file.
+func TestOpenSideRefusesNonRegular(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "target")
+	if err := os.WriteFile(target, []byte("x\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := openSide(target); err != nil {
+		t.Fatalf("regular file refused: %v", err)
+	} else {
+		f.Close()
+	}
+	if _, err := openSide(dir); !errors.Is(err, errNotRegular) {
+		t.Fatalf("directory: %v", err)
+	}
+	link := filepath.Join(dir, "audit.log.tampered-link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Logf("symlinks not available here (%v); symlink case not run", err)
+		return
+	}
+	if _, err := openSide(link); !errors.Is(err, errNotRegular) {
+		t.Fatalf("symlink: %v", err)
+	}
+	// History reports it as unanchored (ReadDir lists it as a symlink:
+	// SideLogs leaves it out) rather than following it.
+	if sides, _ := SideLogs(filepath.Join(dir, "audit.log")); len(sides) != 0 {
+		t.Fatalf("SideLogs listed %v", sides)
+	}
+}
+
+// M-1: unverified entries never push verified events out of the answer.
+func TestHistoryUnverifiedDoNotPushOut(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "audit.log")
+	var evs []Event
+	for i := 0; i < 5; i++ {
+		evs = append(evs, use(itemA, "web", ActionReveal))
+	}
+	hs, hm := appendAll(t, p, key1, append([]Event{created}, evs...)...)
+	var forged []Event
+	for i := 0; i < 10; i++ {
+		forged = append(forged, use(itemA, "web", ActionCopy))
+	}
+	appendAll(t, p, nil, forged...)
+	h, err := ItemHistory(p, vid, [][]byte{key1}, hs, hm, itemA, time.Time{}, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v, u []uint64
+	for _, r := range h.Records {
+		switch {
+		case r.Event == nil:
+		case r.Unverified:
+			u = append(u, r.Event.Seq)
+		default:
+			v = append(v, r.Event.Seq)
+		}
+	}
+	if !reflect.DeepEqual(v, []uint64{4, 5, 6}) || !reflect.DeepEqual(u, []uint64{14, 15, 16}) || !h.Truncated {
+		t.Fatalf("verified %v, unverified %v, truncated %v", v, u, h.Truncated)
+	}
+	if h.Records[3].Gap != "10 of this item's entries after seq 6 are not sealed by the log key and cannot be verified" {
+		t.Fatalf("marker %q", h.Records[3].Gap)
+	}
+}
+
+// M-2: many planted unanchored side logs make one marker; another vault's
+// are still skipped.
+func TestHistoryManyUnanchoredCollapsed(t *testing.T) {
+	saved := syncFile
+	syncFile = func(*os.File) error { return nil }
+	t.Cleanup(func() { syncFile = saved })
+	p := filepath.Join(t.TempDir(), "audit.log")
+	appendAll(t, p, key1, created, use(itemA, "web", ActionReveal))
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 200; i++ {
+		if err := os.WriteFile(fmt.Sprintf("%s.tampered-%03d", p, i), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendAll(t, p+".previous-foreign", keyX, created)
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	hs, hm := appendAll(t, p, key1, created, use(itemA, "web", ActionCopy))
+	wantShape(t, history(t, p, [][]byte{key1}, hs, hm, itemA),
+		"audit.log|200 side logs are not anchored by the current log; their tails cannot be verified and their entries are not shown (the first: audit.log.tampered-000)",
+		"audit.log|reveal/copy/web")
 }

@@ -40,7 +40,8 @@
 //	item-history    name, since, limit
 //	                              Data: audit.History (name: a name or id, also a
 //	                              deleted item's id; since: RFC 3339; limit: default
-//	                              100, at most 1000; from the verified chain, with
+//	                              100, at most 1000, for verified and for unverified
+//	                              events each; from the verified chain, with
 //	                              anchored side logs and gap markers; events no
 //	                              log key covers are flagged unverified, after a
 //	                              gap marker; no presence, not audited)

@@ -1,8 +1,6 @@
 package audit
 
 import (
-	"bytes"
-	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -135,13 +133,17 @@ type anchor struct {
 	headErr   bool // the old head could not be read
 }
 
-// logView is what a verified pass over one log keeps.
+// logView is what a verified pass over one log keeps. Of the item's
+// events at or after since, it keeps the newest MaxHistoryLimit up to the
+// last keyed entry (events) and the newest MaxHistoryLimit after it
+// (unsealed), so memory stays bounded however large the log.
 type logView struct {
 	first, second *Event
 	events        []Event // the item's, up to the last keyed entry
 	unsealed      []Event // the item's, after the last keyed entry
 	lastKeyed     uint64  // seq of the last keyed entry (0: none)
 	anchors       []anchor
+	dropped       bool // events (verified or not) were dropped by the bound
 }
 
 // startsLog reports whether e is the entry that starts the log: entry 1,
@@ -163,11 +165,20 @@ func bookkeeping(kind string) bool {
 	return kind == KindLogQuarantined || kind == KindLogRebased || kind == KindLogRecovered
 }
 
+// keepNewest trims evs to its newest MaxHistoryLimit entries.
+func keepNewest(evs []Event) ([]Event, bool) {
+	if n := len(evs) - MaxHistoryLimit; n > 0 {
+		return slices.Delete(evs, 0, n), true
+	}
+	return evs, false
+}
+
 // scanLog verifies the log read from r and returns what history needs of
 // it. Nothing is returned unless the whole log verifies.
-func scanLog(r io.Reader, vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte, itemID string, o verifyOpts) (logView, error) {
+func scanLog(r io.Reader, vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte, itemID string, since time.Time, o verifyOpts) (logView, error) {
 	var v logView
-	var lastKeyed uint64
+	var pending []Event // the item's events since the last keyed entry
+	pendingDropped := false
 	o.visit = func(e *Event) {
 		switch e.Seq {
 		case 1:
@@ -177,15 +188,20 @@ func scanLog(r io.Reader, vaultID []byte, keys [][]byte, headSeq uint64, headMAC
 			c := *e
 			v.second = &c
 		}
-		if e.Keyed {
-			lastKeyed = e.Seq
-		}
-		if e.ItemID == itemID && !bookkeeping(e.Kind) {
-			v.events = append(v.events, *e)
+		if e.ItemID == itemID && !bookkeeping(e.Kind) && !e.Time.Before(since) {
+			var d bool
+			pending, d = keepNewest(append(pending, *e))
+			pendingDropped = pendingDropped || d
 		}
 		if !e.Keyed {
 			return // an anchor only from an entry the log key authenticates
 		}
+		// A keyed entry seals everything before it (Prev chain).
+		v.lastKeyed = e.Seq
+		var d bool
+		v.events, d = keepNewest(append(v.events, pending...))
+		v.dropped = v.dropped || d || pendingDropped
+		pending, pendingDropped = pending[:0], false
 		switch e.Kind {
 		case KindLogRebased:
 			// Its name and SHA-256 equal the log-quarantined entry's (checked
@@ -207,9 +223,8 @@ func scanLog(r io.Reader, vaultID []byte, keys [][]byte, headSeq uint64, headMAC
 	if _, err := verifyEntries(r, vaultID, keys, headSeq, headMAC, o); err != nil {
 		return logView{}, err
 	}
-	v.lastKeyed = lastKeyed
-	i, _ := slices.BinarySearchFunc(v.events, lastKeyed+1, func(e Event, seq uint64) int { return cmp.Compare(e.Seq, seq) })
-	v.events, v.unsealed = v.events[:i:i], v.events[i:]
+	v.unsealed = slices.Clone(pending)
+	v.dropped = v.dropped || pendingDropped
 	return v, nil
 }
 
@@ -238,7 +253,8 @@ func startGap(first, second *Event) string {
 	return "history before " + at + " is not in this log"
 }
 
-// records renders a verified log: its start gap, then the item's events.
+// records renders a verified log: its start gap, the item's events, and
+// those no key covers after a gap marker, flagged Unverified.
 func (v *logView) records(source string) []Record {
 	var out []Record
 	if g := startGap(v.first, v.second); g != "" {
@@ -249,9 +265,9 @@ func (v *logView) records(source string) []Record {
 		out = append(out, Record{Source: source, Time: e.Time, Event: e})
 	}
 	if n := len(v.unsealed); n > 0 {
-		g := fmt.Sprintf("%d entries after seq %d are not sealed by the log key and cannot be verified", n, v.lastKeyed)
+		g := fmt.Sprintf("%d of this item's entries after seq %d are not sealed by the log key and cannot be verified", n, v.lastKeyed)
 		if n == 1 {
-			g = fmt.Sprintf("1 entry after seq %d is not sealed by the log key and cannot be verified", v.lastKeyed)
+			g = fmt.Sprintf("1 of this item's entries after seq %d is not sealed by the log key and cannot be verified", v.lastKeyed)
 		}
 		out = append(out, Record{Source: source, Gap: g, Time: v.unsealed[0].Time})
 		for i := range v.unsealed {
@@ -262,10 +278,58 @@ func (v *logView) records(source string) []Record {
 	return out
 }
 
+// maxSideLogBytes bounds how much of one side log is read (256 MiB, about
+// half a million entries): a larger file is reported, not read. Side logs
+// are streamed, never held in memory whole. A variable for tests.
+var maxSideLogBytes int64 = 256 << 20
+
+var errNotRegular = errors.New("not a regular file")
+
+// openSide opens the side log at p for reading only if it is a regular
+// file: not a symlink, FIFO, device or other special file, checked before
+// and after the open (the same file), so a swap in between is refused.
+func openSide(p string) (*os.File, error) {
+	li, err := os.Lstat(p)
+	if err != nil {
+		return nil, err
+	}
+	if !li.Mode().IsRegular() {
+		return nil, errNotRegular
+	}
+	f, err := openNoFollow(p)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := f.Stat()
+	if err == nil && (!fi.Mode().IsRegular() || !os.SameFile(li, fi)) {
+		err = errNotRegular
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// boundedHash streams r (at most maxSideLogBytes+1 bytes) to fn through a
+// SHA-256, then reads what fn left so the sum covers everything read. big
+// reports a file over the bound.
+func boundedHash(r io.Reader, fn func(io.Reader)) (sum string, big bool, err error) {
+	lr := &io.LimitedReader{R: r, N: maxSideLogBytes + 1}
+	h := sha256.New()
+	tr := io.TeeReader(lr, h)
+	fn(tr)
+	if _, err := io.Copy(io.Discard, tr); err != nil {
+		return "", false, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), lr.N == 0, nil
+}
+
 // sideGroup is the records of one side log and the time it sorts by.
 type sideGroup struct {
-	at   time.Time
-	recs []Record
+	at      time.Time
+	recs    []Record
+	dropped bool // events were dropped by the per-log bound
 }
 
 func failReason(err error) string {
@@ -280,45 +344,97 @@ func notVerifying(name string, err error) sideGroup {
 	return sideGroup{recs: []Record{{Source: name, Gap: name + ": does not verify (" + failReason(err) + "); its entries are not shown"}}}
 }
 
-// readSide classifies, anchors and verifies the side log at p. ok is false
-// for another vault's log (skipped silently). The file is read once: the
-// bytes hashed are the bytes verified and shown.
-func readSide(p string, vaultID []byte, keys [][]byte, itemID string, anchors []anchor) (g sideGroup, ok bool) {
+func tooLarge(name string) sideGroup {
+	return notVerifying(name, fmt.Errorf("larger than %d bytes", maxSideLogBytes))
+}
+
+func shaMismatch(name string) sideGroup {
+	return sideGroup{recs: []Record{{Source: name, Gap: name + ": its content does not match the SHA-256 the current log " +
+		"records for it; its entries are not shown"}}}
+}
+
+// sideOutcome says what one side log contributes.
+type sideOutcome int
+
+const (
+	sideSkip       sideOutcome = iota // another vault's log: nothing
+	sideUnanchored                    // counted into one marker
+	sideRecords                       // the group's records
+)
+
+// unanchoredSide classifies the side log at p that no anchor names: it
+// is never shown, so it is only streamed (bounded). Another vault's log,
+// read to its end, is skipped; anything else (this vault's, too large,
+// unreadable, not a regular file) is counted as unanchored.
+func unanchoredSide(p string, keys [][]byte) sideOutcome {
+	f, err := openSide(p)
+	if err != nil {
+		return sideUnanchored
+	}
+	defer f.Close()
+	lr := &io.LimitedReader{R: f, N: maxSideLogBytes + 1}
+	if ours, err := keyedBy(lr, keys); ours || err != nil || lr.N == 0 {
+		return sideUnanchored
+	}
+	return sideSkip
+}
+
+// anchoredSide checks and verifies the side log at p against its anchor a.
+// The SHA-256 is compared first: a file that differs from what the current
+// log records is reported, never skipped. A matching file of another vault
+// is skipped (a restore's or init's move-aside), except the quarantined
+// file a log was rebased from, which is this vault's. The file is opened
+// once and read in two bounded passes; the second (verify and collect)
+// pass is hashed again, so what is shown is exactly what is anchored.
+func anchoredSide(p string, a anchor, vaultID []byte, keys [][]byte, itemID string, since time.Time) (sideGroup, sideOutcome) {
 	name := filepath.Base(p)
-	b, err := os.ReadFile(p)
+	f, err := openSide(p)
 	if err != nil {
-		return notVerifying(name, err), true
+		return notVerifying(name, err), sideRecords
 	}
-	// An anchor names one file: a copy under another name is not anchored.
-	i := slices.IndexFunc(anchors, func(a anchor) bool { return a.name == name })
-	if ours, err := keyedBy(bytes.NewReader(b), keys); !ours {
-		switch {
-		case err != nil:
-			return notVerifying(name, err), true
-		case i >= 0 && anchors[i].rebased:
-			// The quarantined file this log was rebased from is this
-			// vault's log: replaced or wholly altered, it is reported.
-			return notVerifying(name, errors.New("no entry verifies under this vault's keys")), true
-		}
-		return sideGroup{}, false
+	defer f.Close()
+	var ours bool
+	var kerr error
+	sum, big, err := boundedHash(f, func(r io.Reader) { ours, kerr = keyedBy(r, keys) })
+	switch {
+	case err != nil:
+		return notVerifying(name, err), sideRecords
+	case big:
+		return tooLarge(name), sideRecords
+	case sum != a.sha:
+		return shaMismatch(name), sideRecords
+	case kerr != nil:
+		return notVerifying(name, kerr), sideRecords
+	case !ours && a.rebased:
+		return notVerifying(name, errors.New("no entry verifies under this vault's keys")), sideRecords
+	case !ours:
+		return sideGroup{}, sideSkip
+	case a.headErr:
+		return notVerifying(name, errors.New("the old head recorded for it is unreadable")), sideRecords
 	}
-	sum := sha256.Sum256(b)
-	if i < 0 || anchors[i].sha != hex.EncodeToString(sum[:]) {
-		return sideGroup{recs: []Record{{Source: name, Gap: gapUnanchored}}}, true
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return notVerifying(name, err), sideRecords
 	}
-	a := anchors[i]
-	if a.headErr {
-		return notVerifying(name, errors.New("the old head recorded for it is unreadable")), true
+	var v logView
+	var verr error
+	sum, big, err = boundedHash(f, func(r io.Reader) {
+		v, verr = scanLog(r, vaultID, keys, a.headSeq, a.headMAC, itemID, since, verifyOpts{anyEndKey: true})
+	})
+	switch {
+	case err != nil:
+		return notVerifying(name, err), sideRecords
+	case big:
+		return tooLarge(name), sideRecords
+	case sum != a.sha:
+		return shaMismatch(name), sideRecords
+	case verr != nil:
+		return notVerifying(name, verr), sideRecords
 	}
-	v, err := scanLog(bytes.NewReader(b), vaultID, keys, a.headSeq, a.headMAC, itemID, verifyOpts{anyEndKey: true})
-	if err != nil {
-		return notVerifying(name, err), true
-	}
-	g = sideGroup{recs: v.records(name)}
+	g := sideGroup{recs: v.records(name), dropped: v.dropped}
 	if v.first != nil {
 		g.at = v.first.Time
 	}
-	return g, true
+	return g, sideRecords
 }
 
 // ItemHistory returns the history of the item itemID: its events (Event.ItemID
@@ -327,10 +443,12 @@ func readSide(p string, vaultID []byte, keys [][]byte, itemID string, anchors []
 // (oldest..current), and from the side logs that log anchors, with gap
 // markers. Side logs come first, ordered by their first entry's time, then
 // the current log, each in chain order. Events before since (if not zero)
-// are left out; of the rest the newest limit (<= 0: DefaultHistoryLimit, at
-// most MaxHistoryLimit) are kept, and Truncated says some were dropped. Gap
-// markers are always kept. A current log that does not verify is an
-// ErrTampered error and no records.
+// are left out. Of the rest, the newest limit (<= 0: DefaultHistoryLimit,
+// at most MaxHistoryLimit) verified events are kept, and separately the
+// newest limit unverified ones, so unverified entries never push verified
+// ones out; Truncated says some were dropped. Gap markers are always kept.
+// A current log that does not verify is an ErrTampered error and no
+// records.
 func ItemHistory(path string, vaultID []byte, keys [][]byte, headSeq uint64, headMAC []byte, itemID string, since time.Time, limit int) (History, error) {
 	if itemID == "" {
 		return History{}, errors.New("audit: history needs an item id")
@@ -339,7 +457,7 @@ func ItemHistory(path string, vaultID []byte, keys [][]byte, headSeq uint64, hea
 	f, err := os.Open(path)
 	switch {
 	case err == nil:
-		cur, err = scanLog(f, vaultID, keys, headSeq, headMAC, itemID, verifyOpts{})
+		cur, err = scanLog(f, vaultID, keys, headSeq, headMAC, itemID, since, verifyOpts{})
 		f.Close()
 	case errors.Is(err, os.ErrNotExist) && headSeq == 0:
 		err = nil
@@ -354,46 +472,80 @@ func ItemHistory(path string, vaultID []byte, keys [][]byte, headSeq uint64, hea
 		return History{}, err
 	}
 	var groups []sideGroup
+	var unanchored []string
 	present := map[string]bool{}
+	dropped := cur.dropped
 	for _, p := range sides {
-		present[filepath.Base(p)] = true
-		if g, ok := readSide(p, vaultID, keys, itemID, cur.anchors); ok {
+		name := filepath.Base(p)
+		present[name] = true
+		i := slices.IndexFunc(cur.anchors, func(a anchor) bool { return a.name == name })
+		if i < 0 {
+			if unanchoredSide(p, keys) == sideUnanchored {
+				unanchored = append(unanchored, name)
+			}
+			continue
+		}
+		if g, out := anchoredSide(p, cur.anchors[i], vaultID, keys, itemID, since); out == sideRecords {
 			groups = append(groups, g)
+			dropped = dropped || g.dropped
 		}
 	}
 	slices.SortStableFunc(groups, func(a, b sideGroup) int { return a.at.Compare(b.at) })
+	src := filepath.Base(path)
 	var recs []Record
+	switch len(unanchored) {
+	case 0:
+	case 1:
+		recs = append(recs, Record{Source: unanchored[0], Gap: gapUnanchored})
+	default:
+		recs = append(recs, Record{Source: src, Gap: fmt.Sprintf("%d side logs are not anchored by the current log; "+
+			"their tails cannot be verified and their entries are not shown (the first: %s)", len(unanchored), unanchored[0])})
+	}
 	for _, g := range groups {
 		recs = append(recs, g.recs...)
 	}
-	src := filepath.Base(path)
 	for _, a := range cur.anchors {
-		if a.rebased && !present[a.name] {
+		switch {
+		case present[a.name]:
+		case a.rebased:
 			recs = append(recs, Record{Source: src, Gap: "earlier history was in " + a.name + ", which is not here", Time: a.at})
+		default:
+			recs = append(recs, Record{Source: src, Gap: "the moved-aside log " + a.name + ", recorded by the current log, is not here", Time: a.at})
 		}
 	}
 	recs = append(recs, cur.records(src)...)
-	return limitHistory(itemID, recs, since, limit), nil
+	h := limitHistory(itemID, recs, limit)
+	h.Truncated = h.Truncated || dropped
+	return h, nil
 }
 
-// limitHistory applies since and limit to recs; gap markers are kept.
-func limitHistory(itemID string, recs []Record, since time.Time, limit int) History {
+// limitHistory keeps the newest limit verified events and, separately, the
+// newest limit unverified ones; gap markers are kept.
+func limitHistory(itemID string, recs []Record, limit int) History {
 	if limit <= 0 {
 		limit = DefaultHistoryLimit
 	}
 	limit = min(limit, MaxHistoryLimit)
-	recs = slices.DeleteFunc(recs, func(r Record) bool { return r.Event != nil && r.Time.Before(since) })
-	n := 0
+	var nv, nu int
 	for _, r := range recs {
-		if r.Event != nil {
-			n++
+		switch {
+		case r.Event == nil:
+		case r.Unverified:
+			nu++
+		default:
+			nv++
 		}
 	}
-	h := History{ItemID: itemID, Records: make([]Record, 0, len(recs)), Truncated: n > limit}
-	drop := n - limit
+	h := History{ItemID: itemID, Records: make([]Record, 0, len(recs)), Truncated: nv > limit || nu > limit}
+	dropV, dropU := nv-limit, nu-limit
 	for _, r := range recs {
-		if r.Event != nil && drop > 0 {
-			drop--
+		switch {
+		case r.Event == nil:
+		case r.Unverified && dropU > 0:
+			dropU--
+			continue
+		case !r.Unverified && dropV > 0:
+			dropV--
 			continue
 		}
 		h.Records = append(h.Records, r)

@@ -354,7 +354,7 @@ func TestHistoryUnsealedEntryLabelled(t *testing.T) {
 		t.Fatalf("records: %+v", r)
 	}
 	gap, last, prev := r[len(r)-2], r[len(r)-1], r[len(r)-3]
-	if gap.Event != nil || !strings.HasPrefix(gap.Gap, "1 entry after seq ") ||
+	if gap.Event != nil || !strings.HasPrefix(gap.Gap, "1 of this item's entries after seq ") ||
 		!strings.HasSuffix(gap.Gap, " is not sealed by the log key and cannot be verified") {
 		t.Fatalf("gap marker: %+v", gap)
 	}
@@ -367,5 +367,30 @@ func TestHistoryUnsealedEntryLabelled(t *testing.T) {
 	raw, _ := json.Marshal(h)
 	if bytes.Count(raw, []byte(`"unverified":true`)) != 1 {
 		t.Fatalf("wire label: %s", raw)
+	}
+}
+
+// Unverified events are dropped before any verified one.
+func TestFitHistoryUnverifiedFirst(t *testing.T) {
+	h := audit.History{ItemID: "x"}
+	for i := 0; i < 20; i++ {
+		h.Records = append(h.Records, audit.Record{Event: &audit.Event{Seq: uint64(i + 1), Item: strings.Repeat("\x01", 100)}})
+	}
+	h.Records = append(h.Records, audit.Record{Gap: "tail"})
+	for i := 0; i < 40; i++ {
+		h.Records = append(h.Records, audit.Record{Unverified: true, Event: &audit.Event{Seq: uint64(i + 21), Item: strings.Repeat("\x01", 100)}})
+	}
+	full, _ := json.Marshal(audit.History{ItemID: "x", Records: h.Records[:21]})
+	if _, err := fitHistory(&h, len(full)+700); err != nil {
+		t.Fatal(err)
+	}
+	var v int
+	for _, r := range h.Records {
+		if r.Event != nil && !r.Unverified {
+			v++
+		}
+	}
+	if v != 20 || !h.Truncated {
+		t.Fatalf("verified kept %d of 20 (records %d)", v, len(h.Records))
 	}
 }

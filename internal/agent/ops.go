@@ -450,9 +450,10 @@ func (s *Server) opItemHistory(v *vault.Vault, _ *policy.Requester, q *Request) 
 	return Response{OK: true, Data: b}
 }
 
-// fitHistory encodes h, first dropping its oldest events (never a gap
-// marker) until the encoding is at most max bytes: escaped fields can make
-// an answer large (as audit-show, B-16).
+// fitHistory encodes h, first dropping events (never a gap marker) until
+// the encoding is at most max bytes: escaped fields can make an answer
+// large (as audit-show, B-16). Unverified events go first, oldest first,
+// so they never push verified ones out; then the oldest verified ones.
 func fitHistory(h *audit.History, max int) ([]byte, error) {
 	for {
 		b, err := json.Marshal(h)
@@ -462,18 +463,26 @@ func fitHistory(h *audit.History, max int) ([]byte, error) {
 		if len(b) <= max {
 			return b, nil
 		}
-		n := 0
+		var nv, nu int
 		for _, r := range h.Records {
-			if r.Event != nil {
-				n++
+			switch {
+			case r.Event == nil:
+			case r.Unverified:
+				nu++
+			default:
+				nv++
 			}
+		}
+		unverified, n := nu > 0, nu
+		if !unverified {
+			n = nv
 		}
 		if n == 0 {
 			return nil, errors.New("agent: history too large")
 		}
 		drop := n/8 + 1
 		h.Records = slices.DeleteFunc(h.Records, func(r audit.Record) bool {
-			if r.Event != nil && drop > 0 {
+			if r.Event != nil && r.Unverified == unverified && drop > 0 {
 				drop--
 				return true
 			}
