@@ -56,7 +56,7 @@ const exitCodesHelp = `exit codes:
   0  ok
   1  error
   2  usage error
-  3  denied (a confirmation was refused, or wrong item lock password)
+  3  denied (a confirmation was refused, wrong item lock password, or a locked field asked for over SSH or git)
   4  the vault is locked (run coffer unlock)
   5  no way to ask for confirmation (run coffer agent in a terminal)
   6  locked out after too many wrong attempts, or item lock backoff or block (the message says how long)

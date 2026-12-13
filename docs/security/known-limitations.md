@@ -1392,8 +1392,13 @@ attacker normally gets only from a running, unlocked agent.
   passphrase, and when the agent restarts (it is not stored anywhere). Someone
   who can restart the agent and pass its presence gestures can therefore
   start the count over; each guess still costs a gesture and is audited.
-- A request in backoff or blocked is refused before any prompt, is audited,
-  and exits with code 6 (`coffer help`: "item lock backoff or block").
+- A request in backoff or blocked is refused before any prompt and exits
+  with code 6 (`coffer help`: "item lock backoff or block").
+
+- Those refusals are audited like other refusals before a prompt: they are
+  rate-limited and unkeyed (§8, §37), so a burst is written once and the
+  rest only counted ("+N similar suppressed"), not recorded one by one.
+- A lock password is at most 1024 bytes.
 
 **Offline.** Someone who holds the VDK (see §33) and the blob can guess
 without coffer. The only bound is the cost of Argon2id with t=4, m=256 MiB,
@@ -1476,27 +1481,40 @@ is refused before the prompt even when the stored value would fit.
 survives renames and works for a deleted item's ID). Its reach is limited:
 
 - **Other machines.** The audit log is per machine. Events on other machines
-  that hold a copy of the vault are out of reach and the history says so.
+  that hold a copy of the vault are out of reach. History marks this only
+  where the log shows it: a restored or adopted vault (a restore or enroll
+  entry) gets a gap marker for the time before. A machine that merely holds a
+  copy gets no marker.
 - **Side logs that do not verify are not shown.** The current log is read
   after verification. A side log (`.tampered-*`, `.before-restore-*`,
   `.previous-*`) is shown only if its SHA-256 equals one recorded in a
-  **keyed** entry of the current log that starts it (a restore, enrollment
-  or quarantine entry at the start of the log, or right after a rebase or
-  quarantine marker). Otherwise history shows a gap marker naming the file
+  **keyed** entry of the current log: a log-rebased entry (anywhere in the
+  log), or a restore or enroll entry that starts the log (entry 1, or the one
+  right after a quarantine marker and its rebase entry). The log-quarantined
+  entry itself anchors nothing. Otherwise history shows a gap marker naming the file
   and the reason, and shows none of its entries. Several unanchored side
   logs are collapsed into one marker with their count. There is no
   transitive anchoring: a side log that is only anchored by another side
   log is not shown.
-- **Unsealed entries are listed apart.** Entries not covered by the log key
-  (written while the vault was locked, §8) are never shown as verified.
+- **Unsealed entries are listed apart.** Entries after the last keyed entry
+  are not covered by the log key. They are entries written while the vault
+  was locked (§8) and refusals written before any prompt while it was
+  unlocked (for example the item-lock backoff and block refusals of §34),
+  until a keyed entry follows. They are never shown as verified.
   They follow a gap marker, are labelled unverified, and have their own
   bounded share of the output, so they cannot push verified events out.
 - **Side-log reads are capped.** At most 256 MiB of one side log is read; a
   larger one is reported as a gap.
 - **Truncation of the newest entries.** Keyed entries after the vault's
   persisted head can be cut off while the agent is stopped, and verification
-  does not notice (a neighbour of §14, which covers the rollback of the vault file together with its log). History inherits this: the newest events of an item
-  may be missing without a marker. `coffer history --help` says so.
+  does not notice (a neighbour of §14, which covers the rollback of the vault
+  file together with its log). History inherits this: the newest events of
+  an item may be missing without a marker. `coffer help` says so, in the
+  `history` line.
+- **Long answers are trimmed.** The agent keeps a history answer within its
+  response limit. When it is too large, it drops unverified events first
+  (oldest first), then the oldest verified ones, never a gap marker, and
+  sets a "truncated" flag in the answer.
 - **Suppressed refusals are counted, not listed.** A refusal a requester can
   trigger at will (a request refused before any prompt) is rate-limited. The
   entries that were not written are only counted, in the next entry as
@@ -1514,9 +1532,10 @@ survives renames and works for a deleted item's ID). Its reach is limited:
 - **The vault body.** The first save after upgrade writes the v2 body (a
   structural counter checkpoint, as in Plan 1). An older coffer cannot read
   it. The header format is unchanged.
-- **The audit log.** Once a v2 entry is written (entries now carry `v`,
-  `field` and `action`), an older coffer's reader rejects the unknown
-  fields: it treats the log as tampered and would **quarantine** it and
+- **The audit log.** Every entry the new binary writes carries `v`: 2 (and
+  may carry `field` and `action`). An older coffer's reader rejects those
+  unknown fields from the first new entry on, so the **whole log** becomes
+  unreadable to it, not only the new entries: it treats the log as tampered and would **quarantine** it and
   start a new one. Nothing is lost on disk, but the history is then split
   and the older binary would show it as damage.
 - **What to do.** Keep a backup (and a copy of the audit log) taken before

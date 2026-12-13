@@ -491,7 +491,7 @@ func TestUsageListsItemCommands(t *testing.T) {
 	}
 	// The exit-code list names the item-lock cases (P8).
 	for _, want := range []string{
-		"3  denied (a confirmation was refused, or wrong item lock password)",
+		"3  denied (a confirmation was refused, wrong item lock password, or a locked field asked for over SSH or git)",
 		"6  locked out after too many wrong attempts, or item lock backoff or block (the message says how long)",
 	} {
 		if !strings.Contains(h.out.String(), want) {
