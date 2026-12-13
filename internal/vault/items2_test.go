@@ -289,8 +289,8 @@ func TestPutRejectsLockedLevel(t *testing.T) {
 	v, _ := e.create(t)
 	err := v.Put(Item{Name: "card", Type: TypeCard, Fields: []Field{{Name: "pin", Kind: KindPIN, Level: LevelLocked}}},
 		map[string][]byte{"pin": []byte("1234")})
-	if err == nil || !strings.Contains(err.Error(), "locked fields need an item lock") {
-		t.Fatalf("locked level: %v", err)
+	if !errors.Is(err, ErrLockPasswordNeeded) {
+		t.Fatalf("locked level without a lock password: %v", err)
 	}
 	if len(v.Items()) != 0 {
 		t.Fatal("refused put stored an item")

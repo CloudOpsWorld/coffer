@@ -6,7 +6,6 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -906,6 +905,10 @@ func (v *Vault) encodeHeaderBytes(hb, vaultID []byte, bodyGen uint64) ([]byte, e
 	return v.encodeBody(hb, vaultID, bodyGen, v.logKey, v.oldLogKeys)
 }
 
+// bodyPlainHook (tests) sees every body plaintext encodeBody seals; it
+// must copy what it keeps (the buffer is wiped).
+var bodyPlainHook func([]byte)
+
 // encodeBody is encodeHeaderBytes with the body's audit-log key and
 // retired log keys given. Caller holds the lock.
 func (v *Vault) encodeBody(hb, vaultID []byte, bodyGen uint64, logKey, oldLogKeys []byte) ([]byte, error) {
@@ -936,6 +939,9 @@ func (v *Vault) encodeBody(hb, vaultID []byte, bodyGen uint64, logKey, oldLogKey
 		return nil, err
 	}
 	defer secmem.Wipe(bb)
+	if bodyPlainHook != nil {
+		bodyPlainHook(bb)
+	}
 	sealed, err := sealUnder(v.vdk, infoBody, bb, hb)
 	if err != nil {
 		return nil, err
@@ -1372,91 +1378,6 @@ func (v *Vault) ItemsMigrated() bool {
 	return v.itemsMigrated
 }
 
-// Put adds an item (empty ID) or updates the item with it.ID, bumping its
-// Version. it.Fields is the item's complete ordered field list: a field not
-// listed is removed. Each field's value is values[Name] if given (new
-// values are checked with ValidateValue), else, on update, the current
-// value of the field named From (or Name if From is ""), else Put fails.
-// A values key that names no listed field is an error. Field.Value is
-// ignored. Every secret field is sealed again at the new version. The
-// caller keeps ownership of values. On error nothing changes.
-//
-// Limits: MaxFields fields with valid, unique names; file values count
-// against MaxVaultFiles across the vault. Locked fields need an item lock
-// (not in this version: LevelLocked is refused, and so is an update of an
-// item that has a lock).
-func (v *Vault) Put(it Item, values map[string][]byte) error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	if v.closed {
-		return ErrClosed
-	}
-	if it.Name == "" || !it.Type.valid() {
-		return errors.New("vault: item needs a name and a valid type")
-	}
-	if len(it.Name) > MaxNameLen {
-		return fmt.Errorf("vault: item name is %d bytes (limit %d)", len(it.Name), MaxNameLen)
-	}
-	if it.Policy.Mode == "" {
-		it.Policy.Mode = PolicyConfirm
-	}
-	if err := it.Policy.validate(); err != nil {
-		return fmt.Errorf("vault: %w", err)
-	}
-	if err := checkPolicyType(it.Policy, it.Type); err != nil {
-		return err
-	}
-	if err := checkFieldList(it.Fields, values); err != nil {
-		return err
-	}
-	idx := -1
-	if it.ID != "" {
-		if idx = v.findID(it.ID); idx < 0 {
-			return ErrNotFound
-		}
-	}
-	for i := range v.items {
-		if i != idx && v.items[i].Name == it.Name {
-			return ErrExists
-		}
-	}
-	t := now().UTC()
-	rec := itemJSON{
-		ID: it.ID, Name: it.Name, Type: it.Type, Tags: slices.Clone(it.Tags),
-		Policy: it.Policy, Version: 1, Created: t, Updated: t,
-	}
-	var old *itemJSON
-	if idx >= 0 {
-		old = &v.items[idx]
-		if old.Lock != nil {
-			return ErrFieldLocked // Task 3: updates of locked items
-		}
-		rec.Version = old.Version + 1
-		rec.Created = old.Created
-	} else {
-		id := make([]byte, 16)
-		if _, err := rand.Read(id); err != nil {
-			return err
-		}
-		rec.ID = hex.EncodeToString(id)
-	}
-	fields, err := v.buildFields(&rec, old, it.Fields, values)
-	if err != nil {
-		return err
-	}
-	rec.Fields = fields
-	if err := v.checkFileTotal(idx, &rec); err != nil {
-		return err
-	}
-	if idx >= 0 {
-		v.items[idx] = rec
-	} else {
-		v.items = append(v.items, rec)
-	}
-	v.dirty, v.structural = true, true
-	return nil
-}
-
 // checkFieldList checks a Put's field list and values keys.
 func checkFieldList(fields []Field, values map[string][]byte) error {
 	if len(fields) > MaxFields {
@@ -1474,11 +1395,7 @@ func checkFieldList(fields []Field, values map[string][]byte) error {
 		if !f.Kind.Valid() {
 			return fmt.Errorf("vault: field %q has an unknown kind", f.Name)
 		}
-		switch f.Level {
-		case LevelPlain, LevelSecret:
-		case LevelLocked:
-			return errors.New("vault: locked fields need an item lock")
-		default:
+		if !f.Level.Valid() {
 			return fmt.Errorf("vault: field %q has an unknown level", f.Name)
 		}
 		if f.Kind != KindFile && f.FileName != "" {
@@ -1493,79 +1410,11 @@ func checkFieldList(fields []Field, values map[string][]byte) error {
 	return nil
 }
 
-// buildFields makes the field records of rec (whose ID, Version and Type
-// are final) from the Put input; old is the current record on update.
-func (v *Vault) buildFields(rec, old *itemJSON, fields []Field, values map[string][]byte) ([]fieldJSON, error) {
-	out := make([]fieldJSON, 0, len(fields))
-	for _, f := range fields {
-		fj := fieldJSON{Name: f.Name, Kind: f.Kind, Level: f.Level, FileName: f.FileName}
-		val, check, wipe, err := v.fieldValue(old, f, values)
-		if err != nil {
-			return nil, err
-		}
-		if f.Kind == KindFile && fj.FileName == "" && old != nil {
-			if of := old.field(fieldSource(f)); of != nil && of.Kind == KindFile {
-				fj.FileName = of.FileName // a kept file keeps its name
-			}
-		}
-		if check {
-			err = ValidateValue(f.Kind, val, fj.FileName)
-		} else if f.Kind == KindFile && fj.FileName == "" {
-			err = errors.New("vault: invalid file name")
-		}
-		if err == nil {
-			if f.Level == LevelPlain {
-				fj.Value = bytes.Clone(val)
-			} else {
-				err = sealField(v.vdk, v.hdr.VaultID, rec, &fj, val)
-			}
-		}
-		if wipe {
-			secmem.Wipe(val)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("field %q: %w", f.Name, err)
-		}
-		out = append(out, fj)
-	}
-	return out, nil
-}
-
 func fieldSource(f Field) string {
 	if f.From != "" {
 		return f.From
 	}
 	return f.Name
-}
-
-// fieldValue returns the value of Put input field f: the new value from
-// values (check: validate it), or the kept value of its source field in old
-// (check only if the kind changed; wipe: it was opened here).
-func (v *Vault) fieldValue(old *itemJSON, f Field, values map[string][]byte) (val []byte, check, wipe bool, err error) {
-	if nv, ok := values[f.Name]; ok {
-		return nv, true, false, nil
-	}
-	var of *fieldJSON
-	if old != nil {
-		of = old.field(fieldSource(f))
-	} else if f.From != "" {
-		return nil, false, false, fmt.Errorf("vault: field %q: From needs an existing item", f.Name)
-	}
-	if of == nil {
-		return nil, false, false, fmt.Errorf("vault: field %q has no value", f.Name)
-	}
-	changed := of.Kind != f.Kind || f.FileName != "" && f.FileName != of.FileName
-	switch of.Level {
-	case LevelPlain:
-		return of.Value, changed, false, nil
-	case LevelSecret:
-		s, err := openField(v.vdk, v.hdr.VaultID, old, of)
-		if err != nil {
-			return nil, false, false, err
-		}
-		return s, changed, true, nil
-	}
-	return nil, false, false, ErrFieldLocked
 }
 
 // checkFileTotal refuses rec if the file values of the vault, with rec in
@@ -1906,8 +1755,9 @@ func (v *Vault) rekeyLocked(rotateRecovery bool) (rk *recovery.Key, err error) {
 }
 
 // resealItem returns a copy of it with every secret field sealed again
-// under newVDK (Rekey). Locked fields stay in the lock blob, which the VDK
-// does not seal (Task 3 re-seals its outer layer).
+// under newVDK (Rekey). The item lock is kept byte for byte: its blob is
+// sealed under the item lock key, not the VDK (the body around it is
+// sealed again under newVDK by the next Save).
 func resealItem(oldVDK, newVDK, vaultID []byte, it *itemJSON) (itemJSON, error) {
 	out := *it
 	out.Fields = slices.Clone(it.Fields)
