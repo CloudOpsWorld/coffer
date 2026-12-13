@@ -1,0 +1,66 @@
+# Vault items v2: rulings made during the build
+
+Every decision taken on the owner's behalf while building docs/superpowers/plans/2026-12-13-vault-items-v2.md, in the order made, copied from the build ledger. Each states what it costs if wrong where the ledger recorded it.
+
+- Ruling P1 (T7): add internal/agent/auditb_test.go to Task 7 files (mechanical: new itemID arg "") — cost if wrong: none.
+- Ruling P2 (T5/T6): ErrNotFound joins detailCodes; fail() returns `not found: item has no field "x"`; Task 5 test asserts the client round-trip message.
+- Ruling P3 (T3): PreparePut/PrepareLockSet/PrepareLockChange refuse a blob > MaxLockBlob before apply; add TestLockBlobTooLargeRefused.
+- Ruling P4 (T3/T6): PreparePut takes newLockPass whenever the final item has locked fields and no lock (new AND existing items); Task 6 audits it as lock-set; one test each in T3 and T6.
+- Ruling P5 (T9): side logs shown as verified only if their SHA-256 matches one recorded in a verified entry of the current log (quarantine/restore/init move-aside); else a gap marker "side log not anchored by the current log; its tail cannot be verified" and entries not shown; test with a truncated .before-restore-* file. (Spec §12 anti-goal.)
+- Ruling P6 (T10): `--field name=value` with a name not in the template/custom fields creates a plain text field (multiline if it has a newline); --custom only to pick kind/level; existing edit merge semantics kept; add to T10 text+tests.
+- Ruling P7 (T5): plain-field reveal/copy is not prompted and not audited (values are already visible in lists) — accepted; documented in known-limitations ("history lists secret and locked releases only") in T11 — cost if wrong: an auditor wants plain copies logged; one-line change later.
+- Ruling P8 (T6/T10/T11): ErrLockedOut/exit 6 reused for item-lock backoff; T11 rewords exit 6 help to include "item lock backoff or block"; T10 test that the message names the wait.
+- Ruling P9 (T4/T5/T8): no KindTOTP — Kind reveal + Action totp (spec §7 "new kinds only where none fits"); KindItemLock stays.
+- Ruling P10 (T2): migrate v1 Fields keys in sorted order; determinism assertion in TestMigrateSanitizesFieldNames.
+- Ruling P11 (T1): do not redeclare TypeSSHKey; every const typed (FieldKind/Level/ItemType).
+- Ruling P12: commit trailer stays `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>` (the harness attribution in this session; the scan's "Sonnet" claim was the scanner's own context) — plan text is correct.
+- Ruling (T2 c1): generator committed then deleted — accepted (recoverable from history) — cost: none.
+- Ruling (T2 c2): compat field name "secret" for custom items until Task 5 removes the compat path — accepted.
+- Ruling (T2 c3): CLI shows v2 type names; v1 names stay input aliases — accepted.
+- Ruling (T2 c4): a v1 item whose seal does not open → whole vault ErrFormat stays (the body is authenticated; a failing seal is tampering). But the 128-field limit is a WRITE-time limit only (plan: values checked on write, never on open): migration must not refuse a legacy item for exceeding it — cost if wrong: a large legacy item makes the vault unopenable.
+- Ruling (T2 c5/c7): requests that are certain to fail (get of a field that does not exist, e.g. a migrated empty v1 secret; type change whose kept value fails the new kind) must be refused BEFORE the presence prompt — prompting and then failing trains users to approve blindly.
+- Ruling (T2 c6): stricter validation on edit of migrated values (url scheme, field names, \r) accepted; existing values are kept byte for byte.
+- Ruling (T2 scan MEDIUM, validation oracle): pre-prompt checks must never decrypt or validate a secret-level kept value (c7 checkKept). Pre-prompt: plain values may be value-checked; secret values are judged by KIND only — a type change is refused pre-prompt if the kept field's old kind differs from the new kind and the new kind is not a superset (password/multiline/text accept any single/multi-line value per kinds.go); otherwise the value is validated by Put after the prompt. Supersedes the value-based part of c7 for secret fields. Fix round 2.
+- Ruling (T3 c1): descriptor includes file name (stricter than brief) — accepted; integrity of a locked file's name is desirable — cost: none.
+- Ruling (T3 c3): MaxLockBlob refusal after decrypt for already-locked items is unavoidable (sizes unknown until the password opens the blob) — accepted; it is after presence+password, not a pre-prompt oracle.
+- Ruling (T3 c4): ErrItemChanged on concurrent direct Put — accepted (agent serialises).
+- Ruling (T3 c5): Task 6 must implement pre-prompt checks for lock set/change/remove (carry the report's precondition list into the Task 6 dispatch).
+- Ruling (T3 c2/c6/c7): accepted as reported.
+- Ruling (T3 minor 1 promoted): itemlock.go:771 ignoring ok from lockedKnown() is fail-open (would silently drop a lock) — must fail closed; folded into fix round 1 — cost: tiny.
+- Ruling (T3 ⚠️ transfer): add a test that a lock blob survives a device transfer byte for byte (fix round 1).
+- Ruling (T3 ⚠️ one derivation at a time, KDF floor, lock-op pre-prompt checks): carried into Task 6 dispatch.
+- Ruling (T5 c1/c2/c3/c4/c5/c6/c7): accepted as reported — ErrBadRequest detail code; Field.Size from seal length (lengths are visible on disk, not an oracle); client-side refusal of 2×1 MiB put; ssh-sign always gated; private-key copy gated as export, audited as copy; custom items have no Main field.
+- Ruling (T5 I2): option (a) — CLI get/run fall back to field "secret" for custom items, with a test — keeps "CLI behaviour unchanged".
+- Ruling (T5 edit-to-custom): leave as is (refused pre-prompt, same as before Task 5); Task 10 CLI decides how custom items are created/converted — carry to Task 10 dispatch.
+- Ruling (T6 c1): re-check kept; test hook counts lock sections — accepted.
+- Ruling (T6 c2): presence-approved entry only when an existing lock password is checked — accepted (creation writes its own entries).
+- Ruling (T6 c3): a put that drops a lock must record Action lock-remove (mirror of P4) so per-item history shows the lock going away — fix before review (cost: few lines).
+- Ruling (T6 c4): a release missing its lock password is certain to fail without secrets → refused before the prompt AND audited (denied, attempted Action, Field), same as mutations — overrides the brief's "not audited" for consistency of per-item history.
+- Ruling (T6 ⚠️ backoff): spec §6 "1 s → 15 min" is read as a cap; with the 10-failure block the longest wait is 256 s — brief stands; Task 11 documents the actual schedule — cost if wrong: a steeper schedule, one constant.
+- Ruling (T6 ⚠️ -race): cannot run here (no cgo); listed as unverified in the final report.
+- Ruling (T7 c1): no TDD RED evidence — reviewer to check the new tests are load-bearing (would fail without the code); fix round adds mutation evidence if not.
+- Ruling (T7 c2/c3/c4): accepted — all SSH refusals carry Field private-key / Action ssh-sign; only a locked private key yields item-locked; non-login/api-token items refused for git before the prompt.
+- Ruling (T8 c1): a plain-level totp field gives a code unprompted and unaudited — accepted, consistent with P7 (the seed is already visible via show at that level; the user chose plain) — cost if wrong: audit one more action.
+- Ruling (T8 c2): RFC 6238 vectors from the brief match RFC Appendix B (pre-flight checked them) — accepted.
+- Ruling (T8 c3/c4): accepted.
+- Ruling (T9 scan MEDIUM x2, forged history): (1) an anchor is accepted only from a KEYED restore/enroll/log-quarantined entry, and a restore/enroll anchor only where it starts the log (first entry, or the entry right after a rebase/quarantine marker); the side file's whole-file SHA-256 already pins its tail. (2) Entries not covered by a key MAC (unkeyed entries, in the current log and in side logs) are never shown as verified: they go in a separate section behind a gap marker "N entries after seq X are not sealed by the log key and cannot be verified", each flagged Unverified in the Record; clients render the label. Tests for both.
+- Ruling (T9 c1/c2): no transitive anchoring; unkeyed log-quarantined anchors nothing (enroll-with-leftover own log shows a not-anchored marker) — accepted: conservative, the gap is shown, never hidden — cost if wrong: some old history hidden behind a marker.
+- Ruling (T9 c3): unkeyed entries before a keyed entry count as covered by that entry's MAC through Prev — accepted (chain property). Side-log tails flagged unverified per ruling.
+- Ruling (T9 M-0, ⚠️ §12): adopt — every anchor whose file is absent, or whose file fails the SHA comparison (incl. another vault's or all-unkeyed log), gets an explicit marker naming that anchored file; compare the SHA before any silent skip.
+- Ruling (T9 M-1): adopt — unverified entries must not push verified events out: limit applies to verified events, unverified ones get their own bounded share.
+- Ruling (T9 M-2): adopt — collapse unanchored side files into one "N unanchored side logs" marker.
+- Ruling (T9 M-3): adopt — wording "N of this item's entries after seq X are not sealed…".
+- Ruling (T9 fix c1-c3): symlink and FIFO cases not run on this Windows host (listed unverified in final report); 256 MiB side-log cap accepted (documented).
+- Ruling (T10 c1): status + list before each release accepted only if refusals on a locked vault / missing item are still audited as the attempted action (reviewer to confirm); cost: one list round trip.
+- Ruling (T10 c2): item-lock without --fields locks every secret field; --change also asks "I understand" — accepted.
+- Ruling (T10 c3): edit --field on a secret-level template field refused (instead of creating plain) — accepted (never downgrade silently).
+- Ruling (T10 c4): extra files accepted; items.go ~770 lines → deferred minor.
+- Ruling (T10 c5): a test that depends on wall-clock backoff timing is not acceptable in this suite — make it deterministic (fix round).
+- Task 11: review — spec ✅, I1 false claim (history --help). Ruling: docs are audit evidence, so all 7 minor inaccuracies are folded into fix round 1 (docs-only, cheap). Fix round 1 dispatched.
+- Task 12: implementer DONE_WITH_CONCERNS 94892ee. Ruling (T12 c1): step reorder in TestItemLockEndToEnd accepted (keeps every brief check, avoids clock dependence per T10 c5).
+- Ruling (T12 fix): on-disk body is encrypted; v2 write proven by generation bump + reopen in e2e and by vault unit tests (writer emits only v2) — accepted.
+- Ruling (FR-1): supersedes T9 c3 — "verified" is decided by e.Keyed only; every unkeyed event is labelled unverified even after a later seal; additionally an unkeyed entry carrying an item id that is not a denied/refusal entry is treated as tampering by verification. Spec §12 — cost if wrong: legitimate locked-vault refusals show as unverified (truthful).
+- Ruling (FR-2): fix as the review describes (one non-blocking regular-file opener everywhere, streaming Open, field clip to writer cap, ring buffer, byte budget across side logs incl. N-1).
+- Ruling (FR-3): deleting an item with a lock keeps needing presence only (a forgotten item password must not make an item undeletable); document in known-limitations and make the prompt reason say the item has an item lock — cost if wrong: one gesture destroys locked data (backups exist).
+- Ruling (FR-4..10): fix as the review describes (unify Decision for missing lock password; oversized lock password = badRequest on both paths; follow-up lock-set/remove audit failure handled like other audit failures; marker count; untested properties; url/email/date secret values not copied to strings; docs/comments).
+- Final re-review: findings 1-10 ADDRESSED. Residual Important (parked, surfaced to user): the current audit.log has no size cap and is read in full under s.mu; a same-user process can grow it with unkeyed lines; idle/screen-lock/sleep locking waits for s.mu (≈15 min for a 10 GB log). Ruling: parked for the user's decision — real and load-bearing for the lock-on-screen-lock guarantee; recommended fix: snapshot size under s.mu and read outside it, plus a cap on concurrent history/verify reads.
