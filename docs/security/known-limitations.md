@@ -1683,11 +1683,10 @@ any I/O in progress:
   verify`) or an unlock's log check, which then stop;
 - the secret a request carries (a put's values, item lock passwords,
   passphrases, a PIN) for as long as its operation runs. The operation
-  reads it only as a private copy for one step (a parse, sealing values,
-  a key derivation, a device call), zeroed when that step ends and never
-  held across a file write. A step that has not started when the lock
-  lands does not run: the operation stops with "locked" before it changes
-  anything. A change the operation already made (saved) stands and is
+  reads it only as a private copy for one step, zeroed when that step
+  ends (the step bound is under "Limits"). A step that has not started
+  when the lock lands does not run: the operation stops with "locked"
+  before it changes anything. A change the operation already made (saved) stands and is
   answered as a success, with an audit error if its audit entry could not
   be written; a new recovery key is the exception (see below). A device
   PIN is enrolled only if no lock happened since the operation began, and
@@ -1695,12 +1694,17 @@ any I/O in progress:
   stops before it asks the device (no TPM attempt is counted for it);
 - a prepared device key-encryption key (passphrase change, device
   upgrade), and a new recovery key (see below);
+- a prepared item change (a put with an item lock, an item lock set,
+  change or removal: its values and its sealed lock) and a revealed
+  locked value, while the operation waits for the agent's lock after the
+  derivation;
 - a revealed value or field an operation holds while it writes its audit
   entry.
 
 The unlock passphrase is wiped by the unlock itself as soon as the vault
 is opened (wiping it during the key derivation would count as a wrong
-passphrase).
+passphrase); until then it is held across the device's unlock prompt
+too.
 
 The agent does this through a registry whose lock is never held across
 I/O, a key derivation or a prompt; the vault's secrets have their own lock
@@ -1744,12 +1748,37 @@ holds; it still opens with the passphrase and device.
   it read from the vault before it hands it to its audit write (parked
   from then on); the answer being encoded and sent (the connection's
   watchdog bounds the send); and the private copy of the request's secret
-  for the one step that uses it. That step is CPU work or a device call,
-  never a file write: an item lock's or the passphrase's Argon2id
-  derivation (about a second, 256 MiB; its internal state and the derived
-  key live until it ends too), a device (TPM) call, and in `device-upgrade`
-  the device's own prompt, which can last as long as the user takes. The
-  operation then fails ("locked") unless its change was already made.
+  for the one step that uses it. The step bound:
+  - A copy is taken only once the step holds what it needs: a vault call
+    first reads the vault's state under the vault's lock, then takes the
+    copy. It never waits with a copy for a lock that another operation's
+    file write can hold (the vault's lock during a save, the agent's
+    lock). Steps that take their copy while holding the agent's lock (the
+    checks before the prompt, sealing a plain put's values, the device
+    PIN's enrollment) cannot meet a save of the open vault, which always
+    runs under that lock.
+  - The step is CPU work: a parse, sealing values, or an Argon2id
+    derivation (about a second at 256 MiB for the vault passphrase; an
+    item lock's per its parameters). Its internal state and the derived
+    key live until it ends.
+  - No copy of the request's secret exists while the presence prompt
+    that approves the operation is shown, and no copy of a passphrase is
+    held across a device call or a platform prompt (Windows Hello, the
+    Secure Enclave). A backend that prompts is
+    asked first and the passphrase taken after it, so nothing derived from
+    the passphrase crosses the prompt either. A TPM (no prompt) is asked
+    after the derivation: the derived key, and the TPM authorisation
+    derived from it, live across that TPM call only.
+  - A device PIN lives until the enrollment derives the PIN object's
+    authorisation from it (it is zeroed then); the authorisation lives
+    across the TPM call and is zeroed before the PIN object's handle
+    file is written.
+  - What a step produces and the operation then holds while it waits (a
+    prepared key-encryption key, item change, revealed locked value or
+    recovery key) is registered and wiped by a lock (see above).
+
+  An operation whose step was under way when the lock landed fails
+  ("locked") unless its change was already made.
 - A request that arrives after a lock while an operation holds the
   agent's lock waits with its secret until it can run; a later lock
   zeroes it.
