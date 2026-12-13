@@ -126,7 +126,8 @@ func (m *machine) env() []string {
 		}
 		env = append(env, kv)
 	}
-	env = append(env, "COFFER_HOME="+m.home)
+	// Item locks with the cheapest Argon2id (8 MiB) instead of 256 MiB.
+	env = append(env, "COFFER_HOME="+m.home, "COFFER_TEST_LOCK_KDF=min")
 	if m.tpmSock != "" {
 		env = append(env, "COFFER_TEST_TPM_SOCKET="+m.tpmSock)
 	} else {
