@@ -14,6 +14,7 @@ import (
 // so tests can observe and slow them).
 var (
 	openFullLog       = audit.OpenStop
+	openFreshLog      = audit.OpenFresh
 	quarantineLogFile = audit.QuarantineStop
 )
 
@@ -82,11 +83,13 @@ func quarantineLog(path string, v *vault.Vault, keys [][]byte, hs uint64, hm []b
 	if err != nil {
 		return nil, "", 0, nil, fmt.Errorf("agent: quarantine audit log: %w", err)
 	}
-	// The log has been moved: finish without the stop (the fresh log is two
-	// entries), so a lock now cannot leave it un-rebased with no saved head,
-	// which the next unlock would quarantine again, losing the anchor of
-	// the first quarantined file.
-	l, err := openFullLog(path, vaultID, nil)
+	// The log has been moved: finish without the stop, so a lock now cannot
+	// leave it un-rebased with no saved head, which the next unlock would
+	// quarantine again, losing the anchor of the first quarantined file.
+	// The fresh log holds a few entries: every read of it is capped
+	// (audit.OpenFresh), so a large file another process puts at the path
+	// meanwhile fails the unlock instead of being read with no stop.
+	l, err := openFreshLog(path, vaultID)
 	if err != nil {
 		return nil, "", 0, nil, err
 	}

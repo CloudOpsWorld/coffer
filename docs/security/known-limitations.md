@@ -1573,11 +1573,18 @@ survives renames and works for a deleted item's ID). Its reach is limited:
   vault is usable; a lock request stops it and refuses the unlock, and the
   opened vault is closed before anything else is written. Once the old log
   has been moved aside (quarantine), the unlock finishes starting the new
-  one even if a lock arrives, so the moved log keeps its anchor. Every lock
-  path counts the lock before it waits for the agent's lock. Writing an
+  one even if a lock arrives, so the moved log keeps its anchor; that new
+  log is read only up to 64 KiB (it holds a few entries), and a larger file
+  found there makes the unlock fail. A quarantine done by an unlock that a
+  lock then refused is noted in agent.log and reported by the next unlock.
+  A `coffer lock`, a screen lock or sleep, the loss of the lock-event
+  watcher and a shutdown count the lock before they wait for the agent's
+  lock (idle locking needs no count: it only fires while the vault is
+  unlocked, when no unlock is under way). Writing an
   entry never re-reads the log (the running log keeps the newest sequence
   number and MAC in memory). While the vault is locked the agent opens the
-  log at its last line only (the next unlock checks all of it); a log that
+  log at its last line only (the next unlock checks all of it), and reads
+  nothing from the vault file for it; a log that
   does not end in a complete line is then not written to, and those
   locked-time entries are dropped (noted in agent.log) until the next
   unlock repairs it. Only `audit show` still reads the log under the

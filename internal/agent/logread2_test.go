@@ -205,8 +205,10 @@ func TestLockAfterQuarantineMoveKeepsRebase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.LogQuarantined != "" {
-		t.Fatalf("second quarantine: %s", info.LogQuarantined)
+	// The quarantine done by the refused unlock is reported now (it was
+	// not lost), and nothing was quarantined a second time.
+	if info.LogQuarantined != moved {
+		t.Fatalf("unlock reports quarantine %q, want %q", info.LogQuarantined, moved)
 	}
 	sides, err := audit.SideLogs(e.logPath)
 	if err != nil || len(sides) != 1 {

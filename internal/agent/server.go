@@ -123,9 +123,11 @@ type Server struct {
 	// lockEvents counts OS lock events (and the loss of their stream),
 	// user lock and shutdown requests, locked or not: an unlock that was
 	// under way when one arrived is refused (final-review M2, B-09).
-	// Atomic, and bumped BEFORE taking s.mu on every lock path, so an
-	// unlock under way sees it at once, and its log open, which runs
-	// without s.mu, stops at its next read.
+	// Atomic, and bumped BEFORE taking s.mu by `lock`, lock events,
+	// events-lost, shutdown and the end of Serve, so an unlock under way
+	// sees it at once, and its log open, which runs without s.mu, stops at
+	// its next read. (Idle locking does not bump it: it fires only while
+	// unlocked, when no unlock is under way.)
 	lockEvents atomic.Uint64
 	// closes counts vault closes (closeVault; written under s.mu): a
 	// whole-log read that runs without s.mu stops at its next read once
@@ -143,6 +145,10 @@ type Server struct {
 	logOpening     chan struct{}
 	pendingLocked  []audit.Event
 	pendingDropped int
+	// missedQuarantine is the quarantined log of an unlock that a lock
+	// then refused (the quarantine itself completes): the next unlock
+	// reports it, so the notice is not lost. s.mu.
+	missedQuarantine string
 
 	connMu sync.Mutex
 	conns  map[net.Conn]bool // value: SSH agent connection
@@ -486,18 +492,17 @@ var openTailLog = audit.OpenTail
 // writeLocked is appendLocked without the shutdown and log-open checks.
 // It reports whether the log could be opened. With no log open it opens
 // one at its tail only (audit.OpenTail): it runs under s.mu, so it must
-// never read the whole log; the next unlock checks all of it.
+// never read the whole log. Nor does it read the vault file: a FIFO or a
+// huge file at the vault path would stall s.mu. It only checks that a
+// vault exists (Stat opens nothing), and the tail-only Log needs no vault
+// id: it takes unkeyed entries only. The next unlock checks the whole log.
 func (s *Server) writeLocked(e audit.Event) bool {
 	if s.log == nil {
-		b, err := os.ReadFile(s.Vault)
-		if err != nil {
-			return false
+		if _, err := os.Stat(s.Vault); err != nil {
+			return false // no vault: nothing to audit
 		}
-		fi, err := vault.InspectFile(b)
-		if err != nil {
-			return false
-		}
-		if s.log, err = openTailLog(s.Log, fi.VaultID); err != nil {
+		var err error
+		if s.log, err = openTailLog(s.Log, nil); err != nil {
 			s.log = nil
 			auditDropped(e, err)
 			return false

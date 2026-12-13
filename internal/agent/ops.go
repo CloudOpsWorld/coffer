@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"slices"
 	"strconv"
@@ -179,8 +180,8 @@ func (s *Server) opStatus() Response {
 // (e.g. a restore renaming the log aside) finds it open once the agent has
 // answered. Serve ends after the answer is written (serveConn). If an
 // unlock is opening the log meanwhile, it is waited for: the bump of
-// lockEvents stops that open at its next read, and it leaves the log
-// closed (openLogUnlocked).
+// lockEvents stops that open at its next read, and the unlock leaves the
+// log closed (endLogOpen) before shutdown answers.
 func (s *Server) opShutdown(r policy.Requester) {
 	s.lockEvents.Add(1) // an unlock under way is refused (B-09); before s.mu, so at once
 	s.mu.Lock()
@@ -240,6 +241,12 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 		quarantined, err = s.openLogUnlocked(v, lockEvents)
 		if ab := aborted(); err != nil || ab {
 			v.Close() // first: no decrypted vault while the queued events are written
+			if quarantined != "" {
+				// The quarantine completed: do not lose the notice.
+				log.Printf("coffer agent: the audit log failed verification and was moved aside to %s "+
+					"(the unlock was then refused)", quarantined)
+				s.missedQuarantine = quarantined
+			}
 			if ab {
 				e := event(audit.KindUnlockFailed, &r)
 				e.Decision, e.Method = "locked", "a lock event, lock or shutdown arrived during the unlock"
@@ -290,6 +297,10 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 		s.discardLocked("unlock", &r)
 		return fail(err)
 	}
+	if quarantined == "" {
+		quarantined = s.missedQuarantine // an earlier, refused unlock's
+	}
+	s.missedQuarantine = ""
 	return okData(UnlockInfo{Weak: v.Weak(), LogQuarantined: quarantined})
 }
 
