@@ -50,7 +50,7 @@ var (
 )
 
 // openVault opens the vault (a variable for tests).
-var openVault = vault.Open
+var openVault = vault.OpenFrom
 
 // saveVault saves v (a variable for tests).
 var saveVault = (*vault.Vault).Save
@@ -150,6 +150,22 @@ func (b *secretBox) copyOut() ([]byte, error) {
 		return nil, ErrLocked
 	}
 	return bytes.Clone(b.b), nil
+}
+
+// passSource is a vault.PassSource over the whole secret in b: a private
+// copy per step, ErrLocked once b was wiped.
+func (b *secretBox) passSource() vault.PassSource {
+	return func(use func([]byte) error) error {
+		c, err := b.copyOut()
+		if err != nil {
+			return err
+		}
+		if b.onCopy != nil {
+			b.onCopy(c)
+		}
+		defer secmem.Wipe(c)
+		return use(c)
+	}
 }
 
 // isWiped reports whether a lock (or the end of the request) wiped b.

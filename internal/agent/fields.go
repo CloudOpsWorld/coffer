@@ -254,7 +254,7 @@ func (s *Server) useField(ctx context.Context, r policy.Requester, q fieldReq, c
 		u.Graceable = false
 		r.Exe = displayExe(r)
 	}
-	method, aerr := s.gate.Authorize(s.presenceCtx(ctx), it, r, u) // may prompt: s.mu not held
+	method, aerr := s.gate.Authorize(s.presenceCtx(ctx, v), it, r, u) // may prompt: s.mu not held
 	if s.afterAuthorize != nil {
 		s.afterAuthorize()
 	}

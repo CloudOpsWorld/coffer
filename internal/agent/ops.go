@@ -16,7 +16,6 @@ import (
 	"coffer/internal/audit"
 	"coffer/internal/hw"
 	"coffer/internal/policy"
-	"coffer/internal/secmem"
 	"coffer/internal/vault"
 )
 
@@ -57,13 +56,15 @@ func argsBounded(q *Request) bool {
 // copy right after, never across file I/O or a wait for s.mu; once the box
 // is wiped, withSecret answers ErrLocked and the operation stops before it
 // changes anything. A committed change is never reported as "locked".
-// Unlock is not boxed: it wipes the passphrase itself right after
-// vault.Open.
+// The unlock passphrase is boxed too (ruling r4g): it waits for the
+// agent's locks in the box, and vault.OpenFrom copies it for the key
+// derivation only (a lock zeroing the box never tears that copy, so it is
+// never counted as a wrong passphrase).
 func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Response {
 	if !argsBounded(q) || len(q.Secret) > maxRequestSecret {
 		return fail(ErrBadRequest)
 	}
-	if len(q.Secret) > 0 && q.Op != "unlock" {
+	if len(q.Secret) > 0 {
 		q.box = &secretBox{b: q.Secret, onCopy: s.secretCopied}
 		q.Secret = nil
 		p := s.wipe.parkBox(q.box)
@@ -76,7 +77,7 @@ func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Res
 	case "status":
 		return s.opStatus()
 	case "unlock":
-		return s.opUnlock(r, q.Secret)
+		return s.opUnlock(r, q)
 	case "lock":
 		s.lockEvents.Add(1) // an unlock under way is refused (B-09); first, so at once
 		s.lockAll("user", &r, false)
@@ -267,9 +268,9 @@ func (s *Server) opShutdown(r policy.Requester) {
 // opUnlock holds unlockMu (not s.mu) across Open, so concurrent unlocks run
 // the KDF once and a loser never sees the winner's counter advance as a
 // rollback; other ops keep running meanwhile.
-func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
-	if len(pass) == 0 {
-		return fail(ErrBadRequest)
+func (s *Server) opUnlock(r policy.Requester, q *Request) Response {
+	if q.box == nil {
+		return fail(ErrBadRequest) // no passphrase
 	}
 	s.unlockMu.Lock()
 	defer s.unlockMu.Unlock()
@@ -291,8 +292,11 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 	}
 	lockEvents := s.lockEvents.Load()
 	s.mu.Unlock()
-	v, err := openVault(s.Vault, pass, s.Backend, s.Counter) // KDF: s.mu not held
-	secmem.Wipe(pass)                                        // not needed any more (handle wipes it again)
+	// The passphrase waited for s.mu in its box, where a lock zeroes it
+	// (the unlock then fails "locked"); Open copies it for the key
+	// derivation only (KDF: s.mu not held).
+	v, err := openVault(s.Vault, q.box.passSource(), s.Backend, s.Counter)
+	q.box.wipe() // not needed any more
 	opened := err == nil
 	closeV := func() {
 		v.Close()
@@ -351,6 +355,9 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 		var le *hw.LockoutError
 		e := event(audit.KindUnlockFailed, &r)
 		switch {
+		case errors.Is(err, ErrLocked):
+			// A lock wiped the passphrase while the unlock waited.
+			e.Decision = "locked"
 		case errors.As(err, &le):
 			e.Decision = "lockout"
 		case errors.Is(err, hw.ErrUnavailable):

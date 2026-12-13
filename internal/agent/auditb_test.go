@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -245,7 +246,7 @@ func TestPresenceGetsPassphraseVerifier(t *testing.T) {
 	if err := c.Lock(); err != nil {
 		t.Fatal(err)
 	}
-	if err := verify(pass); !errors.Is(err, hw.ErrUnavailable) {
+	if err := verify(bytes.Clone(pass)); !errors.Is(err, hw.ErrUnavailable) { // verify may zero its argument
 		t.Fatalf("verifier while locked: %v", err)
 	}
 }

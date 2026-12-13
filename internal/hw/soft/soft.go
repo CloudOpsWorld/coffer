@@ -191,6 +191,7 @@ type verifierKey struct{}
 // presence (NewPresence(false)) uses to check the passphrase typed as the
 // approval. The agent binds it to its open vault (P3): this is how a
 // presence chosen before any vault was open gets the passphrase check.
+// verify may zero pass (the agent keeps it where a lock can wipe it).
 func WithPassphraseVerifier(ctx context.Context, verify func(pass []byte) error) context.Context {
 	return context.WithValue(ctx, verifierKey{}, verify)
 }

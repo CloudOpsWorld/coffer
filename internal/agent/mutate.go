@@ -694,7 +694,7 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 	s.touchLocked()
 	s.mu.Unlock()
 
-	perr := s.Presence.Confirm(s.presenceCtx(ctx), hw.SanitizePrompt(hw.Prompt{
+	perr := s.Presence.Confirm(s.presenceCtx(ctx, v), hw.SanitizePrompt(hw.Prompt{
 		Item: ch.item, Requester: hw.RequesterText(displayExe(r), r.Chain, hw.PromptRequesterMax), Reason: ch.reason}, policy.Clean))
 	var pc *vault.PassphraseChange
 	var dc *vault.DeviceChange

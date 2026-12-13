@@ -580,31 +580,44 @@ func auditDropped(e audit.Event, err error) {
 
 // presenceCtx is ctx for a presence prompt: it carries the passphrase
 // verifier the terminal presence needs (soft.WithPassphraseVerifier; C-01,
-// P3). OS presences ignore it.
-func (s *Server) presenceCtx(ctx context.Context) context.Context {
-	return soft.WithPassphraseVerifier(ctx, s.verifyPresencePassphrase)
+// P3), bound to v, the vault the operation read under s.mu. OS presences
+// ignore it.
+func (s *Server) presenceCtx(ctx context.Context, v *vault.Vault) context.Context {
+	return soft.WithPassphraseVerifier(ctx, func(pass []byte) error {
+		return s.verifyPresencePassphrase(v, pass)
+	})
 }
 
-// verifyPresencePassphrase checks pass against the open vault for the
-// terminal presence. s.mu is taken only to read s.v; the check (KDF,
-// device backend) runs without it. Locked or closed meanwhile:
-// hw.ErrUnavailable. A wrong passphrase is vault.ErrWrongPassphrase;
-// lockout, denial and unavailability pass through; any other failure is
-// hw.ErrUnavailable (the prompt cannot be answered).
-func (s *Server) verifyPresencePassphrase(pass []byte) error {
-	s.lockMu()
-	v := s.v
-	s.mu.Unlock()
-	if v == nil {
+// verifyPresencePassphrase checks pass, the passphrase just typed at the
+// terminal presence, against v for the approval (ruling r4g, P1).
+//
+// pass goes into a secretBox registered in the wipe set at once (the box
+// holds the presence's own buffer, so a lock zeroes that buffer itself);
+// no agent lock is waited for with it: v is the operation's snapshot,
+// checked against s.installed (no s.mu, which an operation may hold across
+// a stuck Save). The vault copies it for the key derivation only, after
+// it read its state (VerifyPassphraseFrom), so no copy waits for v.mu or
+// crosses a device call. A lock meanwhile fails the approval closed
+// (unavailable: the vault was locked). pass is zeroed when this returns.
+func (s *Server) verifyPresencePassphrase(v *vault.Vault, pass []byte) error {
+	box := &secretBox{b: pass, onCopy: s.secretCopied}
+	p := s.wipe.parkBox(box)
+	defer func() {
+		s.wipe.unpark(p)
+		box.wipe()
+	}()
+	if v == nil || s.installed.Load() != v || v.Wiped() {
+		// Locked before the registration (a lock wipes the vaults first,
+		// under the wipe set's lock), or another vault since.
 		return fmt.Errorf("%w: the vault is locked", hw.ErrUnavailable)
 	}
-	err := v.VerifyPassphrase(pass)
+	err := v.VerifyPassphraseFrom(box.passSource())
 	var le *hw.LockoutError
 	switch {
 	case err == nil, errors.Is(err, vault.ErrWrongPassphrase), errors.As(err, &le),
 		errors.Is(err, hw.ErrUnavailable), errors.Is(err, hw.ErrDenied):
 		return err
-	case errors.Is(err, vault.ErrClosed):
+	case errors.Is(err, vault.ErrClosed), errors.Is(err, ErrLocked):
 		return fmt.Errorf("%w: the vault was locked", hw.ErrUnavailable)
 	}
 	return fmt.Errorf("%w: cannot check the passphrase: %v", hw.ErrUnavailable, err)

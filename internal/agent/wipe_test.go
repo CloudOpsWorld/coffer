@@ -17,7 +17,9 @@ import (
 
 	"coffer/internal/audit"
 	"coffer/internal/hw"
+	"coffer/internal/hw/soft"
 	"coffer/internal/ipc"
+	"coffer/internal/secmem"
 	"coffer/internal/vault"
 )
 
@@ -568,12 +570,19 @@ func TestLockDuringUnlockKDFWhileBusy(t *testing.T) {
 	c, c2 := e.client(t), e.client(t)
 	opened := make(chan *vault.Vault, 1)
 	real := openVault
-	openVault = func(p string, pass []byte, be hw.Backend, ctr hw.Counter) (*vault.Vault, error) {
-		e.srv.mu.Lock() // s.mu stuck (as in hung log I/O)
-		if err := c2.Lock(); err != nil {
-			t.Errorf("lock: %v", err)
+	openVault = func(p string, src vault.PassSource, be hw.Backend, ctr hw.Counter) (*vault.Vault, error) {
+		// The lock lands during the key derivation, once Open holds its
+		// private copy (a lock before that stops the open: no vault).
+		inKDF := func(use func([]byte) error) error {
+			return src(func(pass []byte) error {
+				e.srv.mu.Lock() // s.mu stuck (as in hung log I/O)
+				if err := c2.Lock(); err != nil {
+					t.Errorf("lock: %v", err)
+				}
+				return use(pass)
+			})
 		}
-		v, err := real(p, pass, be, ctr)
+		v, err := real(p, inKDF, be, ctr)
 		opened <- v
 		return v, err
 	}
@@ -1366,5 +1375,155 @@ func TestDevicePINEnrollHoldsNoRequestCopy(t *testing.T) {
 	}
 	if live != 0 {
 		t.Fatalf("%d copies of the request's secret live during the enrollment", live)
+	}
+}
+
+// typedPresence is the terminal presence's flow, scripted: on Confirm it
+// "types" the passphrase into a fresh buffer and hands it to the agent's
+// verifier (soft.PassphraseVerifier), after the test says so.
+type typedPresence struct {
+	armed   atomic.Bool // only the armed prompt is scripted; others approve
+	pass    []byte
+	entered chan struct{}
+	release chan struct{}
+	mu      sync.Mutex
+	typed   [][]byte
+}
+
+func (p *typedPresence) Confirm(ctx context.Context, _ hw.Prompt) error {
+	if !p.armed.CompareAndSwap(true, false) {
+		return nil
+	}
+	verify := soft.PassphraseVerifier(ctx)
+	if verify == nil {
+		return hw.ErrUnavailable
+	}
+	p.entered <- struct{}{}
+	<-p.release
+	buf := bytes.Clone(p.pass)
+	p.mu.Lock()
+	p.typed = append(p.typed, buf)
+	p.mu.Unlock()
+	err := verify(buf)
+	secmem.Wipe(buf)
+	return err
+}
+
+// P1 (r4 re-review 3, ruling r4g): the passphrase typed at the terminal
+// presence is in a lock's reach at once, even while another operation's
+// Save is stuck holding s.mu and v.mu: a lock zeroes the typed buffer and
+// every copy, and the approval fails closed.
+func TestPresencePassphraseWipedBehindStuckSave(t *testing.T) {
+	tp := &typedPresence{pass: pass, entered: make(chan struct{}, 1), release: make(chan struct{})}
+	var sc *stallCounter
+	var cmu sync.Mutex
+	var copies [][]byte
+	e, c := wipeEnv(t, func(s *Server) {
+		sc = newStallCounter(s.Counter)
+		s.Counter = sc
+		s.Presence = tp
+		s.secretCopied = func(b []byte) {
+			cmu.Lock()
+			copies = append(copies, b)
+			cmu.Unlock()
+		}
+	})
+	c2, c3 := e.client(t), e.client(t)
+	released := false
+	defer func() {
+		if !released {
+			close(sc.release)
+		}
+	}()
+	tp.armed.Store(true)
+	res := make(chan error, 1)
+	go func() { _, err := c.Get("github"); res <- err }()
+	<-tp.entered // at the prompt, s.mu released
+	sc.armed.Store(true)
+	putRes := make(chan error, 1)
+	go func() {
+		_, err := putMain(c3, PutArgs{Name: "aws", Type: "token"}, []byte("topsecret-value"))
+		putRes <- err
+	}()
+	<-sc.entered // the put's Save holds s.mu and v.mu, stuck
+	close(tp.release)
+	time.Sleep(300 * time.Millisecond) // the passphrase is typed and being checked
+	if err := c2.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	tp.mu.Lock()
+	if len(tp.typed) != 1 {
+		t.Fatalf("%d passphrases typed", len(tp.typed))
+	}
+	if !allZero(tp.typed[0]) {
+		t.Error("the typed passphrase is not zeroed by the lock")
+	}
+	tp.mu.Unlock()
+	cmu.Lock()
+	for _, b := range copies {
+		if !allZero(b) {
+			t.Errorf("a copy of a secret is live after the lock (%d bytes)", len(b))
+		}
+	}
+	cmu.Unlock()
+	close(sc.release)
+	released = true
+	if err := <-res; err == nil {
+		t.Fatal("the reveal was approved across the lock")
+	}
+	<-putRes
+}
+
+// P1, the same for the passphrase an unlock request carries: an unlock
+// waiting for s.mu (held by a stuck Save) has its passphrase in the wipe
+// set, zeroed by a lock; the unlock then fails "locked".
+func TestUnlockPassphraseWipedBehindStuckSave(t *testing.T) {
+	var sc *stallCounter
+	e, _ := wipeEnv(t, func(s *Server) {
+		sc = newStallCounter(s.Counter)
+		s.Counter = sc
+	})
+	c2, c3, c4 := e.client(t), e.client(t), e.client(t)
+	released := false
+	defer func() {
+		if !released {
+			close(sc.release)
+		}
+	}()
+	sc.armed.Store(true)
+	putRes := make(chan error, 1)
+	go func() {
+		_, err := putMain(c3, PutArgs{Name: "aws", Type: "token"}, []byte("topsecret-value"))
+		putRes <- err
+	}()
+	<-sc.entered // the put's Save holds s.mu and v.mu, stuck
+	res := make(chan error, 1)
+	go func() { _, err := c4.Unlock(pass); res <- err }()
+	time.Sleep(300 * time.Millisecond) // the unlock waits for s.mu
+	bufs, _ := parkedNow(e.srv)
+	held := false
+	for _, b := range bufs {
+		held = held || bytes.Equal(b, pass)
+	}
+	if !held {
+		t.Error("the waiting unlock's passphrase is not in the wipe set")
+	}
+	if err := c2.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	bufs, _ = parkedNow(e.srv)
+	for _, b := range bufs {
+		if !allZero(b) {
+			t.Errorf("a parked secret is live after the lock (%d bytes)", len(b))
+		}
+	}
+	close(sc.release)
+	released = true
+	if err := <-res; !errors.Is(err, ErrLocked) {
+		t.Errorf("the waiting unlock across the lock: %v, want ErrLocked", err)
+	}
+	<-putRes
+	if _, err := c2.Unlock(pass); err != nil {
+		t.Fatalf("a fresh unlock: %v", err)
 	}
 }
