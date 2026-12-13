@@ -118,6 +118,10 @@ func subproof(m uint64, d [][32]byte, b bool) [][32]byte {
 }
 
 // VerifyInclusion checks RFC 9162 section 2.1.3.2.
+//
+// Caller contract: size and root must come from a signed (co-signed) tree
+// head, never from the server's proof response. leaf must be computed
+// locally with LeafHash from the entry bytes, never taken from the server.
 func VerifyInclusion(index, size uint64, leaf [32]byte, proof [][32]byte, root [32]byte) error {
 	if len(proof) > MaxProof {
 		return ErrProofTooLong
@@ -152,6 +156,9 @@ func VerifyInclusion(index, size uint64, leaf [32]byte, proof [][32]byte, root [
 }
 
 // VerifyConsistency checks RFC 9162 section 2.1.4.2 for 1 <= m <= n.
+//
+// Caller contract: m, n, rootM and rootN must come from signed (co-signed)
+// tree heads, never from the server's proof response.
 func VerifyConsistency(m, n uint64, rootM, rootN [32]byte, proof [][32]byte) error {
 	if len(proof) > MaxProof {
 		return ErrProofTooLong
