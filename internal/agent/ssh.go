@@ -283,12 +283,18 @@ func (s *Server) SSHKeys(_ policy.Requester) ([]vault.Item, error) {
 // (see use): the allow event is written only once sign has succeeded.
 //
 // b is the connection's session binding (P5). A grace window applies only
-// to a Graceable binding (at least one valid bind, none forwarded). A
-// forwarded connection is always prompted, with "FORWARDED" and the
-// destination host key in the prompt; an unbound one is always prompted
-// too. The audit Method records the binding after "grace"/"presence".
+// to a Graceable binding (at least one valid bind, none forwarded), and
+// the grant is keyed on the bound destination host key (V-AB-01): an
+// approval for one host never lets a connection bound to another sign
+// silently. That matters because a forwarded connection from a local ssh
+// older than 8.9 carries no forwarding bind, so the far end can bind it
+// itself as a direct connection to a host key of its choice; it then gets
+// at most the grace of that host key. A forwarded connection is always
+// prompted, with "FORWARDED" and the destination host key in the prompt;
+// an unbound one is always prompted too, and its prompt says so. The audit
+// Method records the binding after "grace"/"presence".
 func (s *Server) UseSSHKey(ctx context.Context, id, fingerprint string, r policy.Requester, b sshagent.Binding, sign func(secret []byte) (string, error)) error {
-	spec := useSpec{keyFP: fingerprint, use: policy.Use{Action: policy.ActionSign, Graceable: b.Graceable()}}
+	spec := useSpec{keyFP: fingerprint, use: policy.Use{Action: policy.ActionSign, Graceable: b.Graceable(), Destination: b.HostKey}}
 	switch {
 	case b.Forwarded:
 		spec.use.Reason = "FORWARDED ssh sign to"
@@ -299,6 +305,8 @@ func (s *Server) UseSSHKey(ctx context.Context, id, fingerprint string, r policy
 		spec.use.Detail = "host " + b.HostKey + " with key"
 		spec.note = "host " + b.HostKey
 	default:
+		spec.use.Reason = "ssh sign (host unknown)"
+		spec.use.Detail = "no session-bind, key"
 		spec.note = "no session-bind"
 	}
 	_, _, err := s.use(ctx, id, r, audit.KindSSHSign, spec, sign)

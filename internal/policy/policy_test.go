@@ -290,7 +290,7 @@ type presenceFunc func(context.Context, hw.Prompt) error
 
 func (f presenceFunc) Confirm(ctx context.Context, p hw.Prompt) error { return f(ctx, p) }
 
-var sign = Use{Action: ActionSign, Graceable: true}
+var sign = Use{Action: ActionSign, Graceable: true, Destination: "SHA256:hostA"}
 
 // B-01 / P4: a grant made for an SSH signature never covers an export of
 // the private key, an export always prompts with explicit wording and
@@ -377,5 +377,34 @@ func TestSnapshotVoidsStaleUse(t *testing.T) {
 	g.p = presenceFunc(func(ctx context.Context, p hw.Prompt) error { g2.Revoke(it.ID); return nil })
 	if _, err := g.Authorize(context.Background(), it, reqA, u); !errors.Is(err, ErrRevoked) {
 		t.Fatalf("revoke during prompt: %v", err)
+	}
+}
+
+// V-AB-01: a grant is keyed on the destination too: one earned for host A
+// never covers host B, and a graceable use without a destination gets no
+// grace at all.
+func TestGrantIsPerDestination(t *testing.T) {
+	g, fp, _ := setup(nil)
+	it := sshItem(60)
+	hostB := sign
+	hostB.Destination = "SHA256:hostB"
+	noDest := sign
+	noDest.Destination = ""
+	steps := []struct {
+		u    Use
+		want string
+	}{
+		{sign, "presence"}, {sign, "grace"},
+		{hostB, "presence"}, {hostB, "grace"},
+		{noDest, "presence"}, {noDest, "presence"},
+	}
+	for i, st := range steps {
+		m, err := g.Authorize(context.Background(), it, reqA, st.u)
+		if err != nil || m != st.want {
+			t.Fatalf("step %d (%q): %q %v, want %q", i, st.u.Destination, m, err, st.want)
+		}
+	}
+	if fp.n() != 4 {
+		t.Fatalf("prompts=%d, want 4", fp.n())
 	}
 }

@@ -26,8 +26,9 @@ var ErrLocked = fmt.Errorf("policy: locked during prompt: %w", hw.ErrUnavailable
 var ErrRevoked = fmt.Errorf("policy: item revoked during prompt: %w", hw.ErrUnavailable)
 
 // Actions a use is authorised for (audit B-01, pinned interface P4). A
-// grace grant is keyed on (item, exe, action): a grant made for one action
-// never covers another. Only ActionSign is ever graceable, so an SSH
+// grace grant is keyed on (item, exe, action, destination): a grant made
+// for one action never covers another, and one made for one destination
+// (SSH: the bound host key, V-AB-01) never covers another. Only ActionSign is ever graceable, so an SSH
 // signing grant can never release the private key (ActionExport).
 const (
 	ActionSign   = "sign"   // one SSH signature with an ssh-key item
@@ -47,6 +48,12 @@ type Use struct {
 	// valid and not forwarded (P5). An approval of a use that is not
 	// graceable records no grant.
 	Graceable bool
+	// Destination is where the use goes: for ActionSign the SHA256
+	// fingerprint of the connection's bound destination host key. It is
+	// part of the grant key (V-AB-01): a grant earned for one host never
+	// covers a use for another. A graceable use without a Destination gets
+	// no grace (fail closed).
+	Destination string
 	// Reason (optional) replaces the default prompt reason for Action. Keep
 	// it short and fixed: it is cut at hw.PromptReasonMax.
 	Reason string
@@ -67,13 +74,13 @@ type Snapshot struct {
 	ok       bool
 }
 
-type graceKey struct{ item, exe, action string }
+type graceKey struct{ item, exe, action, dest string }
 
 // Gate enforces per-item presence policy. Safe for concurrent use.
 //
 // The mutex is never held across Presence.Confirm. Consequently two
-// concurrent requests for the same (item, exe, action) may both prompt;
-// each approval records a grant (the later expiry wins).
+// concurrent requests for the same (item, exe, action, destination) may
+// both prompt; each approval records a grant (the later expiry wins).
 type Gate struct {
 	p      hw.Presence
 	now    func() time.Time
@@ -132,10 +139,10 @@ func Clean(s string) string { return hw.CleanText(s) }
 func clean(s string) string { return Clean(s) }
 
 // graceWindow is the grace window a use may get: only an SSH signature
-// (ActionSign) the caller marked graceable, with an ssh-key item whose
-// policy is grace.
+// (ActionSign) the caller marked graceable and gave a Destination, with an
+// ssh-key item whose policy is grace.
 func graceWindow(it vault.Item, u Use) time.Duration {
-	if u.Action != ActionSign || !u.Graceable {
+	if u.Action != ActionSign || !u.Graceable || u.Destination == "" {
 		return 0
 	}
 	if it.Type != vault.TypeSSHKey || it.Policy.Mode != vault.PolicyGrace || it.Policy.GraceMinutes <= 0 {
@@ -181,7 +188,7 @@ func (g *Gate) Authorize(ctx context.Context, it vault.Item, r Requester, u Use)
 		return "", fmt.Errorf("policy: no action given")
 	}
 	win := graceWindow(it, u)
-	key := graceKey{it.ID, r.Exe, u.Action}
+	key := graceKey{it.ID, r.Exe, u.Action, u.Destination}
 	g.mu.Lock()
 	snap := u.Snap
 	if !snap.ok {

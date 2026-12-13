@@ -218,3 +218,51 @@ func TestRestrictDestinationRefused(t *testing.T) {
 		t.Fatalf("keys changed: %v", keys)
 	}
 }
+
+// V-AB-01: with a local ssh older than 8.9 a forwarded connection carries
+// no forwarding bind, so the far end can bind it itself (is_forwarding=0,
+// any host key it holds) and it looks local. A grace grant is therefore
+// keyed on the bound destination host key too: approving a signature for
+// host A (the attacker's own key, or the user's routine ssh from the
+// jump host) never lets a connection bound to host B sign silently.
+func TestGraceGrantIsPerHostKey(t *testing.T) {
+	e := newEnv(t, &countingPresence{}, nil)
+	e.unlock(t)
+	e.setGrace(t)
+	hostA, hostB := newHostKey(t), newHostKey(t)
+	bound := func(h hostKey) xagent.ExtendedAgent {
+		c := e.sshClient(t)
+		if _, err := c.Extension(sshagent.SessionBindExtension, h.bindMsg(t, false, false)); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	sign := func(c xagent.ExtendedAgent) int {
+		before := e.p.count()
+		if _, err := c.Sign(e.edPub, []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		return e.p.count() - before
+	}
+	if n := sign(bound(hostA)); n != 1 {
+		t.Fatalf("first sign to host A: %d prompts, want 1", n)
+	}
+	if pr := e.p.last(); !strings.Contains(pr.Item, hostA.fp()) {
+		t.Fatalf("prompt %+v does not name the host key it grants for", pr)
+	}
+	// A self-bound connection to another host key: prompted, and the
+	// prompt names that host.
+	if n := sign(bound(hostB)); n != 1 {
+		t.Fatalf("host B with a grant for host A: %d prompts, want 1", n)
+	}
+	if pr := e.p.last(); !strings.Contains(pr.Item, hostB.fp()) {
+		t.Fatalf("prompt %+v does not name host B", pr)
+	}
+	// Each host's own grant still applies to new connections bound to it.
+	if n := sign(bound(hostA)); n != 0 {
+		t.Fatalf("host A again: %d prompts, want 0 (graced)", n)
+	}
+	if n := sign(bound(hostB)); n != 0 {
+		t.Fatalf("host B again: %d prompts, want 0 (graced)", n)
+	}
+}

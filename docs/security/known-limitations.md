@@ -59,7 +59,7 @@ numbers (code comments cite them); Plan 2 items start at §14.
 | 23 | Linux "hardware" means any TPM, including a virtual one | new in Plan 2 |
 | 24 | Interrupted counter move | new in Plan 2 |
 | 25 | Recovery-key rotation and older backups | new in Plan 2 (behaviour to know) |
-| 26 | SSH session binding, forwarding and grace | new in audit F-B |
+| 26 | SSH session binding, forwarding and grace | new in audit F-B; grace per host key (V-AB-01); forwarding detection needs local OpenSSH ≥ 8.9 |
 | 27 | Agent findings declined or partly fixed (audit B) | new in audit F-B |
 | 28 | Clipboard history, sync and managers | audit C-02/C-06: fixed on Windows; macOS and Linux open |
 | 29 | Recovery key output | audit C-07: fixed (no recovery key to a pipe) |
@@ -1121,17 +1121,38 @@ restore them, and nothing saved from now on can be read with the old key.
 
 ## 26. SSH session binding, forwarding and grace
 
-**Status: new in audit F-B (P5).**
+**Status: new in audit F-B (P5); grace keyed on the host key since the
+verification round (V-AB-01).**
 
 The SSH agent implements OpenSSH's `session-bind@openssh.com` extension
 (OpenSSH 8.9 and later send it on every connection). The agent checks the
 host key's signature over the session id and records, per connection,
 the host key and whether the connection is forwarded.
 
-- **Grace is fail-closed.** A grace window applies only to a connection
+- **Grace needs a binding.** A grace window applies only to a connection
   with at least one valid session binding where no binding is forwarded.
-  An unbound connection (an older `ssh`, `ssh-add`, any other client) is
-  never graced: every signature is confirmed.
+  A connection that stays unbound (an older `ssh`, `ssh-add`, any other
+  client) is never graced: every signature is confirmed, and the prompt
+  reads `ssh sign (host unknown)`.
+- **Grace is per destination host key.** A grace grant is keyed on (item,
+  requester executable, action, bound host key fingerprint). Approving a
+  signature for host A never lets a connection bound to host B sign
+  silently, and the prompt that earns a grant names the host key it
+  covers.
+- **Forwarding detection needs OpenSSH 8.9 or later on the local
+  machine.** Only the *local* `ssh` adds the forwarding binding to a
+  forwarded agent channel. With an older local client (for example
+  Windows 10 inbox OpenSSH 8.1, Ubuntu 20.04, Debian 11, RHEL 8, macOS
+  12), a forwarded connection arrives unbound, and the far end can then
+  bind it itself, without the forwarding flag, to any host key it holds
+  or can get a signature from. Coffer cannot tell that binding from a
+  local one: it is treated as a direct connection to that host key. The
+  far end then gets at most the grace of that one host key: the first
+  signature is prompted ("ssh sign to host SHA256:..." with no
+  FORWARDED), and once the user approves it, later signatures for that
+  host key, also over other connections, are silent for the grace window.
+  Use a local OpenSSH 8.9 or later with `ssh -A`, or keep forwarded keys
+  on policy `confirm`.
 - **Forwarded use always prompts**, and the prompt and audit entry name
   the destination host key fingerprint (`FORWARDED ssh sign to host
   SHA256:...`).
@@ -1148,7 +1169,9 @@ the host key and whether the connection is forwarded.
   they are parsed (audit B-11).
 
 **Residual.** The binding proves which server a connection is
-authenticating to, not which local program sent the request (§7). A
+authenticating to, not which local program sent the request (§7), and
+with a pre-8.9 local client it does not prove that the connection is
+local (see above). A
 forwarding chain shows only the last hop's host key. On Windows the
 well-known pipe owner is checked when the agent cannot take it (audit
 B-15), but `ssh.exe` does not check it itself.

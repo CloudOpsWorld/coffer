@@ -56,7 +56,10 @@ type Binding struct {
 // Graceable reports whether a grace window may apply to signatures on
 // this connection: only one with at least one valid bind, none of them
 // forwarded (fail closed: an unbound connection may be a forwarded one
-// from an older client).
+// from an older client). The grace grant is keyed on HostKey as well
+// (V-AB-01): with a local ssh older than 8.9 the far end of a forwarded
+// connection can bind it itself as not forwarded, so a bind only ever
+// earns grace for its own host key.
 func (b Binding) Graceable() bool { return b.Bound && !b.Forwarded }
 
 // Refusal reasons passed to Backend.SSHRefused, and decisions recorded for

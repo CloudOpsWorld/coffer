@@ -266,7 +266,9 @@ func TestSignEd25519VerifiesWithPublic(t *testing.T) {
 	if err := e.edPub.Verify(data, sig); err != nil {
 		t.Fatalf("signature does not verify: %v", err)
 	}
-	if e.p.count() != 1 || e.p.prompts[0].Item != "ed" {
+	// Unbound: the prompt says the destination is unknown (V-AB-01).
+	if e.p.count() != 1 || !strings.HasSuffix(e.p.prompts[0].Item, " ed") ||
+		!strings.Contains(e.p.prompts[0].Item, "no session-bind") || e.p.prompts[0].Reason != "ssh sign (host unknown)" {
 		t.Fatalf("want one presence prompt for item ed, got %+v", e.p.prompts)
 	}
 	ev, ok := lastOfKind(e.events(t), audit.KindSSHSign)
