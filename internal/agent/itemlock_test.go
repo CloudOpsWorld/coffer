@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -34,6 +35,7 @@ type lockHarness struct {
 	mu                sync.Mutex
 	now               time.Time
 	hook              func()
+	after             func() // runs once a derivation has returned
 	derives           int
 	active, maxActive int
 }
@@ -54,6 +56,22 @@ func (h *lockHarness) setHook(f func()) {
 	h.mu.Lock()
 	h.hook = f
 	h.mu.Unlock()
+}
+
+func (h *lockHarness) setAfter(f func()) {
+	h.mu.Lock()
+	h.after = f
+	h.mu.Unlock()
+}
+
+// afterDerive is Server.lockAfterDeriveHook.
+func (h *lockHarness) afterDerive() {
+	h.mu.Lock()
+	f := h.after
+	h.mu.Unlock()
+	if f != nil {
+		f()
+	}
 }
 
 func (h *lockHarness) count() int {
@@ -97,6 +115,7 @@ func newLockEnv(t *testing.T, p hw.Presence) *lockEnv {
 		s.LockKDF = testLockKDF
 		s.lockNow = le.h.clock
 		s.lockDeriveHook = le.h.onDerive
+		s.lockAfterDeriveHook = le.h.afterDerive
 		s.afterResponse = func(r Response) {
 			le.mu.Lock()
 			le.errs = append(le.errs, r.Err)
@@ -521,6 +540,95 @@ func TestLockedRevealConflictDuringKDF(t *testing.T) {
 		if e.Decision == "allow" {
 			t.Fatalf("allow entry: %+v", e)
 		}
+	}
+}
+
+// Review I2: the item changes, or the vault locks, after RevealLocked has
+// derived and opened the value: the post-derivation checks (epoch, item
+// version) withhold it, with no allow entry and no failure counted.
+func TestLockedRevealChangedAfterDerivation(t *testing.T) {
+	p := &countingPresence{}
+	le := newLockEnv(t, p)
+	m := le.lockedItem(t)
+	c2 := le.client(t)
+
+	var hookErr error
+	le.h.setAfter(func() {
+		le.h.setAfter(nil)
+		_, hookErr = c2.Put(PutArgs{ID: m.ID, Tags: []string{"edited"}}, nil, nil, nil)
+	})
+	mark := len(le.events(t))
+	v, _, err := le.c.RevealField("safe", "pin", lockPW)
+	if hookErr != nil {
+		t.Fatalf("edit after the derivation: %v", hookErr)
+	}
+	if !errors.Is(err, ErrConflict) || v != nil {
+		t.Fatalf("edited after the derivation: %q %v", v, err)
+	}
+	for _, e := range le.since(t, mark) {
+		if e.Decision == "allow" {
+			t.Fatalf("allow entry: %+v", e)
+		}
+	}
+	if le.fails(m.ID) != 0 {
+		t.Fatal("a conflict counted as a failed lock password")
+	}
+
+	le.h.setAfter(func() {
+		le.h.setAfter(nil)
+		hookErr = c2.Lock()
+	})
+	mark = len(le.events(t))
+	v, _, err = le.c.RevealField("safe", "pin", lockPW)
+	if hookErr != nil {
+		t.Fatal(hookErr)
+	}
+	if !errors.Is(err, ErrLocked) || v != nil {
+		t.Fatalf("locked after the derivation: %q %v", v, err)
+	}
+	for _, e := range le.since(t, mark) {
+		if e.Decision == "allow" {
+			t.Fatalf("allow entry: %+v", e)
+		}
+	}
+}
+
+// Review I1: another client's put that lands while a lock-touching put
+// waits for or runs its derivation is never undone: the lock-touching put
+// fails with ErrConflict, the other edit stays, no failure is counted.
+func TestLockedPutConflictKeepsOtherEdit(t *testing.T) {
+	for _, when := range []string{"before", "after"} {
+		t.Run(when, func(t *testing.T) {
+			p := &countingPresence{}
+			le := newLockEnv(t, p)
+			m := le.lockedItem(t)
+			c2 := le.client(t)
+			var hookErr error
+			edit := func() {
+				_, hookErr = c2.Put(PutArgs{ID: m.ID, Tags: []string{"edited"}}, nil, nil, nil)
+			}
+			if when == "before" {
+				le.h.setHook(func() { le.h.setHook(nil); edit() })
+			} else {
+				le.h.setAfter(func() { le.h.setAfter(nil); edit() })
+			}
+			_, err := le.c.Put(PutArgs{ID: m.ID}, map[string][]byte{"pin": lockVal2}, lockPW, nil)
+			if hookErr != nil {
+				t.Fatalf("other edit: %v", hookErr)
+			}
+			if !errors.Is(err, ErrConflict) {
+				t.Fatalf("lock-touching put: %v", err)
+			}
+			if got := mustShow(t, le.c, "safe"); !slices.Equal(got.Tags, []string{"edited"}) {
+				t.Fatalf("the other edit was undone: tags %v", got.Tags)
+			}
+			if le.fails(m.ID) != 0 {
+				t.Fatal("a conflict counted as a failed lock password")
+			}
+			if v, _, err := le.c.RevealField("safe", "pin", lockPW); err != nil || !bytes.Equal(v, lockVal) {
+				t.Fatalf("locked value: %q %v", v, err)
+			}
+		})
 	}
 }
 

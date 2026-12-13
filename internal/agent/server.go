@@ -138,6 +138,9 @@ type Server struct {
 	lockKDFMu      sync.Mutex
 	lockNow        func() time.Time // tests; nil: wall clock
 	lockDeriveHook func()           // tests: runs under lockKDFMu (no s.mu) before each derivation
+	// lockAfterDeriveHook (tests) runs under lockKDFMu (no s.mu) once
+	// RevealLocked or a Prepare* has returned, before the outcome is checked.
+	lockAfterDeriveHook func()
 
 	stop        context.CancelFunc // ends Serve (shutdown op); set before the first Accept
 	sshEndpoint string             // address of the SSH agent listener; "" when SSH is off

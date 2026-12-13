@@ -146,6 +146,19 @@ func (s *Server) lockSection() {
 	}
 }
 
+// itemAtVersion reports whether item id is still at version (s.mu held).
+func (s *Server) itemAtVersion(v *vault.Vault, id string, version uint64) bool {
+	cur, err := v.Get(id)
+	return err == nil && cur.ID == id && cur.Version == version
+}
+
+// afterDerive runs the test hook placed after a derivation (no s.mu).
+func (s *Server) afterDerive() {
+	if s.lockAfterDeriveHook != nil {
+		s.lockAfterDeriveHook()
+	}
+}
+
 // revealLocked runs steps 3 to 5 of a locked release (spec §5 Q5) once
 // presence approved it (method): entry A, then under lockKDFMu the
 // re-checks and RevealLocked, then entry B. Called with s.mu held, it
@@ -180,6 +193,7 @@ func (s *Server) revealLocked(v *vault.Vault, epoch uint64, r policy.Requester, 
 	}
 	s.mu.Unlock()
 	val, err := v.RevealLocked(it.ID, it.Version, name, q.lockPass)
+	s.afterDerive()
 	s.mu.Lock()
 	if s.v != v || s.epoch != epoch {
 		secmem.Wipe(val)
@@ -203,7 +217,7 @@ func (s *Server) revealLocked(v *vault.Vault, epoch uint64, r policy.Requester, 
 		return nil, err
 	}
 	s.lockResultLocked(it.ID, true)
-	if cur, err := v.Get(it.ID); err != nil || cur.ID != it.ID || cur.Version != it.Version {
+	if !s.itemAtVersion(v, it.ID, it.Version) {
 		// Edited or deleted during the derivation (B-07).
 		secmem.Wipe(val)
 		s.auditBestEffort(entry(audit.KindDenied, "revoked"))
@@ -432,6 +446,7 @@ func (s *Server) mutateLocked(r *policy.Requester, q *Request, ch change, v *vau
 		err = ErrBadRequest
 	}
 	defer c.Discard()
+	s.afterDerive()
 	s.mu.Lock()
 	if s.v != v || s.epoch != epoch {
 		return refuse("locked", ErrLocked)
@@ -442,6 +457,12 @@ func (s *Server) mutateLocked(r *policy.Requester, q *Request, ch change, v *vau
 		s.auditBestEffort(entry(audit.KindDenied, audit.ActionLockFailed, "wrong-lock-password"))
 		return fail(ErrWrongLockPassword)
 	case errors.Is(err, vault.ErrItemChanged), ch.id != "" && errors.Is(err, vault.ErrNotFound):
+		return refuse("conflict", ErrConflict)
+	case ch.id != "" && !s.itemAtVersion(v, ch.id, ch.version):
+		// Review I1: s.mu was released after the confirmation's re-check,
+		// and PreparePut snapshots whatever version it finds; another put
+		// that landed meanwhile must not be overwritten by ch.put (the item
+		// as planned). A wrong password above is still counted first.
 		return refuse("conflict", ErrConflict)
 	case err != nil:
 		return s.failApproved(r, q.Op, ch, err) // nothing changed
