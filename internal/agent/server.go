@@ -142,6 +142,9 @@ type Server struct {
 	// RevealLocked or a Prepare* has returned, before the outcome is checked.
 	lockAfterDeriveHook func()
 	totpNow             func() time.Time // tests; nil: wall clock
+	// beforeAppend (tests) runs before each keyed append; an error fails
+	// the append as a failed write would.
+	beforeAppend func(audit.Event) error
 
 	stop        context.CancelFunc // ends Serve (shutdown op); set before the first Accept
 	sshEndpoint string             // address of the SSH agent listener; "" when SSH is off
@@ -407,6 +410,11 @@ func displayExe(r policy.Requester) string {
 // appendKeyed writes e under the current log key, then anchors it in the
 // vault header and saves, as one unit under s.mu.
 func (s *Server) appendKeyed(e audit.Event) error {
+	if s.beforeAppend != nil {
+		if err := s.beforeAppend(e); err != nil {
+			return fmt.Errorf("agent: audit: %w", err)
+		}
+	}
 	key := s.v.LogKey()
 	defer secmem.Wipe(key)
 	seq, mac, err := s.log.Append(key, e)

@@ -233,6 +233,9 @@ type ItemMeta struct {
 	Version      uint64      `json:"version"`
 	Created      time.Time   `json:"created"`
 	Updated      time.Time   `json:"updated"`
+	// AuditError (put only): the change is saved, but an audit entry for
+	// it could not be written (as Data.audit_error of other changes).
+	AuditError string `json:"audit_error,omitempty"`
 }
 
 // Plain returns the value of the plain non-file field called name, or "".

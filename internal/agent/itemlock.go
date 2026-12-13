@@ -531,6 +531,7 @@ func (s *Server) mutateLocked(r *policy.Requester, q *Request, ch change, v *vau
 		s.discardLocked("put", r)
 		return fail(err)
 	}
+	meta := metaOf(saved)
 	lockEntry := func(action, method string, fields []string) {
 		e := event(audit.KindItemLock, r)
 		e.Item, e.ItemID, e.Action = saved.Name, saved.ID, action
@@ -539,7 +540,10 @@ func (s *Server) mutateLocked(r *policy.Requester, q *Request, ch change, v *vau
 			e.Field = fields[0]
 		}
 		if err := s.appendKeyed(e); err != nil {
-			auditDropped(e, err) // the change is saved with the put entry
+			// The change is saved with the put entry: report the missing
+			// entry as other changes do (doneAfterSave, FR-6).
+			auditDropped(e, err)
+			meta.AuditError = err.Error()
 		}
 	}
 	switch {
@@ -556,5 +560,5 @@ func (s *Server) mutateLocked(r *policy.Requester, q *Request, ch change, v *vau
 		// Ruling c3: the put dropped the item's lock.
 		lockEntry(audit.ActionLockRemove, "lock removed by put; formerly locked: ", ch.oldLocked)
 	}
-	return okData(metaOf(saved))
+	return okData(meta)
 }

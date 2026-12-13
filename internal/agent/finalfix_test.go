@@ -2,6 +2,7 @@ package agent
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -123,5 +124,40 @@ func TestOversizedLockPasswordBadRequest(t *testing.T) {
 	// No backoff started: the right password works at once.
 	if v, _, err := le.c.RevealField("safe", "pin", lockPW); err != nil || string(v) != string(lockVal) {
 		t.Fatalf("right password after: %q %v", v, err)
+	}
+}
+
+// FR-6 (ledger T6 M1): when the put is saved but the follow-up item-lock
+// entry (lock-set by a put creating a lock, lock-remove by a put dropping
+// it) cannot be written, the answer says so in audit_error, as for every
+// other change saved before its audit failed.
+func TestPutLockEntryAuditFailureReported(t *testing.T) {
+	p := &countingPresence{}
+	le := newLockEnv(t, p)
+	le.srv.mu.Lock()
+	le.srv.beforeAppend = func(e audit.Event) error {
+		if e.Kind == audit.KindItemLock {
+			return errors.New("disk full")
+		}
+		return nil
+	}
+	le.srv.mu.Unlock()
+	m, err := le.c.Put(PutArgs{Name: "safe", Type: "custom", Fields: []FieldSpec{
+		fs("note", vault.KindText, vault.LevelPlain), fs("pin", vault.KindPassword, vault.LevelLocked)}},
+		map[string][]byte{"note": []byte("hello"), "pin": lockVal}, nil, lockPW)
+	if err != nil || m.ID == "" || !m.Locked {
+		t.Fatalf("put: %+v %v", m, err)
+	}
+	if !strings.Contains(m.AuditError, "disk full") {
+		t.Fatalf("lock-set entry failure not reported: %+v", m)
+	}
+	// A put that drops the lock (the locked field becomes secret).
+	m2, err := le.c.Put(PutArgs{ID: m.ID, Name: "safe", Fields: []FieldSpec{
+		fs("note", vault.KindText, vault.LevelPlain), fs("pin", vault.KindPassword, vault.LevelSecret)}}, nil, lockPW, nil)
+	if err != nil || m2.Locked {
+		t.Fatalf("put dropping the lock: %+v %v", m2, err)
+	}
+	if !strings.Contains(m2.AuditError, "disk full") {
+		t.Fatalf("lock-remove entry failure not reported: %+v", m2)
 	}
 }
