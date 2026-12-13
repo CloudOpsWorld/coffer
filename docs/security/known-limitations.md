@@ -62,7 +62,7 @@ numbers (code comments cite them); Plan 2 items start at §14.
 | 26 | SSH session binding, forwarding and grace | new in audit F-B; grace per host key (V-AB-01); forwarding detection needs local OpenSSH ≥ 8.9 |
 | 27 | Agent findings declined or partly fixed (audit B) | new in audit F-B |
 | 28 | Clipboard history, sync and managers | audit C-02/C-06: fixed on Windows; macOS and Linux open |
-| 29 | Recovery key output | audit C-07: fixed (no recovery key to a pipe) |
+| 29 | Recovery key output | audit C-07: fixed (no recovery key to a pipe); owner-only file on Windows (V-CDE-02) |
 | 30 | git credential helper: item paths | audit C-20: fixed |
 | 31 | CLI findings declined or partly fixed (audit C) | new in audit F-C |
 | 32 | Windows Hello and macOS backend findings declined or partly fixed (audit E) | new in audit F-E |
@@ -1251,14 +1251,16 @@ a terminal. When standard output is not a terminal (`> file`, `| tee`,
 CI logs), they refuse before anything is created or rotated, unless
 `--recovery-key-out FILE` names a new file outside the data directory;
 the key is then written there with mode 0600 (created exclusively, never
-over an existing file or link) and not printed. Delete that file once the
-key is written down.
+over an existing file or link) and not printed. On Windows the file gets
+its own protected DACL with one entry, full access for the user
+(V-CDE-02), so a shared or synced folder's ACL is not inherited. Delete
+that file once the key is written down.
 
 **Residual.** A terminal that records its output (`script(1)`, terminal
 session logging, a scroll-back buffer saved to disk, screen sharing) still
-keeps the key; coffer cannot detect that. On Windows the file gets the
-default ACL of its directory (mode 0600 has no effect there): put it in
-a folder only you can read.
+keeps the key; coffer cannot detect that. A synced folder (OneDrive and
+the like) still uploads the file whatever its ACL: write it to a local
+folder.
 
 ## 30. git credential helper: item paths
 

@@ -223,14 +223,21 @@ func recoveryKeyDest(e *Env, keyOut string) error {
 		"--recovery-key-out FILE (a new file, readable only by you, outside the data directory)")
 }
 
-// writeKeyFile writes the displayed recovery key to the new file path
-// (O_EXCL: never an existing file or a planted link; mode 0600).
+// writeKeyFile writes the displayed recovery key to the new file path,
+// created exclusively (never an existing file or a planted link) and
+// readable only by the user: mode 0600, and on Windows an owner-only,
+// protected DACL rather than the folder's inherited one (V-CDE-02). The
+// key and the newline are written separately, so no unwiped copy of the
+// key is made.
 func writeKeyFile(path string, display []byte) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := store.CreatePrivate(path)
 	if err != nil {
 		return fmt.Errorf("cannot create the recovery key file: %w", err)
 	}
-	_, err = f.Write(append(display[:len(display):len(display)], '\n'))
+	_, err = f.Write(display)
+	if err == nil {
+		_, err = f.Write([]byte{'\n'})
+	}
 	if err == nil {
 		err = f.Sync()
 	}
