@@ -636,7 +636,7 @@ func TestIdleExpiryCheckedOnRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.srv.mu.Lock()
-	e.srv.lastUse = time.Now().Round(0).Add(-time.Hour - time.Second) // as after a long sleep
+	e.srv.lastUse.Store(time.Now().Add(-time.Hour - time.Second).UnixNano()) // as after a long sleep
 	e.srv.mu.Unlock()
 	if _, err := c.Get("github"); !errors.Is(err, ErrLocked) {
 		t.Fatalf("get past the idle timeout: %v, want ErrLocked", err)

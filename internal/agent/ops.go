@@ -16,7 +16,6 @@ import (
 	"coffer/internal/audit"
 	"coffer/internal/hw"
 	"coffer/internal/policy"
-	"coffer/internal/secmem"
 	"coffer/internal/vault"
 )
 
@@ -57,10 +56,8 @@ func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Res
 	case "unlock":
 		return s.opUnlock(r, q.Secret)
 	case "lock":
-		s.lockEvents.Add(1) // an unlock under way is refused (B-09); before s.mu, so at once
-		s.mu.Lock()
-		s.lockLocked("user", &r)
-		s.mu.Unlock()
+		s.lockEvents.Add(1) // an unlock under way is refused (B-09); first, so at once
+		s.lockAll("user", &r, false)
 		return Response{OK: true}
 	case "shutdown": // lock, then end Serve once this answer is written (serveConn)
 		s.opShutdown(r)
@@ -134,7 +131,7 @@ func okData(v any) Response {
 }
 
 func (s *Server) opStatus() Response {
-	s.mu.Lock()
+	s.lockMu()
 	defer s.mu.Unlock()
 	st := Status{Unlocked: s.v != nil, Vault: s.Vault, IdleTimeout: s.IdleTimeout.String(), PID: os.Getpid()}
 	if s.v != nil {
@@ -179,30 +176,56 @@ func (s *Server) opStatus() Response {
 // unkeyed shutdown event, then closes the audit log for good, so nothing
 // (e.g. a restore renaming the log aside) finds it open once the agent has
 // answered. Serve ends after the answer is written (serveConn). If an
-// unlock is opening the log meanwhile, it is waited for: the bump of
-// lockEvents stops that open at its next read, and the unlock leaves the
-// log closed (endLogOpen) before shutdown answers.
+// unlock is opening the log meanwhile (or a lock's delayed write is still
+// running), it is waited for, at most shutdownWait: the bump of lockEvents
+// stops that open at its next read, and the unlock leaves the log closed
+// (endLogOpen) before shutdown answers.
+//
+// Every secret is wiped first, whether or not s.mu is free (an operation
+// may be stuck in file I/O holding it); every wait after that is bounded.
+// If s.mu stays busy past shutdownWait, shutdown answers anyway.
 func (s *Server) opShutdown(r policy.Requester) {
-	s.lockEvents.Add(1) // an unlock under way is refused (B-09); before s.mu, so at once
-	s.mu.Lock()
-	opening := s.logOpening
+	s.lockEvents.Add(1) // an unlock under way is refused (B-09); first, so at once
+	recorded := false   // the shutdown has its lock entry
+	if !s.mu.TryLock() {
+		recorded = s.wipeOutside("shutdown", &r)
+		if !s.lockMuWithin(shutdownWait) {
+			log.Printf("coffer agent: shutdown: the agent is busy (file I/O not returning); the secrets were wiped, " +
+				"the audit log may lack the shutdown entry and stay open")
+			return
+		}
+	} else {
+		s.reconcileLocked()
+	}
 	defer func() {
+		opening := s.logOpening
 		s.mu.Unlock()
 		if opening != nil {
-			<-opening
+			t := time.NewTimer(shutdownWait)
+			defer t.Stop()
+			select {
+			case <-opening:
+			case <-t.C:
+				log.Printf("coffer agent: shutdown: the audit log did not finish its open or write within %s", shutdownWait)
+			}
 		}
 	}()
-	s.flushRefusals()
+	s.recordWipesLocked() // wipeOutside's entry, before stopping drops it
 	if s.v != nil {
 		s.lockLocked("shutdown", &r)
-	} else if _, err := os.Stat(s.Vault); err == nil {
-		e := event(audit.KindLock, &r)
-		e.Method = "shutdown (vault already locked)"
-		s.appendLocked(e)
+		recorded = true
+	}
+	s.flushRefusals()
+	if !recorded {
+		if _, err := os.Stat(s.Vault); err == nil {
+			e := event(audit.KindLock, &r)
+			e.Method = "shutdown (vault already locked)"
+			s.appendLocked(e)
+		}
 	}
 	s.stopping = true
 	if s.log != nil {
-		s.log.Close()
+		closeLogBounded(s.log)
 		s.log = nil
 	}
 }
@@ -216,7 +239,7 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 	}
 	s.unlockMu.Lock()
 	defer s.unlockMu.Unlock()
-	s.mu.Lock()
+	s.lockMu()
 	if s.v != nil {
 		s.mu.Unlock()
 		return okData(UnlockInfo{AlreadyUnlocked: true})
@@ -225,31 +248,41 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 		s.mu.Unlock()
 		return fail(ErrLocked) // shutting down
 	}
+	if s.logOpening != nil {
+		// Only a lock's audit write that has not returned (commitBounded)
+		// leaves this set here (unlocks are serialised by unlockMu): the
+		// log is not responding. Nothing is opened or released.
+		s.mu.Unlock()
+		return fail(ErrLogStalled)
+	}
 	lockEvents := s.lockEvents.Load()
 	s.mu.Unlock()
 	v, err := vault.Open(s.Vault, pass, s.Backend, s.Counter) // KDF: s.mu not held
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	aborted := func() bool { return s.lockEvents.Load() != lockEvents || s.stopping }
 	opened := err == nil
+	if opened {
+		// From now until it is installed or closed, a lock reaches the
+		// decrypted vault without s.mu (wipe.go); a lock bumps lockEvents
+		// before it wipes, so if the wipe missed it, aborted() sees it.
+		s.wipe.addVault(v)
+	}
+	closeV := func() {
+		v.Close()
+		s.wipe.dropVault(v)
+	}
+
+	s.lockMu()
+	defer s.mu.Unlock()
+	aborted := func() bool { return s.lockEvents.Load() != lockEvents || s.stopping || opened && v.Wiped() }
 	var quarantined string
 	if opened && !aborted() {
 		// The audit log is opened (a whole-log read) without s.mu, so a
 		// lock request is not held up by it; s.v is still nil, so nothing
-		// is unlocked meanwhile. A lock request stops the open.
+		// is unlocked meanwhile. A lock request stops the open, and a lock
+		// wipes v and the open's key copies at once.
 		quarantined, err = s.openLogUnlocked(v, lockEvents)
 		if ab := aborted(); err != nil || ab {
-			v.Close() // first: no decrypted vault while the queued events are written
-			if quarantined != "" {
-				// The log was moved aside: do not lose the notice.
-				log.Printf("coffer agent: the audit log failed verification and was moved aside to %s "+
-					"(the unlock was then refused)", quarantined)
-				s.missedQuarantine = append(s.missedQuarantine, quarantined)
-				if n := len(s.missedQuarantine); n > maxMissedQuarantine {
-					s.missedQuarantine = slices.Clone(s.missedQuarantine[n-maxMissedQuarantine:])
-				}
-			}
+			closeV() // first: no decrypted vault while the queued events are written
+			s.carryQuarantine(quarantined)
 			if ab {
 				e := event(audit.KindUnlockFailed, &r)
 				e.Decision, e.Method = "locked", "a lock event, lock or shutdown arrived during the unlock"
@@ -267,7 +300,7 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 		// being opened (KDF, a device prompt, the log read): do not
 		// install it. After shutdown appendLocked drops the entry (the log
 		// stays closed).
-		v.Close()
+		closeV()
 		e := event(audit.KindUnlockFailed, &r)
 		e.Decision, e.Method = "locked", "a lock event, lock or shutdown arrived during the unlock"
 		s.appendLocked(e)
@@ -290,7 +323,8 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 		return fail(err)
 	}
 	if s.v != nil { // defensive: only unlock installs a vault
-		v.Close()
+		closeV()
+		s.carryQuarantine(quarantined)
 		return okData(UnlockInfo{AlreadyUnlocked: true})
 	}
 	s.attach(v)
@@ -298,6 +332,7 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 	ue.Method = s.unlockMethod(v)
 	if err := s.appendKeyed(ue); err != nil {
 		s.discardLocked("unlock", &r)
+		s.carryQuarantine(quarantined) // N2b: the move stays reported
 		return fail(err)
 	}
 	// Earlier, refused unlocks' moves are reported too, never replaced.
@@ -307,6 +342,21 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 		quarantined, earlier = earlier[len(earlier)-1], earlier[:len(earlier)-1]
 	}
 	return okData(UnlockInfo{Weak: v.Weak(), LogQuarantined: quarantined, EarlierQuarantined: earlier})
+}
+
+// carryQuarantine keeps the notice of a log a refused unlock moved aside
+// (path; "" for none): it is written to agent.log at once and reported by
+// the next successful unlock. s.mu held.
+func (s *Server) carryQuarantine(path string) {
+	if path == "" {
+		return
+	}
+	log.Printf("coffer agent: the audit log failed verification and was moved aside to %s "+
+		"(the unlock was then refused)", path)
+	s.missedQuarantine = append(s.missedQuarantine, path)
+	if n := len(s.missedQuarantine); n > maxMissedQuarantine {
+		s.missedQuarantine = slices.Clone(s.missedQuarantine[n-maxMissedQuarantine:])
+	}
 }
 
 // maxMissedQuarantine bounds the moves of refused unlocks kept for the next
@@ -348,7 +398,7 @@ type vaultOp func(v *vault.Vault, r *policy.Requester, q *Request) Response
 // withVault runs a read-only op with s.mu held and the vault unlocked.
 // Refusals while locked are audited unkeyed.
 func (s *Server) withVault(r policy.Requester, q *Request, op vaultOp) Response {
-	s.mu.Lock()
+	s.lockMu()
 	defer s.mu.Unlock()
 	s.expireIdleLocked()
 	if s.v == nil {
@@ -381,7 +431,7 @@ func (s *Server) opShow(v *vault.Vault, r *policy.Requester, q *Request) Respons
 type logSnap struct {
 	snap    *audit.Snapshot
 	vaultID []byte
-	keys    [][]byte // copies, wiped when the read ends
+	keys    *keyRing // copies, wiped when the read ends or by a lock (wipe.go)
 	headSeq uint64
 	headMAC []byte
 	stop    func() error // ErrLocked once the vault has been closed
@@ -407,7 +457,9 @@ type logReadOp func(v *vault.Vault, q *Request) (logRead, Response)
 //   - Without s.mu: the read of that prefix only. Once the vault is closed
 //     (lock, idle, screen lock, sleep, shutdown) it stops at its next read
 //     and the answer is ErrLocked; a finished read is discarded too if the
-//     vault was closed meanwhile. The key copies are wiped either way.
+//     vault was closed meanwhile. The key copies are wiped either way. They
+//     live in a keyRing that a lock wipes at once (wipe.go), even while the
+//     read is stuck in a file read; the read then ends with ErrLocked.
 //
 // One whole-log read runs at a time (logReadMu): another is refused at
 // once with ErrBusy, never queued. That refusal writes no audit entry: it
@@ -421,9 +473,8 @@ func (s *Server) withLogRead(r policy.Requester, q *Request, op logReadOp) Respo
 	defer s.logReadMu.Unlock()
 	defer ls.snap.Close()
 	defer func() {
-		for _, k := range ls.keys {
-			secmem.Wipe(k)
-		}
+		ls.keys.wipe()
+		s.wipe.dropRing(ls.keys)
 	}()
 	resp = read(ls)
 	if ls.stop() != nil {
@@ -435,7 +486,7 @@ func (s *Server) withLogRead(r policy.Requester, q *Request, op logReadOp) Respo
 // takeLogSnap is withLogRead's part under s.mu. With a read to run, it
 // returns holding logReadMu.
 func (s *Server) takeLogSnap(r policy.Requester, q *Request, op logReadOp) (*logSnap, logRead, Response) {
-	s.mu.Lock()
+	s.lockMu()
 	defer s.mu.Unlock()
 	s.expireIdleLocked()
 	if s.v == nil {
@@ -461,7 +512,9 @@ func (s *Server) takeLogSnap(r policy.Requester, q *Request, op logReadOp) (*log
 		return nil, nil, fail(err)
 	}
 	closes := s.closes.Load()
-	ls := &logSnap{snap: snap, vaultID: bytes.Clone(s.vaultID), keys: s.v.LogKeys(), stop: func() error {
+	ring := newKeyRing(s.v.LogKeys())
+	s.wipe.addRing(ring)
+	ls := &logSnap{snap: snap, vaultID: bytes.Clone(s.vaultID), keys: ring, stop: func() error {
 		if s.closes.Load() != closes {
 			return ErrLocked
 		}
@@ -478,7 +531,7 @@ func (s *Server) takeLogSnap(r policy.Requester, q *Request, op logReadOp) (*log
 
 func (s *Server) opAuditVerify(_ *vault.Vault, _ *Request) (logRead, Response) {
 	return func(ls *logSnap) Response {
-		rep, err := ls.snap.VerifyReport(ls.vaultID, ls.keys, ls.headSeq, ls.headMAC, ls.stop)
+		rep, err := ls.snap.VerifyReportWith(ls.vaultID, ls.keys, ls.headSeq, ls.headMAC, ls.stop)
 		if err != nil {
 			return fail(err)
 		}
@@ -575,7 +628,7 @@ func (s *Server) opItemHistory(v *vault.Vault, q *Request) (logRead, Response) {
 		return nil, fail(err)
 	}
 	return func(ls *logSnap) Response {
-		h, err := ls.snap.ItemHistory(ls.vaultID, ls.keys, ls.headSeq, ls.headMAC, id, since, limit, ls.stop)
+		h, err := ls.snap.ItemHistoryWith(ls.vaultID, ls.keys, ls.headSeq, ls.headMAC, id, since, limit, ls.stop)
 		if err != nil {
 			return fail(err)
 		}

@@ -198,7 +198,7 @@ func (s *Server) revealLocked(v *vault.Vault, epoch uint64, r policy.Requester, 
 	s.mu.Unlock()
 	s.lockSection()
 	defer s.lockKDFMu.Unlock() // after s.mu is taken again below
-	s.mu.Lock()
+	s.lockMu()
 	if s.v != v || s.epoch != epoch {
 		s.auditBestEffort(entry(audit.KindDenied, "locked"))
 		return nil, ErrLocked
@@ -212,7 +212,7 @@ func (s *Server) revealLocked(v *vault.Vault, epoch uint64, r policy.Requester, 
 	s.mu.Unlock()
 	val, err := v.RevealLocked(it.ID, it.Version, name, q.lockPass)
 	s.afterDerive()
-	s.mu.Lock()
+	s.lockMu()
 	if s.v != v || s.epoch != epoch {
 		secmem.Wipe(val)
 		s.auditBestEffort(entry(audit.KindDenied, "locked"))
@@ -252,7 +252,7 @@ func (s *Server) revealLocked(v *vault.Vault, epoch uint64, r policy.Requester, 
 	}
 	b := entry(q.kind, "allow")
 	b.Method = "lock password ok"
-	if err := s.appendKeyed(b); err != nil {
+	if err := s.appendKeyedHolding(b, val); err != nil { // a lock meanwhile wipes val
 		secmem.Wipe(val)
 		return nil, err
 	}
@@ -453,7 +453,7 @@ func (s *Server) mutateLocked(r *policy.Requester, q *Request, ch change, v *vau
 	s.mu.Unlock()
 	s.lockSection()
 	defer s.lockKDFMu.Unlock() // after s.mu is taken again below
-	s.mu.Lock()
+	s.lockMu()
 	if s.v != v || s.epoch != epoch {
 		return refuse("locked", ErrLocked)
 	}
@@ -479,7 +479,7 @@ func (s *Server) mutateLocked(r *policy.Requester, q *Request, ch change, v *vau
 	}
 	defer c.Discard()
 	s.afterDerive()
-	s.mu.Lock()
+	s.lockMu()
 	if s.v != v || s.epoch != epoch {
 		return refuse("locked", ErrLocked)
 	}

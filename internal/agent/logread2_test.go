@@ -158,9 +158,11 @@ func TestLockEventCountedBeforeMutex(t *testing.T) {
 	}
 }
 
-// (d) A lock that lands after the quarantine move still leaves the fresh
-// log rebased with its head saved: the next unlock quarantines nothing more
-// and the log verifies as rebased from the first quarantined file.
+// (d) A lock that lands after the quarantine move wipes the vault being
+// unlocked at once (residual r4: secrets first), so the fresh log cannot be
+// rebased and the next unlock moves it aside too. Neither move is lost:
+// that unlock reports both, and the log verifies as rebased from the
+// second side file.
 func TestLockAfterQuarantineMoveKeepsRebase(t *testing.T) {
 	e := newEnv(t, &countingPresence{}, 0)
 	c, c2 := e.client(t), e.client(t)
@@ -205,17 +207,19 @@ func TestLockAfterQuarantineMoveKeepsRebase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The quarantine done by the refused unlock is reported now (it was
-	// not lost), and nothing was quarantined a second time.
-	if info.LogQuarantined != moved {
-		t.Fatalf("unlock reports quarantine %q, want %q", info.LogQuarantined, moved)
+	// The refused unlock's move is reported as earlier, this unlock's as
+	// its own.
+	if info.LogQuarantined == "" || info.LogQuarantined == moved ||
+		len(info.EarlierQuarantined) != 1 || info.EarlierQuarantined[0] != moved {
+		t.Fatalf("unlock reports %q, earlier %q; want a new move and earlier [%s]",
+			info.LogQuarantined, info.EarlierQuarantined, moved)
 	}
 	sides, err := audit.SideLogs(e.logPath)
-	if err != nil || len(sides) != 1 {
-		t.Fatalf("side logs %v, %v; want only %s", sides, err, moved)
+	if err != nil || len(sides) != 2 {
+		t.Fatalf("side logs %v, %v; want two", sides, err)
 	}
 	rep, err := c.AuditVerify()
-	if err != nil || !rep.Rebased || rep.QuarantinedName != filepath.Base(moved) {
-		t.Fatalf("verify: %+v, %v (want rebased from %s)", rep, err, filepath.Base(moved))
+	if err != nil || !rep.Rebased || rep.QuarantinedName != filepath.Base(info.LogQuarantined) {
+		t.Fatalf("verify: %+v, %v (want rebased from %s)", rep, err, filepath.Base(info.LogQuarantined))
 	}
 }

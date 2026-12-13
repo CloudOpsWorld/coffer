@@ -263,7 +263,7 @@ func (o *oneShot) Write(p []byte) (int, error) { return o.w.Write(p) }
 // no presence and is not audited; it does not count as activity for the
 // idle re-lock.
 func (s *Server) SSHKeys(_ policy.Requester) ([]vault.Item, error) {
-	s.mu.Lock()
+	s.lockMu()
 	defer s.mu.Unlock()
 	s.expireIdleLocked()
 	if s.v == nil {
@@ -390,7 +390,7 @@ func (s *Server) refusalNow() time.Time {
 // is the item the request matched, "" when none did; the entry then carries
 // the item's name and id, the attempted Field and Action.
 func (s *Server) SSHRefused(r policy.Requester, itemID, fingerprint, reason string) {
-	s.mu.Lock()
+	s.lockMu()
 	defer s.mu.Unlock()
 	write, suppressed := s.limitRefusal(refusalKey{displayExe(r), reason}, fingerprint)
 	if !write {
@@ -486,7 +486,7 @@ func (s *Server) suppressRefusal(rf *refusal, subject, capExe string) {
 		rs.timerGen++
 		gen := rs.timerGen
 		rs.timer = time.AfterFunc(max(left, 0), func() {
-			s.mu.Lock()
+			s.lockMu()
 			defer s.mu.Unlock()
 			if s.refusals.timerGen != gen || s.refusals.timer == nil {
 				// Stale (V-AB-04): it fired while a flush already ended
@@ -529,6 +529,16 @@ func distinctText(n int, more bool) string {
 // window; s.mu held. Called at the end of a window, on lock and on
 // shutdown.
 func (s *Server) flushRefusals() {
+	for _, e := range s.takeRefusalSummaries() {
+		s.appendRefusal(e)
+	}
+}
+
+// takeRefusalSummaries returns flushRefusals' entries without writing
+// them, and starts a new window (lockLocked seals them with its entry).
+// s.mu held.
+func (s *Server) takeRefusalSummaries() []audit.Event {
+	var out []audit.Event
 	rs := &s.refusals
 	if rs.timer != nil {
 		rs.timer.Stop()
@@ -551,12 +561,13 @@ func (s *Server) flushRefusals() {
 			e.Method = fmt.Sprintf("%d refusals of %s other requesters not recorded individually (%s distinct items/keys)",
 				rf.suppressed, distinctText(len(rf.exes), rf.moreExes), distinctText(len(rf.subjects), rf.more))
 		}
-		s.appendRefusal(e)
+		out = append(out, e)
 	}
 	// A new window starts with no buckets: at most refusalGlobalMax + 1
 	// per window, so the state and the flush stay bounded.
 	rs.buckets = map[refusalKey]*refusal{}
 	rs.start, rs.n, rs.perExe, rs.noticed = s.refusalNow(), 0, map[string]int{}, false
+	return out
 }
 
 // lockedRefusal records (rate-limited, unkeyed) a control request refused

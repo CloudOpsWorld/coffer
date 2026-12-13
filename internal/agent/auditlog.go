@@ -24,20 +24,21 @@ var (
 // v. It returns the open log and the quarantined file's path, if any. Used by
 // the agent on unlock and by the CLI after an in-process restore.
 func OpenLog(v *vault.Vault, path string) (l *audit.Log, quarantined string, err error) {
-	return openLog(v, path, nil)
-}
-
-// openLog is OpenLog with stop (optional) checked before every read of the
-// log (audit.OpenStop): its error ends the open, which then changes
-// nothing (no quarantine, no new head).
-func openLog(v *vault.Vault, path string, stop func() error) (l *audit.Log, quarantined string, err error) {
-	vaultID := v.ID() // authenticated by the open
 	keys := v.LogKeys()
 	defer func() {
 		for _, k := range keys {
 			secmem.Wipe(k)
 		}
 	}()
+	return openLog(v, path, nil, audit.KeyList(keys))
+}
+
+// openLog is OpenLog with stop (optional) checked before every read of the
+// log (audit.OpenStop): its error ends the open, which then changes
+// nothing (no quarantine, no new head). The log keys are used only through
+// keys (the agent's keyRing, which a lock wipes: the open then fails).
+func openLog(v *vault.Vault, path string, stop func() error, keys audit.Keys) (l *audit.Log, quarantined string, err error) {
+	vaultID := v.ID() // authenticated by the open
 	hs, hm := v.LogHead()
 	l, err = openFullLog(path, vaultID, stop)
 	if errors.Is(err, audit.ErrTampered) {
@@ -46,13 +47,13 @@ func openLog(v *vault.Vault, path string, stop func() error) (l *audit.Log, quar
 	if err != nil {
 		return nil, quarantined, err
 	}
-	seq, mac, err := l.Seal(keys, hs, hm)
+	seq, mac, err := l.SealWith(keys, hs, hm)
 	if errors.Is(err, audit.ErrTampered) && quarantined == "" {
 		// Well-formed but failing MAC/head verification: same treatment.
 		l.Close()
 		l, quarantined, hs, hm, err = quarantineLog(path, v, keys, hs, hm, vaultID, stop)
 		if err == nil {
-			seq, mac, err = l.Seal(keys, hs, hm)
+			seq, mac, err = l.SealWith(keys, hs, hm)
 		}
 	}
 	if err != nil {
@@ -66,7 +67,7 @@ func openLog(v *vault.Vault, path string, stop func() error) (l *audit.Log, quar
 			l.Close()
 			return nil, quarantined, err
 		}
-		if err := v.Save(); err != nil {
+		if err := saveVault(v); err != nil {
 			l.Close()
 			return nil, quarantined, err
 		}
@@ -77,19 +78,26 @@ func openLog(v *vault.Vault, path string, stop func() error) (l *audit.Log, quar
 // quarantineLog moves the failing log aside, starts a fresh one and rebases
 // it on the vault's head (the log-quarantined / log-rebased entries record
 // what happened), and saves the new head.
-func quarantineLog(path string, v *vault.Vault, keys [][]byte, hs uint64, hm []byte, vaultID []byte,
+func quarantineLog(path string, v *vault.Vault, keys audit.Keys, hs uint64, hm []byte, vaultID []byte,
 	stop func() error) (*audit.Log, string, uint64, []byte, error) {
 	np, err := quarantineLogFile(path, stop)
+	// Once the log is moved (np set, even with an error: audit.QuarantineStop
+	// returns it for every failure after its rename), every failure names
+	// the side file and returns its path, so the notice is not lost (logged
+	// and carried to the next unlock by opUnlock).
+	moved := func(err error) error { return fmt.Errorf("agent: the audit log was moved aside to %s: %w", np, err) }
 	if err != nil {
+		if np != "" {
+			return nil, np, 0, nil, moved(fmt.Errorf("quarantine audit log: %w", err))
+		}
 		return nil, "", 0, nil, fmt.Errorf("agent: quarantine audit log: %w", err)
 	}
-	// From here on the log is moved: every failure names the side file and
-	// returns its path, so the notice is not lost (logged and carried to
-	// the next unlock by opUnlock).
-	moved := func(err error) error { return fmt.Errorf("agent: the audit log was moved aside to %s: %w", np, err) }
-	// The log has been moved: finish without the stop, so a lock now cannot
-	// leave it un-rebased with no saved head, which the next unlock would
-	// quarantine again, losing the anchor of the first quarantined file.
+	// The log has been moved: finish without the stop, so a lock REQUEST
+	// alone does not leave it un-rebased with no saved head (the next
+	// unlock would quarantine the fresh log again). A lock still wipes the
+	// keys and the vault at once (wipe.go): then the rebase or its Save
+	// fails, the unlock is refused, and the next unlock moves the fresh log
+	// aside too; both side files are reported (secrets first).
 	// The fresh log holds a few entries: every read of it is capped
 	// (audit.OpenFresh), so a large file another process puts at the path
 	// meanwhile fails the unlock instead of being read with no stop.
@@ -97,12 +105,12 @@ func quarantineLog(path string, v *vault.Vault, keys [][]byte, hs uint64, hm []b
 	if err != nil {
 		return nil, np, 0, nil, moved(err)
 	}
-	seq, mac, err := l.Rebase(keys, hs, hm)
+	seq, mac, err := l.RebaseWith(keys, hs, hm)
 	if err == nil {
 		err = v.SetLogHead(seq, mac)
 	}
 	if err == nil {
-		err = v.Save()
+		err = saveVault(v)
 	}
 	if err != nil {
 		l.Close()

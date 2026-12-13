@@ -129,7 +129,8 @@ var (
 	ErrItemLocked = errors.New("item locked")
 	// ErrBusy: another whole-log read (item-history, audit-verify) is
 	// running; retry when it has ended. Nothing was read or released.
-	ErrBusy = errors.New("busy: another audit log read is running; retry when it has ended")
+	ErrBusy       = errors.New("busy: another audit log read is running; retry when it has ended")
+	ErrLogStalled = errors.New("busy: the audit log is not responding (an earlier write has not completed); retry later")
 )
 
 // ErrSSHEndpointInUse is returned by Serve when the SSH agent endpoint is
@@ -143,7 +144,7 @@ var ErrSSHEndpointInUse = errors.New("agent: SSH agent endpoint in use")
 // mistaken for it.
 var codes = []error{ErrLocked, ErrDenied, ErrNotFound, ErrExists, ErrWrongPassphrase, ErrNotImplemented, ErrBadRequest,
 	ErrConflict, ErrPresenceUnavailable, ErrAuditTampered, ErrLockedOut, ErrDeviceUnavailable,
-	ErrLockPasswordRequired, ErrWrongLockPassword, ErrItemLocked, ErrBusy}
+	ErrLockPasswordRequired, ErrWrongLockPassword, ErrItemLocked, ErrBusy, ErrLogStalled}
 
 // detailCodes are the codes that carry ": <detail>" on the wire.
 var detailCodes = []error{ErrAuditTampered, ErrLockedOut, ErrDeviceUnavailable, ErrNotFound, ErrBadRequest, ErrItemLocked}

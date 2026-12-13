@@ -125,7 +125,7 @@ func releaseAction(q fieldReq, it vault.Item, name string) (polAction, auditActi
 // check's decision otherwise. Nothing is released if the audit entry
 // cannot be written.
 func (s *Server) useField(ctx context.Context, r policy.Requester, q fieldReq, check SecretCheck) (vault.Item, []byte, error) {
-	s.mu.Lock()
+	s.lockMu()
 	s.expireIdleLocked()
 	// The attempted action, for refusals before the item is resolved (the
 	// export of an ssh-key's private key needs the item: releaseAction).
@@ -261,7 +261,7 @@ func (s *Server) useField(ctx context.Context, r policy.Requester, q fieldReq, c
 		method += "; " + q.note
 	}
 
-	s.mu.Lock()
+	s.lockMu()
 	defer s.mu.Unlock()
 	denied := func(decision string) audit.Event {
 		e := event(audit.KindDenied, &r)
@@ -326,7 +326,7 @@ func (s *Server) useField(ctx context.Context, r policy.Requester, q fieldReq, c
 	e := event(q.kind, &r)
 	e.Item, e.ItemID, e.Decision, e.Method, e.Key = it.Name, it.ID, "allow", method, q.keyFP
 	e.Field, e.Action = name, auditAction
-	if err := s.appendKeyed(e); err != nil {
+	if err := s.appendKeyedHolding(e, secret); err != nil { // a lock meanwhile wipes secret
 		secmem.Wipe(secret)
 		return vault.Item{}, nil, err
 	}

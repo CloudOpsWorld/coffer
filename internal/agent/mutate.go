@@ -657,7 +657,7 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 		s.pinMu.Lock() // one PIN enrollment at a time
 		defer s.pinMu.Unlock()
 	}
-	s.mu.Lock()
+	s.lockMu()
 	s.expireIdleLocked()
 	if s.v == nil {
 		s.deniedLocked(r, q)
@@ -720,7 +720,7 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 	defer pc.Discard() // after s.mu is released; a no-op once applied
 	defer dc.Discard()
 
-	s.mu.Lock()
+	s.lockMu()
 	defer s.mu.Unlock()
 	refuse := func(decision string, err error) Response {
 		e := event(audit.KindDenied, &r)
@@ -881,7 +881,7 @@ func (s *Server) opDelete(v *vault.Vault, r *policy.Requester, ch change) Respon
 // append comes after the write (it would dirty the vault again).
 func (s *Server) opBackup(v *vault.Vault, r *policy.Requester, q *Request, ch change) Response {
 	out := q.Args["out"]
-	if err := v.Save(); err != nil {
+	if err := saveVault(v); err != nil {
 		return s.failApproved(r, "backup", ch, err)
 	}
 	if err := backup.Write(v, out); err != nil {
@@ -913,7 +913,7 @@ func (s *Server) keyOp(ctx context.Context, v *vault.Vault, r *policy.Requester,
 			s.auditBestEffort(e)
 			return fail(err)
 		}
-		if err := v.Save(); err != nil {
+		if err := saveVault(v); err != nil {
 			s.discardLocked(q.Op, r)
 			return fail(err)
 		}
@@ -927,7 +927,7 @@ func (s *Server) keyOp(ctx context.Context, v *vault.Vault, r *policy.Requester,
 			return s.failApproved(r, q.Op, ch, err) // nothing changed
 		}
 		defer rk.Wipe()
-		if err := v.Save(); err != nil {
+		if err := saveVault(v); err != nil {
 			s.discardLocked(q.Op, r)
 			return fail(err)
 		}
@@ -974,7 +974,7 @@ func (s *Server) keyOp(ctx context.Context, v *vault.Vault, r *policy.Requester,
 		if err := v.Rekey(); err != nil {
 			return s.failApproved(r, q.Op, ch, err) // nothing changed
 		}
-		if err := v.Save(); err != nil {
+		if err := saveVault(v); err != nil {
 			s.discardLocked(q.Op, r)
 			return fail(err)
 		}
@@ -1001,15 +1001,22 @@ func (s *Server) rotateLogKey(v *vault.Vault) error {
 			return err
 		}
 	}
+	// The hand-off entry is MAC'd and both key copies wiped before the
+	// write (a lock during it wipes the vault: wipe.go).
 	oldK, newK := v.PrevLogKey(), v.LogKey()
-	seq, mac, err := s.log.RotateKey(oldK, newK)
+	p, err := s.log.PrepareRotateKey(oldK, newK)
 	secmem.Wipe(oldK)
 	secmem.Wipe(newK)
+	var seq uint64
+	var mac []byte
+	if err == nil {
+		seq, mac, err = s.log.Commit(p)
+	}
 	if err == nil {
 		err = v.SetLogHead(seq, mac)
 	}
 	if err == nil {
-		err = v.Save()
+		err = saveVault(v)
 	}
 	return err
 }
@@ -1050,7 +1057,7 @@ func (s *Server) opDeviceUpgrade(v *vault.Vault, r *policy.Requester, ch change,
 		}
 	}
 	gen := v.Generation()
-	if err := v.Save(); err != nil {
+	if err := saveVault(v); err != nil {
 		if v.Generation() == gen {
 			// Nothing reached disk (the file still opens as before: a counter
 			// is only set up once the move is recorded in it): drop the

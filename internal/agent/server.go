@@ -113,8 +113,11 @@ type Server struct {
 	// presence prompts, unlock's vault.Open and audit-log open, passwd's
 	// PreparePassphrase (backend secret + KDF), or whole-log reads
 	// (item-history, audit-verify: withLogRead); those re-check epoch,
-	// lockEvents or closes afterwards. So a lock request (screen lock,
-	// sleep, idle, `coffer lock`, shutdown) never waits on a log read.
+	// lockEvents or closes afterwards. It IS held across the audit-log
+	// writes and vault Saves of audited operations, which a slow or hostile
+	// filesystem can stall: so a lock (screen lock, sleep, idle, `coffer
+	// lock`, shutdown) never waits for it to wipe the secrets (wipe.go),
+	// only, if at all, to record the lock. Take it with lockMu.
 	mu      sync.Mutex
 	v       *vault.Vault // nil while locked
 	vaultID []byte       // authenticated id of the unlocked vault
@@ -132,8 +135,17 @@ type Server struct {
 	// closes counts vault closes (closeVault; written under s.mu): a
 	// whole-log read that runs without s.mu stops at its next read once
 	// it changes, and its answer is ErrLocked.
-	closes  atomic.Uint64
-	lastUse time.Time
+	closes atomic.Uint64
+	// lastUse is the wall time (UnixNano) of the last use of the unlocked
+	// vault: written under s.mu, read by the idle timer without it.
+	lastUse atomic.Int64
+	// installed is s.v, readable without s.mu (idle timer, wipeOutside):
+	// set by attach, cleared by closeVault, both under s.mu.
+	installed atomic.Pointer[vault.Vault]
+	// wipe holds every secret a lock wipes without s.mu (wipe.go).
+	wipe wipeSet
+	// settling: the settler (settle) is running.
+	settling atomic.Bool
 	// logReadMu is held (TryLock, never waited for) by the one whole-log
 	// read that may run at a time; see withLogRead.
 	logReadMu sync.Mutex
@@ -179,6 +191,9 @@ type Server struct {
 	afterLogSnapshot func()
 	// beforeOpenLog (tests) runs in unlock before the audit log is opened.
 	beforeOpenLog func()
+	// beforeLockCommit (tests) runs before a lock writes its sealed
+	// entries, in the writing goroutine (no s.mu).
+	beforeLockCommit func()
 
 	stop        context.CancelFunc // ends Serve (shutdown op); set before the first Accept
 	sshEndpoint string             // address of the SSH agent listener; "" when SSH is off
@@ -288,13 +303,24 @@ func (s *Server) Serve(ctx context.Context) error {
 	}
 	cancel()
 	s.lockEvents.Add(1) // an unlock under way stops, its log open too
-	wg.Wait()
+	// Wipe first; every wait after it is bounded (an operation may be
+	// stuck in file I/O).
+	s.lockAll("shutdown", nil, false)
+	if !waitWithin(&wg, shutdownWait) {
+		log.Printf("coffer agent: shutdown: some connections did not end within %s", shutdownWait)
+	}
 	s.idle.Stop()
-	s.mu.Lock()
+	if !s.lockMuWithin(shutdownWait) {
+		log.Printf("coffer agent: shutdown: the agent is busy (file I/O not returning); the secrets were wiped, " +
+			"the audit log may lack the shutdown entry")
+		return svcErr
+	}
+	s.recordWipesLocked()
+	s.lockLocked("shutdown", nil) // a no-op if lockAll locked already
 	s.flushRefusals()
-	s.lockLocked("shutdown", nil)
+	s.stopping = true // late writes (a settler) are dropped, reported
 	if s.log != nil {
-		s.log.Close()
+		closeLogBounded(s.log)
 		s.log = nil
 	}
 	s.mu.Unlock()
@@ -361,10 +387,8 @@ func (s *Server) watchEvents(ctx context.Context) {
 			if ev != hw.EventScreenLock && ev != hw.EventSleep {
 				continue
 			}
-			s.lockEvents.Add(1) // before s.mu: an unlock under way sees it at once
-			s.mu.Lock()
-			s.lockLocked(ev, nil)
-			s.mu.Unlock()
+			s.lockEvents.Add(1) // first: an unlock under way sees it at once
+			s.lockAll(ev, nil, false)
 		}
 	}
 }
@@ -381,12 +405,13 @@ const eventsLostNote = "lock events: not watched any more (the OS lock-event wat
 // screen lock and sleep never silently stop locking the vault.
 func (s *Server) eventsLost() {
 	log.Printf("coffer agent: the OS lock-event watcher stopped; locking the vault. %s", eventsLostNote)
-	s.lockEvents.Add(1) // before s.mu: an unlock under way sees it at once
-	s.mu.Lock()
+	s.lockEvents.Add(1) // first: an unlock under way sees it at once
+	unlocked := s.installed.Load() != nil
+	s.lockAll("lock-events-lost", nil, false) // wipes at once, s.mu free or not
+	s.lockMu()
 	defer s.mu.Unlock()
 	s.Notes = append(slices.Clip(s.Notes), eventsLostNote)
-	if s.v != nil {
-		s.lockLocked("lock-events-lost", nil)
+	if unlocked {
 		return
 	}
 	if _, err := os.Stat(s.Vault); err == nil {
@@ -403,26 +428,30 @@ func (s *Server) eventsLost() {
 // and grace expiry compare wall-clock times (B-14).
 func wallNow() time.Time { return time.Now().Round(0) }
 
-func (s *Server) touchLocked() { s.lastUse = wallNow() }
+func (s *Server) touchLocked() { s.lastUse.Store(wallNow().UnixNano()) }
 
+// lastUseTime returns lastUse as a wall time.
+func (s *Server) lastUseTime() time.Time { return time.Unix(0, s.lastUse.Load()) }
+
+// idleCheck is the idle timer: it decides without s.mu (installed and
+// lastUse are atomic) and locks through lockAll, so an operation stuck in
+// file I/O cannot keep the vault unlocked past its idle timeout.
 func (s *Server) idleCheck() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.v == nil {
+	if s.installed.Load() == nil {
 		return
 	}
-	if left := s.IdleTimeout - wallNow().Sub(s.lastUse); left > 0 {
+	if left := s.IdleTimeout - wallNow().Sub(s.lastUseTime()); left > 0 {
 		s.idle.Reset(left)
 		return
 	}
-	s.lockLocked("idle", nil)
+	s.lockAll("idle", nil, true)
 }
 
 // expireIdleLocked locks the vault if its idle timeout has passed by the
 // wall clock; s.mu held. Called at the start of every request that uses
 // the vault, as the idle timer may fire late after a suspend.
 func (s *Server) expireIdleLocked() {
-	if s.v != nil && wallNow().Sub(s.lastUse) >= s.IdleTimeout {
+	if s.v != nil && wallNow().Sub(s.lastUseTime()) >= s.IdleTimeout {
 		s.lockLocked("idle", nil)
 	}
 }
@@ -443,7 +472,9 @@ func displayExe(r policy.Requester) string {
 }
 
 // appendKeyed writes e under the current log key, then anchors it in the
-// vault header and saves, as one unit under s.mu.
+// vault header and saves, as one unit under s.mu. The entry is MAC'd and
+// the key copy wiped before any file I/O; a lock during the I/O wipes the
+// vault (wipe.go), and the anchor and Save then fail closed.
 func (s *Server) appendKeyed(e audit.Event) error {
 	if s.beforeAppend != nil {
 		if err := s.beforeAppend(e); err != nil {
@@ -451,15 +482,22 @@ func (s *Server) appendKeyed(e audit.Event) error {
 		}
 	}
 	key := s.v.LogKey()
-	defer secmem.Wipe(key)
-	seq, mac, err := s.log.Append(key, e)
+	if key == nil {
+		return fmt.Errorf("agent: audit: %w", vault.ErrClosed) // wiped
+	}
+	p, err := s.log.Prepare(key, e)
+	secmem.Wipe(key)
+	if err != nil {
+		return fmt.Errorf("agent: audit: %w", err)
+	}
+	seq, mac, err := s.log.Commit(p)
 	if err != nil {
 		return fmt.Errorf("agent: audit: %w", err)
 	}
 	if err := s.v.SetLogHead(seq, mac); err != nil {
 		return err
 	}
-	return s.v.Save()
+	return saveVault(s.v)
 }
 
 // maxPendingLocked bounds the events queued while an unlock opens the log
@@ -535,7 +573,7 @@ func (s *Server) presenceCtx(ctx context.Context) context.Context {
 // lockout, denial and unavailability pass through; any other failure is
 // hw.ErrUnavailable (the prompt cannot be answered).
 func (s *Server) verifyPresencePassphrase(pass []byte) error {
-	s.mu.Lock()
+	s.lockMu()
 	v := s.v
 	s.mu.Unlock()
 	if v == nil {
@@ -573,17 +611,31 @@ func (s *Server) auditBestEffort(e audit.Event) {
 	}
 }
 
-// lockLocked writes a keyed lock event (best effort), then wipes the vault
-// keys and resets the policy gate.
+// lockLocked locks with s.mu held: it seals the keyed lock entry (after
+// the pending refusal summaries) in memory while the log key exists, then
+// wipes every secret (closeVault), and only then writes the entries,
+// waiting at most lockWriteDeadline (commitBounded). The vault file is not
+// written: the lock entry is anchored in the vault head by the next
+// unlock's Seal. Locked already: it still wipes what an unlock under way
+// or a whole-log read holds.
 func (s *Server) lockLocked(reason string, r *policy.Requester) {
 	if s.v == nil {
+		s.wipe.all(nil)
 		return
 	}
-	s.flushRefusals()
 	e := event(audit.KindLock, r)
 	e.Method = reason
-	s.auditBestEffort(e)
+	sums := s.takeRefusalSummaries()
+	run, err := s.sealLockRun(sums, e)
 	s.closeVault()
+	if err != nil {
+		for _, x := range sums {
+			s.appendRefusal(x)
+		}
+		auditDropped(e, err)
+		return
+	}
+	s.commitBounded(run, append(sums, e))
 }
 
 // discardLocked locks WITHOUT saving: used when an operation failed half
@@ -599,14 +651,21 @@ func (s *Server) discardLocked(op string, r *policy.Requester) {
 	s.appendLocked(e)
 }
 
+// closeVault wipes every secret (the vault, an unlock's, log-read key
+// copies, parked plaintext) first, then closes the vault. s.mu held: no
+// Save of s.v can hold its v.mu meanwhile (they all run under s.mu).
 func (s *Server) closeVault() {
-	s.v.Close()
+	v := s.v
+	s.wipe.all(nil)
+	s.installed.Store(nil)
 	s.v = nil
 	s.vaultID = nil
 	s.epoch++
 	s.closes.Add(1)
 	s.gate.Reset()
 	s.idle.Stop()
+	v.Close()
+	s.wipe.dropVault(v)
 }
 
 // openLogUnlocked (re)opens the audit log for the freshly opened vault v
@@ -624,6 +683,10 @@ func (s *Server) openLogUnlocked(v *vault.Vault, lockEvents uint64) (quarantined
 	}
 	s.logOpening = make(chan struct{})
 	hook := s.beforeOpenLog
+	// The open's copies of the log keys are reachable by a lock (wipe.go)
+	// while it reads without s.mu, as v itself is (opUnlock registered it).
+	ring := newKeyRing(v.LogKeys())
+	s.wipe.addRing(ring)
 	s.mu.Unlock()
 	if hook != nil {
 		hook()
@@ -633,8 +696,10 @@ func (s *Server) openLogUnlocked(v *vault.Vault, lockEvents uint64) (quarantined
 			return ErrLocked
 		}
 		return nil
-	})
-	s.mu.Lock()
+	}, ring)
+	ring.wipe()
+	s.wipe.dropRing(ring)
+	s.lockMu()
 	if err == nil {
 		s.log = l
 	}
@@ -674,6 +739,7 @@ func (s *Server) endLogOpen() {
 // openLogUnlocked) and arms the idle timer.
 func (s *Server) attach(v *vault.Vault) {
 	s.v, s.vaultID = v, v.ID()
+	s.installed.Store(v)
 	s.lockFails = nil // spec §6: an unlock with the passphrase resets item-lock failures
 	s.epoch++
 	s.touchLocked()
