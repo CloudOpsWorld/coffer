@@ -506,131 +506,24 @@ func (v *Vault) PreparePut(it Item, values map[string][]byte, lockPass, newLockP
 	return p.finish(lockPass, newLockPass, kdf)
 }
 
+// CheckPut runs the checks of PreparePut that need no secret (none is
+// opened, validated or derived): for callers that must refuse a change
+// before asking for presence. PreparePut runs them again. Errors are those
+// of PreparePut, ErrLockPasswordNeeded included.
+func (v *Vault) CheckPut(it Item, values map[string][]byte, lockPass, newLockPass []byte, kdf LockKDF) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	_, _, err := v.checkPutLocked(it, values, lockPass, newLockPass, kdf)
+	return err
+}
+
 // planPutLocked checks a Put and takes its snapshot. Caller holds v.mu.
 func (v *Vault) planPutLocked(it Item, values map[string][]byte, lockPass, newLockPass []byte, kdf LockKDF) (*putPlan, error) {
-	if v.closed {
-		return nil, ErrClosed
-	}
-	if it.Name == "" || !it.Type.valid() {
-		return nil, errors.New("vault: item needs a name and a valid type")
-	}
-	if len(it.Name) > MaxNameLen {
-		return nil, fmt.Errorf("vault: item name is %d bytes (limit %d)", len(it.Name), MaxNameLen)
-	}
-	if it.Policy.Mode == "" {
-		it.Policy.Mode = PolicyConfirm
-	}
-	if err := it.Policy.validate(); err != nil {
-		return nil, fmt.Errorf("vault: %w", err)
-	}
-	if err := checkPolicyType(it.Policy, it.Type); err != nil {
+	p, old, err := v.checkPutLocked(it, values, lockPass, newLockPass, kdf)
+	if err != nil {
 		return nil, err
 	}
-	if err := checkFieldList(it.Fields, values); err != nil {
-		return nil, err
-	}
-	idx := -1
-	if it.ID != "" {
-		if idx = v.findID(it.ID); idx < 0 {
-			return nil, ErrNotFound
-		}
-	}
-	for i := range v.items {
-		if i != idx && v.items[i].Name == it.Name {
-			return nil, ErrExists
-		}
-	}
-	t := now().UTC()
-	c := &Change{isNew: idx < 0, rec: itemJSON{
-		ID: it.ID, Name: it.Name, Type: it.Type, Tags: slices.Clone(it.Tags),
-		Policy: it.Policy, Version: 1, Created: t, Updated: t,
-	}}
-	var old *itemJSON
-	var cur Item
-	if idx >= 0 {
-		old = &v.items[idx]
-		cur = old.public()
-		c.base = old.Version
-		c.rec.Version = old.Version + 1
-		c.rec.Created = old.Created
-	} else {
-		id := make([]byte, 16)
-		if _, err := rand.Read(id); err != nil {
-			return nil, err
-		}
-		c.rec.ID = hex.EncodeToString(id)
-	}
-
-	// Field records and value sources, checked without any secret.
-	p := &putPlan{c: c, srcs: make([]fieldSrc, len(it.Fields))}
-	c.rec.Fields = make([]fieldJSON, len(it.Fields))
-	finalLocked := false
-	for i, f := range it.Fields {
-		fj := fieldJSON{Name: f.Name, Kind: f.Kind, Level: f.Level, FileName: f.FileName}
-		var of *fieldJSON
-		if old != nil {
-			of = old.field(fieldSource(f))
-		}
-		if f.Kind == KindFile && fj.FileName == "" && of != nil && of.Kind == KindFile {
-			fj.FileName = of.FileName // a kept file keeps its name
-		}
-		if nv, ok := values[f.Name]; ok {
-			if err := ValidateValue(f.Kind, nv, fj.FileName); err != nil {
-				return nil, fmt.Errorf("field %q: %w", f.Name, err)
-			}
-		} else {
-			switch {
-			case old == nil && f.From != "":
-				return nil, fmt.Errorf("vault: field %q: From needs an existing item", f.Name)
-			case of == nil:
-				return nil, fmt.Errorf("vault: field %q has no value", f.Name)
-			}
-			changed := of.Kind != f.Kind || f.FileName != "" && f.FileName != of.FileName
-			if !changed && f.Kind == KindFile && fj.FileName == "" {
-				return nil, fmt.Errorf("field %q: vault: invalid file name", f.Name)
-			}
-			if changed && of.Level == LevelPlain {
-				if err := ValidateValue(f.Kind, of.Value, fj.FileName); err != nil {
-					return nil, fmt.Errorf("field %q: %w", f.Name, err)
-				}
-			}
-			p.srcs[i] = fieldSrc{from: of.Name, fromLevel: of.Level, check: changed && of.Level != LevelPlain}
-		}
-		finalLocked = finalLocked || f.Level == LevelLocked
-		c.rec.Fields[i] = fj
-	}
-
-	// The item lock.
-	hasLock := old != nil && old.Lock != nil
-	touches := TouchesLock(cur, it, values)
-	switch {
-	case newLockPass != nil && hasLock:
-		return nil, errItemHasLock
-	case newLockPass != nil && !finalLocked:
-		return nil, errors.New("vault: a new item lock password needs locked fields")
-	case hasLock && touches:
-		if err := checkGivenLockPassword(lockPass); err != nil {
-			return nil, err
-		}
-		l := *old.Lock
-		l.Salt, l.Blob = slices.Clone(l.Salt), slices.Clone(l.Blob)
-		p.old, p.oldFields = &l, slices.Clone(old.Fields)
-	case hasLock:
-		l := *old.Lock
-		l.Salt, l.Blob = slices.Clone(l.Salt), slices.Clone(l.Blob)
-		c.rec.Lock = &l // untouched: kept byte for byte
-	case finalLocked:
-		if newLockPass == nil {
-			return nil, ErrLockPasswordNeeded
-		}
-		if err := CheckLockPassword(newLockPass, nil); err != nil {
-			return nil, err
-		}
-		if !kdf.valid() {
-			return nil, errLockKDF
-		}
-		p.newLock = true
-	}
+	c := p.c
 
 	// The snapshot: copies of the known values, and the secret values that
 	// go into a new blob (the VDK never leaves v.mu).
@@ -679,6 +572,136 @@ func (v *Vault) planPutLocked(it Item, values map[string][]byte, lockPass, newLo
 	}
 	ok = true
 	return p, nil
+}
+
+// checkPutLocked makes the checks of a Put that need no secret and returns
+// the plan without values, and the current record (nil: a new item).
+// Caller holds v.mu.
+func (v *Vault) checkPutLocked(it Item, values map[string][]byte, lockPass, newLockPass []byte, kdf LockKDF) (*putPlan, *itemJSON, error) {
+	if v.closed {
+		return nil, nil, ErrClosed
+	}
+	if it.Name == "" || !it.Type.valid() {
+		return nil, nil, errors.New("vault: item needs a name and a valid type")
+	}
+	if len(it.Name) > MaxNameLen {
+		return nil, nil, fmt.Errorf("vault: item name is %d bytes (limit %d)", len(it.Name), MaxNameLen)
+	}
+	if it.Policy.Mode == "" {
+		it.Policy.Mode = PolicyConfirm
+	}
+	if err := it.Policy.validate(); err != nil {
+		return nil, nil, fmt.Errorf("vault: %w", err)
+	}
+	if err := checkPolicyType(it.Policy, it.Type); err != nil {
+		return nil, nil, err
+	}
+	if err := checkFieldList(it.Fields, values); err != nil {
+		return nil, nil, err
+	}
+	idx := -1
+	if it.ID != "" {
+		if idx = v.findID(it.ID); idx < 0 {
+			return nil, nil, ErrNotFound
+		}
+	}
+	for i := range v.items {
+		if i != idx && v.items[i].Name == it.Name {
+			return nil, nil, ErrExists
+		}
+	}
+	t := now().UTC()
+	c := &Change{isNew: idx < 0, rec: itemJSON{
+		ID: it.ID, Name: it.Name, Type: it.Type, Tags: slices.Clone(it.Tags),
+		Policy: it.Policy, Version: 1, Created: t, Updated: t,
+	}}
+	var old *itemJSON
+	var cur Item
+	if idx >= 0 {
+		old = &v.items[idx]
+		cur = old.public()
+		c.base = old.Version
+		c.rec.Version = old.Version + 1
+		c.rec.Created = old.Created
+	} else {
+		id := make([]byte, 16)
+		if _, err := rand.Read(id); err != nil {
+			return nil, nil, err
+		}
+		c.rec.ID = hex.EncodeToString(id)
+	}
+
+	// Field records and value sources, checked without any secret.
+	p := &putPlan{c: c, srcs: make([]fieldSrc, len(it.Fields))}
+	c.rec.Fields = make([]fieldJSON, len(it.Fields))
+	finalLocked := false
+	for i, f := range it.Fields {
+		fj := fieldJSON{Name: f.Name, Kind: f.Kind, Level: f.Level, FileName: f.FileName}
+		var of *fieldJSON
+		if old != nil {
+			of = old.field(fieldSource(f))
+		}
+		if f.Kind == KindFile && fj.FileName == "" && of != nil && of.Kind == KindFile {
+			fj.FileName = of.FileName // a kept file keeps its name
+		}
+		if nv, ok := values[f.Name]; ok {
+			if err := ValidateValue(f.Kind, nv, fj.FileName); err != nil {
+				return nil, nil, fmt.Errorf("field %q: %w", f.Name, err)
+			}
+		} else {
+			switch {
+			case old == nil && f.From != "":
+				return nil, nil, fmt.Errorf("vault: field %q: From needs an existing item", f.Name)
+			case of == nil:
+				return nil, nil, fmt.Errorf("vault: field %q has no value", f.Name)
+			}
+			changed := of.Kind != f.Kind || f.FileName != "" && f.FileName != of.FileName
+			if !changed && f.Kind == KindFile && fj.FileName == "" {
+				return nil, nil, fmt.Errorf("field %q: vault: invalid file name", f.Name)
+			}
+			if changed && of.Level == LevelPlain {
+				if err := ValidateValue(f.Kind, of.Value, fj.FileName); err != nil {
+					return nil, nil, fmt.Errorf("field %q: %w", f.Name, err)
+				}
+			}
+			p.srcs[i] = fieldSrc{from: of.Name, fromLevel: of.Level, check: changed && of.Level != LevelPlain}
+		}
+		finalLocked = finalLocked || f.Level == LevelLocked
+		c.rec.Fields[i] = fj
+	}
+
+	// The item lock.
+	hasLock := old != nil && old.Lock != nil
+	touches := TouchesLock(cur, it, values)
+	switch {
+	case newLockPass != nil && hasLock:
+		return nil, nil, errItemHasLock
+	case newLockPass != nil && !finalLocked:
+		return nil, nil, errors.New("vault: a new item lock password needs locked fields")
+	case hasLock && touches:
+		if err := checkGivenLockPassword(lockPass); err != nil {
+			return nil, nil, err
+		}
+		l := *old.Lock
+		l.Salt, l.Blob = slices.Clone(l.Salt), slices.Clone(l.Blob)
+		p.old, p.oldFields = &l, slices.Clone(old.Fields)
+	case hasLock:
+		l := *old.Lock
+		l.Salt, l.Blob = slices.Clone(l.Salt), slices.Clone(l.Blob)
+		c.rec.Lock = &l // untouched: kept byte for byte
+	case finalLocked:
+		if newLockPass == nil {
+			return nil, nil, ErrLockPasswordNeeded
+		}
+		if err := CheckLockPassword(newLockPass, nil); err != nil {
+			return nil, nil, err
+		}
+		if !kdf.valid() {
+			return nil, nil, errLockKDF
+		}
+		p.newLock = true
+	}
+	return p, old, nil
 }
 
 // finish runs the item-lock crypto of a planned Put without v.mu and

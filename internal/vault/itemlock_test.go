@@ -379,6 +379,12 @@ func TestPutTouchingLockNeedsPassword(t *testing.T) {
 		"type":   {retype, nil},
 	}
 	for name, c := range touching {
+		if err := v.CheckPut(c.it, c.vals, nil, nil, testLockKDF); !errors.Is(err, ErrLockPasswordNeeded) {
+			t.Fatalf("CheckPut %s without a password: %v", name, err)
+		}
+		if err := v.CheckPut(c.it, c.vals, lockPw2, nil, testLockKDF); err != nil {
+			t.Fatalf("CheckPut %s with a password: %v", name, err)
+		}
 		if err := v.Put(c.it, c.vals); !errors.Is(err, ErrLockPasswordNeeded) {
 			t.Fatalf("%s without a password: %v", name, err)
 		}
@@ -437,8 +443,17 @@ func TestNewItemWithLockedFieldNeedsNewLock(t *testing.T) {
 	if _, err := v.PreparePut(Item{Name: "plain", Type: TypeCard, Fields: cardFields(LevelSecret)}, cardValues(), nil, lockPw, testLockKDF); err == nil {
 		t.Fatal("new lock password without locked fields accepted")
 	}
+	if err := v.CheckPut(nl, cardValues(), nil, nil, testLockKDF); !errors.Is(err, ErrLockPasswordNeeded) {
+		t.Fatalf("CheckPut without a new lock password: %v", err)
+	}
+	if err := v.CheckPut(nl, cardValues(), nil, lockPw, LockKDF{}); err == nil {
+		t.Fatal("CheckPut accepted a zero lock KDF")
+	}
+	if err := v.CheckPut(nl, cardValues(), nil, lockPw, testLockKDF); err != nil {
+		t.Fatalf("CheckPut with a new lock password: %v", err)
+	}
 	if n.Load() != 0 || len(v.Items()) != 0 {
-		t.Fatal("a refused put derived or stored")
+		t.Fatal("a refused put or CheckPut derived or stored")
 	}
 	it := putLockedCard(t, v, "card")
 	if it.Lock == nil || it.Lock.Version != 1 || it.Version != 1 {
