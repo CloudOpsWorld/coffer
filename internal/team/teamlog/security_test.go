@@ -167,3 +167,19 @@ func TestInvalidXWingKeyRefused(t *testing.T) {
 	}
 	mustApply(t, st, memberAdd(st, m, "m", "eng", A, A, B))
 }
+
+// TestNamesUniqueInHandBuiltState: the name index is derived from Members,
+// so a State built without Replay (a cache, a fixture) still refuses
+// duplicate names.
+func TestNamesUniqueInHandBuiltState(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	ks := keys(t, 3)
+	A, B, m := w.founders[0], w.founders[1], ks[2]
+	st := w.start(t)
+	st = mustApply(t, st, scopeCreate(st, "eng", A, A, B))
+	hand := *st // exported fields only, as a caller would rebuild it
+	hand.names = nil
+	if _, err := Apply(&hand, memberAdd(&hand, m, "Alice", "eng", A, A, B)); !errors.Is(err, ErrRule) {
+		t.Fatalf("duplicate name in a hand-built state: %v", err)
+	}
+}

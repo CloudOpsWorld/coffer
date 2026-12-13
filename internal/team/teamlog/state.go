@@ -40,7 +40,7 @@ type State struct {
 	Members    map[[32]byte]Member          // key id → member
 	TeamAdmins map[[32]byte]bool            // key ids
 	Scopes     map[string]map[[32]byte]bool // scope → its scope admins' key ids
-	names      map[string][32]byte          // fold(member name) → key id
+	names      map[string][32]byte          // fold(Member.Name) → key id; derived from Members
 
 	Nodes     []Node
 	Witnesses []ed25519.PublicKey
@@ -54,13 +54,15 @@ type State struct {
 func (st *State) Clone() *State {
 	n := *st
 	n.Members = make(map[[32]byte]Member, len(st.Members))
+	// The name index is rebuilt, not copied, so a State built by hand (or
+	// decoded from a cache) still enforces unique names.
+	n.names = make(map[string][32]byte, len(st.Members))
 	for k, m := range st.Members {
 		n.Members[k] = Member{Public: m.Public, Name: m.Name, Scopes: slices.Clone(m.Scopes)}
+		n.names[fold(m.Name)] = k
 	}
 	n.TeamAdmins = make(map[[32]byte]bool, len(st.TeamAdmins))
 	maps.Copy(n.TeamAdmins, st.TeamAdmins)
-	n.names = make(map[string][32]byte, len(st.names))
-	maps.Copy(n.names, st.names)
 	n.Scopes = make(map[string]map[[32]byte]bool, len(st.Scopes))
 	for s, as := range st.Scopes {
 		c := make(map[[32]byte]bool, len(as))

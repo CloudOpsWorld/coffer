@@ -161,3 +161,24 @@ func TestTreeHeadGenesisRoundTrip(t *testing.T) {
 		t.Fatal("trailing byte accepted")
 	}
 }
+
+// TestHeadCatchUpAcrossWitnessChanges: a client two witness changes behind
+// catches up head by head. The intermediate (handover) head is historical,
+// so the caller checks it with a relaxed maxAge; the head it adopts as
+// current is checked at the default.
+func TestHeadCatchUpAcrossWitnessChanges(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	A, B := w.founders[0], w.founders[1]
+	w0, w1, w2 := w.wits[0], newEd(t), newEd(t)
+	e0 := w.start(t)
+	e1 := mustApply(t, e0, witnessSet(e0, []ed25519.PublicKey{w1.pub}, 1, A, A, B))
+	e2 := mustApply(t, e1, witnessSet(e1, []ed25519.PublicKey{w2.pub}, 1, A, A, B))
+
+	wantHead(t, "both changes at once", checkHead(e0, e2, cosign(headAt(e2), w.log.priv, w0.priv, w1.priv, w2.priv)), false)
+	old := headAt(e1)
+	old.Time = headNow.Add(-20 * time.Minute).Unix()
+	handover := cosign(old, w.log.priv, w0.priv, w1.priv)
+	wantHead(t, "handover head at default age", checkHead(e0, e1, handover), false)
+	wantHead(t, "handover head, relaxed age", CheckHead(e0, e1, handover, headNow, 365*24*time.Hour), true)
+	wantHead(t, "current head", checkHead(e1, e2, cosign(headAt(e2), w.log.priv, w1.priv, w2.priv)), true)
+}
