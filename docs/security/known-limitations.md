@@ -1556,9 +1556,26 @@ survives renames and works for a deleted item's ID). Its reach is limited:
   they are regular files, never through a symlink, and never waiting on a
   FIFO. A FIFO, device or directory at the log path makes history,
   `audit show`, `audit verify` and unlock fail with an error instead of
-  hanging the agent (which holds its lock while it reads the log). The
-  agent still reads the log with its lock held: a very large log slows
-  every other request while it is read.
+  hanging the agent.
+- **A large log makes history slow, never locking.** The audit log has no
+  size cap, and any process of the same user can grow it (unkeyed entries
+  that name no item verify, §8). History and `audit verify` read the whole
+  log, so their time grows with it. They read it outside the agent's lock:
+  under the lock they only open the log and note its size, copy the log
+  keys and head, and then read just that prefix (entries appended
+  meanwhile are not read). A lock (screen lock, sleep, idle, `coffer lock`,
+  shutdown) therefore takes effect at once whatever the log's size; a read
+  under way stops at its next block, answers "locked" and wipes its copies
+  of the keys. One such read runs at a time: another history or verify
+  request meanwhile is refused at once as "busy" (not queued, and not
+  audited, as it reads and releases nothing). Unlock also reads the whole
+  log (to check and seal it), also outside the agent's lock and before the
+  vault is usable, and a lock request stops it and refuses the unlock.
+  Writing an entry never re-reads the log (the running log keeps the
+  newest sequence number and MAC in memory). Only `audit show`, which reads
+  a bounded tail, and the first write to the log after the agent starts
+  locked (an open that scans the log, while no vault is unlocked) still
+  read under the lock.
 - **Truncation of the newest entries.** Keyed entries after the vault's
   persisted head can be cut off while the agent is stopped, and verification
   does not notice (a neighbour of §14, which covers the rollback of the vault

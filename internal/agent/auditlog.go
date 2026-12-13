@@ -16,6 +16,13 @@ import (
 // v. It returns the open log and the quarantined file's path, if any. Used by
 // the agent on unlock and by the CLI after an in-process restore.
 func OpenLog(v *vault.Vault, path string) (l *audit.Log, quarantined string, err error) {
+	return openLog(v, path, nil)
+}
+
+// openLog is OpenLog with stop (optional) checked before every read of the
+// log (audit.OpenStop): its error ends the open, which then changes
+// nothing (no quarantine, no new head).
+func openLog(v *vault.Vault, path string, stop func() error) (l *audit.Log, quarantined string, err error) {
 	vaultID := v.ID() // authenticated by the open
 	keys := v.LogKeys()
 	defer func() {
@@ -24,9 +31,9 @@ func OpenLog(v *vault.Vault, path string) (l *audit.Log, quarantined string, err
 		}
 	}()
 	hs, hm := v.LogHead()
-	l, err = audit.Open(path, vaultID)
+	l, err = audit.OpenStop(path, vaultID, stop)
 	if errors.Is(err, audit.ErrTampered) {
-		l, quarantined, hs, hm, err = quarantineLog(path, v, keys, hs, hm, vaultID)
+		l, quarantined, hs, hm, err = quarantineLog(path, v, keys, hs, hm, vaultID, stop)
 	}
 	if err != nil {
 		return nil, "", err
@@ -35,7 +42,7 @@ func OpenLog(v *vault.Vault, path string) (l *audit.Log, quarantined string, err
 	if errors.Is(err, audit.ErrTampered) && quarantined == "" {
 		// Well-formed but failing MAC/head verification: same treatment.
 		l.Close()
-		l, quarantined, hs, hm, err = quarantineLog(path, v, keys, hs, hm, vaultID)
+		l, quarantined, hs, hm, err = quarantineLog(path, v, keys, hs, hm, vaultID, stop)
 		if err == nil {
 			seq, mac, err = l.Seal(keys, hs, hm)
 		}
@@ -62,12 +69,13 @@ func OpenLog(v *vault.Vault, path string) (l *audit.Log, quarantined string, err
 // quarantineLog moves the failing log aside, starts a fresh one and rebases
 // it on the vault's head (the log-quarantined / log-rebased entries record
 // what happened), and saves the new head.
-func quarantineLog(path string, v *vault.Vault, keys [][]byte, hs uint64, hm []byte, vaultID []byte) (*audit.Log, string, uint64, []byte, error) {
-	np, err := audit.Quarantine(path)
+func quarantineLog(path string, v *vault.Vault, keys [][]byte, hs uint64, hm []byte, vaultID []byte,
+	stop func() error) (*audit.Log, string, uint64, []byte, error) {
+	np, err := audit.QuarantineStop(path, stop)
 	if err != nil {
 		return nil, "", 0, nil, fmt.Errorf("agent: quarantine audit log: %w", err)
 	}
-	l, err := audit.Open(path, vaultID)
+	l, err := audit.OpenStop(path, vaultID, stop)
 	if err != nil {
 		return nil, "", 0, nil, err
 	}

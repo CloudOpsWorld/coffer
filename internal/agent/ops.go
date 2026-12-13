@@ -57,7 +57,7 @@ func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Res
 		return s.opUnlock(r, q.Secret)
 	case "lock":
 		s.mu.Lock()
-		s.lockEvents++ // an unlock under way is refused (B-09)
+		s.lockEvents.Add(1) // an unlock under way is refused (B-09)
 		s.lockLocked("user", &r)
 		s.mu.Unlock()
 		return Response{OK: true}
@@ -75,11 +75,11 @@ func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Res
 	case "show":
 		return s.withVault(r, q, s.opShow)
 	case "audit-verify":
-		return s.withVault(r, q, s.opAuditVerify)
+		return s.withLogRead(r, q, s.opAuditVerify)
 	case "audit-show":
 		return s.withVault(r, q, s.opAuditShow)
 	case "item-history":
-		return s.withVault(r, q, s.opItemHistory)
+		return s.withLogRead(r, q, s.opItemHistory)
 	case "put", "delete", "backup", "passwd", "rotate-recovery", "rekey", "enroll-approve", "device-upgrade", "device-pin",
 		opLockSet, opLockChange, opLockRemove:
 		return s.mutate(ctx, r, q)
@@ -177,11 +177,20 @@ func (s *Server) opStatus() Response {
 // opShutdown locks (keyed lock event) or, if already locked, records an
 // unkeyed shutdown event, then closes the audit log for good, so nothing
 // (e.g. a restore renaming the log aside) finds it open once the agent has
-// answered. Serve ends after the answer is written (serveConn).
+// answered. Serve ends after the answer is written (serveConn). If an
+// unlock is opening the log meanwhile, it is waited for: the bump of
+// lockEvents stops that open at its next read, and it leaves the log
+// closed (openLogUnlocked).
 func (s *Server) opShutdown(r policy.Requester) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.lockEvents++ // an unlock under way is refused (B-09)
+	opening := s.logOpening
+	defer func() {
+		s.mu.Unlock()
+		if opening != nil {
+			<-opening
+		}
+	}()
+	s.lockEvents.Add(1) // an unlock under way is refused (B-09)
 	s.flushRefusals()
 	if s.v != nil {
 		s.lockLocked("shutdown", &r)
@@ -215,17 +224,31 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 		s.mu.Unlock()
 		return fail(ErrLocked) // shutting down
 	}
-	lockEvents := s.lockEvents
+	lockEvents := s.lockEvents.Load()
 	s.mu.Unlock()
 	v, err := vault.Open(s.Vault, pass, s.Backend, s.Counter) // KDF: s.mu not held
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err == nil && (s.lockEvents != lockEvents || s.stopping) {
+	aborted := func() bool { return s.lockEvents.Load() != lockEvents || s.stopping }
+	opened := err == nil
+	var quarantined string
+	if opened && !aborted() {
+		// The audit log is opened (a whole-log read) without s.mu, so a
+		// lock request is not held up by it; s.v is still nil, so nothing
+		// is unlocked meanwhile. A lock request stops the open.
+		quarantined, err = s.openLogUnlocked(v, lockEvents)
+		if err != nil && !aborted() {
+			v.Close()
+			return fail(err)
+		}
+	}
+	if opened && aborted() {
 		// The screen locked, the machine went to sleep, or a lock or
-		// shutdown was requested while the vault was being opened (KDF, a
-		// device prompt): do not install it. After shutdown appendLocked
-		// drops the entry (the log stays closed).
+		// shutdown was requested while the vault or its audit log was
+		// being opened (KDF, a device prompt, the log read): do not
+		// install it. After shutdown appendLocked drops the entry (the log
+		// stays closed).
 		v.Close()
 		e := event(audit.KindUnlockFailed, &r)
 		e.Decision, e.Method = "locked", "a lock event, lock or shutdown arrived during the unlock"
@@ -252,18 +275,14 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 		v.Close()
 		return okData(UnlockInfo{AlreadyUnlocked: true})
 	}
-	q, err := s.attach(v)
-	if err != nil {
-		v.Close()
-		return fail(err)
-	}
+	s.attach(v)
 	ue := event(audit.KindUnlock, &r)
 	ue.Method = s.unlockMethod(v)
 	if err := s.appendKeyed(ue); err != nil {
 		s.discardLocked("unlock", &r)
 		return fail(err)
 	}
-	return okData(UnlockInfo{Weak: v.Weak(), LogQuarantined: q})
+	return okData(UnlockInfo{Weak: v.Weak(), LogQuarantined: quarantined})
 }
 
 // unlockMethod is the unlock entry's Method: the device slot's protection
@@ -330,19 +349,108 @@ func (s *Server) opShow(v *vault.Vault, r *policy.Requester, q *Request) Respons
 	return okData(metaOf(it))
 }
 
-func (s *Server) opAuditVerify(v *vault.Vault, _ *policy.Requester, _ *Request) Response {
-	keys := v.LogKeys()
+// logSnap is what a whole-log read takes under s.mu (withLogRead).
+type logSnap struct {
+	snap    *audit.Snapshot
+	vaultID []byte
+	keys    [][]byte // copies, wiped when the read ends
+	headSeq uint64
+	headMAC []byte
+	stop    func() error // ErrLocked once the vault has been closed
+}
+
+// logRead is the part of a whole-log read that runs without s.mu.
+type logRead func(ls *logSnap) Response
+
+// logReadOp checks a whole-log read's request against the unlocked vault
+// (s.mu held) and returns the read to run, or (nil, the answer).
+type logReadOp func(v *vault.Vault, q *Request) (logRead, Response)
+
+// withLogRead runs a read of the whole audit log (item-history,
+// audit-verify), whose time is linear in a file any same-user process can
+// grow, without holding s.mu while it reads, so locking never waits for it:
+//
+//   - Under s.mu: the idle check and the locked refusal (audited, as
+//     withVault), then op's own checks, then the snapshot: the log opened
+//     (audit.OpenSnapshot: a regular file, never blocking) and its size,
+//     copies of the log keys, the head, the vault id. The open is under
+//     s.mu, so no write is half done and no Seal, quarantine or rebase
+//     can swap the file between the size and the read.
+//   - Without s.mu: the read of that prefix only. Once the vault is closed
+//     (lock, idle, screen lock, sleep, shutdown) it stops at its next read
+//     and the answer is ErrLocked; a finished read is discarded too if the
+//     vault was closed meanwhile. The key copies are wiped either way.
+//
+// One whole-log read runs at a time (logReadMu): another is refused at
+// once with ErrBusy, never queued. That refusal writes no audit entry: it
+// reads and releases nothing, like the audit-show and item-history reads
+// themselves, which are not audited.
+func (s *Server) withLogRead(r policy.Requester, q *Request, op logReadOp) Response {
+	ls, read, resp := s.takeLogSnap(r, q, op)
+	if read == nil {
+		return resp
+	}
+	defer s.logReadMu.Unlock()
+	defer ls.snap.Close()
 	defer func() {
-		for _, k := range keys {
+		for _, k := range ls.keys {
 			secmem.Wipe(k)
 		}
 	}()
-	hs, hm := v.LogHead()
-	rep, err := audit.VerifyReport(s.Log, s.vaultID, keys, hs, hm)
-	if err != nil {
-		return fail(err)
+	resp = read(ls)
+	if ls.stop() != nil {
+		return fail(ErrLocked)
 	}
-	return okData(rep)
+	return resp
+}
+
+// takeLogSnap is withLogRead's part under s.mu. With a read to run, it
+// returns holding logReadMu.
+func (s *Server) takeLogSnap(r policy.Requester, q *Request, op logReadOp) (*logSnap, logRead, Response) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expireIdleLocked()
+	if s.v == nil {
+		s.deniedLocked(r, q)
+		return nil, nil, fail(ErrLocked)
+	}
+	if !s.logReadMu.TryLock() {
+		return nil, nil, fail(ErrBusy)
+	}
+	s.touchLocked()
+	read, resp := op(s.v, q)
+	if read == nil {
+		s.logReadMu.Unlock()
+		return nil, nil, resp
+	}
+	snap, err := audit.OpenSnapshot(s.Log)
+	if err != nil {
+		s.logReadMu.Unlock()
+		return nil, nil, fail(err)
+	}
+	closes := s.closes.Load()
+	ls := &logSnap{snap: snap, vaultID: bytes.Clone(s.vaultID), keys: s.v.LogKeys(), stop: func() error {
+		if s.closes.Load() != closes {
+			return ErrLocked
+		}
+		return nil
+	}}
+	ls.headSeq, ls.headMAC = s.v.LogHead()
+	if hook := s.afterLogSnapshot; hook != nil {
+		inner := read
+		read = func(ls *logSnap) Response { hook(); return inner(ls) }
+	}
+	return ls, read, Response{}
+}
+
+func (s *Server) opAuditVerify(_ *vault.Vault, _ *Request) (logRead, Response) {
+	return func(ls *logSnap) Response {
+		rep, err := ls.snap.VerifyReport(ls.vaultID, ls.keys, ls.headSeq, ls.headMAC, ls.stop)
+		if err != nil {
+			return fail(err)
+		}
+		return okData(rep)
+	}, Response{}
 }
 
 // maxAuditShow bounds the entries one audit-show returns, and
@@ -405,16 +513,17 @@ func isItemID(s string) bool {
 // accepted), "since" (RFC 3339) and "limit". Like audit-show it needs no
 // presence and is not audited: the log holds no secret values. A log that
 // does not verify is ErrAuditTampered with its detail, and no records.
-func (s *Server) opItemHistory(v *vault.Vault, _ *policy.Requester, q *Request) Response {
+// The read runs without s.mu (withLogRead).
+func (s *Server) opItemHistory(v *vault.Vault, q *Request) (logRead, Response) {
 	nameOrID := q.Args["name"]
 	if nameOrID == "" {
-		return fail(ErrBadRequest)
+		return nil, fail(ErrBadRequest)
 	}
 	var since time.Time
 	if a := q.Args["since"]; a != "" {
 		t, err := time.Parse(time.RFC3339, a)
 		if err != nil {
-			return fail(ErrBadRequest)
+			return nil, fail(ErrBadRequest)
 		}
 		since = t
 	}
@@ -422,7 +531,7 @@ func (s *Server) opItemHistory(v *vault.Vault, _ *policy.Requester, q *Request) 
 	if a := q.Args["limit"]; a != "" {
 		n, err := strconv.Atoi(a)
 		if err != nil || n < 1 {
-			return fail(ErrBadRequest)
+			return nil, fail(ErrBadRequest)
 		}
 		limit = n
 	}
@@ -430,24 +539,19 @@ func (s *Server) opItemHistory(v *vault.Vault, _ *policy.Requester, q *Request) 
 	if it, err := v.Get(nameOrID); err == nil {
 		id = it.ID
 	} else if !errors.Is(err, vault.ErrNotFound) || !isItemID(nameOrID) {
-		return fail(err)
+		return nil, fail(err)
 	}
-	keys := v.LogKeys()
-	defer func() {
-		for _, k := range keys {
-			secmem.Wipe(k)
+	return func(ls *logSnap) Response {
+		h, err := ls.snap.ItemHistory(ls.vaultID, ls.keys, ls.headSeq, ls.headMAC, id, since, limit, ls.stop)
+		if err != nil {
+			return fail(err)
 		}
-	}()
-	hs, hm := v.LogHead()
-	h, err := audit.ItemHistory(s.Log, s.vaultID, keys, hs, hm, id, since, limit)
-	if err != nil {
-		return fail(err)
-	}
-	b, err := fitHistory(&h, maxHistoryBytes)
-	if err != nil {
-		return fail(err)
-	}
-	return Response{OK: true, Data: b}
+		b, err := fitHistory(&h, maxHistoryBytes)
+		if err != nil {
+			return fail(err)
+		}
+		return Response{OK: true, Data: b}
+	}, Response{}
 }
 
 // fitHistory encodes h, first dropping events (never a gap marker) until

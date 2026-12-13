@@ -151,12 +151,12 @@ func TestLockEventDuringUnlock(t *testing.T) {
 	c := e.client(t)
 	during := func() {
 		srv.mu.Lock()
-		n := srv.lockEvents
+		n := srv.lockEvents.Load()
 		srv.mu.Unlock()
 		ev <- hw.EventScreenLock
 		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
 			srv.mu.Lock()
-			seen := srv.lockEvents != n
+			seen := srv.lockEvents.Load() != n
 			srv.mu.Unlock()
 			if seen {
 				return
