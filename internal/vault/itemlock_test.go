@@ -239,6 +239,30 @@ func TestLockBlobBoundToItem(t *testing.T) {
 	}
 }
 
+// FR-8 (ledger T3): the blob's AAD binds the vault ID, so a blob moved
+// into another vault under the same item ID (here: the same vault with
+// another ID, the only input that differs) does not open.
+func TestLockBlobBoundToVault(t *testing.T) {
+	e := newEnv(t, soft.NewNone())
+	v, _ := e.create(t)
+	a := putLockedCard(t, v, "a")
+	v.mu.Lock()
+	id := v.hdr.VaultID
+	other := bytes.Clone(id)
+	other[0] ^= 0xff
+	v.hdr.VaultID = other
+	v.mu.Unlock()
+	if _, err := v.RevealLocked(a.ID, a.Version, "pin", lockPw); !errors.Is(err, ErrWrongLockPassword) {
+		t.Fatalf("blob under another vault id: %v", err)
+	}
+	v.mu.Lock()
+	v.hdr.VaultID = id
+	v.mu.Unlock()
+	if got := revealLocked(t, v, a, "pin", lockPw); got != pinMark {
+		t.Fatal("blob no longer opens in its own vault")
+	}
+}
+
 func TestLockBlobBoundToVersion(t *testing.T) {
 	e := newEnv(t, soft.NewNone())
 	v, _ := e.create(t)
