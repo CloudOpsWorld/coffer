@@ -18,6 +18,25 @@ const (
 	TypeToken    ItemType = "token"
 )
 
+// The v2 item types (see Catalogue). TypeSSHKey is declared above and is
+// shared with v1. The v1 TypePassword/TypeNote/TypeToken go in Task 2.
+const (
+	TypeLogin           ItemType = "login"
+	TypeAPIToken        ItemType = "api-token"
+	TypeSecureNote      ItemType = "secure-note"
+	TypeCard            ItemType = "card"
+	TypeBankAccount     ItemType = "bank-account"
+	TypeIdentity        ItemType = "identity"
+	TypeTOTPSeed        ItemType = "totp-seed"
+	TypeRecoveryCodes   ItemType = "recovery-codes"
+	TypeCertificate     ItemType = "certificate"
+	TypeDatabase        ItemType = "database"
+	TypeWiFi            ItemType = "wifi"
+	TypeSoftwareLicence ItemType = "software-licence"
+	TypeFile            ItemType = "file"
+	TypeCustom          ItemType = "custom"
+)
+
 func (t ItemType) valid() bool {
 	switch t {
 	case TypePassword, TypeSSHKey, TypeNote, TypeToken:

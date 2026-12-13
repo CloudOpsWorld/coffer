@@ -1,0 +1,137 @@
+package vault
+
+import (
+	"errors"
+	"fmt"
+)
+
+// Limits (spec §4, §10).
+const (
+	MaxFieldName  = 64
+	MaxFieldValue = 64 << 10
+	MaxFileValue  = 1 << 20
+	MaxFields     = 128
+	MaxLockBlob   = 2 << 20
+	MaxVaultFiles = 16 << 20
+	MaxFileName   = 255
+)
+
+// Well-known field names used by more than one type or by the agent.
+const (
+	FieldUsername   string = "username"
+	FieldPassword   string = "password"
+	FieldURL        string = "url"
+	FieldPrivateKey string = "private-key"
+	FieldPublicKey  string = "public-key"
+	FieldComment    string = "comment"
+	FieldToken      string = "token"
+	FieldBody       string = "body"
+)
+
+// FieldTemplate is one field a type starts with.
+type FieldTemplate struct {
+	Name  string
+	Kind  FieldKind
+	Level Level
+}
+
+// TypeInfo describes an item type. Main is the field that `get NAME`, Use and
+// migration address by default; empty for custom.
+type TypeInfo struct {
+	Type   ItemType
+	Main   string
+	Fields []FieldTemplate
+}
+
+func ft(name string, k FieldKind, l Level) FieldTemplate {
+	return FieldTemplate{Name: name, Kind: k, Level: l}
+}
+
+const (
+	lp = LevelPlain
+	ls = LevelSecret
+	ll = LevelLocked
+)
+
+var catalogue = []TypeInfo{
+	{TypeLogin, "password", []FieldTemplate{ft("username", KindText, lp), ft("password", KindPassword, ls), ft("url", KindURL, lp), ft("totp", KindTOTP, ls), ft("notes", KindMultiline, ls)}},
+	{TypeSSHKey, "private-key", []FieldTemplate{ft("private-key", KindSSHPrivateKey, ls), ft("public-key", KindSSHPublicKey, lp), ft("passphrase", KindPassword, ls), ft("comment", KindText, lp)}},
+	{TypeAPIToken, "token", []FieldTemplate{ft("token", KindPassword, ls), ft("issuer", KindText, lp), ft("scopes", KindText, lp), ft("expires", KindDate, lp)}},
+	{TypeSecureNote, "body", []FieldTemplate{ft("body", KindMultiline, ls)}},
+	{TypeCard, "number", []FieldTemplate{ft("cardholder", KindText, lp), ft("number", KindCardNumber, ls), ft("expiry", KindExpiry, ls), ft("cvv", KindPIN, ls), ft("pin", KindPIN, ll)}},
+	{TypeBankAccount, "iban", []FieldTemplate{ft("bank", KindText, lp), ft("holder", KindText, lp), ft("iban", KindText, ls), ft("swift", KindText, lp), ft("online-login", KindText, ls), ft("online-password", KindPassword, ls)}},
+	{TypeIdentity, "document-number", []FieldTemplate{ft("full-name", KindText, lp), ft("document-type", KindText, lp), ft("document-number", KindText, ls), ft("issued", KindDate, lp), ft("expires", KindDate, lp), ft("scan", KindFile, ls)}},
+	{TypeTOTPSeed, "seed", []FieldTemplate{ft("issuer", KindText, lp), ft("account", KindText, lp), ft("seed", KindTOTP, ls)}},
+	{TypeRecoveryCodes, "codes", []FieldTemplate{ft("service", KindText, lp), ft("codes", KindMultiline, ls)}},
+	{TypeCertificate, "private-key", []FieldTemplate{ft("subject", KindText, lp), ft("certificate", KindPEM, lp), ft("private-key", KindPEM, ls), ft("passphrase", KindPassword, ls)}},
+	{TypeDatabase, "password", []FieldTemplate{ft("engine", KindText, lp), ft("host", KindText, lp), ft("port", KindText, lp), ft("database", KindText, lp), ft("username", KindText, lp), ft("password", KindPassword, ls), ft("connection-string", KindText, ls)}},
+	{TypeWiFi, "password", []FieldTemplate{ft("ssid", KindText, lp), ft("security", KindText, lp), ft("password", KindPassword, ls)}},
+	{TypeSoftwareLicence, "key", []FieldTemplate{ft("product", KindText, lp), ft("licensee", KindText, lp), ft("key", KindText, ls)}},
+	{TypeFile, "file", []FieldTemplate{ft("file", KindFile, ls), ft("description", KindText, lp)}},
+	{TypeCustom, "", nil},
+}
+
+func (ti TypeInfo) clone() TypeInfo {
+	if ti.Fields != nil {
+		ti.Fields = append([]FieldTemplate(nil), ti.Fields...)
+	}
+	return ti
+}
+
+// Catalogue returns deep copies of every item type, in catalogue order.
+func Catalogue() []TypeInfo {
+	out := make([]TypeInfo, len(catalogue))
+	for i, ti := range catalogue {
+		out[i] = ti.clone()
+	}
+	return out
+}
+
+// TypeOf returns a copy of the catalogue entry for t.
+func TypeOf(t ItemType) (TypeInfo, bool) {
+	for _, ti := range catalogue {
+		if ti.Type == t {
+			return ti.clone(), true
+		}
+	}
+	return TypeInfo{}, false
+}
+
+// LegacyType maps a v1 type name (also accepted as a CLI alias) or a v2 name
+// to its v2 type.
+func LegacyType(s string) (ItemType, bool) {
+	switch s {
+	case "password":
+		return TypeLogin, true
+	case "note":
+		return TypeSecureNote, true
+	case "token":
+		return TypeAPIToken, true
+	}
+	if ti, ok := TypeOf(ItemType(s)); ok {
+		return ti.Type, true
+	}
+	return "", false
+}
+
+// ValidFieldName checks a field name: 1-64 bytes of [A-Za-z0-9 ._-], first
+// byte alphanumeric, no trailing space.
+func ValidFieldName(name string) error {
+	if len(name) == 0 || len(name) > MaxFieldName {
+		return fmt.Errorf("vault: field name must be 1-%d bytes", MaxFieldName)
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		alnum := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+		if alnum {
+			continue
+		}
+		if i == 0 || !(c == ' ' || c == '.' || c == '_' || c == '-') {
+			return errors.New("vault: field name has an invalid character")
+		}
+	}
+	if name[len(name)-1] == ' ' {
+		return errors.New("vault: field name ends with a space")
+	}
+	return nil
+}

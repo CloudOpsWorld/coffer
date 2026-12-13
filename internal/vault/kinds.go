@@ -1,0 +1,195 @@
+package vault
+
+import (
+	"bytes"
+	"encoding/pem"
+	"errors"
+	"net/mail"
+	"net/url"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+)
+
+// FieldKind says how a field's value is validated and presented.
+type FieldKind string
+
+const (
+	KindText          FieldKind = "text"
+	KindMultiline     FieldKind = "multiline"
+	KindURL           FieldKind = "url"
+	KindEmail         FieldKind = "email"
+	KindPassword      FieldKind = "password"
+	KindTOTP          FieldKind = "totp"
+	KindSSHPrivateKey FieldKind = "ssh-private-key"
+	KindSSHPublicKey  FieldKind = "ssh-public-key"
+	KindPEM           FieldKind = "pem"
+	KindCardNumber    FieldKind = "card-number"
+	KindExpiry        FieldKind = "expiry"
+	KindPIN           FieldKind = "pin"
+	KindDate          FieldKind = "date"
+	KindFile          FieldKind = "file"
+)
+
+// Valid reports whether k is a known kind.
+func (k FieldKind) Valid() bool {
+	switch k {
+	case KindText, KindMultiline, KindURL, KindEmail, KindPassword, KindTOTP,
+		KindSSHPrivateKey, KindSSHPublicKey, KindPEM, KindCardNumber, KindExpiry,
+		KindPIN, KindDate, KindFile:
+		return true
+	}
+	return false
+}
+
+// Level is a field's protection level.
+type Level string
+
+const (
+	LevelPlain  Level = "plain"
+	LevelSecret Level = "secret"
+	LevelLocked Level = "locked"
+)
+
+// Valid reports whether l is a known level.
+func (l Level) Valid() bool {
+	switch l {
+	case LevelPlain, LevelSecret, LevelLocked:
+		return true
+	}
+	return false
+}
+
+// Rank orders levels: plain 0 < secret 1 < locked 2. Unknown levels rank -1.
+func (l Level) Rank() int {
+	switch l {
+	case LevelPlain:
+		return 0
+	case LevelSecret:
+		return 1
+	case LevelLocked:
+		return 2
+	}
+	return -1
+}
+
+var errValue = errors.New("vault: invalid field value")
+
+func oneLine(v []byte) bool { return !bytes.ContainsAny(v, "\r\n") }
+
+// ValidateValue checks v against kind k. fileName is used only for KindFile.
+// Errors never include the value.
+func ValidateValue(k FieldKind, v []byte, fileName string) error {
+	if !k.Valid() {
+		return errors.New("vault: unknown field kind")
+	}
+	if len(v) == 0 {
+		return errors.New("vault: empty field value")
+	}
+	limit := MaxFieldValue
+	if k == KindFile {
+		limit = MaxFileValue
+	}
+	if len(v) > limit {
+		return errors.New("vault: field value too large")
+	}
+	switch k {
+	case KindText, KindTOTP:
+		if !oneLine(v) {
+			return errors.New("vault: value must be a single line")
+		}
+	case KindMultiline, KindPassword:
+	case KindURL:
+		u, err := url.Parse(string(v))
+		if err != nil || !oneLine(v) || u.Scheme == "" || u.Host == "" {
+			return errors.New("vault: value is not a URL with scheme and host")
+		}
+	case KindEmail:
+		a, err := mail.ParseAddress(string(v))
+		if err != nil || a.Name != "" || a.Address != string(v) {
+			return errors.New("vault: value is not a bare email address")
+		}
+	case KindCardNumber:
+		if !validCardNumber(v) {
+			return errors.New("vault: not a valid card number")
+		}
+	case KindExpiry:
+		if len(v) != 5 || v[2] != '/' || !digits(v[:2]) || !digits(v[3:]) || v[0:2][0] > '1' ||
+			(v[0] == '0' && v[1] == '0') || (v[0] == '1' && v[1] > '2') {
+			return errors.New("vault: expiry must be MM/YY")
+		}
+	case KindDate:
+		if _, err := time.Parse("2006-01-02", string(v)); err != nil || len(v) != 10 {
+			return errors.New("vault: date must be YYYY-MM-DD")
+		}
+	case KindPIN:
+		if len(v) > 16 || !digits(v) {
+			return errors.New("vault: PIN must be 1-16 digits")
+		}
+	case KindSSHPublicKey:
+		line := bytes.TrimRight(v, "\r\n")
+		if !oneLine(line) {
+			return errors.New("vault: value must be a single line")
+		}
+		if _, _, _, rest, err := ssh.ParseAuthorizedKey(line); err != nil || len(bytes.TrimSpace(rest)) != 0 {
+			return errors.New("vault: not an SSH public key")
+		}
+	case KindSSHPrivateKey:
+		b, _ := pem.Decode(v)
+		if b == nil || !strings.HasSuffix(b.Type, "PRIVATE KEY") {
+			return errors.New("vault: not a PEM private key")
+		}
+	case KindPEM:
+		if b, _ := pem.Decode(v); b == nil {
+			return errors.New("vault: not a PEM block")
+		}
+	case KindFile:
+		if fileName == "" || len(fileName) > MaxFileName || strings.ContainsAny(fileName, "/\\") ||
+			strings.ContainsAny(fileName, "\x00\r\n") {
+			return errors.New("vault: invalid file name")
+		}
+	}
+	return nil
+}
+
+func digits(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// validCardNumber: 12-19 digits after removing spaces and '-', Luhn.
+func validCardNumber(v []byte) bool {
+	var d []byte
+	for _, c := range v {
+		if c == ' ' || c == '-' {
+			continue
+		}
+		if c < '0' || c > '9' {
+			return false
+		}
+		d = append(d, c)
+	}
+	if len(d) < 12 || len(d) > 19 {
+		return false
+	}
+	sum := 0
+	for i, alt := len(d)-1, false; i >= 0; i-- {
+		n := int(d[i] - '0')
+		if alt {
+			if n *= 2; n > 9 {
+				n -= 9
+			}
+		}
+		sum += n
+		alt = !alt
+	}
+	return sum%10 == 0
+}
