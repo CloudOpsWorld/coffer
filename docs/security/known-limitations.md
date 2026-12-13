@@ -1539,7 +1539,8 @@ survives renames and works for a deleted item's ID). Its reach is limited:
   shown as verified, even after a later keyed entry seals them: the seal
   stops later edits, it does not say who wrote them. They follow a gap
   marker, are labelled unverified (those a keyed entry follows are also
-  marked sealed, in a group of their own), and have their own bounded share
+  marked sealed, in a group of their own), are listed after the log's
+  verified events rather than in time order, and have their own bounded share
   of the output, so they cannot push verified events out. The marker counts
   all of them, also those beyond the share.
 - **Side-log reads are capped.** At most 256 MiB of one side log is read; a

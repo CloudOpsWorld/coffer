@@ -530,7 +530,9 @@ func anchoredSide(p string, a anchor, vaultID []byte, keys [][]byte, itemID stri
 // path, verified in full against the head (headSeq, headMAC) under keys
 // (oldest..current), and from the side logs that log anchors, with gap
 // markers. Side logs come first, ordered by their first entry's time, then
-// the current log, each in chain order. Events before since (if not zero)
+// the current log. Each log gives its verified (keyed) events in chain
+// order, then its unkeyed events in two groups, sealed and unsealed, each
+// behind its gap marker and in chain order. Events before since (if not zero)
 // are left out. Of the rest, the newest limit (<= 0: DefaultHistoryLimit,
 // at most MaxHistoryLimit) verified events are kept, and separately the
 // newest limit unverified ones, so unverified entries never push verified

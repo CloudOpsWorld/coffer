@@ -58,9 +58,11 @@ func parseSince(s string, now time.Time) (time.Time, error) {
 	return time.Time{}, usagef("--since wants an RFC 3339 time (2026-12-01T10:00:00Z) or a duration (24h), got %q", s)
 }
 
-// printHistory writes h as a table, oldest first. Gap markers are printed
-// as the agent wrote them, on rows of their own; events no log key covers
-// are labelled UNVERIFIED.
+// printHistory writes h as a table in the agent's order (per log: verified
+// events oldest first, then the unverified groups behind their markers).
+// Gap markers are printed as the agent wrote them, on rows of their own;
+// events not written under the log key are labelled UNVERIFIED, sealed or
+// not.
 func printHistory(w io.Writer, h audit.History) error {
 	tw := tabwriter.NewWriter(w, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "TIME\tSOURCE\tKIND\tACTION\tFIELD\tREQUESTER\tDECISION")
