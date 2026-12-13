@@ -270,7 +270,9 @@ Which rules hold against whom:
 | One admin cannot create a member to grant to | cryptographic: membership needs 2 admins' signatures, checked by every client | cryptographic (the server cannot sign log entries) | cryptographic |
 
 This is why the default for `top` is `k` = 2. No single admin, even one who
-controls the server host, can open a `top` item. For `standard` and
+controls the server host, can open a version of a `top` item that they did
+not write themselves. Whoever creates or edits a version knows it, because
+they wrote it. For `standard` and
 `sensitive`, the owner's rule (one admin approves a member) means a single
 admin who also compromises the server host could open that scope's items.
 That risk is documented in §13, and §6.5 lets a team raise `k` for those
@@ -364,9 +366,21 @@ Rules that keep this safe as teams change:
 - **Changing `k` or the admin set re-shares the current versions** in the
   background, with no one ever rebuilding `a_v`:
   - With `k` ≥ 2, at least `k` current shareholders run the share
-    redistribution protocol of Desmedt–Jajodia (1997), in the verifiable
-    form of Wong–Wang–Wing (2002), on Shamir shares over GF(2^8). Old
-    shares stop combining with new ones.
+    redistribution protocol of Desmedt–Jajodia (1997) on the Shamir shares
+    over GF(2^8). It is linear, so it needs no new dependency. Old shares
+    stop combining with new ones.
+  - That protocol is **not verifiable**. The verifiable variants need
+    homomorphic commitments over a prime-order group, which byte-wise
+    GF(2^8) shares do not allow, and the standard library has no public
+    API for that group arithmetic. So:
+    - a dishonest old shareholder can hand out bad sub-shares;
+    - they learn nothing from it, but they can make the new shares useless
+      (a denial of service);
+    - that is detected at the next combine, when the GCM check on `W_v`
+      fails;
+    - the scope's admins then recover by writing a fresh version through a
+      normal grant, and the sub-shares' signatures say who sent bad data
+      *(designer's call)*.
   - With `k` = 1, any one admin encrypts `a_v` to an added admin.
   - The cost grows with the scope's item count. Large scopes are split to
     bound it (§10.6).
@@ -552,7 +566,7 @@ write to it. "Admins of the scope" includes team admins.
 | Create, rename, split or delete a scope | 2 team admins |
 | Approval-policy changes (§6.5) | 2 team admins (with security keys when weakening) |
 | The node set and shard map (§10.6) | 2 team admins |
-| Witness keys and the witness quorum (§9.3) | 2 team admins |
+| Witness keys and the witness quorum (§9.3) | 2 team admins (with security keys when lowering the quorum); the quorum is never below 1 |
 | Create an item | 1 admin of the scope (they know what they create) |
 | Raise an item's tier | 1 admin of the scope, through an edit |
 | Lower an item's tier | 2 admins of the scope; with security keys if it leaves `top` |
@@ -616,9 +630,12 @@ people (a fork) *(builder check Q10)*:
 - It follows the whole log and checks every entry's signatures against
   §9.1. It **co-signs** a tree head only if that head is consistent with
   every head it has co-signed before.
-- Clients accept a tree head only with co-signatures from the **witness
-  quorum**: a team setting, default 1 once any witness exists, 2
-  recommended, on separate hosts.
+- **A team cannot be created without a witness.** The founders start at
+  least one, on a host the server operator does not control. Clients
+  accept a tree head only with co-signatures from the **witness quorum**:
+  - the quorum is a team setting, at least 1, with 2 recommended on
+    separate hosts;
+  - lowering it is a weakening change (§6.5 rules).
 - A fork would need honest witnesses to co-sign two inconsistent heads,
   which they never do. A witness that sees a rule broken raises an alarm
   to every team admin.
@@ -632,8 +649,9 @@ people (a fork) *(builder check Q10)*:
   - flags for rotation every item version they obtained `W_v` for in the
     last 90 days *(designer's call)*.
 
-  The server records each `W_v` release, so the list is exact *(builder
-  check Q8)*.
+  The server records each `W_v` release, so the list is exact against an
+  honest server *(builder check Q8)*. A colluding server host is the §13
+  risk.
 - **Removing an admin**:
   - re-shares every current version in their scopes, in the background
     (§6.5);
@@ -907,7 +925,7 @@ Undoing the stop takes 2 team admins with their security keys.
 | An approved person copies or photographs a secret during their grant | They were allowed to see it | Short grants, written reasons, use without display (copy, SSH, git, TOTP), rotation after `top` grants, alerts |
 | Malware on an approved person's laptop during use | Whatever can read the screen or memory sees the secret | Per-use presence prompts, items decrypted only on use, secrets wiped on lock (existing §41), screen-capture exclusion in project 3 |
 | A modified coffer keeps `D_v` past expiry | Anything once shown can be kept | It gets only the versions current during the grant: every edit is a new version with new keys, and no other item. `top` flags the real credential for rotation. |
-| **An admin plus the server host**, for tiers with `k` = 1 | With one approver, the server is the second party (§6.3) | `top` defaults to `k` = 2, and any tier can be raised (§6.5). The server operator must not be an admin. Witnesses co-sign every release in the shard chain, so releases cannot be hidden. |
+| **An admin plus the server host**, for tiers with `k` = 1 | With one approver, the server is the second party (§6.3). A colluding host reads `W_v` from its own storage, so no release is ever logged. | `top` defaults to `k` = 2, and any tier can be raised (§6.5). The server operator must not be an admin. Each shard's storage key is TPM-sealed where possible, so copying the disk is not enough. This risk cannot be detected after the fact, which is why raising `k` is the real control. |
 | `k` admins collude; or an admin approves an accomplice | Any `k`-person rule falls to `k` people | Every action is signed and attributed. `top` needs every colluder's security key. Alerts and audit reports. |
 | A removed admin keeps an old share and colludes with current admins (re-share pending, or `k` = 1) | They held it legitimately before | Background re-share; bulk rotation; alerts |
 | Someone is coerced into unlocking | Cryptography cannot tell consent from coercion | The emergency stop; per-use audit; short grants |
