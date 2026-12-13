@@ -78,6 +78,10 @@ func (v *Vault) PrepareDevice(pass []byte, be hw.Backend) (*DeviceChange, error)
 	return dc, nil
 }
 
+// afterVerifyKDF (tests) runs in verifyPassphrase after the KDF, before
+// the device is asked.
+var afterVerifyKDF func(*Vault)
+
 // VerifyPassphrase checks pass against the current device slot
 // (ErrWrongPassphrase if it does not unwrap the vault key; the slot's
 // backend may prompt). Done without holding the vault's lock.
@@ -113,7 +117,20 @@ func (v *Vault) verifyPassphrase(pass []byte, be hw.Backend) (slot, []byte, erro
 	// The current passphrase must unwrap the vault key through the current
 	// slot: a device upgrade wraps the vault key under this passphrase, so
 	// it must not double as an unchecked passphrase change.
-	kek, err := deviceKEK(oldBe, cur.Handle, pass, oldKDF, "verify passphrase")
+	kek, err := deviceKEK(oldBe, cur.Handle, pass, oldKDF, "verify passphrase", func() error {
+		// A lock (Wipe, Close) during the KDF stops the check here: the
+		// device is never asked for a vault that is gone (no TPM auth
+		// attempt, so no dictionary-attack count, from a lock).
+		if afterVerifyKDF != nil {
+			afterVerifyKDF(v)
+		}
+		// wiped, not dead(): closed is v.mu's (held by no one here) and
+		// Close runs Wipe first.
+		if v.Wiped() {
+			return ErrClosed
+		}
+		return nil
+	})
 	if err != nil {
 		return slot{}, nil, err
 	}

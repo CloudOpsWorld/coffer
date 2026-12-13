@@ -411,7 +411,7 @@ func Open(path string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, erro
 		}
 		be = rb
 	}
-	kek, err := deviceKEK(be, ds.Handle, pass, h.KDF, "unlock vault")
+	kek, err := deviceKEK(be, ds.Handle, pass, h.KDF, "unlock vault", nil)
 	if err != nil {
 		return nil, err
 	}

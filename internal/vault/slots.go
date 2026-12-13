@@ -118,9 +118,17 @@ func deviceSecret(be hw.Backend, handle, passKey []byte, reason string) ([]byte,
 
 // deviceKEK computes KEK = sym.KEK(hwSecret, Argon2id(pass, kdf)) for the
 // device slot handle on be. kdf must already be validated.
-func deviceKEK(be hw.Backend, handle, pass []byte, kdf kdfJSON, reason string) ([]byte, error) {
+//
+// before (optional) runs between the KDF and the device call; its error
+// stops the derivation before the device is asked.
+func deviceKEK(be hw.Backend, handle, pass []byte, kdf kdfJSON, reason string, before func() error) ([]byte, error) {
 	passKey := passKeyFor(pass, kdf)
 	defer secmem.Wipe(passKey)
+	if before != nil {
+		if err := before(); err != nil {
+			return nil, err
+		}
+	}
 	hwSecret, err := deviceSecret(be, handle, passKey, reason)
 	if err != nil {
 		return nil, err

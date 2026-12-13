@@ -49,6 +49,15 @@ func (p *PINPresence) EnrollPIN(pin []byte) error {
 	if len(pin) == 0 {
 		return errors.New("tpmhw: empty PIN")
 	}
+	// An all-zero PIN is never one a person typed: it is a wiped buffer
+	// (agent residual r4, S1). Refused, so the PIN object is not replaced.
+	zero := true
+	for _, b := range pin {
+		zero = zero && b == 0
+	}
+	if zero {
+		return errors.New("tpmhw: the PIN is all zero bytes (a wiped buffer); not enrolled")
+	}
 	auth := pinAuth(pin)
 	defer secmem.Wipe(auth)
 	filler := make([]byte, 32) // the object's content is never used

@@ -183,3 +183,12 @@ func TestDeviceRefusesNonAuthAndEmptyAuth(t *testing.T) {
 		t.Fatalf("Delete garbage: %v", err)
 	}
 }
+
+// An all-zero PIN is a wiped buffer, never a typed PIN: refused before the
+// TPM is opened, so the stored PIN object is not replaced (agent r4 S1).
+func TestEnrollPINRefusesAllZero(t *testing.T) {
+	p := NewPINPresence(noTPM(t), t.TempDir(), func(string) ([]byte, error) { return nil, nil })
+	if err := p.EnrollPIN(make([]byte, 6)); err == nil {
+		t.Fatal("an all-zero PIN was enrolled")
+	}
+}
