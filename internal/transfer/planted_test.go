@@ -268,6 +268,29 @@ func TestShredDoesNotFollowSymlink(t *testing.T) {
 	}
 }
 
+// V-AB-03: a hard link planted at the pending-file path (to the vault
+// file, or any file of the user's on the same volume) is never written
+// through: the link count is above one, so only the entry is removed.
+func TestShredDoesNotWriteThroughHardLink(t *testing.T) {
+	d := t.TempDir()
+	p, victim := filepath.Join(d, "pending-enroll"), filepath.Join(d, "vault.coffer")
+	if err := os.WriteFile(victim, []byte("precious data!"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(victim, p); err != nil {
+		t.Skipf("cannot create a hard link here: %v", err)
+	}
+	if err := shredFile(p); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(victim); err != nil || string(b) != "precious data!" {
+		t.Fatalf("hard-link target was changed: %q %v", b, err)
+	}
+	if _, err := os.Lstat(p); !os.IsNotExist(err) {
+		t.Fatalf("link not removed: %v", err)
+	}
+}
+
 // shredFile zero-fills and removes a regular file.
 func TestShredRegularFile(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "pending-enroll")

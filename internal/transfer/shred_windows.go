@@ -19,7 +19,9 @@ import (
 // (GetFileInformationByHandle), a symlink or junction put at p is only
 // deleted itself, never written through, and the delete (delete-on-close
 // disposition) applies to the same object that was checked (audit finding
-// A-12). A missing p gives an error matching fs.ErrNotExist.
+// A-12). A file with more than one link (a hard link) is not written
+// either, only this name removed (V-AB-03). A missing p gives an error
+// matching fs.ErrNotExist.
 func shredFile(p string) error {
 	pp, err := windows.UTF16PtrFromString(p)
 	if err != nil {
@@ -37,7 +39,11 @@ func shredFile(p string) error {
 		return fmt.Errorf("transfer: inspect %s: %w", filepath.Base(p), err)
 	}
 	var werr error
-	if info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) == 0 {
+	// A reparse point or directory is only deleted itself; so is a file
+	// with other names (a hard link planted at p, V-AB-03): deleting the
+	// entry removes only this name, and nothing is written through it.
+	if info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) == 0 &&
+		info.NumberOfLinks == 1 {
 		werr = zeroFill(h, uint64(info.FileSizeHigh)<<32|uint64(info.FileSizeLow))
 		if werr != nil {
 			werr = fmt.Errorf("transfer: overwrite %s: %w", filepath.Base(p), werr)

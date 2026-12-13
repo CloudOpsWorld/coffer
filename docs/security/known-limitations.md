@@ -298,7 +298,8 @@ identified or the vault file cannot be read. The backend name must be well
 formed. The pending files are wiped and removed through one handle opened
 without following links (Windows: no reparse-point following; Unix:
 `O_NOFOLLOW` and `fstat`), so a link planted there is removed, never
-written through (A-12). The request key also has a name of its own:
+written through (A-12). That includes a hard link: a file with a link
+count above one is not zero-filled, only its entry is removed (V-AB-03). The request key also has a name of its own:
 Windows Hello and the Secure Enclave name it `coffer-enroll-…` (vault keys
 are `coffer-vault-…`), and coffer deletes it only through
 `DeleteRequestKey`, which refuses every handle that is not such a key
