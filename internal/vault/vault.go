@@ -394,6 +394,13 @@ func readVault(path string) (*header, []byte, []byte, error) {
 // unregistered one gives an error wrapping hw.ErrUnknownBackend). A wrong
 // passphrase yields ErrWrongPassphrase and nothing is written.
 func Open(path string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, error) {
+	return OpenFrom(path, PlainPass(pass), be, ctr)
+}
+
+// OpenFrom is Open with the passphrase from src, taken for the key
+// derivation only: after the file was read, and (as in deviceKEK) never
+// across a device call or prompt.
+func OpenFrom(path string, src PassSource, be hw.Backend, ctr hw.Counter) (*Vault, error) {
 	h, hb, sealed, err := readVault(path)
 	if err != nil {
 		return nil, err
@@ -415,7 +422,7 @@ func Open(path string, pass []byte, be hw.Backend, ctr hw.Counter) (*Vault, erro
 		}
 		be = rb
 	}
-	kek, err := deviceKEK(be, ds.Handle, PlainPass(pass), h.KDF, "unlock vault", nil)
+	kek, err := deviceKEK(be, ds.Handle, src, h.KDF, "unlock vault", nil)
 	if err != nil {
 		return nil, err
 	}

@@ -36,6 +36,11 @@ func PlainLock(values map[string][]byte, lockPass, newLockPass []byte) LockSourc
 // I/O). ApplyChange, which reads c under v.sec, then refuses it
 // (ErrClosed). c must be a change prepared on v; its owner must not
 // Discard it while a lock can still call WipeChange (unregister first).
+//
+// Call it only once v itself was wiped (a lock wipes the vaults first;
+// the agent's own call is guarded by v.Wiped()): once applied, c shares
+// memory with the live item (its *lockJSON and field buffers), which
+// WipeChange would otherwise zero in a vault still in use.
 func (v *Vault) WipeChange(c *Change) {
 	if c == nil {
 		return
