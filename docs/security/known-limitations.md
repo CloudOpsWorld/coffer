@@ -485,6 +485,12 @@ Go still cannot guarantee that no copy survives:
   private key. The `big.Int` words of an RSA key are wiped best-effort
   (a `big.Int` may have been reallocated). The ed25519 key is a plain
   byte slice and is wiped.
+- Field values of kind `url` and `email` are checked by the standard
+  library parsers (`net/url`, `net/mail`) when a field is saved. coffer
+  hands them the value without copying it (and checks `date` values
+  itself, in place), but the parsers allocate parts of the value of their
+  own (unescaped components, the rebuilt address) that coffer cannot
+  wipe. This matters when such a field is `secret` or `locked`.
 - coffer's TPM client does wipe its own copies: the authValue copies a
   TPM session keeps are cleared when the command is done, and the command
   buffers holding the sealed device secret and the authValue are built at

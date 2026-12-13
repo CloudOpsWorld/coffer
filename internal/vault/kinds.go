@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unsafe"
 
 	"golang.org/x/crypto/ssh"
 
@@ -113,13 +114,16 @@ func ValidateValue(k FieldKind, v []byte, fileName string) error {
 		k.Wipe()
 	case KindMultiline, KindPassword:
 	case KindURL:
-		u, err := url.Parse(string(v))
+		// Parsed through an alias of v, not a string copy (the value may be
+		// a secret); what the parser allocates itself cannot be wiped
+		// (known-limitations §6).
+		u, err := url.Parse(alias(v))
 		if err != nil || !oneLine(v) || u.Scheme == "" || u.Host == "" {
 			return errors.New("vault: value is not a URL with scheme and host")
 		}
 	case KindEmail:
-		a, err := mail.ParseAddress(string(v))
-		if err != nil || a.Name != "" || a.Address != string(v) {
+		a, err := mail.ParseAddress(alias(v)) // as for KindURL
+		if err != nil || a.Name != "" || a.Address != alias(v) {
 			return errors.New("vault: value is not a bare email address")
 		}
 	case KindCardNumber:
@@ -132,7 +136,7 @@ func ValidateValue(k FieldKind, v []byte, fileName string) error {
 			return errors.New("vault: expiry must be MM/YY")
 		}
 	case KindDate:
-		if _, err := time.Parse("2006-01-02", string(v)); err != nil || len(v) != 10 {
+		if !validDate(v) {
 			return errors.New("vault: date must be YYYY-MM-DD")
 		}
 	case KindPIN:
@@ -170,6 +174,38 @@ func ValidateValue(k FieldKind, v []byte, fileName string) error {
 		}
 	}
 	return nil
+}
+
+// alias returns b as a string without copying it, for parsers that take
+// a string and do not keep it (the value may be a secret: a copy in a
+// string could not be wiped). b must not change while the string is used.
+func alias(b []byte) string {
+	if len(b) == 0 {
+		return ""
+	}
+	return unsafe.String(&b[0], len(b))
+}
+
+// validDate reports whether v is a calendar date YYYY-MM-DD. It reads v
+// in place: no copy (time.Parse would clone an invalid value into its
+// error).
+func validDate(v []byte) bool {
+	if len(v) != 10 || v[4] != '-' || v[7] != '-' || !digits(v[:4]) || !digits(v[5:7]) || !digits(v[8:]) {
+		return false
+	}
+	num := func(b []byte) int {
+		n := 0
+		for _, c := range b {
+			n = n*10 + int(c-'0')
+		}
+		return n
+	}
+	y, m, d := num(v[:4]), num(v[5:7]), num(v[8:])
+	if m < 1 || m > 12 || d < 1 {
+		return false
+	}
+	// time.Date normalises an out-of-range day into the next month.
+	return time.Date(y, time.Month(m), d, 0, 0, 0, 0, time.UTC).Day() == d
 }
 
 func digits(b []byte) bool {
