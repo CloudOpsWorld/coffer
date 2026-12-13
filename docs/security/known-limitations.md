@@ -1682,9 +1682,17 @@ any I/O in progress:
 - the copies of the log keys held by a whole-log read (history, `audit
   verify`) or an unlock's log check, which then stop;
 - the secret a request carries (a put's values, item lock passwords,
-  passphrases, a PIN) for as long as its operation runs; the operation
-  then answers "locked" and changes nothing (anything it would apply finds
-  the vault already wiped);
+  passphrases, a PIN) for as long as its operation runs. The operation
+  reads it only as a private copy for one step (a parse, sealing values,
+  a key derivation, a device call), zeroed when that step ends and never
+  held across a file write. A step that has not started when the lock
+  lands does not run: the operation stops with "locked" before it changes
+  anything. A change the operation already made (saved) stands and is
+  answered as a success, with an audit error if its audit entry could not
+  be written; a new recovery key is the exception (see below). A device
+  PIN is enrolled only if no lock happened since the operation began, and
+  a passphrase check whose vault a lock wiped during its key derivation
+  stops before it asks the device (no TPM attempt is counted for it);
 - a prepared device key-encryption key (passphrase change, device
   upgrade), and a new recovery key (see below);
 - a revealed value or field an operation holds while it writes its audit
@@ -1732,13 +1740,16 @@ holds; it still opens with the passphrase and device.
 
 **Limits.**
 - An operation's own working copies of a secret are wiped by that
-  operation when it ends, not by the lock. These are: a value it read
-  from the vault before it hands it to its audit write (parked from then
-  on) and the answer being encoded and sent (the connection's watchdog
-  bounds the send); and, for an item lock, the Argon2id derivation itself
-  (about a second, 256 MiB): a lock zeroes the password it was given, but
-  the derivation's internal state and the derived key live until it ends,
-  and the operation then fails ("locked").
+  operation when they are done with, not by the lock. These are: a value
+  it read from the vault before it hands it to its audit write (parked
+  from then on); the answer being encoded and sent (the connection's
+  watchdog bounds the send); and the private copy of the request's secret
+  for the one step that uses it. That step is CPU work or a device call,
+  never a file write: an item lock's or the passphrase's Argon2id
+  derivation (about a second, 256 MiB; its internal state and the derived
+  key live until it ends too), a device (TPM) call, and in `device-upgrade`
+  the device's own prompt, which can last as long as the user takes. The
+  operation then fails ("locked") unless its change was already made.
 - A request that arrives after a lock while an operation holds the
   agent's lock waits with its secret until it can run; a later lock
   zeroes it.
