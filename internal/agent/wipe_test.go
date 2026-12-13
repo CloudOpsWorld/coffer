@@ -1527,3 +1527,24 @@ func TestUnlockPassphraseWipedBehindStuckSave(t *testing.T) {
 		t.Fatalf("a fresh unlock: %v", err)
 	}
 }
+
+// Minor (r4 re-review 3): the idle timer's own lock, with nothing holding
+// s.mu (polled without it), is the keyed "idle" entry.
+func TestIdleRelockKeyed(t *testing.T) {
+	e := newEnv(t, soft.NewPresence(true), 50*time.Millisecond)
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for e.srv.installed.Load() != nil {
+		if time.Now().After(deadline) {
+			t.Fatal("vault not re-locked after the idle timeout")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	ev, ok := lastOfKind(e.events(t), audit.KindLock)
+	if !ok || ev.Method != "idle" || !ev.Keyed {
+		t.Fatalf("idle lock event: %+v (%v); want the keyed \"idle\" entry", ev, ok)
+	}
+}
