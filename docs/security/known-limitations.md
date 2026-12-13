@@ -1699,12 +1699,17 @@ any I/O in progress:
   locked value, while the operation waits for the agent's lock after the
   derivation;
 - a revealed value or field an operation holds while it writes its audit
-  entry.
-
-The unlock passphrase is wiped by the unlock itself as soon as the vault
-is opened (wiping it during the key derivation would count as a wrong
-passphrase); until then it is held across the device's unlock prompt
-too.
+  entry;
+- the passphrase typed at the terminal presence prompt (the approval),
+  from the moment the agent receives it: it is checked against the vault
+  the operation read, without waiting for the agent's lock, and a lock
+  meanwhile zeroes it and fails the approval;
+- the passphrase an unlock request carries, also while the unlock waits
+  for the agent's lock: a lock then zeroes it and the unlock fails
+  ("locked"). The vault is opened with a private copy taken for the key
+  derivation only (never torn by a lock, so never counted as a wrong
+  passphrase), after the device's unlock prompt; the request's passphrase
+  is wiped as soon as the vault is opened.
 
 The agent does this through a registry whose lock is never held across
 I/O, a key derivation or a prompt; the vault's secrets have their own lock
@@ -1768,7 +1773,9 @@ holds; it still opens with the passphrase and device.
     asked first and the passphrase taken after it, so nothing derived from
     the passphrase crosses the prompt either. A TPM (no prompt) is asked
     after the derivation: the derived key, and the TPM authorisation
-    derived from it, live across that TPM call only.
+    derived from it, live across the TPM calls that need them: one to
+    check or open, two (create the key, then use it) when a TPM key is
+    enrolled (a passphrase change, a device upgrade to the TPM).
   - A device PIN lives until the enrollment derives the PIN object's
     authorisation from it (it is zeroed then); the authorisation lives
     across the TPM call and is zeroed before the PIN object's handle
