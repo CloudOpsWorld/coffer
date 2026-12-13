@@ -26,7 +26,7 @@ func cmdHistory(e *Env, args []string) error {
 		return usagef("usage: coffer history <name>|<id> [--since RFC3339|duration] [--limit N]")
 	}
 	if *limit < 0 || *limit > audit.MaxHistoryLimit {
-		return usagef("--limit must be 1..%d", audit.MaxHistoryLimit)
+		return usagef("--limit must be 0..%d (0: the default, %d)", audit.MaxHistoryLimit, audit.DefaultHistoryLimit)
 	}
 	var from time.Time
 	if *since != "" {

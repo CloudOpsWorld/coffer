@@ -102,7 +102,7 @@ const (
 	KindLogRecovered   = "log-recovered"   // torn tail dropped by Open
 	KindLogQuarantined = "log-quarantined" // first entry of a fresh log after Quarantine
 	KindLogRebased     = "log-rebased"     // keyed second entry written by Rebase
-	KindItemLock       = "item-lock"       // item lock set, changed, removed or failed (Action says which)
+	KindItemLock       = "item-lock"       // item lock set, changed or removed (Action says which); a wrong lock password is KindDenied with Action lock-failed
 )
 
 // Event actions (Event.Action). A TOTP code use is Kind reveal with Action

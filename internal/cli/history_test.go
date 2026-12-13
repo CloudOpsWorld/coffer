@@ -86,3 +86,18 @@ func TestHistoryHelpNamesTruncation(t *testing.T) {
 		t.Fatalf("help:\n%s", h.out.String())
 	}
 }
+
+// FR-10 (ledger T10): --limit accepts 0 (the default), and the usage
+// error says so.
+func TestHistoryLimitUsage(t *testing.T) {
+	h := newHarness(t)
+	for _, bad := range []string{"-1", "1001"} {
+		h.errb.Reset()
+		if code := h.run("history", "gh", "--limit", bad); code != ExitUsage {
+			t.Fatalf("--limit %s: exit %d", bad, code)
+		}
+		if !strings.Contains(h.errb.String(), "--limit must be 0..1000 (0: the default, 100)") {
+			t.Fatalf("--limit %s: %q", bad, h.errb.String())
+		}
+	}
+}
