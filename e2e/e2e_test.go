@@ -100,7 +100,7 @@ type machine struct {
 	bin  string
 	home string
 	// release: no COFFER_TEST_PRESENCE, so the agent uses the release
-	// presence backend (a y/N prompt on its own terminal).
+	// presence backend (the vault passphrase, asked on its own terminal).
 	release bool
 	// tpmSock: run with the Linux TPM selection on this swtpm socket
 	// (COFFER_TEST_TPM_SOCKET) instead of the file-backed fake hardware
@@ -536,10 +536,11 @@ func (m *machine) startDetachedAgent() {
 	}
 }
 
-// TestReleasePresence: with the release presence backend (a y/N prompt on
-// the agent's own terminal), no agent is ever auto-started (it could never
-// ask), and an agent without a terminal reports "cannot ask for
-// confirmation" (exit 5, audit decision "unavailable"), never "denied".
+// TestReleasePresence: with the release presence backend (the vault
+// passphrase, asked on the agent's own terminal), no agent is ever
+// auto-started (it could never ask), and an agent without a terminal
+// reports "cannot ask for confirmation" (exit 5, audit decision
+// "unavailable"), never "denied".
 func TestReleasePresence(t *testing.T) {
 	m := newMachine(t, "home")
 	m.initVault(passA)
