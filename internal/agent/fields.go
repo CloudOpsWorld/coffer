@@ -22,7 +22,43 @@ type fieldReq struct {
 	use             policy.Use // Action/Reason/Detail ("": derived); Graceable only for ssh-sign
 	note            string     // appended to the audit Method (e.g. the session binding)
 	lockPass        []byte     // the item lock password (a locked field); aliases the request's Secret
-	purpose         string     // "" | "git-credential" (Task 7)
+	purpose         string     // "" | purposeGit
+}
+
+// purposeGit is the reveal-field purpose of the git credential helper: the
+// release is audited as a git-credential, the field is gitField's, and a
+// locked one is refused (git cannot carry a lock password).
+const purposeGit = "git-credential"
+
+// channelName names the caller channel of q in refusal texts.
+func channelName(q fieldReq) string {
+	if q.purpose == purposeGit {
+		return "git"
+	}
+	return "ssh"
+}
+
+// gitField is the field of it that git is given: a login's password or an
+// api-token's token. ok is false when git cannot be given it; why then says
+// why ("password is locked", "has no password"; "" for an item type git
+// does not use). field is the field's name, also when not ok.
+func gitField(it vault.Item) (field string, ok bool, why string) {
+	switch it.Type {
+	case vault.TypeLogin:
+		field = vault.FieldPassword
+	case vault.TypeAPIToken:
+		field = vault.FieldToken
+	default:
+		return "", false, ""
+	}
+	f, has := it.Field(field)
+	switch {
+	case !has:
+		return field, false, "has no " + field
+	case f.Level == vault.LevelLocked:
+		return field, false, field + " is locked"
+	}
+	return field, true, ""
 }
 
 // errNoField is the answer for a field the item does not have (ruling P2:
@@ -125,7 +161,16 @@ func (s *Server) useField(ctx context.Context, r policy.Requester, q fieldReq, c
 		return vault.Item{}, nil, err
 	}
 	name := q.field
-	if name == "" {
+	if q.purpose == purposeGit {
+		var ok bool
+		var why string
+		if name, ok, why = gitField(it); !ok && why == "" {
+			err := fmt.Errorf("%w: item is not a login or api-token", ErrNotFound)
+			s.refusedUnpromptedItem(r, "not-git-item", q.kind, it.Name, it.ID, "", audit.ActionGitCredential, err)
+			s.mu.Unlock()
+			return vault.Item{}, nil, err
+		}
+	} else if name == "" {
 		ti, _ := vault.TypeOf(it.Type)
 		name = ti.Main
 	}
@@ -141,6 +186,14 @@ func (s *Server) useField(ctx context.Context, r policy.Requester, q fieldReq, c
 	}
 	locked := f.Level == vault.LevelLocked
 	switch {
+	case locked && (q.kind == audit.KindSSHSign || q.purpose == purposeGit):
+		// Channels that cannot carry a lock password (the SSH agent, git)
+		// never release a locked field: refused before any prompt, on
+		// record, whatever the caller did before.
+		err := fmt.Errorf("%w: the %s is locked with an item lock; %s cannot be given it", ErrItemLocked, name, channelName(q))
+		s.refusedUnpromptedItem(r, "item-locked", q.kind, it.Name, it.ID, name, auditAction, err)
+		s.mu.Unlock()
+		return vault.Item{}, nil, err
 	case locked && q.lockPass == nil:
 		// Certain to fail and decidable without secrets: refused before the
 		// prompt, on record (ruling c4).
@@ -262,17 +315,22 @@ func (s *Server) useField(ctx context.Context, r policy.Requester, q fieldReq, c
 func (s *Server) opReleaseField(ctx context.Context, r policy.Requester, q *Request) Response {
 	a := q.Args
 	field := a["field"]
-	if a["name"] == "" || field != "" && vault.ValidFieldName(field) != nil || a["purpose"] != "" {
-		// purpose (Task 7) is not supported yet.
+	purpose := a["purpose"]
+	if a["name"] == "" || field != "" && vault.ValidFieldName(field) != nil ||
+		purpose != "" && (purpose != purposeGit || field != "" || q.Op != "reveal-field") {
 		return fail(ErrBadRequest)
 	}
 	lock, newLock, err := lockParts(q) // a lock password for a locked field
-	if err != nil || newLock != nil {
+	if err != nil || newLock != nil || purpose != "" && lock != nil {
 		return fail(ErrBadRequest)
 	}
-	fq := fieldReq{nameOrID: a["name"], field: field, kind: audit.KindReveal, lockPass: lock}
+	fq := fieldReq{nameOrID: a["name"], field: field, kind: audit.KindReveal, lockPass: lock, purpose: purpose}
 	if q.Op == "copy-field" {
 		fq.action = audit.ActionCopy
+	}
+	if purpose == purposeGit {
+		fq.action = audit.ActionGitCredential
+		fq.use = policy.Use{Reason: "git credential"}
 	}
 	it, val, err := s.useField(ctx, r, fq, nil)
 	if err != nil {

@@ -135,3 +135,27 @@ func ValidFieldName(name string) error {
 	}
 	return nil
 }
+
+// SSHUsable reports whether the SSH agent can use it: an ssh-key item
+// whose public-key is a plain field (so it can be advertised without
+// anything being released) and whose private-key is a secret field (a
+// locked one needs the item lock password, which SSH cannot carry). why
+// says what is wrong when ok is false (never a value).
+func SSHUsable(it Item) (ok bool, why string) {
+	if it.Type != TypeSSHKey {
+		return false, "not an ssh-key item"
+	}
+	if pf, has := it.Field(FieldPublicKey); !has || pf.Level != LevelPlain {
+		return false, "public key is not a plain field"
+	}
+	f, has := it.Field(FieldPrivateKey)
+	switch {
+	case !has:
+		return false, "no private key"
+	case f.Level == LevelLocked:
+		return false, "private key is locked"
+	case f.Level != LevelSecret:
+		return false, "private key is not a secret field"
+	}
+	return true, ""
+}

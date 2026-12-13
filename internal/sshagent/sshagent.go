@@ -35,8 +35,9 @@ type Backend interface {
 	UseSSHKey(ctx context.Context, id, fingerprint string, r policy.Requester, b Binding, sign func(secret []byte) (decision string, err error)) error
 	// SSHRefused records a refused request that involves no item use
 	// (reasons: RefusedLocked, RefusedUnknownKey, RefusedSHA1,
-	// RefusedBadBind). The backend may rate-limit these.
-	SSHRefused(r policy.Requester, fingerprint, reason string)
+	// RefusedBadBind, RefusedItemLocked). The backend may rate-limit these.
+	// itemID is the item the request matched ("" when none did).
+	SSHRefused(r policy.Requester, itemID, fingerprint, reason string)
 }
 
 // Binding summarises the session-bind@openssh.com requests one agent
@@ -69,6 +70,7 @@ const (
 	RefusedUnknownKey = "unknown-key"
 	RefusedSHA1       = "sha1-refused"
 	RefusedBadBind    = "bad-session-bind"
+	RefusedItemLocked = "item-locked" // the key's item has its private key locked (item lock)
 	DecisionMismatch  = "key-mismatch"
 	DecisionBadKey    = "bad-key"
 	DecisionSignError = "sign-failed"
@@ -85,6 +87,9 @@ var (
 	ErrSHA1 = errors.New("coffer ssh agent: ssh-rsa (SHA-1) signatures are refused; use rsa-sha2-256/512")
 	// ErrUnknownKey: the requested key is not an ssh-key item in the vault.
 	ErrUnknownKey = errors.New("coffer ssh agent: key not found")
+	// ErrItemLocked: the key's private key is locked with an item lock,
+	// which SSH cannot ask for; unlock it with `coffer get` instead.
+	ErrItemLocked = errors.New("coffer ssh agent: the private key is locked with an item lock; ssh cannot use it")
 	// ErrKeyMismatch: the item's private key is not the requested public key.
 	ErrKeyMismatch = errors.New("coffer ssh agent: stored private key does not match the requested public key")
 	// ErrBadBind: a session-bind on this connection was malformed or its
@@ -139,6 +144,9 @@ func (a *sshAgent) List() ([]*xagent.Key, error) {
 	}
 	out := []*xagent.Key{}
 	for _, it := range items {
+		if ok, _ := vault.SSHUsable(it); !ok {
+			continue // e.g. a locked private key: never offered
+		}
 		pk, err := ParsePublic(it.Plain(vault.FieldPublicKey))
 		if err != nil {
 			continue
@@ -166,32 +174,44 @@ func (a *sshAgent) SignWithFlags(key ssh.PublicKey, data []byte, flags xagent.Si
 		case flags&xagent.SignatureFlagRsaSha256 != 0:
 			algo = ssh.KeyAlgoRSASHA256
 		default:
-			a.b.SSHRefused(a.r, fp, RefusedSHA1) // refused before any prompt or reveal
+			a.b.SSHRefused(a.r, "", fp, RefusedSHA1) // refused before any prompt or reveal
 			return nil, ErrSHA1
 		}
 	}
 	want := key.Marshal()
 	b, ok := a.binding()
 	if !ok {
-		a.b.SSHRefused(a.r, fp, RefusedBadBind)
+		a.b.SSHRefused(a.r, "", fp, RefusedBadBind)
 		return nil, ErrBadBind
 	}
 
 	items, err := a.b.SSHKeys(a.r)
 	if err != nil {
 		if errors.Is(err, ErrLocked) {
-			a.b.SSHRefused(a.r, fp, RefusedLocked)
+			a.b.SSHRefused(a.r, "", fp, RefusedLocked)
 		}
 		return nil, err
 	}
 	var ids []string
+	lockedID := ""
 	for _, it := range items {
-		if pk, err := ParsePublic(it.Plain(vault.FieldPublicKey)); err == nil && bytes.Equal(pk.Marshal(), want) {
+		pk, err := ParsePublic(it.Plain(vault.FieldPublicKey))
+		if err != nil || !bytes.Equal(pk.Marshal(), want) {
+			continue
+		}
+		if ok, _ := vault.SSHUsable(it); ok {
 			ids = append(ids, it.ID)
+		} else if f, has := it.Field(vault.FieldPrivateKey); has && f.Level == vault.LevelLocked && lockedID == "" {
+			lockedID = it.ID
 		}
 	}
+	if len(ids) == 0 && lockedID != "" {
+		// Decidable without secrets: refused before any prompt, on record.
+		a.b.SSHRefused(a.r, lockedID, fp, RefusedItemLocked)
+		return nil, ErrItemLocked
+	}
 	if len(ids) == 0 {
-		a.b.SSHRefused(a.r, fp, RefusedUnknownKey)
+		a.b.SSHRefused(a.r, "", fp, RefusedUnknownKey)
 		return nil, ErrUnknownKey
 	}
 

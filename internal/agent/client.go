@@ -153,23 +153,36 @@ func (c *Client) Get(nameOrID string) ([]byte, error) {
 // lockPass is the item lock password for a locked field (nil otherwise);
 // the caller keeps it.
 func (c *Client) RevealField(nameOrID, field string, lockPass []byte) ([]byte, FieldInfo, error) {
-	return c.releaseField("reveal-field", nameOrID, field, lockPass)
+	return c.releaseField("reveal-field", nameOrID, field, lockPass, "")
+}
+
+// RevealForGit returns the secret git is given for the item (a login's
+// password or an api-token's token), prompted and audited as a
+// git-credential release; the caller must wipe it. A locked one is refused
+// with ErrItemLocked (git cannot carry a lock password), before any prompt.
+func (c *Client) RevealForGit(nameOrID string) ([]byte, error) {
+	v, _, err := c.releaseField("reveal-field", nameOrID, "", nil, purposeGit)
+	return v, err
 }
 
 // CopyField is RevealField for a value the caller puts on the clipboard
 // (prompted and audited as a copy).
 func (c *Client) CopyField(nameOrID, field string, lockPass []byte) ([]byte, FieldInfo, error) {
-	return c.releaseField("copy-field", nameOrID, field, lockPass)
+	return c.releaseField("copy-field", nameOrID, field, lockPass, "")
 }
 
-func (c *Client) releaseField(op, nameOrID, field string, lockPass []byte) ([]byte, FieldInfo, error) {
+func (c *Client) releaseField(op, nameOrID, field string, lockPass []byte, purpose string) ([]byte, FieldInfo, error) {
 	var sec []byte
 	if lockPass != nil {
 		sec = encodeParts([]Part{{Name: partLock, Value: lockPass}})
 		defer secmem.Wipe(sec)
 	}
 	var info FieldInfo
-	v, err := c.do(op, map[string]string{"name": nameOrID, "field": field}, sec, &info)
+	args := map[string]string{"name": nameOrID, "field": field}
+	if purpose != "" {
+		args["purpose"] = purpose
+	}
+	v, err := c.do(op, args, sec, &info)
 	if err != nil {
 		return nil, FieldInfo{}, err
 	}

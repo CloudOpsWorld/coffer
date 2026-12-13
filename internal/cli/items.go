@@ -405,6 +405,9 @@ func cmdShow(e *Env, args []string) error {
 	for _, k := range sortedKeys(plain) {
 		fmt.Fprintf(tw, "%s:\t%s\n", clean(k), clean(plain[k]))
 	}
+	for _, u := range m.Unavailable {
+		fmt.Fprintf(tw, "unavailable:\t%s\n", clean(u))
+	}
 	fmt.Fprintf(tw, "version:\t%d\n", m.Version)
 	fmt.Fprintf(tw, "created:\t%s\n", m.Created.Local().Format(time.RFC3339))
 	fmt.Fprintf(tw, "updated:\t%s\n", m.Updated.Local().Format(time.RFC3339))

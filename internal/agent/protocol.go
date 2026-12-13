@@ -155,7 +155,16 @@ type Status struct {
 	Protection     string `json:"protection,omitempty"`
 	Upgrade        bool   `json:"upgrade,omitempty"`
 	CounterUpgrade string `json:"counter_upgrade,omitempty"`
+
+	// Items SSH and git cannot use ("name: why"; at most maxUnavailable
+	// each, unlocked vault only). Git ones are logins and api-tokens with
+	// a plain url.
+	SSHUnavailable []string `json:"ssh_unavailable,omitempty"`
+	GitUnavailable []string `json:"git_unavailable,omitempty"`
 }
+
+// maxUnavailable bounds Status.SSHUnavailable and GitUnavailable.
+const maxUnavailable = 20
 
 // UnlockInfo is the Data of a successful unlock.
 type UnlockInfo struct {
@@ -197,7 +206,7 @@ type ItemMeta struct {
 	Fields       []FieldMeta `json:"fields,omitempty"`
 	Locked       bool        `json:"locked,omitempty"`
 	LockVersion  uint64      `json:"lock_version,omitempty"`
-	Unavailable  []string    `json:"unavailable,omitempty"` // filled in Task 7
+	Unavailable  []string    `json:"unavailable,omitempty"` // "ssh: private key is locked", "git: password is locked"
 	Policy       string      `json:"policy"`
 	GraceMinutes int         `json:"grace_minutes,omitempty"`
 	Version      uint64      `json:"version"`
@@ -246,6 +255,14 @@ func metaOf(it vault.Item) ItemMeta {
 	}
 	if it.Lock != nil {
 		m.Locked, m.LockVersion = true, it.Lock.Version
+	}
+	if it.Type == vault.TypeSSHKey {
+		if ok, why := vault.SSHUsable(it); !ok {
+			m.Unavailable = append(m.Unavailable, "ssh: "+why)
+		}
+	}
+	if _, ok, why := gitField(it); !ok && why != "" {
+		m.Unavailable = append(m.Unavailable, "git: "+why)
 	}
 	return m
 }

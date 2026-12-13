@@ -132,7 +132,19 @@ func (s *Server) opStatus() Response {
 	st := Status{Unlocked: s.v != nil, Vault: s.Vault, IdleTimeout: s.IdleTimeout.String(), PID: os.Getpid()}
 	if s.v != nil {
 		st.Weak = s.v.Weak()
-		st.Items = len(s.v.Items())
+		items := s.v.Items()
+		st.Items = len(items)
+		for _, it := range items {
+			if it.Type == vault.TypeSSHKey && len(st.SSHUnavailable) < maxUnavailable {
+				if ok, why := vault.SSHUsable(it); !ok {
+					st.SSHUnavailable = append(st.SSHUnavailable, it.Name+": "+why)
+				}
+			}
+			if _, ok, why := gitField(it); !ok && why != "" && it.Plain(vault.FieldURL) != "" &&
+				len(st.GitUnavailable) < maxUnavailable {
+				st.GitUnavailable = append(st.GitUnavailable, it.Name+": "+why)
+			}
+		}
 	}
 	st.Backend = s.Backend.Name() + ", " + hw.StrengthName(s.Backend.Strength())
 	st.Presence, st.Counter, st.Notes = s.PresenceName, hw.DescribeCounter(s.Counter), s.Notes

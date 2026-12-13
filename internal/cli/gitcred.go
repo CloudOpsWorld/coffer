@@ -72,7 +72,12 @@ func cmdGitCredential(e *Env, args []string) error {
 		if strings.ContainsAny(user, "\n\x00") {
 			return fmt.Errorf("item %q cannot be used by git: its username contains a newline or NUL", clean(m.Name))
 		}
-		secret, err := c.Get(m.ID)
+		secret, err := c.RevealForGit(m.ID)
+		if errors.Is(err, agent.ErrItemLocked) {
+			// Answer nothing (exit 0): git falls back to its next helper.
+			fmt.Fprintf(e.Stderr, "coffer git-credential: item %q: %s\n", clean(m.Name), clean(err.Error()))
+			return nil
+		}
 		if err != nil {
 			return err
 		}

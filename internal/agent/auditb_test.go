@@ -315,8 +315,8 @@ func TestLockedRefusalsBounded(t *testing.T) {
 	}
 	r := policy.Requester{PID: 1, Exe: "/bin/x"}
 	for i := 0; i < 1500; i++ {
-		e.srv.SSHRefused(r, fmt.Sprintf("SHA256:%d", i), "unknown-key")
-		e.srv.SSHRefused(policy.Requester{PID: 2, Exe: fmt.Sprintf("/tmp/copy-%d", i)}, "SHA256:x", "locked")
+		e.srv.SSHRefused(r, "", fmt.Sprintf("SHA256:%d", i), "unknown-key")
+		e.srv.SSHRefused(policy.Requester{PID: 2, Exe: fmt.Sprintf("/tmp/copy-%d", i)}, "", "SHA256:x", "locked")
 	}
 	if n := countKind(e.events(t), audit.KindDenied); n > refusalGlobalMax+1 {
 		t.Fatalf("%d refusal entries for 4500 refusals, want at most %d", n, refusalGlobalMax+1)
@@ -380,10 +380,10 @@ func TestNoisyRequesterCannotHideOthers(t *testing.T) {
 	e := newEnv(t, soft.NewPresence(true), 0)
 	a := policy.Requester{PID: 1, Exe: "/bin/noisy"}
 	for i := 0; i < 200; i++ {
-		e.srv.SSHRefused(a, fmt.Sprintf("SHA256:%d", i), fmt.Sprintf("reason-%d", i%40))
+		e.srv.SSHRefused(a, "", fmt.Sprintf("SHA256:%d", i), fmt.Sprintf("reason-%d", i%40))
 	}
 	b := policy.Requester{PID: 2, Exe: "/bin/quiet"}
-	e.srv.SSHRefused(b, "SHA256:b", "unknown-key")
+	e.srv.SSHRefused(b, "", "SHA256:b", "unknown-key")
 	evs := e.events(t)
 	nA, nB := 0, 0
 	for _, ev := range evs {
@@ -416,7 +416,7 @@ func TestSuppressedRefusalsFlushed(t *testing.T) {
 	a := policy.Requester{PID: 1, Exe: "/bin/a"}
 	refuse := func(n int, tag string) {
 		for i := 0; i < n; i++ {
-			e.srv.SSHRefused(a, fmt.Sprintf("SHA256:%s%d", tag, i%3), "unknown-key")
+			e.srv.SSHRefused(a, "", fmt.Sprintf("SHA256:%s%d", tag, i%3), "unknown-key")
 		}
 	}
 	// Rollover: 1 written, 4 suppressed (3 distinct keys), flushed when
@@ -499,8 +499,8 @@ func TestRefusalStateBounded(t *testing.T) {
 	huge := strings.Repeat("F", 10<<10)
 	for i := 0; i < 500; i++ {
 		r := policy.Requester{PID: i + 1, Exe: fmt.Sprintf("/tmp/cycle-%d", i)}
-		e.srv.SSHRefused(r, "SHA256:a", "unknown-key")
-		e.srv.SSHRefused(r, fmt.Sprintf("%s%d", huge, i), "unknown-key")
+		e.srv.SSHRefused(r, "", "SHA256:a", "unknown-key")
+		e.srv.SSHRefused(r, "", fmt.Sprintf("%s%d", huge, i), "unknown-key")
 	}
 	e.srv.mu.Lock()
 	nb := len(e.srv.refusals.buckets)

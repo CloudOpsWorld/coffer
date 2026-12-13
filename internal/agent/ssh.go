@@ -386,8 +386,10 @@ func (s *Server) refusalNow() time.Time {
 	return time.Now().Round(0)
 }
 
-// SSHRefused records a refused SSH sign request (see refusalWindow).
-func (s *Server) SSHRefused(r policy.Requester, fingerprint, reason string) {
+// SSHRefused records a refused SSH sign request (see refusalWindow). itemID
+// is the item the request matched, "" when none did; the entry then carries
+// the item's name and id, the attempted Field and Action.
+func (s *Server) SSHRefused(r policy.Requester, itemID, fingerprint, reason string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	write, suppressed := s.limitRefusal(refusalKey{displayExe(r), reason}, fingerprint)
@@ -396,6 +398,15 @@ func (s *Server) SSHRefused(r policy.Requester, fingerprint, reason string) {
 	}
 	e := event(audit.KindDenied, &r)
 	e.Decision, e.Method, e.Key = reason, audit.KindSSHSign, fingerprint
+	e.Field, e.Action = vault.FieldPrivateKey, audit.ActionSSHSign
+	if itemID != "" {
+		e.ItemID = itemID
+		if s.v != nil {
+			if it, err := s.v.Get(itemID); err == nil {
+				e.Item = it.Name
+			}
+		}
+	}
 	if suppressed > 0 {
 		e.Method = fmt.Sprintf("%s (+%d similar suppressed)", audit.KindSSHSign, suppressed)
 	}

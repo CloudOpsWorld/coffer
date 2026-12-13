@@ -146,6 +146,8 @@ func cmdStatus(e *Env, args []string) error {
 	if st.Weak {
 		fmt.Fprintln(e.Stdout, "WARNING: passphrase-only protection (no hardware key)")
 	}
+	printUnavailable(e, "ssh unavailable:", st.SSHUnavailable)
+	printUnavailable(e, "git unavailable:", st.GitUnavailable)
 	if st.Upgrade {
 		what := "hardware device key (" + clean(st.Backend) + ")"
 		switch {
@@ -158,6 +160,17 @@ func cmdStatus(e *Env, args []string) error {
 			"with it\n", what)
 	}
 	return nil
+}
+
+// printUnavailable prints the items SSH or git cannot use and why.
+func printUnavailable(e *Env, label string, list []string) {
+	for i, l := range list {
+		head := ""
+		if i == 0 {
+			head = label
+		}
+		fmt.Fprintf(e.Stdout, "%-17s %s\n", head, clean(l))
+	}
 }
 
 // cmdDevicePIN: `coffer device pin` enrolls or changes the presence PIN
