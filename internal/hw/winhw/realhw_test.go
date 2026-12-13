@@ -205,9 +205,11 @@ func TestRealHelloPresence(t *testing.T) {
 		return c
 	}
 	t.Log("PROMPTS 1-2/4: approve the key creation, then 'coffer: APPROVE this (presence test 1) …'")
+	start := time.Now()
 	if err := p.Confirm(ctx(), hw.Prompt{Item: "this (presence test 1)", Requester: "realhw test", Reason: "APPROVE"}); err != nil {
-		t.Fatalf("approved Confirm: %v", err)
+		t.Fatalf("approved Confirm after %v (owner window foreground: %v): %v", time.Since(start).Round(time.Millisecond), lastForeground.Load(), err)
 	}
+	t.Logf("presence test 1 approved after %v (owner window foreground: %v)", time.Since(start).Round(time.Millisecond), lastForeground.Load())
 	t.Log("PROMPT 3/4: CANCEL 'coffer: CANCEL this (presence test 2) …'")
 	if err := p.Confirm(ctx(), hw.Prompt{Item: "this (presence test 2)", Requester: "realhw test", Reason: "CANCEL"}); !errors.Is(err, hw.ErrDenied) {
 		t.Fatalf("cancelled Confirm: %v, want ErrDenied", err)
