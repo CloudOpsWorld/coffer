@@ -193,8 +193,11 @@ type Log struct {
 	// by Open, Seal and Rebase.
 	stop func() error
 	// tailOnly: opened by OpenTail, which read only the last line; such a
-	// Log only appends (Seal and Rebase refuse).
+	// Log only appends unkeyed entries (keyed writes, Seal and Rebase
+	// refuse).
 	tailOnly bool
+	// maxSize (OpenFresh): every read of the file is capped at it; 0: none.
+	maxSize int64
 	// broken: a failed write could not be cut back out of the file, so
 	// the file holds bytes this Log does not account for; every later
 	// write is refused (reopen the log: Open re-reads it).
@@ -246,15 +249,39 @@ func Open(path string, vaultID []byte) (*Log, error) { return OpenStop(path, vau
 // read never leads to a quarantine). The agent stops the log reads of an
 // unlock that a lock request has overtaken.
 func OpenStop(path string, vaultID []byte, stop func() error) (*Log, error) {
-	l, err := openLog(path, vaultID, stop)
+	return openLogChecked(path, vaultID, stop, 0)
+}
+
+// MaxFreshLog caps the reads of a log that was just started by Quarantine
+// (OpenFresh): such a log holds a log-quarantined entry and a few more
+// (rebase, seal, rotation), each under 32 KiB even with every text field
+// at its cap, so far less than this.
+const MaxFreshLog = 64 << 10
+
+// ErrFreshLogTooLarge: a log opened with OpenFresh (or started by
+// Quarantine) is larger than MaxFreshLog, so it is not the log Quarantine
+// started (another process put a file at the path after the move). It is
+// refused, never read further.
+var ErrFreshLogTooLarge = fmt.Errorf("audit: the new log is larger than %d bytes, so it is not the one just started; refused", MaxFreshLog)
+
+// OpenFresh opens the log Quarantine has just started at path. Unlike
+// Open, every read of it (here and by the Log's Seal and Rebase) is capped
+// at MaxFreshLog: a larger file is ErrFreshLogTooLarge. The caller needs
+// no stop for it: the reads are bounded.
+func OpenFresh(path string, vaultID []byte) (*Log, error) {
+	return openLogChecked(path, vaultID, nil, MaxFreshLog)
+}
+
+func openLogChecked(path string, vaultID []byte, stop func() error, maxSize int64) (*Log, error) {
+	l, err := openLog(path, vaultID, stop, maxSize)
 	if serr := unstopped(err); serr != nil {
 		return nil, serr
 	}
 	return l, err
 }
 
-func openLog(path string, vaultID []byte, stop func() error) (*Log, error) {
-	l := &Log{path: path, vaultID: bytes.Clone(vaultID), stop: stop}
+func openLog(path string, vaultID []byte, stop func() error, maxSize int64) (*Log, error) {
+	l := &Log{path: path, vaultID: bytes.Clone(vaultID), stop: stop, maxSize: maxSize}
 	var fragLen int64
 	var fragSum []byte
 	r, err := openSide(path)
@@ -368,6 +395,9 @@ func (l *Log) scanFile(f *os.File) (cut, fragLen int64, fragSum []byte, err erro
 		return 0, 0, nil, err
 	}
 	size := fi.Size()
+	if l.maxSize > 0 && size > l.maxSize {
+		return 0, 0, nil, ErrFreshLogTooLarge
+	}
 	if cut, err = lineEnd(f, size, l.stop); err != nil {
 		return 0, 0, nil, err
 	}
@@ -408,6 +438,9 @@ func lineEnd(r io.ReaderAt, size int64, stop func() error) (int64, error) {
 	return 0, nil
 }
 
+// renameLog moves the log aside (a variable for tests).
+var renameLog = store.Rename
+
 // Quarantine moves a log that failed to open aside as
 // <path>.tampered-<UTC timestamp> and starts a fresh log at path whose first
 // (unkeyed) entry is log-quarantined, recording the old file's name and
@@ -435,10 +468,13 @@ func QuarantineStop(path string, stop func() error) (string, error) {
 	if _, err := os.Lstat(np); err == nil {
 		return "", errors.New("audit: quarantine target exists")
 	}
-	if err := store.Rename(path, np); err != nil {
+	if err := renameLog(path, np); err != nil {
 		return "", err
 	}
-	l, err := Open(path, nil)
+	// Whatever is at path now is read only up to MaxFreshLog: another
+	// process may have put a large file there after the move, and no stop
+	// applies from here on (a half-done quarantine must not be left).
+	l, err := OpenFresh(path, nil)
 	if err != nil {
 		return "", err
 	}
@@ -587,6 +623,9 @@ func (l *Log) write(key []byte, e Event) (uint64, []byte, error) {
 	if l.broken != nil {
 		return 0, nil, l.broken
 	}
+	if l.tailOnly && key != nil {
+		return 0, nil, errors.New("audit: a log opened at its tail only takes unkeyed entries")
+	}
 	if e.Time.IsZero() {
 		e.Time = time.Now()
 	}
@@ -684,7 +723,7 @@ func (l *Log) Seal(keys [][]byte, headSeq uint64, headMAC []byte) (uint64, []byt
 	if l.tailOnly {
 		return 0, nil, errors.New("audit: seal needs a log opened with Open")
 	}
-	res, err := verifyPath(l.path, l.vaultID, keys, headSeq, headMAC, verifyOpts{stop: l.stop})
+	res, err := verifyPath(l.path, l.vaultID, keys, headSeq, headMAC, verifyOpts{stop: l.stop, maxSize: l.maxSize})
 	if err != nil {
 		return 0, nil, err
 	}
@@ -732,7 +771,7 @@ func (l *Log) Rebase(keys [][]byte, oldHeadSeq uint64, oldHeadMAC []byte) (uint6
 	if l.seq != 1 || l.firstKind != KindLogQuarantined {
 		return 0, nil, errors.New("audit: rebase only valid on a freshly quarantined log")
 	}
-	res, err := verifyPath(l.path, l.vaultID, keys, 0, nil, verifyOpts{stop: l.stop})
+	res, err := verifyPath(l.path, l.vaultID, keys, 0, nil, verifyOpts{stop: l.stop, maxSize: l.maxSize})
 	if err != nil {
 		return 0, nil, err
 	}
@@ -819,6 +858,9 @@ type verifyOpts struct {
 	visit func(*Event)
 	// stop (optional) is checked before every read (stopReader).
 	stop func() error
+	// maxSize (optional): reading more than this many bytes is
+	// ErrFreshLogTooLarge (capReader).
+	maxSize int64
 }
 
 // verifyPath verifies the log file at path; a missing file is an empty log.
@@ -834,7 +876,7 @@ func verifyPath(path string, vaultID []byte, keys [][]byte, headSeq uint64, head
 		return fileResult{}, err
 	}
 	defer f.Close()
-	return verifyEntries(stopReader(f, o.stop), vaultID, keys, headSeq, headMAC, o)
+	return verifyEntries(capReader(stopReader(f, o.stop), o.maxSize), vaultID, keys, headSeq, headMAC, o)
 }
 
 // verifyEntries is Verify over the log read from r.

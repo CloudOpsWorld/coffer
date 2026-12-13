@@ -132,3 +132,29 @@ func stopReader(r io.Reader, stop func() error) io.Reader {
 	}
 	return stopRd{r, stop}
 }
+
+type capRd struct {
+	r    io.Reader
+	left int64
+}
+
+func (r *capRd) Read(p []byte) (int, error) {
+	if int64(len(p)) > r.left+1 {
+		p = p[:r.left+1]
+	}
+	n, err := r.r.Read(p)
+	r.left -= int64(n)
+	if r.left < 0 {
+		return n, &stopped{ErrFreshLogTooLarge}
+	}
+	return n, err
+}
+
+// capReader returns r, failing with ErrFreshLogTooLarge (passed through as
+// a *stopped) once more than max bytes are read (max <= 0: r itself).
+func capReader(r io.Reader, max int64) io.Reader {
+	if max <= 0 {
+		return r
+	}
+	return &capRd{r: r, left: max}
+}
