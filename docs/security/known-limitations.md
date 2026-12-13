@@ -306,7 +306,10 @@ are `coffer-vault-…`), and coffer deletes it only through
 for deletion, not even another data directory's. The TPM backend
 (`tpm2-linux`) keeps no key beyond the handle, so there the guard above
 (byte equality with this vault's handle) is all there is; the
-passphrase-only fallback has no key at all. The attacker needs write
+passphrase-only fallback has no key at all. Every request key carries the
+same pending vault id, so a planted file can still name the pending request
+key of *another* data directory and delete it: no vault key is lost, but
+that enrollment has to be requested again. The attacker needs write
 access to the data directory, which same-user code has anyway.
 
 ## 4. Rollback counter is a plain file
