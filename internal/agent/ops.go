@@ -66,6 +66,8 @@ func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Res
 		return opTypes()
 	case "reveal-field", "copy-field":
 		return s.opReleaseField(ctx, r, q)
+	case "totp":
+		return s.opTOTP(ctx, r, q)
 	case "list":
 		return s.withVault(r, q, s.opList)
 	case "show":

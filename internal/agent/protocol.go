@@ -22,6 +22,10 @@
 //	                              Data: FieldInfo, Secret: the field's value
 //	                              (field "" = the type's Main field)
 //	copy-field      as reveal-field (the client puts the value on the clipboard)
+//	totp            name, field; Secret: part lock for a locked field
+//	                              Data: TOTPInfo, Secret: the current code (the
+//	                              seed never leaves the agent; field "" = the
+//	                              first totp field)
 //	put             see PutArgs   Data: ItemMeta; Secret: parts value.NAME, and
 //	                              lock (a change touching the item lock) or
 //	                              new-lock (the item gets its first locked field)
@@ -180,6 +184,14 @@ type EnrollInfo struct {
 	Vault       string    `json:"vault"`         // the saved vault (not to be copied: it holds the device slot)
 	Out         string    `json:"out,omitempty"` // the transfer file to carry to the new machine
 	Expires     time.Time `json:"expires"`       // transfer slot expiry
+}
+
+// TOTPInfo is the Data of a totp answer: how long the code (Response.Secret)
+// stays valid, its length and the code period, in seconds.
+type TOTPInfo struct {
+	SecondsLeft int `json:"seconds_left"`
+	Digits      int `json:"digits"`
+	Period      int `json:"period"`
 }
 
 // FieldMeta describes one field of an item: its name, kind and level, and

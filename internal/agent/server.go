@@ -141,6 +141,7 @@ type Server struct {
 	// lockAfterDeriveHook (tests) runs under lockKDFMu (no s.mu) once
 	// RevealLocked or a Prepare* has returned, before the outcome is checked.
 	lockAfterDeriveHook func()
+	totpNow             func() time.Time // tests; nil: wall clock
 
 	stop        context.CancelFunc // ends Serve (shutdown op); set before the first Accept
 	sshEndpoint string             // address of the SSH agent listener; "" when SSH is off

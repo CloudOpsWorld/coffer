@@ -192,6 +192,23 @@ func (c *Client) releaseField(op, nameOrID, field string, lockPass []byte, purpo
 	return v, info, nil
 }
 
+// TOTP returns the current code of a totp field of the item (field "": the
+// first one) and how long it is valid; the seed never leaves the agent.
+// lockPass is the item lock password when the field is locked (nil
+// otherwise; the caller keeps it). The caller must wipe the code.
+func (c *Client) TOTP(nameOrID, field string, lockPass []byte) (code []byte, info TOTPInfo, err error) {
+	var sec []byte
+	if lockPass != nil {
+		sec = encodeParts([]Part{{Name: partLock, Value: lockPass}})
+		defer secmem.Wipe(sec)
+	}
+	code, err = c.do("totp", map[string]string{"name": nameOrID, "field": field}, sec, &info)
+	if err != nil {
+		return nil, TOTPInfo{}, err
+	}
+	return code, info, nil
+}
+
 // Put creates or updates an item (see PutArgs). values maps field names
 // to their new values (plain ones too); lockPass is the item lock password
 // when the change touches locked fields, newLockPass a new one for an

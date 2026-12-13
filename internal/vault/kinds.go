@@ -12,6 +12,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"coffer/internal/secmem"
+	"coffer/internal/totp"
 )
 
 // FieldKind says how a field's value is validated and presented.
@@ -97,10 +98,19 @@ func ValidateValue(k FieldKind, v []byte, fileName string) error {
 		return errors.New("vault: field value too large")
 	}
 	switch k {
-	case KindText, KindTOTP:
+	case KindText:
 		if !oneLine(v) {
 			return errors.New("vault: value must be a single line")
 		}
+	case KindTOTP:
+		if !oneLine(v) {
+			return errors.New("vault: value must be a single line")
+		}
+		k, err := totp.Parse(v)
+		if err != nil {
+			return errors.New("vault: not a TOTP seed (base32 or otpauth://totp URI): " + strings.TrimPrefix(err.Error(), "totp: "))
+		}
+		k.Wipe()
 	case KindMultiline, KindPassword:
 	case KindURL:
 		u, err := url.Parse(string(v))

@@ -6,23 +6,26 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"coffer/internal/audit"
 	"coffer/internal/hw"
 	"coffer/internal/policy"
 	"coffer/internal/secmem"
+	"coffer/internal/totp"
 	"coffer/internal/vault"
 )
 
 // fieldReq is one request to release a field's value.
 type fieldReq struct {
-	nameOrID, field string     // field "": the type's Main field
-	kind, action    string     // audit Kind / Action ("": derived, see releaseAction)
-	keyFP           string     // ssh-sign: the key fingerprint, recorded in Key
-	use             policy.Use // Action/Reason/Detail ("": derived); Graceable only for ssh-sign
-	note            string     // appended to the audit Method (e.g. the session binding)
-	lockPass        []byte     // the item lock password (a locked field); aliases the request's Secret
-	purpose         string     // "" | purposeGit
+	nameOrID, field string          // field "": the type's Main field
+	kind, action    string          // audit Kind / Action ("": derived, see releaseAction)
+	keyFP           string          // ssh-sign: the key fingerprint, recorded in Key
+	use             policy.Use      // Action/Reason/Detail ("": derived); Graceable only for ssh-sign
+	note            string          // appended to the audit Method (e.g. the session binding)
+	lockPass        []byte          // the item lock password (a locked field); aliases the request's Secret
+	purpose         string          // "" | purposeGit
+	wantKind        vault.FieldKind // "": any; else the field must be of this kind (refused before the prompt) and field "" is the first one of it
 }
 
 // purposeGit is the reveal-field purpose of the git credential helper: the
@@ -170,6 +173,19 @@ func (s *Server) useField(ctx context.Context, r policy.Requester, q fieldReq, c
 			s.mu.Unlock()
 			return vault.Item{}, nil, err
 		}
+	} else if name == "" && q.wantKind != "" {
+		for _, f := range it.Fields {
+			if f.Kind == q.wantKind {
+				name = f.Name
+				break
+			}
+		}
+		if name == "" {
+			err := fmt.Errorf("%w: item has no %s field", ErrNotFound, q.wantKind)
+			s.refusedUnpromptedItem(r, "no-field", q.kind, it.Name, it.ID, "", attempted, err)
+			s.mu.Unlock()
+			return vault.Item{}, nil, err
+		}
 	} else if name == "" {
 		ti, _ := vault.TypeOf(it.Type)
 		name = ti.Main
@@ -181,6 +197,12 @@ func (s *Server) useField(ctx context.Context, r policy.Requester, q fieldReq, c
 		// whose secret was empty has no Main field.
 		err := errNoField(name)
 		s.refusedUnpromptedField(r, "no-field", q.kind, it.Name, name, auditAction, err)
+		s.mu.Unlock()
+		return vault.Item{}, nil, err
+	}
+	if q.wantKind != "" && f.Kind != q.wantKind {
+		err := badRequest("field %q is not a %s field", name, q.wantKind)
+		s.refusedUnpromptedItem(r, "wrong-kind", q.kind, it.Name, it.ID, name, auditAction, err)
 		s.mu.Unlock()
 		return vault.Item{}, nil, err
 	}
@@ -343,6 +365,55 @@ func (s *Server) opReleaseField(ctx context.Context, r policy.Requester, q *Requ
 	f, _ := it.Field(field)
 	resp := okData(FieldInfo{Item: metaOf(it), Field: fieldMeta(it, f, false)})
 	resp.Secret = val // wiped by serveConn after writing
+	return resp
+}
+
+// opTOTP answers totp: the current code of a totp field. The seed is
+// revealed (secret: presence; locked: presence, then the lock password)
+// only inside useField's check, which turns it into the code and wipes it;
+// it never leaves the agent. The code is the response's Secret; the audit
+// entry (kind reveal, action totp) never holds it. A plain seed is, like
+// any plain value, answered without a prompt or an entry (ruling P7).
+func (s *Server) opTOTP(ctx context.Context, r policy.Requester, q *Request) Response {
+	a := q.Args
+	field := a["field"]
+	if a["name"] == "" || field != "" && vault.ValidFieldName(field) != nil {
+		return fail(ErrBadRequest)
+	}
+	lock, newLock, err := lockParts(q)
+	if err != nil || newLock != nil {
+		return fail(ErrBadRequest)
+	}
+	var code []byte
+	var info TOTPInfo
+	derive := func(seed []byte) (string, error) {
+		k, err := totp.Parse(seed)
+		if err != nil {
+			return "error", errors.New("the stored seed is not a valid TOTP seed")
+		}
+		defer k.Wipe()
+		now := time.Now
+		if s.totpNow != nil {
+			now = s.totpNow
+		}
+		var left time.Duration
+		code, left = k.CodeBytes(now())
+		info = TOTPInfo{SecondsLeft: int((left + time.Second - 1) / time.Second), Digits: k.Digits, Period: int(k.Period / time.Second)}
+		return "", nil
+	}
+	fq := fieldReq{nameOrID: a["name"], field: field, kind: audit.KindReveal, action: audit.ActionTOTP,
+		use: policy.Use{Reason: "show TOTP code"}, lockPass: lock, wantKind: vault.KindTOTP}
+	_, seed, err := s.useField(ctx, r, fq, derive)
+	if err == nil && seed != nil { // plain: no check ran
+		_, err = derive(seed)
+		secmem.Wipe(seed)
+	}
+	if err != nil {
+		secmem.Wipe(code)
+		return fail(err)
+	}
+	resp := okData(info)
+	resp.Secret = code // wiped by serveConn after writing
 	return resp
 }
 
