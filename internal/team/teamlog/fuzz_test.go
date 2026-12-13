@@ -2,26 +2,47 @@ package teamlog
 
 import (
 	"bytes"
+	"encoding/binary"
+	"reflect"
 	"testing"
 )
+
+// headerLen is TeamID[16] ‖ Seq[8] ‖ Prev[32] ‖ Proposer[32].
+const headerLen = 16 + 8 + 32 + 32
 
 func FuzzUnmarshalEntry(f *testing.F) {
 	w := newWorld(f, 2, 1)
 	A, B := w.founders[0], w.founders[1]
-	ks := keys(f, 3)
+	ks := keys(f, 4)
 	st := w.start(f)
-	f.Add(w.genesisEntry().Marshal())
-	ent := []Entry{
-		scopeCreate(st, "eng", A, A, B),
-		teamAdminRemove(st, B, A, A, B),
-		memberAdd(st, ks[2], "c", "eng", A, A, B),
-		witnessSet(st, w.genesis.Witnesses, 2, A, A, B),
+	prefix := []Entry{w.genesisEntry()}
+	for _, mk := range []func(*State) Entry{
+		func(s *State) Entry { return scopeCreate(s, "eng", A, A, B) },
+		func(s *State) Entry { return memberAdd(s, ks[2], "c", "eng", A, A, B) },
+		func(s *State) Entry { return scopeAdminAdd(s, ks[2], "eng", A, A, B) },
+	} {
+		e := mk(st)
+		st = mustApply(f, st, e)
+		prefix = append(prefix, e)
 	}
-	for _, e := range ent {
+
+	f.Add(w.genesisEntry().Marshal())
+	for _, e := range []Entry{
+		scopeCreate(st, "ops", A, A, B),
+		scopeAdminRemove(st, ks[2], "eng", A, A, B),
+		teamAdminAdd(st, ks[2], A, A, B),
+		teamAdminRemove(st, B, A, A, B),
+		memberAdd(st, ks[3], "d", "eng", A, A, B),
+		memberRemove(st, ks[2], "eng", A, A, B),
+		witnessSet(st, w.genesis.Witnesses, 2, A, A, B),
+		mkEntry(KindNodeSet, NodeSet{Header: header(st, A), Nodes: w.genesis.Nodes}.Marshal(), A.id.Sign, B.id.Sign),
+	} {
 		f.Add(e.Marshal())
 	}
 	f.Add([]byte{})
 	f.Add([]byte{byte(KindNodeSet), 0, 0, 0, 0, 0xff, 0xff})
+
+	before := st.Clone()
 	f.Fuzz(func(t *testing.T, b []byte) {
 		e, err := UnmarshalEntry(b)
 		if err != nil {
@@ -30,11 +51,47 @@ func FuzzUnmarshalEntry(f *testing.F) {
 		if !bytes.Equal(e.Marshal(), b) {
 			t.Fatalf("not canonical: %x", b)
 		}
-		before := st.Clone()
-		_, _ = Apply(st, e)
 		_, _ = Apply(nil, e)
-		if st.Seq != before.Seq || st.LastHash != before.LastHash {
+		check(t, st, prefix, e)
+
+		// Rewrite the header to match the state and re-sign with both team
+		// admins, so the fuzzed body reaches the rule checks.
+		if e.Kind == KindGenesis || len(e.Body) < headerLen {
+			return
+		}
+		body := bytes.Clone(e.Body)
+		copy(body[0:16], st.TeamID[:])
+		binary.BigEndian.PutUint64(body[16:24], st.Seq)
+		copy(body[24:56], st.LastHash[:])
+		pid := A.kid()
+		copy(body[56:88], pid[:])
+		check(t, st, prefix, mkEntry(e.Kind, body, A.id.Sign, B.id.Sign))
+
+		if !reflect.DeepEqual(st, before) {
 			t.Fatal("Apply mutated its input")
 		}
 	})
+}
+
+// check applies e to st; on success the new state must equal a full replay.
+func check(t *testing.T, st *State, prefix []Entry, e Entry) {
+	ns, err := Apply(st, e)
+	if err != nil {
+		return
+	}
+	got, err := Replay(append(append([]Entry{}, prefix...), e))
+	if err != nil {
+		t.Fatalf("Apply accepted, Replay refused: %v", err)
+	}
+	if !reflect.DeepEqual(got, ns) {
+		t.Fatal("Apply and Replay disagree")
+	}
+	if ns.Seq != st.Seq+1 || ns.LastHash != EntryHash(e.Kind, e.Body) {
+		t.Fatal("seq/hash not advanced")
+	}
+	// The accepted entry must round-trip exactly.
+	d, err := UnmarshalEntry(e.Marshal())
+	if err != nil || !bytes.Equal(d.Marshal(), e.Marshal()) {
+		t.Fatalf("accepted entry not canonical: %v", err)
+	}
 }

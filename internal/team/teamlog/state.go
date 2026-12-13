@@ -3,7 +3,6 @@ package teamlog
 import (
 	"bytes"
 	"crypto/ed25519"
-	"crypto/subtle"
 	"fmt"
 	"slices"
 	"unicode/utf8"
@@ -138,7 +137,7 @@ func Apply(st *State, e Entry) (*State, error) {
 
 // checkHeader binds the entry to this team and this exact log position.
 func checkHeader(st *State, h Header) error {
-	if subtle.ConstantTimeCompare(h.TeamID[:], st.TeamID[:]) != 1 {
+	if h.TeamID != st.TeamID {
 		return rule("header: entry is for another team")
 	}
 	if h.Seq != st.Seq {
@@ -150,31 +149,39 @@ func checkHeader(st *State, h Header) error {
 	return nil
 }
 
-// countSigs enforces the multi-signature rule:
-//   - every signature must be under e.Kind's domain and over exactly e.Body;
-//   - a signature whose signer is in eligible must verify against that key;
-//   - signatures by keys not in eligible are ignored;
-//   - distinct eligible signers are counted once each, and there must be at
-//     least need of them;
-//   - the proposer must be one of the counted signers.
+// countSigs enforces the multi-signature rule. The signature list must be
+// canonical, so that an entry has one encoding (and one Merkle leaf) per
+// signer set:
+//   - 1 to MaxSigs signatures;
+//   - every signature under e.Kind's domain, over exactly e.Body, and exactly
+//     64 bytes;
+//   - signers strictly increasing by key id (so distinct);
+//   - every signer in eligible, and every signature verifies against it;
+//   - at least need signers, and the proposer is one of them.
 //
-// Any malformed or failing signature rejects the whole entry.
+// Any violation rejects the whole entry.
 func countSigs(e Entry, eligible map[[32]byte]ed25519.PublicKey, proposer [32]byte, need int, what string) error {
 	if len(e.Sigs) == 0 || len(e.Sigs) > MaxSigs {
 		return rule("%s: %d signatures", what, len(e.Sigs))
 	}
 	dom := e.Kind.Domain()
 	counted := make(map[[32]byte]bool)
-	for _, s := range e.Sigs {
+	for i, s := range e.Sigs {
 		if s.Domain != dom {
 			return rule("%s: signature under domain %q", what, s.Domain)
 		}
 		if !bytes.Equal(s.Body, e.Body) {
 			return rule("%s: signature over a different body", what)
 		}
+		if len(s.Sig) != ed25519.SignatureSize {
+			return rule("%s: signature is %d bytes", what, len(s.Sig))
+		}
+		if i > 0 && bytes.Compare(e.Sigs[i-1].Signer[:], s.Signer[:]) >= 0 {
+			return rule("%s: signers not distinct and sorted by key id", what)
+		}
 		pub, ok := eligible[s.Signer]
 		if !ok {
-			continue
+			return rule("%s: signer is not eligible for this rule", what)
 		}
 		if err := s.Verify(pub); err != nil {
 			return rule("%s: bad signature: %v", what, err)
@@ -273,6 +280,12 @@ func applyGenesis(e Entry) (*State, error) {
 	if g.Seq != 0 || g.Prev != ([32]byte{}) {
 		return nil, rule("genesis: seq and prev must be zero")
 	}
+	if g.TeamID == ([16]byte{}) {
+		return nil, rule("genesis: zero team id")
+	}
+	if g.KnockPort == 0 {
+		return nil, rule("genesis: zero knock port")
+	}
 	if !validText(g.Name) {
 		return nil, rule("genesis: bad team name")
 	}
@@ -326,13 +339,6 @@ func (st *State) isAdmin(id [32]byte) bool {
 		}
 	}
 	return false
-}
-
-// prune drops a member with no scopes and no admin role.
-func (st *State) prune(id [32]byte) {
-	if m, ok := st.Members[id]; ok && len(m.Scopes) == 0 && !st.isAdmin(id) {
-		delete(st.Members, id)
-	}
 }
 
 // memberAdd: 2 distinct admins of the scope (team admins count).
@@ -395,8 +401,11 @@ func (ns *State) memberRemove(st *State, e Entry) error {
 		return rule("member remove: member holds an admin role; remove the role first")
 	}
 	m.Scopes = slices.DeleteFunc(slices.Clone(m.Scopes), func(s string) bool { return s == b.Scope })
-	ns.Members[b.Key] = m
-	ns.prune(b.Key)
+	if len(m.Scopes) == 0 {
+		delete(ns.Members, b.Key) // R8 guarantees no admin role remains
+	} else {
+		ns.Members[b.Key] = m
+	}
 	return nil
 }
 
@@ -429,8 +438,7 @@ func (ns *State) scopeAdmin(st *State, e Entry) error {
 	if !as[b.Key] {
 		return rule("scope admin remove: not an admin of %q", b.Scope)
 	}
-	delete(as, b.Key)
-	ns.prune(b.Key)
+	delete(as, b.Key) // membership is unchanged (R13)
 	return nil
 }
 
@@ -462,8 +470,7 @@ func (ns *State) teamAdmin(st *State, e Entry) error {
 	if len(ns.TeamAdmins) <= 2 {
 		return rule("team admin remove: a team can never have fewer than 2 team admins")
 	}
-	delete(ns.TeamAdmins, b.Key)
-	ns.prune(b.Key)
+	delete(ns.TeamAdmins, b.Key) // membership is unchanged (R13)
 	return nil
 }
 
@@ -552,8 +559,15 @@ func (ns *State) witnessSet(st *State, e Entry) error {
 // CheckHead accepts a co-signed tree head only if it is for this team, the
 // server signature is by a node-set key with the log role, and at least
 // Quorum distinct witness-set keys signed the same head.
+//
+// st must be the state as of the head's size, i.e. after replaying exactly
+// Head.Size entries: its node set, witness set and quorum are the ones that
+// apply. CheckHead checks signatures only. Relating Head.Size to anything,
+// refusing rollback to an older head, and verifying inclusion and
+// consistency proofs (merkle.VerifyInclusion / VerifyConsistency against
+// previously accepted heads) are the caller's job.
 func (st *State) CheckHead(ch CoSigned) error {
-	if subtle.ConstantTimeCompare(ch.Head.TeamID[:], st.TeamID[:]) != 1 {
+	if ch.Head.TeamID != st.TeamID {
 		return fmt.Errorf("%w: head is for another team", ErrHead)
 	}
 	want := ch.Head.Marshal()

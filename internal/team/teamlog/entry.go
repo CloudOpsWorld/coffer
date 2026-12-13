@@ -94,7 +94,10 @@ var (
 const entryHashLabel = "coffer-team-entry"
 
 // EntryHash is SHA-256("coffer-team-entry" ‖ kind ‖ body). The next entry's
-// Header.Prev must equal it. It does not cover the signature list.
+// Header.Prev must equal it. It does NOT cover the signature list: the Merkle
+// leaf of an entry must be merkle.LeafHash(Entry.Marshal()), over the full
+// encoding including signatures. Apply only accepts a canonical signature
+// list (see Entry), so that leaf is unique per (body, signer set).
 func EntryHash(k Kind, body []byte) [32]byte {
 	h := sha256.New()
 	h.Write([]byte(entryHashLabel))
@@ -106,6 +109,12 @@ func EntryHash(k Kind, body []byte) [32]byte {
 }
 
 // Entry is a body plus admin signatures over it, each under k.Domain().
+//
+// Apply accepts only a canonical signature list: every signer is eligible for
+// the entry's rule and verifies, signers are distinct and strictly sorted by
+// key id, and every signature is exactly 64 bytes. So one (body, signer set)
+// has exactly one encoding. Prev (EntryHash) excludes the signatures; the
+// Merkle leaf is computed over the full Marshal().
 type Entry struct {
 	Kind Kind
 	Body []byte
@@ -113,7 +122,7 @@ type Entry struct {
 }
 
 // Marshal is U8 kind ‖ Bytes(body) ‖ U16 n ‖ n × (U8 alg ‖ signer[32] ‖
-// Bytes(sig)). A signature's Domain and Body are not sent: on decode they are
+// sig[64]). A signature's Domain and Body are not sent: on decode they are
 // the entry's kind domain and body, and Apply checks them for entries built
 // in memory.
 func (e Entry) Marshal() []byte {
@@ -124,7 +133,7 @@ func (e Entry) Marshal() []byte {
 	for _, s := range e.Sigs {
 		enc.U8(s.Alg)
 		enc.Fixed(s.Signer[:])
-		enc.Bytes(s.Sig)
+		enc.Fixed(s.Sig) // exactly 64 bytes in any entry Apply accepts
 	}
 	return enc.Out()
 }
@@ -145,7 +154,7 @@ func UnmarshalEntry(b []byte) (Entry, error) {
 		var s wire.Signed
 		s.Alg = d.U8()
 		copy(s.Signer[:], d.Fixed(32))
-		s.Sig = d.Bytes(ed25519.SignatureSize)
+		s.Sig = d.Fixed(ed25519.SignatureSize)
 		s.Domain = dom
 		s.Body = e.Body
 		e.Sigs = append(e.Sigs, s)

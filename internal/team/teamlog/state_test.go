@@ -1,11 +1,13 @@
 package teamlog
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
 	mrand "math/rand/v2"
 	"reflect"
+	"slices"
 	"testing"
 
 	"coffer/internal/team/identity"
@@ -53,12 +55,14 @@ func newEd(t testing.TB) edKey {
 	return edKey{pub, priv}
 }
 
-// mkEntry signs body under kind's domain by each signer, in order.
+// mkEntry signs body under kind's domain by each signer and sorts the
+// signatures by signer key id (the canonical order).
 func mkEntry(kind Kind, body []byte, signers ...ed25519.PrivateKey) Entry {
 	e := Entry{Kind: kind, Body: body}
 	for _, s := range signers {
 		e.Sigs = append(e.Sigs, wire.Sign(s, kind.Domain(), body))
 	}
+	slices.SortStableFunc(e.Sigs, func(a, b wire.Signed) int { return bytes.Compare(a.Signer[:], b.Signer[:]) })
 	return e
 }
 
@@ -260,6 +264,69 @@ func TestSecondGenesisRefused(t *testing.T) {
 	wantRule(t, err)
 }
 
+func TestGenesisRefusesZeroIDAndPort(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	a, b := w.founders[0].id.Sign, w.founders[1].id.Sign
+	g := w.genesis
+	g.TeamID = [16]byte{}
+	_, err := Apply(nil, mkEntry(KindGenesis, g.Marshal(), a, b))
+	wantRule(t, err)
+	g = w.genesis
+	g.KnockPort = 0
+	_, err = Apply(nil, mkEntry(KindGenesis, g.Marshal(), a, b))
+	wantRule(t, err)
+}
+
+// TestSignatureListCanonical: one (body, signer set) has one encoding.
+func TestSignatureListCanonical(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	ks := keys(t, 3)
+	A, B, X := w.founders[0], w.founders[1], ks[2]
+	st := w.start(t)
+	good := scopeCreate(st, "eng", A, A, B)
+	mustApply(t, st, good)
+
+	// A junk extra signer (valid signature, not eligible) is refused.
+	junk := scopeCreate(st, "eng", A, A, B, X)
+	_, err := Apply(st, junk)
+	wantRule(t, err)
+	// An extra signer that is not even a member, with a garbage signature.
+	g := scopeCreate(st, "eng", A, A, B)
+	g.Sigs = append(g.Sigs, wire.Signed{Alg: wire.AlgEd25519, Signer: [32]byte{0xff}, Domain: g.Kind.Domain(), Body: g.Body, Sig: make([]byte, 64)})
+	_, err = Apply(st, g)
+	wantRule(t, err)
+
+	// A duplicated signature is refused.
+	dup := scopeCreate(st, "eng", A, A, B)
+	dup.Sigs = append(dup.Sigs, dup.Sigs[1])
+	_, err = Apply(st, dup)
+	wantRule(t, err)
+	dup = scopeCreate(st, "eng", A, A, B)
+	dup.Sigs = []wire.Signed{dup.Sigs[0], dup.Sigs[0], dup.Sigs[1]}
+	_, err = Apply(st, dup)
+	wantRule(t, err)
+
+	// Unsorted signers are refused.
+	uns := scopeCreate(st, "eng", A, A, B)
+	uns.Sigs[0], uns.Sigs[1] = uns.Sigs[1], uns.Sigs[0]
+	_, err = Apply(st, uns)
+	wantRule(t, err)
+
+	// A short signature is refused by Apply and cannot be decoded.
+	short := scopeCreate(st, "eng", A, A, B)
+	short.Sigs[1].Sig = short.Sigs[1].Sig[:63]
+	_, err = Apply(st, short)
+	wantRule(t, err)
+	if _, err := UnmarshalEntry(short.Marshal()); err == nil {
+		t.Fatal("entry with a 63-byte signature decoded")
+	}
+	// The accepted encoding round-trips exactly.
+	d, err := UnmarshalEntry(good.Marshal())
+	if err != nil || !bytes.Equal(d.Marshal(), good.Marshal()) {
+		t.Fatalf("round trip: %v", err)
+	}
+}
+
 func TestGenesisHeaderMustBeZero(t *testing.T) {
 	w := newWorld(t, 1, 1)
 	a, b := w.founders[0].id.Sign, w.founders[1].id.Sign
@@ -370,6 +437,9 @@ func TestRemoveAdminHolderRefused(t *testing.T) {
 	wantRule(t, err)
 	// After the role goes under its own rule, removal works.
 	st = mustApply(t, st, scopeAdminRemove(st, s1, "eng", A, A, B))
+	if m, ok := st.Members[s1.kid()]; !ok || !slices.Equal(m.Scopes, []string{"eng"}) {
+		t.Fatal("removing a scope admin role must not change membership (R13)")
+	}
 	st = mustApply(t, st, memberRemove(st, s1, "eng", s2, s2, A))
 	if _, ok := st.Members[s1.kid()]; ok {
 		t.Fatal("s1 should be gone")
@@ -397,8 +467,9 @@ func TestTeamAdminFloor(t *testing.T) {
 	st = mustApply(t, st, teamAdminAdd(st, C, A, A, B))
 	// Three: one can go, then the floor holds again.
 	st = mustApply(t, st, teamAdminRemove(st, B, A, A, C))
-	if _, ok := st.Members[B.kid()]; ok {
-		t.Fatal("B had no scopes and no role; should be pruned")
+	// R13: removing the role never removes membership.
+	if _, ok := st.Members[B.kid()]; !ok || st.TeamAdmins[B.kid()] {
+		t.Fatal("B should stay a member, without the team admin role")
 	}
 	_, err = Apply(st, teamAdminRemove(st, C, A, A, C))
 	wantRule(t, err)
