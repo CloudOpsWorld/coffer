@@ -6,8 +6,10 @@
 package e2e
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -167,6 +169,10 @@ func TestLegacyCommandsKeepWorking(t *testing.T) {
 
 	// A token with a plain url answers git for that host.
 	m.ok(tokenV, false, "add", "gt", "--type", "token", "--stdin", "--field", "username=e2e", "--field", "url=https://git.e2e.test")
+	r = m.ok("", true, "show", "gt")
+	if l := showLine(t, r.stdout, "type"); !strings.HasSuffix(l, "api-token") {
+		t.Fatalf("show gt: type line %q, want api-token (the v1 name token is an alias):\n%s", l, r.stdout)
+	}
 	r = m.ok("protocol=https\nhost=git.e2e.test\n\n", false, "git-credential", "get")
 	if !strings.Contains(r.stdout, "username=e2e\n") || !strings.Contains(r.stdout, "password="+tokenV+"\n") {
 		t.Fatalf("git-credential get: the answer lacks the item's username or token (%d bytes)", len(r.stdout))
@@ -180,7 +186,9 @@ func TestLegacyCommandsKeepWorking(t *testing.T) {
 
 // TestMigratedV1VaultEndToEnd: the v1 fixture vault (passphrase-only slot,
 // backend "none", soft counter at 2) opens with this binary; its items read
-// as migrated v2 items.
+// as migrated v2 items. A mutation then saves the vault with this binary
+// (the header generation moves past the fixture's), and after lock and
+// unlock the saved vault still holds the migrated items and the new one.
 func TestMigratedV1VaultEndToEnd(t *testing.T) {
 	m := newMachine(t, "home")
 	if err := os.MkdirAll(m.home, 0o700); err != nil {
@@ -196,6 +204,9 @@ func TestMigratedV1VaultEndToEnd(t *testing.T) {
 		}
 	}
 
+	if g := vaultGeneration(t, m.home); g != 2 {
+		t.Fatalf("fixture vault generation %d, want 2", g)
+	}
 	m.ok("v1 fixture passphrase\n", true, "unlock")
 	// The slot names backend "none" (passphrase only), found by name even
 	// though this machine's default backend is the fake hardware key.
@@ -221,7 +232,57 @@ func TestMigratedV1VaultEndToEnd(t *testing.T) {
 	if strings.TrimSpace(r.stdout) != "alice" {
 		t.Fatalf("get web --field username: %q, want alice", r.stdout)
 	}
+
+	// Save with this binary: the body is sealed, so what the file shows of
+	// a save is the plaintext header's generation.
+	gen := vaultGeneration(t, m.home)
+	const n2Pass = "e2e-n2-password-value"
+	m.ok(n2Pass, false, "add", "n2", "--type", "login", "--field", "username=e2e", "--stdin")
+	if g := vaultGeneration(t, m.home); g <= gen {
+		t.Fatalf("vault generation %d after add, want more than %d (not saved)", g, gen)
+	}
+	t.Logf("vault generation: fixture 2, %d after unlock and reads, %d after add", gen, vaultGeneration(t, m.home))
+
+	// Reopen what was saved: lock, unlock, read old and new items.
+	m.ok("", true, "lock")
+	m.ok("v1 fixture passphrase\n", true, "unlock")
+	r = m.ok("", true, "ls")
+	for _, want := range []string{"n2      login", "web     login", "deploy  ssh-key", "memo    secure-note", "tok     api-token"} {
+		if !strings.Contains(r.stdout, want) {
+			t.Fatalf("ls after lock and unlock lacks %q:\n%s", want, r.stdout)
+		}
+	}
+	m.getEquals("n2", n2Pass)
+	r = m.ok("", false, "get", "web")
+	if r.stdout != "fixture password" {
+		t.Fatalf("get web after lock and unlock: the value differs from the fixture's (%d bytes)", len(r.stdout))
+	}
+	r = m.ok("", true, "show", "deploy")
+	if l := showLine(t, r.stdout, "public-key"); !strings.Contains(l, "ssh-ed25519") {
+		t.Fatalf("show deploy after lock and unlock: public-key line %q lacks the key:\n%s", l, r.stdout)
+	}
 	m.auditVerifyOK()
+}
+
+// vaultGeneration returns the generation in the plaintext header of the
+// vault file in home (the JSON object after the magic bytes).
+func vaultGeneration(t *testing.T, home string) int {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(home, "vault.coffer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := bytes.IndexByte(b, '{')
+	if !bytes.HasPrefix(b, []byte("COFFER")) || i < 0 {
+		t.Fatal("vault.coffer: no COFFER header")
+	}
+	var h struct {
+		Generation int `json:"generation"`
+	}
+	if err := json.NewDecoder(bytes.NewReader(b[i:])).Decode(&h); err != nil {
+		t.Fatalf("vault.coffer header: %v", err)
+	}
+	return h.Generation
 }
 
 // TestHistoryAcrossRestore: a backup restored on a second machine; the
