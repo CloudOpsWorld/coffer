@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"coffer/internal/agent"
 )
 
 func TestEditAndRm(t *testing.T) {
@@ -124,5 +126,26 @@ func TestLongValuesShownInFull(t *testing.T) {
 	}
 	if got := clean("a\x1b[31mb\u202e"); got != "a?[31mb?" {
 		t.Errorf("clean = %q", got)
+	}
+}
+
+// A new secret never lands in a plain field that has the Main field's name
+// (a v1 item without a secret migrates such a key as plain): edit raises
+// that field to secret.
+func TestEditSecretNeverPlain(t *testing.T) {
+	cur := agent.ItemMeta{Type: "api-token", Fields: []agent.FieldMeta{
+		{Name: "token", Kind: "text", Level: "plain", Value: "old"}, {Name: "url", Kind: "text", Level: "plain"}}}
+	specs, main, changed, err := editFields(cur, "", nil, true)
+	if err != nil || main != "token" || !changed || len(specs) != 2 || specs[0].Level != "secret" || specs[1].Level != "plain" {
+		t.Fatalf("editFields: %+v %q %v %v", specs, main, changed, err)
+	}
+	// Only a value change: the list is kept (Fields nil on the wire).
+	cur.Fields[0].Level = "secret"
+	if _, _, changed, err := editFields(cur, "", map[string]string{"url": "https://x.test"}, true); err != nil || changed {
+		t.Fatalf("value-only edit: changed %v, %v", changed, err)
+	}
+	// --field never touches the secret Main field.
+	if _, _, _, err := editFields(cur, "", map[string]string{"token": "x"}, false); err == nil {
+		t.Fatal("--field set the Main field")
 	}
 }

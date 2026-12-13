@@ -653,7 +653,7 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 	refuse := func(decision string, err error) Response {
 		e := event(audit.KindDenied, &r)
 		e.Item, e.ItemID, e.Decision, e.Method = ch.item, ch.id, decision, q.Op
-		e.Action, e.Field = opAction(q.Op), ch.field
+		e.Action, e.Field = ch.auditAction(q.Op), ch.field
 		s.auditBestEffort(e)
 		return fail(err)
 	}
@@ -1025,7 +1025,7 @@ func (s *Server) opDeviceUpgrade(v *vault.Vault, r *policy.Requester, ch change,
 func (s *Server) failApproved(r *policy.Requester, op string, ch change, err error) Response {
 	e := event(audit.KindDenied, r)
 	e.Item, e.ItemID, e.Decision, e.Method = ch.item, ch.id, "error", op+": "+hw.CleanText(err.Error())
-	e.Action, e.Field = opAction(op), ch.field
+	e.Action, e.Field = ch.auditAction(op), ch.field
 	if errors.Is(err, ErrConflict) {
 		e.Decision = "conflict"
 	}
@@ -1057,6 +1057,16 @@ func (s *Server) refusedUnpromptedField(r policy.Requester, decision, op, item, 
 		e.Method += fmt.Sprintf(" (+%d similar suppressed)", suppressed)
 	}
 	s.appendRefusal(e)
+}
+
+// auditAction is the audit Action of a refusal of ch: the action the
+// change would have been recorded with (a put's type-change etc.), else
+// opAction.
+func (ch change) auditAction(op string) string {
+	if ch.action != "" {
+		return ch.action
+	}
+	return opAction(op)
 }
 
 // opAction is the audit Action of a refused item mutation ("" for other

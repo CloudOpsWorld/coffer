@@ -269,6 +269,24 @@ func TestPutTypedItemAndLevelChange(t *testing.T) {
 	}
 }
 
+// A refused put records the action it attempted (the audit table's
+// refusals row), with the field whose level it would have changed.
+func TestDeniedPutRecordsAttemptedAction(t *testing.T) {
+	p := &switchPresence{}
+	e, c := unlockedEnv(t, p)
+	p.set(true)
+	_, err := c.Put(PutArgs{ID: mustShow(t, c, "github").ID, Fields: []FieldSpec{
+		fs("username", vault.KindText, vault.LevelPlain), fs("password", vault.KindPassword, vault.LevelPlain)}},
+		nil, nil, nil)
+	if !errors.Is(err, ErrDenied) {
+		t.Fatalf("denied put: %v", err)
+	}
+	ev, _ := lastOfKind(e.events(t), audit.KindDenied)
+	if ev.Action != audit.ActionFieldProtectionChange || ev.Field != "password" || ev.Decision != "denied" {
+		t.Fatalf("refusal entry: %+v", ev)
+	}
+}
+
 func TestTypesOpMatchesCatalogue(t *testing.T) {
 	_, c := unlockedEnv(t, soft.NewPresence(true))
 	ts, err := c.Types()
