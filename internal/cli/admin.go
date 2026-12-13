@@ -66,6 +66,10 @@ func cmdUnlock(e *Env, args []string) error {
 		fmt.Fprintf(e.Stderr, "WARNING: the audit log failed verification and was moved aside to %s; a new log was started "+
 			"from the vault's anchor. Investigate the quarantined file.\n", info.LogQuarantined)
 	}
+	for _, q := range info.EarlierQuarantined {
+		fmt.Fprintf(e.Stderr, "WARNING: an earlier, refused unlock also moved the audit log aside to %s. "+
+			"Investigate that file too.\n", q)
+	}
 	if info.Weak {
 		fmt.Fprintln(e.Stderr, "WARNING: no hardware key protects this vault: it is protected by the passphrase alone.")
 	}

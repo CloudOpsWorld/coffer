@@ -242,10 +242,13 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 		if ab := aborted(); err != nil || ab {
 			v.Close() // first: no decrypted vault while the queued events are written
 			if quarantined != "" {
-				// The quarantine completed: do not lose the notice.
+				// The log was moved aside: do not lose the notice.
 				log.Printf("coffer agent: the audit log failed verification and was moved aside to %s "+
 					"(the unlock was then refused)", quarantined)
-				s.missedQuarantine = quarantined
+				s.missedQuarantine = append(s.missedQuarantine, quarantined)
+				if n := len(s.missedQuarantine); n > maxMissedQuarantine {
+					s.missedQuarantine = slices.Clone(s.missedQuarantine[n-maxMissedQuarantine:])
+				}
 			}
 			if ab {
 				e := event(audit.KindUnlockFailed, &r)
@@ -297,12 +300,18 @@ func (s *Server) opUnlock(r policy.Requester, pass []byte) Response {
 		s.discardLocked("unlock", &r)
 		return fail(err)
 	}
-	if quarantined == "" {
-		quarantined = s.missedQuarantine // an earlier, refused unlock's
+	// Earlier, refused unlocks' moves are reported too, never replaced.
+	earlier := s.missedQuarantine
+	s.missedQuarantine = nil
+	if quarantined == "" && len(earlier) > 0 {
+		quarantined, earlier = earlier[len(earlier)-1], earlier[:len(earlier)-1]
 	}
-	s.missedQuarantine = ""
-	return okData(UnlockInfo{Weak: v.Weak(), LogQuarantined: quarantined})
+	return okData(UnlockInfo{Weak: v.Weak(), LogQuarantined: quarantined, EarlierQuarantined: earlier})
 }
+
+// maxMissedQuarantine bounds the moves of refused unlocks kept for the next
+// unlock's answer (all are in agent.log).
+const maxMissedQuarantine = 16
 
 // unlockMethod is the unlock entry's Method: the device slot's protection
 // (a weaker configuration is on record at every unlock), the rollback

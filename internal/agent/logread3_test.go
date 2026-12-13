@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -68,6 +69,25 @@ func TestLargeFileAfterQuarantineMoveRefused(t *testing.T) {
 	}
 	if st, err := c.Status(); err != nil || st.Unlocked {
 		t.Fatalf("unlocked=%v, %v", st.Unlocked, err)
+	}
+	// The error names the side file the log was moved to (N2).
+	sides, err2 := audit.SideLogs(e.logPath)
+	if err2 != nil || len(sides) != 1 {
+		t.Fatalf("side logs %v, %v", sides, err2)
+	}
+	first := sides[0]
+	if !strings.Contains(err.Error(), filepath.Base(first)) {
+		t.Fatalf("unlock error %q does not name the side file %s", err, filepath.Base(first))
+	}
+	// The next unlock quarantines the planted file in its turn and reports
+	// both moves: its own and the carried one (N2, N3).
+	quarantineLogFile = audit.QuarantineStop
+	info, err := c.Unlock(pass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.LogQuarantined == "" || info.LogQuarantined == first || len(info.EarlierQuarantined) != 1 || info.EarlierQuarantined[0] != first {
+		t.Fatalf("unlock reports %q and earlier %q, want a new one and earlier %q", info.LogQuarantined, info.EarlierQuarantined, first)
 	}
 }
 

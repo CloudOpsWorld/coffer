@@ -145,10 +145,11 @@ type Server struct {
 	logOpening     chan struct{}
 	pendingLocked  []audit.Event
 	pendingDropped int
-	// missedQuarantine is the quarantined log of an unlock that a lock
-	// then refused (the quarantine itself completes): the next unlock
-	// reports it, so the notice is not lost. s.mu.
-	missedQuarantine string
+	// missedQuarantine lists the logs that refused unlocks moved aside
+	// (the move is not undone): the next successful unlock reports them,
+	// so no notice is lost; each is also written to agent.log at once. At
+	// most maxMissedQuarantine are kept (the oldest go). s.mu.
+	missedQuarantine []string
 
 	connMu sync.Mutex
 	conns  map[net.Conn]bool // value: SSH agent connection

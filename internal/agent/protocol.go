@@ -187,6 +187,9 @@ type UnlockInfo struct {
 	AlreadyUnlocked bool   `json:"already_unlocked,omitempty"`
 	Weak            bool   `json:"weak,omitempty"`
 	LogQuarantined  string `json:"log_quarantined,omitempty"` // tampered log moved here and rebased
+	// EarlierQuarantined: logs that earlier, refused unlocks moved aside
+	// (their notices are carried to this unlock; see missedQuarantine).
+	EarlierQuarantined []string `json:"earlier_quarantined,omitempty"`
 }
 
 // EnrollInfo is the Data of a successful enroll-approve.

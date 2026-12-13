@@ -44,7 +44,7 @@ func openLog(v *vault.Vault, path string, stop func() error) (l *audit.Log, quar
 		l, quarantined, hs, hm, err = quarantineLog(path, v, keys, hs, hm, vaultID, stop)
 	}
 	if err != nil {
-		return nil, "", err
+		return nil, quarantined, err
 	}
 	seq, mac, err := l.Seal(keys, hs, hm)
 	if errors.Is(err, audit.ErrTampered) && quarantined == "" {
@@ -59,16 +59,16 @@ func openLog(v *vault.Vault, path string, stop func() error) (l *audit.Log, quar
 		if l != nil {
 			l.Close()
 		}
-		return nil, "", err
+		return nil, quarantined, err
 	}
 	if seq != hs || !bytes.Equal(mac, hm) {
 		if err := v.SetLogHead(seq, mac); err != nil {
 			l.Close()
-			return nil, "", err
+			return nil, quarantined, err
 		}
 		if err := v.Save(); err != nil {
 			l.Close()
-			return nil, "", err
+			return nil, quarantined, err
 		}
 	}
 	return l, quarantined, nil
@@ -83,6 +83,10 @@ func quarantineLog(path string, v *vault.Vault, keys [][]byte, hs uint64, hm []b
 	if err != nil {
 		return nil, "", 0, nil, fmt.Errorf("agent: quarantine audit log: %w", err)
 	}
+	// From here on the log is moved: every failure names the side file and
+	// returns its path, so the notice is not lost (logged and carried to
+	// the next unlock by opUnlock).
+	moved := func(err error) error { return fmt.Errorf("agent: the audit log was moved aside to %s: %w", np, err) }
 	// The log has been moved: finish without the stop, so a lock now cannot
 	// leave it un-rebased with no saved head, which the next unlock would
 	// quarantine again, losing the anchor of the first quarantined file.
@@ -91,7 +95,7 @@ func quarantineLog(path string, v *vault.Vault, keys [][]byte, hs uint64, hm []b
 	// meanwhile fails the unlock instead of being read with no stop.
 	l, err := openFreshLog(path, vaultID)
 	if err != nil {
-		return nil, "", 0, nil, err
+		return nil, np, 0, nil, moved(err)
 	}
 	seq, mac, err := l.Rebase(keys, hs, hm)
 	if err == nil {
@@ -102,7 +106,7 @@ func quarantineLog(path string, v *vault.Vault, keys [][]byte, hs uint64, hm []b
 	}
 	if err != nil {
 		l.Close()
-		return nil, "", 0, nil, err
+		return nil, np, 0, nil, moved(err)
 	}
 	return l, np, seq, mac, nil
 }
