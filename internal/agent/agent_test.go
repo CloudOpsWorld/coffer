@@ -222,7 +222,10 @@ func TestIdleRelock(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if ev, ok := lastOfKind(e.events(t), audit.KindLock); !ok || ev.Method != "idle" {
+	// "idle", or "idle; recorded unkeyed: ..." when the idle check found
+	// the agent busy (here: a Status poll holding s.mu) and wiped at once
+	// (§41, residual r4).
+	if ev, ok := lastOfKind(e.events(t), audit.KindLock); !ok || ev.Method != "idle" && !strings.HasPrefix(ev.Method, "idle; recorded unkeyed") {
 		t.Fatalf("idle lock event: %+v (%v)", ev, ok)
 	}
 	if _, err := c.Get("github"); !errors.Is(err, ErrLocked) {
