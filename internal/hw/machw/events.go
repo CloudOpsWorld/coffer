@@ -172,18 +172,22 @@ static void coffer_ev_stop(uintptr_t h) {
 		// as Apple's QA1340 sample does). Draining the queue first lets a
 		// callback in flight finish with a valid root port. The queue is
 		// released only after the port that delivers to it is destroyed
-		// (audit E-12): q holds the strong reference until then.
+		// (audit E-12). Its +1 reference (CFBridgingRetain in
+		// coffer_ev_start) is dropped by hand with CFRelease, not handed to
+		// ARC: an ARC local's lifetime is imprecise, so the optimizer could
+		// release it right after its last use, before the port is gone.
 		IODeregisterForSystemPower(&e->notifier);
-		dispatch_queue_t q = nil;
-		if (e->queue != NULL) {
-			q = (dispatch_queue_t)CFBridgingRelease(e->queue);
-			e->queue = NULL;
-			dispatch_sync(q, ^{});
+		void *qref = e->queue;
+		e->queue = NULL;
+		if (qref != NULL) {
+			dispatch_sync((__bridge dispatch_queue_t)qref, ^{});
 		}
 		IOServiceClose(e->root);
 		IONotificationPortDestroy(e->port);
 		e->port = NULL;
-		q = nil; // releases the queue
+		if (qref != NULL) {
+			CFRelease(qref);
+		}
 	}
 }
 
