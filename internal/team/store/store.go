@@ -1474,13 +1474,15 @@ func (s *Store) PruneInvites(now time.Time, life InviteKeyLife) error {
 	return nil
 }
 
-// OpenInvitesBy counts the unused invites valid at now made by inviter.
-func (s *Store) OpenInvitesBy(inviter [32]byte, now time.Time) int {
+// LiveInviteKnocksBy counts inviter's invites whose knock key is live at
+// now: open, used and waiting for the admission, or admitted and waiting
+// for the member's first team-key session.
+func (s *Store) LiveInviteKnocksBy(inviter [32]byte, now time.Time, life InviteKeyLife) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := 0
 	for _, iv := range s.inv {
-		if !iv.used && now.Unix() < iv.notAfter && iv.inviter == inviter {
+		if iv.inviter == inviter && inviteKnockLive(iv, now, life) {
 			n++
 		}
 	}

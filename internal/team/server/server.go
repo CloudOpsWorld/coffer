@@ -100,8 +100,9 @@ const (
 	// MaxHeldRequests caps the access requests one member has waiting in
 	// one admin's mailbox, so a member cannot fill an admin's mailbox.
 	MaxHeldRequests = 16
-	// MaxOpenInvites caps unused invites, MaxInvitesPerInviter one
-	// admin's share of them (so one scope admin cannot use up the team's);
+	// MaxOpenInvites caps unused invites; MaxInvitesPerInviter caps one
+	// admin's invites whose knock key is live, used or not (so one scope
+	// admin cannot use up the team's MaxInviteKnocks);
 	// MaxInviteLife is their lifetime (spec §9.2: 7 days).
 	//
 	// An invite code carries the invite's own knock key, never the

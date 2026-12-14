@@ -740,8 +740,10 @@ func (s *Server) invite(ss *session, body []byte, now time.Time) *proto.Error {
 	if s.st.OpenInvites(now) >= MaxOpenInvites || s.st.LiveInviteKnocks(now, InviteKeyLife) >= MaxInviteKnocks {
 		return proto.Errf(proto.CodeFull, "invite: too many open invites")
 	}
-	if s.st.OpenInvitesBy(ss.id, now) >= MaxInvitesPerInviter {
-		return proto.Errf(proto.CodeFull, "invite: this admin has %d open invites already", MaxInvitesPerInviter)
+	// Every invite whose knock key is live counts, used ones too: an
+	// admin cannot cycle invites through its own joins to hold more keys.
+	if s.st.LiveInviteKnocksBy(ss.id, now, InviteKeyLife) >= MaxInvitesPerInviter {
+		return proto.Errf(proto.CodeFull, "invite: this admin has %d invites with a live knock key already", MaxInvitesPerInviter)
 	}
 	if err := s.st.PutInvite(a.TokenHash, a.NotAfter, ss.id, r.Approval, r.Knock, knock.KeyID(r.Knock)); err != nil {
 		if errors.Is(err, store.ErrExists) {

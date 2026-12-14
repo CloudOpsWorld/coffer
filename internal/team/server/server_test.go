@@ -1822,15 +1822,23 @@ func TestInviteCancel(t *testing.T) {
 }
 
 // TestInvitesPerInviter (m-7): one admin holds at most MaxInvitesPerInviter
-// open invites, so a scope admin cannot use up the team's MaxOpenInvites.
+// invites with a live knock key, used ones included, so a scope admin
+// cannot use up the team's MaxInviteKnocks (by cycling invites through its
+// own joins either).
 func TestInvitesPerInviter(t *testing.T) {
 	f := newFx(t)
 	f.team()
 	f.apply(mkEntry(teamlog.KindScopeAdminAdd, teamlog.ScopeAdminChange{Header: f.header(), Scope: "ops", Key: kid(f.m1)}.Marshal(), f.f1, f.f2))
 	exp := f.clk.Now().Add(time.Hour).Unix()
-	for i := 0; i < MaxInvitesPerInviter; i++ {
+	// Two of its invites used (keys live, waiting for an admission).
+	f.invited(f.m1, f.m3, "ops")
+	f.invited(f.m1, f.m4(), "ops")
+	for i := 2; i < MaxInvitesPerInviter; i++ {
 		f.ok(f.sess(f.m1), proto.TypeInvite, f.inviteReq(f.m1, [32]byte{byte(i + 1)}, exp, "ops"))
 	}
 	f.refused(f.sess(f.m1), proto.TypeInvite, f.inviteReq(f.m1, [32]byte{0x40}, exp, "ops"), proto.CodeFull)
 	f.ok(f.sess(f.f1), proto.TypeInvite, f.inviteReq(f.f1, [32]byte{0x41}, exp, ""))
+	// Once the used ones' keys lapse (no admission), it may invite again.
+	f.s.tick(f.clk.Add(InviteKeyLife.BeforeAdmit))
+	f.ok(f.sess(f.m1), proto.TypeInvite, f.inviteReq(f.m1, [32]byte{0x42}, f.clk.Now().Add(time.Hour).Unix(), "ops"))
 }

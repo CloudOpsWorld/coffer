@@ -416,8 +416,8 @@ func TestInvites(t *testing.T) {
 	if !s.HasInvites(now) || s.HasInvites(now.Add(2*time.Hour)) {
 		t.Fatal("HasInvites")
 	}
-	if s.OpenInvitesBy(inviter, now) != 1 || s.OpenInvitesBy(joiner, now) != 0 {
-		t.Fatal("OpenInvitesBy")
+	if s.LiveInviteKnocksBy(inviter, now, life) != 1 || s.LiveInviteKnocksBy(joiner, now, life) != 0 {
+		t.Fatal("LiveInviteKnocksBy")
 	}
 	if err := s.UseInvite([32]byte{4}, now, joiner); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unknown token: %v", err)
