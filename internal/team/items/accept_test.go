@@ -3,6 +3,7 @@ package items
 import (
 	"bytes"
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -158,6 +159,37 @@ func TestAcceptVersionChain(t *testing.T) {
 	if _, err := AcceptVersion(w.st, low, &sprev, nil, now, nil); !errors.Is(err, ErrNeedsTwoAdmins) {
 		t.Errorf("admin lowers tier: %v", err)
 	}
+	// An editor with a valid edit grant may not lower it either.
+	sv1, err := NewVersion(testTeam, testItem, testScope, 1, TierSensitive, []byte("c"), w.admins(), w.sa)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ss1b, _ := sv1.Sign(w.sa)
+	sprevB, err := AcceptVersion(w.st, ss1b, nil, nil, now, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	senEdit := editApp
+	senEdit.Reason = "fix the config"
+	senApps := []wire.Signed{approve(t, sv1, w.sa, w.m1.Public(), senEdit)}
+	_, keep := signed(t, testScope, 2, TierSensitive, w.admins(), w.m1)
+	if _, err := AcceptVersion(w.st, keep, &sprevB, senApps, now, nil); err != nil {
+		t.Fatalf("editor keeps sensitive: %v", err)
+	}
+	_, elow := signed(t, testScope, 2, TierStandard, w.admins(), w.m1)
+	if _, err := AcceptVersion(w.st, elow, &sprevB, senApps, now, nil); !errors.Is(err, ErrNeedsTwoAdmins) {
+		t.Errorf("editor lowers tier: %v", err)
+	}
+
+	// prev.V at the top of the range has no next version.
+	maxPrev := prev
+	maxPrev.V = math.MaxUint64
+	for _, v := range []uint64{1, 2} {
+		_, sv := signed(t, testScope, v, TierStandard, w.admins(), w.sa)
+		if _, err := AcceptVersion(w.st, sv, &maxPrev, nil, now, nil); !errors.Is(err, ErrBadVersion) {
+			t.Errorf("prev.V = MaxUint64, V = %d: %v", v, err)
+		}
+	}
 }
 
 func TestVerifyStored(t *testing.T) {
@@ -187,8 +219,11 @@ func TestVerifyStored(t *testing.T) {
 	if _, err := VerifyStored(other, s, w.sa.Public().Sign); err == nil {
 		t.Fatal("other team")
 	}
-	if _, err := VerifyStored(testTeam, s, w.ta1.Public().Sign); err == nil {
-		t.Fatal("wrong key")
+	if _, err := VerifyStored(testTeam, s, w.ta1.Public().Sign); !errors.Is(err, ErrBadVersion) {
+		t.Fatalf("key not the author's: %v", err)
+	}
+	if _, err := VerifyStored(testTeam, s, nil); !errors.Is(err, ErrBadVersion) {
+		t.Fatalf("nil key: %v", err)
 	}
 	if _, err := VerifyStored(testTeam, wire.Sign(w.sa.Sign, DomainRequest, s.Body), w.sa.Public().Sign); err == nil {
 		t.Fatal("wrong domain")

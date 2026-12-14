@@ -486,6 +486,9 @@ func VerifyStored(teamID [16]byte, s wire.Signed, authorPub ed25519.PublicKey) (
 	if err != nil {
 		return Version{}, err
 	}
+	if !wire.ValidEd25519(authorPub) || wire.KeyID(authorPub) != ver.Author {
+		return Version{}, fmt.Errorf("%w: key is not the author's", ErrBadVersion)
+	}
 	if err := s.Verify(authorPub); err != nil {
 		return Version{}, fmt.Errorf("%w: %w", ErrBadVersion, err)
 	}
