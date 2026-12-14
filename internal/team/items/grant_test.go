@@ -20,7 +20,7 @@ func window(d time.Duration) (int64, int64) {
 
 // rc is filler of a reason ciphertext's shape (ValidGrant checks only that
 // one is present; reason_test.go covers sealing and opening).
-func rc(s string) []byte { return bytes.Repeat([]byte{0xc1}, nonceSize+len(s)+tagSize) }
+func rc(s string) []byte { return bytes.Repeat([]byte{0xc1}, commitSize+nonceSize+len(s)+tagSize) }
 
 func approve(t testing.TB, ver Version, approver *identity.Identity, grantee identity.Public, app Approval) wire.Signed {
 	t.Helper()
@@ -107,7 +107,7 @@ func TestValidGrantRules(t *testing.T) {
 	noReason := base
 	noReason.ReasonC = nil
 	badReason := base
-	badReason.ReasonC = make([]byte, nonceSize+tagSize) // no room for a reason
+	badReason.ReasonC = make([]byte, commitSize+nonceSize+tagSize) // no room for a reason
 	long := base
 	long.NotAfter = long.NotBefore + int64(7*24*3600) + 1
 	exact7d := base
@@ -255,7 +255,7 @@ func TestRequestSignVerify(t *testing.T) {
 		}
 	}
 	r := req
-	r.ReasonC = make([]byte, nonceSize+tagSize+maxReason+1)
+	r.ReasonC = make([]byte, commitSize+nonceSize+tagSize+maxReason+1)
 	if _, err := NewRequest(w.m1, r); err == nil {
 		t.Fatal("oversized reason ciphertext accepted")
 	}

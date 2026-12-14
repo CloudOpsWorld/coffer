@@ -2,7 +2,9 @@ package items
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"slices"
@@ -16,7 +18,8 @@ import (
 // Reasons of requests and approvals are encrypted to their recipients
 // (spec §10.1; ruling R40a). The signed body carries only
 //
-//	ReasonC = nonce ‖ AES-256-GCM(k, reason, AAD = ReasonContext)
+//	ReasonC = commit ‖ nonce ‖ AES-256-GCM(k, reason, AAD = ReasonContext)
+//	commit  = HMAC-SHA-256(k, "coffer team reason commit\x00" ‖ ReasonContext)
 //
 // under a fresh random 32-byte k. k is sealed to each recipient with
 // identity.SealTo (X-Wing) in an Envelope that travels next to the signed
@@ -24,13 +27,18 @@ import (
 // that recipient's envelope.
 //
 // Why the envelopes may sit outside the signature: an envelope only
-// carries k. GCM authenticates ReasonC under k and under the AAD, and
-// ReasonC is signed. A swapped, forged or replayed envelope yields some
-// other k' (or nothing), and ReasonC does not open under k' (GCM's tag
-// fails): the recipient sees "reason unreadable". So a tampered envelope
-// can deny the reader the reason (which the server, that carries the
-// envelopes, can always do by dropping them), but it can never make a
-// different reason accepted as the signed one.
+// carries k. ReasonC is signed, and it commits to exactly one k (final
+// review I-1): a reader checks the commitment, in constant time, before
+// GCM runs, and GCM then authenticates the ciphertext under k and the AAD.
+// A swapped, forged or replayed envelope yields some other k' (or
+// nothing), the commitment does not match k', and the recipient sees
+// "reason unreadable". So a tampered envelope can deny the reader the
+// reason (which the server, that carries the envelopes, can always do by
+// dropping them), but it can never make a different reason accepted as
+// the signed one. The commitment also holds against the signer: AES-GCM
+// alone is not key-committing, so without it a signer could build one
+// ciphertext that opens to two different reasons under two keys and seal
+// one key to some recipients and the other to the rest.
 
 // ErrReasonUnreadable: no envelope for this reader, or the reason does not
 // open (a missing, swapped or forged envelope).
@@ -39,10 +47,13 @@ var ErrReasonUnreadable = errors.New("items: reason unreadable")
 const (
 	reasonAAD     = "coffer team reason\x00"
 	reasonKeyInfo = "coffer team reason key\x00"
+	reasonCommitL = "coffer team reason commit\x00"
 
-	// maxReasonC is the largest ReasonC: the reason plus nonce and tag
-	// (28 bytes), so the body caps are unchanged.
-	maxReasonC = nonceSize + maxReason + tagSize
+	// commitSize is the size of ReasonC's key commitment (HMAC-SHA-256).
+	commitSize = sha256.Size
+	// maxReasonC is the largest ReasonC: the reason plus the commitment,
+	// nonce and tag (60 bytes).
+	maxReasonC = commitSize + nonceSize + maxReason + tagSize
 
 	// EnvelopeBoxSize is the exact size of one envelope's sealed k.
 	EnvelopeBoxSize = shareSize
@@ -61,15 +72,30 @@ type Envelope struct {
 }
 
 // ReasonContext binds a ReasonC to its domain (DomainRequest or
-// DomainApproval), team and request or grant id; it is the GCM AAD and
-// part of each envelope's SealTo info.
-func ReasonContext(domain string, teamID, id [16]byte) []byte {
+// DomainApproval), team, request or grant id, signer (the requester or
+// the approver), item and, for an approval, grantee and version (zero for
+// a request); it is the GCM AAD, the commitment's input and part of each
+// envelope's SealTo info. A ReasonC moved to another request or approval
+// does not open.
+func ReasonContext(domain string, teamID, id [16]byte, signer [32]byte, item [16]byte, grantee [32]byte, v uint64) []byte {
 	var e wire.Enc
 	e.Fixed([]byte(reasonAAD))
 	e.String(domain)
 	e.Fixed(teamID[:])
 	e.Fixed(id[:])
+	e.Fixed(signer[:])
+	e.Fixed(item[:])
+	e.Fixed(grantee[:])
+	e.U64(v)
 	return e.Out()
+}
+
+// reasonCommit is ReasonC's commitment to k under rctx.
+func reasonCommit(k, rctx []byte) []byte {
+	m := hmac.New(sha256.New, k)
+	m.Write([]byte(reasonCommitL))
+	m.Write(rctx)
+	return m.Sum(nil)
 }
 
 func envelopeInfo(rctx []byte, to [32]byte) string {
@@ -91,10 +117,11 @@ func SealReason(reason string, rctx []byte, to []identity.Public) ([]byte, []Env
 	if _, err := rand.Read(k); err != nil {
 		return nil, nil, err
 	}
-	c, err := seal(k, []byte(reason), rctx)
+	ct, err := seal(k, []byte(reason), rctx)
 	if err != nil {
 		return nil, nil, err
 	}
+	c := append(reasonCommit(k, rctx), ct...)
 	var envs []Envelope
 	seen := map[[32]byte]bool{}
 	for _, p := range to {
@@ -136,10 +163,16 @@ func OpenReason(unseal func(info string, sealed []byte) ([]byte, error), me [32]
 			return "", ErrReasonUnreadable
 		}
 		defer secmem.Wipe(k)
-		if len(k) != keySize {
+		if len(k) != keySize || !validReasonC(c) {
 			return "", ErrReasonUnreadable
 		}
-		p, err := open(k, c, rctx)
+		// The commitment first, in constant time: a ciphertext that
+		// would open under this k but was committed to another is
+		// refused before GCM runs.
+		if !hmac.Equal(c[:commitSize], reasonCommit(k, rctx)) {
+			return "", ErrReasonUnreadable
+		}
+		p, err := open(k, c[commitSize:], rctx)
 		if err != nil {
 			return "", ErrReasonUnreadable
 		}
@@ -153,10 +186,10 @@ func OpenReason(unseal func(info string, sealed []byte) ([]byte, error), me [32]
 	return "", ErrReasonUnreadable
 }
 
-// validReasonC: empty, or a GCM output of a non-empty reason of at most
-// maxReason bytes.
+// validReasonC: empty, or a commitment and a GCM output of a non-empty
+// reason of at most maxReason bytes.
 func validReasonC(c []byte) bool {
-	return len(c) == 0 || len(c) > nonceSize+tagSize && len(c) <= maxReasonC
+	return len(c) == 0 || len(c) > commitSize+nonceSize+tagSize && len(c) <= maxReasonC
 }
 
 // EncodeEnvelopes appends the envelope list: U32 count, then each
@@ -227,26 +260,35 @@ func ReasonRecipients(st *teamlog.State, scope string, extra ...identity.Public)
 	return out
 }
 
-// SealRequestReason seals reason for req (whose RequestID is set) in team
-// teamID to the admins who may approve in scope on st, and sets ReasonC.
-func SealRequestReason(st *teamlog.State, teamID [16]byte, scope string, req *Request, reason string) ([]Envelope, error) {
-	c, envs, err := SealReason(reason, req.ReasonContext(teamID), ReasonRecipients(st, scope))
+// SealRequestReason seals reason for req (whose RequestID and ItemID are
+// set) by requester in team teamID to the admins who may approve in scope
+// on st, and sets req's Requester and ReasonC. NewRequest refuses to sign
+// it as anyone else.
+func SealRequestReason(st *teamlog.State, teamID [16]byte, scope string, requester [32]byte, req *Request, reason string) ([]Envelope, error) {
+	r := *req
+	r.Requester = requester
+	c, envs, err := SealReason(reason, r.ReasonContext(teamID), ReasonRecipients(st, scope))
 	if err != nil {
 		return nil, err
 	}
-	req.ReasonC = c
+	req.Requester, req.ReasonC = requester, c
 	return envs, nil
 }
 
-// SealApprovalReason seals reason for app (whose GrantID is set) of ver to
-// the grantee and the admins of ver's scope on st, and sets ReasonC.
-func SealApprovalReason(st *teamlog.State, ver Version, grantee identity.Public, app *Approval, reason string) ([]Envelope, error) {
+// SealApprovalReason seals reason for app (whose GrantID is set) of ver,
+// by approver for grantee, to the grantee and the admins of ver's scope on
+// st. It sets app's ReasonC and the fields its context binds (TeamID,
+// ItemID, V, Tier, Scope, Grantee, Approver), as Approve does; Approve
+// refuses to sign it as another approver or for another grantee.
+func SealApprovalReason(st *teamlog.State, ver Version, approver [32]byte, grantee identity.Public, app *Approval, reason string) ([]Envelope, error) {
 	a := *app
-	a.TeamID = ver.TeamID
+	a.TeamID, a.ItemID, a.V, a.Tier, a.Scope = ver.TeamID, ver.ItemID, ver.V, ver.Tier, ver.Scope
+	a.Grantee, a.Approver = wire.KeyID(grantee.Sign), approver
 	c, envs, err := SealReason(reason, a.ReasonContext(), ReasonRecipients(st, ver.Scope, grantee))
 	if err != nil {
 		return nil, err
 	}
-	app.ReasonC = c
+	a.ReasonC = c
+	*app = a
 	return envs, nil
 }

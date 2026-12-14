@@ -38,6 +38,13 @@ const sensitiveMax = 7 * 24 * time.Hour
 const (
 	approvalSize = 16 + 16 + 16 + 8 + 1 + 4 + maxScope + 32 + 8 + 8 + 4 + 1 + 4 + maxReasonC + 32 + 4 + shareSize
 	requestSize  = 16 + 16 + 32 + 8 + 4 + maxReasonC
+
+	// MaxSignedRequest and MaxSignedApproval are the largest encoded
+	// wire.Signed of a request and an approval body (their reason at
+	// maxReason bytes, the approval's scope at maxScope). proto's body caps
+	// must hold them.
+	MaxSignedRequest  = 1 + 32 + 4 + len(DomainRequest) + 4 + requestSize + 4 + 64
+	MaxSignedApproval = 1 + 32 + 4 + len(DomainApproval) + 4 + approvalSize + 4 + 64
 )
 
 // Approval is one admin's signed approval (spec §6.4 step 2), signed under
@@ -73,14 +80,16 @@ type Request struct {
 	ReasonC   []byte // SealReason output under ReasonContext(team); empty: no reason
 }
 
-// ReasonContext is the context the request's reason is sealed under.
+// ReasonContext is the context the request's reason is sealed under: the
+// team, request id, requester and item.
 func (r Request) ReasonContext(teamID [16]byte) []byte {
-	return ReasonContext(DomainRequest, teamID, r.RequestID)
+	return ReasonContext(DomainRequest, teamID, r.RequestID, r.Requester, r.ItemID, [32]byte{}, 0)
 }
 
-// ReasonContext is the context the approval's reason is sealed under.
+// ReasonContext is the context the approval's reason is sealed under: the
+// team, grant id, approver, item, grantee and version.
 func (a Approval) ReasonContext() []byte {
-	return ReasonContext(DomainApproval, a.TeamID, a.GrantID)
+	return ReasonContext(DomainApproval, a.TeamID, a.GrantID, a.Approver, a.ItemID, a.Grantee, a.V)
 }
 
 // Marshal is the canonical approval body.
@@ -161,7 +170,9 @@ func UnmarshalRequest(b []byte) (Request, error) {
 }
 
 // NewRequest signs req as id (it sets Requester). Want must be positive;
-// req.ReasonC is empty or a SealReason output (SealRequestReason).
+// req.ReasonC is empty or a SealRequestReason output sealed for id (a
+// reason sealed for another requester does not open: its context binds
+// the requester).
 func NewRequest(id *identity.Identity, req Request) (wire.Signed, error) {
 	if id == nil || !id.Public().Valid() {
 		return wire.Signed{}, fmt.Errorf("%w: bad identity", ErrMalformed)
@@ -204,8 +215,8 @@ func grantShareInfo(ver *Version, grantID [16]byte, grantee [32]byte) string {
 // Approve opens approver's own share of ver, seals a_v to grantee, and
 // signs the approval under DomainApproval. It sets app's TeamID, ItemID, V,
 // Tier, Scope, Grantee, Approver and ShareToGrantee; the caller sets GrantID, the
-// window, Uses, Rights and ReasonC (sealed under ReasonContext with this
-// version's team id). a_v is wiped before return. It does not
+// window, Uses, Rights and ReasonC (SealApprovalReason for this version,
+// approver and grantee: a reason sealed for others does not open). a_v is wiped before return. It does not
 // check the approval's validity: ValidGrant does, on every side.
 func Approve(ver Version, approver *identity.Identity, grantee identity.Public, app Approval) (wire.Signed, error) {
 	if err := checkTier(ver.Tier); err != nil {

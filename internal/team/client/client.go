@@ -1700,7 +1700,7 @@ func (c *Client) Request(ctx context.Context, item [16]byte, want time.Duration,
 			if err != nil {
 				return err
 			}
-			if envs, err = items.SealRequestReason(c.State(), c.cfg.TeamID, ver.Scope, &req, reason); err != nil {
+			if envs, err = items.SealRequestReason(c.State(), c.cfg.TeamID, ver.Scope, c.cfg.Keys.KeyID(), &req, reason); err != nil {
 				return err
 			}
 		}
@@ -1840,7 +1840,7 @@ func (c *Client) BuildApproval(pr PendingRequest, dur time.Duration, uses uint32
 	app := items.Approval{NotBefore: now.Unix(), NotAfter: now.Add(dur).Unix(), Uses: uses, Rights: rights}
 	rand.Read(app.GrantID[:])
 	// The reason is encrypted to the grantee and the scope's admins (R40a).
-	envs, err := items.SealApprovalReason(c.State(), pr.Version, pr.Requester, &app, reason)
+	envs, err := items.SealApprovalReason(c.State(), pr.Version, c.cfg.Keys.KeyID(), pr.Requester, &app, reason)
 	if err != nil {
 		return app, BuiltApproval{}, err
 	}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"coffer/internal/team/identity"
 )
@@ -47,5 +48,45 @@ func TestVersionFitsAFrame(t *testing.T) {
 	}
 	if _, err := NewVersion(testTeam, testItem, "ops", 1, TierStandard, []byte("x"), admins, w.sa); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("more than MaxShares admins: %v", err)
+	}
+}
+
+// TestLargestRequestAndApproval (final review I-1): a request and an
+// approval with the longest reason (its commitment included) and scope
+// encode within MaxSignedRequest and MaxSignedApproval.
+func TestLargestRequestAndApproval(t *testing.T) {
+	w := newWorld(t)
+	reason := strings.Repeat("r", maxReason)
+	req := Request{RequestID: [16]byte{1}, ItemID: testItem, Want: time.Hour}
+	if _, err := SealRequestReason(w.st, testTeam, testScope, kid(w.m1), &req, reason); err != nil {
+		t.Fatal(err)
+	}
+	if len(req.ReasonC) != maxReasonC {
+		t.Fatalf("longest ReasonC %d, maxReasonC %d", len(req.ReasonC), maxReasonC)
+	}
+	sr, err := NewRequest(w.m1, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(sr.Marshal()); n > MaxSignedRequest {
+		t.Fatalf("largest request %d > MaxSignedRequest %d", n, MaxSignedRequest)
+	}
+	scope := strings.Repeat("s", maxScope)
+	st := w.st.Clone()
+	st.Scopes[scope] = map[[32]byte]bool{kid(w.sa): true}
+	ver, err := NewVersion(testTeam, testItem, scope, 1, TierSensitive, []byte("c"), []identity.Public{w.ta1.Public(), w.ta2.Public(), w.sa.Public()}, w.sa)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := Approval{GrantID: [16]byte{2}, NotBefore: 1, NotAfter: 2, Uses: 1, Rights: RightsEdit}
+	if _, err := SealApprovalReason(st, ver, kid(w.sa), w.m1.Public(), &app, reason); err != nil {
+		t.Fatal(err)
+	}
+	sa := approve(t, ver, w.sa, w.m1.Public(), app)
+	if n := len(sa.Marshal()); n > MaxSignedApproval {
+		t.Fatalf("largest approval %d > MaxSignedApproval %d", n, MaxSignedApproval)
+	}
+	if _, err := UnmarshalApproval(sa.Body); err != nil {
+		t.Fatal(err)
 	}
 }

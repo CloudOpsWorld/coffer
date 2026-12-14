@@ -52,3 +52,13 @@ func FuzzUnmarshalReasoned(f *testing.F) {
 	fuzzRoundTrip(f, [][]byte{Reasoned{Signed: []byte{1}, Envelopes: []items.Envelope{envelope(1)}}.Marshal()},
 		func(b []byte) (Reasoned, error) { return UnmarshalReasoned(b, MaxBodyPostApproval, items.MaxEnvelopes) })
 }
+
+// TestBodyCapsHoldLargestSigned (final review I-1): the request and
+// approval body caps hold the largest signed request and approval, the
+// reason's key commitment included (the caps are unchanged).
+func TestBodyCapsHoldLargestSigned(t *testing.T) {
+	if items.MaxSignedRequest > MaxBodyPostRequest || items.MaxSignedApproval > MaxBodyPostApproval {
+		t.Fatalf("request %d (cap %d), approval %d (cap %d)", items.MaxSignedRequest, MaxBodyPostRequest, items.MaxSignedApproval, MaxBodyPostApproval)
+	}
+	t.Logf("largest signed request %d of %d, approval %d of %d", items.MaxSignedRequest, MaxBodyPostRequest, items.MaxSignedApproval, MaxBodyPostApproval)
+}

@@ -422,7 +422,7 @@ func (f *fx) mkApprovalEnv(ver items.Version, approver, grantee *identity.Identi
 	rand.Read(id[:])
 	now := f.clk.Now()
 	app := items.Approval{GrantID: id, NotBefore: now.Add(-time.Minute).Unix(), NotAfter: now.Add(d).Unix(), Uses: uses, Rights: rights}
-	envs, err := items.SealApprovalReason(f.s.cur, ver, grantee.Public(), &app, "on call")
+	envs, err := items.SealApprovalReason(f.s.cur, ver, kid(approver), grantee.Public(), &app, "on call")
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -763,7 +763,7 @@ func (f *fx) mkApprovalBy(ver items.Version, signer, grantee *identity.Identity)
 	now := f.clk.Now()
 	app := items.Approval{GrantID: id, TeamID: ver.TeamID, ItemID: ver.ItemID, V: ver.V, Tier: ver.Tier, Scope: ver.Scope,
 		Grantee: kid(grantee), NotBefore: now.Add(-time.Minute).Unix(), NotAfter: now.Add(time.Hour).Unix(),
-		Uses: 1, Rights: items.RightsUse, ReasonC: make([]byte, 29), Approver: kid(signer), ShareToGrantee: share}
+		Uses: 1, Rights: items.RightsUse, ReasonC: make([]byte, 61), Approver: kid(signer), ShareToGrantee: share}
 	return wire.Sign(signer.Sign, items.DomainApproval, app.Marshal()), id
 }
 
@@ -1296,7 +1296,7 @@ func TestPostRequestDelivered(t *testing.T) {
 	item := [16]byte{0x25}
 	f.putItem(item, "ops", items.TierStandard)
 	r := items.Request{RequestID: [16]byte{1}, ItemID: item, Want: time.Hour}
-	envs, err := items.SealRequestReason(f.s.cur, testTeam, "ops", &r, "deploy")
+	envs, err := items.SealRequestReason(f.s.cur, testTeam, "ops", kid(f.m1), &r, "deploy")
 	if err != nil {
 		t.Fatal(err)
 	}
