@@ -29,7 +29,12 @@ package main_test
 //     client, Task 10). That edge is the only sanctioned way for the
 //     personal binary to link network code; the walk does not continue
 //     past it, because internal/team/client is itself scanned by
-//     TestNoNetworkCalls.
+//     TestNoNetworkCalls. Instead, the import closure of
+//     internal/team/client is walked on its own: it may reach crypto/tls
+//     and internal/team/transport, but no other netDirs package (the
+//     server, cmd/coffer-server). So the personal binary can link at most
+//     the client and the transport; the client's source cannot call
+//     transport.Listen (source scan).
 //   - TestNoNetworkCalls: a source scan of every non-test .go file of the
 //     module (all GOOS / build tags: the parser ignores constraints) finds no
 //     forbidden import (crypto/tls only in netDirs), no net.Dial* /
@@ -185,6 +190,30 @@ func graphViolations(graph map[string][]string, allowClient map[string]bool) []s
 			if !reported[msg] {
 				reported[msg] = true
 				v = append(v, msg)
+			}
+		}
+	}
+	// What the sanctioned edge links: the closure of the team client may
+	// hold crypto/tls and the transport, but no other team network package
+	// (the server's listener, cmd/coffer-server, a client subpackage).
+	// Checked whether or not clientImporters is empty.
+	seen = map[string]bool{teamClientPkg: true}
+	queue = []string{teamClientPkg}
+	for len(queue) > 0 {
+		u := queue[0]
+		queue = queue[1:]
+		for _, w := range graph[u] {
+			if netPkg(w) && w != teamClientPkg && w != transportPkg {
+				msg := fmt.Sprintf("%s imports %s (the team client may link only the transport)", u, w)
+				if !reported[msg] {
+					reported[msg] = true
+					v = append(v, msg)
+				}
+				continue
+			}
+			if !seen[w] {
+				seen[w] = true
+				queue = append(queue, w)
 			}
 		}
 	}
@@ -647,6 +676,13 @@ func TestNetGraphCatches(t *testing.T) {
 			g[agent] = append(g[agent], client+"/x")
 			g[client+"/x"] = nil
 		}, map[string]bool{agent: true}, 1},
+		{"client links server through agent's edge", func(g map[string][]string) {
+			g[agent] = append(g[agent], client)
+			g[client] = append(g[client], server)
+		}, map[string]bool{agent: true}, 1},
+		{"transport imports server", func(g map[string][]string) { g[transport] = append(g[transport], server) }, nil, 1},
+		{"client imports coffer-server", func(g map[string][]string) { g[client] = append(g[client], srvMain) }, nil, 1},
+		{"server may import transport and client", func(g map[string][]string) { g[server] = append(g[server], client) }, nil, 0},
 		{"http anywhere in the graph is rule (a), not (b)", func(g map[string][]string) { g[transport] = append(g[transport], "net/http") }, nil, 0},
 	}
 	for _, c := range cases {
