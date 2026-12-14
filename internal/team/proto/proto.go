@@ -1,0 +1,740 @@
+// Package proto is the team client–server protocol: frame types and the
+// wire-encoded request and response bodies carried in transport frames
+// (spec §10.3).
+//
+// Every body is hostile input on both sides. Each request type has a size
+// cap (MaxBody) that the server checks before decoding, every decoder is
+// strict (bounded lengths and counts, no trailing bytes), and decoding
+// never verifies anything: signatures and rules are the caller's job.
+//
+// Frame type 0 is the transport's bind and is never a request. A response
+// to request type T has type Resp(T); a refusal has type TypeError and an
+// Error body.
+package proto
+
+import (
+	"fmt"
+	"unicode/utf8"
+
+	"coffer/internal/team/teamlog"
+	"coffer/internal/team/wire"
+)
+
+// Request frame types.
+const (
+	TypeBootstrap    uint16 = 1
+	TypeAppendLog    uint16 = 2
+	TypeGetLog       uint16 = 3
+	TypeGetHead      uint16 = 4
+	TypeGetProofs    uint16 = 5
+	TypeSync         uint16 = 6
+	TypePutVersion   uint16 = 7
+	TypeGetVersion   uint16 = 8
+	TypePostRequest  uint16 = 9
+	TypePostApproval uint16 = 10
+	TypeRevoke       uint16 = 11
+	TypeFetchW       uint16 = 12
+	TypePostAudit    uint16 = 13
+	TypeInvite       uint16 = 14
+	TypeJoinRequest  uint16 = 15
+	TypeCoSign       uint16 = 16
+	TypeKnockKey     uint16 = 17
+
+	// TypeError is the type of every refusal (body: Error).
+	TypeError uint16 = 0xffff
+	respBit   uint16 = 0x8000
+)
+
+// Resp is the response frame type of request type t.
+func Resp(t uint16) uint16 { return t | respBit }
+
+// MaxFrame mirrors transport.MaxFrame (this package links no network
+// code).
+const MaxFrame = 1 << 20
+
+// Caps on bodies and batches.
+const (
+	// MaxLogEntry is the largest log entry the server appends, so that one
+	// entry always fits a GetLog response frame.
+	MaxLogEntry = MaxFrame - 1024
+	// MaxLogBatch is the most entries one GetLog request may ask for.
+	MaxLogBatch = 256
+	// MaxProofIndices is the most inclusion proofs one GetProofs asks for.
+	MaxProofIndices = 64
+	// MaxHandovers is the most handover heads one Sync response carries.
+	MaxHandovers = 64
+	// MaxMail is the most mailbox items one Sync response carries.
+	MaxMail = 128
+	// MaxMailBody caps one mailbox item.
+	MaxMailBody = 16 << 10
+	// MaxWitnessSigs caps the witness signatures of an encoded head.
+	MaxWitnessSigs = 32
+	// MaxW caps the W part of a version (GCM of a 32-byte key).
+	MaxW = 256
+	// MaxSealed caps a sealed W or knock key (X-Wing ciphertext, nonce, tag
+	// and a short payload).
+	MaxSealed = 2048
+	// MaxName caps a joiner's name.
+	MaxName = 128
+	// MaxAuditEvent caps a signed audit event.
+	MaxAuditEvent = 4 << 10
+	maxMsg        = 256
+	maxSig        = 1024 // a wire.Signed head signature, generously
+)
+
+// maxBody is the cap of each request body; a type not in it is unknown.
+var maxBody = map[uint16]int{
+	TypeBootstrap:    32,
+	TypeAppendLog:    MaxFrame,
+	TypeGetLog:       16,
+	TypeGetHead:      0,
+	TypeGetProofs:    8 + 8 + 4 + MaxProofIndices*8,
+	TypeSync:         16,
+	TypePutVersion:   MaxFrame,
+	TypeGetVersion:   16 + 8,
+	TypePostRequest:  4 << 10,
+	TypePostApproval: 8 << 10,
+	TypeRevoke:       16,
+	TypeFetchW:       16,
+	TypePostAudit:    4 + MaxAuditEvent,
+	TypeInvite:       32 + 8,
+	TypeJoinRequest:  32 + 4 + 2048 + 4 + MaxName,
+	TypeCoSign:       4 + maxSig,
+	TypeKnockKey:     0,
+}
+
+// MaxBody returns the size cap of request type t, and false for a type that
+// is not a request.
+func MaxBody(t uint16) (int, bool) {
+	n, ok := maxBody[t]
+	return n, ok
+}
+
+// Error codes. The retryable ones mean "the state moved; rebuild and try
+// again".
+const (
+	CodeMalformed       uint16 = 1
+	CodeRefused         uint16 = 2 // a rule refused it
+	CodeNotFound        uint16 = 3
+	CodeConflict        uint16 = 4 // retryable: the current version moved (compare-and-swap lost)
+	CodeAdminSetChanged uint16 = 5 // retryable: the scope's admin set changed (N10)
+	CodeHeadPending     uint16 = 6 // retryable: wait for the next co-signed head
+	CodeNoGrant         uint16 = 7
+	CodeExpired         uint16 = 8
+	CodeRevoked         uint16 = 9
+	CodeExhausted       uint16 = 10
+	CodeFull            uint16 = 11
+	CodeInternal        uint16 = 12
+	CodeSelfApproval    uint16 = 13
+	CodeStale           uint16 = 14 // retryable: the head candidate changed
+	CodeNotAdmin        uint16 = 15
+	CodeCeiling         uint16 = 16
+	CodeReason          uint16 = 17
+	CodeNotMember       uint16 = 18
+	CodeNotImplemented  uint16 = 19
+)
+
+// Error is the one refusal type.
+type Error struct {
+	Code uint16
+	Msg  string
+}
+
+func (e *Error) Error() string { return fmt.Sprintf("server refused (%d): %s", e.Code, e.Msg) }
+
+// Retryable reports whether the client should rebuild its request against
+// fresh state and try again.
+func (e *Error) Retryable() bool {
+	switch e.Code {
+	case CodeConflict, CodeAdminSetChanged, CodeHeadPending, CodeStale:
+		return true
+	}
+	return false
+}
+
+func (e Error) Marshal() []byte {
+	var w wire.Enc
+	w.U16(e.Code)
+	msg := e.Msg
+	if len(msg) > maxMsg {
+		msg = msg[:maxMsg]
+	}
+	w.String(msg)
+	return w.Out()
+}
+
+func UnmarshalError(b []byte) (*Error, error) {
+	d := wire.NewDec(b, 2+4+maxMsg)
+	e := &Error{Code: d.U16(), Msg: d.String(maxMsg)}
+	if err := d.Done(); err != nil {
+		return nil, err
+	}
+	return e, nil
+}
+
+// Errf builds an Error.
+func Errf(code uint16, format string, a ...any) *Error {
+	return &Error{Code: code, Msg: fmt.Sprintf(format, a...)}
+}
+
+// ---- requests ----
+
+// Bootstrap presents the bootstrap token (before genesis only).
+type Bootstrap struct{ Token [32]byte }
+
+func (r Bootstrap) Marshal() []byte { return r.Token[:] }
+
+func UnmarshalBootstrap(b []byte) (Bootstrap, error) {
+	var r Bootstrap
+	d := wire.NewDec(b, 32)
+	copy(r.Token[:], d.Fixed(32))
+	return r, d.Done()
+}
+
+// AppendLog submits a fully signed log entry (teamlog.Entry.Marshal).
+type AppendLog struct{ Entry []byte }
+
+func (r AppendLog) Marshal() []byte { return r.Entry }
+
+func UnmarshalAppendLog(b []byte) (AppendLog, error) {
+	if len(b) == 0 || len(b) > MaxLogEntry {
+		return AppendLog{}, wire.ErrTooLong
+	}
+	return AppendLog{Entry: b}, nil
+}
+
+// Index is the AppendLog response: the entry's position.
+type Index struct{ Index uint64 }
+
+func (r Index) Marshal() []byte { var e wire.Enc; e.U64(r.Index); return e.Out() }
+
+func UnmarshalIndex(b []byte) (Index, error) {
+	d := wire.NewDec(b, 8)
+	r := Index{Index: d.U64()}
+	return r, d.Done()
+}
+
+// GetLog asks for entries [From, To).
+type GetLog struct{ From, To uint64 }
+
+func (r GetLog) Marshal() []byte { var e wire.Enc; e.U64(r.From); e.U64(r.To); return e.Out() }
+
+func UnmarshalGetLog(b []byte) (GetLog, error) {
+	d := wire.NewDec(b, 16)
+	r := GetLog{From: d.U64(), To: d.U64()}
+	return r, d.Done()
+}
+
+// LogEntries is the GetLog response: entries From, From+1, … exactly as
+// stored (N5: a client computes leaves from these bytes). It may hold fewer
+// than asked (the frame budget), but at least one when any was asked.
+type LogEntries struct{ Entries [][]byte }
+
+func (r LogEntries) Marshal() []byte {
+	var e wire.Enc
+	e.U32(uint32(len(r.Entries)))
+	for _, x := range r.Entries {
+		e.Bytes(x)
+	}
+	return e.Out()
+}
+
+func UnmarshalLogEntries(b []byte) (LogEntries, error) {
+	d := wire.NewDec(b, MaxFrame)
+	n := d.U32()
+	if n > MaxLogBatch {
+		d.Fail(wire.ErrTooLong)
+	}
+	var r LogEntries
+	for i := uint32(0); i < n; i++ {
+		x := d.Bytes(MaxLogEntry)
+		if x == nil {
+			break
+		}
+		r.Entries = append(r.Entries, x)
+	}
+	return r, d.Done()
+}
+
+// Heads is the GetHead response: the newest published (quorum co-signed)
+// head, and the candidate the server asks witnesses to co-sign.
+type Heads struct {
+	Published *teamlog.CoSigned
+	Candidate *teamlog.CoSigned
+}
+
+func (r Heads) Marshal() []byte {
+	var e wire.Enc
+	putOptHead(&e, r.Published)
+	putOptHead(&e, r.Candidate)
+	return e.Out()
+}
+
+func UnmarshalHeads(b []byte) (Heads, error) {
+	d := wire.NewDec(b, MaxFrame)
+	r := Heads{Published: getOptHead(d), Candidate: getOptHead(d)}
+	return r, d.Done()
+}
+
+// GetProofs asks for inclusion proofs of Indices in the tree of size Size,
+// and (if OldSize > 0) a consistency proof from OldSize to Size.
+type GetProofs struct {
+	Size, OldSize uint64
+	Indices       []uint64
+}
+
+func (r GetProofs) Marshal() []byte {
+	var e wire.Enc
+	e.U64(r.Size)
+	e.U64(r.OldSize)
+	e.U32(uint32(len(r.Indices)))
+	for _, i := range r.Indices {
+		e.U64(i)
+	}
+	return e.Out()
+}
+
+func UnmarshalGetProofs(b []byte) (GetProofs, error) {
+	d := wire.NewDec(b, maxBody[TypeGetProofs])
+	r := GetProofs{Size: d.U64(), OldSize: d.U64()}
+	n := d.U32()
+	if n > MaxProofIndices {
+		d.Fail(wire.ErrTooLong)
+	}
+	for i := uint32(0); i < n; i++ {
+		r.Indices = append(r.Indices, d.U64())
+	}
+	return r, d.Done()
+}
+
+// Proofs is the GetProofs response.
+type Proofs struct {
+	Inclusion   [][][32]byte // one per index, in order
+	Consistency [][32]byte
+}
+
+func putPath(e *wire.Enc, p [][32]byte) {
+	e.U16(uint16(len(p)))
+	for _, h := range p {
+		e.Fixed(h[:])
+	}
+}
+
+func getPath(d *wire.Dec) [][32]byte {
+	n := d.U16()
+	if n > 64 {
+		d.Fail(wire.ErrTooLong)
+		return nil
+	}
+	p := make([][32]byte, 0, n)
+	for i := uint16(0); i < n; i++ {
+		var h [32]byte
+		copy(h[:], d.Fixed(32))
+		p = append(p, h)
+	}
+	return p
+}
+
+func (r Proofs) Marshal() []byte {
+	var e wire.Enc
+	e.U32(uint32(len(r.Inclusion)))
+	for _, p := range r.Inclusion {
+		putPath(&e, p)
+	}
+	putPath(&e, r.Consistency)
+	return e.Out()
+}
+
+func UnmarshalProofs(b []byte) (Proofs, error) {
+	d := wire.NewDec(b, MaxFrame)
+	n := d.U32()
+	if n > MaxProofIndices {
+		d.Fail(wire.ErrTooLong)
+	}
+	var r Proofs
+	for i := uint32(0); i < n; i++ {
+		r.Inclusion = append(r.Inclusion, getPath(d))
+	}
+	r.Consistency = getPath(d)
+	return r, d.Done()
+}
+
+// Sync asks what changed since the client's last head (its size) and its
+// mailbox cursor.
+type Sync struct{ SinceSize, Cursor uint64 }
+
+func (r Sync) Marshal() []byte { var e wire.Enc; e.U64(r.SinceSize); e.U64(r.Cursor); return e.Out() }
+
+func UnmarshalSync(b []byte) (Sync, error) {
+	d := wire.NewDec(b, 16)
+	r := Sync{SinceSize: d.U64(), Cursor: d.U64()}
+	return r, d.Done()
+}
+
+// Mail kinds.
+const (
+	MailRequest  uint8 = 1 // a signed items.Request
+	MailApproval uint8 = 2 // a signed items.Approval
+	MailKnockKey uint8 = 3 // a KnockKeyResp: the key sealed to the member
+	MailJoin     uint8 = 4 // a Join: a newcomer's join request
+	MailRevoked  uint8 = 5 // a grant id (16 bytes)
+)
+
+// Mail is one mailbox item.
+type Mail struct {
+	Seq  uint64
+	Kind uint8
+	Body []byte
+}
+
+// SyncResp is the Sync response. Handovers are the handover heads (R20)
+// whose Size is above SinceSize, oldest first. Next is the cursor for the
+// next Sync; More means the mailbox has more after Next.
+type SyncResp struct {
+	LogSize   uint64
+	Head      *teamlog.CoSigned
+	Handovers []teamlog.CoSigned
+	Mail      []Mail
+	Next      uint64
+	More      bool
+}
+
+func (r SyncResp) Marshal() []byte {
+	var e wire.Enc
+	e.U64(r.LogSize)
+	putOptHead(&e, r.Head)
+	e.U16(uint16(len(r.Handovers)))
+	for i := range r.Handovers {
+		e.Bytes(MarshalCoSigned(r.Handovers[i]))
+	}
+	e.U16(uint16(len(r.Mail)))
+	for _, m := range r.Mail {
+		e.U64(m.Seq)
+		e.U8(m.Kind)
+		e.Bytes(m.Body)
+	}
+	e.U64(r.Next)
+	if r.More {
+		e.U8(1)
+	} else {
+		e.U8(0)
+	}
+	return e.Out()
+}
+
+func UnmarshalSyncResp(b []byte) (SyncResp, error) {
+	d := wire.NewDec(b, MaxFrame)
+	r := SyncResp{LogSize: d.U64(), Head: getOptHead(d)}
+	n := d.U16()
+	if n > MaxHandovers {
+		d.Fail(wire.ErrTooLong)
+	}
+	for i := uint16(0); i < n; i++ {
+		ch, err := UnmarshalCoSigned(d.Bytes(maxCoSigned))
+		if err != nil {
+			d.Fail(err)
+			break
+		}
+		r.Handovers = append(r.Handovers, ch)
+	}
+	m := d.U16()
+	if m > MaxMail {
+		d.Fail(wire.ErrTooLong)
+	}
+	for i := uint16(0); i < m; i++ {
+		r.Mail = append(r.Mail, Mail{Seq: d.U64(), Kind: d.U8(), Body: d.Bytes(MaxMailBody)})
+	}
+	r.Next = d.U64()
+	switch d.U8() {
+	case 0:
+	case 1:
+		r.More = true
+	default:
+		d.Fail(wire.ErrTrailing)
+	}
+	return r, d.Done()
+}
+
+// PutVersion uploads a new version: the author's signed version body, W
+// (checked against the body's WSum), and for a non-admin editor the signed
+// use+edit approval of the grant it edits under.
+type PutVersion struct {
+	Version      []byte // wire.Signed
+	W            []byte
+	EditApproval []byte // wire.Signed, or empty
+}
+
+func (r PutVersion) Marshal() []byte {
+	var e wire.Enc
+	e.Bytes(r.Version)
+	e.Bytes(r.W)
+	e.Bytes(r.EditApproval)
+	return e.Out()
+}
+
+func UnmarshalPutVersion(b []byte) (PutVersion, error) {
+	d := wire.NewDec(b, MaxFrame)
+	r := PutVersion{Version: d.Bytes(MaxFrame), W: d.Bytes(MaxW), EditApproval: d.Bytes(maxBody[TypePostApproval])}
+	if len(r.EditApproval) == 0 {
+		r.EditApproval = nil
+	}
+	return r, d.Done()
+}
+
+// GetVersion asks for version V of an item (0: the current one).
+type GetVersion struct {
+	ItemID [16]byte
+	V      uint64
+}
+
+func (r GetVersion) Marshal() []byte {
+	var e wire.Enc
+	e.Fixed(r.ItemID[:])
+	e.U64(r.V)
+	return e.Out()
+}
+
+func UnmarshalGetVersion(b []byte) (GetVersion, error) {
+	d := wire.NewDec(b, 24)
+	var r GetVersion
+	copy(r.ItemID[:], d.Fixed(16))
+	r.V = d.U64()
+	return r, d.Done()
+}
+
+// Blob is a response carrying one signed object (GetVersion), or a request
+// carrying one (PostRequest, PostApproval, PostAudit, CoSign).
+type Blob struct{ Data []byte }
+
+func (r Blob) Marshal() []byte { var e wire.Enc; e.Bytes(r.Data); return e.Out() }
+
+// UnmarshalBlob decodes a Blob of at most max data bytes.
+func UnmarshalBlob(b []byte, max int) (Blob, error) {
+	d := wire.NewDec(b, 4+max)
+	r := Blob{Data: d.Bytes(max)}
+	if err := d.Done(); err != nil {
+		return Blob{}, err
+	}
+	if len(r.Data) == 0 {
+		return Blob{}, wire.ErrTruncated
+	}
+	return r, nil
+}
+
+// GrantID is the body of Revoke and FetchW.
+type GrantID struct{ ID [16]byte }
+
+func (r GrantID) Marshal() []byte { return r.ID[:] }
+
+func UnmarshalGrantID(b []byte) (GrantID, error) {
+	var r GrantID
+	d := wire.NewDec(b, 16)
+	copy(r.ID[:], d.Fixed(16))
+	return r, d.Done()
+}
+
+// Sealed is the FetchW and KnockKey response: a secret sealed to the
+// caller's encryption key (identity.SealTo with InfoW or InfoKnock). For
+// FetchW, N is the version; for KnockKey, the key's creation time.
+type Sealed struct {
+	N      uint64
+	Sealed []byte
+}
+
+func (r Sealed) Marshal() []byte { var e wire.Enc; e.U64(r.N); e.Bytes(r.Sealed); return e.Out() }
+
+func UnmarshalSealed(b []byte) (Sealed, error) {
+	d := wire.NewDec(b, 8+4+MaxSealed)
+	r := Sealed{N: d.U64(), Sealed: d.Bytes(MaxSealed)}
+	return r, d.Done()
+}
+
+// SealTo info strings.
+const (
+	InfoW     = "coffer team W release"
+	InfoKnock = "coffer team knock key"
+)
+
+// DomainAudit is the signature domain of member audit events (PostAudit).
+const DomainAudit = "team/audit"
+
+// Invite registers a one-time invite token (its SHA-256) until NotAfter
+// (Unix seconds). Team admins only.
+type Invite struct {
+	TokenHash [32]byte
+	NotAfter  int64
+}
+
+func (r Invite) Marshal() []byte {
+	var e wire.Enc
+	e.Fixed(r.TokenHash[:])
+	e.U64(uint64(r.NotAfter))
+	return e.Out()
+}
+
+func UnmarshalInvite(b []byte) (Invite, error) {
+	var r Invite
+	d := wire.NewDec(b, 40)
+	copy(r.TokenHash[:], d.Fixed(32))
+	r.NotAfter = int64(d.U64())
+	return r, d.Done()
+}
+
+// JoinRequest is a newcomer's request (restricted session): the invite
+// token, its public identity (whose signing key must be the TLS key) and
+// its name.
+type JoinRequest struct {
+	Token  [32]byte
+	Public []byte // identity.Public.Marshal
+	Name   string
+}
+
+func (r JoinRequest) Marshal() []byte {
+	var e wire.Enc
+	e.Fixed(r.Token[:])
+	e.Bytes(r.Public)
+	e.String(r.Name)
+	return e.Out()
+}
+
+func UnmarshalJoinRequest(b []byte) (JoinRequest, error) {
+	var r JoinRequest
+	d := wire.NewDec(b, maxBody[TypeJoinRequest])
+	copy(r.Token[:], d.Fixed(32))
+	r.Public = d.Bytes(2048)
+	r.Name = d.String(MaxName)
+	if err := d.Done(); err != nil {
+		return JoinRequest{}, err
+	}
+	if !ValidName(r.Name) {
+		return JoinRequest{}, wire.ErrTruncated
+	}
+	return r, nil
+}
+
+// ValidName: 1 to MaxName bytes of UTF-8 with no control characters.
+func ValidName(s string) bool {
+	if s == "" || len(s) > MaxName || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+			return false
+		}
+	}
+	return true
+}
+
+// Join is the mailbox body of a join request delivered to team admins.
+type Join struct {
+	Public []byte
+	Name   string
+	Time   int64
+}
+
+func (r Join) Marshal() []byte {
+	var e wire.Enc
+	e.Bytes(r.Public)
+	e.String(r.Name)
+	e.U64(uint64(r.Time))
+	return e.Out()
+}
+
+func UnmarshalJoin(b []byte) (Join, error) {
+	d := wire.NewDec(b, MaxMailBody)
+	r := Join{Public: d.Bytes(2048), Name: d.String(MaxName), Time: int64(d.U64())}
+	return r, d.Done()
+}
+
+// Published is the CoSign response: whether the head reached its quorum
+// and was published.
+type Published struct{ Published bool }
+
+func (r Published) Marshal() []byte {
+	if r.Published {
+		return []byte{1}
+	}
+	return []byte{0}
+}
+
+func UnmarshalPublished(b []byte) (Published, error) {
+	if len(b) != 1 || b[0] > 1 {
+		return Published{}, wire.ErrTruncated
+	}
+	return Published{b[0] == 1}, nil
+}
+
+// ---- co-signed heads ----
+
+const maxCoSigned = 4 + 96 + 4 + maxSig + 2 + MaxWitnessSigs*(4+maxSig)
+
+// MarshalCoSigned encodes a co-signed head: Bytes(head) ‖ Bytes(server
+// signature) ‖ U16 n ‖ n × Bytes(witness signature).
+func MarshalCoSigned(ch teamlog.CoSigned) []byte {
+	var e wire.Enc
+	e.Bytes(ch.Head.Marshal())
+	e.Bytes(ch.Server.Marshal())
+	e.U16(uint16(len(ch.Witnesses)))
+	for _, s := range ch.Witnesses {
+		e.Bytes(s.Marshal())
+	}
+	return e.Out()
+}
+
+// UnmarshalCoSigned strictly decodes a co-signed head. It verifies nothing
+// (teamlog.CheckHead does).
+func UnmarshalCoSigned(b []byte) (teamlog.CoSigned, error) {
+	d := wire.NewDec(b, maxCoSigned)
+	var ch teamlog.CoSigned
+	h, err := teamlog.UnmarshalTreeHead(d.Bytes(96))
+	if err != nil {
+		d.Fail(err)
+	}
+	ch.Head = h
+	ch.Server = getSig(d)
+	n := d.U16()
+	if n > MaxWitnessSigs {
+		d.Fail(wire.ErrTooLong)
+	}
+	for i := uint16(0); i < n; i++ {
+		ch.Witnesses = append(ch.Witnesses, getSig(d))
+	}
+	if err := d.Done(); err != nil {
+		return teamlog.CoSigned{}, err
+	}
+	return ch, nil
+}
+
+func getSig(d *wire.Dec) wire.Signed {
+	s, err := wire.UnmarshalSigned(d.Bytes(maxSig))
+	if err != nil {
+		d.Fail(err)
+	}
+	return s
+}
+
+func putOptHead(e *wire.Enc, ch *teamlog.CoSigned) {
+	if ch == nil {
+		e.U8(0)
+		return
+	}
+	e.U8(1)
+	e.Bytes(MarshalCoSigned(*ch))
+}
+
+func getOptHead(d *wire.Dec) *teamlog.CoSigned {
+	switch d.U8() {
+	case 0:
+		return nil
+	case 1:
+		ch, err := UnmarshalCoSigned(d.Bytes(maxCoSigned))
+		if err != nil {
+			d.Fail(err)
+			return nil
+		}
+		return &ch
+	default:
+		d.Fail(wire.ErrTrailing)
+		return nil
+	}
+}
