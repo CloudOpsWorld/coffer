@@ -86,8 +86,20 @@ func newEnv(t *testing.T, p hw.Presence, idle time.Duration, opts ...func(*Serve
 		if err := <-done; err != nil {
 			t.Errorf("Serve: %v", err)
 		}
+		waitStopped(t, e.srv)
 	})
 	return e
+}
+
+// waitStopped waits for the work a stopped Serve leaves running (final
+// audit writes past their bounded wait, slow on a loaded CI runner) so
+// the audit log is closed before the test's directory is removed: on
+// Windows an open file cannot be deleted.
+func waitStopped(t *testing.T, srv *Server) {
+	t.Helper()
+	if !srv.WaitStopped(30 * time.Second) {
+		t.Errorf("the stopped agent's final audit writes did not end: the audit log is still open")
+	}
 }
 
 func (e *env) client(t *testing.T) *Client {
@@ -675,7 +687,7 @@ func newEnvAt(t *testing.T, name string) *env {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- e.srv.Serve(ctx) }()
-	t.Cleanup(func() { cancel(); <-done })
+	t.Cleanup(func() { cancel(); <-done; waitStopped(t, e.srv) })
 	return e
 }
 

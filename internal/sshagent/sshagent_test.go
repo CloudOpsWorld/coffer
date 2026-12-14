@@ -172,6 +172,11 @@ func newEnv(t *testing.T, p *countingPresence, extra func(v *vault.Vault, edLine
 		if err := <-done; err != nil {
 			t.Errorf("Serve: %v", err)
 		}
+		// Final audit writes past Serve's bounded wait end and close the
+		// audit log before the directory is removed (Windows).
+		if !srv.WaitStopped(30 * time.Second) {
+			t.Errorf("the stopped agent's final audit writes did not end: the audit log is still open")
+		}
 	})
 	// Wait until the SSH endpoint is up (it is opened inside Serve).
 	deadline := time.Now().Add(5 * time.Second)

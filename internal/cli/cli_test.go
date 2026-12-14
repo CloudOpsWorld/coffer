@@ -149,6 +149,12 @@ func (h *harness) startAgent() {
 	go func() {
 		serveErr = srv.Serve(ctx)
 		l.Close() // waits for Serve's own Close to release the endpoint lock
+		// Final audit writes past Serve's bounded wait (slow on a loaded
+		// runner) end and close the audit log: the next agent, or the
+		// removal of the home directory, finds it closed (Windows).
+		if !srv.WaitStopped(30 * time.Second) {
+			serveErr = errors.New("the stopped agent's final audit writes did not end: the audit log is still open")
+		}
 		close(served)
 	}()
 	t.Cleanup(func() {

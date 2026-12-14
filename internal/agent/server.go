@@ -109,6 +109,10 @@ type Server struct {
 	// afterResponse (tests) sees each response after serveConn wrote it
 	// and wiped its Secret.
 	afterResponse func(Response)
+	// stopped is closed once the work a stopped Serve may leave running
+	// (final audit writes past their bounded wait, or an operation stuck
+	// in file I/O) has ended and the audit log is closed (WaitStopped).
+	stopped chan struct{}
 	// mu serialises all vault and audit-log mutations. It is not held across
 	// presence prompts, unlock's vault.Open and audit-log open, passwd's
 	// PreparePassphrase (backend secret + KDF), or whole-log reads
@@ -224,6 +228,14 @@ var listen = ipc.Listen
 // a debugger or a dump taken by the same user still sees all memory).
 func (s *Server) Serve(ctx context.Context) error {
 	secmem.DisableCoreDumps()
+	stopped := make(chan struct{})
+	s.stopped = stopped
+	opened := false // the audit log may be open: stopped is closed by the shutdown below
+	defer func() {
+		if !opened {
+			close(stopped)
+		}
+	}()
 	if err := s.defaults(); err != nil {
 		return err
 	}
@@ -247,6 +259,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	if sshL != nil {
 		s.sshEndpoint = sshL.Addr().String()
 	}
+	opened = true
 	s.gate = policy.New(s.Presence, wallNow)
 	s.conns = map[net.Conn]bool{}
 	s.idle = time.AfterFunc(time.Hour, s.idleCheck)
@@ -326,6 +339,19 @@ func (s *Server) Serve(ctx context.Context) error {
 		s.wipe.all(nil) // again: an unlock may have finished meanwhile
 		log.Printf("coffer agent: shutdown: the agent is busy (file I/O not returning); the secrets were wiped, " +
 			"the audit log may lack the shutdown entry")
+		// When the stuck operation ends, nothing else would close the
+		// audit log (it stays open in a process that lives on, e.g. one
+		// that embeds the agent): close it then, and drop late writes.
+		go func() {
+			s.lockMu()
+			defer s.mu.Unlock()
+			s.stopping = true
+			if s.log != nil {
+				s.log.Close()
+				s.log = nil
+			}
+			close(stopped)
+		}()
 		return svcErr
 	}
 	s.lockLocked("shutdown", nil) // first, before any write; a no-op if lockAll locked already
@@ -337,8 +363,30 @@ func (s *Server) Serve(ctx context.Context) error {
 			s.log.Close()
 			s.log = nil
 		}
+		close(stopped)
 	})
 	return svcErr
+}
+
+// WaitStopped waits, at most d, after Serve has returned, for the work
+// Serve does not wait for: its final audit writes past their bounded
+// wait, or an operation stuck in file I/O. When it reports true that work
+// has ended and the audit log is closed. A caller that removes the data
+// directory right after Serve (tests; on Windows an open file cannot be
+// deleted) waits here. Serve itself never waits: a hung write must not
+// keep the agent from stopping.
+func (s *Server) WaitStopped(d time.Duration) bool {
+	if s.stopped == nil {
+		return true
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-s.stopped:
+		return true
+	case <-t.C:
+		return false
+	}
 }
 
 func (s *Server) defaults() error {

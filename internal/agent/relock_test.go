@@ -243,7 +243,7 @@ func TestUnlockAuditMigrated(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ctx) }()
-	t.Cleanup(func() { cancel(); <-done })
+	t.Cleanup(func() { cancel(); <-done; waitStopped(t, srv) })
 	c, err := Dial(sock)
 	if err != nil {
 		t.Fatal(err)
@@ -317,7 +317,7 @@ func TestDeviceUpgrade(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ctx) }()
-	t.Cleanup(func() { cancel(); <-done })
+	t.Cleanup(func() { cancel(); <-done; waitStopped(t, srv) })
 	c, err := Dial(sock)
 	if err != nil {
 		t.Fatal(err)

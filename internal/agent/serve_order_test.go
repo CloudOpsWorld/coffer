@@ -64,7 +64,8 @@ func TestServeSSHInUseNeverOpensControl(t *testing.T) {
 	sshFree := endpoint(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- newServer(sshFree).Serve(ctx) }()
+	newSrv := newServer(sshFree)
+	go func() { done <- newSrv.Serve(ctx) }()
 	var c *Client
 	for i := 0; i < 200; i++ {
 		if c, err = Dial(ctrlName); err == nil {
@@ -76,7 +77,9 @@ func TestServeSSHInUseNeverOpensControl(t *testing.T) {
 		c.Close()
 	}
 	cancel()
-	if serr := <-done; serr != nil {
+	serr := <-done
+	waitStopped(t, newSrv)
+	if serr != nil {
 		t.Fatalf("Serve: %v", serr)
 	}
 	if err != nil {
