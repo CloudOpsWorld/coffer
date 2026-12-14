@@ -1,0 +1,1009 @@
+package witness
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"coffer/internal/team/identity"
+	"coffer/internal/team/knock"
+	"coffer/internal/team/merkle"
+	"coffer/internal/team/proto"
+	"coffer/internal/team/server"
+	"coffer/internal/team/teamlog"
+	"coffer/internal/team/transport"
+	"coffer/internal/team/wire"
+)
+
+// ---- fixtures: a team log built by its founders ----
+
+var testTeam = [16]byte{0x77, 0x17, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}
+
+var (
+	idMu   sync.Mutex
+	idPool []*identity.Identity
+)
+
+// founders returns two identities, cached across tests (X-Wing key
+// generation is not free).
+func founders(t testing.TB) (*identity.Identity, *identity.Identity) {
+	t.Helper()
+	idMu.Lock()
+	defer idMu.Unlock()
+	for len(idPool) < 2 {
+		id, err := identity.New(testTeam)
+		if err != nil {
+			t.Fatal(err)
+		}
+		idPool = append(idPool, id)
+	}
+	return idPool[0], idPool[1]
+}
+
+func newKey(t testing.TB) ed25519.PrivateKey {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return priv
+}
+
+func pubOf(k ed25519.PrivateKey) ed25519.PublicKey { return k.Public().(ed25519.PublicKey) }
+
+func kid(id *identity.Identity) [32]byte { return wire.KeyID(id.Public().Sign) }
+
+// team is the founders' view of the log: the entries as encoded, and the
+// state after them.
+type team struct {
+	t       testing.TB
+	node    ed25519.PrivateKey
+	f1, f2  *identity.Identity
+	st      *teamlog.State
+	entries [][]byte
+}
+
+func mkEntry(kind teamlog.Kind, body []byte, signers ...*identity.Identity) teamlog.Entry {
+	e := teamlog.Entry{Kind: kind, Body: body}
+	for _, s := range signers {
+		e.Sigs = append(e.Sigs, wire.Sign(s.Sign, kind.Domain(), body))
+	}
+	slices.SortFunc(e.Sigs, func(a, b wire.Signed) int { return bytes.Compare(a.Signer[:], b.Signer[:]) })
+	return e
+}
+
+// newTeam builds the genesis with witnesses wits and quorum q.
+func newTeam(t testing.TB, q uint8, wits ...ed25519.PublicKey) *team {
+	t.Helper()
+	f1, f2 := founders(t)
+	tm := &team{t: t, node: newKey(t), f1: f1, f2: f2}
+	g := teamlog.Genesis{
+		Header: teamlog.Header{TeamID: testTeam, Proposer: kid(f1)},
+		Name:   "acme",
+		Founders: [2]teamlog.Founder{
+			{Public: f1.Public(), Name: "alice"},
+			{Public: f2.Public(), Name: "bob"},
+		},
+		Nodes:     []teamlog.Node{{Key: pubOf(tm.node), Role: teamlog.RoleLog, Addr: "127.0.0.1:7000"}},
+		Witnesses: wits,
+		Quorum:    q,
+		KnockPort: 7000,
+		Created:   time.Now().Unix(),
+	}
+	tm.push(mkEntry(teamlog.KindGenesis, g.Marshal(), f1, f2))
+	return tm
+}
+
+func (tm *team) header() teamlog.Header {
+	return teamlog.Header{TeamID: tm.st.TeamID, Seq: tm.st.Seq, Prev: tm.st.LastHash, Proposer: kid(tm.f1)}
+}
+
+// push applies a valid entry to the founders' view and returns its bytes.
+func (tm *team) push(e teamlog.Entry) []byte {
+	tm.t.Helper()
+	ns, err := teamlog.Apply(tm.st, e)
+	if err != nil {
+		tm.t.Fatalf("founders' apply %v: %v", e.Kind, err)
+	}
+	tm.st = ns
+	b := e.Marshal()
+	tm.entries = append(tm.entries, b)
+	return b
+}
+
+func (tm *team) scopeEntry(name string, signers ...*identity.Identity) teamlog.Entry {
+	return mkEntry(teamlog.KindScopeCreate, teamlog.ScopeChange{Header: tm.header(), Scope: name}.Marshal(), signers...)
+}
+
+func (tm *team) scope(name string) []byte { return tm.push(tm.scopeEntry(name, tm.f1, tm.f2)) }
+
+func (tm *team) witnessSetEntry(q uint8, wits ...ed25519.PublicKey) teamlog.Entry {
+	return mkEntry(teamlog.KindWitnessSet, teamlog.WitnessSet{Header: tm.header(), Witnesses: wits, Quorum: q}.Marshal(), tm.f1, tm.f2)
+}
+
+func (tm *team) leaves(n int) [][32]byte {
+	out := make([][32]byte, n)
+	for i := range n {
+		out[i] = merkle.LeafHash(tm.entries[i])
+	}
+	return out
+}
+
+// ---- a scripted (possibly malicious) server: an in-process Conn ----
+
+type fake struct {
+	t   testing.TB
+	tm  *team
+	now func() time.Time
+
+	// entries served, if set (else tm.entries); lets a test serve a
+	// different log than the founders'.
+	serve [][]byte
+	// tamper, if set, changes the candidate head before the server signs it.
+	tamper func(h *teamlog.TreeHead)
+	// published is returned by GetHead as the published head; CoSign sets
+	// it when publish is true.
+	published *teamlog.CoSigned
+	// noCandidate makes GetHead return no candidate.
+	noCandidate bool
+	// publish: whether CoSign answers Published.
+	publish bool
+	// failAlarm makes the Alarm request fail.
+	failAlarm bool
+
+	cand   *teamlog.CoSigned
+	cosigs []wire.Signed
+	alarms []wire.Signed
+	reqs   []uint16
+	out    [][2][]byte // queued responses: type (2 bytes), body
+}
+
+func newFake(t testing.TB, tm *team) *fake {
+	t0 := time.Now()
+	return &fake{t: t, tm: tm, now: func() time.Time { return t0 }, publish: true}
+}
+
+func (f *fake) log() [][]byte {
+	if f.serve != nil {
+		return f.serve
+	}
+	return f.tm.entries
+}
+
+func (f *fake) head() teamlog.CoSigned {
+	es := f.log()
+	ls := make([][32]byte, len(es))
+	for i, e := range es {
+		ls[i] = merkle.LeafHash(e)
+	}
+	h := teamlog.TreeHead{TeamID: f.tm.st.TeamID, GenesisHash: f.tm.st.GenesisHash,
+		Size: uint64(len(es)), Root: merkle.Root(ls), Time: f.now().Unix()}
+	if f.tamper != nil {
+		f.tamper(&h)
+	}
+	return teamlog.CoSigned{Head: h, Server: wire.Sign(f.tm.node, teamlog.HeadDomain, h.Marshal())}
+}
+
+func (f *fake) SetDeadline(time.Time) error { return nil }
+
+func (f *fake) WriteFrame(typ uint16, body []byte) error {
+	f.reqs = append(f.reqs, typ)
+	rt, rb := f.handle(typ, body)
+	f.out = append(f.out, [2][]byte{{byte(rt >> 8), byte(rt)}, rb})
+	return nil
+}
+
+func (f *fake) ReadFrame() (uint16, []byte, error) {
+	if len(f.out) == 0 {
+		return 0, nil, errors.New("fake: no response queued")
+	}
+	r := f.out[0]
+	f.out = f.out[1:]
+	return uint16(r[0][0])<<8 | uint16(r[0][1]), r[1], nil
+}
+
+func perr(code uint16, msg string) (uint16, []byte) {
+	return proto.TypeError, proto.Error{Code: code, Msg: msg}.Marshal()
+}
+
+func (f *fake) handle(typ uint16, body []byte) (uint16, []byte) {
+	switch typ {
+	case proto.TypeGetHead:
+		var hs proto.Heads
+		hs.Published = f.published
+		if !f.noCandidate {
+			c := f.head()
+			f.cand = &c
+			hs.Candidate = &c
+		}
+		return proto.Resp(typ), hs.Marshal()
+	case proto.TypeGetLog:
+		r, err := proto.UnmarshalGetLog(body)
+		es := f.log()
+		if err != nil || r.From >= r.To || r.To > uint64(len(es)) {
+			return perr(proto.CodeNotFound, "range")
+		}
+		var out proto.LogEntries
+		for i := r.From; i < r.To && i < r.From+3; i++ { // small batches: exercise paging
+			out.Entries = append(out.Entries, es[i])
+		}
+		return proto.Resp(typ), out.Marshal()
+	case proto.TypeGetProofs:
+		r, err := proto.UnmarshalGetProofs(body)
+		es := f.log()
+		if err != nil || r.Size > uint64(len(es)) {
+			return perr(proto.CodeNotFound, "size")
+		}
+		ls := make([][32]byte, r.Size)
+		for i := range ls {
+			ls[i] = merkle.LeafHash(es[i])
+		}
+		var out proto.Proofs
+		if r.OldSize > 0 {
+			p, err := merkle.ConsistencyProof(r.OldSize, ls)
+			if err != nil {
+				return perr(proto.CodeNotFound, err.Error())
+			}
+			out.Consistency = p
+		}
+		return proto.Resp(typ), out.Marshal()
+	case proto.TypeCoSign:
+		b, err := proto.UnmarshalBlob(body, proto.MaxBodyCoSignSig)
+		if err != nil {
+			return perr(proto.CodeMalformed, err.Error())
+		}
+		s, err := wire.UnmarshalSigned(b.Data)
+		if err != nil {
+			return perr(proto.CodeMalformed, err.Error())
+		}
+		if f.cand == nil || !bytes.Equal(s.Body, f.cand.Head.Marshal()) {
+			return perr(proto.CodeStale, "stale")
+		}
+		f.cosigs = append(f.cosigs, s)
+		if f.publish { // a quorum of 1: the head is published
+			ch := *f.cand
+			ch.Witnesses = []wire.Signed{s}
+			f.published = &ch
+		}
+		return proto.Resp(typ), proto.Published{Published: f.publish}.Marshal()
+	case proto.TypeAlarm:
+		if f.failAlarm {
+			return perr(proto.CodeUnavailable, "not now")
+		}
+		b, err := proto.UnmarshalBlob(body, proto.MaxBodyAlarm)
+		if err != nil {
+			return perr(proto.CodeMalformed, err.Error())
+		}
+		s, err := wire.UnmarshalSigned(b.Data)
+		if err != nil {
+			return perr(proto.CodeMalformed, err.Error())
+		}
+		f.alarms = append(f.alarms, s)
+		return proto.Resp(typ), []byte{}
+	}
+	return perr(proto.CodeRefused, fmt.Sprintf("type %d", typ))
+}
+
+// sent reports whether a request of type typ was sent.
+func (f *fake) sent(typ uint16) bool { return slices.Contains(f.reqs, typ) }
+
+func openWitness(t testing.TB, dir string, key ed25519.PrivateKey) *Witness {
+	t.Helper()
+	w, err := New(dir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { w.Close() })
+	return w
+}
+
+func step(t testing.TB, w *Witness, c Conn) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return w.Step(ctx, c)
+}
+
+// checkSig checks that s is wk's head signature over h.
+func checkSig(t testing.TB, s wire.Signed, wk ed25519.PrivateKey, h teamlog.TreeHead) {
+	t.Helper()
+	if s.Domain != teamlog.HeadDomain || !bytes.Equal(s.Body, h.Marshal()) {
+		t.Fatalf("co-signature over %q, another head", s.Domain)
+	}
+	if err := s.Verify(pubOf(wk)); err != nil {
+		t.Fatalf("co-signature: %v", err)
+	}
+}
+
+// requireAlarm checks that Step raised the alarm: ErrAlarm, nothing
+// co-signed, a signed alarm sent to the server, and the alarm persisted.
+func requireAlarm(t testing.TB, err error, f *fake, w *Witness, signedBefore int, wk ed25519.PrivateKey, want string) {
+	t.Helper()
+	if !errors.Is(err, ErrAlarm) {
+		t.Fatalf("Step: %v, want the alarm", err)
+	}
+	if !strings.Contains(err.Error(), want) {
+		t.Fatalf("alarm %q does not say %q", err, want)
+	}
+	if len(f.cosigs) != signedBefore {
+		t.Fatal("the witness co-signed despite the alarm")
+	}
+	if len(f.alarms) != 1 {
+		t.Fatalf("%d alarm frames sent", len(f.alarms))
+	}
+	s := f.alarms[0]
+	if s.Domain != proto.DomainAlarm {
+		t.Fatalf("alarm under domain %q", s.Domain)
+	}
+	if err := s.Verify(pubOf(wk)); err != nil {
+		t.Fatalf("alarm signature: %v", err)
+	}
+	a, err := proto.UnmarshalAlarm(s.Body)
+	if err != nil {
+		t.Fatalf("alarm body: %v", err)
+	}
+	if !strings.Contains(a.Reason, want) {
+		t.Fatalf("alarm reason %q does not say %q", a.Reason, want)
+	}
+	if !w.Alarmed() {
+		t.Fatal("alarm not recorded")
+	}
+	// No further step does anything.
+	f2 := newFake(t, f.tm)
+	if err := step(t, w, f2); !errors.Is(err, ErrAlarm) || len(f2.reqs) != 0 {
+		t.Fatalf("after the alarm: %v, %d requests", err, len(f2.reqs))
+	}
+}
+
+// ---- tests: the witness against a scripted server ----
+
+// TestWitnessCoSignsConsistent: the witness replays the log, co-signs the
+// head, then co-signs a consistent extension (checking the consistency
+// proof from its last head), and keeps its head across a restart.
+func TestWitnessCoSignsConsistent(t *testing.T) {
+	wk := newKey(t)
+	tm := newTeam(t, 1, pubOf(wk))
+	tm.scope("ops")
+	dir := t.TempDir()
+	w := openWitness(t, dir, wk)
+	f := newFake(t, tm)
+	if err := step(t, w, f); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.cosigs) != 1 {
+		t.Fatalf("%d co-signatures", len(f.cosigs))
+	}
+	checkSig(t, f.cosigs[0], wk, f.cand.Head)
+	if w.Size() != 2 {
+		t.Fatalf("witness size %d", w.Size())
+	}
+
+	// Extend the log by several entries (paged GetLog) and co-sign again.
+	for _, s := range []string{"eng", "hr", "fin", "legal"} {
+		tm.scope(s)
+	}
+	if err := step(t, w, f); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.cosigs) != 2 || w.Size() != 6 {
+		t.Fatalf("%d co-signatures, size %d", len(f.cosigs), w.Size())
+	}
+	checkSig(t, f.cosigs[1], wk, f.cand.Head)
+	if !f.sent(proto.TypeGetProofs) {
+		t.Fatal("no consistency proof asked for")
+	}
+	// The co-signed head checks as a client would check it.
+	ch := *f.cand
+	ch.Witnesses = []wire.Signed{f.cosigs[1]}
+	if err := teamlog.CheckHead(nil, tm.st, ch, time.Now()); err != nil {
+		t.Fatalf("co-signed head does not check: %v", err)
+	}
+
+	// A republished head of the same size is co-signed too.
+	if err := step(t, w, f); err != nil || len(f.cosigs) != 3 {
+		t.Fatalf("republish: %v, %d", err, len(f.cosigs))
+	}
+
+	// Restart: the witness resumes from its persisted head and log.
+	w.Close()
+	w = openWitness(t, dir, wk)
+	if w.Size() != 6 {
+		t.Fatalf("after restart: size %d", w.Size())
+	}
+	tm.scope("ops2")
+	f.reqs = nil
+	if err := step(t, w, f); err != nil || len(f.cosigs) != 4 {
+		t.Fatalf("after restart: %v, %d", err, len(f.cosigs))
+	}
+}
+
+// TestWitnessRefusesFork: the witness co-signed a head of size m; the
+// server then presents a head of size n whose root is not the extension
+// of that head. The witness refuses and raises the alarm.
+func TestWitnessRefusesFork(t *testing.T) {
+	wk := newKey(t)
+	tm := newTeam(t, 1, pubOf(wk))
+	tm.scope("ops")
+	w := openWitness(t, t.TempDir(), wk)
+	f := newFake(t, tm)
+	if err := step(t, w, f); err != nil {
+		t.Fatal(err)
+	}
+	// Another branch of history: the same entries, but the server claims
+	// the root of a log whose first entries differ.
+	tm.scope("eng")
+	tm.scope("hr")
+	other := slices.Clone(tm.leaves(len(tm.entries)))
+	other[1] = merkle.LeafHash([]byte("another history"))
+	f.tamper = func(h *teamlog.TreeHead) { h.Root = merkle.Root(other) }
+	err := step(t, w, f)
+	requireAlarm(t, err, f, w, 1, wk, "root")
+}
+
+// TestWitnessRefusesForkSameSize: a head of the size the witness already
+// co-signed, with another root, is a fork.
+func TestWitnessRefusesForkSameSize(t *testing.T) {
+	wk := newKey(t)
+	tm := newTeam(t, 1, pubOf(wk))
+	w := openWitness(t, t.TempDir(), wk)
+	f := newFake(t, tm)
+	if err := step(t, w, f); err != nil {
+		t.Fatal(err)
+	}
+	f.tamper = func(h *teamlog.TreeHead) { h.Root[0] ^= 1 }
+	requireAlarm(t, step(t, w, f), f, w, 1, wk, "root")
+}
+
+// TestWitnessRefusesForkedPublishedHead: a published head (co-signed by
+// others) that disagrees with the witness's log is a fork too.
+func TestWitnessRefusesForkedPublishedHead(t *testing.T) {
+	wk := newKey(t)
+	tm := newTeam(t, 1, pubOf(wk))
+	tm.scope("ops")
+	w := openWitness(t, t.TempDir(), wk)
+	f := newFake(t, tm)
+	if err := step(t, w, f); err != nil {
+		t.Fatal(err)
+	}
+	bad := f.head()
+	bad.Head.Root[3] ^= 1
+	bad.Server = wire.Sign(tm.node, teamlog.HeadDomain, bad.Head.Marshal())
+	f.published = &bad
+	f.noCandidate = true
+	requireAlarm(t, step(t, w, f), f, w, 1, wk, "root")
+}
+
+// TestWitnessRefusesRollback: a head smaller than the one co-signed.
+func TestWitnessRefusesRollback(t *testing.T) {
+	wk := newKey(t)
+	tm := newTeam(t, 1, pubOf(wk))
+	tm.scope("ops")
+	w := openWitness(t, t.TempDir(), wk)
+	f := newFake(t, tm)
+	if err := step(t, w, f); err != nil {
+		t.Fatal(err)
+	}
+	f.serve = tm.entries[:1]
+	requireAlarm(t, step(t, w, f), f, w, 1, wk, "smaller")
+}
+
+// TestWitnessRefusesRuleBreak: an entry signed by one admin only (which
+// the honest server refuses) is served as if it were in the store; the
+// witness's own replay refuses it.
+func TestWitnessRefusesRuleBreak(t *testing.T) {
+	wk := newKey(t)
+	tm := newTeam(t, 1, pubOf(wk))
+	w := openWitness(t, t.TempDir(), wk)
+	f := newFake(t, tm)
+	if err := step(t, w, f); err != nil {
+		t.Fatal(err)
+	}
+	bad := tm.scopeEntry("ops", tm.f1) // needs two team admins
+	if _, err := teamlog.Apply(tm.st, bad); err == nil {
+		t.Fatal("fixture: the bad entry is valid")
+	}
+	f.serve = append(slices.Clone(tm.entries), bad.Marshal())
+	requireAlarm(t, step(t, w, f), f, w, 1, wk, "rule")
+}
+
+// TestWitnessRefusesOtherTeam (R10, R19): a head for another team id or
+// another genesis is refused with the alarm.
+func TestWitnessRefusesOtherTeam(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		tamper func(h *teamlog.TreeHead)
+	}{
+		{"team id", func(h *teamlog.TreeHead) { h.TeamID[0] ^= 1 }},
+		{"genesis", func(h *teamlog.TreeHead) { h.GenesisHash[0] ^= 1 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wk := newKey(t)
+			tm := newTeam(t, 1, pubOf(wk))
+			w := openWitness(t, t.TempDir(), wk)
+			f := newFake(t, tm)
+			f.tamper = tc.tamper
+			requireAlarm(t, step(t, w, f), f, w, 0, wk, "another team")
+		})
+	}
+}
+
+// TestWitnessRefusesBadServerSignature: a candidate not signed by the log
+// node of the state is refused.
+func TestWitnessRefusesBadServerSignature(t *testing.T) {
+	wk := newKey(t)
+	tm := newTeam(t, 1, pubOf(wk))
+	w := openWitness(t, t.TempDir(), wk)
+	f := newFake(t, tm)
+	tm.node = newKey(t) // the server now signs with a key not in the node set
+	requireAlarm(t, step(t, w, f), f, w, 0, wk, "server signature")
+}
+
+// TestWitnessRefusesSkewedHead (R18, N7): a head more than MaxHeadSkew
+// from the witness's clock, in either direction, is not co-signed. This
+// is not an alarm (the witness's own clock may be wrong): the step fails
+// with ErrSkew and a later step with a good time co-signs.
+func TestWitnessRefusesSkewedHead(t *testing.T) {
+	wk := newKey(t)
+	tm := newTeam(t, 1, pubOf(wk))
+	w := openWitness(t, t.TempDir(), wk)
+	base := time.Unix(1_900_000_000, 0)
+	w.Now = func() time.Time { return base }
+	f := newFake(t, tm)
+	for _, d := range []time.Duration{teamlog.MaxHeadSkew + time.Second, -teamlog.MaxHeadSkew - time.Second} {
+		f.now = func() time.Time { return base.Add(d) }
+		if err := step(t, w, f); !errors.Is(err, ErrSkew) {
+			t.Fatalf("skew %v: %v", d, err)
+		}
+		if len(f.cosigs) != 0 || len(f.alarms) != 0 || w.Alarmed() {
+			t.Fatalf("skew %v: co-signed or alarmed", d)
+		}
+	}
+	f.now = func() time.Time { return base.Add(teamlog.MaxHeadSkew - time.Second) }
+	if err := step(t, w, f); err != nil || len(f.cosigs) != 1 {
+		t.Fatalf("within skew: %v, %d", err, len(f.cosigs))
+	}
+}
+
+// TestWitnessAlarmPersists: after an alarm, a restarted witness still
+// refuses to sign, without contacting the server again once the alarm is
+// delivered; an undelivered alarm is sent again first.
+func TestWitnessAlarmPersists(t *testing.T) {
+	wk := newKey(t)
+	tm := newTeam(t, 1, pubOf(wk))
+	dir := t.TempDir()
+	w := openWitness(t, dir, wk)
+	f := newFake(t, tm)
+	f.tamper = func(h *teamlog.TreeHead) { h.TeamID[1] ^= 1 }
+	requireAlarm(t, step(t, w, f), f, w, 0, wk, "another team")
+	w.Close()
+
+	w = openWitness(t, dir, wk)
+	if !w.Alarmed() {
+		t.Fatal("alarm lost on restart")
+	}
+	f2 := newFake(t, tm)
+	if err := step(t, w, f2); !errors.Is(err, ErrAlarm) || len(f2.reqs) != 0 {
+		t.Fatalf("restarted after a delivered alarm: %v, requests %v", err, f2.reqs)
+	}
+	w.Close()
+
+	// An alarm whose delivery failed is resent at the next start.
+	wk2 := newKey(t)
+	tm2 := newTeam(t, 1, pubOf(wk2))
+	dir2 := t.TempDir()
+	w2 := openWitness(t, dir2, wk2)
+	f3 := newFake(t, tm2)
+	f3.tamper = func(h *teamlog.TreeHead) { h.GenesisHash[1] ^= 1 }
+	f3.failAlarm = true
+	if err := step(t, w2, f3); !errors.Is(err, ErrAlarm) {
+		t.Fatal(err)
+	}
+	w2.Close()
+	w2 = openWitness(t, dir2, wk2)
+	f4 := newFake(t, tm2)
+	if err := step(t, w2, f4); !errors.Is(err, ErrAlarm) {
+		t.Fatal(err)
+	}
+	if len(f4.alarms) != 1 || len(f4.cosigs) != 0 || slices.Contains(f4.reqs, proto.TypeGetHead) {
+		t.Fatalf("undelivered alarm: resent %d, requests %v", len(f4.alarms), f4.reqs)
+	}
+	f5 := newFake(t, tm2)
+	if err := step(t, w2, f5); !errors.Is(err, ErrAlarm) || len(f5.reqs) != 0 {
+		t.Fatalf("after redelivery: %v, %v", err, f5.reqs)
+	}
+}
+
+// TestWitnessHandover (R17): replacing witness w1 by w2: the outgoing w1
+// still co-signs the handover head (its quorum is needed), then retires
+// for good; w2, new, replays from genesis and co-signs heads that add it
+// (N5).
+func TestWitnessHandover(t *testing.T) {
+	k1, k2 := newKey(t), newKey(t)
+	tm := newTeam(t, 1, pubOf(k1))
+	tm.scope("ops")
+	w1 := openWitness(t, t.TempDir(), k1)
+	f := newFake(t, tm)
+	if err := step(t, w1, f); err != nil {
+		t.Fatal(err)
+	}
+	prev := tm.st
+	tm.push(tm.witnessSetEntry(1, pubOf(k2)))
+
+	w2 := openWitness(t, t.TempDir(), k2)
+	f.publish = false
+	if err := step(t, w2, f); err != nil {
+		t.Fatalf("new witness: %v", err)
+	}
+	f.publish = true
+	if err := step(t, w1, f); !errors.Is(err, ErrRetired) {
+		t.Fatalf("outgoing witness after the handover head: %v", err)
+	}
+	if len(f.cosigs) != 3 {
+		t.Fatalf("%d co-signatures", len(f.cosigs))
+	}
+	ch := *f.cand
+	ch.Witnesses = []wire.Signed{f.cosigs[1], f.cosigs[2]}
+	checkSig(t, f.cosigs[1], k2, ch.Head)
+	checkSig(t, f.cosigs[2], k1, ch.Head)
+	if err := teamlog.CheckHandoverHead(prev, tm.st, ch, time.Now()); err != nil {
+		t.Fatalf("handover head: %v", err)
+	}
+	// Retired for good, across a restart.
+	f2 := newFake(t, tm)
+	if err := step(t, w1, f2); !errors.Is(err, ErrRetired) || len(f2.reqs) != 0 {
+		t.Fatalf("retired witness: %v, %v", err, f2.reqs)
+	}
+}
+
+// TestWitnessStopsWhenRemoved: a witness that missed its own removal and a
+// later change (two witness changes since its last head) is no longer
+// needed by any quorum: it signs nothing and retires.
+func TestWitnessStopsWhenRemoved(t *testing.T) {
+	k1, k2, k3 := newKey(t), newKey(t), newKey(t)
+	tm := newTeam(t, 1, pubOf(k1))
+	dir := t.TempDir()
+	w1 := openWitness(t, dir, k1)
+	f := newFake(t, tm)
+	if err := step(t, w1, f); err != nil {
+		t.Fatal(err)
+	}
+	tm.push(tm.witnessSetEntry(1, pubOf(k2)))
+	tm.push(tm.witnessSetEntry(1, pubOf(k3)))
+	if err := step(t, w1, f); !errors.Is(err, ErrRetired) {
+		t.Fatalf("removed witness: %v", err)
+	}
+	if len(f.cosigs) != 1 || len(f.alarms) != 0 {
+		t.Fatalf("removed witness co-signed (%d) or alarmed (%d)", len(f.cosigs), len(f.alarms))
+	}
+	w1.Close()
+	w1 = openWitness(t, dir, k1)
+	f2 := newFake(t, tm)
+	if err := step(t, w1, f2); !errors.Is(err, ErrRetired) || len(f2.reqs) != 0 {
+		t.Fatalf("after restart: %v, %v", err, f2.reqs)
+	}
+}
+
+// TestWitnessNotYetAdded: a witness whose key is in no witness set signs
+// nothing, raises no alarm and keeps waiting.
+func TestWitnessNotYetAdded(t *testing.T) {
+	tm := newTeam(t, 1, pubOf(newKey(t)))
+	wk := newKey(t)
+	w := openWitness(t, t.TempDir(), wk)
+	f := newFake(t, tm)
+	if err := step(t, w, f); !errors.Is(err, ErrNotWitness) {
+		t.Fatalf("not a witness: %v", err)
+	}
+	if len(f.cosigs) != 0 || w.Alarmed() {
+		t.Fatal("co-signed or alarmed")
+	}
+}
+
+// TestWitnessCode: the witness code round-trips and refuses garbage.
+func TestWitnessCode(t *testing.T) {
+	srv := ServerInfo{Addr: "192.0.2.7:7443", Node: pubOf(newKey(t)), Knock: bytes.Repeat([]byte{7}, 32)}
+	got, err := ParseCode(EncodeCode(srv))
+	if err != nil || got.Addr != srv.Addr || !got.Node.Equal(srv.Node) || !bytes.Equal(got.Knock, srv.Knock) {
+		t.Fatalf("round trip: %v %+v", err, got)
+	}
+	for _, bad := range []string{"", "coffer-bootstrap-1:AAAA", CodePrefix + "!!", CodePrefix + "AAAA",
+		EncodeCode(ServerInfo{Addr: "example.com:7443", Node: srv.Node, Knock: srv.Knock}),
+		EncodeCode(ServerInfo{Addr: srv.Addr, Node: srv.Node, Knock: []byte{1}})} {
+		if _, err := ParseCode(bad); err == nil {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+}
+
+// TestInitKey: Init creates a user-only key once; LoadKey reads it.
+func TestInitKey(t *testing.T) {
+	dir := t.TempDir() + "/w"
+	pub, err := Init(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, err := LoadKey(dir)
+	if err != nil || !pubOf(k).Equal(pub) {
+		t.Fatalf("LoadKey: %v", err)
+	}
+	if _, err := Init(dir); err == nil {
+		t.Fatal("Init twice")
+	}
+}
+
+// ---- tests: the witness against the real server, over the network ----
+
+type live struct {
+	t     *testing.T
+	tm    *team
+	s     *server.Server
+	addr  string
+	knock []byte
+}
+
+// startLive starts a real server on loopback and runs the bootstrap and
+// genesis of tm through it.
+func startLive(t *testing.T, tm *team) *live {
+	t.Helper()
+	dir := t.TempDir()
+	skey := make([]byte, 32)
+	rand.Read(skey)
+	token, kk, err := server.Init(dir, skey, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := server.New(server.Config{Dir: dir, NodeKey: tm.node, StorageKey: skey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := transport.Listen("127.0.0.1:0", s.TLSConfig(), knock.NewChecker(s.KnockKeys))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(ctx, ln) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("Serve: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Error("Serve did not return")
+		}
+		s.Close()
+	})
+	l := &live{t: t, tm: tm, s: s, addr: ln.Addr().String(), knock: kk}
+	c := l.dial(tm.f1.Sign)
+	defer c.Close()
+	l.rt(c, proto.TypeBootstrap, proto.Bootstrap{Token: token}.Marshal())
+	l.rt(c, proto.TypeAppendLog, tm.entries[0])
+	return l
+}
+
+func (l *live) info() ServerInfo {
+	return ServerInfo{Addr: l.addr, Node: pubOf(l.tm.node), Knock: l.knock}
+}
+
+func (l *live) dial(key ed25519.PrivateKey) *transport.Conn {
+	l.t.Helper()
+	c, err := DialServer(context.Background(), l.info(), key)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	return c
+}
+
+func (l *live) rt(c *transport.Conn, typ uint16, body []byte) []byte {
+	l.t.Helper()
+	c.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := c.WriteFrame(typ, body); err != nil {
+		l.t.Fatal(err)
+	}
+	rt, rb, err := c.ReadFrame()
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	if rt != proto.Resp(typ) {
+		e, _ := proto.UnmarshalError(rb)
+		l.t.Fatalf("request %d: %v", typ, e)
+	}
+	return rb
+}
+
+// append appends e as founder f1 and mirrors it.
+func (l *live) append(e teamlog.Entry) {
+	l.t.Helper()
+	b := l.tm.push(e)
+	c := l.dial(l.tm.f1.Sign)
+	defer c.Close()
+	l.rt(c, proto.TypeAppendLog, b)
+}
+
+func (l *live) heads() proto.Heads {
+	l.t.Helper()
+	c := l.dial(l.tm.f1.Sign)
+	defer c.Close()
+	hs, err := proto.UnmarshalHeads(l.rt(c, proto.TypeGetHead, nil))
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	return hs
+}
+
+// stepLive dials as the witness and runs one Step.
+func (l *live) stepLive(w *Witness, key ed25519.PrivateKey) error {
+	l.t.Helper()
+	c := l.dial(key)
+	defer c.Close()
+	return step(l.t, w, c)
+}
+
+// TestServerCoSignedByWitness: the real witness co-signs the real
+// server's heads over the network, and clients accept them.
+func TestServerCoSignedByWitness(t *testing.T) {
+	wk := newKey(t)
+	tm := newTeam(t, 1, pubOf(wk))
+	l := startLive(t, tm)
+	w := openWitness(t, t.TempDir(), wk)
+	if err := l.stepLive(w, wk); err != nil {
+		t.Fatal(err)
+	}
+	hs := l.heads()
+	if hs.Published == nil || hs.Published.Head.Size != 1 {
+		t.Fatalf("not published: %+v", hs.Published)
+	}
+	if err := teamlog.CheckHead(nil, tm.st, *hs.Published, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	prev := tm.st
+	l.append(tm.scopeEntry("ops", tm.f1, tm.f2))
+	if err := l.stepLive(w, wk); err != nil {
+		t.Fatal(err)
+	}
+	hs = l.heads()
+	if hs.Published == nil || hs.Published.Head.Size != 2 {
+		t.Fatalf("extension not published: %+v", hs.Published)
+	}
+	if err := teamlog.CheckHead(prev, tm.st, *hs.Published, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestServerWaitsForQuorum: with quorum 2 and one witness running (Run,
+// the real loop over the network), the head is not published; the
+// second witness's co-signature publishes it.
+func TestServerWaitsForQuorum(t *testing.T) {
+	k1, k2 := newKey(t), newKey(t)
+	tm := newTeam(t, 2, pubOf(k1), pubOf(k2))
+	l := startLive(t, tm)
+	w1 := openWitness(t, t.TempDir(), k1)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- w1.Run(ctx, l.info(), 20*time.Millisecond) }()
+	deadline := time.Now().Add(10 * time.Second)
+	for w1.Size() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if w1.Size() != 1 {
+		t.Fatal("the running witness never co-signed")
+	}
+	time.Sleep(200 * time.Millisecond) // several more rounds
+	if hs := l.heads(); hs.Published != nil {
+		t.Fatal("head published with one co-signature of a quorum of 2")
+	}
+	w2 := openWitness(t, t.TempDir(), k2)
+	if err := l.stepLive(w2, k2); err != nil {
+		t.Fatal(err)
+	}
+	hs := l.heads()
+	if hs.Published == nil {
+		t.Fatal("head not published with the quorum")
+	}
+	if err := teamlog.CheckHead(nil, tm.st, *hs.Published, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not stop")
+	}
+	// Run kept the server's current knock key (the bootstrap key is
+	// replaced at genesis).
+	if bytes.Equal(w1.Server().Knock, l.knock) {
+		t.Fatal("the witness did not fetch the team knock key")
+	}
+}
+
+// TestServerHandover (R17): the real server publishes the handover head
+// only with the old and the new witness's co-signatures; the outgoing
+// witness then retires.
+func TestServerHandover(t *testing.T) {
+	k1, k2 := newKey(t), newKey(t)
+	tm := newTeam(t, 1, pubOf(k1))
+	l := startLive(t, tm)
+	w1 := openWitness(t, t.TempDir(), k1)
+	if err := l.stepLive(w1, k1); err != nil {
+		t.Fatal(err)
+	}
+	prev := tm.st
+	l.append(tm.witnessSetEntry(1, pubOf(k2)))
+	w2 := openWitness(t, t.TempDir(), k2)
+	if err := l.stepLive(w2, k2); err != nil {
+		t.Fatal(err)
+	}
+	if hs := l.heads(); hs.Published.Head.Size != 1 {
+		t.Fatal("handover head published with the new set only")
+	}
+	if err := l.stepLive(w1, k1); !errors.Is(err, ErrRetired) {
+		t.Fatalf("outgoing witness: %v", err)
+	}
+	hs := l.heads()
+	if hs.Published.Head.Size != 2 {
+		t.Fatal("handover head not published with both quorums")
+	}
+	if err := teamlog.CheckHandoverHead(prev, tm.st, *hs.Published, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// The new witness alone carries the next heads.
+	l.append(tm.scopeEntry("ops", tm.f1, tm.f2))
+	if err := l.stepLive(w2, k2); err != nil {
+		t.Fatal(err)
+	}
+	if hs := l.heads(); hs.Published.Head.Size != 3 {
+		t.Fatal("post-handover head not published")
+	}
+}
+
+// TestServerReceivesAlarm: the real server accepts a witness's signed
+// alarm and delivers it to every team admin's mailbox.
+func TestServerReceivesAlarm(t *testing.T) {
+	wk := newKey(t)
+	tm := newTeam(t, 1, pubOf(wk))
+	l := startLive(t, tm)
+	w := openWitness(t, t.TempDir(), wk)
+	if err := l.stepLive(w, wk); err != nil {
+		t.Fatal(err)
+	}
+	c := l.dial(wk)
+	defer c.Close()
+	w.raise("test: a rule broken", nil) // records it; sendAlarm delivers it
+	if err := w.sendAlarm(context.Background(), c); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []*identity.Identity{tm.f1, tm.f2} {
+		mc := l.dial(f.Sign)
+		r, err := proto.UnmarshalSyncResp(l.rt(mc, proto.TypeSync, proto.Sync{}.Marshal()))
+		mc.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, m := range r.Mail {
+			if m.Kind != proto.MailAlarm {
+				continue
+			}
+			s, err := wire.UnmarshalSigned(m.Body)
+			if err != nil || s.Verify(pubOf(wk)) != nil || s.Domain != proto.DomainAlarm {
+				t.Fatalf("alarm mail: %v", err)
+			}
+			found = true
+		}
+		if !found {
+			t.Fatal("alarm not delivered to a team admin")
+		}
+	}
+}

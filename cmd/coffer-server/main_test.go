@@ -17,6 +17,7 @@ import (
 
 	"coffer/internal/team/server"
 	"coffer/internal/team/wire"
+	"coffer/internal/team/witness"
 )
 
 type syncBuf struct {
@@ -196,5 +197,87 @@ func TestServeRefusesSharedKeyFile(t *testing.T) {
 	err = serve(ctx, dir, &bytes.Buffer{})
 	if err == nil || !strings.Contains(err.Error(), storageKeyFile) {
 		t.Fatalf("serve with a shared key file: %v", err)
+	}
+}
+
+// TestWitnessCommands: witness-code gives the server's address, node key
+// and current knock key (while serve holds the directory); witness init
+// makes a user-only key once and prints its public key and fingerprint;
+// witness run refuses a bad code and needs one the first time.
+func TestWitnessCommands(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "srv")
+	addr := freePort(t)
+	var out bytes.Buffer
+	if err := run([]string{"init", "--dir", dir, "--listen", addr}, &out); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	_, node, kk, _, err := ParseBootstrapCode(lines[len(lines)-1])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// witness-code works while serve runs (it takes no lock).
+	ctx, cancel := context.WithCancel(context.Background())
+	var sout syncBuf
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, dir, &sout) }()
+	for deadline := time.Now().Add(10 * time.Second); !strings.Contains(sout.String(), "serving on"); {
+		if time.Now().After(deadline) {
+			t.Fatal("serve did not start")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	out.Reset()
+	if err := run([]string{"witness-code", "--dir", dir}, &out); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	lines = strings.Split(strings.TrimSpace(out.String()), "\n")
+	srv, err := witness.ParseCode(lines[len(lines)-1])
+	if err != nil || srv.Addr != addr || !srv.Node.Equal(node) || !bytes.Equal(srv.Knock, kk) {
+		t.Fatalf("witness code: %v %+v", err, srv)
+	}
+	out.Reset()
+	if err := run([]string{"witness-code", "--dir", dir, "--public", "192.0.2.9:7443"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	lines = strings.Split(strings.TrimSpace(out.String()), "\n")
+	if srv, err := witness.ParseCode(lines[len(lines)-1]); err != nil || srv.Addr != "192.0.2.9:7443" {
+		t.Fatalf("--public: %v %q", err, srv.Addr)
+	}
+	for _, p := range []string{"example.com:1", "0.0.0.0:7443"} {
+		if err := run([]string{"witness-code", "--dir", dir, "--public", p}, &out); err == nil {
+			t.Fatalf("--public %q accepted", p)
+		}
+	}
+
+	wdir := filepath.Join(t.TempDir(), "wit")
+	out.Reset()
+	if err := run([]string{"witness", "init", "--dir", wdir}, &out); err != nil {
+		t.Fatal(err)
+	}
+	k, err := witness.LoadKey(wdir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := k.Public().(ed25519.PublicKey)
+	if !strings.Contains(out.String(), hex.EncodeToString(pub)) || !strings.Contains(out.String(), witness.Fingerprint(pub)) {
+		t.Fatalf("witness init output: %q", out.String())
+	}
+	if err := run([]string{"witness", "init", "--dir", wdir}, &out); err == nil {
+		t.Fatal("second witness init succeeded")
+	}
+	if err := run([]string{"witness", "run", "--dir", wdir, "--server", "coffer-witness-1:AAAA"}, &out); err == nil {
+		t.Fatal("bad witness code accepted")
+	}
+	if err := run([]string{"witness", "run", "--dir", wdir}, &out); err == nil || !strings.Contains(err.Error(), "no server") {
+		t.Fatalf("run without a code: %v", err)
+	}
+	if err := run([]string{"witness", "run", "--dir", t.TempDir()}, &out); err == nil {
+		t.Fatal("run without a key succeeded")
 	}
 }

@@ -6,7 +6,11 @@ package main_test
 //
 //   - internal/team/transport, internal/team/server and cmd/coffer-server:
 //     crypto/tls, and TCP dial and listen;
-//   - internal/team/client: crypto/tls and TCP dial only (no listen).
+//   - internal/team/client: crypto/tls and TCP dial only (no listen);
+//   - internal/team/witness: TCP dial only, through transport.Dial (the
+//     witness of spec §9.3 is a client of the team server, like
+//     internal/team/client; no crypto/tls import and no listen). Only
+//     cmd/coffer-server links it.
 //
 // Everywhere else coffer has no network transport. Its only other sockets
 // are the local agent endpoints of package internal/ipc (Unix sockets; named
@@ -121,7 +125,11 @@ var netDirs = map[string]netRights{
 	"internal/team/transport": {tls: true, dial: true, listen: true},
 	"internal/team/server":    {tls: true, dial: true, listen: true},
 	"internal/team/client":    {tls: true, dial: true},
-	"cmd/coffer-server":       {tls: true, dial: true, listen: true},
+	// The witness (spec §9.3) dials the server through transport.Dial as a
+	// client, like internal/team/client; it needs no crypto/tls import of
+	// its own and never listens.
+	"internal/team/witness": {dial: true},
+	"cmd/coffer-server":     {tls: true, dial: true, listen: true},
 }
 
 // teamClientPkg is the one network package the personal binary may link,
@@ -605,6 +613,12 @@ func TestNetGuardCatches(t *testing.T) {
 		{"file conn in transport", "internal/team/transport/t.go", `package transport; import "net"; func f() { net.FileConn(nil) }`, 1},
 		{"raw socket in server", "internal/team/server/s.go", `package server; import "syscall"; func f() { syscall.Socket(2, 1, 0) }`, 1},
 		{"ssh dial in client", "internal/team/client/c.go", `package client; import "golang.org/x/crypto/ssh"; func f() { ssh.Dial("tcp", "h:22", nil) }`, 1},
+		{"transport dial in witness", "internal/team/witness/w.go",
+			`package witness; import "coffer/internal/team/transport"; func f() { transport.Dial(nil, "", nil, nil) }`, 0},
+		{"tls in witness", "internal/team/witness/w.go", `package witness; import _ "crypto/tls"`, 1},
+		{"listen in witness", "internal/team/witness/w.go", `package witness; import "net"; func f() { net.Listen("tcp", ":1") }`, 1},
+		{"transport listen in witness", "internal/team/witness/w.go",
+			`package witness; import "coffer/internal/team/transport"; func f() { transport.Listen(":1", nil, nil) }`, 1},
 	}
 	for _, c := range cases {
 		v, err := scanNet(c.rel, []byte(c.src))

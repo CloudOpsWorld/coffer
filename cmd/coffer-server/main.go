@@ -2,6 +2,9 @@
 //
 //	coffer-server init  --dir D --listen IP:PORT [--public IP:PORT]
 //	coffer-server serve --dir D
+//	coffer-server witness-code --dir D [--public IP:PORT]
+//	coffer-server witness init --dir W
+//	coffer-server witness run  --dir W [--server CODE|-] [--poll DURATION]
 //
 // init creates the node key, the storage key, the bootstrap token and the
 // bootstrap knock key in D (which must be absent or empty), and prints the
@@ -11,12 +14,32 @@
 // and the one-time token): give it to the founders privately, as with a
 // device-transfer code.
 //
+// witness-code prints the witness code of the server in D: its address
+// (--public, default the listen address), its node key and its current
+// knock key. It reads D without its lock, so it works while serve runs.
+// The code is a secret (it holds the knock key): give it to the witness
+// operators privately. Run it again after a knock rotation if a witness
+// was offline for longer than the replaced key stays valid (24 hours).
+//
+// witness init creates a witness key in W (spec §9.3; a team admin runs
+// the witness on a host the server operator does not control) and prints
+// its public key, which the team admins put in the witness set, and its
+// fingerprint, to compare. witness run co-signs the team log's heads (see
+// package witness) until stopped. --server takes the witness code, or "-"
+// to read it from standard input (keeping it out of the process list); it
+// is stored in W (user-only), so later runs may omit it. The witness
+// fetches each new knock key from the server itself. run exits non-zero
+// when the witness raises the alarm (a rule broken or a fork; the evidence
+// is in its log and sent to the team admins), and every later run does so
+// too; it exits 0 when the witness was removed from the witness set.
+//
 // The node and storage keys are files readable by the current user only
 // (mode 0600, or on Windows a protected DACL granting only the user).
 // Sealing them with the TPM is not done yet (see known-limitations).
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -38,8 +61,10 @@ import (
 	fsx "coffer/internal/store"
 	"coffer/internal/team/knock"
 	"coffer/internal/team/server"
+	tstore "coffer/internal/team/store"
 	"coffer/internal/team/transport"
 	"coffer/internal/team/wire"
+	"coffer/internal/team/witness"
 )
 
 const (
@@ -52,13 +77,18 @@ const (
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout); err != nil {
+		if errors.Is(err, witness.ErrRetired) {
+			fmt.Fprintln(os.Stderr, "coffer-server:", err)
+			return
+		}
 		fmt.Fprintln(os.Stderr, "coffer-server:", err)
 		os.Exit(1)
 	}
 }
 
 func usage() error {
-	return errors.New("usage: coffer-server init --dir D --listen IP:PORT [--public IP:PORT] | serve --dir D")
+	return errors.New("usage: coffer-server init --dir D --listen IP:PORT [--public IP:PORT] | serve --dir D" +
+		" | witness-code --dir D [--public IP:PORT] | witness init --dir W | witness run --dir W [--server CODE|-] [--poll DURATION]")
 }
 
 func run(args []string, out io.Writer) error {
@@ -83,10 +113,127 @@ func run(args []string, out io.Writer) error {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		return serve(ctx, *dir, out)
+	case "witness-code":
+		public := fs.String("public", "", "address the witnesses dial, literal IP:PORT (default: the listen address)")
+		if err := fs.Parse(args[1:]); err != nil || *dir == "" || fs.NArg() != 0 {
+			return usage()
+		}
+		return witnessCode(*dir, *public, out)
 	case "witness":
-		return errors.New("witness: not in this version")
+		return witnessCmd(args[1:], os.Stdin, out)
 	}
 	return usage()
+}
+
+// witnessCmd runs witness init and witness run.
+func witnessCmd(args []string, in io.Reader, out io.Writer) error {
+	if len(args) == 0 {
+		return usage()
+	}
+	fs := flag.NewFlagSet("witness "+args[0], flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	dir := fs.String("dir", "", "witness directory")
+	switch args[0] {
+	case "init":
+		if err := fs.Parse(args[1:]); err != nil || *dir == "" || fs.NArg() != 0 {
+			return usage()
+		}
+		pub, err := witness.Init(*dir)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "witness public key (for the team admins' witness set): %s\n", hex.EncodeToString(pub))
+		fmt.Fprintf(out, "witness key fingerprint: %s\n", witness.Fingerprint(pub))
+		return nil
+	case "run":
+		code := fs.String("server", "", "witness code, or - to read it from standard input (default: the stored one)")
+		poll := fs.Duration("poll", witness.DefaultPoll, "how often to ask the server for a new head")
+		if err := fs.Parse(args[1:]); err != nil || *dir == "" || fs.NArg() != 0 || *poll <= 0 {
+			return usage()
+		}
+		var srv witness.ServerInfo
+		if *code != "" {
+			c := *code
+			if c == "-" {
+				line, err := bufio.NewReader(io.LimitReader(in, 4096)).ReadString('\n')
+				if err != nil && !errors.Is(err, io.EOF) {
+					return err
+				}
+				c = line
+			}
+			var err error
+			if srv, err = witness.ParseCode(c); err != nil {
+				return err
+			}
+			defer secmem.Wipe(srv.Knock)
+		}
+		key, err := witness.LoadKey(*dir)
+		if err != nil {
+			return err
+		}
+		defer secmem.Wipe(key)
+		w, err := witness.New(*dir, key)
+		if err != nil {
+			return err
+		}
+		defer w.Close()
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		fmt.Fprintf(out, "witness %s running\n", witness.Fingerprint(key.Public().(ed25519.PublicKey)))
+		err = w.Run(ctx, srv, *poll)
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			return nil // stopped by a signal
+		}
+		return err
+	}
+	return usage()
+}
+
+// witnessCode prints the witness code of the server in dir.
+func witnessCode(dir, public string, out io.Writer) error {
+	seed, err := readPrivate(filepath.Join(dir, nodeKeyFile), ed25519.SeedSize)
+	if err != nil {
+		return err
+	}
+	defer secmem.Wipe(seed)
+	skey, err := readPrivate(filepath.Join(dir, storageKeyFile), 32)
+	if err != nil {
+		return err
+	}
+	defer secmem.Wipe(skey)
+	la, err := readPrivate(filepath.Join(dir, listenFile), -1)
+	if err != nil {
+		return err
+	}
+	addr := strings.TrimSpace(string(la))
+	if public != "" {
+		addr = public
+	}
+	ap, err := literalAddr("public", addr)
+	if err != nil {
+		return err
+	}
+	if ap.Addr().Unmap().IsUnspecified() {
+		return fmt.Errorf("the listen address %s is a wildcard: give --public IP:PORT, the address the witnesses dial", addr)
+	}
+	ks, err := tstore.ReadKnockKeys(dir, skey)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		for _, k := range ks {
+			secmem.Wipe(k.Key)
+		}
+	}()
+	if len(ks) == 0 {
+		return errors.New("no knock key (run init first)")
+	}
+	priv := ed25519.NewKeyFromSeed(seed)
+	defer secmem.Wipe(priv)
+	cur := ks[len(ks)-1]
+	fmt.Fprintf(out, "witness code (secret: give it to the witness operators privately):\n%s\n",
+		witness.EncodeCode(witness.ServerInfo{Addr: ap.String(), Node: priv.Public().(ed25519.PublicKey), Knock: cur.Key}))
+	return nil
 }
 
 // serverInit is server.Init (tests replace it).

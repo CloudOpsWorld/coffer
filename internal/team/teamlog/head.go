@@ -15,10 +15,9 @@ const HeadDomain = "teamlog/head"
 
 // Head freshness (R18, spec §9.3).
 const (
-	// MaxHeadSkew is how far in the future a head's Time may be.
-	//
-	// TODO(Task 9, witness): refuse to co-sign a head whose Time is more
-	// than MaxHeadSkew from the witness's clock, in either direction.
+	// MaxHeadSkew is how far in the future a head's Time may be. A witness
+	// (package witness) refuses to co-sign a head whose Time is more than
+	// MaxHeadSkew from its own clock, in either direction.
 	MaxHeadSkew = 5 * time.Minute
 
 	// DefaultMaxHeadAge is the oldest head CheckHead accepts as the newest

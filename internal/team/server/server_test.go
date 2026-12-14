@@ -22,6 +22,7 @@ import (
 	"coffer/internal/team/teamlog"
 	"coffer/internal/team/transport"
 	"coffer/internal/team/wire"
+	"coffer/internal/team/witness"
 )
 
 // ---- fixtures ----
@@ -92,6 +93,7 @@ type fx struct {
 	f1, f2 *identity.Identity
 	m1, m2 *identity.Identity
 	m3     *identity.Identity // never a member
+	wits   map[[32]byte]*witness.Witness
 }
 
 func newFx(t *testing.T) *fx {
@@ -257,24 +259,71 @@ func (f *fx) team() {
 	f.addMember(f.m2, "m2", "ops")
 }
 
-// cosign is the test-only witness signer (R4): fetch the candidate, sign
-// it, send the CoSign frame. It returns whether the head was published.
+// handleConn is an in-process witness.Conn: each frame goes through the
+// server's dispatcher, as one session.
+type handleConn struct {
+	s    *Server
+	ss   *session
+	rt   uint16
+	rb   []byte
+	full bool
+}
+
+func (c *handleConn) SetDeadline(time.Time) error { return nil }
+
+func (c *handleConn) WriteFrame(typ uint16, body []byte) error {
+	rt, rb, _ := c.s.handle(c.ss, typ, body)
+	if rt == 0 {
+		return errors.New("session closed")
+	}
+	c.rt, c.rb, c.full = rt, rb, true
+	return nil
+}
+
+func (c *handleConn) ReadFrame() (uint16, []byte, error) {
+	if !c.full {
+		return 0, nil, errors.New("no response")
+	}
+	c.full = false
+	return c.rt, c.rb, nil
+}
+
+// cosign runs one Step of the real witness (package witness, R4) with key
+// w against the server: it verifies the log itself and co-signs the
+// candidate. Each key keeps its witness (and directory) for the test.
+// It returns whether the candidate it saw was published.
 func (f *fx) cosign(w edKey) bool {
 	f.t.Helper()
-	ss := newSession(w.pub)
-	hs, err := proto.UnmarshalHeads(f.ok(ss, proto.TypeGetHead, nil))
+	hs, err := proto.UnmarshalHeads(f.ok(f.sess(f.f1), proto.TypeGetHead, nil))
 	if err != nil {
 		f.t.Fatal(err)
 	}
 	if hs.Candidate == nil {
 		f.t.Fatal("no candidate head")
 	}
-	sig := wire.Sign(w.priv, teamlog.HeadDomain, hs.Candidate.Head.Marshal())
-	p, err := proto.UnmarshalPublished(f.ok(ss, proto.TypeCoSign, proto.Blob{Data: sig.Marshal()}.Marshal()))
+	id := wire.KeyID(w.pub)
+	wt := f.wits[id]
+	if wt == nil {
+		if wt, err = witness.New(f.t.TempDir(), w.priv); err != nil {
+			f.t.Fatal(err)
+		}
+		wt.Now, wt.Logf = f.clk.Now, f.t.Logf
+		if f.wits == nil {
+			f.wits = make(map[[32]byte]*witness.Witness)
+		}
+		f.wits[id] = wt
+		f.t.Cleanup(func() { wt.Close() })
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := wt.Step(ctx, &handleConn{s: f.s, ss: newSession(w.pub)}); err != nil && !errors.Is(err, witness.ErrRetired) {
+		f.t.Fatalf("witness: %v", err)
+	}
+	after, err := proto.UnmarshalHeads(f.ok(f.sess(f.f1), proto.TypeGetHead, nil))
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	return p.Published
+	return after.Published != nil && after.Published.Head == hs.Candidate.Head
 }
 
 func (f *fx) sync(id *identity.Identity, since, cursor uint64) proto.SyncResp {
@@ -1447,4 +1496,54 @@ func TestMailboxBounded(t *testing.T) {
 	}
 	// Strangers and witnesses cannot ack.
 	f.closed(f.sess(f.m3), proto.TypeMailAck, proto.MailAck{}.Marshal())
+}
+
+// TestWitnessOps: a witness may fetch the current knock key (in the clear
+// inside TLS: it has no encryption key) and send a signed alarm, which
+// reaches every team admin as critical mail, at most MaxHeldAlarms per
+// witness and admin. Members may not send alarms; an alarm must be signed
+// by the sending witness under proto.DomainAlarm.
+func TestWitnessOps(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	ws := newSession(f.wit.pub)
+	k, err := proto.UnmarshalWitnessKnock(f.ok(ws, proto.TypeKnockKey, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur := f.s.KnockKeys()[0]; !bytes.Equal(k.Key, cur) {
+		t.Fatal("witness knock key is not the current one")
+	}
+	if _, err := proto.UnmarshalSealed(f.ok(f.sess(f.m1), proto.TypeKnockKey, nil)); err != nil {
+		t.Fatalf("member knock key not sealed: %v", err)
+	}
+
+	alarm := func(key ed25519.PrivateKey, domain string, team [16]byte) []byte {
+		a := proto.Alarm{TeamID: team, Size: 3, Time: f.clk.Now().Unix(), Reason: "fork"}
+		return proto.Blob{Data: wire.Sign(key, domain, a.Marshal()).Marshal()}.Marshal()
+	}
+	f.closed(f.sess(f.m1), proto.TypeAlarm, alarm(f.m1.Sign, proto.DomainAlarm, testTeam))
+	f.refused(ws, proto.TypeAlarm, alarm(f.wit.priv, teamlog.HeadDomain, testTeam), proto.CodeRefused)
+	f.refused(ws, proto.TypeAlarm, alarm(newEd(t).priv, proto.DomainAlarm, testTeam), proto.CodeRefused)
+	f.refused(ws, proto.TypeAlarm, alarm(f.wit.priv, proto.DomainAlarm, [16]byte{1}), proto.CodeRefused)
+	for range MaxHeldAlarms {
+		f.ok(ws, proto.TypeAlarm, alarm(f.wit.priv, proto.DomainAlarm, testTeam))
+	}
+	f.refused(ws, proto.TypeAlarm, alarm(f.wit.priv, proto.DomainAlarm, testTeam), proto.CodeFull)
+	for _, admin := range []*identity.Identity{f.f1, f.f2} {
+		n := 0
+		for _, m := range f.sync(admin, 0, 0).Mail {
+			if m.Kind == proto.MailAlarm {
+				n++
+			}
+		}
+		if n != MaxHeldAlarms {
+			t.Fatalf("%d alarms in a team admin's mailbox", n)
+		}
+	}
+	for _, m := range f.sync(f.m1, 0, 0).Mail {
+		if m.Kind == proto.MailAlarm {
+			t.Fatal("alarm delivered to a non-admin member")
+		}
+	}
 }
