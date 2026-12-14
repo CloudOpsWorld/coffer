@@ -1047,6 +1047,11 @@ func TestPasswdCommittedNotReportedLocked(t *testing.T) {
 	if err := c.Passwd(pass, next); err != nil {
 		t.Fatalf("committed passwd answered %v; want success (with an audit error)", err)
 	}
+	// The lock found s.mu busy: the wiped vault is closed later, by the
+	// settler or by the next request's lockMu, and that close wipes every
+	// parked secret, an unlock's passphrase included (then "locked"). Let
+	// the close happen before unlocking.
+	waitClosed(t, e)
 	if _, err := c.Unlock(next); err != nil {
 		t.Fatalf("unlock with the new passphrase: %v", err)
 	}
