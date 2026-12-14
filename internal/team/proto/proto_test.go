@@ -42,7 +42,8 @@ func TestRoundTrips(t *testing.T) {
 		{Sealed{N: 3, Sealed: []byte("s")}, func(b []byte) (any, error) { return UnmarshalSealed(b) }},
 		{LogEntries{Entries: [][]byte{[]byte("a"), []byte("bc")}}, func(b []byte) (any, error) { return UnmarshalLogEntries(b) }},
 		{WitnessKnock{Created: 5, Key: make([]byte, 32)}, func(b []byte) (any, error) { return UnmarshalWitnessKnock(b) }},
-		{Alarm{TeamID: [16]byte{1}, Size: 3, Time: 4, Reason: "fork", Signed: MarshalCoSigned(ch), Seen: []byte("s")},
+		{Alarm{TeamID: [16]byte{1}, Size: 3, Time: 4, Reason: "fork", Signed: MarshalCoSigned(ch), Seen: []byte("s"),
+			HasEntry: true, EntryIndex: 7, EntryHash: [32]byte{5}},
 			func(b []byte) (any, error) { return UnmarshalAlarm(b) }},
 	}
 	for _, c := range cases {

@@ -179,9 +179,17 @@ func witnessCmd(args []string, in io.Reader, out io.Writer) error {
 			return err
 		}
 		defer w.Close()
+		if srv.Addr != "" {
+			if err := w.Pin(srv.TeamID, srv.Genesis); err != nil {
+				return err
+			}
+		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		fmt.Fprintf(out, "witness %s running\n", witness.Fingerprint(key.Public().(ed25519.PublicKey)))
+		if team, gen, ok := w.Pinned(); ok {
+			fmt.Fprintf(out, "pinned team id %s, genesis hash %s\n", hex.EncodeToString(team[:]), hex.EncodeToString(gen[:]))
+		}
 		err = w.Run(ctx, srv, *poll)
 		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 			return nil // stopped by a signal

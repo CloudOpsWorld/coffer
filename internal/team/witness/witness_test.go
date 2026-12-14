@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -286,6 +287,10 @@ func (f *fake) handle(typ uint16, body []byte) (uint16, []byte) {
 		if err != nil {
 			return perr(proto.CodeMalformed, err.Error())
 		}
+		// As the real server: an alarm must name this server's team.
+		if a, err := proto.UnmarshalAlarm(s.Body); err != nil || a.TeamID != f.tm.st.TeamID {
+			return perr(proto.CodeRefused, "alarm: for another team")
+		}
 		f.alarms = append(f.alarms, s)
 		return proto.Resp(typ), []byte{}
 	}
@@ -356,6 +361,9 @@ func requireAlarm(t testing.TB, err error, f *fake, w *Witness, signedBefore int
 	}
 	if !strings.Contains(a.Reason, want) {
 		t.Fatalf("alarm reason %q does not say %q", a.Reason, want)
+	}
+	if team, _, ok := w.Pinned(); !ok || a.TeamID != team {
+		t.Fatalf("alarm for team %x, pinned %x", a.TeamID, team)
 	}
 	if !w.Alarmed() {
 		t.Fatal("alarm not recorded")
@@ -505,7 +513,8 @@ func TestWitnessRefusesRollback(t *testing.T) {
 func TestWitnessRefusesRuleBreak(t *testing.T) {
 	wk := newKey(t)
 	tm := newTeam(t, 1, pubOf(wk))
-	w := openWitness(t, t.TempDir(), wk, tm)
+	dir := t.TempDir()
+	w := openWitness(t, dir, wk, tm)
 	f := newFake(t, tm)
 	if err := step(t, w, f); err != nil {
 		t.Fatal(err)
@@ -516,6 +525,28 @@ func TestWitnessRefusesRuleBreak(t *testing.T) {
 	}
 	f.serve = append(slices.Clone(tm.entries), bad.Marshal())
 	requireAlarm(t, step(t, w, f), f, w, 1, wk, "rule")
+
+	// Evidence (I3): the alarm names the entry (index, EntryHash) and
+	// carries the server-signed candidate head that covers it; the entry's
+	// bytes are kept, user-only, in the witness directory.
+	a, err := proto.UnmarshalAlarm(f.alarms[0].Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !a.HasEntry || a.EntryIndex != 1 || a.EntryHash != teamlog.EntryHash(bad.Kind, bad.Body) {
+		t.Fatalf("alarm entry evidence: %v %d %x", a.HasEntry, a.EntryIndex, a.EntryHash)
+	}
+	seen, err := proto.UnmarshalCoSigned(a.Seen)
+	if err != nil || seen.Head.Size != 2 || seen.Head != f.cand.Head {
+		t.Fatalf("alarm seen head: %v %+v", err, seen.Head)
+	}
+	if err := seen.Server.Verify(pubOf(tm.node)); err != nil {
+		t.Fatalf("seen head not server-signed: %v", err)
+	}
+	raw, err := readFile(filepath.Join(dir, evidenceDir, fmt.Sprintf("entry-%020d", 1)), proto.MaxFrame, true)
+	if err != nil || !bytes.Equal(raw, bad.Marshal()) {
+		t.Fatalf("evidence file: %v", err)
+	}
 }
 
 // TestWitnessRefusesOtherTeam (R10, R19): a head for another team id or
@@ -989,7 +1020,7 @@ func TestServerReceivesAlarm(t *testing.T) {
 	}
 	c := l.dial(wk)
 	defer c.Close()
-	w.raise("test: a rule broken", nil) // records it; sendAlarm delivers it
+	w.raise(&alarmError{reason: "test: a rule broken"}) // records it; sendAlarm delivers it
 	if err := w.sendAlarm(context.Background(), c); err != nil {
 		t.Fatal(err)
 	}
@@ -1062,7 +1093,14 @@ func TestWitnessPinsGenesis(t *testing.T) {
 				other := &team{st: &pinned}
 				w := openWitness(t, t.TempDir(), wk, other)
 				f := newFake(t, fakeTeam)
-				requireAlarm(t, step(t, w, f), f, w, 0, wk, "pinned")
+				// The alarm names the pinned team, which this server is
+				// not: it refuses it (it has no admins of that team).
+				if err := step(t, w, f); !errors.Is(err, ErrAlarm) || !strings.Contains(err.Error(), "pinned") {
+					t.Fatalf("other team: %v", err)
+				}
+				if !w.Alarmed() || len(f.cosigs) != 0 || len(f.alarms) != 0 || !f.sent(proto.TypeAlarm) {
+					t.Fatal("other team: not alarmed, or co-signed, or no alarm sent")
+				}
 				return
 			}
 			w := openWitness(t, t.TempDir(), wk, mine)
@@ -1101,5 +1139,161 @@ func TestWitnessPinsGenesis(t *testing.T) {
 	}
 	if err := step(t, w, f); err != nil {
 		t.Fatalf("pin lost on restart: %v", err)
+	}
+}
+
+// TestServerForeignGenesisAlarm (R29, I1): a real server serving another
+// genesis under the pinned team id: the witness raises the alarm, and the
+// server accepts it (it names the pinned team) and stores it as admin mail.
+func TestServerForeignGenesisAlarm(t *testing.T) {
+	wk := newKey(t)
+	mine := newTeam(t, 1, pubOf(wk))
+	other := newTeam(t, 1, pubOf(wk)) // same team id, another genesis
+	l := startLive(t, other)
+	w := openWitness(t, t.TempDir(), wk, mine)
+	if err := l.stepLive(w, wk); !errors.Is(err, ErrAlarm) || !strings.Contains(err.Error(), "pinned") {
+		t.Fatalf("foreign genesis: %v", err)
+	}
+	mc := l.dial(other.f1.Sign)
+	defer mc.Close()
+	r, err := proto.UnmarshalSyncResp(l.rt(mc, proto.TypeSync, proto.Sync{}.Marshal()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range r.Mail {
+		if m.Kind != proto.MailAlarm {
+			continue
+		}
+		s, err := wire.UnmarshalSigned(m.Body)
+		if err != nil || s.Verify(pubOf(wk)) != nil {
+			t.Fatalf("alarm mail: %v", err)
+		}
+		a, err := proto.UnmarshalAlarm(s.Body)
+		if err != nil || a.TeamID != mine.st.TeamID || !a.HasEntry || a.EntryIndex != 0 ||
+			a.EntryHash != teamlog.EntryHash(teamlog.KindGenesis, mustEntry(t, other.entries[0]).Body) {
+			t.Fatalf("alarm: %v %+v", err, a)
+		}
+		return
+	}
+	t.Fatal("alarm not stored for the team admins")
+}
+
+func mustEntry(t testing.TB, b []byte) teamlog.Entry {
+	t.Helper()
+	e, err := teamlog.UnmarshalEntry(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
+}
+
+// TestWitnessUnsignedPublishedNoEligibility (I2, N2): a published head
+// without a valid server signature does not count as the last published
+// head, so an older unsigned one cannot make a replaced witness eligible
+// as outgoing.
+func TestWitnessUnsignedPublishedNoEligibility(t *testing.T) {
+	k1, k2 := newKey(t), newKey(t)
+	tm := newTeam(t, 1, pubOf(k1))
+	w1 := openWitness(t, t.TempDir(), k1, tm)
+	f := newFake(t, tm)
+	if err := step(t, w1, f); err != nil {
+		t.Fatal(err)
+	}
+	old := *f.published // size 1, epoch 0: w1 was in the set
+	tm.push(tm.witnessSetEntry(1, pubOf(k2)))
+	w2 := openWitness(t, t.TempDir(), k2, tm)
+	if err := step(t, w2, f); err != nil { // the handover head (quorum 1 of each set in the fake)
+		t.Fatal(err)
+	}
+	// The server shows the old size-1 head again, but unsigned.
+	old.Server = wire.Sign(newKey(t), teamlog.HeadDomain, old.Head.Marshal())
+	f.published = &old
+	n := len(f.cosigs)
+	if err := step(t, w1, f); !errors.Is(err, ErrRetired) {
+		t.Fatalf("replaced witness with an unsigned old published head: %v", err)
+	}
+	if len(f.cosigs) != n || len(f.alarms) != 0 {
+		t.Fatal("the replaced witness co-signed or alarmed")
+	}
+}
+
+// TestWitnessAlarmSaveRetried (minor): a failed alarm write is retried;
+// while unsaved the witness signs nothing and every step retries it.
+func TestWitnessAlarmSaveRetried(t *testing.T) {
+	wk := newKey(t)
+	tm := newTeam(t, 1, pubOf(wk))
+	dir := t.TempDir()
+	w := openWitness(t, dir, wk, tm)
+	fails := 2
+	saveHook = func() error {
+		if fails > 0 {
+			fails--
+			return errors.New("disk full (test)")
+		}
+		return nil
+	}
+	defer func() { saveHook = nil }()
+	f := newFake(t, tm)
+	f.tamper = func(h *teamlog.TreeHead) { h.TeamID[2] ^= 1 }
+	requireAlarm(t, step(t, w, f), f, w, 0, wk, "another team")
+	if b, err := readFile(filepath.Join(dir, alarmFile), 64<<10, false); err != nil || b == nil {
+		t.Fatalf("alarm not saved after retries: %v", err)
+	}
+
+	wk2 := newKey(t)
+	tm2 := newTeam(t, 1, pubOf(wk2))
+	dir2 := t.TempDir()
+	w2 := openWitness(t, dir2, wk2, tm2)
+	saveHook = func() error { return errors.New("disk gone (test)") }
+	f2 := newFake(t, tm2)
+	f2.tamper = func(h *teamlog.TreeHead) { h.TeamID[2] ^= 1 }
+	if err := step(t, w2, f2); !errors.Is(err, ErrAlarm) || len(f2.cosigs) != 0 {
+		t.Fatalf("unsaved alarm: %v", err)
+	}
+	if b, _ := readFile(filepath.Join(dir2, alarmFile), 64<<10, false); b != nil {
+		t.Fatal("alarm saved despite the failing disk")
+	}
+	saveHook = nil
+	if err := step(t, w2, newFake(t, tm2)); !errors.Is(err, ErrAlarm) {
+		t.Fatal(err)
+	}
+	if b, err := readFile(filepath.Join(dir2, alarmFile), 64<<10, false); err != nil || b == nil {
+		t.Fatal("unsaved alarm not retried at the next step")
+	}
+}
+
+// TestRunRetriesAlarmDelivery (minor): Run keeps trying to deliver an
+// undelivered alarm for a bounded time, then exits with ErrAlarm.
+func TestRunRetriesAlarmDelivery(t *testing.T) {
+	wk := newKey(t)
+	tm := newTeam(t, 1, pubOf(wk))
+	w := openWitness(t, t.TempDir(), wk, tm)
+	f := newFake(t, tm)
+	f.tamper = func(h *teamlog.TreeHead) { h.GenesisHash[2] ^= 1 }
+	f.failAlarm = true
+	if err := step(t, w, f); !errors.Is(err, ErrAlarm) {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	tries := 0
+	w.Logf = func(format string, a ...any) {
+		if strings.Contains(format, "could not be sent") {
+			mu.Lock()
+			tries++
+			mu.Unlock()
+		}
+	}
+	defer func(d time.Duration) { AlarmDeliveryWindow = d }(AlarmDeliveryWindow)
+	AlarmDeliveryWindow = 300 * time.Millisecond
+	start := time.Now()
+	srv := ServerInfo{Addr: "127.0.0.1:1", Node: pubOf(tm.node), Knock: make([]byte, 32), TeamID: tm.st.TeamID, Genesis: tm.st.GenesisHash}
+	err := w.Run(context.Background(), srv, 20*time.Millisecond)
+	if !errors.Is(err, ErrAlarm) || time.Since(start) < AlarmDeliveryWindow {
+		t.Fatalf("Run: %v after %v", err, time.Since(start))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if tries < 2 {
+		t.Fatalf("%d delivery attempts", tries)
 	}
 }

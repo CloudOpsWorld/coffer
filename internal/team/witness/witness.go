@@ -79,6 +79,7 @@ const (
 	serverFile  = "server"      // the server's address, node key and knock key (secret)
 	pinFile     = "pin"         // the pinned team id and genesis hash (R29)
 	logDir      = "log"         // entry i in log/<i as 20 digits>, as received
+	evidenceDir = "evidence"    // a refused entry i in evidence/entry-<i as 20 digits>, as received
 	lockFile    = "lock"
 )
 
@@ -91,6 +92,18 @@ const (
 	// and an honest head must be co-signed within the 15-minute age limit.
 	DefaultPoll = 30 * time.Second
 )
+
+// AlarmDeliveryWindow is how long Run keeps trying to deliver an
+// undelivered alarm before it exits with ErrAlarm (it is sent again at
+// every later start). A variable for tests.
+var AlarmDeliveryWindow = 10 * time.Minute
+
+// saveHook, when set, runs before each alarm write; an error makes the
+// write fail (tests).
+var saveHook func() error
+
+// alarmSaveTries is how often raise tries to write the alarm.
+const alarmSaveTries = 3
 
 var (
 	// ErrAlarm: the witness raised the alarm and will never sign again.
@@ -128,6 +141,7 @@ type alarmRec struct {
 	reason    string
 	signed    []byte // wire.Signed under proto.DomainAlarm, marshalled
 	delivered bool
+	saved     bool // on disk; until then every Step retries the write
 }
 
 // Witness co-signs one team's log heads. Use New, then Step or Run; Close
@@ -178,6 +192,12 @@ func New(dir string, key ed25519.PrivateKey) (*Witness, error) {
 	if err := w.load(); err != nil {
 		unlock()
 		return nil, err
+	}
+	// The directory must take writes: an alarm that cannot be saved would
+	// not survive a restart. Fail loudly now rather than then.
+	if err := tstore.WriteAtomic(w.path("probe"), []byte("ok\n")); err != nil {
+		unlock()
+		return nil, fmt.Errorf("witness: %s is not writable (an alarm could not be saved): %w", dir, err)
 	}
 	return w, nil
 }
@@ -285,9 +305,9 @@ func (w *Witness) load() error {
 		sb := d.Bytes(proto.MaxBodyAlarm)
 		if d.Done() != nil {
 			// Unreadable, but present: still alarmed.
-			w.alarm = &alarmRec{reason: "alarm file unreadable", delivered: true}
+			w.alarm = &alarmRec{reason: "alarm file unreadable", delivered: true, saved: true}
 		} else {
-			w.alarm = &alarmRec{signed: sb, delivered: delivered, reason: alarmReason(sb)}
+			w.alarm = &alarmRec{signed: sb, delivered: delivered, reason: alarmReason(sb), saved: true}
 		}
 	}
 	if b, err := readFile(w.path(retiredFile), 4096, false); err != nil {
@@ -423,6 +443,13 @@ func (w *Witness) Pin(team [16]byte, genesis [32]byte) error {
 	return w.pin(team, genesis)
 }
 
+// Pinned returns the pinned team id and genesis hash, if any.
+func (w *Witness) Pinned() (team [16]byte, genesis [32]byte, ok bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.pinTeam, w.pinGen, w.pinned
+}
+
 func (w *Witness) pin(team [16]byte, genesis [32]byte) error {
 	if team == ([16]byte{}) || genesis == ([32]byte{}) {
 		return errors.New("witness: pin: empty team id or genesis hash")
@@ -480,6 +507,8 @@ func rpc(ctx context.Context, c Conn, typ uint16, body []byte) ([]byte, error) {
 type alarmError struct {
 	reason string
 	seen   *teamlog.CoSigned
+	entry  []byte // the refused entry's bytes, if an entry was refused
+	index  uint64
 }
 
 func (e *alarmError) Error() string { return e.reason }
@@ -500,6 +529,9 @@ func (w *Witness) Step(ctx context.Context, c Conn) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.alarm != nil {
+		if !w.alarm.saved {
+			w.saveAlarmRetry()
+		}
 		if !w.alarm.delivered {
 			w.sendAlarm(ctx, c)
 		}
@@ -517,7 +549,7 @@ func (w *Witness) Step(ctx context.Context, c Conn) error {
 	err := w.step(ctx, c)
 	var ae *alarmError
 	if errors.As(err, &ae) {
-		w.raise(ae.reason, ae.seen)
+		w.raise(ae)
 		w.sendAlarm(ctx, c)
 		return w.alarmErr()
 	}
@@ -542,18 +574,24 @@ func (w *Witness) step(ctx context.Context, c Conn) error {
 	if hs.Published != nil && hs.Published.Head.Size > target {
 		target = hs.Published.Head.Size
 	}
-	if err := w.fetch(ctx, c, target); err != nil {
+	if err := w.fetch(ctx, c, target, hs.Candidate); err != nil {
 		return err
 	}
 	if w.st == nil {
 		return nil // no log yet
 	}
+	// Only a published head with a valid server signature counts as the
+	// last published head (N2): an unsigned one must not make a replaced
+	// witness eligible as outgoing.
 	pubSize, hasPub := uint64(0), false
 	if p := hs.Published; p != nil {
-		if err := w.checkPublished(p); err != nil {
+		ok, err := w.checkPublished(p)
+		if err != nil {
 			return err
 		}
-		pubSize, hasPub = p.Head.Size, true
+		if ok {
+			pubSize, hasPub = p.Head.Size, true
+		}
 	}
 	if hs.Candidate == nil {
 		return nil
@@ -561,8 +599,10 @@ func (w *Witness) step(ctx context.Context, c Conn) error {
 	return w.cosign(ctx, c, hs.Candidate, pubSize, hasPub)
 }
 
-// fetch fetches, checks and persists the entries up to size target.
-func (w *Witness) fetch(ctx context.Context, c Conn, target uint64) error {
+// fetch fetches, checks and persists the entries up to size target. cand
+// (may be nil) is the candidate head, kept as evidence when it covers an
+// entry the witness refuses.
+func (w *Witness) fetch(ctx context.Context, c Conn, target uint64, cand *teamlog.CoSigned) error {
 	for n := uint64(len(w.leaves)); n < target; n = uint64(len(w.leaves)) {
 		rb, err := rpc(ctx, c, proto.TypeGetLog, proto.GetLog{From: n, To: target}.Marshal())
 		if err != nil {
@@ -577,6 +617,11 @@ func (w *Witness) fetch(ctx context.Context, c Conn, target uint64) error {
 		}
 		for _, raw := range le.Entries {
 			if err := w.accept(raw); err != nil {
+				var ae *alarmError
+				if errors.As(err, &ae) {
+					ae.entry, ae.index = raw, uint64(len(w.leaves))
+					ae.seen = w.coveringHead(cand, ae.index)
+				}
 				return err
 			}
 		}
@@ -613,33 +658,45 @@ func (w *Witness) accept(raw []byte) error {
 	return nil
 }
 
+// coveringHead returns cand (without witness signatures) as evidence for
+// a refused entry i if it covers i and carries a valid server signature
+// by a log node of the witness's state before i; nil otherwise (for the
+// genesis there is no state to check it against).
+func (w *Witness) coveringHead(cand *teamlog.CoSigned, i uint64) *teamlog.CoSigned {
+	if cand == nil || w.st == nil || cand.Head.Size <= i || w.checkServerSig(cand) != nil {
+		return nil
+	}
+	return strip(cand)
+}
+
 // checkPublished compares a published head (co-signed by others) with the
 // witness's own log: a different root at a size it verified is a fork. A
 // head without a valid server signature by a log node of the witness's
 // state proves nothing (and an honest old head can fail after a node-set
 // change), so it is logged and skipped, never alarmed on (N2: alarms rest
-// on signed heads only).
-func (w *Witness) checkPublished(p *teamlog.CoSigned) error {
+// on signed heads only). It reports whether the head was verified (now or
+// earlier).
+func (w *Witness) checkPublished(p *teamlog.CoSigned) (bool, error) {
 	h := p.Head
 	if w.pubSeen == [2]uint64{h.Size, 1} && w.pubRoot == h.Root {
-		return nil
+		return true, nil // verified earlier (only verified heads are cached)
 	}
 	if err := w.checkServerSig(p); err != nil {
 		w.logf("witness: ignoring a published head (size %d) without a valid server signature: %v", h.Size, err)
-		return nil
+		return false, nil
 	}
 	seen := strip(p)
 	if h.TeamID != w.st.TeamID || h.GenesisHash != w.st.GenesisHash {
-		return alarmf(seen, "the published head is for another team or log (team id or genesis hash differ)")
+		return false, alarmf(seen, "the published head is for another team or log (team id or genesis hash differ)")
 	}
 	if h.Size == 0 || h.Size > uint64(len(w.leaves)) {
-		return alarmf(seen, "the published head has size %d, the log has %d entries", h.Size, len(w.leaves))
+		return false, alarmf(seen, "the published head has size %d, the log has %d entries", h.Size, len(w.leaves))
 	}
 	if merkle.Root(w.leaves[:h.Size]) != h.Root {
-		return alarmf(seen, "fork: the published head's root at size %d differs from the log this witness verified", h.Size)
+		return false, alarmf(seen, "fork: the published head's root at size %d differs from the log this witness verified", h.Size)
 	}
 	w.pubSeen, w.pubRoot = [2]uint64{h.Size, 1}, h.Root
-	return nil
+	return true, nil
 }
 
 // strip returns a copy of ch without witness signatures (alarm evidence).
@@ -769,14 +826,27 @@ func (w *Witness) retire(why string) error {
 // ---- the alarm ----
 
 // raise records the alarm: in memory, in the log (with the evidence) and,
-// signed, on disk, before anything is sent.
-func (w *Witness) raise(reason string, seen *teamlog.CoSigned) {
+// signed, on disk, before anything is sent. A refused entry's bytes are
+// kept in the evidence directory.
+func (w *Witness) raise(ae *alarmError) {
+	reason, seen := ae.reason, ae.seen
 	if len(reason) > proto.MaxAlarmReason {
 		reason = reason[:proto.MaxAlarmReason]
 	}
-	a := proto.Alarm{Size: uint64(len(w.leaves)), Time: w.now().Unix(), Reason: reason}
-	if w.st != nil {
-		a.TeamID = w.st.TeamID
+	// The alarm names the pinned team (I1): the server delivers it only
+	// for its own team, and an alarm on the genesis has no state yet.
+	a := proto.Alarm{TeamID: w.pinTeam, Size: uint64(len(w.leaves)), Time: w.now().Unix(), Reason: reason}
+	if ae.entry != nil {
+		a.HasEntry, a.EntryIndex = true, ae.index
+		if e, err := teamlog.UnmarshalEntry(ae.entry); err == nil {
+			a.EntryHash = teamlog.EntryHash(e.Kind, e.Body)
+		}
+		p := filepath.Join(w.dir, evidenceDir, fmt.Sprintf("entry-%020d", ae.index))
+		if err := tstore.WriteAtomic(p, ae.entry); err != nil {
+			w.logf("witness: could not keep the refused entry as evidence: %v", err)
+		} else {
+			w.logf("witness: ALARM evidence: refused entry %d (entry hash %x) kept in %s", ae.index, a.EntryHash, p)
+		}
 	}
 	if w.signed != nil {
 		if b := proto.MarshalCoSigned(*w.signed); len(b) <= proto.MaxAlarmHead {
@@ -793,12 +863,29 @@ func (w *Witness) raise(reason string, seen *teamlog.CoSigned) {
 	w.logf("witness: ALARM: %s", reason)
 	w.logf("witness: ALARM evidence: verified log size %d; last co-signed head %s; presented head %s",
 		a.Size, hex.EncodeToString(a.Signed), hex.EncodeToString(a.Seen))
-	if err := w.saveAlarm(); err != nil {
-		w.logf("witness: could not record the alarm on disk: %v", err)
+	w.saveAlarmRetry()
+}
+
+// saveAlarmRetry writes the alarm, trying alarmSaveTries times. While it is
+// unsaved the witness still signs nothing (the alarm is in memory) and
+// every Step tries again.
+func (w *Witness) saveAlarmRetry() {
+	var err error
+	for i := 0; i < alarmSaveTries; i++ {
+		if err = w.saveAlarm(); err == nil {
+			return
+		}
 	}
+	w.logf("witness: COULD NOT RECORD THE ALARM ON DISK (%v): this process signs nothing, "+
+		"but a restart would not know of the alarm until it is saved; fix the disk", err)
 }
 
 func (w *Witness) saveAlarm() error {
+	if saveHook != nil {
+		if err := saveHook(); err != nil {
+			return err
+		}
+	}
 	var e wire.Enc
 	if w.alarm.delivered {
 		e.U8(1)
@@ -806,7 +893,11 @@ func (w *Witness) saveAlarm() error {
 		e.U8(0)
 	}
 	e.Bytes(w.alarm.signed)
-	return tstore.WriteAtomic(w.path(alarmFile), e.Out())
+	if err := tstore.WriteAtomic(w.path(alarmFile), e.Out()); err != nil {
+		return err
+	}
+	w.alarm.saved = true
+	return nil
 }
 
 // alarmReason reads the reason back from a signed alarm.
@@ -1016,10 +1107,22 @@ func (w *Witness) Run(ctx context.Context, srv ServerInfo, poll time.Duration) e
 	if err != nil {
 		return err
 	}
+	var alarmUntil time.Time
 	for {
 		err := w.round(ctx)
 		switch {
-		case errors.Is(err, ErrAlarm), errors.Is(err, ErrRetired):
+		case errors.Is(err, ErrAlarm):
+			// Deliver the alarm if it is not yet: retry for a bounded time.
+			if w.alarmDelivered() {
+				return err
+			}
+			if alarmUntil.IsZero() {
+				alarmUntil = time.Now().Add(AlarmDeliveryWindow)
+			} else if !time.Now().Before(alarmUntil) {
+				w.logf("witness: giving up delivering the alarm for now (sent again at the next start)")
+				return err
+			}
+		case errors.Is(err, ErrRetired):
 			return err
 		case ctx.Err() != nil:
 			return ctx.Err()
@@ -1034,6 +1137,12 @@ func (w *Witness) Run(ctx context.Context, srv ServerInfo, poll time.Duration) e
 		case <-t.C:
 		}
 	}
+}
+
+func (w *Witness) alarmDelivered() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.alarm != nil && w.alarm.delivered
 }
 
 // round is one Run iteration on a fresh connection.
@@ -1068,6 +1177,12 @@ func (w *Witness) round(ctx context.Context) error {
 			// It co-signed a handover head as an outgoing witness, and the
 			// server no longer admits it: the handover head is published.
 			return w.retire("the server no longer admits this outgoing witness (handover done)")
+		}
+		if w.outgoing {
+			w.logf("witness: hint: this witness was replaced and co-signed the handover head as the outgoing witness. " +
+				"Once that head is published the server refuses it, and the knock key it holds is replaced within " +
+				"server.RemovalBatch of the change and lapses server.KnockGrace later, after which dials go unanswered; " +
+				"if this keeps failing, the handover is done: stop this witness")
 		}
 		return err
 	}

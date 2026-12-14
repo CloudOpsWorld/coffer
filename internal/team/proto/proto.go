@@ -748,16 +748,22 @@ const (
 // Alarm is what a witness signs (under DomainAlarm) and sends in an Alarm
 // request's Blob when it sees a rule broken or two inconsistent heads
 // (spec §9.3). The server delivers it as is to every team admin
-// (MailAlarm). Signed is the witness's last co-signed head and Seen the
-// head or entry context that contradicts it (either may be empty), each a
-// MarshalCoSigned encoding; Size is the witness's verified log size.
+// (MailAlarm). TeamID is the team the witness is pinned to. Signed is the
+// witness's last co-signed head and Seen the server-signed head that
+// contradicts it or covers the offending entry (either may be empty), each
+// a MarshalCoSigned encoding; Size is the witness's verified log size. For
+// an entry the witness refused, HasEntry is set and EntryIndex and
+// EntryHash (teamlog.EntryHash) identify it; the witness keeps its bytes.
 type Alarm struct {
-	TeamID [16]byte
-	Size   uint64
-	Time   int64
-	Reason string
-	Signed []byte
-	Seen   []byte
+	TeamID     [16]byte
+	Size       uint64
+	Time       int64
+	Reason     string
+	Signed     []byte
+	Seen       []byte
+	HasEntry   bool
+	EntryIndex uint64
+	EntryHash  [32]byte
 }
 
 func (a Alarm) Marshal() []byte {
@@ -768,11 +774,18 @@ func (a Alarm) Marshal() []byte {
 	e.String(a.Reason)
 	e.Bytes(a.Signed)
 	e.Bytes(a.Seen)
+	if a.HasEntry {
+		e.U8(1)
+	} else {
+		e.U8(0)
+	}
+	e.U64(a.EntryIndex)
+	e.Fixed(a.EntryHash[:])
 	return e.Out()
 }
 
 func UnmarshalAlarm(b []byte) (Alarm, error) {
-	d := wire.NewDec(b, 16+8+8+4+MaxAlarmReason+2*(4+MaxAlarmHead))
+	d := wire.NewDec(b, 16+8+8+4+MaxAlarmReason+2*(4+MaxAlarmHead)+1+8+32)
 	var a Alarm
 	copy(a.TeamID[:], d.Fixed(16))
 	a.Size = d.U64()
@@ -780,6 +793,15 @@ func UnmarshalAlarm(b []byte) (Alarm, error) {
 	a.Reason = d.String(MaxAlarmReason)
 	a.Signed = d.Bytes(MaxAlarmHead)
 	a.Seen = d.Bytes(MaxAlarmHead)
+	switch d.U8() {
+	case 0:
+	case 1:
+		a.HasEntry = true
+	default:
+		d.Fail(wire.ErrTrailing)
+	}
+	a.EntryIndex = d.U64()
+	copy(a.EntryHash[:], d.Fixed(32))
 	if err := d.Done(); err != nil {
 		return Alarm{}, err
 	}

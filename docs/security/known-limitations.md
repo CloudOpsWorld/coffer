@@ -1855,3 +1855,37 @@ full queue, but its notice is then lost (the grant is still revoked).
 list once the new list is stored, and every key is wiped on `Close`. The
 copy handed to the knock checker for a dropped key is left to the garbage
 collector, because a handshake in progress may still read it.
+
+## 43. Team witnesses
+
+A witness (`coffer-server witness run`, spec §9.3) co-signs a tree head
+only after replaying and checking the whole team log itself. Its limits:
+
+- **Pinned to one team (ruling R29).** The witness code carries the team id
+  and the genesis entry hash; the witness refuses (with the alarm) any
+  other genesis. A witness directory serves one team for good.
+- **An alarm is permanent.** Once a witness raises the alarm it never signs
+  again, across restarts, until an operator who has investigated deletes
+  the `alarm` file in its directory. Evidence: its log, the signed alarm
+  sent to the team admins, and any refused entry kept in `evidence/`. A
+  head whose time is more than 5 minutes from the witness's clock is only
+  refused, not alarmed on: check the clocks.
+- **The knock key reaches witnesses unsealed inside TLS.** Witnesses have
+  no encryption key in the team log, so the server sends them the current
+  knock key in the clear inside the mutually authenticated TLS 1.3 session
+  (X25519MLKEM768), never through a mailbox. Only keys in the current
+  witness set get it; removing a witness rotates the knock key within
+  `RemovalBatch` (50 minutes), like removing a member.
+- **Outgoing witnesses.** A replaced witness still co-signs the handover
+  head (the old set's quorum is needed, R17), then stops. If it misses the
+  publication, it learns of it only because the server refuses it. In any
+  case its knock key is replaced within `RemovalBatch` of the witness
+  change and lapses `KnockGrace` (24 hours) later; after that its dials go
+  unanswered and it logs a hint to stop it. So the outgoing quorum must
+  co-sign the handover head within RemovalBatch + KnockGrace (about 25
+  hours) of the witness change. If it does not, the handover head cannot be
+  published, and a further witness change waits for it (R17): this version
+  has no recovery for that. Keep the outgoing witnesses running until the
+  handover head is published.
+- **A witness offline for more than 24 hours after a knock rotation** (30
+  days, or a removal) needs a fresh witness code.
