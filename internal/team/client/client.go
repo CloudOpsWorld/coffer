@@ -36,7 +36,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -206,6 +205,11 @@ type Client struct {
 func New(cfg Config) (*Client, error) {
 	if cfg.Keys == nil || len(cfg.Node) != ed25519.PublicKeySize || cfg.Addr == "" {
 		return nil, errors.New("team: client config incomplete")
+	}
+	if cfg.Genesis == ([32]byte{}) || cfg.TeamID == ([16]byte{}) {
+		// Never learn the team on first use: the genesis is pinned at
+		// founding or by the invite code.
+		return nil, errors.New("team: client config pins no team (genesis and team id required)")
 	}
 	if cfg.Cache == nil {
 		cfg.Cache = NewCache()
@@ -457,80 +461,175 @@ type verified struct {
 	wits           map[[32]byte]ed25519.PublicKey
 }
 
-// verifyLog applies entries (the server's bytes for the log from
-// len(b.leaves) to newest's size) on b, checks the handover heads in order
-// with CheckHandoverHead and the newest with CheckHead, each against the
-// Merkle root of the entries received, and the anchor.
-func (c *Client) verifyLog(b snapshot, entries [][]byte, newest teamlog.CoSigned, handovers []teamlog.CoSigned, now time.Time) (*verified, error) {
-	v := &verified{st: b.st, leaves: b.leaves, hashes: b.hashes, keys: map[[32]byte]identity.Public{},
-		names: map[[32]byte]string{}, wits: map[[32]byte]ed25519.PublicKey{}}
-	if newest.Head.Size < uint64(len(b.leaves)) || newest.Head.Size < b.anchor.Size {
-		return nil, fmt.Errorf("%w: the head (size %d) is older than one already accepted (size %d)", ErrHead,
-			newest.Head.Size, max(uint64(len(b.leaves)), b.anchor.Size))
+// walker verifies a log as its entries arrive (A2: nothing but the
+// leaf and entry hashes and the state is kept): each entry is decoded and
+// applied at once, a bad one refuses the rest, and the total bytes of one
+// Sync are capped. Handover heads are checked at their sizes; when the
+// server's handovers run out before a second witness change (it pages
+// them, MaxHandovers), the walk stops at the last handover accepted and
+// the caller commits that much and asks again (A3).
+type walker struct {
+	c         *Client
+	v         *verified
+	prev      *teamlog.State // the state at the last accepted head
+	handovers []teamlog.CoSigned
+	hi        int
+	now       time.Time
+	bytes     int
+	anchor    Anchor
+	pendKeys  map[[32]byte]identity.Public // noted since the last accepted head
+	pendNames map[[32]byte]string
+	pendWits  map[[32]byte]ed25519.PublicKey
+	handed    *verified // the log up to the last handover accepted in this walk
+	stopped   bool      // the walk stopped at handed (paging)
+}
+
+// maxSyncBytes caps the log bytes one Sync fetches (A2; a var for tests).
+var maxSyncBytes = 64 << 20
+
+func (c *Client) newWalker(b snapshot, handovers []teamlog.CoSigned, now time.Time) *walker {
+	w := &walker{c: c, v: &verified{st: b.st, leaves: b.leaves, hashes: b.hashes, keys: map[[32]byte]identity.Public{},
+		names: map[[32]byte]string{}, wits: map[[32]byte]ed25519.PublicKey{}},
+		prev: b.st, handovers: handovers, now: now, anchor: b.anchor}
+	w.resetPend()
+	for w.hi < len(handovers) && handovers[w.hi].Head.Size <= uint64(len(b.leaves)) {
+		w.hi++ // already behind us
 	}
-	if uint64(len(b.leaves))+uint64(len(entries)) != newest.Head.Size {
-		return nil, fmt.Errorf("%w: %d entries for a head of size %d", ErrHead, len(entries), newest.Head.Size)
+	return w
+}
+
+func (w *walker) resetPend() {
+	w.pendKeys, w.pendNames, w.pendWits = map[[32]byte]identity.Public{}, map[[32]byte]string{}, map[[32]byte]ed25519.PublicKey{}
+}
+
+func (w *walker) acceptPend() {
+	maps.Copy(w.v.keys, w.pendKeys)
+	maps.Copy(w.v.names, w.pendNames)
+	maps.Copy(w.v.wits, w.pendWits)
+	w.resetPend()
+}
+
+// add applies one entry. It returns stop=true when the walk ends at the
+// last handover accepted (the server paged its handovers).
+func (w *walker) add(raw []byte) (stop bool, err error) {
+	v := w.v
+	seq := len(v.leaves)
+	if w.bytes += len(raw); w.bytes > maxSyncBytes {
+		return false, fmt.Errorf("%w: the log fetched exceeds %d bytes in one sync", ErrHead, maxSyncBytes)
 	}
-	prev := b.st
-	hi := 0
-	for hi < len(handovers) && handovers[hi].Head.Size <= uint64(len(b.leaves)) {
-		hi++ // already behind us
+	e, err := teamlog.UnmarshalEntry(raw)
+	if err == nil && !bytes.Equal(e.Marshal(), raw) {
+		err = errors.New("entry not in canonical form")
 	}
-	for i, raw := range entries {
-		e, err := teamlog.UnmarshalEntry(raw)
-		if err == nil && !bytes.Equal(e.Marshal(), raw) {
-			err = errors.New("entry not in canonical form")
-		}
-		var ns *teamlog.State
-		if err == nil {
-			ns, err = teamlog.Apply(v.st, e)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("%w: log entry %d refused: %v", ErrHead, len(b.leaves)+i, err)
-		}
-		if v.st == nil && (ns.TeamID != c.cfg.TeamID || c.cfg.Genesis != ([32]byte{}) && ns.GenesisHash != c.cfg.Genesis) {
-			return nil, fmt.Errorf("%w: the log's genesis is not the pinned team's", ErrHead)
-		}
-		v.noteKeys(e)
-		v.leaves = append(v.leaves, merkle.LeafHash(raw))
-		v.hashes = append(v.hashes, teamlog.EntryHash(e.Kind, e.Body))
-		v.st = ns
-		if prev == nil {
-			prev = ns // R20: a replay from genesis starts the walk after the genesis
-		}
-		for hi < len(handovers) && handovers[hi].Head.Size == ns.Seq {
-			h := handovers[hi]
-			if err := teamlog.CheckHandoverHead(prev, ns, h, now); err != nil {
-				return nil, headErr("handover head", err)
-			}
-			if merkle.Root(v.leaves) != h.Head.Root {
-				return nil, fmt.Errorf("%w: a handover head's root is not the root of the log received", ErrHead)
-			}
-			prev = ns
-			hi++
-		}
+	var ns *teamlog.State
+	if err == nil {
+		ns, err = teamlog.Apply(v.st, e)
 	}
+	if err != nil {
+		return false, fmt.Errorf("%w: log entry %d refused: %v", ErrHead, seq, err)
+	}
+	c := w.c
+	if v.st == nil && (ns.TeamID != c.cfg.TeamID || ns.GenesisHash != c.cfg.Genesis) {
+		return false, fmt.Errorf("%w: the log's genesis is not the pinned team's", ErrHead)
+	}
+	if w.prev != nil && ns.WitnessEpoch > w.prev.WitnessEpoch+1 && w.hi == len(w.handovers) && w.handed != nil {
+		// A second witness change with no handover left: paged.
+		w.stopped = true
+		return true, nil
+	}
+	w.notePend(e)
+	v.leaves = append(v.leaves, merkle.LeafHash(raw))
+	v.hashes = append(v.hashes, teamlog.EntryHash(e.Kind, e.Body))
+	v.st = ns
+	if w.prev == nil {
+		w.prev = ns // R20: a replay from genesis starts the walk after the genesis
+		w.acceptPend()
+	}
+	for w.hi < len(w.handovers) && w.handovers[w.hi].Head.Size == ns.Seq {
+		h := w.handovers[w.hi]
+		if err := teamlog.CheckHandoverHead(w.prev, ns, h, w.now); err != nil {
+			return false, headErr("handover head", err)
+		}
+		if merkle.Root(v.leaves) != h.Head.Root {
+			return false, fmt.Errorf("%w: a handover head's root is not the root of the log received", ErrHead)
+		}
+		if err := w.checkAnchor(); err != nil {
+			return false, err
+		}
+		w.prev = ns
+		w.hi++
+		w.acceptPend()
+		w.handed = &verified{st: ns, head: h, leaves: v.leaves[:len(v.leaves):len(v.leaves)],
+			hashes: v.hashes[:len(v.hashes):len(v.hashes)], keys: maps.Clone(v.keys), names: maps.Clone(v.names), wits: maps.Clone(v.wits)}
+	}
+	return false, nil
+}
+
+func (w *walker) notePend(e teamlog.Entry) {
+	tmp := &verified{keys: w.pendKeys, names: w.pendNames, wits: w.pendWits}
+	tmp.noteKeys(e)
+}
+
+// checkAnchor refuses a log that does not extend the one accepted before.
+func (w *walker) checkAnchor() error {
+	if a := w.anchor; a.Size > 0 && uint64(len(w.v.leaves)) >= a.Size && merkle.Root(w.v.leaves[:a.Size]) != a.Root {
+		return fmt.Errorf("%w: the log does not extend the one accepted before (a fork)", ErrHead)
+	}
+	return nil
+}
+
+// finish checks the newest head against the full walk.
+func (w *walker) finish(newest teamlog.CoSigned) (*verified, error) {
+	v := w.v
 	if v.st == nil {
 		return nil, fmt.Errorf("%w: empty log", ErrHead)
 	}
-	if err := teamlog.CheckHead(prev, v.st, newest, now); err != nil {
+	if uint64(len(v.leaves)) != newest.Head.Size {
+		return nil, fmt.Errorf("%w: %d entries for a head of size %d", ErrHead, len(v.leaves), newest.Head.Size)
+	}
+	if err := teamlog.CheckHead(w.prev, v.st, newest, w.now); err != nil {
 		return nil, headErr("head", err)
 	}
 	if merkle.Root(v.leaves) != newest.Head.Root {
 		return nil, fmt.Errorf("%w: the head's root is not the root of the log received", ErrHead)
 	}
-	if a := b.anchor; a.Size > 0 && merkle.Root(v.leaves[:a.Size]) != a.Root {
-		return nil, fmt.Errorf("%w: the log does not extend the one accepted before (a fork)", ErrHead)
+	if err := w.checkAnchor(); err != nil {
+		return nil, err
 	}
+	w.acceptPend()
 	v.head = newest
 	return v, nil
+}
+
+// verifyLog verifies entries (the log from len(b.leaves) to newest's
+// size) on b in one walk (tests and small logs).
+func (c *Client) verifyLog(b snapshot, entries [][]byte, newest teamlog.CoSigned, handovers []teamlog.CoSigned, now time.Time) (*verified, error) {
+	if err := checkNewest(b, newest); err != nil {
+		return nil, err
+	}
+	w := c.newWalker(b, handovers, now)
+	for _, raw := range entries {
+		if stop, err := w.add(raw); err != nil {
+			return nil, err
+		} else if stop {
+			return nil, fmt.Errorf("%w: handover heads missing", ErrHead)
+		}
+	}
+	return w.finish(newest)
+}
+
+func checkNewest(b snapshot, newest teamlog.CoSigned) error {
+	if newest.Head.Size < uint64(len(b.leaves)) || newest.Head.Size < b.anchor.Size {
+		return fmt.Errorf("%w: the head (size %d) is older than one already accepted (size %d)", ErrHead,
+			newest.Head.Size, max(uint64(len(b.leaves)), b.anchor.Size))
+	}
+	return nil
 }
 
 // headErr wraps a head refusal, pointing at the clock when the head's
 // time is what failed (N8).
 func headErr(what string, err error) error {
-	msg := err.Error()
-	if strings.Contains(msg, "older than") || strings.Contains(msg, "future") {
+	if errors.Is(err, teamlog.ErrHeadTime) {
 		return fmt.Errorf("%w: %s: %v (if this persists, check this computer's clock)", ErrHead, what, err)
 	}
 	return fmt.Errorf("%w: %s: %v", ErrHead, what, err)
@@ -567,6 +666,17 @@ func (v *verified) noteKeys(e teamlog.Entry) {
 	}
 }
 
+// commitPartialLocked installs a log verified up to a handover head:
+// the state, leaves and anchor move on, the head and lastSync do not (a
+// handover head is not fresh). c.mu held.
+func (c *Client) commitPartialLocked(v *verified) {
+	c.st, c.leaves, c.hashes = v.st, v.leaves, v.hashes
+	maps.Copy(c.keyHist, v.keys)
+	maps.Copy(c.nameHist, v.names)
+	maps.Copy(c.witHist, v.wits)
+	c.anchor = Anchor{Size: v.head.Head.Size, Root: v.head.Head.Root}
+}
+
 // commit installs a verified log. Call with c.mu held.
 func (c *Client) commitLocked(v *verified, now time.Time) {
 	c.st, c.head, c.leaves, c.hashes = v.st, &v.head, v.leaves, v.hashes
@@ -577,54 +687,86 @@ func (c *Client) commitLocked(v *verified, now time.Time) {
 	c.lastSync = now
 }
 
-// fetchLog fetches entries [from, to).
-func (s *session) fetchLog(from, to uint64) ([][]byte, error) {
-	var out [][]byte
+// streamLog fetches entries [from, to) and feeds them to w batch by batch.
+// stop reports that w stopped at a handover (paging).
+func (s *session) streamLog(w *walker, from, to uint64) (stop bool, err error) {
 	for rounds := 0; from < to; rounds++ {
 		if rounds > maxLogRounds {
-			return nil, fmt.Errorf("%w: log fetch does not end", ErrHead)
+			return false, fmt.Errorf("%w: log fetch does not end", ErrHead)
 		}
 		b, err := s.call(proto.TypeGetLog, proto.GetLog{From: from, To: to}.Marshal())
 		if err != nil {
-			return nil, err
+			return false, err
 		}
 		le, err := proto.UnmarshalLogEntries(b)
 		if err != nil {
-			return nil, fmt.Errorf("%w: malformed log entries: %v", ErrHead, err)
+			return false, fmt.Errorf("%w: malformed log entries: %v", ErrHead, err)
 		}
 		if len(le.Entries) == 0 || uint64(len(le.Entries)) > to-from {
-			return nil, fmt.Errorf("%w: wrong number of log entries", ErrHead)
+			return false, fmt.Errorf("%w: wrong number of log entries", ErrHead)
 		}
-		out = append(out, le.Entries...)
+		for _, raw := range le.Entries {
+			if stop, err := w.add(raw); err != nil || stop {
+				return stop, err
+			}
+		}
 		from += uint64(len(le.Entries))
 	}
-	return out, nil
+	return false, nil
 }
 
+// maxHandoverPages bounds the handover pages one Sync follows.
+const maxHandoverPages = 1 << 10
+
 // fetchVerified asks for the newest head (and, with mail, the mailbox from
-// cursor) and verifies the log up to it on b. A refused head is audited.
+// cursor) and verifies the log up to it on b. When the server pages its
+// handover heads, the log up to the last handover accepted is committed
+// (state, leaves, anchor; not the head, which is not fresh) and the walk
+// goes on from there. Every refusal is audited.
 func (c *Client) fetchVerified(s *session, b snapshot, cursor uint64) (*verified, proto.SyncResp, error) {
-	rb, err := s.call(proto.TypeSync, proto.Sync{SinceSize: uint64(len(b.leaves)), Cursor: cursor}.Marshal())
-	if err != nil {
-		return nil, proto.SyncResp{}, err
-	}
-	r, err := proto.UnmarshalSyncResp(rb)
-	if err != nil {
-		return nil, r, fmt.Errorf("%w: malformed sync response: %v", ErrHead, err)
-	}
-	if r.Head == nil {
-		return nil, r, ErrNoHead
-	}
-	entries, err := s.fetchLog(uint64(len(b.leaves)), r.Head.Head.Size)
-	if err != nil {
-		return nil, r, err
-	}
-	v, err := c.verifyLog(b, entries, *r.Head, r.Handovers, c.Now())
-	if err != nil {
+	v, r, err := c.fetchPages(s, b, cursor)
+	if err != nil && !errors.Is(err, ErrLocked) && c.life.Err() == nil && (errors.Is(err, ErrHead) || errors.Is(err, ErrNoHead)) {
 		c.audit(Event{Kind: "team-sync", Decision: "refused", Detail: err.Error()})
-		return nil, r, err
 	}
-	return v, r, nil
+	return v, r, err
+}
+
+func (c *Client) fetchPages(s *session, b snapshot, cursor uint64) (*verified, proto.SyncResp, error) {
+	for range maxHandoverPages {
+		rb, err := s.call(proto.TypeSync, proto.Sync{SinceSize: uint64(len(b.leaves)), Cursor: cursor}.Marshal())
+		if err != nil {
+			return nil, proto.SyncResp{}, err
+		}
+		r, err := proto.UnmarshalSyncResp(rb)
+		if err != nil {
+			return nil, r, fmt.Errorf("%w: malformed sync response: %v", ErrHead, err)
+		}
+		if r.Head == nil {
+			return nil, r, ErrNoHead
+		}
+		if err := checkNewest(b, *r.Head); err != nil {
+			return nil, r, err
+		}
+		w := c.newWalker(b, r.Handovers, c.Now())
+		stop, err := s.streamLog(w, uint64(len(b.leaves)), r.Head.Head.Size)
+		if err != nil {
+			return nil, r, err
+		}
+		if !stop {
+			v, err := w.finish(*r.Head)
+			return v, r, err
+		}
+		// Paged: keep what the handovers proved, and ask again from there.
+		c.mu.Lock()
+		if c.life.Err() != nil {
+			c.mu.Unlock()
+			return nil, r, ErrLocked
+		}
+		c.commitPartialLocked(w.handed)
+		c.mu.Unlock()
+		b = c.snap()
+	}
+	return nil, proto.SyncResp{}, fmt.Errorf("%w: handover pages do not end", ErrHead)
 }
 
 // SyncResult is what a Sync changed, for the agent to persist before it

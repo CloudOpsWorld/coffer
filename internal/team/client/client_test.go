@@ -644,3 +644,111 @@ func TestClientWipeCancels(t *testing.T) {
 		t.Fatalf("use after wipe: %v", err)
 	}
 }
+
+// swapWitness replaces the witness set by one new witness (quorum 1):
+// the server publishes a handover head co-signed by both sets.
+func (tm *team) swapWitness() ed25519.PublicKey {
+	tm.t.Helper()
+	nw := tm.f.AddWitness()
+	tm.govern("alice", "bob", teamlog.KindWitnessSet, func(h teamlog.Header) []byte {
+		return teamlog.WitnessSet{Header: h, Witnesses: []ed25519.PublicKey{nw}, Quorum: 1}.Marshal()
+	})
+	// The old witnesses are retired (the server no longer admits them).
+	tm.f.Witnesses = tm.f.Witnesses[len(tm.f.Witnesses)-1:]
+	return nw
+}
+
+// TestClientHandoverWalk (A4): after witness-set swaps at the same quorum,
+// a client from before the swaps and a fresh one both catch up through the
+// handover heads; a handover head without the old set's signatures, and a
+// walk with the middle handover withheld, are refused; a server that pages
+// its handovers is followed page by page.
+func TestClientHandoverWalk(t *testing.T) {
+	tm := newTeam(t)
+	var edit func(r *proto.SyncResp)
+	syncs := 0
+	tm.dial = func(ctx context.Context, addr string, s crypto.Signer, node ed25519.PublicKey, knock []byte) (Conn, error) {
+		c, err := Dial(ctx, addr, s, node, knock)
+		if err != nil {
+			return nil, err
+		}
+		return &forging{Conn: c, edit: func(r *proto.SyncResp) {
+			syncs++
+			if edit != nil {
+				edit(r)
+			}
+		}}, nil
+	}
+	old := tm.extra("alice", Anchor{})
+	if _, err := old.Sync(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	w0 := wire.KeyID(tm.f.WitnessKeys()[0])
+	for range 3 {
+		tm.swapWitness()
+	}
+	if _, err := old.Sync(ctx(t)); err != nil {
+		t.Fatalf("pre-swap client: %v", err)
+	}
+	if _, err := tm.extra("bob", Anchor{}).Sync(ctx(t)); err != nil {
+		t.Fatalf("fresh client: %v", err)
+	}
+	refused := func(name string, e func(r *proto.SyncResp)) {
+		t.Helper()
+		edit = e
+		defer func() { edit = nil }()
+		c := tm.extra("bob", Anchor{})
+		if _, err := c.Sync(ctx(t)); !errors.Is(err, ErrHead) {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if c.State() != nil {
+			t.Fatalf("%s: state changed", name)
+		}
+	}
+	refused("handover without the old set", func(r *proto.SyncResp) {
+		if len(r.Handovers) > 0 {
+			h := &r.Handovers[0]
+			h.Witnesses = slices.DeleteFunc(h.Witnesses, func(s wire.Signed) bool { return s.Signer == w0 })
+		}
+	})
+	refused("middle handover withheld", func(r *proto.SyncResp) {
+		if len(r.Handovers) == 3 {
+			r.Handovers = r.Handovers[1:]
+		}
+	})
+	// Paging: one handover per response; with three changes the walk
+	// must stop at the first handover and ask again.
+	edit = func(r *proto.SyncResp) {
+		if len(r.Handovers) > 1 {
+			r.Handovers = r.Handovers[:1]
+		}
+	}
+	syncs = 0
+	c := tm.extra("bob", Anchor{})
+	if _, err := c.Sync(ctx(t)); err != nil {
+		t.Fatalf("paged handovers: %v", err)
+	}
+	if syncs < 2 {
+		t.Fatalf("paging took %d sync requests", syncs)
+	}
+	if h, _ := c.Head(); h == nil || h.Head.Size != c.State().Seq {
+		t.Fatal("paged sync did not reach the newest head")
+	}
+}
+
+// TestClientSyncBytesCapped (A2): the log of one Sync is verified as it
+// arrives and its size is capped, so a server cannot make the client
+// buffer an unbounded log.
+func TestClientSyncBytesCapped(t *testing.T) {
+	tm := newTeam(t)
+	tm.scope("ops")
+	defer func(n int) { maxSyncBytes = n }(maxSyncBytes)
+	maxSyncBytes = 600 // more than the genesis, less than the whole log
+	c := tm.extra("bob", Anchor{})
+	if _, err := c.Sync(ctx(t)); !errors.Is(err, ErrHead) || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("oversized log: %v", err)
+	}
+	if c.State() != nil {
+		t.Fatal("state changed")
+	}
+}

@@ -91,9 +91,9 @@ func CheckHead(prev, cur *State, ch CoSigned, now time.Time) error {
 	}
 	switch t := time.Unix(ch.Head.Time, 0); {
 	case t.Before(now.Add(-DefaultMaxHeadAge)):
-		return errf(ErrHead, "head is older than %v", DefaultMaxHeadAge)
+		return errf(ErrHeadTime, "head is older than %v", DefaultMaxHeadAge)
 	case t.After(now.Add(MaxHeadSkew)):
-		return errf(ErrHead, "head time is in the future")
+		return errf(ErrHeadTime, "head time is in the future")
 	}
 	return nil
 }
@@ -111,7 +111,7 @@ func CheckHandoverHead(prev, cur *State, ch CoSigned, now time.Time) error {
 		return err
 	}
 	if time.Unix(ch.Head.Time, 0).After(now.Add(MaxHeadSkew)) {
-		return errf(ErrHead, "head time is in the future")
+		return errf(ErrHeadTime, "head time is in the future")
 	}
 	return nil
 }

@@ -122,6 +122,18 @@ func (f *Fixture) WitnessKeys() []ed25519.PublicKey {
 	return out
 }
 
+// AddWitness makes a new witness key, run by CoSign from now on (for a
+// witness-set change naming it), and returns its public key.
+func (f *Fixture) AddWitness() ed25519.PublicKey {
+	f.T.Helper()
+	pub, wk, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		f.T.Fatal(err)
+	}
+	f.Witnesses = append(f.Witnesses, wk)
+	return pub
+}
+
 // CoSign runs one round of every witness against the server over the
 // network, so the current candidate head is co-signed and published.
 // Call it after the genesis is appended.

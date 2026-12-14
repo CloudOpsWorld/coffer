@@ -12,6 +12,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 
 	"coffer/internal/team/identity"
 	"coffer/internal/team/wire"
@@ -86,6 +87,9 @@ var (
 	ErrNeedsKeyCheck = errors.New("teamlog: change needs security-key verification (not supported in this version)")
 	ErrHead          = errors.New("teamlog: tree head not accepted")
 	ErrKind          = errors.New("teamlog: unknown entry kind")
+	// ErrHeadTime marks a head refused for its time alone (too old, or
+	// in the future): often this computer's clock (N8). It wraps ErrHead.
+	ErrHeadTime = fmt.Errorf("%w: head time", ErrHead)
 )
 
 // entryHashLabel prefixes EntryHash.
