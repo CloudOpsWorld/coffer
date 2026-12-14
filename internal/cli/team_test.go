@@ -197,7 +197,7 @@ func TestTeamParse(t *testing.T) {
 		{[]string{"approve", strings.Repeat("aa", 16), "--for", "4h", "--unlimited"}, "team-approve",
 			map[string]string{"request": strings.Repeat("aa", 16), "duration": "4h0m0s", "uses": "0"}, ""},
 		{[]string{"edit", "ops/k", "--from", "personal"}, "team-put",
-			map[string]string{"item": kID, "base": kV, "scope": "ops", "name": "k"}, "*"},
+			map[string]string{"item": kID, "base": kV}, "*"},
 		{[]string{"add", "ops/new", "--tier", "sensitive", "--from", "personal"}, "team-put",
 			map[string]string{"scope": "ops", "name": "new", "tier": "sensitive"}, "*"},
 		{[]string{"get", "ops/k", "--force"}, "team-get", map[string]string{"item": kID}, ""},
@@ -765,5 +765,36 @@ func TestTeamUnknownTierCeiling(t *testing.T) {
 	f.data["team-list"] = []agent.TeamItemInfo{{ID: strings.Repeat("33", 16), Name: "u", Scope: "ops", V: 1, Tier: "unknown-9"}}
 	if code, _, errOut := teamRun(t, f, false, "request", "ops/u", "--for", "12h"); code != ExitOK {
 		t.Fatalf("12h: exit %d: %s", code, errOut)
+	}
+}
+
+// errWriter fails every write.
+type errWriter struct{}
+
+func (errWriter) Write([]byte) (int, error) { return 0, errors.New("disk full") }
+
+// errClipboard fails every write.
+type errClipboard struct{ fakeClipboard }
+
+func (*errClipboard) Write([]byte) (any, error) { return nil, errors.New("clipboard busy") }
+
+// TestTeamDeliveryFailures: a stdout or clipboard failure after the
+// release says the grant use was spent.
+func TestTeamDeliveryFailures(t *testing.T) {
+	content := mustContent([]items.Field{{Name: "password", Secret: true, Value: []byte("pw")}})
+	f := withItems(newFakeTeam())
+	f.secrets["team-get"] = content
+	old := teamConnect
+	teamConnect = func(*Env) (teamAgent, error) { return f, nil }
+	defer func() { teamConnect = old }()
+	var errb bytes.Buffer
+	e := &Env{Stdout: errWriter{}, Stderr: &errb, StdoutTTY: func() bool { return false }, Clipboard: &errClipboard{}}
+	if code := Run([]string{"team", "get", "ops/k", "--force"}, e); code == ExitOK || !strings.Contains(errb.String(), "spent") {
+		t.Errorf("stdout: exit %d %q", code, errb.String())
+	}
+	f.secrets["team-copy"] = content
+	errb.Reset()
+	if code := Run([]string{"team", "copy", "ops/k", "--no-clear"}, e); code == ExitOK || !strings.Contains(errb.String(), "spent") {
+		t.Errorf("clipboard: exit %d %q", code, errb.String())
 	}
 }

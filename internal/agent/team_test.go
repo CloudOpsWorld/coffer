@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto"
 	"crypto/ed25519"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -868,5 +870,50 @@ func TestTeamPutRefusesUndecodableContent(t *testing.T) {
 		if !errors.Is(err, ErrBadRequest) || len(w.gates["alice"].prompted()) != before {
 			t.Errorf("%s: %v (want bad request before the prompt)", name, err)
 		}
+	}
+}
+
+// TestTeamPutNames: a new item's name and scope must print as stored (a
+// bidi or zero-width rune is refused); an edit keeps an existing item's
+// exact name, even one written before that rule, and refuses a rename;
+// team-list shows the cleaned name.
+func TestTeamPutNames(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	w.admit("carol", nil)
+	for _, n := range []string{"a\u202eb", "x\u200dy", "tab\there", strings.Repeat("n", 257)} {
+		if _, err := w.cl["alice"].Team("team-put", map[string]string{"scope": "ops", "name": n}, tcontent("v"), nil); !errors.Is(err, ErrBadRequest) {
+			t.Errorf("new item %q: %v", n, err)
+		}
+	}
+	// An item named before the rule (written by the client directly).
+	const odd = "x\u200dy"
+	e := w.env["alice"]
+	e.srv.mu.Lock()
+	c := e.srv.team.c
+	e.srv.mu.Unlock()
+	src := func(use func([]byte) error) error { return use(tcontent("v1")) }
+	id, _, err := c.PutVersion(context.Background(), "ops", odd, items.TierStandard, src, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := hex.EncodeToString(id[:])
+	if _, err := w.cl["alice"].Team("team-put", map[string]string{"item": item, "name": "x?y"}, tcontent("v2"), nil); !errors.Is(err, ErrBadRequest) {
+		t.Fatalf("rename to the display form: %v", err)
+	}
+	w.do("alice", "team-put", map[string]string{"item": item, "base": "1"}, tcontent("v2"), nil)
+	w.grant("carol", item, "1h", "")
+	resp, err := w.cl["carol"].Call(Request{Op: "team-get", Args: map[string]string{"item": item}})
+	if err != nil || !resp.OK {
+		t.Fatalf("get: %v %+v", err, resp.Err)
+	}
+	var got map[string]string
+	if err := json.Unmarshal(resp.Data, &got); err != nil || got["name"] != odd || got["v"] != "2" || string(resp.Secret) != string(tcontent("v2")) {
+		t.Fatalf("after the edit: %v %q", err, got)
+	}
+	var list []TeamItemInfo
+	w.do("carol", "team-list", nil, nil, &list)
+	if len(list) != 1 || list[0].Name != hw.CleanText(odd) || list[0].Name == odd {
+		t.Fatalf("list %+v", list)
 	}
 }

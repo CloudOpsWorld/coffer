@@ -2563,7 +2563,12 @@ func (s *Server) opTeamGrants(ctx context.Context, r policy.Requester, q *Reques
 	return okData(out)
 }
 
-// opTeamPut: Args scope (new item), name, tier (standard, sensitive), item
+// printableName reports whether s is a non-empty name hw.CleanText shows
+// unchanged (no control, format, bidi or invisible runes; at most 256).
+func printableName(s string) bool { return s != "" && hw.CleanText(s) == s }
+
+// opTeamPut: Args scope (new item), name (new item; an edit keeps the
+// stored one), tier (standard, sensitive), item
 // (an existing item: the next version), base (its expected current
 // version); Secret: the content. One presence prompt.
 func (s *Server) opTeamPut(ctx context.Context, r policy.Requester, q *Request) Response {
@@ -2599,6 +2604,26 @@ func (s *Server) opTeamPut(ctx context.Context, r policy.Requester, q *Request) 
 		}
 	}
 	name := q.Args["name"]
+	if item != nil {
+		// An edit keeps the item's exact stored name (and the client its
+		// scope): never a display form sent back, which would rename it.
+		stored := ts.c.Names()[*item]
+		switch {
+		case stored != "" && name != "" && name != stored:
+			return fail(badRequest("name: an edit keeps the item's name (renaming is not supported); omit name"))
+		case stored != "":
+			name = stored
+		case name == "":
+			return fail(badRequest("name: the item's name is not known on this device; open it once (team-get) or give its name"))
+		case !printableName(name):
+			return fail(badRequest("name: control, format, bidi or invisible characters, or more than 256, are not allowed"))
+		}
+	} else if !printableName(name) || !printableName(scope) {
+		// A new item gets a name and scope every member sees as stored
+		// (hw.CleanText leaves them unchanged): nothing unprintable or
+		// spoofable.
+		return fail(badRequest("name and scope: required, without control, format, bidi or invisible characters, at most 256 characters"))
+	}
 	if q.box == nil {
 		return fail(badRequest("the content travels in the request secret"))
 	}

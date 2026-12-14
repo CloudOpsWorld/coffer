@@ -1106,7 +1106,9 @@ func teamEdit(e *Env, args []string) error {
 		Item string `json:"item"`
 		V    string `json:"v"`
 	}
-	a := map[string]string{"item": it.ID, "base": strconv.FormatUint(it.V, 10), "scope": it.Scope, "name": it.Name}
+	// Only the id and version: the agent keeps the item's exact stored name
+	// and scope (it.Name and it.Scope are display forms, cleaned).
+	a := map[string]string{"item": it.ID, "base": strconv.FormatUint(it.V, 10)}
 	if _, err := c.Team("team-put", a, content, &r); err != nil {
 		return err
 	}
@@ -1360,8 +1362,10 @@ func teamGet(e *Env, args []string) error {
 	}
 	defer secmem.Wipe(content)
 	if !tty {
-		_, err := e.Stdout.Write(f.Value)
-		return err
+		if _, err := e.Stdout.Write(f.Value); err != nil {
+			return fmt.Errorf("%w; %s", err, usedNote)
+		}
+		return nil
 	}
 	// Another member wrote it: no terminal control sequences. Such a value
 	// is shown escaped (Go quoted) rather than refused, as the use is spent.
@@ -1372,7 +1376,7 @@ func teamGet(e *Env, args []string) error {
 		return nil
 	}
 	if _, err := e.Stdout.Write(f.Value); err != nil {
-		return err
+		return fmt.Errorf("%w; %s", err, usedNote)
 	}
 	fmt.Fprintln(e.Stdout)
 	return nil
@@ -1412,7 +1416,14 @@ func teamCopy(e *Env, args []string) error {
 		return fmt.Errorf("the value was NOT copied: it contains a NUL or is not valid UTF-8 text, which the clipboard "+
 			"cannot carry unchanged; %s. Use `coffer team get --force` with a pipe next time", usedNote)
 	}
-	return copyToClipboard(e, bytes.Clone(f.Value), *noClear)
+	if err := copyToClipboard(e, bytes.Clone(f.Value), *noClear); err != nil {
+		var xe exitError
+		if errors.As(err, &xe) {
+			return err // interrupted after the copy: cleared or left, as it said
+		}
+		return fmt.Errorf("%w; %s", err, usedNote)
+	}
+	return nil
 }
 
 // ---- reset ----
