@@ -47,7 +47,7 @@ numbers (code comments cite them); Plan 2 items start at §14.
 | 9 | Short enrollment-request fingerprint | still open |
 | 10 | Expiry uses the clocks only | still open |
 | 11 | Restore and audit-log ownership | still open (behaviour to know) |
-| 12 | No race-detector run yet | still open (Plan 3 CI) |
+| 12 | Race detector: Linux only | partly fixed: run on Linux (WSL), 2026-12-14; not on Windows or macOS |
 | 13 | Windows file locking | still open |
 | 14 | Audit rollback window | new in Plan 2 |
 | 15 | Windows rollback counter is a DPAPI file | new in Plan 2 |
@@ -705,16 +705,24 @@ master key lost, Keychain item deleted) is refused with
 `hw.ErrHardwareGone`, and the remedy is `coffer restore --force <backup>`
 with the recovery key. coffer never re-creates the counter on its own.
 
-## 12. No race-detector run yet
+## 12. Race detector: Linux only
 
-**Status: still open** (Plan 3 CI).
+**Status: partly fixed** (2026-12-14).
 
 **Limit.** The agent is concurrent (locks, gate generations, refusal
-limiter, SSH pumps, OS event watchers), and the test suite has never run
-under `-race`. Ruling R11: the Windows build machine has no cgo toolchain.
+limiter, SSH pumps, OS event watchers), and so are the team client,
+server and witness. Ruling R11: the Windows build machine has no cgo
+toolchain, so `-race` cannot run there.
 
-**Fixed by.** Plan 3 CI must run `go test -race ./...` (for example on
-Linux with gcc).
+**Done.** `go test -race -count=1 ./...` (every package) and the end-to-end
+suite with race-built `coffer` and `coffer-server` binaries passed in WSL
+Ubuntu (go1.25.4, cgo) on 2026-12-14
+([verification status](verification-status.md)).
+
+**Still open.** The Windows-only and macOS-only code (Windows Hello,
+DPAPI, the Windows event window; the macOS backend) has never run under
+`-race`. Plan 3 CI should run `-race` on every OS where cgo is
+available.
 
 ## 13. Windows file locking
 
