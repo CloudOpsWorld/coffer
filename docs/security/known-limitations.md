@@ -1873,19 +1873,22 @@ only after replaying and checking the whole team log itself. Its limits:
 - **The knock key reaches witnesses unsealed inside TLS.** Witnesses have
   no encryption key in the team log, so the server sends them the current
   knock key in the clear inside the mutually authenticated TLS 1.3 session
-  (X25519MLKEM768), never through a mailbox. Only keys in the current
-  witness set get it; removing a witness rotates the knock key within
+  (X25519MLKEM768), never through a mailbox. Keys in the current witness
+  set get it, and so do outgoing witnesses until the handover head is
+  published (below); removing a witness still rotates the knock key within
   `RemovalBatch` (50 minutes), like removing a member.
-- **Outgoing witnesses.** A replaced witness still co-signs the handover
-  head (the old set's quorum is needed, R17), then stops. If it misses the
-  publication, it learns of it only because the server refuses it. In any
-  case its knock key is replaced within `RemovalBatch` of the witness
-  change and lapses `KnockGrace` (24 hours) later; after that its dials go
-  unanswered and it logs a hint to stop it. So the outgoing quorum must
-  co-sign the handover head within RemovalBatch + KnockGrace (about 25
-  hours) of the witness change. If it does not, the handover head cannot be
-  published, and a further witness change waits for it (R17): this version
-  has no recovery for that. Keep the outgoing witnesses running until the
-  handover head is published.
+- **Outgoing witnesses (ruling R30).** A replaced witness still co-signs
+  the handover head (the old set's quorum is needed, R17), then stops.
+  Until that head is published the server keeps admitting it at TLS with
+  the witness operations, and it keeps fetching the current knock key, so
+  the removal's knock rotation never locks it out and the team never gets
+  stuck: a handover only waits for the outgoing quorum to come back. So a
+  removed witness, if its operator keeps it running, can reach the server
+  port until the handover head is published (it can read the team log,
+  as every witness can, but co-signing is all it is needed for). Once the
+  head is published it is refused at TLS and gets no key; the knock key it
+  last fetched lapses at the next rotation plus `KnockGrace` (24 hours).
+  If it misses the publication it learns of it only because the server
+  refuses it, and it logs a hint to stop it.
 - **A witness offline for more than 24 hours after a knock rotation** (30
   days, or a removal) needs a fresh witness code.

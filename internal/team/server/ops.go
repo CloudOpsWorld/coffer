@@ -736,12 +736,14 @@ func (s *Server) knockKey(ss *session) ([]byte, *proto.Error) {
 	k := s.knock[len(s.knock)-1]
 	if !s.isMember(ss.id) {
 		// A witness: it has no encryption key in the log, so the key goes
-		// in the clear inside this TLS session (never to a mailbox). Only
-		// a current witness gets it: an outgoing one (still admitted until
-		// the handover head is published) keeps only the key it had, which
-		// the removal's rotation replaces.
-		if !hasKey(s.cur.Witnesses, ss.id) {
-			return nil, proto.Errf(proto.CodeRefused, "knock key: not in the current witness set")
+		// in the clear inside this TLS session (never to a mailbox). A
+		// current witness gets it, and so does an outgoing one until the
+		// handover head covering its removal is published (R30: its
+		// co-signature is needed, and the removal's rotation must not lock
+		// it out and leave the team stuck). After that it is a stranger,
+		// refused at TLS.
+		if _, ok := s.witnessKeys()[ss.id]; !ok {
+			return nil, proto.Errf(proto.CodeRefused, "knock key: not a witness")
 		}
 		return proto.WitnessKnock{Created: k.Created, Key: k.Key}.Marshal(), nil
 	}

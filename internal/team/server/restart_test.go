@@ -2,7 +2,9 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -14,6 +16,7 @@ import (
 	"coffer/internal/team/proto"
 	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
+	"coffer/internal/team/witness"
 )
 
 // mailOf returns the bodies of kind in id's mailbox.
@@ -290,9 +293,9 @@ func TestAuditCappedByBytes(t *testing.T) {
 
 // TestWitnessRemovalRotatesKnock: a key that leaves the witness set held
 // the knock key, so its removal rotates it like a member removal (within
-// RemovalBatch, surviving a restart, with the load safety net); only
-// current witnesses may fetch the key, so the outgoing one never gets the
-// new key.
+// RemovalBatch, surviving a restart, with the load safety net). The
+// outgoing witness may still fetch the current key until the handover
+// head is published (R30), and the new witness gets it.
 func TestWitnessRemovalRotatesKnock(t *testing.T) {
 	for _, lose := range []bool{false, true} {
 		f := newFx(t)
@@ -303,8 +306,6 @@ func TestWitnessRemovalRotatesKnock(t *testing.T) {
 		k1 := bytes.Clone(f.s.KnockKeys()[0])
 		w2 := newEd(t)
 		f.apply(mkEntry(teamlog.KindWitnessSet, teamlog.WitnessSet{Header: f.header(), Witnesses: []ed25519.PublicKey{w2.pub}, Quorum: 1}.Marshal(), f.f1, f.f2))
-		// The outgoing witness is still admitted (handover) but gets no key.
-		f.refused(newSession(f.wit.pub), proto.TypeKnockKey, nil, proto.CodeRefused)
 		f.s.Close()
 		if lose { // the due record lost: the safety net in load
 			if err := os.Remove(filepath.Join(f.dir, "rotate-due")); err != nil {
@@ -324,10 +325,65 @@ func TestWitnessRemovalRotatesKnock(t *testing.T) {
 		if bytes.Equal(k2, k1) {
 			t.Fatalf("no rotation after a witness removal (due record lost: %v)", lose)
 		}
-		got, err := proto.UnmarshalWitnessKnock(f.ok(newSession(w2.pub), proto.TypeKnockKey, nil))
-		if err != nil || !bytes.Equal(got.Key, k2) {
-			t.Fatalf("current witness did not get the new key: %v", err)
+		for _, k := range []edKey{w2, f.wit} { // new, and outgoing until the handover (R30)
+			got, err := proto.UnmarshalWitnessKnock(f.ok(newSession(k.pub), proto.TypeKnockKey, nil))
+			if err != nil || !bytes.Equal(got.Key, k2) {
+				t.Fatalf("witness did not get the new key: %v", err)
+			}
 		}
-		f.refused(newSession(f.wit.pub), proto.TypeKnockKey, nil, proto.CodeRefused)
 	}
+}
+
+// TestOutgoingWitnessNeverStuck (R30): an outgoing witness keeps reaching
+// the server across the removal's knock rotation and past KnockGrace, so
+// the handover head can always be co-signed; once it is published, the
+// outgoing witness is refused at TLS and cannot fetch the key.
+func TestOutgoingWitnessNeverStuck(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	if !f.cosign(f.wit) {
+		t.Fatal("first head")
+	}
+	k1 := bytes.Clone(f.s.KnockKeys()[0])
+	w2 := newEd(t)
+	f.apply(mkEntry(teamlog.KindWitnessSet, teamlog.WitnessSet{Header: f.header(), Witnesses: []ed25519.PublicKey{w2.pub}, Quorum: 1}.Marshal(), f.f1, f.f2))
+	f.s.tick(f.clk.Add(RemovalBatch + time.Minute))
+	f.s.tick(f.clk.Add(KnockGrace + time.Hour))
+	if ks := f.s.KnockKeys(); len(ks) != 1 || bytes.Equal(ks[0], k1) {
+		t.Fatal("the removal's rotation did not happen, or the old key did not lapse")
+	}
+	if f.cosign(w2) {
+		t.Fatal("handover head published with the new set only")
+	}
+	// The outgoing witness fetches the current key and co-signs over the
+	// network with it.
+	ss := newSession(f.wit.pub)
+	got, err := proto.UnmarshalWitnessKnock(f.ok(ss, proto.TypeKnockKey, nil))
+	if err != nil || !bytes.Equal(got.Key, f.s.KnockKeys()[0]) {
+		t.Fatalf("outgoing witness did not get the current key: %v", err)
+	}
+	n := f.serve()
+	c, err := f.dial(n, f.wit.priv, got.Key)
+	if err != nil {
+		t.Fatalf("outgoing witness cannot reach the server: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	wt := f.wits[wire.KeyID(f.wit.pub)]
+	if err := wt.Step(ctx, c); !errors.Is(err, witness.ErrRetired) {
+		t.Fatalf("outgoing witness: %v", err)
+	}
+	c.Close()
+	if r := f.sync(f.m1, 0, 0); r.Head == nil || r.Head.Head.Size != f.st.Seq {
+		t.Fatal("handover head not published")
+	}
+	// Published: refused at TLS, and no key any more.
+	if f.s.PeerCheck(f.wit.pub) == nil {
+		t.Fatal("outgoing witness admitted after the handover")
+	}
+	if c, err := f.dial(n, f.wit.priv, got.Key); err == nil {
+		c.Close()
+		t.Fatal("outgoing witness connected after the handover")
+	}
+	f.closed(newSession(f.wit.pub), proto.TypeKnockKey, nil)
 }

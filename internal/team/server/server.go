@@ -11,9 +11,9 @@
 //     bootstrap token, then AppendLog of the genesis entry;
 //   - members: the member operations;
 //   - witnesses (and, until the handover head is published, the previous
-//     witness set): GetLog, GetHead, GetProofs, CoSign, KnockKey (the key
-//     in the clear inside TLS: a witness has no encryption key) and
-//     Alarm;
+//     witness set, R30): GetLog, GetHead, GetProofs, CoSign, KnockKey
+//     (the key in the clear inside TLS: a witness has no encryption key)
+//     and Alarm;
 //   - anyone else: JoinRequest with an unused invite token, then the
 //     session ends.
 //
