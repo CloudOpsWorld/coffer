@@ -464,7 +464,7 @@ func (s *Server) postRequest(ss *session, body []byte) *proto.Error {
 	}
 	delivered := 0
 	for id := range s.scopeAdmins(ver.Scope) {
-		if _, err := s.st.Deliver(id, proto.MailRequest, b.Data, MaxMailbox); err == nil {
+		if _, err := s.st.Deliver(id, proto.MailRequest, b.Data, s.maxMailbox); err == nil {
 			delivered++
 		}
 	}
@@ -516,7 +516,7 @@ func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Er
 	if err != nil {
 		return internal("approval", err)
 	}
-	s.st.Deliver(app.Grantee, proto.MailApproval, b.Data, MaxMailbox)
+	s.st.Deliver(app.Grantee, proto.MailApproval, b.Data, s.maxMailbox) // new grant ids only
 	return nil
 }
 
@@ -540,10 +540,13 @@ func (s *Server) revoke(ss *session, body []byte) *proto.Error {
 	if ss.id != app.Grantee && !s.isAdminOf(ss.id, app.Scope) {
 		return proto.Errf(proto.CodeNotAdmin, "revoke: only the scope's admins or the grantee")
 	}
-	if err := s.st.Revoke(r.ID); err != nil {
+	changed, err := s.st.Revoke(r.ID)
+	if err != nil {
 		return internal("revoke", err)
 	}
-	s.st.Deliver(app.Grantee, proto.MailRevoked, r.ID[:], 0)
+	if changed { // one notice per grant, however often it is revoked
+		s.st.Deliver(app.Grantee, proto.MailRevoked, r.ID[:], s.maxMailbox)
+	}
 	return nil
 }
 
@@ -674,7 +677,7 @@ func (s *Server) joinRequest(ss *session, body []byte, now time.Time) *proto.Err
 	}
 	j := proto.Join{Public: r.Public, Name: r.Name, Time: now.Unix()}.Marshal()
 	for id := range s.cur.TeamAdmins {
-		s.st.Deliver(id, proto.MailJoin, j, 0) // bounded by the invite count
+		s.st.Deliver(id, proto.MailJoin, j, s.maxMailbox) // one per invite
 	}
 	s.refreshView()
 	return nil

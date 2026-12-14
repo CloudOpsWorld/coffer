@@ -736,21 +736,22 @@ func (s *Store) Grant(id [16]byte) (Grant, error) {
 }
 
 // Revoke marks a grant revoked; no release is recorded for it afterwards.
-func (s *Store) Revoke(id [16]byte) error {
+// changed is false if it was already revoked.
+func (s *Store) Revoke(id [16]byte) (changed bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m, ok := s.grants[id]
 	if !ok {
-		return ErrNotFound
+		return false, ErrNotFound
 	}
 	if m.revoked {
-		return nil
+		return false, nil
 	}
 	if err := writeAtomic(filepath.Join(s.grantDir(id), "revoked"), []byte{1}); err != nil {
-		return err
+		return false, err
 	}
 	m.revoked = true
-	return nil
+	return true, nil
 }
 
 // RecordRelease durably records one release of W for a grant, which is

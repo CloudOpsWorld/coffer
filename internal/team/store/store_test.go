@@ -270,8 +270,11 @@ func TestGrantsAndReleases(t *testing.T) {
 	if err := s.MarkEditUsed(id); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Revoke(id); err != nil {
-		t.Fatal(err)
+	if changed, err := s.Revoke(id); err != nil || !changed {
+		t.Fatal(changed, err)
+	}
+	if changed, err := s.Revoke(id); err != nil || changed {
+		t.Fatalf("second revoke: changed %v, %v", changed, err)
 	}
 	if err := s.RecordRelease(id, [32]byte{5}, 1, now); !errors.Is(err, ErrRevoked) {
 		t.Fatalf("release after revoke: %v", err)

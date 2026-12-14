@@ -71,14 +71,28 @@ const (
 	// MaxSessions and MaxSessionsPerPeer cap concurrent sessions.
 	MaxSessions        = 1024
 	MaxSessionsPerPeer = 8
-	// MaxMailbox caps the items other members can put in one mailbox
-	// (system deliveries such as knock keys are not capped).
+	// MaxStrangerSessions caps the sessions of keys that are neither
+	// members nor witnesses (bootstrap and join sessions) all together, so
+	// a knock-key holder minting fresh keys cannot take the member slots;
+	// such a session gets StrangerTimeout, not IdleTimeout, per frame.
+	MaxStrangerSessions = 16
+	StrangerTimeout     = 10 * time.Second
+	// MaxMailbox caps one mailbox. Every delivery a member's request
+	// triggers (requests, approvals, revocation notices, join requests) is
+	// refused once the mailbox holds MaxMailbox items: a request is then
+	// refused (CodeFull) if no recipient took it, and a notice is dropped.
+	// Knock key deliveries are exempt, so a full mailbox never cuts a
+	// member off; they happen only on rotations (30 days, or 2-admin
+	// removals batched per RemovalBatch, or genesis).
 	MaxMailbox = 1 << 16
 	// MaxAuditPerMember caps one member's stored audit events.
 	MaxAuditPerMember = 1 << 20
 	// MaxOpenInvites caps unused invites; MaxInviteLife their lifetime.
+	// An invite lives at most as long as a replaced knock key stays
+	// valid, so the knock key the invite code carries (current when it was
+	// made) still opens the port for the whole life of the invite.
 	MaxOpenInvites = 256
-	MaxInviteLife  = 7 * 24 * time.Hour
+	MaxInviteLife  = KnockGrace
 )
 
 // Config configures a server.
@@ -133,10 +147,13 @@ type Server struct {
 	view atomic.Pointer[peerView]
 	keys atomic.Pointer[[][]byte]
 
-	sessMu   sync.Mutex
-	sessions map[*transport.Conn]bool
-	perPeer  map[[32]byte]int
-	closing  bool
+	sessMu       sync.Mutex
+	sessions     map[*transport.Conn]bool // value: a stranger session
+	perPeer      map[[32]byte]int
+	strangers    int
+	maxStrangers int    // MaxStrangerSessions (tests lower it)
+	maxMailbox   uint64 // MaxMailbox (tests lower it)
+	closing      bool
 }
 
 // Init prepares a new server directory: the bootstrap token (only its
@@ -184,6 +201,9 @@ func New(cfg Config) (*Server, error) {
 		everMember: make(map[[32]byte]bool),
 		sessions:   make(map[*transport.Conn]bool),
 		perPeer:    make(map[[32]byte]int),
+
+		maxStrangers: MaxStrangerSessions,
+		maxMailbox:   MaxMailbox,
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -652,7 +672,8 @@ func (s *Server) Serve(ctx context.Context, ln *transport.Listener) error {
 			}
 			break
 		}
-		if !s.addSession(c) {
+		stranger, ok := s.addSession(c)
+		if !ok {
 			c.Close()
 			continue
 		}
@@ -660,7 +681,7 @@ func (s *Server) Serve(ctx context.Context, ln *transport.Listener) error {
 		go func() {
 			defer wg.Done()
 			defer s.dropSession(c)
-			s.serveConn(c)
+			s.serveConn(c, stranger)
 		}()
 	}
 	close(stop)
@@ -674,16 +695,25 @@ func (s *Server) Serve(ctx context.Context, ln *transport.Listener) error {
 	return err
 }
 
-func (s *Server) addSession(c *transport.Conn) bool {
+// addSession registers c unless a cap is reached. It reports whether the
+// peer is a stranger (neither a member nor a witness: bootstrap and join
+// sessions), which share MaxStrangerSessions.
+func (s *Server) addSession(c *transport.Conn) (stranger, ok bool) {
 	id := wire.KeyID(c.Peer())
+	v := s.view.Load()
+	stranger = !v.genesis || (!v.members[id] && !v.witnesses[id])
 	s.sessMu.Lock()
 	defer s.sessMu.Unlock()
-	if s.closing || len(s.sessions) >= MaxSessions || s.perPeer[id] >= MaxSessionsPerPeer {
-		return false
+	if s.closing || len(s.sessions) >= MaxSessions || s.perPeer[id] >= MaxSessionsPerPeer ||
+		(stranger && s.strangers >= s.maxStrangers) {
+		return stranger, false
 	}
-	s.sessions[c] = true
+	s.sessions[c] = stranger
 	s.perPeer[id]++
-	return true
+	if stranger {
+		s.strangers++
+	}
+	return stranger, true
 }
 
 func (s *Server) dropSession(c *transport.Conn) {
@@ -691,6 +721,9 @@ func (s *Server) dropSession(c *transport.Conn) {
 	id := wire.KeyID(c.Peer())
 	s.sessMu.Lock()
 	defer s.sessMu.Unlock()
+	if s.sessions[c] {
+		s.strangers--
+	}
 	delete(s.sessions, c)
 	if s.perPeer[id]--; s.perPeer[id] <= 0 {
 		delete(s.perPeer, id)
@@ -698,11 +731,16 @@ func (s *Server) dropSession(c *transport.Conn) {
 }
 
 // serveConn runs one session: a request, a response, under IdleTimeout
-// each (N9: transport sets no deadline of its own).
-func (s *Server) serveConn(c *transport.Conn) {
+// each (StrangerTimeout for a stranger) (N9: transport sets no deadline of
+// its own).
+func (s *Server) serveConn(c *transport.Conn, stranger bool) {
 	ss := newSession(c.Peer())
+	timeout := IdleTimeout
+	if stranger {
+		timeout = StrangerTimeout
+	}
 	for {
-		c.SetDeadline(time.Now().Add(IdleTimeout))
+		c.SetDeadline(time.Now().Add(timeout))
 		typ, body, err := c.ReadFrame()
 		if err != nil {
 			return

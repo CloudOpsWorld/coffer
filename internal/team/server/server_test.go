@@ -1196,3 +1196,116 @@ func grantRecord(t testing.TB, s wire.Signed) store.Grant {
 	}
 	return store.Grant{ID: app.GrantID, ItemID: app.ItemID, Grantee: app.Grantee, Approval: s.Marshal()}
 }
+
+// TestStrangerSessionsCapped: keys that are neither members nor witnesses
+// (admitted while an invite is open) share a small session cap, so they
+// cannot take the members' slots; a member still connects.
+func TestStrangerSessionsCapped(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	f.s.maxStrangers = 2
+	f.ok(f.sess(f.f1), proto.TypeInvite, proto.Invite{TokenHash: [32]byte{7}, NotAfter: f.clk.Now().Add(time.Hour).Unix()}.Marshal())
+	n := f.serve()
+	k := f.s.KnockKeys()[0]
+	var held []*transport.Conn
+	defer func() {
+		for _, c := range held {
+			c.Close()
+		}
+	}()
+	for i := 0; i < 2; i++ {
+		c, err := f.dial(n, newEd(t).priv, k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held = append(held, c)
+	}
+	// Wait until the server has registered both.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		f.s.sessMu.Lock()
+		got := f.s.strangers
+		f.s.sessMu.Unlock()
+		if got == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d stranger sessions registered", got)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	c, err := f.dial(n, newEd(t).priv, k)
+	if err == nil {
+		_, _, err = rt(t, c, proto.TypeJoinRequest, proto.JoinRequest{Name: "x"}.Marshal())
+		c.Close()
+	}
+	if err == nil {
+		t.Fatal("a stranger over the cap got a session")
+	}
+	c, err = f.dial(n, f.m1.Sign, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, perr, err := rt(t, c, proto.TypeSync, proto.Sync{}.Marshal()); err != nil || perr != nil {
+		t.Fatalf("member locked out: %v %v", err, perr)
+	}
+}
+
+// TestInviteLifeBounded: an invite may not outlive the knock key its code
+// carries (KnockGrace).
+func TestInviteLifeBounded(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	inv := proto.Invite{TokenHash: [32]byte{8}, NotAfter: f.clk.Now().Add(48 * time.Hour).Unix()}.Marshal()
+	f.refused(f.sess(f.f1), proto.TypeInvite, inv, proto.CodeRefused)
+	inv = proto.Invite{TokenHash: [32]byte{8}, NotAfter: f.clk.Now().Add(23 * time.Hour).Unix()}.Marshal()
+	f.ok(f.sess(f.f1), proto.TypeInvite, inv)
+}
+
+// TestMailboxBounded: revoking twice delivers one notice, and a mailbox at
+// its cap refuses what members post to it (a request is refused when no
+// admin mailbox takes it); knock keys still get through.
+func TestMailboxBounded(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	ver := f.putItem([16]byte{0x26}, "ops", items.TierStandard)
+	_, g := f.approve(ver, f.f2, f.m1, 1, items.RightsUse, time.Hour)
+	before := f.s.st.MailNext(kid(f.m1))
+	for i := 0; i < 3; i++ {
+		f.ok(f.sess(f.f1), proto.TypeRevoke, proto.GrantID{ID: g}.Marshal())
+	}
+	if got := f.s.st.MailNext(kid(f.m1)) - before; got != 1 {
+		t.Fatalf("%d revocation notices for one grant", got)
+	}
+
+	f.s.maxMailbox = f.s.st.MailNext(kid(f.f1)) + 2
+	if n := f.s.st.MailNext(kid(f.f2)); n+2 > f.s.maxMailbox {
+		f.s.maxMailbox = n + 2
+	}
+	post := func(i byte) *proto.Error {
+		req, err := items.NewRequest(f.m1, items.Request{RequestID: [16]byte{i}, ItemID: ver.ItemID, Want: time.Hour, Reason: "r"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, perr, _ := call(t, f.s, f.sess(f.m1), proto.TypePostRequest, proto.Blob{Data: req.Marshal()}.Marshal())
+		return perr
+	}
+	var last *proto.Error
+	for i := byte(0); i < 10 && last == nil; i++ {
+		last = post(i)
+	}
+	if last == nil || last.Code != proto.CodeFull {
+		t.Fatalf("full mailboxes: %v", last)
+	}
+	full := f.s.st.MailNext(kid(f.f1))
+	if full > f.s.maxMailbox {
+		t.Fatalf("mailbox grew past its cap: %d > %d", full, f.s.maxMailbox)
+	}
+	// A knock key rotation still reaches the full mailbox.
+	f.removeMember(f.m2, "ops")
+	f.s.tick(f.clk.Add(time.Hour))
+	if f.s.st.MailNext(kid(f.f1)) != full+1 {
+		t.Fatal("knock key not delivered to a full mailbox")
+	}
+}
