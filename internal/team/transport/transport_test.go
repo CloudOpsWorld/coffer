@@ -341,6 +341,9 @@ func TestNotCoffer(t *testing.T) {
 	if !strings.Contains(err.Error(), "clock") || !strings.Contains(err.Error(), "90 seconds") {
 		t.Fatalf("ErrNotCoffer text must mention the clock: %q", err)
 	}
+	if !strings.Contains(err.Error(), "too many connections from this address (rate limited): retry in a few seconds") {
+		t.Fatalf("ErrNotCoffer text must name the rate limit (R42): %q", err)
+	}
 	e.expectNoAccept(t, 200*time.Millisecond)
 }
 

@@ -117,6 +117,8 @@ func serverErr(e *proto.Error) error {
 		s = ErrNotAdmin
 	case proto.CodeNotMember:
 		s = ErrNotMember
+	case proto.CodeSuperseded:
+		s = ErrNewVersion
 	}
 	return &ServerError{sentinel: s, E: e}
 }
@@ -1605,8 +1607,11 @@ func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
 			return nil
 		})
 		if err != nil {
-			if errors.Is(err, ErrRevoked) || errors.Is(err, ErrExpired) || errors.Is(err, ErrExhausted) {
+			if errors.Is(err, ErrRevoked) || errors.Is(err, ErrExpired) || errors.Is(err, ErrExhausted) || errors.Is(err, ErrNewVersion) {
 				c.cfg.Cache.Remove(pick.GrantID)
+			}
+			if errors.Is(err, ErrNewVersion) {
+				err = fmt.Errorf("%w; re-request access to the current version (`coffer team request`)", err)
 			}
 			return nil, err
 		}

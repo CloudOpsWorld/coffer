@@ -14,6 +14,7 @@ package e2e
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -134,6 +135,17 @@ type proc struct {
 // is removed).
 func startProc(t *testing.T, name, stdin string, ready *regexp.Regexp, args ...string) *proc {
 	t.Helper()
+	p, out, ok := tryStartProc(t, name, stdin, ready, args...)
+	if !ok {
+		t.Fatalf("%s exited:\n%s", name, out)
+	}
+	return p
+}
+
+// tryStartProc is startProc that reports an early exit (with the output)
+// instead of failing the test.
+func tryStartProc(t *testing.T, name, stdin string, ready *regexp.Regexp, args ...string) (*proc, []byte, bool) {
+	t.Helper()
 	p := &proc{t: t, name: name, log: filepath.Join(t.TempDir(), name+".out"), exited: make(chan struct{})}
 	f, err := os.Create(p.log)
 	if err != nil {
@@ -152,11 +164,12 @@ func startProc(t *testing.T, name, stdin string, ready *regexp.Regexp, args ...s
 		b, _ := os.ReadFile(p.log)
 		if ready.Match(b) {
 			t.Logf("%s: started", name)
-			return p
+			return p, b, true
 		}
 		select {
 		case <-p.exited:
-			t.Fatalf("%s exited:\n%s", name, b)
+			b, _ = os.ReadFile(p.log)
+			return p, b, false
 		default:
 		}
 		if time.Now().After(deadline) {
@@ -210,17 +223,29 @@ type teamServer struct {
 }
 
 // newTeamServer runs coffer-server init and serve on a free loopback port.
+// The port comes from freePort, which closes its listener before the
+// server binds it, so another process can take it in between: on a bind
+// failure, init and serve are retried once on a new port and directory.
 func newTeamServer(t *testing.T) *teamServer {
 	t.Helper()
-	s := &teamServer{dir: filepath.Join(t.TempDir(), "srv"), addr: "127.0.0.1:" + strconv.Itoa(freePort(t))}
-	out := srvRun(t, "", "init", "--dir", s.dir, "--listen", s.addr)
-	m := bootstrapRE.FindStringSubmatch(out)
-	if m == nil {
-		t.Fatal("coffer-server init printed no bootstrap code")
+	for attempt := 1; ; attempt++ {
+		s := &teamServer{dir: filepath.Join(t.TempDir(), "srv"), addr: "127.0.0.1:" + strconv.Itoa(freePort(t))}
+		out := srvRun(t, "", "init", "--dir", s.dir, "--listen", s.addr)
+		m := bootstrapRE.FindStringSubmatch(out)
+		if m == nil {
+			t.Fatal("coffer-server init printed no bootstrap code")
+		}
+		s.boot = m[1]
+		p, log, ok := tryStartProc(t, "server", "", servingRE, "serve", "--dir", s.dir)
+		if ok {
+			s.p = p
+			return s
+		}
+		if attempt > 1 || !bytes.Contains(log, []byte("bind")) {
+			t.Fatalf("server exited:\n%s", log)
+		}
+		t.Logf("server could not bind %s, retrying once on another port:\n%s", s.addr, log)
 	}
-	s.boot = m[1]
-	s.p = startProc(t, "server", "", servingRE, "serve", "--dir", s.dir)
-	return s
 }
 
 // witnessProc is a witness directory and (while running) its process.
@@ -556,12 +581,17 @@ func TestTeamEndToEnd(t *testing.T) {
 	if !strings.Contains(st, "waiting for witnesses") {
 		t.Fatalf("team status with the witness down does not say it waits for witnesses:\n%s", st)
 	}
+	// A second client sees the same, from its own sync.
+	b.ok("", true, "team", "sync")
+	if st := b.ok("", true, "team", "status").stdout; !strings.Contains(st, "waiting for witnesses") {
+		t.Fatalf("B's team status with the witness down does not say it waits for witnesses:\n%s", st)
+	}
 	if got := a.teamLogSize(); got != size {
 		t.Fatalf("verified log size %d with the witness down, want %d (no head published)", got, size)
 	}
 	r = d.run("", "team", "join", "--resume", "--timeout", "2s")
-	if r.code == 0 || strings.Contains(r.stdout, "Admitted") {
-		t.Fatalf("dave admitted with no witness running:\n%s", r.stdout)
+	if r.code == 0 || strings.Contains(r.stdout, "Admitted") || !strings.Contains(r.stderr, "not admitted yet") {
+		t.Fatalf("dave with no witness running: exit %d, want a failure \"not admitted yet\"\nstdout:\n%s\nstderr:\n%s", r.code, r.stdout, r.stderr)
 	}
 	t.Logf("witness down: log stays at size %d; clients report waiting for witnesses", size)
 

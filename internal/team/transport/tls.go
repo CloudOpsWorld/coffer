@@ -54,9 +54,11 @@ var (
 	// did not match, or the bind exchange failed.
 	ErrPeer = errors.New("transport: peer refused")
 	// ErrNotCoffer means the server never sent a byte. The knock is
-	// refused silently, so the client cannot tell why.
+	// refused silently, so the client cannot tell why. A connection the
+	// per-source rate limit drops is silent too (R42), so the text names it.
 	ErrNotCoffer = errors.New("transport: the server did not answer (wrong address, wrong knock key, " +
-		"or the clock is off by more than 90 seconds: check the system time)")
+		"the clock is off by more than 90 seconds: check the system time, " +
+		"or too many connections from this address (rate limited): retry in a few seconds)")
 )
 
 // PeerCheck decides whether a peer's Ed25519 key is acceptable (a current

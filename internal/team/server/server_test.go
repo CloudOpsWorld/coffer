@@ -756,6 +756,38 @@ func (f *fx) mkApprovalBy(ver items.Version, signer, grantee *identity.Identity)
 	return wire.Sign(signer.Sign, items.DomainApproval, app.Marshal()), id
 }
 
+// TestFetchWRefusesSupersededVersion (R41): once v2 is current, a grant
+// for v1 no longer releases W, even inside its window, and the refusal
+// does not spend a use; a grant for v2 does.
+func TestFetchWRefusesSupersededVersion(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	item := [16]byte{0x1a}
+	v1 := f.putItem(item, "ops", items.TierStandard)
+	_, once := f.approve(v1, f.f2, f.m1, 1, items.RightsUse, time.Hour)
+	_, unl := f.approve(v1, f.f2, f.m1, 0, items.RightsUse, time.Hour)
+	if _, perr := f.fetchW(f.m1, unl); perr != nil {
+		t.Fatal(perr)
+	}
+	v2, err := items.NewVersion(testTeam, item, "ops", 2, items.TierStandard, []byte("edited"), f.admins(), f.f1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.ok(f.sess(f.f1), proto.TypePutVersion, f.putReq(v2, f.f1, nil))
+	for _, g := range [][16]byte{once, unl} {
+		if _, perr := f.fetchW(f.m1, g); perr == nil || perr.Code != proto.CodeSuperseded {
+			t.Fatalf("grant for v1 after v2: %v, want CodeSuperseded", perr)
+		}
+	}
+	if gr, err := f.s.st.Grant(once); err != nil || gr.Uses != 0 {
+		t.Fatalf("the refused fetch spent a use: %v %+v", err, gr)
+	}
+	_, g2 := f.approve(v2, f.f2, f.m1, 1, items.RightsUse, time.Hour)
+	if _, perr := f.fetchW(f.m1, g2); perr != nil {
+		t.Fatalf("grant for v2: %v", perr)
+	}
+}
+
 func TestFetchWRecordsRelease(t *testing.T) {
 	f := newFx(t)
 	f.team()

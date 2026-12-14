@@ -334,6 +334,28 @@ func TestTeamRevokeDropsCache(t *testing.T) {
 	}
 }
 
+// TestTeamGetCachedGrantAfterNewVersion (Fix round 1, minor 4): an
+// unlimited grant cached for version 1 does not open the item once version
+// 2 exists, even though the grantee has not listed the items since: get
+// lists them first (best effort), so the client-side check sees version 2.
+// The cached path never asks the server, so the server's R41 check alone
+// would not catch it.
+func TestTeamGetCachedGrantAfterNewVersion(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	w.admit("carol", nil)
+	item := w.put("k", "v1")
+	w.grant("carol", item, "1h", "0")
+	if s := w.do("carol", "team-get", map[string]string{"item": item}, nil, nil); string(s) != string(tcontent("v1")) {
+		t.Fatalf("get %q", s)
+	}
+	w.do("alice", "team-put", map[string]string{"item": item, "base": "1", "name": "k"}, tcontent("v2"), nil)
+	s, err := w.cl["carol"].Team("team-get", map[string]string{"item": item}, nil, nil)
+	if !errors.Is(err, ErrNoGrant) || !strings.Contains(err.Error(), "re-request") {
+		t.Fatalf("cached version-1 grant after version 2: %q %v", s, err)
+	}
+}
+
 // TestTeamOneUseFetchesEachTime: a one-use grant keeps nothing; its second
 // use is refused.
 func TestTeamOneUseFetchesEachTime(t *testing.T) {

@@ -2712,6 +2712,11 @@ func (s *Server) opTeamGet(ctx context.Context, r policy.Requester, q *Request) 
 	if s.teamCallHook != nil {
 		s.teamCallHook(q.Op)
 	}
+	// Best effort: list the items first, so a grant for a version that is
+	// no longer current is refused even on the cached path, which never
+	// asks the server (R41 covers only W fetched from the server). If the
+	// list fails, Use still applies the last listed versions.
+	_, _ = ts.c.ListItems(ctx)
 	o, err := ts.c.Use(ctx, item)
 	if err != nil {
 		if !errors.Is(err, client.ErrLocked) {

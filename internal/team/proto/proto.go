@@ -163,6 +163,7 @@ const (
 	CodeUnavailable     uint16 = 20 // retryable: the server could not complete it now
 	CodeEntryStale      uint16 = 21 // the log moved since the entry was built: rebuild and propose it again
 	CodeSameSigner      uint16 = 22 // the proposer cannot also co-sign its own entry
+	CodeSuperseded      uint16 = 23 // the grant's version is no longer the item's current version (R41)
 )
 
 // Error is the one refusal type.

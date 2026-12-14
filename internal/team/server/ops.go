@@ -650,6 +650,12 @@ func (s *Server) fetchW(ss *session, body []byte, now time.Time) ([]byte, *proto
 	if err != nil || app.Grantee != ss.id || app.GrantID != r.ID {
 		return nil, noGrant
 	}
+	// A grant covers one version: once a newer version is current, W of
+	// the old one is no longer released (R41), even inside the window.
+	// Checked before the use is counted, so a one-use grant is not spent.
+	if cur := s.st.CurrentV(app.ItemID); cur != app.V {
+		return nil, proto.Errf(proto.CodeSuperseded, "fetch: version %d is current, the grant covers version %d only", cur, app.V)
+	}
 	sv, err := s.st.GetVersion(app.ItemID, app.V)
 	if err != nil {
 		return nil, noGrant

@@ -333,6 +333,41 @@ func TestClientUseRefusesSupersededVersion(t *testing.T) {
 	}
 }
 
+// TestClientUseServerRefusesSupersededVersion (R41): a client that has not
+// listed the new version yet asks the server for W of the old one; the
+// server refuses with CodeSuperseded, which the client reports as
+// ErrNewVersion, and the dead grant is dropped.
+func TestClientUseServerRefusesSupersededVersion(t *testing.T) {
+	tm := newTeam(t)
+	tm.scope("ops")
+	tm.admit("carol", "ops")
+	id, _, err := tm.cl["alice"].PutVersion(ctx(t), "ops", "db", items.TierStandard, content("v1"), nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tm.grant("carol", "alice", id, time.Hour, 1) // one use: W is fetched from the server
+	if _, err := tm.cl["carol"].ListItems(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	if _, v, err := tm.cl["alice"].PutVersion(ctx(t), "ops", "db", 0, content("v2"), &id, 1); err != nil || v != 2 {
+		t.Fatalf("edit: %d %v", v, err)
+	}
+	o, err := tm.cl["carol"].Use(ctx(t), id) // carol still lists version 1
+	if !errors.Is(err, ErrNewVersion) || o != nil {
+		t.Fatalf("use of the version-1 grant after version 2: %+v %v", o, err)
+	}
+	var se *ServerError
+	if !errors.As(err, &se) || se.E.Code != proto.CodeSuperseded {
+		t.Fatalf("refusal is not the server's CodeSuperseded: %v", err)
+	}
+	if !strings.Contains(err.Error(), "re-request") {
+		t.Fatalf("refusal does not say what to do: %v", err)
+	}
+	if _, err := tm.cl["carol"].Use(ctx(t), id); errors.Is(err, ErrNewVersion) && errors.As(err, &se) {
+		t.Fatalf("the dead grant was kept and asked for again: %v", err)
+	}
+}
+
 // TestClientSyncReportsWaitingForWitnesses (Task 13 e2e finding): entries
 // appended to the server's log but not yet covered by a published
 // (witness co-signed) head are reported as waiting for the witnesses; the
