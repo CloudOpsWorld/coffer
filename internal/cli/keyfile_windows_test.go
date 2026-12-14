@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -32,11 +33,29 @@ func TestRecoveryKeyFileOwnerOnlyDACL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	me := tu.User.Sid.String()
+	me := tu.User.Sid
+	// Compared as SIDs, not as SDDL text: SDDL abbreviates well-known
+	// accounts (the built-in Administrator, RID 500, prints as "LA"), so
+	// the same descriptor has more than one spelling.
 	sddl := sd.String()
-	want := "O:" + me + "D:P(A;;FA;;;" + me + ")"
-	if sddl != want {
-		t.Fatalf("security descriptor %s, want %s", sddl, want)
+	if owner, _, err := sd.Owner(); err != nil || owner == nil || !owner.Equals(me) {
+		t.Fatalf("owner is not the current user %s: %s (%v)", me, sddl, err)
+	}
+	if ctl, _, err := sd.Control(); err != nil || ctl&windows.SE_DACL_PROTECTED == 0 {
+		t.Fatalf("DACL not protected (inheritance not blocked): %s (%v)", sddl, err)
+	}
+	acl, _, err := sd.DACL()
+	if err != nil || acl == nil || acl.AceCount != 1 {
+		t.Fatalf("DACL is not exactly one ACE: %s (%v)", sddl, err)
+	}
+	var ace *windows.ACCESS_ALLOWED_ACE
+	if err := windows.GetAce(acl, 0, &ace); err != nil {
+		t.Fatal(err)
+	}
+	const fileAllAccess = 0x1F01FF // FILE_ALL_ACCESS, "FA"
+	if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE || ace.Header.AceFlags&windows.INHERITED_ACE != 0 ||
+		ace.Mask != fileAllAccess || !(*windows.SID)(unsafe.Pointer(&ace.SidStart)).Equals(me) {
+		t.Fatalf("the ACE is not an explicit full-access allow for the current user %s: %s", me, sddl)
 	}
 	if strings.Contains(sddl, ";ID;") {
 		t.Fatalf("inherited ACEs: %s", sddl)
