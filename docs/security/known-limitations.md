@@ -2206,11 +2206,17 @@ Limits, beyond those of §41 and §6:
 
 - **Reasons are encrypted to their recipients (spec §10.1; rulings R40,
   R40a): fixed in this release.** The design (`internal/team/items/reason.go`):
-  - The signed request or approval carries only `C` = nonce ‖
-    AES-256-GCM(`k`, reason), under a fresh random 32-byte `k`. The GCM
-    associated data binds the domain (request or approval), the team id
-    and the request or grant id. `C` is the reason plus 28 bytes, so the
-    body caps are unchanged.
+  - The signed request or approval carries only `C` = commit ‖ nonce ‖
+    AES-256-GCM(`k`, reason), under a fresh random 32-byte `k`, where
+    commit = HMAC-SHA-256(`k`, "coffer team reason commit" ‖ context).
+    The context, used as the GCM associated data, the commitment's input
+    and the envelopes' sealing info, binds the domain (request or
+    approval), the team id, the request or grant id, the signer's key id
+    (requester or approver), the item id and, for an approval, the
+    grantee's key id and the version. `C` is the reason plus 60 bytes: the
+    largest signed request is 1281 bytes (cap 4092) and the largest signed
+    approval 2796 bytes (cap 8188), so the body caps are unchanged
+    (`items.MaxSignedRequest`, `MaxSignedApproval`; tested).
   - `k` is sealed to each recipient with the same X-Wing recipient
     encryption as item shares (`identity.SealTo`), in envelopes keyed by
     the recipient's key id. `k` is wiped after use.
@@ -2232,12 +2238,31 @@ Limits, beyond those of §41 and §6:
   Limits of this design:
   - **The envelopes are not signed.** Changing one does not let anyone
     substitute a reason. An envelope only carries `k`, and `C` is signed
-    and authenticated by GCM under `k`. A swapped, forged or replayed
-    envelope gives another key, `C` fails to open, and the reader sees
-    "(reason unreadable)". The request or approval itself still verifies.
-    So whoever carries the envelopes (the server) can deny a reader the
+    and commits to exactly one `k`: the reader checks the commitment (in
+    constant time) before GCM runs, then GCM authenticates the ciphertext
+    under `k`. A swapped, forged or replayed envelope gives another key,
+    the commitment does not match, and the reader sees "(reason
+    unreadable)". The request or approval itself still verifies. So
+    whoever carries the envelopes (the server) can deny a reader the
     reason, as it can by not delivering the mail at all, but cannot change
     it. This is a denial-of-service failure only.
+  - **The signer cannot equivocate either (final review I-1).** AES-GCM
+    alone is not key-committing: without the commitment a signer could
+    build one ciphertext that opens to two different reasons under two
+    keys and seal one key to some recipients and the other to the rest,
+    so that each saw a different "signed" reason. The commitment inside
+    the signed `C` names one key, so every recipient who can read the
+    reason reads the same one. A signer can still seal a wrong or
+    garbage key to some recipients: they see "(reason unreadable)", not
+    another reason. Because the context binds the signer, the item and
+    (for approvals) the grantee and version, a `C` copied into another
+    request or approval does not open.
+  - **Reasons sealed before this format do not open.** The commitment
+    and the wider context changed the signed format of requests and
+    approvals before any release; a grant or request stored by a
+    development build from before the change is refused as malformed (an
+    old approval whose reason is too short to hold a commitment) or shows
+    "(reason unreadable)". Ask for a new grant.
   - The server still sees that a reason exists, its length, and how many
     recipients it has. For `sensitive` items it can therefore only check
     that a reason is present: a blank reason is refused where it is sealed
