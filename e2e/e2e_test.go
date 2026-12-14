@@ -55,6 +55,9 @@ func TestMain(m *testing.M) {
 	if binDir != "" {
 		os.RemoveAll(binDir)
 	}
+	if srvDir != "" { // team_test.go
+		os.RemoveAll(srvDir)
+	}
 	os.Exit(code)
 }
 
@@ -147,6 +150,9 @@ type result struct {
 // run runs coffer with stdin and returns its exit code and output.
 func (m *machine) run(stdin string, args ...string) result {
 	m.t.Helper()
+	if len(args) > 0 && args[0] == "team" {
+		paceTeam() // team_test.go
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), cmdWait)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, m.bin, args...)

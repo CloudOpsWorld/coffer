@@ -6,7 +6,7 @@ marked as such. It is updated when a pending run is done; the limits that
 apply even when everything passes are in
 [known limitations](known-limitations.md).
 
-Last updated: 2026-12-13 (vault items v2).
+Last updated: 2026-12-14 (team sharing, core slice).
 
 ## What the columns mean
 
@@ -48,7 +48,9 @@ Last updated: 2026-12-13 (vault items v2).
 | macOS backend (Secure Enclave, LocalAuthentication, Keychain, events) | **NOT COMPILED** (no macOS SDK here; pure-Go parts type-checked with stubs) | — | — | **PENDING** (`scripts/mac-test.sh` on a Mac, [macOS setup](../setup/macos.md)) |
 | Core (vault, audit, backup, transfer, agent, CLI), soft backends | PASS | PASS | — | e2e suite PASS on Windows and in WSL (testhooks build, soft and fake hardware) |
 | Vault items v2 (typed items, item locks, per-item history, TOTP; [limitations §33-§40](known-limitations.md)) | PASS (`go test ./...`, `go vet ./...`, linux and darwin cross-builds) | not re-run for this project | — | **NOT RUN**: the race detector (no cgo here), the symlink and FIFO side-log tests (`internal/audit` `sideopen_unix_test.go`; the host is Windows), and the macOS code (not compiled) |
-| Race detector | — | — | — | **NOT RUN** (no cgo toolchain; Plan 3 CI) |
+| Team sharing core slice (`internal/team/...`, `coffer team`, `coffer-server`; [limitations §42-§53](known-limitations.md#44-team-sharing-what-the-design-cannot-prevent-spec-13)) | PASS (`go test -count=1 ./...` and `-tags e2e,testhooks ./...`, `go vet ./...`, linux and darwin `CGO_ENABLED=0` builds; 2026-12-14) | PASS: `go test -race -count=1 ./...` in WSL Ubuntu (go1.25.4, cgo) | — | No hardware involved. Not run against a remote host: every process on one machine over loopback |
+| Team sharing end to end (`e2e/team_test.go`): real `coffer` agents (three vaults), a real `coffer-server` and witness on loopback: founding by two founders, a member invited and admitted by both, a scope, a `sensitive` item, request, approve (window shortened to the approver's), use, edit (the old-version grant refused), revoke (cached and one-use), a witness outage (no head published; clients say "waiting for witnesses"), the member's removal (refused at TLS); `TestTeamSilenceE2E` (0 bytes, closed within 4 s) | PASS on Windows (2026-12-14) | PASS in WSL Ubuntu with `-race`, the agents and the server also built with `-race` (2026-12-14) | — | — |
+| Race detector | — | PASS in WSL Ubuntu: `go test -race -count=1 ./...` (every package) and the e2e suite with race-built binaries (2026-12-14) | — | Windows and macOS: **NOT RUN** (no cgo toolchain on the Windows host; no Mac) |
 
 ## Pending runs, in order
 

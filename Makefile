@@ -4,7 +4,7 @@
 #   make e2e    end-to-end tests against a testhooks build of the binary
 #   make cross  release builds for every platform (into dist/): CGO_ENABLED=0,
 #               modules from vendor/ only, version from git describe
-#   make build  release binary for this machine (./coffer)
+#   make build  release binaries for this machine (./coffer, ./coffer-server)
 #   make testhooks-cross  TEST-HOOK builds (NOT for release; into
 #               dist-testhooks/, named coffer-TESTHOOKS-<os>-<arch>)
 #   make swtpm-test  Linux: the swtpm-tagged TPM tests and the swtpm e2e test
@@ -16,7 +16,7 @@
 
 GO        ?= go
 PLATFORMS := windows/amd64 windows/arm64 darwin/arm64 darwin/amd64 linux/amd64 linux/arm64
-CONCURRENT_PKGS := ./internal/agent ./internal/sshagent ./internal/policy ./internal/ipc
+CONCURRENT_PKGS := ./internal/agent ./internal/sshagent ./internal/policy ./internal/ipc ./internal/team/...
 # Packages with tests tagged swtpm (grep -rl '^//go:build.*swtpm').
 SWTPM_PKGS := ./internal/tpm2 ./internal/hw/tpmhw ./internal/hw/linuxhw
 # Release builds: the version from git, modules only from vendor/, never the
@@ -45,6 +45,7 @@ all: test
 
 build:
 	$(RELEASE_ENV) $(GO) build -trimpath $(LDFLAGS) -o coffer ./cmd/coffer
+	$(RELEASE_ENV) $(GO) build -trimpath -o coffer-server ./cmd/coffer-server
 
 vet:
 	$(GO) vet ./...
@@ -77,6 +78,7 @@ cross:
 		os=$${p%/*}; arch=$${p#*/}; ext=; [ "$$os" = windows ] && ext=.exe; \
 		echo "build $$os/$$arch"; \
 		$(RELEASE_ENV) GOOS=$$os GOARCH=$$arch $(GO) build -trimpath $(LDFLAGS) -o dist/coffer-$$os-$$arch$$ext ./cmd/coffer; \
+		$(RELEASE_ENV) GOOS=$$os GOARCH=$$arch $(GO) build -trimpath -o dist/coffer-server-$$os-$$arch$$ext ./cmd/coffer-server; \
 		$(RELEASE_ENV) GOOS=$$os GOARCH=$$arch $(GO) vet ./...; \
 	done
 
@@ -91,4 +93,4 @@ testhooks-cross:
 	done
 
 clean:
-	rm -rf dist dist-testhooks coffer
+	rm -rf dist dist-testhooks coffer coffer-server
