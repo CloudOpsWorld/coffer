@@ -220,10 +220,12 @@ as it is built.)*
   - plain fields are shown;
   - `secret` and `locked` fields are masked;
   - each field has Copy and, where allowed, Reveal;
-  - a TOTP field shows the live code and countdown from `totp`. Each code
-    is one agent call, so one presence prompt. The page shows the code until
-    it expires and does not auto-refresh into a new prompt. *(Designer's
-    call: no silent re-prompts.)*
+  - a TOTP field shows the live code and countdown from `totp`. For a
+    `secret` or `locked` seed each code is one agent call, so one presence
+    prompt; the page shows the code until it expires and does not
+    auto-refresh into a new prompt. *(Designer's call: no silent
+    re-prompts.)* A `plain` seed is released with no prompt and no audit
+    entry (known-limitations §36), so its code may refresh by itself.
 - **Copy.** `copy-field` is answered to the **host**, which writes the
   clipboard and clears it after 30 s. It reuses the CLI's Windows clipboard
   code, which keeps the value out of clipboard history and cloud clipboard
@@ -258,22 +260,45 @@ Built against the `team-*` ops. Parts of team sharing still being built
 Until then the app hides the feature, without guessing.
 
 - **Team items** (`team-list`): grouped by scope, with a tier badge. Using
-  an item without a grant offers **Request access**: reason, duration, and
-  the tier's ceiling shown (`team-request`). With a grant: Copy / Reveal
-  (`team-copy`, `team-get`), each with its own presence prompt.
-- **Requests** (`team-requests`, `team-grants`): mine, pending, granted
-  (with expiry countdown) and denied. Revoke my own grant.
-- **Approvals** (admins; `team-pending`, `team-approve`, `team-deny`,
-  `team-revoke`):
-  - who is asking, for what item and tier, why, and for how long;
-  - approve with a duration up to the ceiling, or deny with a reason.
+  an item without a grant offers **Request access** (`team-request`):
+  reason, duration, and the tier's grant ceiling. The ceiling comes from a
+  new agent op (§11.2); today the CLI computes it.
+  - With a grant: Copy / Reveal (`team-copy`, `team-get`), each with its own
+    presence prompt.
+  - A team item's content is **one opaque secret**, not typed fields, so
+    Copy and Reveal act on the whole content.
+  - Grants default to one use (team spec R34). The button says so before
+    the use, for example "Copy (uses your one-time grant)".
+- **My requests** (new agent op `team-my-requests`, §11.2; `team-grants`):
+  - requests sent from this device are shown as *pending* until a grant
+    arrives or the request expires;
+  - granted ones show an expiry countdown, and the user can revoke their own
+    grant.
+
+  Denials are silent by the team spec's design: the requester is never told
+  (`team-deny`). The app keeps that and shows no "denied" state and no deny
+  reason. *(Designer's call: reversing it would be team-protocol work and
+  needs its own review.)*
+- **Approvals** (admins; inbox `team-requests`, then `team-approve`,
+  `team-deny`, `team-revoke`):
+  - who is asking, for what item, why, and for how long;
+  - the tier, which `RequestInfo` lacks today (§11.2);
+  - approve with a duration up to the ceiling, or deny (no reason travels).
 
   The agent raises the presence prompt, plus the security key for `top`. The
   app states that it cannot approve on the user's behalf.
-- **Admissions and admin changes** (`team-admit-list`, `team-admit`,
-  `team-propose`, `team-cosign`): side-by-side fingerprint comparison. The
-  admin types the newcomer's fingerprint as read from the newcomer's screen;
-  the app never pre-fills it.
+- **Governance co-signatures** (admins; `team-pending`, `team-propose`,
+  `team-cosign`): pending admin and policy changes with proposer and
+  expiry.
+- **Admissions** (`team-admit-list`, `team-admit`):
+  - the admin types the newcomer's fingerprint as read from the newcomer's
+    screen;
+  - the app **does not display** the fingerprint the agent holds and never
+    pre-fills it;
+  - the agent does the comparison (as today).
+
+  *(Designer's call: showing it would invite copying from the wrong
+  screen.)*
 - **Sync status** (`team-status`, `team-sync`): last contact with the server
   and "offline, using what this laptop holds" when it is unreachable.
 
@@ -309,8 +334,7 @@ Until then the app hides the feature, without guessing.
 
 ### 7.6 Notifications
 
-- New approvals (admins), granted or denied requests, and grants about to
-  expire. They use the OS's own notifications.
+- New approvals (admins), requests granted, and grants about to expire. They use the OS's own notifications.
 - Notification text never contains a secret or a reason text, only "1 new
   request in Ops".
 
@@ -505,25 +529,32 @@ app's control.
 - Events:
   - `locked` / `unlocked`;
   - `items-changed` (with the item IDs, so the list refreshes);
-  - `team-changed` (new pending approvals, requests decided, grants
-    expiring);
+  - `team-changed` (new requests in the inbox, new co-signatures pending,
+    grants received or expiring);
   - `unlock-request` (§10).
 - Events carry IDs and counts only, never secrets or reason texts. The app
   then fetches what it needs with the ordinary ops.
 - Many app connections may attach (several windows are not expected, but
   allowed); `unlock-request` goes to all of them, and the first answer wins.
+- A control connection serves one request at a time, so the app uses one
+  connection for `ui-events` and at least one other for its requests
+  (within the agent's `MaxConns`, default 32).
 
 ### 11.2 Other changes
 
 | Change | Why |
 |---|---|
 | `unlock-once` op; `app-unlock` item setting; SSH listing and git path changes | §10 |
+| Vault body format bump for `app-unlock` (the item body is decoded strictly, so a new setting is a format change; migration as in items v2 §10; older builds refuse the vault, known-limitations §38) | §10 |
+| `team-my-requests` op: requests sent from this device (recorded by the agent in its team state) until granted or expired | §7.3 |
+| Tier and grant ceiling: `RequestInfo` gains the tier, and a new op returns each tier's effective ceiling (logic moved from the CLI into the agent) | §7.3 |
 | Audit event for "capture exclusion turned off/on" requested by the app | §8.5 |
 | `status` gains the time of the last successful backup, if the agent knows it | §7.4 |
 | Clipboard code moved from `internal/cli` to a shared package | §7.2 |
 | `team-*` ops return structured `Data` for every screen in §7.3 (most already do) | §7.3 |
 
-No change to the wire format's framing, the vault format, or any key.
+No change to the wire format's framing, the vault header, or any key. The
+vault body format changes once, for `app-unlock`.
 
 ## 12. Testing
 
@@ -591,6 +622,7 @@ No change to the wire format's framing, the vault format, or any key.
 | Dependencies: Go stdlib + `x/{crypto,sys,term}` | all specs | Unchanged for Go modules. Added: Microsoft's `WebView2Loader.dll` (official Microsoft redistributable, signature-checked), unless the spike removes it. Libraries from Google / the Go team or the platform's official maintainer may be added with a written justification; third-party libraries never. |
 | Locked items unusable by SSH and git | known-limitations §36 | Usable once per approval through the app, for opted-in items (§10). |
 | Screen-capture exclusion "in project 3" | team spec §13 | Holds on Windows; best effort on macOS; unavailable on Linux (§8.5). |
+| Project 3 is "the Windows desktop app"; items v2 and known-limitations §36 call it "project 2" | team spec header, items v2 §3, known-limitations §36 | One cross-platform app, Windows first. The earlier references are to be corrected to "project 3, the desktop app". |
 
 ## 15. For auditors
 
