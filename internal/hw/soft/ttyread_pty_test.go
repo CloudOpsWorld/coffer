@@ -32,16 +32,31 @@ func slaveEcho(t *testing.T, path string) bool {
 	return tio.Lflag&unix.ECHO != 0
 }
 
-// drain reads what the pty has written to the master so far.
+// drain reads what the pty has written to the master so far: until
+// nothing more arrives for 100ms. It waits with select(2), which works on
+// terminals on macOS too, rather than a read deadline (that needs the
+// master in kqueue).
 func drain(t *testing.T, m *os.File) string {
 	t.Helper()
+	fd := int(m.Fd())
 	var out bytes.Buffer
 	buf := make([]byte, 4096)
 	for {
-		m.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
-		n, err := m.Read(buf)
-		out.Write(buf[:n])
-		if err != nil {
+		var r unix.FdSet
+		r.Set(fd)
+		tv := unix.NsecToTimeval((100 * time.Millisecond).Nanoseconds())
+		n, err := unix.Select(fd+1, &r, nil, nil, &tv)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil || n == 0 {
+			return out.String()
+		}
+		n, err = unix.Read(fd, buf)
+		if n > 0 {
+			out.Write(buf[:n])
+		}
+		if err != nil || n <= 0 {
 			return out.String()
 		}
 	}
@@ -54,6 +69,15 @@ func drain(t *testing.T, m *os.File) string {
 func TestPassphrasePromptCancelLeavesNoReaderPTY(t *testing.T) {
 	resetBackoff()
 	m, slave := openPTY(t)
+	// Hold the slave open all along, as the shell does on a real terminal.
+	// Otherwise each prompt's own close is the slave's last close, and
+	// macOS then discards the output the master has not read yet (and the
+	// master reads end of file): the prompt text would never be seen.
+	hold, err := os.OpenFile(slave, os.O_RDWR|unix.O_NOCTTY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { hold.Close() })
 	oldOpen := openTTY
 	t.Cleanup(func() { openTTY = oldOpen })
 	openTTY = func() (*os.File, *os.File, error) {
