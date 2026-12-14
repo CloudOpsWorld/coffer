@@ -1,6 +1,6 @@
-# Keep the SHA-pinned GitHub actions current. Go modules are vendored and
-# reviewed by hand (deps_test.go allows only golang.org/x/{crypto,sys,term}),
-# so they are not managed here.
+# Keep the locked GitHub actions current. Go modules are vendored and
+# reviewed by hand (deps_test.go allows only golang.org/x/{crypto,sys,term}):
+# Dependabot opens pull requests for them only to fix a security advisory.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -10,3 +10,8 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: daily
+    open-pull-requests-limit: 0  # security updates only
