@@ -1,0 +1,1925 @@
+// Package client is the member side of team sharing (spec §6.4, §9, §12):
+// it keeps the team state it verified itself from the co-signed log, talks
+// to the team server, and holds the member's team secrets in memory (Keys,
+// Cache) where a lock wipes them at once.
+//
+// Trust: nothing the server says is believed without a check. Every log
+// entry is applied with teamlog.Apply; the handover heads are walked with
+// CheckHandoverHead and the newest head checked with CheckHead (fresh,
+// witness quorum; R17, R18, R20); the Merkle root of the entries this
+// client received must equal each head's root (N2: leaves come from the
+// entry bytes the server returned, sizes and roots only from co-signed
+// heads); a head never goes back past the last one accepted, persisted as
+// an Anchor across restarts. Every grant is checked with items.ValidGrant
+// before it is kept and before each use, and every version with
+// items.VerifyStored against the author's key from the log's key history,
+// removed authors included (R24). VerifyStored proves who wrote a version,
+// not that the server accepted it under the rules of the time (N12).
+//
+// Locking: Client methods never hold a mutex across network I/O. Wipe
+// (called by the agent's lock) zeroes the keys and the cached parts at
+// once, CPU only, and cancels every call in flight: its connection is
+// closed and the call returns ErrLocked.
+//
+// Network: the client only dials (transport.Dial: literal IP:port, knock,
+// TLS 1.3 with the server's key pinned). It never listens.
+package client
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"coffer/internal/secmem"
+	"coffer/internal/team/identity"
+	"coffer/internal/team/items"
+	"coffer/internal/team/merkle"
+	"coffer/internal/team/proto"
+	"coffer/internal/team/teamlog"
+	"coffer/internal/team/transport"
+	"coffer/internal/team/wire"
+)
+
+const (
+	// RequestTimeout bounds each request and its response (N9).
+	RequestTimeout = 30 * time.Second
+	// maxRetries bounds the rebuilds after a retryable refusal (N10).
+	maxRetries = 3
+	// maxLogRounds bounds the log fetches of one Sync.
+	maxLogRounds = 1 << 16
+)
+
+// errTransient marks a connection failure (not a refusal, not a bad
+// answer): what it interrupted is tried again later.
+var errTransient = errors.New("team: connection failed")
+
+// Errors. Server refusals wrap the sentinel matching their code.
+var (
+	ErrLocked       = errors.New("locked")
+	ErrHead         = errors.New("team: the server's log head was not accepted")
+	ErrNoHead       = errors.New("team: no co-signed head yet (sync first, or the witnesses have not signed one)")
+	ErrNotFound     = errors.New("team: not found")
+	ErrNoGrant      = errors.New("team: no valid grant for this item")
+	ErrExpired      = errors.New("team: expired")
+	ErrRevoked      = errors.New("team: grant revoked")
+	ErrExhausted    = errors.New("team: no uses left on this grant")
+	ErrConflict     = errors.New("team: the item changed meanwhile; retry")
+	ErrSelfApproval = errors.New("team: an admin may not approve their own access")
+	ErrSameAdmin    = errors.New("team: the proposer cannot co-sign its own change; a second admin must")
+	ErrStale        = errors.New("team: the team log moved; propose the change again")
+	ErrNotAdmin     = errors.New("team: not an admin for this")
+	ErrRefused      = errors.New("team: refused")
+	ErrNotMember    = errors.New("team: not a member of the item's scope")
+	// ErrTLSRefused: the server refused this member's key at TLS (a
+	// removed member), or its key is not the pinned one.
+	ErrTLSRefused = errors.New("team: the server refused the connection at TLS (removed from the team, or not the team's server)")
+	// ErrUnreachable: the server sent nothing (N8: often a clock off by
+	// more than 90 seconds; transport.ErrNotCoffer says so).
+	ErrUnreachable = errors.New("team: the server did not answer")
+	// ErrNewVersion: the item has a newer version than every grant this
+	// member holds for it covers (a grant covers one version, spec §6.4).
+	// It wraps ErrNoGrant.
+	ErrNewVersion = fmt.Errorf("%w: the item has a newer version", ErrNoGrant)
+)
+
+// serverErr maps a server refusal to the client's errors.
+func serverErr(e *proto.Error) error {
+	var s error = ErrRefused
+	switch e.Code {
+	case proto.CodeNotFound:
+		s = ErrNotFound
+	case proto.CodeConflict, proto.CodeAdminSetChanged:
+		s = ErrConflict
+	case proto.CodeNoGrant:
+		s = ErrNoGrant
+	case proto.CodeExpired:
+		s = ErrExpired
+	case proto.CodeRevoked:
+		s = ErrRevoked
+	case proto.CodeExhausted:
+		s = ErrExhausted
+	case proto.CodeSelfApproval:
+		s = ErrSelfApproval
+	case proto.CodeSameSigner:
+		s = ErrSameAdmin
+	case proto.CodeEntryStale:
+		s = ErrStale
+	case proto.CodeNotAdmin:
+		s = ErrNotAdmin
+	case proto.CodeNotMember:
+		s = ErrNotMember
+	case proto.CodeSuperseded:
+		s = ErrNewVersion
+	}
+	return &ServerError{sentinel: s, E: e}
+}
+
+// ServerError is a refusal by the server.
+type ServerError struct {
+	sentinel error
+	E        *proto.Error
+}
+
+func (e *ServerError) Error() string   { return e.sentinel.Error() + ": " + e.E.Msg }
+func (e *ServerError) Unwrap() []error { return []error{e.sentinel, e.E} }
+
+func isCode(err error, code uint16) bool {
+	var se *ServerError
+	return errors.As(err, &se) && se.E.Code == code
+}
+
+// Conn is one authenticated connection to the server (*transport.Conn).
+type Conn interface {
+	ReadFrame() (uint16, []byte, error)
+	WriteFrame(uint16, []byte) error
+	SetDeadline(time.Time) error
+	Close() error
+}
+
+// DialFunc connects to the server at addr as signer, checking that the
+// server's key is node, with the knock key knock (which it must not keep
+// past its return).
+type DialFunc func(ctx context.Context, addr string, signer crypto.Signer, node ed25519.PublicKey, knock []byte) (Conn, error)
+
+// Dial is the default DialFunc: transport.Dial with the server's key pinned.
+func Dial(ctx context.Context, addr string, signer crypto.Signer, node ed25519.PublicKey, knock []byte) (Conn, error) {
+	return DialAt(time.Now)(ctx, addr, signer, node, knock)
+}
+
+// DialAt is Dial with the knock's timestamp from now (a clock off by more
+// than 90 s cannot knock; tests use it to stand for such a clock).
+func DialAt(now func() time.Time) DialFunc {
+	return func(ctx context.Context, addr string, signer crypto.Signer, node ed25519.PublicKey, knock []byte) (Conn, error) {
+		cfg := transport.ClientTLS(signer, func(pub ed25519.PublicKey) error {
+			if !pub.Equal(node) {
+				return errors.New("not the team's server key")
+			}
+			return nil
+		})
+		c, err := transport.DialAt(ctx, addr, cfg, knock, now())
+		if err != nil {
+			return nil, err
+		}
+		return c, nil
+	}
+}
+
+// Event is a client-side refusal worth auditing (a forged or inconsistent
+// head, an alarm that does not verify).
+type Event struct{ Kind, Decision, Detail string }
+
+// Config configures a Client.
+type Config struct {
+	TeamID  [16]byte
+	Genesis [32]byte // the pinned genesis entry hash (zero: learn it)
+	Addr    string   // the server's literal IP:port
+	Node    ed25519.PublicKey
+	Keys    *Keys
+	Cache   *Cache // nil: empty
+	Anchor  Anchor // the last head accepted before (zero: none)
+	Inbox   Inbox
+	Names   map[[16]byte]string // item names learnt before
+	Now     func() time.Time    // wall clock (nil: time.Now().Round(0))
+	Dial    DialFunc            // nil: Dial
+	Audit   func(Event)         // called without any client lock held
+}
+
+// Client is a member's view of one team. Its methods are safe for
+// concurrent use.
+type Client struct {
+	cfg  Config
+	life context.Context
+	stop context.CancelFunc
+	// lastLogBytes (tests) is the log bytes the last walk counted
+	// against maxSyncBytes, over all its pages.
+	lastLogBytes atomic.Int64
+	// waiting is the number of log entries the server reported beyond the
+	// newest published head at the last successful Sync (Waiting).
+	waiting atomic.Uint64
+
+	syncMu sync.Mutex // one log fetch at a time (held across its I/O; Wipe never takes it)
+
+	mu       sync.Mutex
+	st       *teamlog.State // verified, at head
+	head     *teamlog.CoSigned
+	leaves   [][32]byte
+	hashes   [][32]byte // EntryHash of each entry
+	keyHist  map[[32]byte]identity.Public
+	nameHist map[[32]byte]string
+	witHist  map[[32]byte]ed25519.PublicKey
+	anchor   Anchor
+	cursor   uint64
+	inbox    Inbox
+	items    map[[16]byte]proto.ItemInfo
+	names    map[[16]byte]string
+	lastSync time.Time
+	// seenHead/seenAt: the newest head the server served and this
+	// computer's clock when it arrived (ClockOffset), accepted or not.
+	seenHead, seenAt time.Time
+}
+
+// New returns a client. It takes ownership of cfg.Keys and cfg.Cache
+// (wiped by Wipe).
+func New(cfg Config) (*Client, error) {
+	if cfg.Keys == nil || len(cfg.Node) != ed25519.PublicKeySize || cfg.Addr == "" {
+		return nil, errors.New("team: client config incomplete")
+	}
+	if cfg.Genesis == ([32]byte{}) || cfg.TeamID == ([16]byte{}) {
+		// Never learn the team on first use: the genesis is pinned at
+		// founding or by the invite code.
+		return nil, errors.New("team: client config pins no team (genesis and team id required)")
+	}
+	if cfg.Cache == nil {
+		cfg.Cache = NewCache()
+	}
+	if cfg.Now == nil {
+		cfg.Now = func() time.Time { return time.Now().Round(0) }
+	}
+	if cfg.Dial == nil {
+		cfg.Dial = Dial
+	}
+	life, stop := context.WithCancel(context.Background())
+	c := &Client{cfg: cfg, life: life, stop: stop, anchor: cfg.Anchor, inbox: cfg.Inbox,
+		keyHist: map[[32]byte]identity.Public{}, nameHist: map[[32]byte]string{}, witHist: map[[32]byte]ed25519.PublicKey{},
+		items: map[[16]byte]proto.ItemInfo{}, names: maps.Clone(cfg.Names)}
+	if c.names == nil {
+		c.names = map[[16]byte]string{}
+	}
+	return c, nil
+}
+
+// Wipe zeroes the member's keys and cached grant parts and cancels every
+// call in flight (they return ErrLocked). CPU only; it waits for no I/O.
+func (c *Client) Wipe() {
+	c.stop()
+	c.cfg.Keys.Wipe()
+	c.cfg.Cache.Wipe()
+}
+
+// Keys and Cache return the client's secret holders.
+func (c *Client) Keys() *Keys   { return c.cfg.Keys }
+func (c *Client) Cache() *Cache { return c.cfg.Cache }
+
+// TeamID is the pinned team.
+func (c *Client) TeamID() [16]byte { return c.cfg.TeamID }
+
+// Addr and Node are the server's address and key.
+func (c *Client) Addr() string            { return c.cfg.Addr }
+func (c *Client) Node() ed25519.PublicKey { return c.cfg.Node }
+
+// State returns the verified state (nil before the first Sync). It must
+// not be modified.
+func (c *Client) State() *teamlog.State {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.st
+}
+
+// Head returns the newest accepted head and when it was accepted.
+func (c *Client) Head() (*teamlog.CoSigned, time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.head, c.lastSync
+}
+
+// Anchor is the newest accepted head's size and root (persist it).
+func (c *Client) Anchor() Anchor {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.anchor
+}
+
+// Inbox returns a copy of the inbox.
+func (c *Client) Inbox() Inbox {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return Inbox{Requests: slices.Clone(c.inbox.Requests), Joins: slices.Clone(c.inbox.Joins), Alarms: slices.Clone(c.inbox.Alarms)}
+}
+
+// SetInbox replaces the inbox.
+func (c *Client) SetInbox(in Inbox) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.inbox = in
+}
+
+// Names returns the item names this member learnt (by writing or opening
+// items).
+func (c *Client) Names() map[[16]byte]string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return maps.Clone(c.names)
+}
+
+// Items returns the item metadata of the last ListItems.
+func (c *Client) Items() map[[16]byte]proto.ItemInfo {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return maps.Clone(c.items)
+}
+
+// Member returns a member's public identity and name from the log's key
+// history (removed members included); ok false if never a member.
+func (c *Client) Member(id [32]byte) (identity.Public, string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p, ok := c.keyHist[id]
+	return p, c.nameHist[id], ok
+}
+
+// MemberName is a member's directory name, or a short key id.
+func (c *Client) MemberName(id [32]byte) string {
+	if _, n, ok := c.Member(id); ok && n != "" {
+		return n
+	}
+	return fmt.Sprintf("%x", id[:6])
+}
+
+// noteNameLocked records an item's name, keeping at most MaxNames (an
+// arbitrary other one goes when full). c.mu held.
+func (c *Client) noteNameLocked(id [16]byte, name string) {
+	if _, ok := c.names[id]; !ok && len(c.names) >= MaxNames {
+		for k := range c.names {
+			delete(c.names, k)
+			break
+		}
+	}
+	c.names[id] = name
+}
+
+// Now is the client's wall clock.
+func (c *Client) Now() time.Time { return c.cfg.Now() }
+
+// audit reports e to the agent. Lock order (B9): the agent's Audit
+// callback takes the agent's s.mu, and the agent calls into this client
+// while holding s.mu, so audit must never run with c.mu or a Keys or
+// Cache mutex held (every caller, fetchVerified and processMail, runs
+// outside them). It may run with c.syncMu held (Sync, refresh): the
+// agent never calls those with s.mu held, so s.mu is never taken under
+// c.syncMu by one goroutine while another waits for c.syncMu under s.mu.
+func (c *Client) audit(e Event) {
+	if c.cfg.Audit != nil {
+		c.cfg.Audit(e)
+	}
+}
+
+// ---- connections ----
+
+type session struct {
+	c    *Client
+	ctx  context.Context
+	conn Conn
+	stop func()
+}
+
+// open dials the server for one operation. ctx and the client's life both
+// cancel it: the connection is closed, so a blocked read returns at once.
+func (c *Client) open(ctx context.Context) (*session, error) {
+	if c.life.Err() != nil {
+		return nil, ErrLocked
+	}
+	knock, _, err := c.cfg.Keys.Knock()
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	stopLife := context.AfterFunc(c.life, cancel)
+	conn, err := c.cfg.Dial(ctx, c.cfg.Addr, c.cfg.Keys.Signer(), c.cfg.Node, knock)
+	secmem.Wipe(knock) // this dial's own copy: owned and wiped here
+	if err != nil {
+		stopLife()
+		cancel()
+		return nil, dialErr(c.life, err)
+	}
+	stopConn := context.AfterFunc(ctx, func() { conn.Close() })
+	return &session{c: c, ctx: ctx, conn: conn, stop: func() {
+		stopConn()
+		stopLife()
+		cancel()
+	}}, nil
+}
+
+func dialErr(life context.Context, err error) error {
+	switch {
+	case life.Err() != nil:
+		return ErrLocked
+	case errors.Is(err, transport.ErrPeer):
+		return fmt.Errorf("%w: %v", ErrTLSRefused, err)
+	case errors.Is(err, transport.ErrNotCoffer):
+		return fmt.Errorf("%w: %v", ErrUnreachable, err)
+	}
+	return err
+}
+
+func (s *session) close() {
+	s.stop()
+	s.conn.Close()
+}
+
+// fail maps an I/O error: ErrLocked once the client was wiped.
+func (s *session) fail(err error) error {
+	if s.c.life.Err() != nil {
+		return ErrLocked
+	}
+	if s.ctx.Err() != nil {
+		return s.ctx.Err()
+	}
+	if errors.Is(err, transport.ErrPeer) {
+		return fmt.Errorf("%w: %v", ErrTLSRefused, err)
+	}
+	return err
+}
+
+// call sends one request and reads its response.
+func (s *session) call(typ uint16, body []byte) ([]byte, error) {
+	return call(s.conn, s.fail, typ, body)
+}
+
+func call(conn Conn, fail func(error) error, typ uint16, body []byte) ([]byte, error) {
+	conn.SetDeadline(time.Now().Add(RequestTimeout))
+	if err := conn.WriteFrame(typ, body); err != nil {
+		return nil, fail(err)
+	}
+	rt, rb, err := conn.ReadFrame()
+	if err != nil {
+		return nil, fail(err)
+	}
+	switch rt {
+	case proto.TypeError:
+		e, err := proto.UnmarshalError(rb)
+		if err != nil {
+			return nil, fmt.Errorf("team: malformed refusal: %w", err)
+		}
+		return nil, serverErr(e)
+	case proto.Resp(typ):
+		return rb, nil
+	}
+	return nil, fmt.Errorf("team: unexpected response type %#x", rt)
+}
+
+// do opens a session, runs fn and closes it.
+func (c *Client) do(ctx context.Context, fn func(s *session) error) error {
+	s, err := c.open(ctx)
+	if err != nil {
+		return err
+	}
+	defer s.close()
+	err = fn(s)
+	if err != nil && c.life.Err() != nil {
+		return ErrLocked
+	}
+	return err
+}
+
+// ---- sync and verification ----
+
+// snapshot is the verified state a log fetch starts from.
+type snapshot struct {
+	st             *teamlog.State
+	leaves, hashes [][32]byte
+	anchor         Anchor
+	cursor         uint64
+}
+
+func (c *Client) snap() snapshot {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return snapshot{st: c.st, leaves: c.leaves[:len(c.leaves):len(c.leaves)],
+		hashes: c.hashes[:len(c.hashes):len(c.hashes)], anchor: c.anchor, cursor: c.cursor}
+}
+
+// verified is the outcome of checking new log entries and heads.
+type verified struct {
+	st             *teamlog.State
+	head           teamlog.CoSigned
+	leaves, hashes [][32]byte
+	keys           map[[32]byte]identity.Public
+	names          map[[32]byte]string
+	wits           map[[32]byte]ed25519.PublicKey
+}
+
+// walker verifies a log as its entries arrive (A2: nothing but the
+// leaf and entry hashes and the state is kept): each entry is decoded and
+// applied at once, a bad one refuses the rest, and the total bytes of one
+// Sync are capped. Handover heads are checked at their sizes; when the
+// server's handovers run out before a second witness change (it pages
+// them, MaxHandovers), the walk stops at the last handover accepted and
+// the caller asks again from there, still in memory (A3).
+type walker struct {
+	c         *Client
+	v         *verified
+	prev      *teamlog.State // the state at the last accepted head
+	handovers []teamlog.CoSigned
+	hi        int
+	now       time.Time
+	bytes     int
+	anchor    Anchor
+	pendKeys  map[[32]byte]identity.Public // noted since the last accepted head
+	pendNames map[[32]byte]string
+	pendWits  map[[32]byte]ed25519.PublicKey
+	handed    *verified // the log up to the last handover accepted in this walk
+	stopped   bool      // the walk stopped at handed (paging)
+}
+
+// maxSyncBytes caps the log bytes one Sync fetches (A2; a var for tests).
+var maxSyncBytes = 64 << 20
+
+func (c *Client) newWalker(b snapshot, handovers []teamlog.CoSigned, now time.Time) *walker {
+	w := &walker{c: c, v: &verified{st: b.st, leaves: b.leaves, hashes: b.hashes, keys: map[[32]byte]identity.Public{},
+		names: map[[32]byte]string{}, wits: map[[32]byte]ed25519.PublicKey{}},
+		prev: b.st, handovers: handovers, now: now, anchor: b.anchor}
+	w.resetPend()
+	for w.hi < len(handovers) && handovers[w.hi].Head.Size <= uint64(len(b.leaves)) {
+		w.hi++ // already behind us
+	}
+	return w
+}
+
+func (w *walker) resetPend() {
+	w.pendKeys, w.pendNames, w.pendWits = map[[32]byte]identity.Public{}, map[[32]byte]string{}, map[[32]byte]ed25519.PublicKey{}
+}
+
+func (w *walker) acceptPend() {
+	maps.Copy(w.v.keys, w.pendKeys)
+	maps.Copy(w.v.names, w.pendNames)
+	maps.Copy(w.v.wits, w.pendWits)
+	w.resetPend()
+}
+
+// add applies one entry. It returns stop=true when the walk ends at the
+// last handover accepted (the server paged its handovers).
+func (w *walker) add(raw []byte) (stop bool, err error) {
+	v := w.v
+	seq := len(v.leaves)
+	if w.bytes += len(raw); w.bytes > maxSyncBytes {
+		return false, fmt.Errorf("%w: the log fetched exceeds %d bytes in one sync", ErrHead, maxSyncBytes)
+	}
+	e, err := teamlog.UnmarshalEntry(raw)
+	if err == nil && !bytes.Equal(e.Marshal(), raw) {
+		err = errors.New("entry not in canonical form")
+	}
+	var ns *teamlog.State
+	if err == nil {
+		ns, err = teamlog.Apply(v.st, e)
+	}
+	if err != nil {
+		return false, fmt.Errorf("%w: log entry %d refused: %v", ErrHead, seq, err)
+	}
+	c := w.c
+	if v.st == nil && (ns.TeamID != c.cfg.TeamID || ns.GenesisHash != c.cfg.Genesis) {
+		return false, fmt.Errorf("%w: the log's genesis is not the pinned team's", ErrHead)
+	}
+	if w.prev != nil && ns.WitnessEpoch > w.prev.WitnessEpoch+1 && w.hi == len(w.handovers) && w.handed != nil {
+		// A second witness change with no handover left: paged.
+		w.stopped = true
+		return true, nil
+	}
+	w.notePend(e)
+	v.leaves = append(v.leaves, merkle.LeafHash(raw))
+	v.hashes = append(v.hashes, teamlog.EntryHash(e.Kind, e.Body))
+	v.st = ns
+	if w.prev == nil {
+		w.prev = ns // R20: a replay from genesis starts the walk after the genesis
+		w.acceptPend()
+	}
+	for w.hi < len(w.handovers) && w.handovers[w.hi].Head.Size == ns.Seq {
+		h := w.handovers[w.hi]
+		if err := teamlog.CheckHandoverHead(w.prev, ns, h, w.now); err != nil {
+			return false, headErr("handover head", err)
+		}
+		if merkle.Root(v.leaves) != h.Head.Root {
+			return false, fmt.Errorf("%w: a handover head's root is not the root of the log received", ErrHead)
+		}
+		if err := w.checkAnchor(); err != nil {
+			return false, err
+		}
+		w.prev = ns
+		w.hi++
+		w.acceptPend()
+		w.handed = &verified{st: ns, head: h, leaves: v.leaves[:len(v.leaves):len(v.leaves)],
+			hashes: v.hashes[:len(v.hashes):len(v.hashes)], keys: maps.Clone(v.keys), names: maps.Clone(v.names), wits: maps.Clone(v.wits)}
+	}
+	return false, nil
+}
+
+func (w *walker) notePend(e teamlog.Entry) {
+	tmp := &verified{keys: w.pendKeys, names: w.pendNames, wits: w.pendWits}
+	tmp.noteKeys(e)
+}
+
+// checkAnchor refuses a log that does not extend the one accepted before.
+func (w *walker) checkAnchor() error {
+	if a := w.anchor; a.Size > 0 && uint64(len(w.v.leaves)) >= a.Size && merkle.Root(w.v.leaves[:a.Size]) != a.Root {
+		return fmt.Errorf("%w: the log does not extend the one accepted before (a fork)", ErrHead)
+	}
+	return nil
+}
+
+// finish checks the newest head against the full walk.
+func (w *walker) finish(newest teamlog.CoSigned) (*verified, error) {
+	v := w.v
+	if v.st == nil {
+		return nil, fmt.Errorf("%w: empty log", ErrHead)
+	}
+	if uint64(len(v.leaves)) != newest.Head.Size {
+		return nil, fmt.Errorf("%w: %d entries for a head of size %d", ErrHead, len(v.leaves), newest.Head.Size)
+	}
+	if err := teamlog.CheckHead(w.prev, v.st, newest, w.now); err != nil {
+		return nil, headErr("head", err)
+	}
+	if merkle.Root(v.leaves) != newest.Head.Root {
+		return nil, fmt.Errorf("%w: the head's root is not the root of the log received", ErrHead)
+	}
+	if err := w.checkAnchor(); err != nil {
+		return nil, err
+	}
+	w.acceptPend()
+	v.head = newest
+	return v, nil
+}
+
+// verifyLog verifies entries (the log from len(b.leaves) to newest's
+// size) on b in one walk (tests and small logs).
+func (c *Client) verifyLog(b snapshot, entries [][]byte, newest teamlog.CoSigned, handovers []teamlog.CoSigned, now time.Time) (*verified, error) {
+	if err := checkNewest(b, newest); err != nil {
+		return nil, err
+	}
+	w := c.newWalker(b, handovers, now)
+	for _, raw := range entries {
+		if stop, err := w.add(raw); err != nil {
+			return nil, err
+		} else if stop {
+			return nil, fmt.Errorf("%w: handover heads missing", ErrHead)
+		}
+	}
+	return w.finish(newest)
+}
+
+func checkNewest(b snapshot, newest teamlog.CoSigned) error {
+	if newest.Head.Size < uint64(len(b.leaves)) || newest.Head.Size < b.anchor.Size {
+		return fmt.Errorf("%w: the head (size %d) is older than one already accepted (size %d)", ErrHead,
+			newest.Head.Size, max(uint64(len(b.leaves)), b.anchor.Size))
+	}
+	return nil
+}
+
+// headErr wraps a head refusal, pointing at the clock when the head's
+// time is what failed (N8).
+func headErr(what string, err error) error {
+	if errors.Is(err, teamlog.ErrHeadTime) {
+		return fmt.Errorf("%w: %s: %v (if this persists, check this computer's clock)", ErrHead, what, err)
+	}
+	return fmt.Errorf("%w: %s: %v", ErrHead, what, err)
+}
+
+// noteKeys records the keys an entry introduces (R24: removed members'
+// keys stay known for VerifyStored; N15: every witness ever, for alarms).
+func (v *verified) noteKeys(e teamlog.Entry) {
+	switch e.Kind {
+	case teamlog.KindGenesis:
+		var g teamlog.Genesis
+		if g.Unmarshal(e.Body) == nil {
+			for _, f := range g.Founders {
+				id := wire.KeyID(f.Public.Sign)
+				v.keys[id], v.names[id] = f.Public, f.Name
+			}
+			for _, w := range g.Witnesses {
+				v.wits[wire.KeyID(w)] = w
+			}
+		}
+	case teamlog.KindMemberAdd:
+		var m teamlog.MemberAdd
+		if m.Unmarshal(e.Body) == nil {
+			id := wire.KeyID(m.Member.Sign)
+			v.keys[id], v.names[id] = m.Member, m.Name
+		}
+	case teamlog.KindWitnessSet:
+		var w teamlog.WitnessSet
+		if w.Unmarshal(e.Body) == nil {
+			for _, k := range w.Witnesses {
+				v.wits[wire.KeyID(k)] = k
+			}
+		}
+	}
+}
+
+// commit installs a verified log. Call with c.mu held.
+func (c *Client) commitLocked(v *verified, now time.Time) {
+	c.st, c.head, c.leaves, c.hashes = v.st, &v.head, v.leaves, v.hashes
+	maps.Copy(c.keyHist, v.keys)
+	maps.Copy(c.nameHist, v.names)
+	maps.Copy(c.witHist, v.wits)
+	c.anchor = Anchor{Size: v.head.Head.Size, Root: v.head.Head.Root}
+	c.lastSync = now
+}
+
+// streamLog fetches entries [from, to) and feeds them to w batch by batch.
+// stop reports that w stopped at a handover (paging).
+func (s *session) streamLog(w *walker, from, to uint64) (stop bool, err error) {
+	for rounds := 0; from < to; rounds++ {
+		if rounds > maxLogRounds {
+			return false, fmt.Errorf("%w: log fetch does not end", ErrHead)
+		}
+		b, err := s.call(proto.TypeGetLog, proto.GetLog{From: from, To: to}.Marshal())
+		if err != nil {
+			return false, err
+		}
+		le, err := proto.UnmarshalLogEntries(b)
+		if err != nil {
+			return false, fmt.Errorf("%w: malformed log entries: %v", ErrHead, err)
+		}
+		if len(le.Entries) == 0 || uint64(len(le.Entries)) > to-from {
+			return false, fmt.Errorf("%w: wrong number of log entries", ErrHead)
+		}
+		for _, raw := range le.Entries {
+			if stop, err := w.add(raw); err != nil || stop {
+				return stop, err
+			}
+		}
+		from += uint64(len(le.Entries))
+	}
+	return false, nil
+}
+
+// maxHandoverPages bounds the handover pages one Sync follows.
+const maxHandoverPages = 1 << 10
+
+// fetchVerified asks for the newest head (and, with mail, the mailbox from
+// cursor) and verifies the log up to it on b. When the server pages its
+// handover heads, the walk goes on from the last handover accepted, in
+// memory: nothing is committed until the newest head verifies, and the
+// anchor checked is the original one throughout. Every refusal is
+// audited.
+func (c *Client) fetchVerified(s *session, b snapshot, cursor uint64) (*verified, proto.SyncResp, error) {
+	v, r, err := c.fetchPages(s, b, cursor)
+	if err != nil && !errors.Is(err, ErrLocked) && c.life.Err() == nil && (errors.Is(err, ErrHead) || errors.Is(err, ErrNoHead)) {
+		c.audit(Event{Kind: "team-sync", Decision: "refused", Detail: err.Error()})
+	}
+	return v, r, err
+}
+
+func (c *Client) fetchPages(s *session, b snapshot, cursor uint64) (*verified, proto.SyncResp, error) {
+	// Key, name and witness history proved by earlier pages.
+	keys, names, wits := map[[32]byte]identity.Public{}, map[[32]byte]string{}, map[[32]byte]ed25519.PublicKey{}
+	total := 0 // log bytes over every page: the cap is per Sync (A2)
+	for range maxHandoverPages {
+		rb, err := s.call(proto.TypeSync, proto.Sync{SinceSize: uint64(len(b.leaves)), Cursor: cursor}.Marshal())
+		if err != nil {
+			return nil, proto.SyncResp{}, err
+		}
+		r, err := proto.UnmarshalSyncResp(rb)
+		if err != nil {
+			return nil, r, fmt.Errorf("%w: malformed sync response: %v", ErrHead, err)
+		}
+		if r.Head == nil {
+			return nil, r, ErrNoHead
+		}
+		c.noteHeadTime(r.Head.Head.Time)
+		if err := checkNewest(b, *r.Head); err != nil {
+			return nil, r, err
+		}
+		w := c.newWalker(b, r.Handovers, c.Now())
+		w.bytes = total
+		stop, err := s.streamLog(w, uint64(len(b.leaves)), r.Head.Head.Size)
+		total = w.bytes
+		if err != nil {
+			return nil, r, err
+		}
+		if !stop {
+			c.lastLogBytes.Store(int64(total))
+			v, err := w.finish(*r.Head)
+			if v != nil {
+				for k, x := range keys {
+					if _, ok := v.keys[k]; !ok {
+						v.keys[k] = x
+					}
+				}
+				for k, x := range names {
+					if _, ok := v.names[k]; !ok {
+						v.names[k] = x
+					}
+				}
+				maps.Copy(v.wits, wits)
+			}
+			return v, r, err
+		}
+		// Paged: go on from the last handover accepted, in memory only.
+		// Nothing is committed until the newest head verifies, and the
+		// original anchor stays the one checked on every page and at the
+		// end, so paging can never lower it.
+		h := w.handed
+		maps.Copy(keys, h.keys)
+		maps.Copy(names, h.names)
+		maps.Copy(wits, h.wits)
+		b = snapshot{st: h.st, leaves: h.leaves, hashes: h.hashes, anchor: b.anchor, cursor: b.cursor}
+		if c.life.Err() != nil {
+			return nil, r, ErrLocked
+		}
+	}
+	return nil, proto.SyncResp{}, fmt.Errorf("%w: handover pages do not end", ErrHead)
+}
+
+// SyncResult is what a Sync changed, for the agent to persist before it
+// acknowledges the mail (Ack, R27).
+type SyncResult struct {
+	Head       teamlog.TreeHead
+	Granted    [][16]byte // new grants (in the cache, without parts)
+	Removed    [][16]byte // grants dropped: revoked, expired or no longer valid
+	DropParts  [][16]byte // grants whose cached parts were dropped (TLS refusal)
+	Requests   int        // access requests added to the inbox
+	Joins      int        // join requests added to the inbox
+	Alarms     []Alarm    // witness alarms, verified (N15)
+	Knock      bool       // a newer knock key was installed (persist Keys.Knock)
+	InboxDirty bool
+	Next       uint64 // acknowledge up to here once persisted
+	More       bool   // more mail waits: Sync again
+	// Waiting is how many log entries the server holds beyond the newest
+	// published head: appended, but not yet co-signed by a quorum of the
+	// witnesses, so not in the verified state. The count is the server's
+	// own claim (not verified); it is shown, never acted on.
+	Waiting uint64
+}
+
+// Waiting returns SyncResult.Waiting of the last successful Sync.
+func (c *Client) Waiting() uint64 { return c.waiting.Load() }
+
+// Sync fetches the log up to the server's newest co-signed head, verifies
+// it (see the package comment) and processes the mailbox from the cursor.
+// The state changes only if every check passes. On a TLS refusal the
+// cached grant parts are dropped (fail closed: a member the server refuses
+// may have been removed), and res.DropParts lists them.
+func (c *Client) Sync(ctx context.Context) (*SyncResult, error) {
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+	b := c.snap()
+	res := &SyncResult{}
+	var v *verified
+	var r proto.SyncResp
+	versions := map[[24]byte][]byte{}
+	err := c.do(ctx, func(s *session) error {
+		var err error
+		if v, r, err = c.fetchVerified(s, b, b.cursor); err != nil {
+			return err
+		}
+		// N13: a member still on its invite's knock key (created 0) takes
+		// the team's current key over this, its first member session.
+		if _, created, kerr := c.cfg.Keys.Knock(); kerr == nil && created == 0 && isMember(v.st, c.cfg.Keys.KeyID()) {
+			if err := c.fetchKnock(s, res); err != nil {
+				return err
+			}
+		}
+		// The versions the new approvals cover, to check them.
+		me := c.cfg.Keys.KeyID()
+		for i, m := range r.Mail {
+			if m.Kind != proto.MailApproval {
+				continue
+			}
+			rs, err := proto.UnmarshalReasoned(m.Body, proto.MaxBodyPostApproval, 1)
+			if err != nil {
+				continue
+			}
+			app, _, err := decodeApproval(rs.Signed)
+			if err != nil || app.Grantee != me {
+				continue
+			}
+			k := verKey(app.ItemID, app.V)
+			if _, ok := versions[k]; ok {
+				continue
+			}
+			_, raw, err := s.getVersionWith(app.ItemID, app.V, v.keys, c)
+			if errors.Is(err, ErrLocked) {
+				return err
+			}
+			if errors.Is(err, errTransient) {
+				// A transient failure (the connection): this approval and
+				// the mail after it are not processed and not acknowledged
+				// (Next stays below it), so they come again next Sync.
+				r.Next, r.More = m.Seq, true
+				r.Mail = r.Mail[:i]
+				break
+			}
+			if err == nil {
+				versions[k] = raw
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, ErrTLSRefused) {
+			res.DropParts = c.cfg.Cache.DropParts()
+		}
+		return res, err
+	}
+	now := c.Now()
+	c.mu.Lock()
+	if c.life.Err() != nil {
+		c.mu.Unlock()
+		return res, ErrLocked
+	}
+	c.commitLocked(v, now)
+	c.mu.Unlock()
+	res.Head = v.head.Head
+	res.Next, res.More = r.Next, r.More
+	if r.LogSize > v.head.Head.Size {
+		res.Waiting = r.LogSize - v.head.Head.Size
+	}
+	c.waiting.Store(res.Waiting)
+	c.processMail(r.Mail, versions, res, now)
+	c.pruneJoins(res)
+	c.revalidate(res, now)
+	if c.life.Err() != nil {
+		return res, ErrLocked
+	}
+	return res, nil
+}
+
+// refresh brings the verified state up to the newest head without
+// touching the mailbox (N10 retries).
+func (c *Client) refresh(ctx context.Context) error {
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+	b := c.snap()
+	var v *verified
+	err := c.do(ctx, func(s *session) error {
+		var err error
+		v, _, err = c.fetchVerified(s, b, ^uint64(0))
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.life.Err() != nil {
+		return ErrLocked
+	}
+	c.commitLocked(v, c.Now())
+	return nil
+}
+
+func verKey(item [16]byte, v uint64) [24]byte {
+	var k [24]byte
+	copy(k[:], item[:])
+	for i := range 8 {
+		k[16+i] = byte(v >> (8 * i))
+	}
+	return k
+}
+
+func decodeApproval(b []byte) (items.Approval, wire.Signed, error) {
+	sa, err := wire.UnmarshalSigned(b)
+	if err != nil {
+		return items.Approval{}, wire.Signed{}, err
+	}
+	if sa.Domain != items.DomainApproval {
+		return items.Approval{}, wire.Signed{}, errors.New("team: not an approval")
+	}
+	app, err := items.UnmarshalApproval(sa.Body)
+	return app, sa, err
+}
+
+// processMail handles one batch of mail on the verified state.
+func (c *Client) processMail(mail []proto.Mail, versions map[[24]byte][]byte, res *SyncResult, now time.Time) {
+	me := c.cfg.Keys.KeyID()
+	st := c.State()
+	for _, m := range mail {
+		switch m.Kind {
+		case proto.MailRequest:
+			rs, err := proto.UnmarshalReasoned(m.Body, proto.MaxBodyPostRequest, 1)
+			if err != nil {
+				continue
+			}
+			sr, err := wire.UnmarshalSigned(rs.Signed)
+			if err != nil {
+				continue
+			}
+			if _, err := items.VerifyRequest(st, sr); err != nil {
+				continue
+			}
+			if c.addInbox(func(in *Inbox) *[][]byte { return &in.Requests }, m.Body, MaxInboxRequests) {
+				res.Requests++
+				res.InboxDirty = true
+			}
+		case proto.MailJoin:
+			j, err := proto.UnmarshalJoin(m.Body)
+			if err != nil {
+				continue
+			}
+			if _, err := identity.UnmarshalPublic(j.Public); err != nil {
+				continue
+			}
+			if c.addInbox(func(in *Inbox) *[][]byte { return &in.Joins }, m.Body, MaxInboxJoins) {
+				res.Joins++
+				res.InboxDirty = true
+			}
+		case proto.MailAlarm:
+			a, err := c.VerifyAlarm(m.Body)
+			if err != nil {
+				c.audit(Event{Kind: "team-alarm", Decision: "refused", Detail: err.Error()})
+				continue
+			}
+			res.Alarms = append(res.Alarms, a)
+			if c.addInbox(func(in *Inbox) *[][]byte { return &in.Alarms }, m.Body, MaxInboxAlarms) {
+				res.InboxDirty = true
+			}
+		case proto.MailKnockKey:
+			sl, err := proto.UnmarshalSealed(m.Body)
+			if err != nil {
+				continue
+			}
+			k, err := c.cfg.Keys.Open(proto.InfoKnock, sl.Sealed)
+			if err != nil {
+				continue
+			}
+			if c.cfg.Keys.SetKnock(k, int64(sl.N)) {
+				res.Knock = true
+			}
+		case proto.MailRevoked:
+			if len(m.Body) == 16 && c.cfg.Cache.Remove([16]byte(m.Body)) {
+				res.Removed = append(res.Removed, [16]byte(m.Body))
+			}
+		case proto.MailApproval:
+			rs, err := proto.UnmarshalReasoned(m.Body, proto.MaxBodyPostApproval, 1)
+			if err != nil {
+				continue
+			}
+			app, _, err := decodeApproval(rs.Signed)
+			if err != nil || app.Grantee != me {
+				continue
+			}
+			var envs wire.Enc
+			items.EncodeEnvelopes(&envs, items.EnvelopeFor(rs.Envelopes, me))
+			if _, held := c.cfg.Cache.Get(app.GrantID); held {
+				continue
+			}
+			g := Grant{GrantID: app.GrantID, ItemID: app.ItemID, V: app.V, Scope: app.Scope, Tier: uint8(app.Tier),
+				Rights: app.Rights, Uses: app.Uses, NotAfter: app.NotAfter, Approval: slices.Clone(rs.Signed),
+				Envelopes: envs.Out(), Version: versions[verKey(app.ItemID, app.V)]}
+			if c.grantValid(st, g, now) != nil {
+				continue
+			}
+			c.cfg.Cache.Put(g)
+			res.Granted = append(res.Granted, app.GrantID)
+		}
+	}
+}
+
+// addInbox appends x to one inbox list unless it is there; past max the
+// oldest goes.
+func (c *Client) addInbox(list func(*Inbox) *[][]byte, x []byte, max int) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	l := list(&c.inbox)
+	for _, y := range *l {
+		if bytes.Equal(x, y) {
+			return false
+		}
+	}
+	*l = append(slices.Clone(*l), slices.Clone(x))
+	if len(*l) > max {
+		*l = slices.Clone((*l)[len(*l)-max:])
+	}
+	return true
+}
+
+// revalidate drops the grants that are no longer valid on the verified
+// state at now: expired by the wall clock, or no longer allowed (the
+// approver or the grantee left the scope).
+func (c *Client) revalidate(res *SyncResult, now time.Time) {
+	st := c.State()
+	for _, g := range c.cfg.Cache.List() {
+		if c.grantValid(st, g, now) == nil {
+			continue
+		}
+		if c.cfg.Cache.Remove(g.GrantID) {
+			res.Removed = append(res.Removed, g.GrantID)
+		}
+	}
+}
+
+// grantValid checks a held grant against st at now (a future window at its
+// start), by the wall clock.
+func (c *Client) grantValid(st *teamlog.State, g Grant, now time.Time) error {
+	if st == nil {
+		return ErrNoHead
+	}
+	if now.Unix() >= g.NotAfter {
+		return ErrExpired
+	}
+	ver, err := c.verifyVersion(g.Version)
+	if err != nil {
+		return err
+	}
+	app, sa, err := decodeApproval(g.Approval)
+	if err != nil {
+		return err
+	}
+	at := now
+	if app.NotBefore > now.Unix() {
+		at = time.Unix(app.NotBefore, 0)
+	}
+	_, err = items.ValidGrant(st, ver, []wire.Signed{sa}, at, nil)
+	return err
+}
+
+// ExpireGrants removes the grants past NotAfter by the wall clock and
+// returns their ids (the agent deletes their vault items).
+func (c *Client) ExpireGrants() [][16]byte {
+	now := c.Now().Unix()
+	var out [][16]byte
+	for _, g := range c.cfg.Cache.List() {
+		if now >= g.NotAfter && c.cfg.Cache.Remove(g.GrantID) {
+			out = append(out, g.GrantID)
+		}
+	}
+	return out
+}
+
+// verifyVersion checks a stored signed version with its author's key from
+// the log's key history (R24: the author may have left since). It proves
+// authorship only (N12).
+func (c *Client) verifyVersion(b []byte) (items.Version, error) {
+	return c.verifyVersionWith(b, nil)
+}
+
+func (c *Client) verifyVersionWith(b []byte, extra map[[32]byte]identity.Public) (items.Version, error) {
+	s, err := wire.UnmarshalSigned(b)
+	if err != nil {
+		return items.Version{}, err
+	}
+	pre, err := items.UnmarshalVersion(s.Body)
+	if err != nil {
+		return items.Version{}, err
+	}
+	pub, ok := extra[pre.Author]
+	if !ok {
+		pub, _, ok = c.Member(pre.Author)
+	}
+	if !ok {
+		return items.Version{}, fmt.Errorf("%w: the version's author is not in the log", ErrNotFound)
+	}
+	return items.VerifyStored(c.cfg.TeamID, s, pub.Sign)
+}
+
+// Ack acknowledges the mail below upTo, which the caller has persisted
+// (R27), and moves the cursor.
+func (c *Client) Ack(ctx context.Context, upTo uint64) error {
+	c.mu.Lock()
+	cur := c.cursor
+	c.mu.Unlock()
+	if upTo <= cur {
+		return nil
+	}
+	err := c.do(ctx, func(s *session) error {
+		_, err := s.call(proto.TypeMailAck, proto.MailAck{UpTo: upTo}.Marshal())
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.cursor = max(c.cursor, upTo)
+	c.mu.Unlock()
+	return nil
+}
+
+// Cursor is the mailbox cursor.
+func (c *Client) Cursor() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.cursor
+}
+
+// ---- alarms (N15) ----
+
+// Alarm is a witness alarm this client verified: the witness's signature
+// (by a witness key from the log's history), the team, and what its
+// evidence shows against the log this client verified.
+type Alarm struct {
+	Witness  [32]byte
+	Reason   string
+	Time     int64
+	Size     uint64
+	Evidence []string
+	Conflict bool // the evidence contradicts the log this client accepted
+}
+
+// VerifyAlarm checks a MailAlarm body.
+func (c *Client) VerifyAlarm(body []byte) (Alarm, error) {
+	s, err := wire.UnmarshalSigned(body)
+	if err != nil {
+		return Alarm{}, fmt.Errorf("team: malformed alarm: %w", err)
+	}
+	c.mu.Lock()
+	pub, ok := c.witHist[s.Signer]
+	leaves, hashes, st := c.leaves, c.hashes, c.st
+	c.mu.Unlock()
+	if s.Domain != proto.DomainAlarm || !ok {
+		return Alarm{}, errors.New("team: alarm not signed by a witness of this team")
+	}
+	if err := s.Verify(pub); err != nil {
+		return Alarm{}, fmt.Errorf("team: alarm signature: %w", err)
+	}
+	a, err := proto.UnmarshalAlarm(s.Body)
+	if err != nil {
+		return Alarm{}, fmt.Errorf("team: malformed alarm: %w", err)
+	}
+	if a.TeamID != c.cfg.TeamID {
+		return Alarm{}, errors.New("team: alarm for another team")
+	}
+	out := Alarm{Witness: s.Signer, Reason: a.Reason, Time: a.Time, Size: a.Size}
+	check := func(what string, raw []byte, sig func(teamlog.CoSigned) error) {
+		if len(raw) == 0 {
+			return
+		}
+		ch, err := proto.UnmarshalCoSigned(raw)
+		if err != nil {
+			out.Evidence = append(out.Evidence, what+": malformed")
+			return
+		}
+		line := fmt.Sprintf("%s: size %d, root %x", what, ch.Head.Size, ch.Head.Root[:8])
+		if err := sig(ch); err != nil {
+			line += " (signature does not verify: " + err.Error() + ")"
+		} else {
+			line += " (signature verified)"
+		}
+		switch {
+		case ch.Head.TeamID != c.cfg.TeamID || st != nil && ch.Head.GenesisHash != st.GenesisHash:
+			line += "; for another log"
+			out.Conflict = true
+		case ch.Head.Size <= uint64(len(leaves)) && merkle.Root(leaves[:ch.Head.Size]) != ch.Head.Root:
+			line += "; CONFLICTS with the log this client verified"
+			out.Conflict = true
+		case ch.Head.Size <= uint64(len(leaves)):
+			line += "; matches the log this client verified"
+		default:
+			line += "; beyond the log this client verified"
+		}
+		out.Evidence = append(out.Evidence, line)
+	}
+	check("witness's last co-signed head", a.Signed, func(ch teamlog.CoSigned) error {
+		for _, w := range ch.Witnesses {
+			if w.Signer == s.Signer && w.Domain == teamlog.HeadDomain && bytes.Equal(w.Body, ch.Head.Marshal()) {
+				return w.Verify(pub)
+			}
+		}
+		return errors.New("no signature by this witness")
+	})
+	check("server-signed head seen", a.Seen, func(ch teamlog.CoSigned) error {
+		if st == nil {
+			return errors.New("no team state")
+		}
+		for _, n := range st.Nodes {
+			if n.Role == teamlog.RoleLog && wire.KeyID(n.Key) == ch.Server.Signer &&
+				ch.Server.Domain == teamlog.HeadDomain && bytes.Equal(ch.Server.Body, ch.Head.Marshal()) {
+				return ch.Server.Verify(n.Key)
+			}
+		}
+		return errors.New("not signed by the log node")
+	})
+	if a.HasEntry {
+		line := fmt.Sprintf("refused entry #%d (%x)", a.EntryIndex, a.EntryHash[:8])
+		switch {
+		case a.EntryIndex < uint64(len(hashes)) && hashes[a.EntryIndex] == a.EntryHash:
+			line += ": this client accepted that entry"
+		case a.EntryIndex < uint64(len(hashes)):
+			line += ": CONFLICTS: this client's log has another entry there"
+			out.Conflict = true
+		default:
+			line += ": not in the log this client verified"
+		}
+		out.Evidence = append(out.Evidence, line)
+	}
+	return out, nil
+}
+
+// ---- items ----
+
+// ListItems fetches the metadata of the current versions in this member's
+// scopes.
+func (c *Client) ListItems(ctx context.Context) ([]proto.ItemInfo, error) {
+	var out []proto.ItemInfo
+	err := c.do(ctx, func(s *session) error {
+		var after [16]byte
+		for range 1024 {
+			b, err := s.call(proto.TypeListItems, proto.ListItems{After: after}.Marshal())
+			if err != nil {
+				return err
+			}
+			l, err := proto.UnmarshalItemList(b)
+			if err != nil {
+				return err
+			}
+			out = append(out, l.Items...)
+			if !l.More || len(l.Items) == 0 {
+				return nil
+			}
+			after = l.Items[len(l.Items)-1].ItemID
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	c.items = map[[16]byte]proto.ItemInfo{}
+	for _, it := range out {
+		c.items[it.ItemID] = it
+	}
+	c.mu.Unlock()
+	return out, nil
+}
+
+// getVersion fetches and verifies version v of item (0: the current one).
+func (s *session) getVersion(item [16]byte, v uint64) (items.Version, []byte, error) {
+	return s.getVersionWith(item, v, nil, s.c)
+}
+
+func (s *session) getVersionWith(item [16]byte, v uint64, extra map[[32]byte]identity.Public, c *Client) (items.Version, []byte, error) {
+	b, err := s.call(proto.TypeGetVersion, proto.GetVersion{ItemID: item, V: v}.Marshal())
+	if err != nil {
+		if se := (*ServerError)(nil); !errors.As(err, &se) && !errors.Is(err, ErrLocked) {
+			err = fmt.Errorf("%w: %w", errTransient, err)
+		}
+		return items.Version{}, nil, err
+	}
+	bl, err := proto.UnmarshalBlob(b, items.MaxSignedVersion)
+	if err != nil {
+		return items.Version{}, nil, err
+	}
+	ver, err := c.verifyVersionWith(bl.Data, extra)
+	if err != nil {
+		return items.Version{}, nil, err
+	}
+	if ver.ItemID != item || v != 0 && ver.V != v {
+		return items.Version{}, nil, fmt.Errorf("%w: the server returned another version", ErrRefused)
+	}
+	return ver, bl.Data, nil
+}
+
+// Version fetches and verifies the current version of an item.
+func (c *Client) Version(ctx context.Context, item [16]byte) (items.Version, error) {
+	var ver items.Version
+	err := c.do(ctx, func(s *session) error {
+		var err error
+		ver, _, err = s.getVersion(item, 0)
+		return err
+	})
+	return ver, err
+}
+
+// scopeAdmins is the public identities of a scope's admins on st (its
+// scope admins and the team admins), the share holders of a new version.
+func scopeAdmins(st *teamlog.State, scope string) ([]identity.Public, error) {
+	sa, ok := st.Scopes[scope]
+	if !ok {
+		return nil, fmt.Errorf("%w: no scope %q", ErrNotFound, scope)
+	}
+	ids := maps.Clone(sa)
+	if ids == nil {
+		ids = map[[32]byte]bool{}
+	}
+	for id := range st.TeamAdmins {
+		ids[id] = true
+	}
+	keys := slices.SortedFunc(maps.Keys(ids), func(a, b [32]byte) int { return bytes.Compare(a[:], b[:]) })
+	var out []identity.Public
+	for _, id := range keys {
+		m, ok := st.Members[id]
+		if !ok {
+			return nil, fmt.Errorf("%w: admin not in the directory", ErrRefused)
+		}
+		out = append(out, m.Public)
+	}
+	return out, nil
+}
+
+// IsAdminOf reports whether id administers scope on st.
+func IsAdminOf(st *teamlog.State, id [32]byte, scope string) bool {
+	return st != nil && (st.TeamAdmins[id] || st.Scopes[scope][id])
+}
+
+// ContentSource hands the content to use, as the agent's request secret
+// does (fn must not keep it).
+type ContentSource func(use func(content []byte) error) error
+
+// PutVersion writes a team item: a new one (item nil) in scope, or the
+// next version of *item (baseV, if non-zero, must be its current version,
+// else ErrConflict). tier 0 keeps the item's tier. The author is an admin
+// of the scope, or holds a use+edit grant for the current version. If the
+// scope's admin set changed meanwhile, the client brings its state up to
+// date and rebuilds the version (N10, bounded). Two writers of the same
+// version: the server accepts one, the other gets ErrConflict.
+func (c *Client) PutVersion(ctx context.Context, scope, name string, tier items.Tier, content ContentSource,
+	item *[16]byte, baseV uint64) (id [16]byte, v uint64, err error) {
+	if !validName(name) {
+		return id, 0, errors.New("team: invalid item name")
+	}
+	newItem := item == nil
+	if newItem {
+		rand.Read(id[:])
+	} else {
+		id = *item
+	}
+	for attempt := 0; ; attempt++ {
+		v, err = c.putOnce(ctx, scope, name, tier, content, id, newItem, baseV)
+		if !isCode(err, proto.CodeAdminSetChanged) || attempt >= maxRetries {
+			return id, v, err
+		}
+		if err := c.refresh(ctx); err != nil {
+			return id, 0, err
+		}
+	}
+}
+
+func (c *Client) putOnce(ctx context.Context, scope, name string, tier items.Tier, content ContentSource,
+	id [16]byte, newItem bool, baseV uint64) (v uint64, err error) {
+	st := c.State()
+	if st == nil {
+		return 0, ErrNoHead
+	}
+	me := c.cfg.Keys.KeyID()
+	err = c.do(ctx, func(s *session) error {
+		var prev *items.Version
+		if newItem {
+			v = 1
+			if !IsAdminOf(st, me, scope) {
+				return fmt.Errorf("%w: only an admin of scope %q can create items in it", ErrNotAdmin, scope)
+			}
+		} else {
+			p, _, err := s.getVersion(id, 0)
+			if err != nil {
+				return err
+			}
+			if baseV != 0 && p.V != baseV {
+				return fmt.Errorf("%w: the current version is %d, not %d", ErrConflict, p.V, baseV)
+			}
+			// An edit given a scope (the one its prompt showed) writes
+			// only under that scope: what was consented to is written.
+			if scope != "" && p.Scope != scope {
+				return fmt.Errorf("%w: the item's scope is %q, not %q", ErrConflict, p.Scope, scope)
+			}
+			prev, v, scope = &p, p.V+1, p.Scope
+			if tier == 0 {
+				tier = p.Tier
+			}
+		}
+		admins, err := scopeAdmins(st, scope)
+		if err != nil {
+			return err
+		}
+		var edit []byte
+		if prev != nil && !IsAdminOf(st, me, scope) {
+			for _, g := range c.cfg.Cache.List() {
+				if g.ItemID == id && g.V == prev.V && g.Rights == items.RightsEdit {
+					edit = g.Approval
+				}
+			}
+			if edit == nil {
+				return fmt.Errorf("%w: editing needs a use+edit grant for version %d", ErrNoGrant, prev.V)
+			}
+		}
+		var sv wire.Signed
+		var w []byte
+		err = content(func(secret []byte) error {
+			plain := EncodeContent(name, secret)
+			defer secmem.Wipe(plain)
+			return c.cfg.Keys.With(func(author *identity.Identity) error {
+				ver, err := items.NewVersion(c.cfg.TeamID, id, scope, v, tier, plain, admins, author)
+				if err != nil {
+					return err
+				}
+				w = ver.W
+				sv, err = ver.Sign(author)
+				return err
+			})
+		})
+		if err != nil {
+			return err
+		}
+		defer secmem.Wipe(w)
+		_, err = s.call(proto.TypePutVersion, proto.PutVersion{Version: sv.Marshal(), W: w, EditApproval: edit}.Marshal())
+		return err
+	})
+	if err == nil {
+		c.mu.Lock()
+		c.noteNameLocked(id, name)
+		c.mu.Unlock()
+	}
+	return v, err
+}
+
+// Opened is a used team item.
+type Opened struct {
+	ItemID  [16]byte
+	GrantID [16]byte
+	V       uint64
+	Scope   string
+	Name    string
+	Secret  []byte // the caller wipes it
+	Fetched bool   // W was fetched from the server for this use
+	Cached  bool   // the grant's parts were cached by this use (persist them)
+}
+
+// Use opens a team item through a grant this member holds (spec §6.4): one
+// valid by the wall clock now, checked again with items.ValidGrant on the
+// verified state. A grant with cached parts opens offline; otherwise W is
+// fetched from the server (which counts the use), and for a grant of more
+// than one use the parts are then cached until NotAfter. A one-use grant
+// fetches W each time and keeps nothing, so its second use is refused.
+//
+// A grant covers one version. When the last ListItems showed a newer
+// current version than the grant's, the use is refused with ErrNewVersion
+// before anything is opened or fetched: the old version's content (a
+// password since changed, say) is never served as if it were current, and
+// the member is told to request access again. Without a ListItems (no
+// network, say) only the grant's own version is known, and it opens.
+func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
+	st := c.State()
+	if st == nil {
+		return nil, ErrNoHead
+	}
+	now := c.Now()
+	var pick *Grant
+	var lastErr error = ErrNoGrant
+	for _, g := range c.cfg.Cache.List() {
+		if g.ItemID != item {
+			continue
+		}
+		if now.Unix() >= g.NotAfter {
+			c.cfg.Cache.Remove(g.GrantID)
+			lastErr = fmt.Errorf("%w: the grant ended at %s", ErrExpired, time.Unix(g.NotAfter, 0).UTC().Format(time.RFC3339))
+			continue
+		}
+		if now.Unix() < approvalNotBefore(g) {
+			lastErr = fmt.Errorf("%w: the grant starts at %s", ErrNoGrant, time.Unix(approvalNotBefore(g), 0).UTC().Format(time.RFC3339))
+			continue
+		}
+		if err := c.grantValid(st, g, now); err != nil {
+			lastErr = err
+			continue
+		}
+		if pick == nil || g.V > pick.V || g.V == pick.V && c.cfg.Cache.Cached(g.GrantID) {
+			g := g
+			pick = &g
+		}
+	}
+	if pick == nil {
+		return nil, lastErr
+	}
+	c.mu.Lock()
+	cur, listed := c.items[item]
+	c.mu.Unlock()
+	if listed && cur.V > pick.V {
+		return nil, fmt.Errorf("%w: version %d is current, your grant covers version %d only; re-request access "+
+			"to the current version (`coffer team request`)", ErrNewVersion, cur.V, pick.V)
+	}
+	ver, err := c.verifyVersion(pick.Version)
+	if err != nil {
+		return nil, err
+	}
+	app, _, err := decodeApproval(pick.Approval)
+	if err != nil {
+		return nil, err
+	}
+	out := &Opened{ItemID: item, GrantID: pick.GrantID, V: pick.V, Scope: ver.Scope}
+	var plain []byte
+	defer func() { secmem.Wipe(plain) }()
+	ok, err := c.cfg.Cache.withParts(pick.GrantID, func(a, sealedW []byte) error {
+		return c.cfg.Keys.With(func(id *identity.Identity) error {
+			w, err := id.Open(proto.InfoW, sealedW)
+			if err != nil {
+				return err
+			}
+			defer secmem.Wipe(w)
+			plain, err = items.OpenVersion(ver, a, w)
+			return err
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		var sealed []byte
+		err := c.do(ctx, func(s *session) error {
+			b, err := s.call(proto.TypeFetchW, proto.GrantID{ID: pick.GrantID}.Marshal())
+			if err != nil {
+				return err
+			}
+			sl, err := proto.UnmarshalSealed(b)
+			if err != nil {
+				return err
+			}
+			if sl.N != pick.V {
+				return fmt.Errorf("%w: W for another version", ErrRefused)
+			}
+			sealed = sl.Sealed
+			return nil
+		})
+		if err != nil {
+			if errors.Is(err, ErrRevoked) || errors.Is(err, ErrExpired) || errors.Is(err, ErrExhausted) || errors.Is(err, ErrNewVersion) {
+				c.cfg.Cache.Remove(pick.GrantID)
+			}
+			if errors.Is(err, ErrNewVersion) {
+				err = fmt.Errorf("%w; re-request access to the current version (`coffer team request`)", err)
+			}
+			return nil, err
+		}
+		out.Fetched = true
+		var a []byte
+		err = c.cfg.Keys.With(func(id *identity.Identity) error {
+			var err error
+			if a, err = items.GranteeShare(ver, app, id); err != nil {
+				return err
+			}
+			w, err := id.Open(proto.InfoW, sealed)
+			if err != nil {
+				return err
+			}
+			defer secmem.Wipe(w)
+			plain, err = items.OpenVersion(ver, a, w)
+			return err
+		})
+		if err != nil {
+			secmem.Wipe(a)
+			return nil, err
+		}
+		if pick.Cacheable() {
+			out.Cached = c.cfg.Cache.setParts(pick.GrantID, a, sealed)
+		} else {
+			secmem.Wipe(a)
+		}
+	}
+	name, secret, err := DecodeContent(plain)
+	if err != nil {
+		return nil, err
+	}
+	out.Name, out.Secret = name, slices.Clone(secret)
+	c.mu.Lock()
+	c.noteNameLocked(item, name)
+	c.mu.Unlock()
+	if c.life.Err() != nil {
+		secmem.Wipe(out.Secret)
+		return nil, ErrLocked
+	}
+	return out, nil
+}
+
+func approvalNotBefore(g Grant) int64 {
+	app, _, err := decodeApproval(g.Approval)
+	if err != nil {
+		return 0
+	}
+	return app.NotBefore
+}
+
+// ---- requests and grants ----
+
+// Request asks the scope's admins for access to item for want (spec §6.4).
+// A reason is encrypted to the admins who may approve (the scope's admins
+// and the team admins on the verified state now; R40a): the server cannot
+// read it.
+func (c *Client) Request(ctx context.Context, item [16]byte, want time.Duration, reason string) ([16]byte, error) {
+	var rid [16]byte
+	rand.Read(rid[:])
+	if _, _, err := items.SealReason(reason, nil, nil); err != nil { // the reason's text, before any I/O
+		return rid, err
+	}
+	if want <= 0 {
+		return rid, fmt.Errorf("%w: request fields", items.ErrMalformed)
+	}
+	return rid, c.do(ctx, func(s *session) error {
+		req := items.Request{RequestID: rid, ItemID: item, Want: want}
+		var envs []items.Envelope
+		if reason != "" {
+			ver, _, err := s.getVersion(item, 0)
+			if err != nil {
+				return err
+			}
+			if envs, err = items.SealRequestReason(c.State(), c.cfg.TeamID, ver.Scope, c.cfg.Keys.KeyID(), &req, reason); err != nil {
+				return err
+			}
+		}
+		var sr wire.Signed
+		err := c.cfg.Keys.With(func(id *identity.Identity) error {
+			var err error
+			sr, err = items.NewRequest(id, req)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		_, err = s.call(proto.TypePostRequest, proto.Reasoned{Signed: sr.Marshal(), Envelopes: envs}.Marshal())
+		return err
+	})
+}
+
+// ReasonUnreadable is shown for a reason that does not open: no envelope
+// for this member, or a swapped or forged one (R40a).
+const ReasonUnreadable = "(reason unreadable)"
+
+// openReason opens a reason for this member; "" for none.
+func (c *Client) openReason(rctx, reasonC []byte, envs []items.Envelope) (string, error) {
+	return items.OpenReason(c.cfg.Keys.Open, c.cfg.Keys.KeyID(), rctx, reasonC, envs)
+}
+
+// GrantReason is the approval reason of a held grant, opened with this
+// member's envelope; ReasonUnreadable if it does not open, "" for none.
+func (c *Client) GrantReason(g Grant) string {
+	app, _, err := decodeApproval(g.Approval)
+	if err != nil {
+		return ReasonUnreadable
+	}
+	d := wire.NewDec(g.Envelopes, items.MaxEnvelopesSize)
+	envs := items.DecodeEnvelopes(d, 1)
+	if len(g.Envelopes) > 0 && d.Done() != nil {
+		return ReasonUnreadable
+	}
+	r, err := c.openReason(app.ReasonContext(), app.ReasonC, envs)
+	if err != nil {
+		return ReasonUnreadable
+	}
+	return r
+}
+
+// PendingRequest is an access request an admin is deciding, with the
+// version it would grant.
+type PendingRequest struct {
+	Signed      []byte
+	Request     items.Request
+	Requester   identity.Public
+	Name        string // the requester's directory name
+	Fingerprint string
+	Version     items.Version
+	// Reason is the request's reason, opened with this admin's envelope
+	// (R40a): "" for none, ReasonUnreadable if it does not open.
+	Reason string
+}
+
+// DecodeRequest checks a request from the inbox (a Reasoned: the signed
+// request and this admin's envelope) on the verified state, and opens its
+// reason (no I/O). Signed is b, the inbox entry.
+func (c *Client) DecodeRequest(b []byte) (PendingRequest, error) {
+	rs, err := proto.UnmarshalReasoned(b, proto.MaxBodyPostRequest, 1)
+	if err != nil {
+		return PendingRequest{}, err
+	}
+	sr, err := wire.UnmarshalSigned(rs.Signed)
+	if err != nil {
+		return PendingRequest{}, err
+	}
+	st := c.State()
+	if st == nil {
+		return PendingRequest{}, ErrNoHead
+	}
+	req, err := items.VerifyRequest(st, sr)
+	if err != nil {
+		return PendingRequest{}, err
+	}
+	m := st.Members[req.Requester]
+	reason, err := c.openReason(req.ReasonContext(c.cfg.TeamID), req.ReasonC, rs.Envelopes)
+	if err != nil {
+		reason = ReasonUnreadable
+	}
+	return PendingRequest{Signed: b, Request: req, Requester: m.Public, Name: m.Name,
+		Fingerprint: identity.Fingerprint(c.cfg.TeamID, m.Public), Reason: reason}, nil
+}
+
+// PrepareApprove fetches and verifies the version a request would be
+// granted on and checks what this admin can check before its presence
+// prompt: it is an admin of the item's scope, and not the requester.
+func (c *Client) PrepareApprove(ctx context.Context, b []byte) (PendingRequest, error) {
+	pr, err := c.DecodeRequest(b)
+	if err != nil {
+		return pr, err
+	}
+	me := c.cfg.Keys.KeyID()
+	if pr.Request.Requester == me {
+		return pr, ErrSelfApproval
+	}
+	pr.Version, err = c.Version(ctx, pr.Request.ItemID)
+	if err != nil {
+		return pr, err
+	}
+	if !IsAdminOf(c.State(), me, pr.Version.Scope) {
+		return pr, fmt.Errorf("%w: not an admin of scope %q", ErrNotAdmin, pr.Version.Scope)
+	}
+	return pr, nil
+}
+
+// Approve grants a prepared request: it opens this admin's share, seals it
+// to the requester, signs the approval for dur from now (at most the
+// tier's ceiling), checks it with items.ValidGrant as the server will, and
+// posts it. uses 1 makes a one-use grant.
+func (c *Client) Approve(ctx context.Context, pr PendingRequest, dur time.Duration, uses uint32, rights uint8, reason string) (items.Approval, error) {
+	app, ba, err := c.BuildApproval(pr, dur, uses, rights, reason)
+	if err != nil {
+		return app, err
+	}
+	return app, c.PostApproval(ctx, ba)
+}
+
+// BuiltApproval is a signed approval and the envelopes of its reason key.
+type BuiltApproval struct {
+	Signed    wire.Signed
+	Envelopes []items.Envelope
+}
+
+// BuildApproval signs and checks an approval of pr (CPU only), so the
+// agent can record it before it is sent (B3). uses 0 is unlimited until
+// NotAfter (R33).
+func (c *Client) BuildApproval(pr PendingRequest, dur time.Duration, uses uint32, rights uint8, reason string) (items.Approval, BuiltApproval, error) {
+	if pr.Request.Requester == c.cfg.Keys.KeyID() {
+		return items.Approval{}, BuiltApproval{}, ErrSelfApproval
+	}
+	now := c.Now()
+	app := items.Approval{NotBefore: now.Unix(), NotAfter: now.Add(dur).Unix(), Uses: uses, Rights: rights}
+	rand.Read(app.GrantID[:])
+	// The reason is encrypted to the grantee and the scope's admins (R40a).
+	envs, err := items.SealApprovalReason(c.State(), pr.Version, c.cfg.Keys.KeyID(), pr.Requester, &app, reason)
+	if err != nil {
+		return app, BuiltApproval{}, err
+	}
+	var sa wire.Signed
+	err = c.cfg.Keys.With(func(id *identity.Identity) error {
+		var err error
+		sa, err = items.Approve(pr.Version, id, pr.Requester, app)
+		return err
+	})
+	ba := BuiltApproval{Signed: sa, Envelopes: envs}
+	if err != nil {
+		return app, ba, err
+	}
+	got, err := items.ValidGrant(c.State(), pr.Version, []wire.Signed{sa}, now, nil)
+	if err != nil {
+		return app, ba, err
+	}
+	return got, ba, nil
+}
+
+// PostApproval sends a built approval and its reason envelopes to the
+// server.
+func (c *Client) PostApproval(ctx context.Context, ba BuiltApproval) error {
+	return c.do(ctx, func(s *session) error {
+		_, err := s.call(proto.TypePostApproval, proto.Reasoned{Signed: ba.Signed.Marshal(), Envelopes: ba.Envelopes}.Marshal())
+		return err
+	})
+}
+
+// DropRequest removes a request from the inbox (after a decision).
+func (c *Client) DropRequest(b []byte) bool {
+	return c.dropInbox(func(in *Inbox) *[][]byte { return &in.Requests }, b)
+}
+
+// DropJoin removes a join request from the inbox.
+func (c *Client) DropJoin(b []byte) bool {
+	return c.dropInbox(func(in *Inbox) *[][]byte { return &in.Joins }, b)
+}
+
+// DropAlarm removes an alarm from the inbox (acknowledged by the user).
+func (c *Client) DropAlarm(b []byte) bool {
+	return c.dropInbox(func(in *Inbox) *[][]byte { return &in.Alarms }, b)
+}
+
+func (c *Client) dropInbox(list func(*Inbox) *[][]byte, b []byte) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	l := list(&c.inbox)
+	n := len(*l)
+	*l = slices.DeleteFunc(slices.Clone(*l), func(x []byte) bool { return bytes.Equal(x, b) })
+	return len(*l) != n
+}
+
+// Revoke revokes a grant on the server (an admin of its scope, or its
+// grantee) and drops it from the cache.
+func (c *Client) Revoke(ctx context.Context, grant [16]byte) error {
+	err := c.do(ctx, func(s *session) error {
+		_, err := s.call(proto.TypeRevoke, proto.GrantID{ID: grant}.Marshal())
+		return err
+	})
+	if err == nil {
+		c.cfg.Cache.Remove(grant)
+	}
+	return err
+}
+
+// PostAudit sends a signed audit event to the server (spec §11.1).
+func (c *Client) PostAudit(ctx context.Context, ev AuditEvent) error {
+	s, err := c.cfg.Keys.Sign(proto.DomainAudit, ev.Marshal())
+	if err != nil {
+		return err
+	}
+	return c.do(ctx, func(ss *session) error {
+		_, err := ss.call(proto.TypePostAudit, proto.Blob{Data: s.Marshal()}.Marshal())
+		return err
+	})
+}

@@ -1,0 +1,411 @@
+package client
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"coffer/internal/team/identity"
+	"coffer/internal/team/proto"
+	"coffer/internal/team/teamlog"
+	"coffer/internal/team/wire"
+)
+
+// Governance: every change after the genesis needs two admins' signatures
+// (teamlog rules). One admin proposes it (Propose: the entry signed by it
+// alone, kept by the server apart from the log for 7 days, R1); a second
+// admin lists it (Pending), is shown it decoded, and co-signs it (CoSign);
+// the server appends it once teamlog.Apply accepts it.
+
+// PendingChange is a proposed log entry waiting for its second signature.
+type PendingChange struct {
+	ID       [32]byte // teamlog.EntryHash
+	Entry    teamlog.Entry
+	Proposer [32]byte
+	Created  int64
+	Expires  int64
+	Desc     string // what the change does, for the presence prompt
+}
+
+// Propose builds an entry of kind on the verified state with build (given
+// the header binding it to this log position), signs it and posts it as
+// pending. If the log moved meanwhile, the state is brought up to date and
+// the entry rebuilt (bounded).
+func (c *Client) Propose(ctx context.Context, kind teamlog.Kind, build func(h teamlog.Header) []byte) (PendingChange, error) {
+	for attempt := 0; ; attempt++ {
+		pc, err := c.proposeOnce(ctx, kind, build)
+		if !errors.Is(err, ErrStale) || attempt >= maxRetries {
+			return pc, err
+		}
+		if err := c.refresh(ctx); err != nil {
+			return pc, err
+		}
+	}
+}
+
+func (c *Client) proposeOnce(ctx context.Context, kind teamlog.Kind, build func(h teamlog.Header) []byte) (PendingChange, error) {
+	st := c.State()
+	if st == nil {
+		return PendingChange{}, ErrNoHead
+	}
+	me := c.cfg.Keys.KeyID()
+	body := build(teamlog.Header{TeamID: st.TeamID, Seq: st.Seq, Prev: st.LastHash, Proposer: me})
+	sig, err := c.cfg.Keys.Sign(kind.Domain(), body)
+	if err != nil {
+		return PendingChange{}, err
+	}
+	e := teamlog.Entry{Kind: kind, Body: body, Sigs: []wire.Signed{sig}}
+	pc := PendingChange{ID: teamlog.EntryHash(kind, body), Entry: e, Proposer: me, Desc: c.Describe(st, e)}
+	err = c.do(ctx, func(s *session) error {
+		b, err := s.call(proto.TypePropose, proto.Blob{Data: e.Marshal()}.Marshal())
+		if err != nil {
+			return err
+		}
+		h, err := proto.UnmarshalHash(b)
+		if err != nil {
+			return err
+		}
+		if h.H != pc.ID {
+			return fmt.Errorf("%w: the server named the proposal by another id", ErrRefused)
+		}
+		return nil
+	})
+	return pc, err
+}
+
+// Pending lists the proposals waiting, each checked: an entry of a known
+// kind, signed by its proposer alone, a member of the verified state.
+// Entries that fail are left out.
+func (c *Client) Pending(ctx context.Context) ([]PendingChange, error) {
+	var pl proto.PendingList
+	err := c.do(ctx, func(s *session) error {
+		b, err := s.call(proto.TypePending, nil)
+		if err != nil {
+			return err
+		}
+		pl, err = proto.UnmarshalPendingList(b)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	st := c.State()
+	var out []PendingChange
+	for _, p := range pl.Entries {
+		pc, err := c.checkPending(st, p)
+		if err == nil {
+			out = append(out, pc)
+		}
+	}
+	return out, nil
+}
+
+func (c *Client) checkPending(st *teamlog.State, p proto.Pending) (PendingChange, error) {
+	if st == nil {
+		return PendingChange{}, ErrNoHead
+	}
+	e, err := teamlog.UnmarshalEntry(p.Entry)
+	if err != nil {
+		return PendingChange{}, err
+	}
+	h, err := teamlog.BodyHeader(e.Body)
+	if err != nil {
+		return PendingChange{}, err
+	}
+	if e.Kind == teamlog.KindGenesis || !e.Kind.Known() || h.TeamID != st.TeamID || len(e.Sigs) != 1 || e.Sigs[0].Signer != h.Proposer {
+		return PendingChange{}, fmt.Errorf("%w: malformed proposal", ErrRefused)
+	}
+	m, ok := st.Members[h.Proposer]
+	if !ok || e.Sigs[0].Verify(m.Public.Sign) != nil {
+		return PendingChange{}, fmt.Errorf("%w: proposal not signed by a member", ErrRefused)
+	}
+	return PendingChange{ID: teamlog.EntryHash(e.Kind, e.Body), Entry: e, Proposer: h.Proposer,
+		Created: p.Created, Expires: p.Expires, Desc: c.Describe(st, e)}, nil
+}
+
+// CheckCoSign checks, without I/O, that this member may co-sign pc: it is
+// not the proposer, the proposal has not expired by the wall clock, and
+// the entry with both signatures is accepted by teamlog.Apply on the
+// verified state (so nobody signs what the rules refuse, or a change
+// built on a log state it has not verified).
+func (c *Client) CheckCoSign(pc PendingChange) error {
+	me := c.cfg.Keys.KeyID()
+	if pc.Proposer == me {
+		return ErrSameAdmin
+	}
+	if pc.Expires != 0 && c.Now().Unix() >= pc.Expires {
+		return fmt.Errorf("%w: the proposal expired", ErrExpired)
+	}
+	st := c.State()
+	if st == nil {
+		return ErrNoHead
+	}
+	h, err := teamlog.BodyHeader(pc.Entry.Body)
+	if err != nil {
+		return err
+	}
+	if h.Seq != st.Seq || h.Prev != st.LastHash {
+		return ErrStale
+	}
+	// Apply checks the signer set (eligibility, count, the signatures), so
+	// the trial carries this member's real signature (CPU only, not sent).
+	sig, err := c.cfg.Keys.Sign(pc.Entry.Kind.Domain(), pc.Entry.Body)
+	if err != nil {
+		return err
+	}
+	if _, err := teamlog.Apply(st, merged(pc.Entry, sig)); err != nil {
+		return fmt.Errorf("%w: %v", ErrRefused, err)
+	}
+	return nil
+}
+
+func merged(e teamlog.Entry, sig wire.Signed) teamlog.Entry {
+	out := teamlog.Entry{Kind: e.Kind, Body: e.Body, Sigs: append(slices.Clone(e.Sigs), sig)}
+	slices.SortFunc(out.Sigs, func(a, b wire.Signed) int { return bytes.Compare(a.Signer[:], b.Signer[:]) })
+	return out
+}
+
+// CoSign adds this member's signature to a pending change (after
+// CheckCoSign) and returns the log index the server appended it at.
+func (c *Client) CoSign(ctx context.Context, pc PendingChange) (uint64, error) {
+	if err := c.CheckCoSign(pc); err != nil {
+		return 0, err
+	}
+	sig, err := c.cfg.Keys.Sign(pc.Entry.Kind.Domain(), pc.Entry.Body)
+	if err != nil {
+		return 0, err
+	}
+	var idx uint64
+	err = c.do(ctx, func(s *session) error {
+		b, err := s.call(proto.TypeCoSignEntry, proto.CoSignEntry{ID: pc.ID, Sig: sig.Sig}.Marshal())
+		if err != nil {
+			return err
+		}
+		r, err := proto.UnmarshalIndex(b)
+		idx = r.Index
+		return err
+	})
+	return idx, err
+}
+
+// Describe says what an entry does, in the terms a presence prompt shows
+// (names with fingerprints for people).
+func (c *Client) Describe(st *teamlog.State, e teamlog.Entry) string {
+	who := func(id [32]byte) string {
+		if p, n, ok := c.Member(id); ok {
+			return fmt.Sprintf("%q (%s)", n, identity.Fingerprint(c.cfg.TeamID, p))
+		}
+		if st != nil {
+			if m, ok := st.Members[id]; ok {
+				return fmt.Sprintf("%q (%s)", m.Name, identity.Fingerprint(c.cfg.TeamID, m.Public))
+			}
+		}
+		return fmt.Sprintf("key %x", id[:8])
+	}
+	switch e.Kind {
+	case teamlog.KindMemberAdd:
+		var b teamlog.MemberAdd
+		if b.Unmarshal(e.Body) == nil {
+			return fmt.Sprintf("add member %q (%s) to scope %q", b.Name, identity.Fingerprint(c.cfg.TeamID, b.Member), b.Scope)
+		}
+	case teamlog.KindMemberRemove:
+		var b teamlog.MemberRemove
+		if b.Unmarshal(e.Body) == nil {
+			if b.Scope == "" {
+				return "remove " + who(b.Key) + " from the team"
+			}
+			return fmt.Sprintf("remove %s from scope %q", who(b.Key), b.Scope)
+		}
+	case teamlog.KindScopeAdminAdd, teamlog.KindScopeAdminRemove:
+		var b teamlog.ScopeAdminChange
+		if b.Unmarshal(e.Body) == nil {
+			verb := "make %s an admin of scope %q"
+			if e.Kind == teamlog.KindScopeAdminRemove {
+				verb = "remove %s as an admin of scope %q"
+			}
+			return fmt.Sprintf(verb, who(b.Key), b.Scope)
+		}
+	case teamlog.KindTeamAdminAdd, teamlog.KindTeamAdminRemove:
+		var b teamlog.TeamAdminChange
+		if b.Unmarshal(e.Body) == nil {
+			if e.Kind == teamlog.KindTeamAdminAdd {
+				return "make " + who(b.Key) + " a team admin"
+			}
+			return "remove " + who(b.Key) + " as a team admin"
+		}
+	case teamlog.KindScopeCreate, teamlog.KindScopeDelete:
+		var b teamlog.ScopeChange
+		if b.Unmarshal(e.Body) == nil {
+			if e.Kind == teamlog.KindScopeCreate {
+				return fmt.Sprintf("create scope %q", b.Scope)
+			}
+			return fmt.Sprintf("delete scope %q", b.Scope)
+		}
+	case teamlog.KindNodeSet:
+		var b teamlog.NodeSet
+		if b.Unmarshal(e.Body) == nil {
+			return describeNodes(st, b.Nodes)
+		}
+	case teamlog.KindWitnessSet:
+		var b teamlog.WitnessSet
+		if b.Unmarshal(e.Body) == nil {
+			return describeWitnesses(st, b.Witnesses, b.Quorum)
+		}
+	}
+	return fmt.Sprintf("a %s entry that does not decode", e.Kind)
+}
+
+// KeyFingerprint names a server or witness key in prompts: its key id's
+// first 16 bytes in groups of four hex digits.
+func KeyFingerprint(k ed25519.PublicKey) string {
+	id := wire.KeyID(k)
+	h := hex.EncodeToString(id[:16])
+	var parts []string
+	for i := 0; i < len(h); i += 4 {
+		parts = append(parts, h[i:i+4])
+	}
+	return strings.Join(parts, " ")
+}
+
+func roleName(r uint8) string {
+	switch r {
+	case teamlog.RoleFront:
+		return "front"
+	case teamlog.RoleShard:
+		return "shard"
+	case teamlog.RoleLog:
+		return "log"
+	}
+	return fmt.Sprintf("role %d", r)
+}
+
+// describeWitnesses lists, against the verified state, every witness key
+// that enters and leaves and the new quorum (R32).
+func describeWitnesses(st *teamlog.State, next []ed25519.PublicKey, quorum uint8) string {
+	if st == nil {
+		return "replace the witness set (NOT CHECKED: no verified state to compare with; sync first)"
+	}
+	old := map[[32]byte]bool{}
+	for _, k := range st.Witnesses {
+		old[wire.KeyID(k)] = true
+	}
+	nw := map[[32]byte]bool{}
+	var b strings.Builder
+	fmt.Fprintf(&b, "replace the witness set: quorum %d of %d (was %d of %d)", quorum, len(next), st.Quorum, len(st.Witnesses))
+	for _, k := range next {
+		nw[wire.KeyID(k)] = true
+		if !old[wire.KeyID(k)] {
+			fmt.Fprintf(&b, "; ADD witness %s", KeyFingerprint(k))
+		}
+	}
+	for _, k := range st.Witnesses {
+		if !nw[wire.KeyID(k)] {
+			fmt.Fprintf(&b, "; REMOVE witness %s", KeyFingerprint(k))
+		}
+	}
+	return b.String()
+}
+
+// describeNodes lists, against the verified state, every server node that
+// enters, leaves or changes role or address (R32).
+func describeNodes(st *teamlog.State, next []teamlog.Node) string {
+	if st == nil {
+		return "replace the server node set (NOT CHECKED: no verified state to compare with; sync first)"
+	}
+	node := func(n teamlog.Node) string {
+		return fmt.Sprintf("%s (%s at %q)", KeyFingerprint(n.Key), roleName(n.Role), n.Addr)
+	}
+	old := map[[32]byte]teamlog.Node{}
+	for _, n := range st.Nodes {
+		old[wire.KeyID(n.Key)] = n
+	}
+	nw := map[[32]byte]bool{}
+	var b strings.Builder
+	fmt.Fprintf(&b, "replace the server node set: %d nodes (was %d)", len(next), len(st.Nodes))
+	for _, n := range next {
+		id := wire.KeyID(n.Key)
+		nw[id] = true
+		switch o, ok := old[id]; {
+		case !ok:
+			fmt.Fprintf(&b, "; ADD node %s", node(n))
+		case o.Role != n.Role || o.Addr != n.Addr:
+			fmt.Fprintf(&b, "; CHANGE node %s to %s at %q", node(o), roleName(n.Role), n.Addr)
+		}
+	}
+	for _, n := range st.Nodes {
+		if !nw[wire.KeyID(n.Key)] {
+			fmt.Fprintf(&b, "; REMOVE node %s", node(n))
+		}
+	}
+	return b.String()
+}
+
+// ---- founding and joining (no Client yet) ----
+
+// Endpoint is how to reach a team server before membership: its literal
+// IP:port, its key, and a knock key.
+type Endpoint struct {
+	Addr  string
+	Node  ed25519.PublicKey
+	Knock []byte
+	Dial  DialFunc // nil: Dial
+}
+
+func (ep Endpoint) call(ctx context.Context, signer crypto.Signer, reqs ...[2]any) ([]byte, error) {
+	dial := ep.Dial
+	if dial == nil {
+		dial = Dial
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*RequestTimeout)
+	defer cancel()
+	conn, err := dial(ctx, ep.Addr, signer, ep.Node, ep.Knock)
+	if err != nil {
+		return nil, dialErr(context.Background(), err)
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	fail := func(err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+	var last []byte
+	for _, r := range reqs {
+		if last, err = call(conn, fail, r[0].(uint16), r[1].([]byte)); err != nil {
+			return nil, err
+		}
+	}
+	return last, nil
+}
+
+// Bootstrap appends the genesis entry (signed by both founders) to a fresh
+// server with its one-time bootstrap token.
+func Bootstrap(ctx context.Context, ep Endpoint, signer crypto.Signer, token [32]byte, genesis teamlog.Entry) error {
+	_, err := ep.call(ctx, signer,
+		[2]any{proto.TypeBootstrap, proto.Bootstrap{Token: token}.Marshal()},
+		[2]any{proto.TypeAppendLog, proto.AppendLog{Entry: genesis.Marshal()}.Marshal()})
+	return err
+}
+
+// Join sends a newcomer's join request with an invite token; the team
+// admins see it in their inbox and propose adding the newcomer.
+// The request carries the newcomer's signature of its JoinClaim (this
+// team, the token's hash, its identity and name), which binds it to this
+// invite's approval.
+func Join(ctx context.Context, ep Endpoint, id *identity.Identity, token [32]byte, name string) error {
+	pub := id.Public().Marshal()
+	claim := proto.JoinClaim{TeamID: id.TeamID, TokenHash: sha256.Sum256(token[:]), Public: pub, Name: name}.Marshal()
+	sig := wire.Sign(id.Sign, proto.DomainJoin, claim)
+	_, err := ep.call(ctx, id.Sign,
+		[2]any{proto.TypeJoinRequest, proto.JoinRequest{Token: token, Public: pub, Name: name, Sig: sig.Sig}.Marshal()})
+	return err
+}

@@ -1,0 +1,1838 @@
+// Package store is the team server's on-disk storage: the team log, tree
+// heads, item versions (W encrypted under the storage key), grants and
+// their releases, mailboxes, invites, audit events, the knock keys, the
+// knock rotation due time and the outbox of undelivered notices.
+//
+// Every write is atomic and durable: the data goes to a new user-only temp
+// file in the target's directory, is fsynced, renamed over the target, and
+// the directory is fsynced (spec Review Focus 2). A crash therefore leaves
+// either the old file or the whole new one; leftover temp files are removed
+// by Open and never read. Every object is its own file, so appending never
+// rewrites earlier data.
+//
+// The store checks no rules: the server does, before writing. Its own
+// guarantees are crash consistency, compare-and-swap on an item's current
+// version (PutVersion), at most one grant per id, no release recorded for a
+// revoked grant, and W and the knock keys encrypted at rest with AES-256-GCM
+// under the storage key, bound to their place (team, item, version).
+package store
+
+import (
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"coffer/internal/secmem"
+	fsx "coffer/internal/store"
+	"coffer/internal/team/proto"
+	"coffer/internal/team/teamlog"
+	"coffer/internal/team/wire"
+)
+
+var (
+	ErrConflict = errors.New("store: the current version is not the expected one")
+	ErrNotFound = errors.New("store: not found")
+	ErrExists   = errors.New("store: already exists")
+	ErrRevoked  = errors.New("store: grant revoked")
+	ErrCorrupt  = errors.New("store: corrupt or unreadable data")
+	ErrNoKey    = errors.New("store: no storage key set")
+	ErrFull     = errors.New("store: quota reached")
+	ErrExpired  = errors.New("store: expired")
+	// ErrNotWritten marks a write that failed before anything reached its
+	// place (PutVersion): the old state is intact. Any other write error
+	// may have left the new data in place (after the rename).
+	ErrNotWritten = errors.New("store: nothing was written")
+)
+
+// Kill points of an atomic write (tests).
+const (
+	pointTemp   = "temp"   // the temp file is written, not yet fsynced
+	pointSync   = "sync"   // the temp file is fsynced and closed
+	pointRename = "rename" // the temp file is renamed over the target
+)
+
+// testHook, when set, is called at each kill point with the open temp file
+// (pointTemp only) and the temp path. An error simulates a crash there: the
+// write stops at once and nothing is cleaned up.
+var testHook func(point string, f *os.File, tmp string) error
+
+const tempPrefix = ".tmp-"
+
+func isTemp(name string) bool { return strings.HasPrefix(name, tempPrefix) }
+
+// Caps on what the store reads back.
+const (
+	maxVersionFile = proto.MaxFrame + 1024
+	maxSmallFile   = 64 << 10
+	// maxGrantFile caps a stored grant: ids, the signed approval and its
+	// reason envelopes (items.MaxEnvelopesSize, about 80 KiB).
+	maxGrantFile = 128 << 10
+)
+
+// Version is one stored item version: the author's signed version body as
+// accepted by the server, and W in the clear in memory only.
+type Version struct {
+	TeamID [16]byte
+	ItemID [16]byte
+	V      uint64
+	Signed []byte // wire.Signed of the version body
+	W      []byte
+}
+
+// Grant is a stored approval and its state. Uses counts the recorded
+// releases of W.
+type Grant struct {
+	ID       [16]byte
+	ItemID   [16]byte
+	Grantee  [32]byte
+	Approval []byte // wire.Signed of the approval body
+	// Envelopes is the approval reason's key sealed to each recipient
+	// (items.EncodeEnvelopes list; R40a), opaque to the store.
+	Envelopes []byte
+	Uses      uint32
+	Revoked   bool
+	EditUsed  bool
+}
+
+// Release is one recorded release of W (spec §9.4: the server records each
+// release so removals can flag exactly what a person obtained).
+type Release struct {
+	Member [32]byte
+	V      uint64
+	Time   int64
+}
+
+// Mail is one mailbox item.
+type Mail struct {
+	Seq  uint64
+	Kind uint8
+	Body []byte
+}
+
+// KnockKey is one knock key, its creation time (Unix seconds) and the log
+// size when it was made (0: before genesis), so a restart can tell whether
+// a removal happened after it.
+type KnockKey struct {
+	Key     []byte
+	Created int64
+	LogSize uint64
+}
+
+// Out is one queued notice: mail the server owes a member and retries
+// until it is delivered (or the member is gone).
+type Out struct {
+	Member [32]byte
+	Kind   uint8
+	Tag    [16]byte
+	Body   []byte
+}
+
+// MaxOutbox caps a member's queued notices.
+const MaxOutbox = 1024
+
+type outKey struct {
+	member [32]byte
+	kind   uint8
+	tag    [16]byte
+}
+
+type grantMeta struct {
+	uses     uint32
+	revoked  bool
+	editUsed bool
+}
+
+// mailEntry is one held mailbox item and its sender (zero: the server).
+type mailEntry struct {
+	seq  uint64
+	crit bool
+	from [32]byte
+}
+
+// mailbox is a member's held items (ascending seq) and the next sequence
+// number, which never goes back.
+type mailbox struct {
+	next    uint64
+	entries []mailEntry
+	from    map[[32]byte]int // held items per non-zero sender
+}
+
+func (mb *mailbox) add(e mailEntry) {
+	mb.entries = append(mb.entries, e)
+	if e.from != ([32]byte{}) {
+		if mb.from == nil {
+			mb.from = make(map[[32]byte]int)
+		}
+		mb.from[e.from]++
+	}
+}
+
+func (mb *mailbox) forget(e mailEntry) {
+	if e.from != ([32]byte{}) {
+		if mb.from[e.from]--; mb.from[e.from] <= 0 {
+			delete(mb.from, e.from)
+		}
+	}
+}
+
+type invite struct {
+	notAfter   int64
+	used       bool
+	usedAt     int64    // Unix seconds, once used
+	joiner     [32]byte // the newcomer's key id, once used
+	admittedAt int64    // Unix seconds a MemberAdd for joiner was appended (0: not yet)
+	inviter    [32]byte // the approval's signer
+	knockID    [32]byte // knock.KeyID of the invite's knock key
+	approval   []byte   // the inviting admin's signed approval
+	knock      []byte   // the invite's knock key, sealed under the storage key
+}
+
+// Store is a team server's storage directory. Its methods are safe for
+// concurrent use; one Store holds an exclusive lock on its directory.
+type Store struct {
+	dir    string
+	unlock func()
+
+	mu     sync.Mutex
+	key    []byte
+	aead   cipher.AEAD
+	logN   uint64
+	items  map[[16]byte]uint64
+	grants map[[16]byte]*grantMeta
+	mail   map[[32]byte]*mailbox
+	audit  map[[32]byte]uint64 // next audit sequence number
+	auditB map[[32]byte]uint64 // audit bytes held
+	inv    map[[32]byte]invite
+	out    map[outKey]bool
+	outN   map[[32]byte]int
+	pend   map[[32]byte]PendingEntry
+}
+
+// Open opens (creating if needed) the store in dir, takes its lock,
+// removes leftover temp files and indexes what is there. A gap in the log
+// is ErrCorrupt.
+func Open(dir string) (*Store, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	unlock, err := fsx.Lock(filepath.Join(dir, "store"))
+	if err != nil {
+		return nil, err
+	}
+	s := &Store{
+		dir: dir, unlock: unlock,
+		items:  make(map[[16]byte]uint64),
+		grants: make(map[[16]byte]*grantMeta),
+		mail:   make(map[[32]byte]*mailbox),
+		audit:  make(map[[32]byte]uint64),
+		auditB: make(map[[32]byte]uint64),
+		out:    make(map[outKey]bool),
+		outN:   make(map[[32]byte]int),
+		inv:    make(map[[32]byte]invite),
+		pend:   make(map[[32]byte]PendingEntry),
+	}
+	if err := s.index(); err != nil {
+		unlock()
+		return nil, err
+	}
+	return s, nil
+}
+
+// Close releases the directory lock and wipes the storage key.
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.key != nil {
+		secmem.Wipe(s.key)
+		s.key, s.aead = nil, nil
+	}
+	s.unlock()
+	return nil
+}
+
+// SetStorageKey sets the 32-byte key that protects W and the knock keys at
+// rest. The store keeps its own copy.
+func (s *Store) SetStorageKey(k []byte) error {
+	if len(k) != 32 {
+		return errors.New("store: the storage key must be 32 bytes")
+	}
+	kc := slices.Clone(k)
+	blk, err := aes.NewCipher(kc)
+	if err != nil {
+		return err
+	}
+	g, err := cipher.NewGCM(blk)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.key != nil {
+		secmem.Wipe(s.key)
+	}
+	s.key, s.aead = kc, g
+	return nil
+}
+
+// ---- paths and file primitives ----
+
+func num(n uint64) string { return fmt.Sprintf("%020d", n) }
+
+func parseNum(name string) (uint64, bool) {
+	if len(name) != 20 {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(name, 10, 64)
+	return n, err == nil
+}
+
+func (s *Store) logPath(i uint64) string { return filepath.Join(s.dir, "log", num(i)) }
+
+func (s *Store) versionPath(item [16]byte, v uint64) string {
+	return filepath.Join(s.dir, "items", hex.EncodeToString(item[:]), num(v))
+}
+
+func (s *Store) grantDir(id [16]byte) string {
+	return filepath.Join(s.dir, "grants", hex.EncodeToString(id[:]))
+}
+
+func (s *Store) mailPath(m [32]byte, seq uint64) string {
+	return filepath.Join(s.dir, "mail", hex.EncodeToString(m[:]), num(seq))
+}
+
+// writeAtomic writes data to path atomically and durably (see the package
+// comment). The file is readable by the current user only.
+func writeAtomic(path string, data []byte) (err error) {
+	_, err = writeAtomicR(path, data)
+	return err
+}
+
+// writeAtomicR is writeAtomic that also reports whether the rename over
+// path happened: on an error with renamed false, path is unchanged.
+func writeAtomicR(path string, data []byte) (renamed bool, err error) {
+	dir := filepath.Dir(path)
+	if err := ensureDir(dir); err != nil {
+		return false, err
+	}
+	var rnd [12]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return false, err
+	}
+	tmp := filepath.Join(dir, tempPrefix+hex.EncodeToString(rnd[:]))
+	f, err := fsx.CreatePrivate(tmp)
+	if err != nil {
+		return false, err
+	}
+	crashed := false
+	defer func() {
+		if err != nil && !crashed {
+			f.Close()
+			os.Remove(tmp)
+		}
+	}()
+	hook := func(point string, f *os.File) error {
+		if testHook == nil {
+			return nil
+		}
+		if herr := testHook(point, f, tmp); herr != nil {
+			crashed = true
+			return herr
+		}
+		return nil
+	}
+	if _, err = f.Write(data); err != nil {
+		return false, err
+	}
+	if err = hook(pointTemp, f); err != nil {
+		f.Close()
+		return false, err
+	}
+	if err = f.Sync(); err != nil {
+		return false, err
+	}
+	if err = f.Close(); err != nil {
+		return false, err
+	}
+	if err = hook(pointSync, nil); err != nil {
+		return false, err
+	}
+	if err = fsx.Rename(tmp, path); err != nil {
+		return false, err
+	}
+	if err = hook(pointRename, nil); err != nil {
+		return true, err
+	}
+	return true, fsx.SyncDir(dir)
+}
+
+// WriteAtomic is writeAtomic for other team processes that keep their own
+// small files (the witness): atomic, durable, readable by the current user
+// only, creating missing parent directories.
+func WriteAtomic(path string, data []byte) error { return writeAtomic(path, data) }
+
+// ensureDir creates dir (and its parents) if missing, fsyncing each parent
+// that gained an entry.
+func ensureDir(dir string) error {
+	if fi, err := os.Stat(dir); err == nil {
+		if !fi.IsDir() {
+			return fmt.Errorf("store: %s is not a directory", dir)
+		}
+		return nil
+	}
+	parent := filepath.Dir(dir)
+	if parent != dir {
+		if err := ensureDir(parent); err != nil {
+			return err
+		}
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return fsx.SyncDir(parent)
+}
+
+// readFile reads a regular file of at most max bytes. A missing file is
+// ErrNotFound; an oversized one ErrCorrupt.
+func readFile(path string, max int) ([]byte, error) {
+	f, err := fsx.OpenRegular(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, int64(max)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > max {
+		return nil, fmt.Errorf("%w: %s is too large", ErrCorrupt, path)
+	}
+	return b, nil
+}
+
+// names lists the entries of dir that are not temp files (none if dir is
+// missing).
+func names(dir string) ([]string, error) {
+	des, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, d := range des {
+		if !isTemp(d.Name()) {
+			out = append(out, d.Name())
+		}
+	}
+	return out, nil
+}
+
+// countSeq checks that the numbered files of dir are exactly 0..n-1 and
+// returns n.
+func countSeq(dir, prefix string) (uint64, error) {
+	ns, err := names(dir)
+	if err != nil {
+		return 0, err
+	}
+	seen := make(map[uint64]bool)
+	for _, n := range ns {
+		rest, ok := strings.CutPrefix(n, prefix)
+		if !ok {
+			continue
+		}
+		i, ok := parseNum(rest)
+		if !ok {
+			return 0, fmt.Errorf("%w: unexpected file %s", ErrCorrupt, filepath.Join(dir, n))
+		}
+		seen[i] = true
+	}
+	for i := uint64(0); i < uint64(len(seen)); i++ {
+		if !seen[i] {
+			return 0, fmt.Errorf("%w: %s: entry %d missing", ErrCorrupt, dir, i)
+		}
+	}
+	return uint64(len(seen)), nil
+}
+
+// index removes temp files and rebuilds the in-memory indexes.
+func (s *Store) index() error {
+	err := filepath.WalkDir(s.dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if isTemp(d.Name()) {
+			return os.RemoveAll(p)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if s.logN, err = countSeq(filepath.Join(s.dir, "log"), ""); err != nil {
+		return err
+	}
+	if err := s.eachHexDir("items", 16, func(id []byte, dir string) error {
+		ns, err := names(dir)
+		if err != nil {
+			return err
+		}
+		var max uint64
+		for _, n := range ns {
+			if v, ok := parseNum(n); ok && v > max {
+				max = v
+			}
+		}
+		if max > 0 {
+			s.items[[16]byte(id)] = max
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := s.eachHexDir("grants", 16, func(id []byte, dir string) error {
+		if _, err := os.Stat(filepath.Join(dir, "approval")); err != nil {
+			return nil // the first write never completed: no grant
+		}
+		uses, err := countSeq(dir, "r-")
+		if err != nil {
+			return err
+		}
+		g := &grantMeta{uses: uint32(uses)}
+		_, err = os.Stat(filepath.Join(dir, "revoked"))
+		g.revoked = err == nil
+		_, err = os.Stat(filepath.Join(dir, "edit-used"))
+		g.editUsed = err == nil
+		s.grants[[16]byte(id)] = g
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := s.eachHexDir("audit", 32, func(id []byte, dir string) error {
+		n, err := countSeq(dir, "")
+		if err != nil {
+			return err
+		}
+		var total uint64
+		for i := uint64(0); i < n; i++ {
+			fi, err := os.Lstat(filepath.Join(dir, num(i)))
+			if err != nil {
+				return err
+			}
+			total += uint64(fi.Size())
+		}
+		s.audit[[32]byte(id)] = n
+		s.auditB[[32]byte(id)] = total
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := s.eachHexDir("mail", 32, s.indexMailbox); err != nil {
+		return err
+	}
+	if err := s.eachHexDir("outbox", 32, func(id []byte, dir string) error {
+		ns, err := names(dir)
+		if err != nil {
+			return err
+		}
+		for _, n := range ns {
+			k, ok := parseOutName(n)
+			if !ok {
+				return fmt.Errorf("%w: unexpected outbox file %s", ErrCorrupt, n)
+			}
+			k.member = [32]byte(id)
+			s.out[k] = true
+			s.outN[k.member]++
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	ns, err := names(filepath.Join(s.dir, "invites"))
+	if err != nil {
+		return err
+	}
+	for _, n := range ns {
+		h, err := hex.DecodeString(n)
+		if err != nil || len(h) != 32 {
+			return fmt.Errorf("%w: unexpected invite file %s", ErrCorrupt, n)
+		}
+		b, err := readFile(filepath.Join(s.dir, "invites", n), maxInviteFile)
+		if err != nil {
+			return fmt.Errorf("%w: invite %s", ErrCorrupt, n)
+		}
+		iv, err := decodeInvite(b)
+		if err != nil {
+			return fmt.Errorf("%w: invite %s: %v", ErrCorrupt, n, err)
+		}
+		s.inv[[32]byte(h)] = iv
+	}
+	return s.indexPending()
+}
+
+// eachHexDir calls f for each subdirectory of dir/sub named by the hex of
+// an n-byte id.
+func (s *Store) eachHexDir(sub string, n int, f func(id []byte, dir string) error) error {
+	ns, err := names(filepath.Join(s.dir, sub))
+	if err != nil {
+		return err
+	}
+	for _, name := range ns {
+		id, err := hex.DecodeString(name)
+		if err != nil || len(id) != n {
+			return fmt.Errorf("%w: unexpected entry %s in %s", ErrCorrupt, name, sub)
+		}
+		if err := f(id, filepath.Join(s.dir, sub, name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ---- secrets at rest ----
+
+func (s *Store) seal(plain, aad []byte) ([]byte, error) {
+	if s.aead == nil {
+		return nil, ErrNoKey
+	}
+	out := make([]byte, 12, 12+len(plain)+16)
+	if _, err := rand.Read(out); err != nil {
+		return nil, err
+	}
+	return s.aead.Seal(out, out[:12], plain, aad), nil
+}
+
+func (s *Store) open(sealed, aad []byte) ([]byte, error) {
+	if s.aead == nil {
+		return nil, ErrNoKey
+	}
+	if len(sealed) < 12+16 {
+		return nil, ErrCorrupt
+	}
+	p, err := s.aead.Open(nil, sealed[:12], sealed[12:], aad)
+	if err != nil {
+		return nil, fmt.Errorf("%w: cannot decrypt (wrong storage key, or moved data)", ErrCorrupt)
+	}
+	return p, nil
+}
+
+func wAAD(team, item [16]byte, v uint64) []byte {
+	var e wire.Enc
+	e.Fixed([]byte("coffer-server/W"))
+	e.Fixed(team[:])
+	e.Fixed(item[:])
+	e.U64(v)
+	return e.Out()
+}
+
+var knockAAD = []byte("coffer-server/knock-keys")
+
+// ---- log and heads ----
+
+// AppendLog appends e (already accepted by teamlog.Apply) and returns its
+// index. The stored bytes are e.Marshal(), which for a strictly decoded
+// entry are the received bytes.
+func (s *Store) AppendLog(e teamlog.Entry) (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i := s.logN
+	if err := writeAtomic(s.logPath(i), e.Marshal()); err != nil {
+		return 0, err
+	}
+	s.logN++
+	return i, nil
+}
+
+// LogLen is the number of entries in the log.
+func (s *Store) LogLen() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.logN
+}
+
+// LogRange returns entries [from, to).
+func (s *Store) LogRange(from, to uint64) ([]teamlog.Entry, error) {
+	return s.LogRangeBudget(from, to, -1)
+}
+
+// LogRangeBudget returns entries [from, to), stopping before the first
+// entry past the first that would take the total of (marshalled size + 4)
+// over budget (budget < 0: no limit). It reads no entry it does not return.
+func (s *Store) LogRangeBudget(from, to uint64, budget int) ([]teamlog.Entry, error) {
+	s.mu.Lock()
+	n := s.logN
+	s.mu.Unlock()
+	if from > to || to > n {
+		return nil, ErrNotFound
+	}
+	limited := budget >= 0
+	var out []teamlog.Entry
+	for i := from; i < to; i++ {
+		p := s.logPath(i)
+		if limited && len(out) > 0 {
+			fi, err := os.Lstat(p)
+			if err != nil {
+				return nil, fmt.Errorf("%w: log entry %d: %v", ErrCorrupt, i, err)
+			}
+			if fi.Size()+4 > int64(budget) {
+				break
+			}
+		}
+		b, err := readFile(p, proto.MaxFrame)
+		if err != nil {
+			return nil, fmt.Errorf("%w: log entry %d: %v", ErrCorrupt, i, err)
+		}
+		e, err := teamlog.UnmarshalEntry(b)
+		if err != nil {
+			return nil, fmt.Errorf("%w: log entry %d: %v", ErrCorrupt, i, err)
+		}
+		budget -= len(b) + 4
+		out = append(out, e)
+	}
+	return out, nil
+}
+
+// PutHead stores the newest published head.
+func (s *Store) PutHead(ch teamlog.CoSigned) error {
+	return writeAtomic(filepath.Join(s.dir, "heads", "latest"), proto.MarshalCoSigned(ch))
+}
+
+// Head returns the newest published head (ErrNotFound if none).
+func (s *Store) Head() (teamlog.CoSigned, error) {
+	b, err := readFile(filepath.Join(s.dir, "heads", "latest"), maxSmallFile)
+	if err != nil {
+		return teamlog.CoSigned{}, err
+	}
+	ch, err := proto.UnmarshalCoSigned(b)
+	if err != nil {
+		return teamlog.CoSigned{}, fmt.Errorf("%w: head: %v", ErrCorrupt, err)
+	}
+	return ch, nil
+}
+
+// PutHandoverHead keeps a handover head (one spanning a witness change,
+// R17/R20) for good: joiners and clients that are behind walk them.
+func (s *Store) PutHandoverHead(ch teamlog.CoSigned) error {
+	return writeAtomic(filepath.Join(s.dir, "heads", "handover-"+num(ch.Head.Size)), proto.MarshalCoSigned(ch))
+}
+
+// HandoverHeads returns every handover head, by size.
+func (s *Store) HandoverHeads() ([]teamlog.CoSigned, error) {
+	dir := filepath.Join(s.dir, "heads")
+	ns, err := names(dir)
+	if err != nil {
+		return nil, err
+	}
+	slices.Sort(ns)
+	var out []teamlog.CoSigned
+	for _, n := range ns {
+		if !strings.HasPrefix(n, "handover-") {
+			continue
+		}
+		b, err := readFile(filepath.Join(dir, n), maxSmallFile)
+		if err != nil {
+			return nil, err
+		}
+		ch, err := proto.UnmarshalCoSigned(b)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s: %v", ErrCorrupt, n, err)
+		}
+		out = append(out, ch)
+	}
+	return out, nil
+}
+
+// ---- versions ----
+
+// PutVersion stores ver as the item's new current version, if the current
+// version is expectPrev (0: the item must not exist) and ver.V is
+// expectPrev+1; otherwise ErrConflict. The check and the write are one
+// step under the store's lock (compare-and-swap, N11). W is encrypted
+// under the storage key, bound to (team, item, V).
+func (s *Store) PutVersion(ver Version, expectPrev uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.items[ver.ItemID] != expectPrev || ver.V != expectPrev+1 {
+		return fmt.Errorf("%w (%w)", ErrConflict, ErrNotWritten)
+	}
+	sw, err := s.seal(ver.W, wAAD(ver.TeamID, ver.ItemID, ver.V))
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrNotWritten, err)
+	}
+	var e wire.Enc
+	e.Fixed(ver.TeamID[:])
+	e.Fixed(ver.ItemID[:])
+	e.U64(ver.V)
+	e.Bytes(ver.Signed)
+	e.Bytes(sw)
+	if renamed, err := writeAtomicR(s.versionPath(ver.ItemID, ver.V), e.Out()); err != nil {
+		if !renamed {
+			return fmt.Errorf("%w: %w", ErrNotWritten, err)
+		}
+		return err // the version file may be in place (load reads it)
+	}
+	s.items[ver.ItemID] = ver.V
+	return nil
+}
+
+// CurrentVersion returns the item's current version (ErrNotFound if the
+// item does not exist), with W decrypted.
+func (s *Store) CurrentVersion(item [16]byte) (Version, error) {
+	s.mu.Lock()
+	v := s.items[item]
+	s.mu.Unlock()
+	if v == 0 {
+		return Version{}, ErrNotFound
+	}
+	return s.GetVersion(item, v)
+}
+
+// CurrentV returns the item's current version number (0: none).
+func (s *Store) CurrentV(item [16]byte) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.items[item]
+}
+
+// GetVersion returns version v of item, with W decrypted.
+func (s *Store) GetVersion(item [16]byte, v uint64) (Version, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if v == 0 || v > s.items[item] {
+		return Version{}, ErrNotFound
+	}
+	b, err := readFile(s.versionPath(item, v), maxVersionFile)
+	if err != nil {
+		return Version{}, err
+	}
+	d := wire.NewDec(b, maxVersionFile)
+	var ver Version
+	copy(ver.TeamID[:], d.Fixed(16))
+	copy(ver.ItemID[:], d.Fixed(16))
+	ver.V = d.U64()
+	ver.Signed = d.Bytes(proto.MaxFrame)
+	sw := d.Bytes(proto.MaxW + 64)
+	if err := d.Done(); err != nil || ver.ItemID != item || ver.V != v {
+		return Version{}, fmt.Errorf("%w: version file of %x v%d", ErrCorrupt, item, v)
+	}
+	// The AAD uses the requested item and version, so a file copied to
+	// another place does not open.
+	if ver.W, err = s.open(sw, wAAD(ver.TeamID, item, v)); err != nil {
+		return Version{}, err
+	}
+	return ver, nil
+}
+
+// ---- grants ----
+
+// PutApproval stores a new grant (ErrExists if its id is taken).
+func (s *Store) PutApproval(g Grant) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.grants[g.ID]; ok {
+		return ErrExists
+	}
+	var e wire.Enc
+	e.Fixed(g.ItemID[:])
+	e.Fixed(g.Grantee[:])
+	e.Bytes(g.Approval)
+	e.Bytes(g.Envelopes)
+	if err := writeAtomic(filepath.Join(s.grantDir(g.ID), "approval"), e.Out()); err != nil {
+		return err
+	}
+	s.grants[g.ID] = &grantMeta{}
+	return nil
+}
+
+// Grant returns a stored grant and its state.
+func (s *Store) Grant(id [16]byte) (Grant, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.grants[id]
+	if !ok {
+		return Grant{}, ErrNotFound
+	}
+	b, err := readFile(filepath.Join(s.grantDir(id), "approval"), maxGrantFile)
+	if err != nil {
+		return Grant{}, fmt.Errorf("%w: grant %x: %v", ErrCorrupt, id, err)
+	}
+	d := wire.NewDec(b, maxGrantFile)
+	g := Grant{ID: id, Uses: m.uses, Revoked: m.revoked, EditUsed: m.editUsed}
+	copy(g.ItemID[:], d.Fixed(16))
+	copy(g.Grantee[:], d.Fixed(32))
+	g.Approval = d.Bytes(maxSmallFile)
+	g.Envelopes = d.Bytes(maxGrantFile)
+	if err := d.Done(); err != nil {
+		return Grant{}, fmt.Errorf("%w: grant %x: %v", ErrCorrupt, id, err)
+	}
+	return g, nil
+}
+
+// Revoke marks a grant revoked; no release is recorded for it afterwards.
+// changed is false if it was already revoked.
+func (s *Store) Revoke(id [16]byte) (changed bool, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.grants[id]
+	if !ok {
+		return false, ErrNotFound
+	}
+	if m.revoked {
+		return false, nil
+	}
+	if err := writeAtomic(filepath.Join(s.grantDir(id), "revoked"), []byte{1}); err != nil {
+		return false, err
+	}
+	m.revoked = true
+	return true, nil
+}
+
+// RecordRelease durably records one release of W for a grant, which is
+// also its use count (Grant.Uses). It refuses a revoked grant. The caller
+// checks the use limit and sends W only after this returns nil.
+func (s *Store) RecordRelease(id [16]byte, member [32]byte, v uint64, t time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.grants[id]
+	switch {
+	case !ok:
+		return ErrNotFound
+	case m.revoked:
+		return ErrRevoked
+	case m.uses == ^uint32(0):
+		return ErrFull
+	}
+	var e wire.Enc
+	e.Fixed(member[:])
+	e.U64(v)
+	e.U64(uint64(t.Unix()))
+	if err := writeAtomic(filepath.Join(s.grantDir(id), "r-"+num(uint64(m.uses))), e.Out()); err != nil {
+		return err
+	}
+	m.uses++
+	return nil
+}
+
+// Releases returns a grant's recorded releases, oldest first.
+func (s *Store) Releases(id [16]byte) ([]Release, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.grants[id]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	out := make([]Release, 0, m.uses)
+	for i := uint32(0); i < m.uses; i++ {
+		b, err := readFile(filepath.Join(s.grantDir(id), "r-"+num(uint64(i))), 48)
+		if err != nil || len(b) != 48 {
+			return nil, fmt.Errorf("%w: release %d of grant %x", ErrCorrupt, i, id)
+		}
+		d := wire.NewDec(b, 48)
+		var r Release
+		copy(r.Member[:], d.Fixed(32))
+		r.V = d.U64()
+		r.Time = int64(d.U64())
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+// MarkEditUsed records that a use+edit grant's edit was used by an
+// accepted upload (single use, N11).
+func (s *Store) MarkEditUsed(id [16]byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.grants[id]
+	if !ok {
+		return ErrNotFound
+	}
+	if m.editUsed {
+		return ErrExists
+	}
+	if err := writeAtomic(filepath.Join(s.grantDir(id), "edit-used"), []byte{1}); err != nil {
+		return err
+	}
+	m.editUsed = true
+	return nil
+}
+
+// UnmarkEditUsed gives a grant's edit back (MarkEditUsed undone): the
+// upload it was marked for was not stored.
+func (s *Store) UnmarkEditUsed(id [16]byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.grants[id]
+	if !ok {
+		return ErrNotFound
+	}
+	if err := os.Remove(filepath.Join(s.grantDir(id), "edit-used")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	m.editUsed = false
+	return nil
+}
+
+// ---- mailboxes ----
+//
+// A mailbox holds at most limit items (the caller's cap) at a time. A
+// non-critical item is refused (ErrFull) when the mailbox is full. A
+// critical item is never refused: it evicts the oldest non-critical item,
+// or, if every held item is critical, goes over the cap (critical items
+// are bounded by their triggers). Ack deletes the member's items below a
+// cursor. Sequence numbers only grow: the next one is kept in a "next"
+// file when acks empty the mailbox.
+
+func (s *Store) mailDir(m [32]byte) string {
+	return filepath.Join(s.dir, "mail", hex.EncodeToString(m[:]))
+}
+
+// A mail file is U8 critical ‖ U8 kind ‖ Fixed(32) sender (zero: the
+// server) ‖ Bytes(body).
+const mailHeader = 2 + 32
+
+// indexMailbox loads one member's mailbox: the held sequence numbers, each
+// item's critical flag and sender (its header) and the next sequence
+// number.
+func (s *Store) indexMailbox(id []byte, dir string) error {
+	ns, err := names(dir)
+	if err != nil {
+		return err
+	}
+	mb := &mailbox{}
+	for _, n := range ns {
+		if n == "next" {
+			b, err := readFile(filepath.Join(dir, n), 8)
+			if err != nil || len(b) != 8 {
+				return fmt.Errorf("%w: mailbox next", ErrCorrupt)
+			}
+			mb.next = max(mb.next, wire.NewDec(b, 8).U64())
+			continue
+		}
+		seq, ok := parseNum(n)
+		if !ok {
+			return fmt.Errorf("%w: unexpected mail file %s", ErrCorrupt, n)
+		}
+		h, err := mailHead(filepath.Join(dir, n))
+		if err != nil {
+			return err
+		}
+		mb.add(mailEntry{seq: seq, crit: h[0] == 1, from: [32]byte(h[2:])})
+		mb.next = max(mb.next, seq+1)
+	}
+	slices.SortFunc(mb.entries, func(a, b mailEntry) int {
+		switch {
+		case a.seq < b.seq:
+			return -1
+		case a.seq > b.seq:
+			return 1
+		}
+		return 0
+	})
+	s.mail[[32]byte(id)] = mb
+	return nil
+}
+
+func mailHead(p string) ([]byte, error) {
+	f, err := fsx.OpenRegular(p)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b := make([]byte, mailHeader)
+	if _, err := io.ReadFull(f, b); err != nil || b[0] > 1 {
+		return nil, fmt.Errorf("%w: mail file %s", ErrCorrupt, p)
+	}
+	return b, nil
+}
+
+func (s *Store) box(m [32]byte) *mailbox {
+	mb := s.mail[m]
+	if mb == nil {
+		mb = &mailbox{}
+		s.mail[m] = mb
+	}
+	return mb
+}
+
+// Deliver adds an item from the server to member's mailbox and returns
+// its sequence number, under the rule above (limit 0: no cap).
+func (s *Store) Deliver(member [32]byte, kind uint8, body []byte, limit uint64, critical bool) (uint64, error) {
+	return s.DeliverFrom(member, [32]byte{}, kind, body, limit, critical)
+}
+
+// HeldFrom is the number of items member's mailbox holds from sender.
+func (s *Store) HeldFrom(member, sender [32]byte) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if mb := s.mail[member]; mb != nil {
+		return mb.from[sender]
+	}
+	return 0
+}
+
+// DeliverFrom is Deliver for an item sent by a member (counted by
+// HeldFrom).
+func (s *Store) DeliverFrom(member, sender [32]byte, kind uint8, body []byte, limit uint64, critical bool) (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	mb := s.box(member)
+	if limit > 0 && uint64(len(mb.entries)) >= limit {
+		if !critical {
+			return 0, ErrFull
+		}
+		if i := slices.IndexFunc(mb.entries, func(e mailEntry) bool { return !e.crit }); i >= 0 {
+			if err := s.removeMail(member, mb.entries[i].seq); err != nil {
+				return 0, err
+			}
+			mb.forget(mb.entries[i])
+			mb.entries = slices.Delete(mb.entries, i, i+1)
+		}
+	}
+	var e wire.Enc
+	if critical {
+		e.U8(1)
+	} else {
+		e.U8(0)
+	}
+	e.U8(kind)
+	e.Fixed(sender[:])
+	e.Bytes(body)
+	seq := mb.next
+	if err := writeAtomic(s.mailPath(member, seq), e.Out()); err != nil {
+		return 0, err
+	}
+	mb.next++
+	mb.add(mailEntry{seq: seq, crit: critical, from: sender})
+	return seq, nil
+}
+
+func (s *Store) removeMail(member [32]byte, seq uint64) error {
+	err := os.Remove(s.mailPath(member, seq))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// Ack deletes member's items with a sequence number below upTo (at most
+// MailNext). The next sequence number is kept first, so it never goes
+// back even if a crash interrupts the deletions.
+func (s *Store) Ack(member [32]byte, upTo uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	mb := s.box(member)
+	if upTo > mb.next {
+		return fmt.Errorf("%w: ack past the last item", ErrNotFound)
+	}
+	var e wire.Enc
+	e.U64(mb.next)
+	if err := writeAtomic(filepath.Join(s.mailDir(member), "next"), e.Out()); err != nil {
+		return err
+	}
+	n := 0
+	for n < len(mb.entries) && mb.entries[n].seq < upTo {
+		if err := s.removeMail(member, mb.entries[n].seq); err != nil {
+			mb.entries = mb.entries[n:]
+			return err
+		}
+		mb.forget(mb.entries[n])
+		n++
+	}
+	mb.entries = mb.entries[n:]
+	return fsx.SyncDir(s.mailDir(member))
+}
+
+// MailNext is the sequence number the next item of member's mailbox gets.
+func (s *Store) MailNext(member [32]byte) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if mb := s.mail[member]; mb != nil {
+		return mb.next
+	}
+	return 0
+}
+
+// MailCount is the number of items member's mailbox holds.
+func (s *Store) MailCount(member [32]byte) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if mb := s.mail[member]; mb != nil {
+		return uint64(len(mb.entries))
+	}
+	return 0
+}
+
+// Mailbox returns member's held items from cursor on: at most max items
+// and, past the first, at most maxBytes of bodies.
+func (s *Store) Mailbox(member [32]byte, cursor uint64, max int, maxBytes int) ([]Mail, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	mb := s.mail[member]
+	if mb == nil {
+		return nil, nil
+	}
+	var out []Mail
+	total := 0
+	for _, ent := range mb.entries {
+		if ent.seq < cursor {
+			continue
+		}
+		if len(out) >= max {
+			break
+		}
+		b, err := readFile(s.mailPath(member, ent.seq), maxSmallFile)
+		if err != nil {
+			return nil, fmt.Errorf("%w: mail %d: %v", ErrCorrupt, ent.seq, err)
+		}
+		d := wire.NewDec(b, maxSmallFile)
+		d.U8() // critical flag
+		kind := d.U8()
+		d.Fixed(32) // sender
+		m := Mail{Seq: ent.seq, Kind: kind, Body: d.Bytes(maxSmallFile)}
+		if err := d.Done(); err != nil {
+			return nil, fmt.Errorf("%w: mail %d: %v", ErrCorrupt, ent.seq, err)
+		}
+		if len(out) > 0 && total+len(m.Body) > maxBytes {
+			break
+		}
+		total += len(m.Body)
+		out = append(out, m)
+	}
+	return out, nil
+}
+
+// ---- invites ----
+
+// maxInviteFile caps an invite file: the header, the signed approval and
+// the sealed knock key.
+const maxInviteFile = 160 + 4 + 1024 + 4 + 64
+
+func decodeInvite(b []byte) (invite, error) {
+	d := wire.NewDec(b, maxInviteFile)
+	var iv invite
+	if d.U8() != 3 {
+		return iv, errors.New("unknown invite format")
+	}
+	iv.notAfter = int64(d.U64())
+	used := d.U8()
+	iv.usedAt = int64(d.U64())
+	copy(iv.joiner[:], d.Fixed(32))
+	iv.admittedAt = int64(d.U64())
+	copy(iv.inviter[:], d.Fixed(32))
+	copy(iv.knockID[:], d.Fixed(32))
+	iv.approval = d.Bytes(1024)
+	iv.knock = d.Bytes(64)
+	if err := d.Done(); err != nil {
+		return iv, err
+	}
+	if used > 1 {
+		return iv, errors.New("bad used flag")
+	}
+	iv.used = used == 1
+	return iv, nil
+}
+
+func inviteAAD(h [32]byte) []byte {
+	return append([]byte("coffer-server/invite-knock/"), h[:]...)
+}
+
+func (s *Store) putInvite(h [32]byte, iv invite) error {
+	var e wire.Enc
+	e.U8(3)
+	e.U64(uint64(iv.notAfter))
+	if iv.used {
+		e.U8(1)
+	} else {
+		e.U8(0)
+	}
+	e.U64(uint64(iv.usedAt))
+	e.Fixed(iv.joiner[:])
+	e.U64(uint64(iv.admittedAt))
+	e.Fixed(iv.inviter[:])
+	e.Fixed(iv.knockID[:])
+	e.Bytes(iv.approval)
+	e.Bytes(iv.knock)
+	if err := writeAtomic(filepath.Join(s.dir, "invites", hex.EncodeToString(h[:])), e.Out()); err != nil {
+		return err
+	}
+	s.inv[h] = iv
+	return nil
+}
+
+// delInvite removes an invite, its sealed knock key with it. Call with
+// s.mu held.
+func (s *Store) delInvite(h [32]byte) error {
+	if err := os.Remove(filepath.Join(s.dir, "invites", hex.EncodeToString(h[:]))); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	delete(s.inv, h)
+	return nil
+}
+
+// PutInvite registers an invite token hash, valid until notAfter, with
+// the inviting admin's key id and signed approval, and the invite's knock
+// key (kept sealed under the storage key) and its id (knock.KeyID: the
+// listener reports it for each connection).
+func (s *Store) PutInvite(h [32]byte, notAfter int64, inviter [32]byte, approval, knock []byte, knockID [32]byte) error {
+	if len(approval) > 1024 || len(knock) == 0 || len(knock) > 32 {
+		return errors.New("store: invite approval or knock key out of range")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.inv[h]; ok {
+		return ErrExists
+	}
+	sealed, err := s.seal(knock, inviteAAD(h))
+	if err != nil {
+		return err
+	}
+	return s.putInvite(h, invite{notAfter: notAfter, inviter: inviter, knockID: knockID, approval: bytes.Clone(approval), knock: sealed})
+}
+
+// InviteValid reports whether an invite is unused and unexpired at now,
+// without using it (ErrNotFound / ErrExpired as UseInvite).
+func (s *Store) InviteValid(h [32]byte, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	iv, ok := s.inv[h]
+	switch {
+	case !ok || iv.used:
+		return ErrNotFound
+	case now.Unix() >= iv.notAfter:
+		return ErrExpired
+	}
+	return nil
+}
+
+// InviteRecord describes a stored invite.
+type InviteRecord struct {
+	Hash       [32]byte // the token hash it is registered under
+	Inviter    [32]byte
+	Approval   []byte
+	Used       bool
+	UsedAt     int64
+	Joiner     [32]byte
+	AdmittedAt int64
+}
+
+// Invite returns the invite registered under h (ErrNotFound).
+func (s *Store) Invite(h [32]byte) (InviteRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	iv, ok := s.inv[h]
+	if !ok {
+		return InviteRecord{}, ErrNotFound
+	}
+	return iv.record(h), nil
+}
+
+func (iv invite) record(h [32]byte) InviteRecord {
+	return InviteRecord{Hash: h, Inviter: iv.inviter, Approval: bytes.Clone(iv.approval), Used: iv.used, UsedAt: iv.usedAt, Joiner: iv.joiner, AdmittedAt: iv.admittedAt}
+}
+
+// InviteApproval returns an invite's signed approval.
+func (s *Store) InviteApproval(h [32]byte) ([]byte, error) {
+	r, err := s.Invite(h)
+	return r.Approval, err
+}
+
+// InviteOf returns the used invite whose newcomer is joiner (ErrNotFound).
+// If joiner used more than one, the choice is deterministic: one not yet
+// admitted first, then the newest use, then the lowest token hash.
+func (s *Store) InviteOf(joiner [32]byte) (InviteRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var best [32]byte
+	found := false
+	better := func(h [32]byte, a, b invite) bool {
+		if (a.admittedAt == 0) != (b.admittedAt == 0) {
+			return a.admittedAt == 0
+		}
+		if a.usedAt != b.usedAt {
+			return a.usedAt > b.usedAt
+		}
+		return bytes.Compare(h[:], best[:]) < 0
+	}
+	for h, iv := range s.inv {
+		if iv.used && iv.joiner == joiner && (!found || better(h, iv, s.inv[best])) {
+			best, found = h, true
+		}
+	}
+	if !found {
+		return InviteRecord{}, ErrNotFound
+	}
+	return s.inv[best].record(best), nil
+}
+
+// UseInvite burns an unused, unexpired invite for the newcomer joiner
+// (ErrNotFound for an unknown or used one, ErrExpired after its time).
+func (s *Store) UseInvite(h [32]byte, now time.Time, joiner [32]byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	iv, ok := s.inv[h]
+	switch {
+	case !ok || iv.used:
+		return ErrNotFound
+	case now.Unix() >= iv.notAfter:
+		return ErrExpired
+	}
+	iv.used, iv.usedAt, iv.joiner = true, now.Unix(), joiner
+	return s.putInvite(h, iv)
+}
+
+// UnuseInvite undoes UseInvite (the join request reached no admin).
+func (s *Store) UnuseInvite(h [32]byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	iv, ok := s.inv[h]
+	if !ok || !iv.used || iv.admittedAt != 0 {
+		return ErrNotFound
+	}
+	iv.used, iv.usedAt, iv.joiner = false, 0, [32]byte{}
+	return s.putInvite(h, iv)
+}
+
+// InviteAdmitted records that joiner was admitted at now: its invite's
+// knock key is then live only until the member has the team's key
+// (RetireInviteOf), for at most InviteKeyLife.AfterAdmit. It reports
+// whether an invite changed.
+func (s *Store) InviteAdmitted(joiner [32]byte, now time.Time) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	for h, iv := range s.inv {
+		if iv.used && iv.joiner == joiner && iv.admittedAt == 0 {
+			iv.admittedAt = now.Unix()
+			if err := s.putInvite(h, iv); err != nil {
+				return changed, err
+			}
+			changed = true
+		}
+	}
+	return changed, nil
+}
+
+// RetireInviteOf deletes the invite (and its knock key) of the admitted
+// member joiner once it reached the server with another knock key
+// (knockID: the session's), so it holds the team's. It reports whether
+// one was deleted.
+func (s *Store) RetireInviteOf(joiner, knockID [32]byte) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	done := false
+	for h, iv := range s.inv {
+		if iv.used && iv.joiner == joiner && iv.admittedAt != 0 && iv.knockID != knockID {
+			if err := s.delInvite(h); err != nil {
+				return done, err
+			}
+			done = true
+		}
+	}
+	return done, nil
+}
+
+// CancelInvite deletes the invite registered under h, with its knock key
+// (ErrNotFound).
+func (s *Store) CancelInvite(h [32]byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.inv[h]; !ok {
+		return ErrNotFound
+	}
+	return s.delInvite(h)
+}
+
+// InviteKeyLife says how long a used invite's knock key opens the port:
+// from the join request until the admission (BeforeAdmit), then from the
+// admission until the member has the team's key (at most AfterAdmit).
+type InviteKeyLife struct {
+	BeforeAdmit, AfterAdmit time.Duration
+	// KeepExpired keeps an unused invite's record (its key dead) this
+	// long past its expiry, so a late join is told "expired".
+	KeepExpired time.Duration
+}
+
+// inviteKnockLive reports whether an invite's knock key opens the port at
+// now: while the invite is unused and unexpired; once used, until
+// BeforeAdmit after the join request; once admitted, until AfterAdmit
+// after the admission (RetireInviteOf ends it sooner).
+func inviteKnockLive(iv invite, now time.Time, life InviteKeyLife) bool {
+	switch {
+	case !iv.used:
+		return now.Unix() < iv.notAfter
+	case iv.admittedAt == 0:
+		return now.Before(time.Unix(iv.usedAt, 0).Add(life.BeforeAdmit))
+	}
+	return now.Before(time.Unix(iv.admittedAt, 0).Add(life.AfterAdmit))
+}
+
+// InviteKnockKeys returns the knock keys of the invites live at now (see
+// inviteKnockLive), decrypted (the caller owns and wipes them).
+func (s *Store) InviteKnockKeys(now time.Time, life InviteKeyLife) ([][]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out [][]byte
+	for h, iv := range s.inv {
+		if !inviteKnockLive(iv, now, life) {
+			continue
+		}
+		k, err := s.open(iv.knock, inviteAAD(h))
+		if err != nil {
+			for _, x := range out {
+				secmem.Wipe(x)
+			}
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, nil
+}
+
+// LiveInviteKnocks counts the invites whose knock key is live at now.
+func (s *Store) LiveInviteKnocks(now time.Time, life InviteKeyLife) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, iv := range s.inv {
+		if inviteKnockLive(iv, now, life) {
+			n++
+		}
+	}
+	return n
+}
+
+// PruneInvites deletes the invites whose knock key has ended at now: an
+// unused one KeepExpired past its expiry, a used one not admitted within BeforeAdmit,
+// an admitted one past AfterAdmit (their sealed knock keys go with them).
+func (s *Store) PruneInvites(now time.Time, life InviteKeyLife) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for h, iv := range s.inv {
+		if inviteKnockLive(iv, now, life) || !iv.used && now.Before(time.Unix(iv.notAfter, 0).Add(life.KeepExpired)) {
+			continue
+		}
+		if err := s.delInvite(h); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// LiveInviteKnocksBy counts inviter's invites whose knock key is live at
+// now: open, used and waiting for the admission, or admitted and waiting
+// for the member's first team-key session.
+func (s *Store) LiveInviteKnocksBy(inviter [32]byte, now time.Time, life InviteKeyLife) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, iv := range s.inv {
+		if iv.inviter == inviter && inviteKnockLive(iv, now, life) {
+			n++
+		}
+	}
+	return n
+}
+
+// OpenInvites counts the unused invites valid at now.
+func (s *Store) OpenInvites(now time.Time) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, iv := range s.inv {
+		if !iv.used && now.Unix() < iv.notAfter {
+			n++
+		}
+	}
+	return n
+}
+
+// HasInvites reports whether an unused invite is valid at now.
+func (s *Store) HasInvites(now time.Time) bool { return s.OpenInvites(now) > 0 }
+
+// InvitesUntil is the latest expiry of the unused invites (zero if none).
+func (s *Store) InvitesUntil() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var max int64
+	for _, iv := range s.inv {
+		if !iv.used && iv.notAfter > max {
+			max = iv.notAfter
+		}
+	}
+	if max == 0 {
+		return time.Time{}
+	}
+	return time.Unix(max, 0)
+}
+
+// ---- audit ----
+
+// AppendAudit stores a member's signed audit event; with limitBytes > 0 an
+// event that would take the member's stored audit bytes past limitBytes
+// gets ErrFull.
+func (s *Store) AppendAudit(member [32]byte, event []byte, limitBytes uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	seq := s.audit[member]
+	if limitBytes > 0 && s.auditB[member]+uint64(len(event)) > limitBytes {
+		return ErrFull
+	}
+	p := filepath.Join(s.dir, "audit", hex.EncodeToString(member[:]), num(seq))
+	if err := writeAtomic(p, event); err != nil {
+		return err
+	}
+	s.audit[member] = seq + 1
+	s.auditB[member] += uint64(len(event))
+	return nil
+}
+
+// ---- knock keys and bootstrap ----
+
+// PutKnockKeys replaces the stored knock keys (encrypted under the storage
+// key).
+func (s *Store) PutKnockKeys(keys []KnockKey) error {
+	var e wire.Enc
+	e.U32(uint32(len(keys)))
+	for _, k := range keys {
+		e.Bytes(k.Key)
+		e.U64(uint64(k.Created))
+		e.U64(k.LogSize)
+	}
+	plain := e.Out()
+	defer secmem.Wipe(plain)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sealed, err := s.seal(plain, knockAAD)
+	if err != nil {
+		return err
+	}
+	return writeAtomic(filepath.Join(s.dir, "knock"), sealed)
+}
+
+// KnockKeys returns the stored knock keys (none: ErrNotFound).
+func (s *Store) KnockKeys() ([]KnockKey, error) {
+	b, err := readFile(filepath.Join(s.dir, "knock"), maxSmallFile)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	plain, err := s.open(b, knockAAD)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	defer secmem.Wipe(plain)
+	d := wire.NewDec(plain, maxSmallFile)
+	n := d.U32()
+	if n > 64 {
+		return nil, fmt.Errorf("%w: knock keys: %v", ErrCorrupt, wire.ErrTooLong)
+	}
+	var out []KnockKey
+	for i := uint32(0); i < n && d.Err() == nil; i++ {
+		out = append(out, KnockKey{Key: d.Bytes(64), Created: int64(d.U64()), LogSize: d.U64()})
+	}
+	if err := d.Done(); err != nil {
+		return nil, fmt.Errorf("%w: knock keys: %v", ErrCorrupt, err)
+	}
+	return out, nil
+}
+
+// ReadKnockKeys reads the knock keys of the store in dir without taking
+// its lock, so it works while a server runs there (coffer-server
+// witness-code). Every write is an atomic rename, so it reads either the
+// old or the new set, never a mix.
+func ReadKnockKeys(dir string, storageKey []byte) ([]KnockKey, error) {
+	s := &Store{dir: dir}
+	if err := s.SetStorageKey(storageKey); err != nil {
+		return nil, err
+	}
+	defer secmem.Wipe(s.key)
+	return s.KnockKeys()
+}
+
+// ReadGenesis reads log entry 0 of the store in dir without taking its
+// lock (coffer-server witness-code, while a server runs). ErrNotFound
+// before genesis.
+func ReadGenesis(dir string) (teamlog.Entry, error) {
+	s := &Store{dir: dir}
+	b, err := readFile(s.logPath(0), proto.MaxFrame)
+	if err != nil {
+		return teamlog.Entry{}, err
+	}
+	e, err := teamlog.UnmarshalEntry(b)
+	if err != nil {
+		return teamlog.Entry{}, fmt.Errorf("%w: genesis: %v", ErrCorrupt, err)
+	}
+	return e, nil
+}
+
+// SetRotateDue records that the knock key must rotate at t, keeping an
+// earlier recorded time. It survives a restart until ClearRotateDue.
+func (s *Store) SetRotateDue(t time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cur, ok := s.rotateDue(); ok && !t.Before(cur) {
+		return nil
+	}
+	var e wire.Enc
+	e.U64(uint64(t.Unix()))
+	return writeAtomic(filepath.Join(s.dir, "rotate-due"), e.Out())
+}
+
+// RotateDue is the recorded rotation time, if any.
+func (s *Store) RotateDue() (time.Time, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rotateDue()
+}
+
+func (s *Store) rotateDue() (time.Time, bool) {
+	b, err := readFile(filepath.Join(s.dir, "rotate-due"), 8)
+	if err != nil || len(b) != 8 {
+		// Unreadable counts as due now: an extra rotation is harmless.
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrNotFound) {
+			return time.Time{}, false
+		}
+		return time.Unix(0, 0), true
+	}
+	return time.Unix(int64(wire.NewDec(b, 8).U64()), 0), true
+}
+
+// ClearRotateDue removes the recorded rotation time (after a rotation).
+func (s *Store) ClearRotateDue() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err := os.Remove(filepath.Join(s.dir, "rotate-due"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return fsx.SyncDir(s.dir)
+}
+
+// ---- outbox ----
+//
+// The outbox holds notices the server owes members (knock keys, revoked
+// and approval notices) whose delivery failed, so a restart does not lose
+// them. One file per (member, kind, tag): queueing the same triple again
+// replaces the body. A member holds at most MaxOutbox.
+
+func (s *Store) outPath(k outKey) string {
+	return filepath.Join(s.dir, "outbox", hex.EncodeToString(k.member[:]),
+		fmt.Sprintf("%02x-%s", k.kind, hex.EncodeToString(k.tag[:])))
+}
+
+func parseOutName(n string) (outKey, bool) {
+	var k outKey
+	if len(n) != 2+1+32 || n[2] != '-' {
+		return k, false
+	}
+	kb, err1 := hex.DecodeString(n[:2])
+	tb, err2 := hex.DecodeString(n[3:])
+	if err1 != nil || err2 != nil {
+		return k, false
+	}
+	k.kind, k.tag = kb[0], [16]byte(tb)
+	return k, true
+}
+
+// QueueOut queues a notice (ErrFull past MaxOutbox for a new one).
+func (s *Store) QueueOut(member [32]byte, kind uint8, tag [16]byte, body []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := outKey{member, kind, tag}
+	if !s.out[k] && s.outN[member] >= MaxOutbox {
+		return ErrFull
+	}
+	if err := writeAtomic(s.outPath(k), body); err != nil {
+		return err
+	}
+	if !s.out[k] {
+		s.out[k] = true
+		s.outN[member]++
+	}
+	return nil
+}
+
+// Outbox returns the queued notices it can read. An entry whose file
+// cannot be read (deleted from outside, a permissions problem, a disk
+// error) is skipped, not fatal: the others are still returned, and err
+// (ErrCorrupt) names the skipped ones, so one bad file never holds back
+// the rest (final review I-3). A skipped entry stays queued: it is read
+// again next time.
+func (s *Store) Outbox() ([]Out, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Out, 0, len(s.out))
+	var bad []error
+	for k := range s.out {
+		b, err := readFile(s.outPath(k), maxSmallFile)
+		if err != nil {
+			bad = append(bad, fmt.Errorf("%x kind %d tag %x: %v", k.member[:8], k.kind, k.tag[:], err))
+			continue
+		}
+		out = append(out, Out{Member: k.member, Kind: k.kind, Tag: k.tag, Body: b})
+	}
+	if len(bad) > 0 {
+		return out, fmt.Errorf("%w: outbox: %d unreadable: %w", ErrCorrupt, len(bad), errors.Join(bad...))
+	}
+	return out, nil
+}
+
+// DropOut removes a queued notice (none: no error).
+func (s *Store) DropOut(member [32]byte, kind uint8, tag [16]byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := outKey{member, kind, tag}
+	if !s.out[k] {
+		return nil
+	}
+	if err := os.Remove(s.outPath(k)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	delete(s.out, k)
+	if s.outN[member]--; s.outN[member] <= 0 {
+		delete(s.outN, member)
+	}
+	return nil
+}
+
+// PutBootstrap stores the SHA-256 of the bootstrap token.
+func (s *Store) PutBootstrap(h [32]byte) error {
+	return writeAtomic(filepath.Join(s.dir, "bootstrap"), h[:])
+}
+
+// Bootstrap returns the bootstrap token hash (ErrNotFound once cleared).
+func (s *Store) Bootstrap() ([32]byte, error) {
+	b, err := readFile(filepath.Join(s.dir, "bootstrap"), 32)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	if len(b) != 32 {
+		return [32]byte{}, ErrCorrupt
+	}
+	return [32]byte(b), nil
+}
+
+// ClearBootstrap removes the bootstrap token hash (after genesis).
+func (s *Store) ClearBootstrap() error {
+	err := os.Remove(filepath.Join(s.dir, "bootstrap"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return fsx.SyncDir(s.dir)
+}

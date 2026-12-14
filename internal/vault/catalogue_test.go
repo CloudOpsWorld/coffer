@@ -112,3 +112,51 @@ func TestLevelAndKindValid(t *testing.T) {
 		t.Error("FieldKind.Valid wrong")
 	}
 }
+
+func TestTeamIdentityHidden(t *testing.T) {
+	for _, ti := range Catalogue() {
+		if ti.Type == TypeTeamIdentity {
+			t.Fatal("Catalogue lists the internal team-identity type")
+		}
+	}
+	if !IsInternalType(TypeTeamIdentity) || IsInternalType(TypeLogin) {
+		t.Fatal("IsInternalType wrong")
+	}
+	// The vault itself must still accept items of the type.
+	ti, ok := TypeOf(TypeTeamIdentity)
+	if !ok {
+		t.Fatal("TypeOf must know the internal type so stored items validate")
+	}
+	want := map[string]Level{"team-id": LevelSecret, "sign-key": LevelSecret, "enc-seed": LevelSecret, "server": LevelPlain, "team-name": LevelPlain,
+		"node-key": LevelPlain, "genesis": LevelPlain, "knock-key": LevelSecret, "knock-created": LevelPlain, "anchor": LevelPlain,
+		"inbox": LevelSecret, "names": LevelSecret, "founding": LevelSecret, "joining": LevelPlain, "joined-at": LevelPlain}
+	if len(ti.Fields) != len(want) {
+		t.Fatalf("fields: %+v", ti.Fields)
+	}
+	for _, f := range ti.Fields {
+		if l, ok := want[f.Name]; !ok || l != f.Level {
+			t.Errorf("field %+v unexpected", f)
+		}
+	}
+	// SSH refuses it, and the CLI type list (LegacyType) does not resolve it.
+	if ok, _ := SSHUsable(Item{Type: TypeTeamIdentity}); ok {
+		t.Fatal("SSHUsable accepted a team-identity item")
+	}
+	if _, ok := LegacyType(string(TypeTeamIdentity)); ok {
+		t.Fatal("LegacyType resolves the internal type, so put/add would accept it")
+	}
+	// The grant type is internal too, with its secrets secret.
+	g, ok := TypeOf(TypeTeamGrant)
+	if !ok || !IsInternalType(TypeTeamGrant) {
+		t.Fatal("team-grant not an internal type")
+	}
+	for _, f := range g.Fields {
+		secret := f.Name == "approval" || f.Name == "a" || f.Name == "sealed-w" || f.Name == "version" || f.Name == "envelopes"
+		if secret != (f.Level == LevelSecret) {
+			t.Errorf("grant field %+v level", f)
+		}
+	}
+	if _, ok := LegacyType(string(TypeTeamGrant)); ok {
+		t.Fatal("LegacyType resolves team-grant")
+	}
+}

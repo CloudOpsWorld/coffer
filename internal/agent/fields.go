@@ -152,7 +152,7 @@ func (s *Server) useField(ctx context.Context, r policy.Requester, q fieldReq, c
 	}
 	v, epoch := s.v, s.epoch
 	s.touchLocked()
-	it, err := v.Get(q.nameOrID)
+	it, err := getUser(v, q.nameOrID)
 	if err == nil && q.kind == audit.KindSSHSign && it.Type != vault.TypeSSHKey {
 		err = vault.ErrNotFound
 	}
@@ -444,7 +444,7 @@ func (s *Server) opList(v *vault.Vault, _ *policy.Requester, q *Request) Respons
 	items := v.Items()
 	out := make([]ItemMeta, 0, len(items))
 	for _, it := range items {
-		if typ != "" && string(it.Type) != typ || tag != "" && !slices.Contains(it.Tags, tag) ||
+		if vault.IsInternalType(it.Type) || typ != "" && string(it.Type) != typ || tag != "" && !slices.Contains(it.Tags, tag) ||
 			text != "" && !matchesText(it, text) {
 			continue
 		}
@@ -479,4 +479,16 @@ func opTypes() Response {
 		out = append(out, tm)
 	}
 	return okData(out)
+}
+
+// getUser looks an item up for a public op (get, show, put by id, delete,
+// lock, history): internal items (the team identity, team grants) are not
+// found by name or id (carry-forward N3); only the team module reads and
+// writes them.
+func getUser(v *vault.Vault, nameOrID string) (vault.Item, error) {
+	it, err := v.Get(nameOrID)
+	if err == nil && vault.IsInternalType(it.Type) {
+		return vault.Item{}, vault.ErrNotFound
+	}
+	return it, err
 }

@@ -119,6 +119,23 @@ type header struct {
 // migrated in memory on open.
 const BodyVersion = 2
 
+// BodyVersionInternal is written instead of BodyVersion while the vault
+// holds an internal item (team identity, team grants: carry-forward N6),
+// so a coffer that predates them refuses the vault as a newer format
+// ("unsupported body version") instead of as a corrupt one. The format is
+// otherwise the same; both are read.
+const BodyVersionInternal = 3
+
+// bodyVersionFor is the body_version to write for items.
+func bodyVersionFor(items []itemJSON) int {
+	for _, it := range items {
+		if IsInternalType(it.Type) {
+			return BodyVersionInternal
+		}
+	}
+	return BodyVersion
+}
+
 // body is the plaintext of sealedBody. Secret fields inside it are sealed a
 // second time under per-item keys (fields.go); the log key and
 // backup-signing key are sealed under their own VDK-derived keys.
@@ -363,7 +380,7 @@ func validDecimal(s string) bool {
 
 // validate checks the structure of a v2 body after decryption.
 func (b *body) validate() error {
-	if b.Version != BodyVersion {
+	if b.Version != BodyVersion && b.Version != BodyVersionInternal {
 		return formatErr("body version")
 	}
 	ids := make(map[string]bool, len(b.Items))

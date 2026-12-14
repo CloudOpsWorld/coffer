@@ -105,6 +105,12 @@ var (
 	ErrNotImplemented  = errors.New("not implemented")
 	ErrBadRequest      = errors.New("bad request")
 	ErrConflict        = errors.New("item changed during confirmation; retry")
+	// Team sharing.
+	ErrSelfApproval = errors.New("an admin may not approve their own access")
+	ErrSameAdmin    = errors.New("the proposer cannot co-sign; a second admin must")
+	ErrExpired      = errors.New("expired")  // with a detail
+	ErrNoGrant      = errors.New("no grant") // with a detail: none, revoked, used up
+	ErrTeam         = errors.New("team")     // with a detail: a refusal by or about the team server
 	// ErrPresenceUnavailable: the agent has no way to ask for confirmation
 	// (the soft presence prompt needs the agent's own terminal). Distinct
 	// from ErrDenied: nobody refused anything.
@@ -149,10 +155,12 @@ var ErrSSHEndpointInUse = errors.New("agent: SSH agent endpoint in use")
 // mistaken for it.
 var codes = []error{ErrLocked, ErrDenied, ErrNotFound, ErrExists, ErrWrongPassphrase, ErrNotImplemented, ErrBadRequest,
 	ErrConflict, ErrPresenceUnavailable, ErrAuditTampered, ErrLockedOut, ErrDeviceUnavailable,
-	ErrLockPasswordRequired, ErrWrongLockPassword, ErrItemLocked, ErrBusy, ErrLogStalled}
+	ErrLockPasswordRequired, ErrWrongLockPassword, ErrItemLocked, ErrBusy, ErrLogStalled,
+	ErrSelfApproval, ErrSameAdmin}
 
 // detailCodes are the codes that carry ": <detail>" on the wire.
-var detailCodes = []error{ErrAuditTampered, ErrLockedOut, ErrDeviceUnavailable, ErrNotFound, ErrBadRequest, ErrItemLocked}
+var detailCodes = []error{ErrAuditTampered, ErrLockedOut, ErrDeviceUnavailable, ErrNotFound, ErrBadRequest, ErrItemLocked,
+	ErrExpired, ErrNoGrant, ErrTeam}
 
 // Status describes the agent.
 type Status struct {

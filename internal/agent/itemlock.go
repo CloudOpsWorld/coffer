@@ -391,7 +391,7 @@ func validLockArgs(q *Request) error {
 func (s *Server) planLockOp(v *vault.Vault, q *Request) (change, error) {
 	lock, newLock, _ := lockParts(q) // validated by validArgs
 	ch := change{action: opAction(q.Op), lockPass: lock, newLockPass: newLock}
-	cur, err := v.Get(q.Args["name"])
+	cur, err := getUser(v, q.Args["name"])
 	if err != nil {
 		return ch, err
 	}

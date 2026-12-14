@@ -477,3 +477,14 @@ func ensureRunning(n string, spawn func() error, allowSpawn bool, wait time.Dura
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// Team runs a team op (op is its full name, "team-status" etc.; see
+// team.go for the args of each); out (if non-nil) receives Data. The
+// returned secret (a founding or invite code, team-get content) is the
+// caller's to wipe.
+func (c *Client) Team(op string, args map[string]string, secret []byte, out any) ([]byte, error) {
+	if !strings.HasPrefix(op, "team-") {
+		return nil, ErrBadRequest
+	}
+	return c.do(op, args, secret, out)
+}

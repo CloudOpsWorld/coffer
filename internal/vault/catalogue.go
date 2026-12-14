@@ -3,6 +3,7 @@ package vault
 import (
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // Limits (spec §4, §10).
@@ -71,6 +72,34 @@ var catalogue = []TypeInfo{
 	{TypeCustom, "", nil},
 }
 
+// internalCatalogue holds types that exist only for coffer's own use. They
+// are valid in a vault (TypeOf knows them, so stored items load and
+// validate) but are not in Catalogue, are not resolved by LegacyType, and
+// are never SSH-usable.
+var internalCatalogue = []TypeInfo{
+	// Binary values are standard padded base64 in KindText fields (N4);
+	// the larger blobs are KindFile fields.
+	{TypeTeamIdentity, "", []FieldTemplate{ft("team-id", KindText, ls), ft("sign-key", KindText, ls), ft("enc-seed", KindText, ls), ft("server", KindText, lp), ft("team-name", KindText, lp),
+		ft("node-key", KindText, lp), ft("genesis", KindText, lp), ft("knock-key", KindText, ls), ft("knock-created", KindText, lp),
+		ft("anchor", KindText, lp), ft("inbox", KindFile, ls), ft("names", KindFile, ls), ft("founding", KindText, ls), ft("joining", KindText, lp), ft("joined-at", KindText, lp)}},
+	{TypeTeamGrant, "", []FieldTemplate{ft("grant-id", KindText, lp), ft("item-id", KindText, lp), ft("not-after", KindText, lp),
+		ft("approval", KindText, ls), ft("a", KindText, ls), ft("sealed-w", KindText, ls), ft("version", KindFile, ls),
+		ft("envelopes", KindText, ls)}},
+}
+
+// IsInternalType reports whether t is an internal type: hidden from
+// `types` and `list` and not creatable by name through the CLI.
+func IsInternalType(t ItemType) bool { _, ok := find(internalCatalogue, t); return ok }
+
+// find returns the entry for t in list.
+func find(list []TypeInfo, t ItemType) (TypeInfo, bool) {
+	i := slices.IndexFunc(list, func(ti TypeInfo) bool { return ti.Type == t })
+	if i < 0 {
+		return TypeInfo{}, false
+	}
+	return list[i], true
+}
+
 func (ti TypeInfo) clone() TypeInfo {
 	if ti.Fields != nil {
 		ti.Fields = append([]FieldTemplate(nil), ti.Fields...)
@@ -89,10 +118,11 @@ func Catalogue() []TypeInfo {
 
 // TypeOf returns a copy of the catalogue entry for t.
 func TypeOf(t ItemType) (TypeInfo, bool) {
-	for _, ti := range catalogue {
-		if ti.Type == t {
-			return ti.clone(), true
-		}
+	if ti, ok := find(catalogue, t); ok {
+		return ti.clone(), true
+	}
+	if ti, ok := find(internalCatalogue, t); ok {
+		return ti.clone(), true
 	}
 	return TypeInfo{}, false
 }
@@ -108,7 +138,7 @@ func LegacyType(s string) (ItemType, bool) {
 	case "token":
 		return TypeAPIToken, true
 	}
-	if ti, ok := TypeOf(ItemType(s)); ok {
+	if ti, ok := find(catalogue, ItemType(s)); ok { // public types only: never the internal ones
 		return ti.Type, true
 	}
 	return "", false

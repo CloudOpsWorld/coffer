@@ -891,7 +891,7 @@ func decodeBody(vdk, vaultID, pt []byte) (b *body, migrated bool, err error) {
 			return nil, false, err
 		}
 		migrated = true
-	case BodyVersion:
+	case BodyVersion, BodyVersionInternal:
 		b = &body{}
 		if err := decodeStrict(pt, b); err != nil {
 			return nil, false, formatErr("body: " + err.Error())
@@ -973,7 +973,7 @@ func (v *Vault) encodeBody(hb, vaultID []byte, bodyGen uint64, logKey, oldLogKey
 		items = []itemJSON{}
 	}
 	bb, err := json.Marshal(&body{
-		Version:              BodyVersion,
+		Version:              bodyVersionFor(items),
 		PrevLogKeysSealed:    pks,
 		Generation:           bodyGen,
 		Items:                items,

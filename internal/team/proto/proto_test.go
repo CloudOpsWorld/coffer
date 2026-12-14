@@ -1,0 +1,235 @@
+package proto
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+
+	"coffer/internal/team/items"
+	"coffer/internal/team/teamlog"
+	"coffer/internal/team/wire"
+)
+
+func head(t *testing.T, nWit int) teamlog.CoSigned {
+	t.Helper()
+	h := teamlog.TreeHead{TeamID: [16]byte{1}, Size: 7, Root: [32]byte{2}, Time: 99}
+	_, sk, _ := ed25519.GenerateKey(rand.Reader)
+	ch := teamlog.CoSigned{Head: h, Server: wire.Sign(sk, teamlog.HeadDomain, h.Marshal())}
+	for i := 0; i < nWit; i++ {
+		ch.Witnesses = append(ch.Witnesses, wire.Sign(sk, teamlog.HeadDomain, h.Marshal()))
+	}
+	return ch
+}
+
+func TestRoundTrips(t *testing.T) {
+	ch := head(t, 2)
+	cases := []struct {
+		in  interface{ Marshal() []byte }
+		dec func([]byte) (any, error)
+	}{
+		{GetLog{From: 3, To: 9}, func(b []byte) (any, error) { return UnmarshalGetLog(b) }},
+		{Sync{SinceSize: 4, Cursor: 5}, func(b []byte) (any, error) { return UnmarshalSync(b) }},
+		{GetProofs{Size: 9, OldSize: 3, Indices: []uint64{1, 2}}, func(b []byte) (any, error) { return UnmarshalGetProofs(b) }},
+		{Proofs{Inclusion: [][][32]byte{{{1}}, {}}, Consistency: [][32]byte{{3}}}, func(b []byte) (any, error) { return UnmarshalProofs(b) }},
+		{Heads{Published: &ch}, func(b []byte) (any, error) { return UnmarshalHeads(b) }},
+		{SyncResp{LogSize: 3, Head: &ch, Handovers: []teamlog.CoSigned{ch}, Mail: []Mail{{Seq: 1, Kind: MailRequest, Body: []byte("x")}}, Next: 2, More: true},
+			func(b []byte) (any, error) { return UnmarshalSyncResp(b) }},
+		{PutVersion{Version: []byte("v"), W: []byte("w"), EditApproval: []byte("a")}, func(b []byte) (any, error) { return UnmarshalPutVersion(b) }},
+		{JoinRequest{Token: [32]byte{1}, Public: []byte("p"), Name: "Dana", Sig: make([]byte, 64)}, func(b []byte) (any, error) { return UnmarshalJoinRequest(b) }},
+		{Invite{Approval: []byte("a"), Knock: make([]byte, InviteKnockSize)}, func(b []byte) (any, error) { return UnmarshalInvite(b) }},
+		{InviteApproval{TeamID: [16]byte{1}, TokenHash: [32]byte{2}, NotAfter: 5, Scope: "ops"}, func(b []byte) (any, error) { return UnmarshalInviteApproval(b) }},
+		{InviteCancel{TeamID: [16]byte{1}, TokenHash: [32]byte{2}}, func(b []byte) (any, error) { return UnmarshalInviteCancel(b) }},
+		{Join{Public: []byte("p"), Name: "Dana", Time: 3, Invite: []byte("i"), Sig: []byte("s")}, func(b []byte) (any, error) { return UnmarshalJoin(b) }},
+		{Sealed{N: 3, Sealed: []byte("s")}, func(b []byte) (any, error) { return UnmarshalSealed(b) }},
+		{LogEntries{Entries: [][]byte{[]byte("a"), []byte("bc")}}, func(b []byte) (any, error) { return UnmarshalLogEntries(b) }},
+		{WitnessKnock{Created: 5, Key: make([]byte, 32)}, func(b []byte) (any, error) { return UnmarshalWitnessKnock(b) }},
+		{Alarm{TeamID: [16]byte{1}, Size: 3, Time: 4, Reason: "fork", Signed: MarshalCoSigned(ch), Seen: []byte("s"),
+			HasEntry: true, EntryIndex: 7, EntryHash: [32]byte{5}},
+			func(b []byte) (any, error) { return UnmarshalAlarm(b) }},
+		{Hash{H: [32]byte{9}}, func(b []byte) (any, error) { return UnmarshalHash(b) }},
+		{PendingList{Entries: []Pending{{Entry: []byte("e"), Created: 1, Expires: 2}}}, func(b []byte) (any, error) { return UnmarshalPendingList(b) }},
+		{CoSignEntry{ID: [32]byte{3}, Sig: []byte("sig")}, func(b []byte) (any, error) { return UnmarshalCoSignEntry(b) }},
+		{ListItems{After: [16]byte{4}}, func(b []byte) (any, error) { return UnmarshalListItems(b) }},
+		{ItemList{Items: []ItemInfo{{ItemID: [16]byte{1}, Scope: "ops", V: 2, Tier: 1, Author: [32]byte{7}}}, More: true},
+			func(b []byte) (any, error) { return UnmarshalItemList(b) }},
+	}
+	for _, c := range cases {
+		b := c.in.Marshal()
+		got, err := c.dec(b)
+		if err != nil {
+			t.Fatalf("%T: %v", c.in, err)
+		}
+		if !reflect.DeepEqual(got, c.in) {
+			t.Fatalf("%T: round trip\n got %+v\nwant %+v", c.in, got, c.in)
+		}
+		// Strict: a trailing byte and every truncation are refused.
+		if _, err := c.dec(append(b, 0)); err == nil {
+			t.Fatalf("%T: trailing byte accepted", c.in)
+		}
+		for i := 0; i < len(b); i++ {
+			if _, err := c.dec(b[:i]); err == nil {
+				t.Fatalf("%T: truncation to %d accepted", c.in, i)
+			}
+		}
+	}
+}
+
+func TestCaps(t *testing.T) {
+	if _, ok := MaxBody(0); ok {
+		t.Fatal("frame type 0 (the bind) is a request")
+	}
+	if _, ok := MaxBody(TypeError); ok {
+		t.Fatal("TypeError is a request")
+	}
+	for typ := TypeBootstrap; typ <= TypeAlarm; typ++ {
+		if n, ok := MaxBody(typ); !ok || n > MaxFrame {
+			t.Fatalf("type %d: cap %d %v", typ, n, ok)
+		}
+	}
+	// Counts over their caps are refused before allocation.
+	var e wire.Enc
+	e.U64(1)
+	e.U64(0)
+	e.U32(MaxProofIndices + 1)
+	if _, err := UnmarshalGetProofs(e.Out()); err == nil {
+		t.Fatal("too many indices accepted")
+	}
+	ch := head(t, MaxWitnessSigs+1)
+	if _, err := UnmarshalCoSigned(MarshalCoSigned(ch)); err == nil {
+		t.Fatal("too many witness signatures accepted")
+	}
+	if _, err := UnmarshalJoinRequest(JoinRequest{Name: "a\x00b"}.Marshal()); err == nil {
+		t.Fatal("control character in a name accepted")
+	}
+	if e := (&Error{Code: CodeConflict}); !e.Retryable() {
+		t.Fatal("conflict not retryable")
+	}
+}
+
+// TestHostileCounts: a body claiming a huge count is refused with
+// ErrTooLong before any loop runs, in bounded time and allocation (a
+// count over its cap used to fail the decoder but still run the loop up
+// to 2^32 times).
+func TestHostileCounts(t *testing.T) {
+	u32 := func(prefix []byte, n uint32) []byte {
+		var e wire.Enc
+		e.Fixed(prefix)
+		e.U32(n)
+		return e.Out()
+	}
+	u16 := func(prefix []byte, n uint16) []byte {
+		var e wire.Enc
+		e.Fixed(prefix)
+		e.U16(n)
+		return e.Out()
+	}
+	var z16 [16]byte
+	ch := head(t, 0)
+	cs := MarshalCoSigned(ch)
+	csPrefix := cs[:len(cs)-2]                                    // up to the witness count
+	syncPrefix := append(append([]byte{}, make([]byte, 8)...), 0) // LogSize, no head
+	var mailPrefix wire.Enc
+	mailPrefix.Fixed(syncPrefix)
+	mailPrefix.U16(0) // no handovers
+	cases := map[string]func() error{
+		"LogEntries": func() error { _, err := UnmarshalLogEntries(u32(nil, ^uint32(0))); return err },
+		"GetProofs":  func() error { _, err := UnmarshalGetProofs(u32(z16[:], ^uint32(0))); return err },
+		"Proofs":     func() error { _, err := UnmarshalProofs(u32(nil, ^uint32(0))); return err },
+		"Proofs path": func() error {
+			_, err := UnmarshalProofs(u16(u32(nil, 1), 0xffff)) // one path claiming 65535 hashes
+			return err
+		},
+		"SyncResp handovers": func() error { _, err := UnmarshalSyncResp(u16(syncPrefix, 0xffff)); return err },
+		"SyncResp mail":      func() error { _, err := UnmarshalSyncResp(u16(mailPrefix.Out(), 0xffff)); return err },
+		"CoSigned":           func() error { _, err := UnmarshalCoSigned(u16(csPrefix, 0xffff)); return err },
+		"PendingList":        func() error { _, err := UnmarshalPendingList(u32(nil, ^uint32(0))); return err },
+		"ItemList":           func() error { _, err := UnmarshalItemList(u32(nil, ^uint32(0))); return err },
+	}
+	for name, dec := range cases {
+		if err := dec(); !errors.Is(err, wire.ErrTooLong) {
+			t.Errorf("%s: %v, want ErrTooLong", name, err)
+		}
+		if a := testing.AllocsPerRun(5, func() { dec() }); a > 64 {
+			t.Errorf("%s: %.0f allocations for a refused count", name, a)
+		}
+	}
+}
+
+// TestPutVersionTooLarge (R26): a version over items.MaxSignedVersion is
+// refused by the decoder with ErrItemTooLarge; one at the limit decodes.
+func TestPutVersionTooLarge(t *testing.T) {
+	ok := PutVersion{Version: make([]byte, items.MaxSignedVersion), W: []byte("w")}.Marshal()
+	if len(ok) > MaxFrame {
+		t.Fatalf("a maximal PutVersion is %d bytes", len(ok))
+	}
+	if _, err := UnmarshalPutVersion(ok); err != nil {
+		t.Fatal(err)
+	}
+	big := PutVersion{Version: make([]byte, items.MaxSignedVersion+1), W: []byte("w")}.Marshal()
+	if _, err := UnmarshalPutVersion(big); !errors.Is(err, ErrItemTooLarge) {
+		t.Fatalf("over the limit: %v", err)
+	}
+}
+
+func TestMailAck(t *testing.T) {
+	b := MailAck{UpTo: 7}.Marshal()
+	r, err := UnmarshalMailAck(b)
+	if err != nil || r.UpTo != 7 {
+		t.Fatal(err)
+	}
+	if n, ok := MaxBody(TypeMailAck); !ok || n != 8 {
+		t.Fatal("MailAck cap")
+	}
+	if !(&Error{Code: CodeUnavailable}).Retryable() {
+		t.Fatal("unavailable not retryable")
+	}
+}
+
+// TestAlarmCaps: the largest alarm a witness builds (reason and both heads
+// at their caps, signed) fits the Alarm request and a mailbox item; a
+// longer reason is refused; only 32-byte witness knock keys decode.
+func TestAlarmCaps(t *testing.T) {
+	big := make([]byte, MaxAlarmHead)
+	a := Alarm{Reason: string(make([]byte, MaxAlarmReason)), Signed: big, Seen: big}
+	_, sk, _ := ed25519.GenerateKey(rand.Reader)
+	s := wire.Sign(sk, DomainAlarm, a.Marshal()).Marshal()
+	if len(s) > MaxBodyAlarm || len(s) > MaxMailBody {
+		t.Fatalf("largest signed alarm is %d bytes", len(s))
+	}
+	if _, err := UnmarshalBlob(Blob{Data: s}.Marshal(), MaxBodyAlarm); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := MaxBody(TypeAlarm); n < len(Blob{Data: s}.Marshal()) {
+		t.Fatal("alarm request cap too small")
+	}
+	a.Reason += "x"
+	if _, err := UnmarshalAlarm(a.Marshal()); err == nil {
+		t.Fatal("over-long reason accepted")
+	}
+	if _, err := UnmarshalWitnessKnock(WitnessKnock{Key: make([]byte, 31)}.Marshal()); err == nil {
+		t.Fatal("31-byte knock key accepted")
+	}
+	if !CriticalMail(MailAlarm) {
+		t.Fatal("alarms are not critical mail")
+	}
+}
+
+// TestValidNameMatchesLog (final review m-4): a join name is held to the
+// team log's name rules (teamlog.ValidText: no Cc, Cf, Zl or Zp, no
+// leading or trailing space), plus MaxName, so a name an admission would
+// refuse never reaches an admin's inbox.
+func TestValidNameMatchesLog(t *testing.T) {
+	for _, n := range []string{"dana", "Ana María", "李雷", strings.Repeat("a", MaxName)} {
+		if !ValidName(n) {
+			t.Fatalf("%q refused", n)
+		}
+	}
+	for _, n := range []string{"", "a\x00b", "a\x7fb", "a\u0085b", "da\u200bna", "\u202eanad", "a\u2028b", "a\u2029b", "\ufeffdana", " dana", "dana ", "\xff", strings.Repeat("a", MaxName+1)} {
+		if ValidName(n) {
+			t.Fatalf("%q accepted", n)
+		}
+	}
+}

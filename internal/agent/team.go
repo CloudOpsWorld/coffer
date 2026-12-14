@@ -1,0 +1,2947 @@
+package agent
+
+// The team module (spec §6.4, §9, §10.7-§18): the agent side of team
+// sharing, over package internal/team/client.
+//
+// Lock safety. No network I/O ever runs under s.mu. An operation takes a
+// snapshot under s.mu (the session, the vault, closes), releases it, asks
+// for presence, does its network calls, then re-takes s.mu and commits
+// only if no lock happened since (closes unchanged and the same session):
+// otherwise ErrLocked. The member's team secrets (identity keys, knock
+// key, cached a and sealed W) live in the client's Keys and Cache, whose
+// Wipe is registered in the wipe set (parkFuncs) for the whole session:
+// every lock, with or without s.mu, zeroes them at once, CPU only, and
+// cancels the client's calls in flight (their connections are closed), so
+// an interrupted operation returns ErrLocked. Decrypted team content is
+// parked while the operation audits it, and returned only through
+// Response.Secret. Grant expiry is by the wall clock (Round(0)).
+//
+// Internal vault items (R5): the identity item and one item per held
+// grant are written by the operations that passed their own prompt (or by
+// a sync, which changes no user item), audited by that operation's event;
+// public item ops never reach them (N3, getUser).
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base32"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/netip"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"coffer/internal/audit"
+	"coffer/internal/hw"
+	"coffer/internal/policy"
+	"coffer/internal/secmem"
+	"coffer/internal/team/client"
+	"coffer/internal/team/identity"
+	"coffer/internal/team/items"
+	"coffer/internal/team/proto"
+	"coffer/internal/team/teamlog"
+	"coffer/internal/team/wire"
+	"coffer/internal/vault"
+)
+
+// DefaultTeamSyncInterval is how often an unlocked agent syncs its team.
+const DefaultTeamSyncInterval = 15 * time.Minute
+
+// Internal item names.
+const (
+	teamIdentityName = "coffer.team-identity"
+	teamGrantPrefix  = "coffer.team-grant."
+)
+
+// Errors of the team ops (wire codes, see codes).
+var (
+	errNoTeam      = fmt.Errorf("%w: no team in this vault (team-found-start or team-join first)", ErrNotFound)
+	errFoundingDue = errors.New("team founding not finished (team-found-finish)")
+)
+
+// teamSession is the team state of the unlocked vault.
+type teamSession struct {
+	c      *client.Client
+	itemID string        // the identity item it was loaded from
+	parked *parked       // c.Wipe, registered for the session
+	stop   chan struct{} // ends the background sync
+	// s.mu: the vault ids of the grant items and whether each holds the
+	// cached parts.
+	grantItems map[[16]byte]string
+	grantParts map[[16]byte]bool
+	lastErr    string // last sync failure (status)
+	lastSync   time.Time
+	alarms     []client.Alarm
+	// persisted is a digest of the identity item's mutable fields as last
+	// written, and changed whether the vault needs saving after the last
+	// persist (B10): it wrote something, or an earlier write is not saved
+	// yet (unsaved, cleared only by a successful teamSaveLocked), so a
+	// failed save is retried and never followed by an Ack (R27).
+	persisted [32]byte
+	changed   bool
+	unsaved   bool
+}
+
+// teamSaveLocked saves the vault if the session's writes need it. s.mu
+// held.
+func teamSaveLocked(v *vault.Vault, ts *teamSession) error {
+	if !ts.changed && !ts.unsaved {
+		return nil
+	}
+	if err := saveVault(v); err != nil {
+		return err
+	}
+	ts.changed, ts.unsaved = false, false
+	return nil
+}
+
+func (s *Server) teamInterval() time.Duration {
+	if s.TeamSyncInterval == 0 {
+		return DefaultTeamSyncInterval
+	}
+	return s.TeamSyncInterval
+}
+
+func (s *Server) teamClock() func() time.Time {
+	if s.teamNow != nil {
+		return s.teamNow
+	}
+	return wallNow
+}
+
+// ---- session ----
+
+// teamItem returns the identity item, if any. s.mu held.
+func teamItem(v *vault.Vault) (vault.Item, bool) {
+	it, err := v.Get(teamIdentityName)
+	return it, err == nil && it.Type == vault.TypeTeamIdentity
+}
+
+// errIdentityChanged: a commit found another team identity than the one
+// its op began with (a team-reset, then a new identity); it writes nothing.
+var errIdentityChanged = fmt.Errorf("%w: the team identity changed during the operation", ErrConflict)
+
+// sameIdentity reports whether it is the identity item itemID and holds
+// the signing key of pub. s.mu held.
+func sameIdentity(v *vault.Vault, it vault.Item, itemID string, pub ed25519.PublicKey) bool {
+	if it.ID != itemID {
+		return false
+	}
+	sign := unb64(reveal(v, it, "sign-key"))
+	defer secmem.Wipe(sign)
+	return len(sign) == ed25519.PrivateKeySize && bytes.Equal(ed25519.PrivateKey(sign).Public().(ed25519.PublicKey), pub)
+}
+
+// reveal returns an internal item's field (nil if absent). The caller
+// wipes it.
+func reveal(v *vault.Vault, it vault.Item, field string) []byte {
+	f, ok := it.Field(field)
+	if !ok {
+		return nil
+	}
+	if f.Level == vault.LevelPlain {
+		return bytes.Clone(f.Value)
+	}
+	b, err := v.RevealField(it.ID, field)
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+func b64(b []byte) []byte { return []byte(client.B64.EncodeToString(b)) }
+
+// unb64 decodes a base64 field value and wipes the text.
+func unb64(t []byte) []byte {
+	defer secmem.Wipe(t)
+	out := make([]byte, client.B64.DecodedLen(len(t)))
+	n, err := client.B64.Decode(out, t)
+	if err != nil {
+		secmem.Wipe(out)
+		return nil
+	}
+	return out[:n]
+}
+
+// loadTeamLocked builds the session from the vault's items (CPU only: the
+// vault is in memory). s.mu held.
+func (s *Server) loadTeamLocked() (*teamSession, error) {
+	if s.team != nil {
+		return s.team, nil
+	}
+	v := s.v
+	it, ok := teamItem(v)
+	if !ok {
+		return nil, errNoTeam
+	}
+	if _, ok := it.Field("founding"); ok {
+		return nil, errFoundingDue // until team-found-finish clears it
+	}
+	var teamID [16]byte
+	tid, err := hex.DecodeString(string(reveal(v, it, "team-id")))
+	if err != nil || len(tid) != 16 {
+		return nil, errors.New("team: identity item damaged (team-id)")
+	}
+	copy(teamID[:], tid)
+	sign := unb64(reveal(v, it, "sign-key"))
+	seed := unb64(reveal(v, it, "enc-seed"))
+	if len(sign) != ed25519.PrivateKeySize || len(seed) == 0 {
+		secmem.Wipe(sign)
+		secmem.Wipe(seed)
+		return nil, errors.New("team: identity item damaged (keys)")
+	}
+	id := &identity.Identity{TeamID: teamID, Sign: sign, EncSeed: seed}
+	knock := unb64(reveal(v, it, "knock-key"))
+	created, _ := strconv.ParseInt(string(reveal(v, it, "knock-created")), 10, 64)
+	keys := client.NewKeys(id, knock, created)
+	cache := client.NewCache()
+	ts := &teamSession{itemID: it.ID, grantItems: map[[16]byte]string{}, grantParts: map[[16]byte]bool{}, stop: make(chan struct{})}
+	// Register the wipe at once: from here every secret is reachable by a
+	// lock.
+	ts.parked = s.wipe.parkFuncs(keys.Wipe, cache.Wipe)
+	var cfg client.Config
+	cfg.TeamID, cfg.Keys, cfg.Cache = teamID, keys, cache
+	cfg.Addr = string(reveal(v, it, "server"))
+	cfg.Node = ed25519.PublicKey(unb64(reveal(v, it, "node-key")))
+	if g := unb64(reveal(v, it, "genesis")); len(g) == 32 {
+		copy(cfg.Genesis[:], g)
+	}
+	if cfg.Genesis == ([32]byte{}) || teamID == ([16]byte{}) {
+		// Never learn the team on first use: the genesis is pinned at
+		// founding or by the invite code.
+		s.wipe.unpark(ts.parked)
+		keys.Wipe()
+		cache.Wipe()
+		return nil, errors.New("team: identity item has no pinned genesis")
+	}
+	if a := unb64(reveal(v, it, "anchor")); a != nil {
+		cfg.Anchor, _ = client.UnmarshalAnchor(a)
+	}
+	if in := reveal(v, it, "inbox"); in != nil {
+		cfg.Inbox, _ = client.UnmarshalInbox(in)
+		secmem.Wipe(in)
+	}
+	if nb := reveal(v, it, "names"); nb != nil {
+		cfg.Names, _ = client.UnmarshalNames(nb)
+		secmem.Wipe(nb)
+	}
+	for _, gi := range v.Items() {
+		if gi.Type != vault.TypeTeamGrant {
+			continue
+		}
+		g, parts := loadGrant(v, gi)
+		if g == nil {
+			continue
+		}
+		ts.grantItems[g.GrantID] = gi.ID
+		ts.grantParts[g.GrantID] = parts
+		cache.Put(*g)
+	}
+	cfg.Now, cfg.Dial = s.teamClock(), s.teamDial
+	cfg.Audit = func(e client.Event) { s.teamAuditAsync(e) }
+	c, err := client.New(cfg)
+	if err != nil {
+		s.wipe.unpark(ts.parked)
+		keys.Wipe()
+		cache.Wipe()
+		return nil, err
+	}
+	// The registration now wipes through the client (which also cancels
+	// its calls in flight).
+	s.wipe.unpark(ts.parked)
+	ts.c = c
+	ts.parked = s.wipe.parkFuncs(c.Wipe)
+	s.team = ts
+	if iv := s.teamInterval(); iv > 0 {
+		go s.teamLoop(ts, iv)
+	}
+	return ts, nil
+}
+
+// loadGrant reads one grant item.
+func loadGrant(v *vault.Vault, gi vault.Item) (*client.Grant, bool) {
+	ab := unb64(reveal(v, gi, "approval"))
+	vb := reveal(v, gi, "version")
+	drop := func() (*client.Grant, bool) {
+		secmem.Wipe(ab)
+		secmem.Wipe(vb)
+		return nil, false
+	}
+	if ab == nil || vb == nil {
+		return drop()
+	}
+	sa, err := wire.UnmarshalSigned(ab)
+	if err != nil {
+		return drop()
+	}
+	app, err := items.UnmarshalApproval(sa.Body)
+	if err != nil {
+		return drop()
+	}
+	g := &client.Grant{GrantID: app.GrantID, ItemID: app.ItemID, V: app.V, Scope: app.Scope, Tier: uint8(app.Tier),
+		Rights: app.Rights, Uses: app.Uses, NotAfter: app.NotAfter, Approval: ab, Version: vb,
+		Envelopes: unb64(reveal(v, gi, "envelopes"))}
+	a := unb64(reveal(v, gi, "a"))
+	w := unb64(reveal(v, gi, "sealed-w"))
+	if a != nil && w != nil {
+		g.A, g.SealedW = a, w
+		return g, true
+	}
+	secmem.Wipe(a)
+	secmem.Wipe(w)
+	return g, false
+}
+
+// dropTeamLocked ends the session (after the wipe that zeroed it). s.mu.
+func (s *Server) dropTeamLocked() {
+	ts := s.team
+	if ts == nil {
+		return
+	}
+	s.team = nil
+	if ts.c != nil {
+		ts.c.Wipe()
+	}
+	close(ts.stop)
+	s.wipe.unpark(ts.parked)
+}
+
+// teamAtUnlockLocked loads the team (if the vault has one) and syncs it in
+// the background. s.mu held.
+func (s *Server) teamAtUnlockLocked() {
+	ts, err := s.loadTeamLocked()
+	if err != nil || s.teamInterval() < 0 {
+		return
+	}
+	go s.teamSyncNow(context.Background(), ts, nil)
+}
+
+// teamLoop syncs every iv while the session lives.
+func (s *Server) teamLoop(ts *teamSession, iv time.Duration) {
+	t := time.NewTicker(iv)
+	defer t.Stop()
+	exp := time.NewTicker(teamExpireTick)
+	defer exp.Stop()
+	for {
+		select {
+		case <-ts.stop:
+			return
+		case <-t.C:
+			s.teamSyncNow(context.Background(), ts, nil)
+		case <-exp.C:
+			s.teamExpire(ts)
+		}
+	}
+}
+
+// teamExpireTick is how often expired grant items are deleted between
+// syncs (by the wall clock; CPU and local disk only).
+const teamExpireTick = 30 * time.Second
+
+// teamExpire deletes the items of grants past NotAfter.
+func (s *Server) teamExpire(ts *teamSession) {
+	s.lockMu()
+	defer s.mu.Unlock()
+	if s.team != ts || s.v == nil {
+		return
+	}
+	if len(ts.c.ExpireGrants()) == 0 {
+		return
+	}
+	if err := s.teamPersistLocked(s.v, ts); err == nil {
+		_ = teamSaveLocked(s.v, ts)
+	}
+}
+
+// teamAuditAsync records a client-side refusal (a forged head, a bad
+// alarm). Called by the client without its locks; it waits for s.mu.
+func (s *Server) teamAuditAsync(ce client.Event) {
+	e := event(audit.KindTeamSync, nil)
+	if ce.Kind == "team-alarm" {
+		e.Kind = audit.KindTeamAlarm
+	}
+	e.Decision, e.Method = ce.Decision, hw.CleanText(ce.Detail)
+	s.lockMu()
+	defer s.mu.Unlock()
+	s.auditBestEffort(e)
+}
+
+// ---- operation frame ----
+
+// teamBegin is an op's first s.mu section: the vault unlocked and the team
+// loaded. It returns the session, the vault and closes for teamCommit.
+func (s *Server) teamBegin(r policy.Requester, q *Request) (*teamSession, *vault.Vault, uint64, error) {
+	s.lockMu()
+	defer s.mu.Unlock()
+	s.expireIdleLocked()
+	// closes is read first: a lock that wipes without s.mu (wipeOutside)
+	// between here and the commit then always shows (B4).
+	closes := s.closes.Load()
+	if s.v == nil || s.v.Wiped() {
+		s.deniedLocked(r, q)
+		return nil, nil, 0, ErrLocked
+	}
+	s.touchLocked()
+	ts, err := s.loadTeamLocked()
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	return ts, s.v, closes, nil
+}
+
+// teamCommit re-takes s.mu and runs fn if no lock happened since closes
+// and ts is still the session (else ErrLocked).
+func (s *Server) teamCommit(ts *teamSession, closes uint64, fn func(v *vault.Vault) error) error {
+	s.lockMu()
+	defer s.mu.Unlock()
+	if s.v == nil || s.closes.Load() != closes || s.team != ts {
+		return ErrLocked
+	}
+	return fn(s.v)
+}
+
+// teamConfirm asks for presence (s.mu not held).
+func (s *Server) teamConfirm(ctx context.Context, v *vault.Vault, r policy.Requester, item, reason string) error {
+	err := s.Presence.Confirm(s.presenceCtx(ctx, v), hw.SanitizePrompt(hw.Prompt{
+		Item: item, Requester: hw.RequesterText(displayExe(r), r.Chain, hw.PromptRequesterMax), Reason: reason}, policy.Clean))
+	var le *hw.LockoutError
+	switch {
+	case err == nil:
+		return nil
+	case errors.As(err, &le):
+		return err
+	case errors.Is(err, hw.ErrUnavailable):
+		if ctx.Err() == nil {
+			presenceUnavailable(err)
+		}
+		return ErrPresenceUnavailable
+	}
+	return ErrDenied
+}
+
+// teamRefuse records a refused team op (best effort) unless locked.
+func (s *Server) teamRefuse(ts *teamSession, closes uint64, r policy.Requester, kind, item, itemID string, err error) Response {
+	if !errors.Is(err, ErrLocked) && !errors.Is(err, client.ErrLocked) {
+		_ = s.teamCommit(ts, closes, func(*vault.Vault) error {
+			e := event(audit.KindDenied, &r)
+			e.Item, e.ItemID, e.Method, e.Decision = item, itemID, kind, teamDecision(err)
+			e.Method += ": " + hw.CleanText(err.Error())
+			s.auditBestEffort(e)
+			return nil
+		})
+	}
+	return teamFail(err)
+}
+
+// preRefuse records a refused pre-session team op (found-*, join) unless
+// a lock interrupted it (B8).
+func (s *Server) preRefuse(r policy.Requester, op, item string, err error) Response {
+	if !errors.Is(err, ErrLocked) {
+		s.lockMu()
+		if s.v != nil {
+			e := event(audit.KindDenied, &r)
+			e.Item, e.Method, e.Decision = item, op+": "+hw.CleanText(err.Error()), teamDecision(err)
+			s.auditBestEffort(e)
+		}
+		s.mu.Unlock()
+	}
+	return teamFail(err)
+}
+
+func teamDecision(err error) string {
+	switch {
+	case errors.Is(err, ErrDenied):
+		return "denied"
+	case errors.Is(err, ErrPresenceUnavailable):
+		return "unavailable"
+	case errors.Is(err, client.ErrSelfApproval):
+		return "self-approval"
+	case errors.Is(err, client.ErrSameAdmin):
+		return "same-admin"
+	case errors.Is(err, client.ErrExpired):
+		return "expired"
+	case errors.Is(err, client.ErrConflict):
+		return "conflict"
+	}
+	return "refused"
+}
+
+// teamDetail names the kind of a team refusal in the ErrTeam detail
+// (B11), ahead of the client's text.
+func teamDetail(err error) string {
+	switch {
+	case errors.Is(err, client.ErrHead), errors.Is(err, client.ErrNoHead):
+		return "log refused"
+	case errors.Is(err, client.ErrTLSRefused):
+		return "access refused (TLS)"
+	case errors.Is(err, client.ErrUnreachable):
+		return "server unreachable"
+	case errors.Is(err, client.ErrNotAdmin):
+		return "not an admin"
+	case errors.Is(err, client.ErrNotMember):
+		return "not a member"
+	case errors.Is(err, client.ErrStale):
+		return "log moved"
+	case errors.Is(err, errFoundingDue):
+		return "founding unfinished"
+	}
+	return "refused"
+}
+
+// teamFail maps a team error to a wire error.
+func teamFail(err error) Response {
+	clean := func(e error) string { return hw.CleanText(e.Error()) }
+	switch {
+	case err == nil:
+		return Response{OK: true}
+	case errors.Is(err, client.ErrLocked), errors.Is(err, ErrLocked):
+		return fail(ErrLocked)
+	case errors.Is(err, client.ErrSelfApproval):
+		return fail(ErrSelfApproval)
+	case errors.Is(err, client.ErrSameAdmin):
+		return fail(ErrSameAdmin)
+	case errors.Is(err, client.ErrConflict):
+		return fail(ErrConflict)
+	case errors.Is(err, client.ErrExpired):
+		return Response{Err: ErrExpired.Error() + ": " + clean(err)}
+	case errors.Is(err, client.ErrNoGrant), errors.Is(err, client.ErrRevoked), errors.Is(err, client.ErrExhausted):
+		return Response{Err: ErrNoGrant.Error() + ": " + clean(err)}
+	case errors.Is(err, client.ErrNotFound):
+		return Response{Err: ErrNotFound.Error() + ": " + clean(err)}
+	case errors.Is(err, client.ErrHead), errors.Is(err, client.ErrTLSRefused), errors.Is(err, client.ErrUnreachable),
+		errors.Is(err, client.ErrRefused), errors.Is(err, client.ErrNotAdmin), errors.Is(err, client.ErrStale),
+		errors.Is(err, client.ErrNoHead), errors.Is(err, client.ErrNotMember), errors.Is(err, errFoundingDue):
+		return Response{Err: ErrTeam.Error() + ": " + teamDetail(err) + ": " + strings.TrimPrefix(clean(err), "team: ")}
+	}
+	return fail(err)
+}
+
+// ---- persistence (s.mu held) ----
+
+// putInternal writes an internal item: the template fields set in vals,
+// plus those the current item has and clear does not name (kept).
+func putInternal(v *vault.Vault, cur *vault.Item, name string, typ vault.ItemType, vals map[string][]byte, clear ...string) error {
+	ti, _ := vault.TypeOf(typ)
+	have := map[string]bool{}
+	it := vault.Item{Name: name, Type: typ, Policy: vault.Policy{Mode: vault.PolicyConfirm}}
+	if cur != nil {
+		it.ID, it.Policy = cur.ID, cur.Policy
+		for _, f := range cur.Fields {
+			have[f.Name] = true
+		}
+	}
+	for _, t := range ti.Fields {
+		_, set := vals[t.Name]
+		if slices.Contains(clear, t.Name) || !set && !have[t.Name] {
+			continue
+		}
+		f := vault.Field{Name: t.Name, Kind: t.Kind, Level: t.Level}
+		if t.Kind == vault.KindFile {
+			f.FileName = t.Name + ".bin"
+		}
+		it.Fields = append(it.Fields, f)
+	}
+	return v.Put(it, vals)
+}
+
+// teamPersistLocked writes what the session changed: the identity item's
+// anchor, inbox, names and knock key, and the grant items (new, with or
+// without cached parts, and removed). s.mu held; no file I/O (the caller
+// saves, or appendKeyed does).
+func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
+	cur, ok := teamItem(v)
+	if !ok {
+		return errNoTeam
+	}
+	c := ts.c
+	if !sameIdentity(v, cur, ts.itemID, c.Keys().Public().Sign) {
+		return errIdentityChanged
+	}
+	defer func() {
+		if ts.changed {
+			ts.unsaved = true
+		}
+		ts.changed = ts.unsaved
+	}()
+	knock, created, err := c.Keys().Knock()
+	if err != nil {
+		return err
+	}
+	defer secmem.Wipe(knock)
+	inbox := c.Inbox().Marshal()
+	names := client.EncodeNames(c.Names())
+	defer secmem.Wipe(names)
+	vals := map[string][]byte{
+		"anchor":        b64(c.Anchor().Marshal()),
+		"knock-key":     b64(knock),
+		"knock-created": []byte(strconv.FormatInt(created, 10)),
+	}
+	var clear []string
+	if len(inbox) > 0 {
+		vals["inbox"] = inbox
+	}
+	if len(names) > 0 {
+		vals["names"] = names
+	}
+	if c.Anchor().Size == 0 {
+		delete(vals, "anchor")
+	}
+	h := sha256.New()
+	for _, k := range []string{"anchor", "knock-key", "knock-created", "inbox", "names"} {
+		h.Write([]byte(k))
+		h.Write([]byte{0})
+		h.Write([]byte(strconv.Itoa(len(vals[k]))))
+		h.Write(vals[k])
+	}
+	var digest [32]byte
+	h.Sum(digest[:0])
+	ts.changed = false
+	// A join the log shows admitted is finished, even if the lock came
+	// before team-join cleared its marker (R35).
+	joined := false
+	if _, ok := cur.Field("joining"); ok {
+		if _, _, ok := c.Member(wire.KeyID(c.Keys().Public().Sign)); ok {
+			clear, joined = append(clear, "joining"), true
+		}
+	}
+	if digest != ts.persisted || joined {
+		err = putInternal(v, &cur, teamIdentityName, vault.TypeTeamIdentity, vals, clear...)
+		if err == nil {
+			ts.persisted, ts.changed = digest, true
+		}
+	}
+	secmem.Wipe(vals["knock-key"])
+	if err != nil {
+		return err
+	}
+	held := map[[16]byte]bool{}
+	for _, g := range c.Cache().List() {
+		held[g.GrantID] = true
+		cached := c.Cache().Cached(g.GrantID)
+		itemID, exists := ts.grantItems[g.GrantID]
+		if exists && cached == ts.grantParts[g.GrantID] {
+			continue
+		}
+		name := teamGrantPrefix + hex.EncodeToString(g.GrantID[:])
+		gv := map[string][]byte{
+			"grant-id":  []byte(hex.EncodeToString(g.GrantID[:])),
+			"item-id":   []byte(hex.EncodeToString(g.ItemID[:])),
+			"not-after": []byte(time.Unix(g.NotAfter, 0).UTC().Format(time.RFC3339)),
+			"approval":  b64(g.Approval),
+			"version":   g.Version,
+		}
+		if len(g.Envelopes) > 0 {
+			gv["envelopes"] = b64(g.Envelopes)
+		}
+		var clr []string
+		if cached {
+			a, w := c.Cache().Parts(g.GrantID)
+			gv["a"], gv["sealed-w"] = b64(a), b64(w)
+			secmem.Wipe(a)
+			secmem.Wipe(w)
+		} else {
+			clr = []string{"a", "sealed-w"}
+		}
+		var curG *vault.Item
+		if exists {
+			if gi, err := v.Get(itemID); err == nil {
+				curG = &gi
+			}
+		}
+		ts.changed = true
+		err := putInternal(v, curG, name, vault.TypeTeamGrant, gv, clr...)
+		secmem.Wipe(gv["a"])
+		secmem.Wipe(gv["sealed-w"])
+		secmem.Wipe(gv["approval"])
+		if err != nil {
+			return err
+		}
+		gi, err := v.Get(name)
+		if err != nil {
+			return err
+		}
+		ts.grantItems[g.GrantID], ts.grantParts[g.GrantID] = gi.ID, cached
+	}
+	for gid, itemID := range ts.grantItems {
+		if held[gid] {
+			continue
+		}
+		ts.changed = true
+		if err := v.Delete(itemID); err != nil && !errors.Is(err, vault.ErrNotFound) {
+			return err
+		}
+		delete(ts.grantItems, gid)
+		delete(ts.grantParts, gid)
+	}
+	return nil
+}
+
+// teamSyncNow syncs, persists and acknowledges the mail (R27: only after
+// the vault holds it). r is nil for the background sync, which does not
+// count as activity.
+func (s *Server) teamSyncNow(ctx context.Context, ts *teamSession, r *policy.Requester) (*client.SyncResult, error) {
+	var last *client.SyncResult
+	for range 8 { // a full mailbox is drained in rounds
+		s.lockMu()
+		if s.team != ts || s.v == nil {
+			s.mu.Unlock()
+			return last, ErrLocked
+		}
+		closes := s.closes.Load()
+		s.mu.Unlock()
+		res, err := ts.c.Sync(ctx)
+		ts.c.ExpireGrants()
+		cerr := s.teamCommit(ts, closes, func(v *vault.Vault) error {
+			ts.lastSync = ts.c.Now()
+			if err != nil {
+				ts.lastErr = err.Error()
+			} else {
+				ts.lastErr = ""
+				ts.alarms = append(ts.alarms, res.Alarms...)
+				if len(ts.alarms) > client.MaxInboxAlarms {
+					ts.alarms = ts.alarms[len(ts.alarms)-client.MaxInboxAlarms:]
+				}
+			}
+			if perr := s.teamPersistLocked(v, ts); perr != nil {
+				return perr
+			}
+			if res != nil {
+				for _, a := range res.Alarms {
+					e := event(audit.KindTeamAlarm, r)
+					e.Decision, e.Method = "alarm", hw.CleanText(fmt.Sprintf("witness %x: %s; %s", a.Witness[:8], a.Reason, strings.Join(a.Evidence, "; ")))
+					if a.Conflict {
+						e.Decision = "alarm-conflict"
+					}
+					if err := s.appendKeyed(e); err != nil {
+						return err
+					}
+				}
+			}
+			return teamSaveLocked(v, ts) // nothing to write: no save (B10)
+		})
+		if cerr != nil {
+			return res, cerr
+		}
+		if err != nil {
+			return res, err
+		}
+		last = res
+		if err := ts.c.Ack(ctx, res.Next); err != nil {
+			return res, err
+		}
+		if !res.More {
+			break
+		}
+	}
+	return last, nil
+}
+
+// ---- codes (founding, invites) ----
+
+// foundParams is what the first founder's team-found-start hands to the
+// second (a secret: it holds the bootstrap token and the knock key).
+type foundParams struct {
+	TeamID    [16]byte
+	TeamName  string
+	Addr      string
+	Node      []byte
+	Knock     []byte
+	Token     [32]byte
+	Witnesses [][]byte
+	Quorum    uint8
+	Created   int64
+	APublic   []byte
+	AName     string
+}
+
+func (p foundParams) marshal() []byte {
+	var e wire.Enc
+	e.U8(1)
+	e.Fixed(p.TeamID[:])
+	e.String(p.TeamName)
+	e.String(p.Addr)
+	e.Bytes(p.Node)
+	e.Bytes(p.Knock)
+	e.Fixed(p.Token[:])
+	e.U16(uint16(len(p.Witnesses)))
+	for _, w := range p.Witnesses {
+		e.Bytes(w)
+	}
+	e.U8(p.Quorum)
+	e.U64(uint64(p.Created))
+	e.Bytes(p.APublic)
+	e.String(p.AName)
+	return e.Out()
+}
+
+func unmarshalFoundParams(b []byte) (foundParams, error) {
+	d := wire.NewDec(b, 64<<10)
+	var p foundParams
+	if d.U8() != 1 {
+		return p, fmt.Errorf("%w: not a founding code", ErrBadRequest)
+	}
+	copy(p.TeamID[:], d.Fixed(16))
+	p.TeamName, p.Addr = d.String(256), d.String(64)
+	p.Node, p.Knock = d.Bytes(64), d.Bytes(64)
+	copy(p.Token[:], d.Fixed(32))
+	n := d.U16()
+	if n > 32 {
+		return p, fmt.Errorf("%w: too many witnesses", ErrBadRequest)
+	}
+	for range n {
+		p.Witnesses = append(p.Witnesses, d.Bytes(64))
+	}
+	p.Quorum, p.Created = d.U8(), int64(d.U64())
+	p.APublic, p.AName = d.Bytes(identity.PublicSize), d.String(256)
+	if err := d.Done(); err != nil {
+		return p, fmt.Errorf("%w: founding code: %v", ErrBadRequest, err)
+	}
+	if _, err := netip.ParseAddrPort(p.Addr); err != nil {
+		return p, fmt.Errorf("%w: founding code: the server address is not a literal IP:port", ErrBadRequest)
+	}
+	return p, nil
+}
+
+// genesis builds the genesis entry body both founders sign.
+func (p foundParams) genesis(bPub identity.Public, bName string) ([]byte, error) {
+	aPub, err := identity.UnmarshalPublic(p.APublic)
+	if err != nil {
+		return nil, err
+	}
+	ap, err := netip.ParseAddrPort(p.Addr)
+	if err != nil {
+		return nil, fmt.Errorf("%w: server address must be a literal IP:port", ErrBadRequest)
+	}
+	var wits []ed25519.PublicKey
+	for _, w := range p.Witnesses {
+		wits = append(wits, ed25519.PublicKey(w))
+	}
+	g := teamlog.Genesis{
+		Header:    teamlog.Header{TeamID: p.TeamID, Proposer: wire.KeyID(aPub.Sign)},
+		Name:      p.TeamName,
+		Founders:  [2]teamlog.Founder{{Public: aPub, Name: p.AName}, {Public: bPub, Name: bName}},
+		Nodes:     []teamlog.Node{{Key: ed25519.PublicKey(p.Node), Role: teamlog.RoleLog, Addr: p.Addr}},
+		Witnesses: wits,
+		Quorum:    p.Quorum,
+		KnockPort: ap.Port(),
+		Created:   p.Created,
+	}
+	return g.Marshal(), nil
+}
+
+// joinCode is the second founder's answer.
+type joinCode struct {
+	BPublic []byte
+	BName   string
+	Body    []byte
+	Sig     []byte
+}
+
+func (j joinCode) marshal() []byte {
+	var e wire.Enc
+	e.U8(1)
+	e.Bytes(j.BPublic)
+	e.String(j.BName)
+	e.Bytes(j.Body)
+	e.Bytes(j.Sig)
+	return e.Out()
+}
+
+func unmarshalJoinCode(b []byte) (joinCode, error) {
+	d := wire.NewDec(b, 64<<10)
+	var j joinCode
+	if d.U8() != 1 {
+		return j, fmt.Errorf("%w: not a founder's answer", ErrBadRequest)
+	}
+	j.BPublic, j.BName, j.Body, j.Sig = d.Bytes(identity.PublicSize), d.String(256), d.Bytes(32<<10), d.Bytes(64)
+	if err := d.Done(); err != nil {
+		return j, fmt.Errorf("%w: founder's answer: %v", ErrBadRequest, err)
+	}
+	return j, nil
+}
+
+// inviteCode is what an admin hands a newcomer (spec §9.2), a secret (the
+// token and the invite's knock key). It carries the server's literal
+// address and key, the team-id, the genesis hash and a co-signed head the
+// newcomer pins (the log it accepts must start at that genesis and extend
+// that head), the scope invited to, the invite's own knock key (never the
+// team's: carry-forward N13) and the one-time token, valid until Expires.
+type inviteCode struct {
+	TeamID   [16]byte
+	Genesis  [32]byte
+	TeamName string
+	Addr     string
+	Node     []byte
+	Head     []byte // proto.MarshalCoSigned of the admin's newest head
+	Scope    string
+	Knock    []byte
+	Token    [32]byte
+	Expires  int64
+}
+
+// maxInviteCode caps a decoded invite code (a head with a few witness
+// co-signatures fits many times over).
+const maxInviteCode = 32 << 10
+
+func (c inviteCode) marshal() []byte {
+	var e wire.Enc
+	e.U8(2)
+	e.Fixed(c.TeamID[:])
+	e.Fixed(c.Genesis[:])
+	e.String(c.TeamName)
+	e.String(c.Addr)
+	e.Bytes(c.Node)
+	e.Bytes(c.Head)
+	e.String(c.Scope)
+	e.Bytes(c.Knock)
+	e.Fixed(c.Token[:])
+	e.U64(uint64(c.Expires))
+	return e.Out()
+}
+
+func unmarshalInviteCode(b []byte) (inviteCode, error) {
+	d := wire.NewDec(b, maxInviteCode)
+	var c inviteCode
+	if d.U8() != 2 {
+		return c, fmt.Errorf("%w: not an invite code", ErrBadRequest)
+	}
+	copy(c.TeamID[:], d.Fixed(16))
+	copy(c.Genesis[:], d.Fixed(32))
+	c.TeamName, c.Addr = d.String(256), d.String(64)
+	c.Node, c.Head = d.Bytes(64), d.Bytes(maxInviteCode)
+	c.Scope = d.String(proto.MaxName)
+	c.Knock = d.Bytes(64)
+	copy(c.Token[:], d.Fixed(32))
+	c.Expires = int64(d.U64())
+	if err := d.Done(); err != nil {
+		return c, fmt.Errorf("%w: invite code: %v", ErrBadRequest, err)
+	}
+	if _, err := netip.ParseAddrPort(c.Addr); err != nil {
+		return c, fmt.Errorf("%w: invite code: the server address is not a literal IP:port", ErrBadRequest)
+	}
+	return c, nil
+}
+
+// inviteB32 is the invite code's text form: base32 (RFC 4648, no
+// padding), which survives being read out, typed and line-wrapped.
+var inviteB32 = base32.StdEncoding.WithPadding(base32.NoPadding)
+
+// inviteText is an invite code as printed (and written to a file by the
+// CLI): base32 in groups of 8, 8 groups a line. It wipes raw.
+func inviteText(raw []byte) []byte {
+	defer secmem.Wipe(raw)
+	enc := make([]byte, inviteB32.EncodedLen(len(raw)))
+	inviteB32.Encode(enc, raw)
+	defer secmem.Wipe(enc)
+	out := make([]byte, 0, len(enc)+len(enc)/8+1)
+	for i := 0; i < len(enc); i += 8 {
+		if i > 0 {
+			if i%64 == 0 {
+				out = append(out, '\n')
+			} else {
+				out = append(out, '-')
+			}
+		}
+		out = append(out, enc[i:min(i+8, len(enc))]...)
+	}
+	return out
+}
+
+// inviteFromText decodes an invite code's text: case, whitespace and
+// dashes do not matter. The result is a private copy (the caller wipes).
+func inviteFromText(t []byte) ([]byte, error) {
+	clean := make([]byte, 0, len(t))
+	for _, c := range t {
+		switch {
+		case c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '-':
+		case c >= 'a' && c <= 'z':
+			clean = append(clean, c-'a'+'A')
+		default:
+			clean = append(clean, c)
+		}
+	}
+	defer secmem.Wipe(clean)
+	out := make([]byte, inviteB32.DecodedLen(len(clean)))
+	n, err := inviteB32.Decode(out, clean)
+	if err != nil {
+		secmem.Wipe(out)
+		return nil, fmt.Errorf("%w: the invite code is not base32", ErrBadRequest)
+	}
+	return out[:n], nil
+}
+
+// codeText is a code as the user copies it: base64 (N4).
+func codeText(b []byte) []byte {
+	defer secmem.Wipe(b)
+	return b64(b)
+}
+
+// secretCode decodes the request's secret as a base64 code (a private
+// copy; the caller wipes it).
+func secretCode(q *Request) ([]byte, error) {
+	var out []byte
+	err := q.withSecret(func() error {
+		out = unb64(bytes.Clone(bytes.TrimSpace(q.Secret)))
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if out == nil {
+		return nil, fmt.Errorf("%w: the code is not base64", ErrBadRequest)
+	}
+	return out, nil
+}
+
+// newIdentityLocked stores a new identity item. s.mu held.
+func newIdentityLocked(v *vault.Vault, id *identity.Identity, teamName, addr string, node, knock []byte, knockCreated int64,
+	genesis *[32]byte, founding []byte) error {
+	if _, ok := teamItem(v); ok {
+		return fmt.Errorf("%w: this vault already holds a team identity", ErrExists)
+	}
+	vals := map[string][]byte{
+		"team-id":       []byte(hex.EncodeToString(id.TeamID[:])),
+		"sign-key":      b64(id.Sign),
+		"enc-seed":      b64(id.EncSeed),
+		"server":        []byte(addr),
+		"team-name":     []byte(teamName),
+		"node-key":      b64(node),
+		"knock-key":     b64(knock),
+		"knock-created": []byte(strconv.FormatInt(knockCreated, 10)),
+	}
+	defer func() {
+		secmem.Wipe(vals["sign-key"])
+		secmem.Wipe(vals["enc-seed"])
+		secmem.Wipe(vals["knock-key"])
+	}()
+	if genesis != nil {
+		vals["genesis"] = b64(genesis[:])
+	}
+	if founding != nil {
+		vals["founding"] = founding
+	}
+	return putInternal(v, nil, teamIdentityName, vault.TypeTeamIdentity, vals)
+}
+
+// ---- founding ----
+
+// opTeamFoundStart: the first founder. Args name (own), team, server
+// (IP:port), node (base64 server key), witnesses (comma-separated base64
+// keys), quorum; Secret: parts "token" (the server's bootstrap token, 32
+// bytes) and "knock" (its bootstrap knock key). Answers the founding code
+// (Secret) for the second founder.
+func (s *Server) opTeamFoundStart(ctx context.Context, r policy.Requester, q *Request) Response {
+	a := q.Args
+	p := foundParams{TeamName: a["team"], Addr: a["server"], AName: a["name"]}
+	node, err := client.B64.DecodeString(a["node"])
+	if err != nil || len(node) != ed25519.PublicKeySize {
+		return fail(badRequest("node: the server's base64 Ed25519 key"))
+	}
+	p.Node = node
+	for _, w := range strings.Split(a["witnesses"], ",") {
+		k, err := client.B64.DecodeString(strings.TrimSpace(w))
+		if err != nil || len(k) != ed25519.PublicKeySize {
+			return fail(badRequest("witnesses: comma-separated base64 Ed25519 keys"))
+		}
+		p.Witnesses = append(p.Witnesses, k)
+	}
+	qn, err := strconv.ParseUint(a["quorum"], 10, 8)
+	if err != nil || qn < 1 || qn > uint64(len(p.Witnesses)) {
+		return fail(badRequest("quorum: 1 to the number of witnesses"))
+	}
+	p.Quorum = uint8(qn)
+	if _, err := netip.ParseAddrPort(p.Addr); err != nil {
+		return fail(badRequest("server: a literal IP:port (no host names)"))
+	}
+	if p.TeamName == "" || p.AName == "" {
+		return fail(badRequest("team and name are required"))
+	}
+	err = q.withSecret(func() error {
+		parts, ok := decodeParts(q.Secret)
+		if !ok || len(parts["token"]) != 32 || len(parts["knock"]) == 0 {
+			return badRequest("secret: parts token (32 bytes) and knock")
+		}
+		copy(p.Token[:], parts["token"])
+		p.Knock = bytes.Clone(parts["knock"])
+		return nil
+	})
+	if err != nil {
+		return fail(err)
+	}
+	pk := s.wipe.park(p.Knock, p.Token[:])
+	defer func() { s.wipe.unpark(pk); secmem.Wipe(p.Knock); secmem.Wipe(p.Token[:]) }()
+	s.lockMu()
+	if s.v == nil {
+		s.deniedLocked(r, q)
+		s.mu.Unlock()
+		return fail(ErrLocked)
+	}
+	if _, ok := teamItem(s.v); ok {
+		s.mu.Unlock()
+		return fail(fmt.Errorf("%w: this vault already holds a team identity", ErrExists))
+	}
+	v, closes := s.v, s.closes.Load()
+	s.touchLocked()
+	s.mu.Unlock()
+	if err := s.teamConfirm(ctx, v, r, "team "+p.TeamName, fmt.Sprintf("found team %q on %q as %q", p.TeamName, p.Addr, p.AName)); err != nil {
+		return s.preRefuse(r, "team-found-start", "team "+p.TeamName, err)
+	}
+	rand.Read(p.TeamID[:])
+	p.Created = s.teamClock()().Unix()
+	id, err := identity.New(p.TeamID)
+	if err != nil {
+		return fail(err)
+	}
+	defer id.Wipe()
+	pid := s.wipe.parkFuncs(id.Wipe)
+	defer s.wipe.unpark(pid)
+	p.APublic = id.Public().Marshal()
+	code := p.marshal()
+	pc := s.wipe.park(code)
+	defer func() { s.wipe.unpark(pc); secmem.Wipe(code) }()
+	var out []byte
+	s.lockMu()
+	defer s.mu.Unlock()
+	if s.v == nil || s.closes.Load() != closes || s.wipe.isWiped(pid) {
+		return fail(ErrLocked)
+	}
+	fc := b64(code)
+	err = newIdentityLocked(s.v, id, p.TeamName, p.Addr, p.Node, p.Knock, 0, nil, fc)
+	secmem.Wipe(fc)
+	if err != nil {
+		return fail(err)
+	}
+	e := event(audit.KindTeamFound, &r)
+	e.Item, e.Decision, e.Method, e.Action = "team "+p.TeamName, "allow", "team-found-start", "found-start"
+	if err := s.appendKeyed(e); err != nil {
+		return fail(err)
+	}
+	out = codeText(bytes.Clone(code))
+	return Response{OK: true, Secret: out}
+}
+
+// opTeamFoundJoin: the second founder. Arg name; Secret: the founding
+// code. It stores its identity, signs the genesis, and answers the code
+// for team-found-finish (Secret).
+func (s *Server) opTeamFoundJoin(ctx context.Context, r policy.Requester, q *Request) Response {
+	raw, err := secretCode(q)
+	if err != nil {
+		return fail(err)
+	}
+	pr := s.wipe.park(raw)
+	defer func() { s.wipe.unpark(pr); secmem.Wipe(raw) }()
+	p, err := unmarshalFoundParams(raw)
+	pp := s.wipe.park(p.Knock, p.Token[:]) // B1: owned through the prompt
+	defer func() { s.wipe.unpark(pp); secmem.Wipe(p.Knock); secmem.Wipe(p.Token[:]) }()
+	if err != nil {
+		return fail(err)
+	}
+	aPub, err := identity.UnmarshalPublic(p.APublic)
+	if err != nil {
+		return fail(badRequest("founding code: bad founder key"))
+	}
+	name := q.Args["name"]
+	if name == "" {
+		return fail(badRequest("name is required"))
+	}
+	s.lockMu()
+	if s.v == nil {
+		s.deniedLocked(r, q)
+		s.mu.Unlock()
+		return fail(ErrLocked)
+	}
+	v, closes := s.v, s.closes.Load()
+	s.touchLocked()
+	s.mu.Unlock()
+	reason := fmt.Sprintf("co-found team %q on %q with %q (fingerprint %s)", p.TeamName, p.Addr, p.AName, identity.Fingerprint(p.TeamID, aPub))
+	if err := s.teamConfirm(ctx, v, r, "team "+p.TeamName, reason); err != nil {
+		return s.preRefuse(r, "team-found-join", "team "+p.TeamName, err)
+	}
+	id, err := identity.New(p.TeamID)
+	if err != nil {
+		return fail(err)
+	}
+	defer id.Wipe()
+	pid := s.wipe.parkFuncs(id.Wipe)
+	defer s.wipe.unpark(pid)
+	body, err := p.genesis(id.Public(), name)
+	if err != nil {
+		return fail(err)
+	}
+	ghash := teamlog.EntryHash(teamlog.KindGenesis, body)
+	sig := wire.Sign(id.Sign, teamlog.KindGenesis.Domain(), body)
+	jc := joinCode{BPublic: id.Public().Marshal(), BName: name, Body: body, Sig: sig.Sig}
+	s.lockMu()
+	defer s.mu.Unlock()
+	if s.v == nil || s.closes.Load() != closes || s.wipe.isWiped(pid) || s.wipe.isWiped(pr) || s.wipe.isWiped(pp) {
+		return fail(ErrLocked)
+	}
+	if err := newIdentityLocked(s.v, id, p.TeamName, p.Addr, p.Node, p.Knock, 0, &ghash, nil); err != nil {
+		return fail(err)
+	}
+	e := event(audit.KindTeamFound, &r)
+	e.Item, e.Decision, e.Method, e.Action = "team "+p.TeamName, "allow", "team-found-join", "found-join"
+	if err := s.appendKeyed(e); err != nil {
+		return fail(err)
+	}
+	return Response{OK: true, Secret: codeText(jc.marshal())}
+}
+
+// opTeamFoundFinish: the first founder again. Secret: the second
+// founder's answer. It checks the genesis is the one its own parameters
+// give, with the second founder's valid signature, signs it, and appends
+// it to the fresh server with the bootstrap token.
+func (s *Server) opTeamFoundFinish(ctx context.Context, r policy.Requester, q *Request) Response {
+	raw, err := secretCode(q)
+	if err != nil {
+		return fail(err)
+	}
+	jc, err := unmarshalJoinCode(raw)
+	if err != nil {
+		return fail(err)
+	}
+	bPub, err := identity.UnmarshalPublic(jc.BPublic)
+	if err != nil {
+		return fail(badRequest("answer: bad founder key"))
+	}
+	s.lockMu()
+	if s.v == nil {
+		s.deniedLocked(r, q)
+		s.mu.Unlock()
+		return fail(ErrLocked)
+	}
+	it, ok := teamItem(s.v)
+	if !ok {
+		s.mu.Unlock()
+		return fail(errNoTeam)
+	}
+	fcode := unb64(reveal(s.v, it, "founding"))
+	sign := unb64(reveal(s.v, it, "sign-key"))
+	pinned := unb64(reveal(s.v, it, "genesis"))
+	v, closes, itemID := s.v, s.closes.Load(), it.ID
+	s.touchLocked()
+	s.mu.Unlock()
+	pk := s.wipe.park(fcode, sign)
+	defer func() { s.wipe.unpark(pk); secmem.Wipe(fcode); secmem.Wipe(sign) }()
+	if fcode == nil || len(sign) != ed25519.PrivateKeySize {
+		return fail(fmt.Errorf("%w: no founding under way in this vault", ErrNotFound))
+	}
+	p, err := unmarshalFoundParams(fcode)
+	pp := s.wipe.park(p.Knock, p.Token[:]) // B1
+	defer func() { s.wipe.unpark(pp); secmem.Wipe(p.Knock); secmem.Wipe(p.Token[:]) }()
+	if err != nil {
+		return fail(err)
+	}
+	want, err := p.genesis(bPub, jc.BName)
+	if err != nil {
+		return fail(err)
+	}
+	bsig := wire.Signed{Alg: wire.AlgEd25519, Signer: wire.KeyID(bPub.Sign), Domain: teamlog.KindGenesis.Domain(), Body: want, Sig: jc.Sig}
+	if !bytes.Equal(want, jc.Body) || bsig.Verify(bPub.Sign) != nil {
+		return fail(fmt.Errorf("%w: the answer is not a signature of this team's genesis", ErrBadRequest))
+	}
+	resume := q.Args["resume"] == "1"
+	ghash := teamlog.EntryHash(teamlog.KindGenesis, want)
+	if resume && !bytes.Equal(pinned, ghash[:]) {
+		// A real interruption pinned this genesis before any send; resume
+		// never pins (and so never activates) one the user did not see.
+		return fail(fmt.Errorf("%w: resume=1 needs this genesis already pinned by an earlier team-found-finish; run it without resume", ErrBadRequest))
+	}
+	reason := fmt.Sprintf("create team %q with %q (fingerprint %s)", p.TeamName, jc.BName, identity.Fingerprint(p.TeamID, bPub))
+	if resume {
+		reason = fmt.Sprintf("finish founding team %q with %q (fingerprint %s); the server already holds its genesis",
+			p.TeamName, jc.BName, identity.Fingerprint(p.TeamID, bPub))
+	}
+	if err := s.teamConfirm(ctx, v, r, "team "+p.TeamName, reason); err != nil {
+		return s.preRefuse(r, "team-found-finish", "team "+p.TeamName, err)
+	}
+	// B7: a lock during the prompt ends here.
+	if s.closes.Load() != closes || s.wipe.isWiped(pk) || s.wipe.isWiped(pp) {
+		return fail(ErrLocked)
+	}
+	asig := wire.Sign(ed25519.PrivateKey(sign), teamlog.KindGenesis.Domain(), want)
+	e := teamlog.Entry{Kind: teamlog.KindGenesis, Body: want, Sigs: []wire.Signed{asig, bsig}}
+	slices.SortFunc(e.Sigs, func(a, b wire.Signed) int { return bytes.Compare(a.Signer[:], b.Signer[:]) })
+	if _, err := teamlog.Apply(nil, e); err != nil {
+		return fail(fmt.Errorf("%w: genesis refused: %v", ErrBadRequest, err))
+	}
+	// B7: the genesis is pinned before the server can take it, so a lock
+	// between the two loses nothing: team-found-finish again with
+	// resume=1 finishes locally, and the first sync checks the server
+	// holds exactly this genesis. The founding marker stays until then.
+	// Both commits check the identity is still the one this op began
+	// with, founding still due: a team-reset and a new identity in
+	// between get nothing pinned.
+	same := func(v *vault.Vault) (vault.Item, error) {
+		cur, ok := teamItem(v)
+		if !ok {
+			return cur, errIdentityChanged
+		}
+		if _, due := cur.Field("founding"); !due || !sameIdentity(v, cur, itemID, ed25519.PrivateKey(sign).Public().(ed25519.PublicKey)) {
+			return cur, errIdentityChanged
+		}
+		return cur, nil
+	}
+	err = s.teamCommit(nil, closes, func(v *vault.Vault) error {
+		cur, err := same(v)
+		if err != nil {
+			return err
+		}
+		g := unb64(reveal(v, cur, "genesis"))
+		if len(g) > 0 && !bytes.Equal(g, ghash[:]) {
+			return fmt.Errorf("%w: this vault pinned another genesis", ErrBadRequest)
+		}
+		if resume && len(g) == 0 {
+			return errIdentityChanged // the pin checked before the prompt is gone
+		}
+		if err := putInternal(v, &cur, teamIdentityName, vault.TypeTeamIdentity, map[string][]byte{"genesis": b64(ghash[:])}); err != nil {
+			return err
+		}
+		return saveVault(v)
+	})
+	if err != nil {
+		return teamFail(err)
+	}
+	if !resume {
+		ep := client.Endpoint{Addr: p.Addr, Node: ed25519.PublicKey(p.Node), Knock: p.Knock, Dial: s.teamDial}
+		bctx, cancel := s.teamCtx(ctx, closes)
+		err = client.Bootstrap(bctx, ep, ed25519.PrivateKey(sign), p.Token, e) // N14: built before dialling
+		cancel()
+		if err != nil && s.closes.Load() != closes {
+			err = ErrLocked
+		}
+		if err != nil {
+			return s.preRefuse(r, "team-found-finish", "team "+p.TeamName, err)
+		}
+	}
+	err = s.teamCommit(nil, closes, func(v *vault.Vault) error {
+		cur, err := same(v)
+		if err != nil {
+			return err
+		}
+		if err := putInternal(v, &cur, teamIdentityName, vault.TypeTeamIdentity, map[string][]byte{}, "founding"); err != nil {
+			return err
+		}
+		ev := event(audit.KindTeamFound, &r)
+		ev.Item, ev.Decision, ev.Method, ev.Action = "team "+p.TeamName, "allow", "team-found-finish", "found-finish"
+		if resume {
+			ev.Method += " (resumed)"
+		}
+		return s.appendKeyed(ev)
+	})
+	return teamFail(err)
+}
+
+// teamCtx is ctx canceled by a lock (closes moving) as well: for calls
+// made before a session exists (founding, joining).
+func (s *Server) teamCtx(ctx context.Context, closes uint64) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	p := s.wipe.parkFuncs(cancel)
+	if s.closes.Load() != closes {
+		cancel()
+	}
+	return ctx, func() { s.wipe.unpark(p); cancel() }
+}
+
+// ---- invite and join ----
+
+// InviteLife is how long an invite code is valid (spec §9.2; the server
+// refuses longer).
+const InviteLife = 7 * 24 * time.Hour
+
+// opTeamInvite (team admins, or an admin of the scope named): Arg scope
+// (optional: the scope the newcomer is invited to). After a presence
+// prompt it registers a one-time token for 7 days under this admin's
+// signed approval, with the invite's own knock key, and answers the
+// invite code (Secret: base32 text, to print or write to a file and hand
+// the newcomer out of band). The code pins the team-id, the genesis and
+// the newest co-signed head this agent verified.
+func (s *Server) opTeamInvite(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, v, closes, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	if ts.c.State() == nil {
+		if _, err := s.teamSyncNow(ctx, ts, &r); err != nil {
+			return s.teamRefuse(ts, closes, r, "team-invite", "", "", err)
+		}
+	}
+	st := ts.c.State()
+	head, _ := ts.c.Head()
+	if st == nil || head == nil || st.GenesisHash == ([32]byte{}) {
+		return s.teamRefuse(ts, closes, r, "team-invite", "", "", fmt.Errorf("%w: no verified log yet; an invite must pin the genesis", client.ErrNoHead))
+	}
+	scope := q.Args["scope"]
+	me := ts.c.Keys().KeyID()
+	switch {
+	case scope != "" && st.Scopes[scope] == nil:
+		return fail(badRequest("no scope %q in the team", scope))
+	case !st.TeamAdmins[me] && (scope == "" || !st.Scopes[scope][me]):
+		return teamFail(fmt.Errorf("%w: invites are made by team admins, or by an admin of the scope invited to", client.ErrNotAdmin))
+	}
+	teamName := st.Name
+	where := ""
+	if scope != "" {
+		where = fmt.Sprintf(" to scope %q", scope)
+	}
+	// The code opens the server's port and asks to join: presence first,
+	// nothing is registered or released on a refusal.
+	if err := s.teamConfirm(ctx, v, r, "team "+teamName,
+		fmt.Sprintf("create a one-time invite code%s, valid 7 days (whoever holds it can reach the team server and ask to join)", where)); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-invite", "team "+teamName, "", err)
+	}
+	var token [32]byte
+	rand.Read(token[:])
+	knock := make([]byte, proto.InviteKnockSize)
+	rand.Read(knock)
+	pt := s.wipe.park(token[:], knock) // B1: owned until returned
+	defer func() { s.wipe.unpark(pt); secmem.Wipe(token[:]); secmem.Wipe(knock) }()
+	notAfter := ts.c.Now().Add(InviteLife - time.Minute)
+	th := sha256.Sum256(token[:])
+	id := hex.EncodeToString(th[:])
+	// B3: the invite is on record before it is registered, so a lock in
+	// between cannot leave a live invite nobody audited.
+	err = s.teamCommit(ts, closes, func(*vault.Vault) error {
+		if s.wipe.isWiped(pt) {
+			return ErrLocked
+		}
+		e := event(audit.KindTeamAdmit, &r)
+		e.Item, e.Decision, e.Action = "team "+teamName, "allow", "invite"
+		e.Method = fmt.Sprintf("team-invite: invite %s requested, scope %q, until %s", id, scope, notAfter.UTC().Format(time.RFC3339))
+		return s.appendKeyed(e)
+	})
+	if err != nil {
+		return teamFail(err)
+	}
+	if err := ts.c.Invite(ctx, token, knock, notAfter, scope); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-invite", "team "+teamName, "", err)
+	}
+	ic := inviteCode{TeamID: ts.c.TeamID(), Genesis: st.GenesisHash, TeamName: teamName, Addr: ts.c.Addr(), Node: ts.c.Node(),
+		Head: proto.MarshalCoSigned(*head), Scope: scope, Knock: knock, Token: token, Expires: notAfter.Unix()}
+	var out []byte
+	err = s.teamCommit(ts, closes, func(*vault.Vault) error {
+		if s.wipe.isWiped(pt) {
+			return ErrLocked
+		}
+		out = inviteText(ic.marshal())
+		return nil
+	})
+	if err != nil {
+		return teamFail(err)
+	}
+	resp := okData(map[string]any{"id": id, "scope": scope, "expires": notAfter.UTC()})
+	resp.Secret = out
+	return resp
+}
+
+// opTeamInviteCancel (the inviting admin, a team admin, or an admin of the
+// invite's scope; R37): Arg id (team-invite's id: the token's SHA-256 in
+// hex), or Secret: the invite code. After a presence prompt the server
+// deletes the invite and its knock key: unused, or used but not yet
+// admitted (its newcomer can then no longer reach the server).
+func (s *Server) opTeamInviteCancel(ctx context.Context, r policy.Requester, q *Request) Response {
+	var th [32]byte
+	byCode := false
+	err := q.withSecret(func() error {
+		if len(q.Secret) == 0 {
+			return nil
+		}
+		byCode = true
+		raw, err := inviteFromText(q.Secret)
+		if err != nil {
+			return badRequest("not an invite code")
+		}
+		defer secmem.Wipe(raw)
+		ic, err := unmarshalInviteCode(raw)
+		if err != nil {
+			return badRequest("not an invite code")
+		}
+		th = sha256.Sum256(ic.Token[:])
+		secmem.Wipe(ic.Token[:])
+		secmem.Wipe(ic.Knock)
+		return nil
+	})
+	if err != nil {
+		return fail(err)
+	}
+	if !byCode {
+		b, err := hex.DecodeString(q.Args["id"])
+		if err != nil || len(b) != 32 {
+			return fail(badRequest("id: the invite id team-invite answered (64 hex digits), or the code as the secret"))
+		}
+		th = [32]byte(b)
+	}
+	id := hex.EncodeToString(th[:])
+	ts, v, closes, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	if ts.c.State() == nil {
+		if _, err := s.teamSyncNow(ctx, ts, &r); err != nil {
+			return s.teamRefuse(ts, closes, r, "team-invite-cancel", "invite "+id, "", err)
+		}
+	}
+	if err := s.teamConfirm(ctx, v, r, "invite "+id[:16], "cancel this invite (its code stops working; a newcomer who used it and is not yet admitted can no longer reach the team server)"); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-invite-cancel", "invite "+id, "", err)
+	}
+	err = s.teamCommit(ts, closes, func(*vault.Vault) error {
+		e := event(audit.KindTeamAdmit, &r)
+		e.Item, e.Decision, e.Action, e.Method = "invite "+id, "allow", "invite-cancel", "team-invite-cancel: invite "+id+" cancel requested"
+		return s.appendKeyed(e)
+	})
+	if err != nil {
+		return teamFail(err)
+	}
+	if err := ts.c.CancelInvite(ctx, th); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-invite-cancel", "invite "+id, "", err)
+	}
+	return okData(map[string]any{"id": id, "cancelled": true})
+}
+
+// opTeamJoin (newcomer): Arg name; Secret: the invite code (text). It
+// stores a new identity pinned to the invite's team, genesis and head (as
+// the anchor: the log it accepts must extend that head), with the
+// invite's knock key, and sends the join request. It answers the
+// fingerprint to read out to the two admins; team-join-wait then waits
+// for the admission.
+func (s *Server) opTeamJoin(ctx context.Context, r policy.Requester, q *Request) Response {
+	var raw []byte
+	err := q.withSecret(func() error {
+		var err error
+		raw, err = inviteFromText(q.Secret)
+		return err
+	})
+	if err != nil {
+		return fail(err)
+	}
+	pr := s.wipe.park(raw)
+	defer func() { s.wipe.unpark(pr); secmem.Wipe(raw) }()
+	ic, err := unmarshalInviteCode(raw)
+	pc := s.wipe.park(ic.Knock, ic.Token[:]) // B1: owned through the prompt and the call
+	defer func() { s.wipe.unpark(pc); secmem.Wipe(ic.Knock); secmem.Wipe(ic.Token[:]) }()
+	if err != nil {
+		return fail(err)
+	}
+	if ic.Genesis == ([32]byte{}) || ic.TeamID == ([16]byte{}) {
+		return fail(fmt.Errorf("%w: the invite code pins no team (no genesis)", ErrBadRequest))
+	}
+	head, err := proto.UnmarshalCoSigned(ic.Head)
+	if err != nil || head.Head.TeamID != ic.TeamID || head.Head.GenesisHash != ic.Genesis || head.Head.Size == 0 {
+		return fail(fmt.Errorf("%w: the invite code's head is not of its team", ErrBadRequest))
+	}
+	if !s.teamClock()().Before(time.Unix(ic.Expires, 0)) {
+		return fail(fmt.Errorf("%w: the invite code expired at %s; ask for a new one", ErrExpired,
+			time.Unix(ic.Expires, 0).UTC().Format(time.RFC3339)))
+	}
+	name := q.Args["name"]
+	if name == "" {
+		return fail(badRequest("name is required"))
+	}
+	s.lockMu()
+	if s.v == nil {
+		s.deniedLocked(r, q)
+		s.mu.Unlock()
+		return fail(ErrLocked)
+	}
+	if _, ok := teamItem(s.v); ok {
+		s.mu.Unlock()
+		return fail(fmt.Errorf("%w: this vault already holds a team identity", ErrExists))
+	}
+	v, closes := s.v, s.closes.Load()
+	s.touchLocked()
+	s.mu.Unlock()
+	where := ""
+	if ic.Scope != "" {
+		where = fmt.Sprintf(", invited to scope %q", ic.Scope)
+	}
+	if err := s.teamConfirm(ctx, v, r, "team "+ic.TeamName, fmt.Sprintf("join team %q on %q as %q%s", ic.TeamName, ic.Addr, name, where)); err != nil {
+		return s.preRefuse(r, "team-join", "team "+ic.TeamName, err)
+	}
+	id, err := identity.New(ic.TeamID)
+	if err != nil {
+		return fail(err)
+	}
+	defer id.Wipe()
+	pid := s.wipe.parkFuncs(id.Wipe)
+	defer s.wipe.unpark(pid)
+	fp := identity.Fingerprint(ic.TeamID, id.Public())
+	// Stored and saved first: the join request names this key, and the
+	// invite token is spent once it is sent (B2). The invite's knock key
+	// is stored as created 0, so the team's key replaces it at the first
+	// member sync (N13).
+	err = s.joinCommit(closes, nil, func(v *vault.Vault) error {
+		if s.wipe.isWiped(pid) || s.wipe.isWiped(pc) {
+			return ErrLocked
+		}
+		if err := newIdentityLocked(v, id, ic.TeamName, ic.Addr, ic.Node, ic.Knock, 0, &ic.Genesis, nil); err != nil {
+			return err
+		}
+		// The joining marker stays until the server took the request: a
+		// lock in between leaves an identity team-reset may remove (R35).
+		cur, _ := teamItem(v)
+		anchor := client.Anchor{Size: head.Head.Size, Root: head.Head.Root}
+		if err := putInternal(v, &cur, teamIdentityName, vault.TypeTeamIdentity,
+			map[string][]byte{"joining": []byte("1"), "anchor": b64(anchor.Marshal())}); err != nil {
+			return err
+		}
+		return saveVault(v)
+	})
+	if err != nil {
+		return teamFail(err)
+	}
+	ep := client.Endpoint{Addr: ic.Addr, Node: ed25519.PublicKey(ic.Node), Knock: ic.Knock, Dial: s.teamDial}
+	cctx, cancel := s.teamCtx(ctx, closes)
+	defer cancel()
+	err = client.Join(cctx, ep, id, ic.Token, name)
+	if err != nil && s.closes.Load() != closes {
+		err = ErrLocked
+	}
+	if err != nil {
+		if !errors.Is(err, ErrLocked) {
+			// Undo: the identity was never announced, so a retry with
+			// this or another invite starts afresh.
+			_ = s.teamUndoJoin(closes, id.Public())
+		}
+		return teamFail(err)
+	}
+	pub := id.Public()
+	err = s.joinCommit(closes, &pub, func(v *vault.Vault) error {
+		e := event(audit.KindTeamJoin, &r)
+		e.Item, e.Decision, e.Method = "team "+ic.TeamName, "allow", "team-join: fingerprint "+fp
+		if err := s.appendKeyed(e); err != nil {
+			return err
+		}
+		cur, _ := teamItem(v)
+		at := []byte(strconv.FormatInt(s.teamClock()().Unix(), 10)) // team-join-wait: is the invite's key still live?
+		if err := putInternal(v, &cur, teamIdentityName, vault.TypeTeamIdentity, map[string][]byte{"joined-at": at}, "joining"); err != nil {
+			return err
+		}
+		return saveVault(v)
+	})
+	if err != nil {
+		return teamFail(err)
+	}
+	return okData(map[string]string{"fingerprint": fp, "team": hw.CleanText(ic.TeamName), "scope": hw.CleanText(ic.Scope)})
+}
+
+func stMembers(st *teamlog.State) map[[32]byte]teamlog.Member {
+	if st == nil {
+		return nil
+	}
+	return st.Members
+}
+
+// DefaultJoinPoll is how often team-join-wait asks the server.
+const DefaultJoinPoll = 3 * time.Second
+
+// AdmitWindow is how long after a join request an admission may be
+// proposed (the server refuses it later): the proposal then completes
+// within JoinKeyLife.
+const AdmitWindow = 7 * 24 * time.Hour
+
+// JoinKeyLife is how long, from the join request, the server accepts a
+// newcomer's invite knock key while it waits for its admission (the
+// server's InviteKeyLife.BeforeAdmit: twice the 7-day proposal life).
+const JoinKeyLife = 14 * 24 * time.Hour
+
+// MaxJoinWait bounds one team-join-wait.
+const MaxJoinWait = 10 * time.Minute
+
+// opTeamJoinWait (newcomer): Arg timeout (seconds; default 30, at most
+// 600). It syncs every DefaultJoinPoll until the verified log (replayed
+// from the pinned genesis, extending the invite's head, under the witness
+// quorum) lists this identity as a member, or the timeout ends; it answers
+// whether it was admitted. Before the admission the server refuses the
+// sync (the key is no member yet), which is not an error here; a log the
+// client refuses (another genesis, a fork) is. Each round is a teamSyncNow
+// (no s.mu across I/O); a lock ends the wait at once with "locked". The
+// first member sync also takes the team's current knock key (N13).
+func (s *Server) opTeamJoinWait(ctx context.Context, r policy.Requester, q *Request) Response {
+	wait := 30 * time.Second
+	if a := q.Args["timeout"]; a != "" {
+		n, err := strconv.Atoi(a)
+		if err != nil || n < 0 || n > int(MaxJoinWait/time.Second) {
+			return fail(badRequest("timeout: seconds, at most %d", int(MaxJoinWait/time.Second)))
+		}
+		wait = time.Duration(n) * time.Second
+	}
+	ts, _, closes, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	me := ts.c.Keys().KeyID()
+	fp := identity.Fingerprint(ts.c.TeamID(), ts.c.Keys().Public())
+	cctx, cancel := s.teamCtx(ctx, closes)
+	defer cancel()
+	cctx, stop := context.WithTimeout(cctx, wait)
+	defer stop()
+	poll := s.teamJoinPoll
+	if poll <= 0 {
+		poll = DefaultJoinPoll
+	}
+	// The invite's knock key is live from the join request until the
+	// admission, for at most JoinKeyLife (the server's
+	// InviteKeyLife.BeforeAdmit): a knock the server ignores meanwhile is
+	// this clock (or the server is down), not "not admitted yet".
+	keyLive := true
+	s.lockMu()
+	if s.v != nil {
+		if it, ok := teamItem(s.v); ok && it.ID == ts.itemID {
+			if f, ok := it.Field("joined-at"); ok {
+				if n, err := strconv.ParseInt(string(f.Value), 10, 64); err == nil {
+					keyLive = ts.c.Now().Before(time.Unix(n, 0).Add(JoinKeyLife))
+				}
+			}
+		}
+	}
+	s.mu.Unlock()
+	var lastErr string
+	for {
+		_, err := s.teamSyncNow(cctx, ts, &r)
+		if s.closes.Load() != closes || errors.Is(err, ErrLocked) || errors.Is(err, client.ErrLocked) {
+			return fail(ErrLocked)
+		}
+		if errors.Is(err, client.ErrHead) || errors.Is(err, client.ErrNoHead) {
+			return teamFail(err) // the log itself is refused: not a wait
+		}
+		switch {
+		case err == nil, errors.Is(err, client.ErrTLSRefused), cctx.Err() != nil:
+			// a member now, or not yet (refused at TLS), or the wait ended
+		case errors.Is(err, client.ErrUnreachable) && keyLive:
+			return teamFail(fmt.Errorf("%w (the invite's knock key is still valid, so this computer's clock is probably off "+
+				"from the team server's by more than 90 seconds: fix it and wait again)", err))
+		default:
+			lastErr = hw.CleanText(err.Error())
+		}
+		st := ts.c.State()
+		if _, member := stMembers(st)[me]; err == nil && member {
+			var size uint64
+			if h, _ := ts.c.Head(); h != nil {
+				size = h.Head.Size
+			}
+			cerr := s.teamCommit(ts, closes, func(*vault.Vault) error {
+				e := event(audit.KindTeamJoin, &r)
+				e.Item, e.Decision, e.Action = "team "+hw.CleanText(st.Name), "allow", "admitted"
+				e.Method = fmt.Sprintf("team-join-wait: admitted, fingerprint %s, log verified from the pinned genesis to size %d", fp, size)
+				return s.appendKeyed(e)
+			})
+			if cerr != nil {
+				return teamFail(cerr)
+			}
+			return okData(map[string]any{"admitted": true, "fingerprint": fp, "log_size": size})
+		}
+		select {
+		case <-cctx.Done():
+			if s.closes.Load() != closes {
+				return fail(ErrLocked)
+			}
+			out := map[string]any{"admitted": false, "fingerprint": fp}
+			if lastErr != "" {
+				out["last_error"] = lastErr
+			}
+			if !keyLive {
+				out["note"] = "the invite's knock key has lapsed (14 days after the join request with no admission): ask for a new invite"
+			}
+			return okData(out)
+		case <-time.After(poll):
+		}
+	}
+}
+
+// joinCommit re-takes s.mu for team-join: no lock since closes and, with
+// pub, the identity item is still the one holding pub. Unlike teamCommit
+// it does not need "no session": any team op from a local socket may load
+// the new identity in between (B2).
+func (s *Server) joinCommit(closes uint64, pub *identity.Public, fn func(v *vault.Vault) error) error {
+	s.lockMu()
+	defer s.mu.Unlock()
+	if s.v == nil || s.closes.Load() != closes {
+		return ErrLocked
+	}
+	if pub != nil {
+		it, ok := teamItem(s.v)
+		if !ok {
+			return errNoTeam
+		}
+		sign := unb64(reveal(s.v, it, "sign-key"))
+		same := len(sign) == ed25519.PrivateKeySize && bytes.Equal(ed25519.PrivateKey(sign).Public().(ed25519.PublicKey), pub.Sign)
+		secmem.Wipe(sign)
+		if !same {
+			return fmt.Errorf("%w: the team identity changed during the join", ErrConflict)
+		}
+	}
+	return fn(s.v)
+}
+
+// teamUndoJoin deletes the identity item team-join wrote if it is still
+// the one with pub and no session uses it.
+func (s *Server) teamUndoJoin(closes uint64, pub identity.Public) error {
+	s.lockMu()
+	defer s.mu.Unlock()
+	if s.v == nil || s.closes.Load() != closes {
+		return ErrLocked
+	}
+	it, ok := teamItem(s.v)
+	if !ok {
+		return nil
+	}
+	sign := unb64(reveal(s.v, it, "sign-key"))
+	defer secmem.Wipe(sign)
+	if len(sign) != ed25519.PrivateKeySize || !bytes.Equal(ed25519.PrivateKey(sign).Public().(ed25519.PublicKey), pub.Sign) {
+		return nil
+	}
+	if s.team != nil {
+		s.wipe.unpark(s.team.parked)
+		s.team.c.Wipe()
+		close(s.team.stop)
+		s.team = nil
+	}
+	if err := s.v.Delete(it.ID); err != nil {
+		return err
+	}
+	return saveVault(s.v)
+}
+
+// teamUnfinished says whether v's team identity is unfinished: founding
+// due, or a join the server never confirmed. s.mu held.
+func teamUnfinished(it vault.Item) (bool, string) {
+	if _, ok := it.Field("founding"); ok {
+		return true, "founding not finished"
+	}
+	if _, ok := it.Field("joining"); ok {
+		return true, "join not completed"
+	}
+	return false, "active member"
+}
+
+// teamUnfinishedLocked is teamUnfinished, except that a join the loaded
+// session's verified log already admitted is active. s.mu held.
+func (s *Server) teamUnfinishedLocked(it vault.Item) (bool, string) {
+	unfinished, state := teamUnfinished(it)
+	if _, joining := it.Field("joining"); joining && s.team != nil && s.team.itemID == it.ID {
+		if _, _, ok := s.team.c.Member(wire.KeyID(s.team.c.Keys().Public().Sign)); ok {
+			return false, "active member"
+		}
+	}
+	return unfinished, state
+}
+
+// opTeamReset (R35) removes this vault's team identity and its cached
+// grants. Without abandon=1 only an unfinished identity (founding due, or
+// a join not completed); abandon=1 also removes an active member identity,
+// after a prompt that warns so. Presence prompt; keyed audit before the
+// delete.
+//
+// For a "joining" identity the op first syncs, before the prompt and
+// bounded by 2*client.RequestTimeout, to check whether the verified log
+// admitted the member. If the log shows it, or the check cannot complete
+// (load or sync error: the server unreachable, or the join not admitted,
+// which the server does not tell apart), the identity counts as possibly
+// active: abandon=1 and the ABANDON prompt are needed.
+func (s *Server) opTeamReset(ctx context.Context, r policy.Requester, q *Request) Response {
+	abandon := q.Args["abandon"] == "1"
+	checked := true
+	s.lockMu()
+	var ts *teamSession
+	joining := false
+	if s.v != nil && !s.v.Wiped() {
+		if it, ok := teamItem(s.v); ok {
+			if _, joining = it.Field("joining"); joining {
+				var lerr error
+				ts, lerr = s.loadTeamLocked()
+				checked = lerr == nil
+			}
+		}
+	}
+	s.mu.Unlock()
+	if ts != nil {
+		sctx, cancel := context.WithTimeout(ctx, 2*client.RequestTimeout)
+		_, serr := s.teamSyncNow(sctx, ts, &r)
+		cancel()
+		checked = serr == nil
+	}
+	s.lockMu()
+	closes := s.closes.Load()
+	if s.v == nil || s.v.Wiped() {
+		s.deniedLocked(r, q)
+		s.mu.Unlock()
+		return fail(ErrLocked)
+	}
+	it, ok := teamItem(s.v)
+	if !ok {
+		s.mu.Unlock()
+		return fail(errNoTeam)
+	}
+	unfinished, state := s.teamUnfinishedLocked(it)
+	if _, stillJoining := it.Field("joining"); unfinished && stillJoining && (!joining || !checked) {
+		unfinished, state = false, "admission could not be checked"
+	}
+	name := hw.CleanText(string(reveal(s.v, it, "team-name")))
+	grants := 0
+	for _, gi := range s.v.Items() {
+		if gi.Type == vault.TypeTeamGrant {
+			grants++
+		}
+	}
+	v, itemID := s.v, it.ID
+	s.touchLocked()
+	s.mu.Unlock()
+	if !unfinished && !abandon {
+		if state != "active member" {
+			return fail(fmt.Errorf("%w: the team identity's admission could not be checked (server unreachable, or the join not admitted yet); abandon=1 removes it", ErrExists))
+		}
+		return fail(fmt.Errorf("%w: this vault holds an active team identity; abandon=1 removes it", ErrExists))
+	}
+	reason := fmt.Sprintf("reset: delete this vault's unfinished identity for team %q (%s) and %d cached grants", name, state, grants)
+	action := "reset"
+	if !unfinished {
+		action = "abandon"
+		what := "this device's ACTIVE member identity"
+		if state != "active member" {
+			what = "this device's identity, which may be an ACTIVE member (admission could not be checked),"
+		}
+		reason = fmt.Sprintf("ABANDON team %q: delete %s and %d cached grants. "+
+			"This cannot be undone: the keys are gone, the team still lists you until an admin removes you, "+
+			"and rejoining needs a new invite", name, what, grants)
+	}
+	label := "team " + name
+	if err := s.teamConfirm(ctx, v, r, label, reason); err != nil {
+		return s.preRefuse(r, "team-reset", label, err)
+	}
+	s.lockMu()
+	defer s.mu.Unlock()
+	if s.v == nil || s.v.Wiped() || s.closes.Load() != closes {
+		return fail(ErrLocked)
+	}
+	cur, ok := teamItem(s.v)
+	if !ok || cur.ID != itemID {
+		return fail(fmt.Errorf("%w: the team identity changed during the prompt", ErrConflict))
+	}
+	if now, _ := s.teamUnfinishedLocked(cur); action == "reset" && !now {
+		return fail(fmt.Errorf("%w: the team identity changed during the prompt", ErrConflict))
+	}
+	e := event(audit.KindTeamReset, &r)
+	e.Item, e.Decision, e.Action, e.Method = label, "allow", action, fmt.Sprintf("team-reset: %s, %d cached grants", state, grants)
+	if err := s.appendKeyed(e); err != nil {
+		return fail(err)
+	}
+	if s.team != nil {
+		s.wipe.unpark(s.team.parked)
+		s.team.c.Wipe()
+		close(s.team.stop)
+		s.team = nil
+	}
+	for _, gi := range s.v.Items() {
+		if gi.Type == vault.TypeTeamGrant {
+			if err := s.v.Delete(gi.ID); err != nil {
+				return fail(err)
+			}
+		}
+	}
+	if err := s.v.Delete(cur.ID); err != nil {
+		return fail(err)
+	}
+	if err := saveVault(s.v); err != nil {
+		return fail(err)
+	}
+	return okData(map[string]string{"reset": action})
+}
+
+// JoinInfo describes a join request waiting in the inbox.
+type JoinInfo struct {
+	ID          string    `json:"id"`
+	Name        string    `json:"name"` // self-asserted
+	Fingerprint string    `json:"fingerprint"`
+	Time        time.Time `json:"time"`
+	Scope       string    `json:"scope,omitempty"`      // the scope the invite names
+	InvitedBy   string    `json:"invited_by,omitempty"` // the admin who signed the invite
+}
+
+func joinID(b []byte) string { h := wire.KeyID(b); return hex.EncodeToString(h[:8]) }
+
+// opTeamAdmitList lists the join requests in the inbox, with the scope
+// and the inviting admin from the signed invite approval each carries.
+func (s *Server) opTeamAdmitList(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, _, _, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	out := []JoinInfo{}
+	for _, b := range ts.c.Inbox().Joins {
+		ji, err := ts.c.DescribeJoin(b)
+		if ji.Name == "" {
+			continue // undecodable
+		}
+		info := JoinInfo{ID: joinID(b), Name: hw.CleanText(ji.Name), Fingerprint: identity.Fingerprint(ts.c.TeamID(), ji.Public),
+			Time: ji.Time, Scope: hw.CleanText(ji.Scope), InvitedBy: hw.CleanText(ji.InviterName)}
+		if err != nil {
+			info.InvitedBy = "(invite NOT verified: team-admit refuses it)"
+		}
+		out = append(out, info)
+	}
+	return okData(out)
+}
+
+// normFingerprint is a fingerprint as typed: letters and digits only,
+// upper case (the newcomer reads it out; dashes, spaces and case do not
+// matter).
+func normFingerprint(f string) string {
+	var b strings.Builder
+	for _, c := range strings.ToUpper(f) {
+		if c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' {
+			b.WriteRune(c)
+		}
+	}
+	return b.String()
+}
+
+// opTeamAdmit (an admin of the newcomer's scope): Args join (an id from
+// team-admit-list), fingerprint (typed by this admin as the newcomer reads
+// it out, in person or on a video call where they see each other), scope
+// (default and only allowed value when the invite names one: the
+// invite's).
+//
+// Spec §9.2, builder check Q2: each of the two admins compares the
+// fingerprint themselves. The fingerprint typed must equal the one
+// computed from the request's key, or the op refuses before any prompt
+// and signs nothing. The match is this admin's comparison, recorded as
+// "compared by this admin at T" twice before any signature is sent (B3):
+// in the keyed local audit and as a signed audit event on the server
+// (PostAudit, beside the entry). Then, after a presence prompt, the first
+// admin proposes the MemberAdd (its signature alone, pending 7 days); the
+// second admin, by this same op, adds its signature, and the server
+// appends the entry with the two. The proposer cannot be the second
+// signer, and team-cosign does not co-sign admissions.
+func (s *Server) opTeamAdmit(ctx context.Context, r policy.Requester, q *Request) Response {
+	typed := normFingerprint(q.Args["fingerprint"])
+	if typed == "" {
+		return fail(badRequest("fingerprint is required: type the one the newcomer reads out to you"))
+	}
+	ts, v, closes, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	// The current log and inbox: a co-signer signs on the head the
+	// proposal was built on.
+	if _, err := s.teamSyncNow(ctx, ts, &r); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-admit", "", "", err)
+	}
+	var jb []byte
+	for _, b := range ts.c.Inbox().Joins {
+		if joinID(b) == q.Args["join"] {
+			jb = b
+		}
+	}
+	if jb == nil {
+		return fail(fmt.Errorf("%w: no such join request", ErrNotFound))
+	}
+	ji, err := ts.c.DescribeJoin(jb)
+	if err != nil {
+		return s.teamRefuse(ts, closes, r, "team-admit", hw.CleanText(ji.Name), "", fmt.Errorf("%w: %v", client.ErrRefused, err))
+	}
+	name := hw.CleanText(ji.Name)
+	teamID := ts.c.TeamID()
+	fp := identity.Fingerprint(teamID, ji.Public)
+	if typed != normFingerprint(fp) {
+		return s.teamRefuse(ts, closes, r, "team-admit", name, "", fmt.Errorf("%w: the fingerprint typed does not match the newcomer's; "+
+			"nothing was signed (compare it again with them, in person or on a video call)", ErrBadRequest))
+	}
+	scope := ji.Scope
+	if a := q.Args["scope"]; a != "" {
+		if ji.Scope != "" && a != ji.Scope {
+			return fail(badRequest("the invite names scope %q", ji.Scope))
+		}
+		scope = a
+	}
+	if scope == "" {
+		return fail(badRequest("scope is required (the invite names none)"))
+	}
+	st := ts.c.State()
+	me := ts.c.Keys().KeyID()
+	kid := wire.KeyID(ji.Public.Sign)
+	if _, ok := st.Members[kid]; ok {
+		return fail(fmt.Errorf("%w: %q (fingerprint %s) is already a member", ErrExists, name, fp))
+	}
+	ps, err := ts.c.Pending(ctx)
+	if err != nil {
+		return s.teamRefuse(ts, closes, r, "team-admit", name, "", err)
+	}
+	var pc *client.PendingChange
+	var ma teamlog.MemberAdd
+	// Another admin's proposal for this key first: with two (proposed at
+	// once), this admin co-signs the other's rather than being told it
+	// signed already.
+	for i := range ps {
+		var m teamlog.MemberAdd
+		if ps[i].Entry.Kind == teamlog.KindMemberAdd && m.Unmarshal(ps[i].Entry.Body) == nil && m.Member.Sign.Equal(ji.Public.Sign) &&
+			(pc == nil || pc.Proposer == me) {
+			pc, ma = &ps[i], m
+		}
+	}
+	if pc == nil && !ts.c.Now().Before(ji.Time.Add(AdmitWindow)) {
+		return s.teamRefuse(ts, closes, r, "team-admit", name, "", fmt.Errorf("%w: the join request is from %s, more than 7 days ago: "+
+			"an admission proposed now could not complete while the newcomer can still reach the server; ask them for a new invite",
+			client.ErrExpired, ji.Time.UTC().Format(time.RFC3339)))
+	}
+	step := "propose"
+	if pc != nil {
+		step = "co-sign"
+		switch {
+		case pc.Proposer == me:
+			return s.teamRefuse(ts, closes, r, "team-admit", name, "", fmt.Errorf("%w: you already signed this admission; "+
+				"a second admin must compare the fingerprint and admit", client.ErrSameAdmin))
+		case !bytes.Equal(ma.Member.Marshal(), ji.Public.Marshal()) || ma.Name != ji.Name || ma.Scope != scope:
+			return s.teamRefuse(ts, closes, r, "team-admit", name, "", fmt.Errorf("%w: the pending admission (%s) is not this join request "+
+				"to scope %q", client.ErrRefused, hw.CleanText(pc.Desc), scope))
+		}
+		if err := ts.c.CheckCoSign(*pc); err != nil {
+			return s.teamRefuse(ts, closes, r, "team-admit", name, "", err)
+		}
+	}
+	reason := fmt.Sprintf("%s admitting FINGERPRINT %s (which you compared with them), who claims to be %q, to scope %q; invited by %q",
+		step, fp, name, scope, hw.CleanText(ji.InviterName))
+	if pc != nil {
+		reason += fmt.Sprintf("; proposed by %q", hw.CleanText(ts.c.MemberName(pc.Proposer)))
+	}
+	if err := s.teamConfirm(ctx, v, r, "team member, fingerprint "+fp, reason); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-admit", name, "", err)
+	}
+	at := ts.c.Now().UTC()
+	record := fmt.Sprintf("compared fingerprint %s of key %x (claims %q, scope %q) at %s; %s", fp, kid[:8], name, scope,
+		at.Format(time.RFC3339), step)
+	// B3: the comparison is on record, here and on the server, before the
+	// signature is sent.
+	err = s.teamCommit(ts, closes, func(*vault.Vault) error {
+		e := event(audit.KindTeamAdmit, &r)
+		e.Item, e.Decision, e.Action, e.Method = name, "allow", "admit", "team-admit: "+record
+		return s.appendKeyed(e)
+	})
+	if err != nil {
+		return teamFail(err)
+	}
+	if err := ts.c.PostAudit(ctx, client.AuditEvent{Kind: audit.KindTeamAdmit, Time: at.Unix(), Detail: record}); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-admit", name, "", fmt.Errorf("the comparison could not be recorded on the server; nothing was signed: %w", err))
+	}
+	if pc != nil {
+		idx, err := ts.c.CoSign(ctx, *pc)
+		if err != nil {
+			return s.teamRefuse(ts, closes, r, "team-admit", name, "", fmt.Errorf("co-signature not appended: %w", err))
+		}
+		return okData(map[string]any{"step": "admitted", "log_entry": idx, "fingerprint": fp})
+	}
+	pub := ji.Public
+	nc, err := ts.c.Propose(ctx, teamlog.KindMemberAdd, func(h teamlog.Header) []byte {
+		return teamlog.MemberAdd{Header: h, Member: pub, Name: ji.Name, Scope: scope}.Marshal()
+	})
+	if err != nil {
+		return s.teamRefuse(ts, closes, r, "team-admit", name, "", err)
+	}
+	return okData(map[string]any{"step": "proposed", "id": hex.EncodeToString(nc.ID[:]), "change": hw.CleanText(nc.Desc), "fingerprint": fp})
+}
+
+// ---- governance ----
+
+// PendingInfo describes a proposed change waiting for a second admin.
+type PendingInfo struct {
+	ID       string    `json:"id"`
+	Change   string    `json:"change"`
+	Proposer string    `json:"proposer,omitempty"`
+	Expires  time.Time `json:"expires,omitempty"`
+}
+
+// memberKey resolves a member argument: a name in the directory or a hex
+// key id.
+func memberKey(st *teamlog.State, arg string) ([32]byte, bool) {
+	if b, err := hex.DecodeString(arg); err == nil && len(b) == 32 {
+		return [32]byte(b), true
+	}
+	for id, m := range st.Members {
+		if strings.EqualFold(m.Name, arg) {
+			return id, true
+		}
+	}
+	return [32]byte{}, false
+}
+
+// opTeamPropose (admins): Args change (scope-create, scope-delete,
+// member-remove, scope-admin-add, scope-admin-remove, team-admin-add,
+// team-admin-remove), scope, member. Presence, then the entry is posted
+// as pending (7 days) for a second admin.
+func (s *Server) opTeamPropose(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, v, closes, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	st := ts.c.State()
+	if st == nil {
+		return teamFail(client.ErrNoHead)
+	}
+	scope := q.Args["scope"]
+	var key [32]byte
+	if m := q.Args["member"]; m != "" {
+		var ok bool
+		if key, ok = memberKey(st, m); !ok {
+			return fail(fmt.Errorf("%w: no such member", ErrNotFound))
+		}
+	}
+	var kind teamlog.Kind
+	var build func(h teamlog.Header) []byte
+	switch q.Args["change"] {
+	case "scope-create", "scope-delete":
+		kind = teamlog.KindScopeCreate
+		if q.Args["change"] == "scope-delete" {
+			kind = teamlog.KindScopeDelete
+		}
+		build = func(h teamlog.Header) []byte { return teamlog.ScopeChange{Header: h, Scope: scope}.Marshal() }
+	case "member-remove":
+		kind = teamlog.KindMemberRemove
+		build = func(h teamlog.Header) []byte {
+			return teamlog.MemberRemove{Header: h, Key: key, Scope: scope}.Marshal()
+		}
+	case "scope-admin-add", "scope-admin-remove":
+		kind = teamlog.KindScopeAdminAdd
+		if q.Args["change"] == "scope-admin-remove" {
+			kind = teamlog.KindScopeAdminRemove
+		}
+		build = func(h teamlog.Header) []byte {
+			return teamlog.ScopeAdminChange{Header: h, Scope: scope, Key: key}.Marshal()
+		}
+	case "team-admin-add", "team-admin-remove":
+		kind = teamlog.KindTeamAdminAdd
+		if q.Args["change"] == "team-admin-remove" {
+			kind = teamlog.KindTeamAdminRemove
+		}
+		build = func(h teamlog.Header) []byte { return teamlog.TeamAdminChange{Header: h, Key: key}.Marshal() }
+	default:
+		return fail(badRequest("change: scope-create, scope-delete, member-remove, scope-admin-add, scope-admin-remove, team-admin-add or team-admin-remove"))
+	}
+	desc := ts.c.Describe(st, teamlog.Entry{Kind: kind, Body: build(teamlog.Header{})})
+	if err := s.teamConfirm(ctx, v, r, "team "+st.Name, "propose: "+desc); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-propose", desc, "", err)
+	}
+	pc, err := ts.c.Propose(ctx, kind, build)
+	if err != nil {
+		return s.teamRefuse(ts, closes, r, "team-propose", desc, "", err)
+	}
+	err = s.teamCommit(ts, closes, func(*vault.Vault) error {
+		e := event(audit.KindTeamLog, &r)
+		e.Item, e.Decision, e.Method, e.Action = pc.Desc, "allow", "team-propose "+hex.EncodeToString(pc.ID[:8]), "propose"
+		return s.appendKeyed(e)
+	})
+	if err != nil {
+		return teamFail(err)
+	}
+	return okData(PendingInfo{ID: hex.EncodeToString(pc.ID[:]), Change: pc.Desc})
+}
+
+// opTeamPending lists the proposals waiting.
+func (s *Server) opTeamPending(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, _, _, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	ps, err := ts.c.Pending(ctx)
+	if err != nil {
+		return teamFail(err)
+	}
+	out := []PendingInfo{}
+	for _, p := range ps {
+		out = append(out, PendingInfo{ID: hex.EncodeToString(p.ID[:]), Change: hw.CleanText(p.Desc), Proposer: hw.CleanText(ts.c.MemberName(p.Proposer)),
+			Expires: time.Unix(p.Expires, 0).UTC()})
+	}
+	return okData(out)
+}
+
+// opTeamCosign (a second admin): Arg id. The decoded change is shown in
+// the presence prompt; the client refuses its own proposal, an expired
+// one, and one teamlog.Apply refuses.
+func (s *Server) opTeamCosign(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, v, closes, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	if _, err := s.teamSyncNow(ctx, ts, &r); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-cosign", "", "", err)
+	}
+	ps, err := ts.c.Pending(ctx)
+	if err != nil {
+		return teamFail(err)
+	}
+	var pc *client.PendingChange
+	for i := range ps {
+		if hex.EncodeToString(ps[i].ID[:]) == q.Args["id"] {
+			pc = &ps[i]
+		}
+	}
+	if pc == nil {
+		return s.teamRefuse(ts, closes, r, "team-cosign", q.Args["id"], "",
+			fmt.Errorf("%w: no such pending change (expired, or the log moved)", client.ErrExpired))
+	}
+	if pc.Entry.Kind == teamlog.KindMemberAdd {
+		// Builder check Q2: no signing on someone else's comparison.
+		return s.teamRefuse(ts, closes, r, "team-cosign", pc.Desc, "", badRequest("an admission is co-signed with team-admit, "+
+			"typing the fingerprint the newcomer reads out to you"))
+	}
+	if err := ts.c.CheckCoSign(*pc); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-cosign", pc.Desc, "", err)
+	}
+	reason := fmt.Sprintf("co-sign: %s (proposed by %q)", pc.Desc, ts.c.MemberName(pc.Proposer))
+	if err := s.teamConfirm(ctx, v, r, "team change", reason); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-cosign", pc.Desc, "", err)
+	}
+	// B3: the co-signature is on record before the server sees it.
+	err = s.teamCommit(ts, closes, func(*vault.Vault) error {
+		e := event(audit.KindTeamLog, &r)
+		e.Item, e.Decision, e.Method, e.Action = hw.CleanText(pc.Desc), "allow", fmt.Sprintf("team-cosign %x", pc.ID[:8]), "cosign"
+		return s.appendKeyed(e)
+	})
+	if err != nil {
+		return teamFail(err)
+	}
+	idx, err := ts.c.CoSign(ctx, *pc)
+	if err != nil {
+		return s.teamRefuse(ts, closes, r, "team-cosign", pc.Desc, "", fmt.Errorf("co-signature not appended: %w", err))
+	}
+	return okData(map[string]uint64{"log_entry": idx})
+}
+
+// ---- access ----
+
+// parseItemID parses a team item id (hex).
+func parseItemID(s string) ([16]byte, error) {
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) != 16 {
+		return [16]byte{}, badRequest("item: a team item id (32 hex digits)")
+	}
+	return [16]byte(b), nil
+}
+
+// itemLabel names a team item in prompts and the audit log.
+func itemLabel(ts *teamSession, id [16]byte, scope string) string {
+	name := ts.c.Names()[id]
+	if name == "" {
+		name = "(name not known here)"
+	}
+	return fmt.Sprintf("%s [team item %x, scope %s]", name, id[:8], scope)
+}
+
+// opTeamRequest: Args item, duration, reason.
+func (s *Server) opTeamRequest(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, _, closes, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	item, err := parseItemID(q.Args["item"])
+	if err != nil {
+		return fail(err)
+	}
+	want, err := time.ParseDuration(q.Args["duration"])
+	if err != nil || want <= 0 {
+		return fail(badRequest("duration: e.g. 1h"))
+	}
+	rid, err := ts.c.Request(ctx, item, want, q.Args["reason"])
+	if err != nil {
+		return s.teamRefuse(ts, closes, r, "team-request", "", hex.EncodeToString(item[:]), err)
+	}
+	err = s.teamCommit(ts, closes, func(*vault.Vault) error {
+		e := event(audit.KindTeamRequest, &r)
+		e.Item, e.ItemID, e.Decision, e.Method = itemLabel(ts, item, ""), hex.EncodeToString(item[:]), "allow",
+			fmt.Sprintf("team-request %x for %s", rid[:8], want)
+		return s.appendKeyed(e)
+	})
+	if err != nil {
+		return teamFail(err)
+	}
+	return okData(map[string]string{"request": hex.EncodeToString(rid[:])})
+}
+
+// RequestInfo describes an access request in the inbox.
+type RequestInfo struct {
+	ID          string `json:"id"`
+	Item        string `json:"item"`
+	Name        string `json:"name,omitempty"` // the item's name, when known here
+	Requester   string `json:"requester"`
+	Fingerprint string `json:"fingerprint"`
+	Want        string `json:"want"`
+	Reason      string `json:"reason,omitempty"`
+}
+
+// opTeamRequests lists the access requests in the inbox that verify on
+// the verified state (no I/O, no prompt; the requester's name and reason
+// are cleaned for display).
+func (s *Server) opTeamRequests(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, _, _, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	names := ts.c.Names()
+	out := []RequestInfo{}
+	for _, b := range ts.c.Inbox().Requests {
+		pr, err := ts.c.DecodeRequest(b)
+		if err != nil {
+			continue
+		}
+		out = append(out, RequestInfo{ID: hex.EncodeToString(pr.Request.RequestID[:]), Item: hex.EncodeToString(pr.Request.ItemID[:]),
+			Name: hw.CleanText(names[pr.Request.ItemID]), Requester: hw.CleanText(pr.Name), Fingerprint: pr.Fingerprint,
+			Want: pr.Request.Want.String(), Reason: hw.CleanText(pr.Reason)})
+	}
+	return okData(out)
+}
+
+func (s *Server) findRequest(ts *teamSession, id string) ([]byte, client.PendingRequest, bool) {
+	for _, b := range ts.c.Inbox().Requests {
+		pr, err := ts.c.DecodeRequest(b)
+		if err == nil && hex.EncodeToString(pr.Request.RequestID[:]) == id {
+			return b, pr, true
+		}
+	}
+	return nil, client.PendingRequest{}, false
+}
+
+// opTeamApprove (an admin of the item's scope): Args request, duration,
+// uses (default 1: one use, fetched from the server; 0 only when asked:
+// unlimited until the grant ends, kept on the device; R34), edit ("1": use+edit), reason. The
+// presence prompt names the item, the requester (grantee) and the
+// duration.
+func (s *Server) opTeamApprove(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, v, closes, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	dur, err := time.ParseDuration(q.Args["duration"])
+	if err != nil || dur <= 0 {
+		return fail(badRequest("duration: e.g. 1h"))
+	}
+	uses := uint32(1) // R34: one use unless the approver asks for more
+	if u := q.Args["uses"]; u != "" {
+		n, err := strconv.ParseUint(u, 10, 32)
+		if err != nil {
+			return fail(badRequest("uses: a number (default 1; 0: unlimited until the grant ends)"))
+		}
+		uses = uint32(n)
+	}
+	rights := items.RightsUse
+	if q.Args["edit"] == "1" {
+		rights = items.RightsEdit
+	}
+	rb, _, ok := s.findRequest(ts, q.Args["request"])
+	if !ok {
+		return fail(fmt.Errorf("%w: no such request (team-sync first)", ErrNotFound))
+	}
+	pr, err := ts.c.PrepareApprove(ctx, rb)
+	if err != nil {
+		return s.teamRefuse(ts, closes, r, "team-approve", "", hex.EncodeToString(pr.Request.ItemID[:]), err)
+	}
+	label := itemLabel(ts, pr.Version.ItemID, pr.Version.Scope)
+	usesText := fmt.Sprintf("%d uses, each fetched from the server; a revoke takes effect at once", uses)
+	if uses == 1 {
+		usesText = "one use, fetched from the server; a revoke takes effect at once"
+	}
+	if uses == 0 {
+		usesText = fmt.Sprintf("unlimited uses until %s; a revoke takes effect at the member's next sync",
+			s.teamClock()().Add(dur).UTC().Format(time.RFC3339))
+	}
+	reason := fmt.Sprintf("approve: give %q, who claims to be that member (fingerprint %s), %s access for %s, %s; their reason: %q",
+		pr.Name, pr.Fingerprint, map[uint8]string{items.RightsUse: "use", items.RightsEdit: "use+edit"}[rights], dur, usesText, hw.CleanText(pr.Reason))
+	itemHex := hex.EncodeToString(pr.Version.ItemID[:])
+	if err := s.teamConfirm(ctx, v, r, label, reason); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-approve", label, itemHex, err)
+	}
+	app, ba, err := ts.c.BuildApproval(pr, dur, uses, rights, q.Args["reason"])
+	if err != nil {
+		return s.teamRefuse(ts, closes, r, "team-approve", label, itemHex, err)
+	}
+	// B3: the approval is on record before the server sees it.
+	err = s.teamCommit(ts, closes, func(*vault.Vault) error {
+		e := event(audit.KindTeamApprove, &r)
+		e.Item, e.ItemID, e.Decision = label, itemHex, "allow"
+		e.Method = fmt.Sprintf("team-approve grant %x to %s (%s) until %s, %s",
+			app.GrantID[:8], pr.Name, pr.Fingerprint, time.Unix(app.NotAfter, 0).UTC().Format(time.RFC3339), usesText)
+		return s.appendKeyed(e)
+	})
+	if err != nil {
+		return teamFail(err)
+	}
+	if err := ts.c.PostApproval(ctx, ba); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-approve", label, itemHex, fmt.Errorf("grant %x not delivered: %w", app.GrantID[:8], err))
+	}
+	ts.c.DropRequest(rb)
+	err = s.teamCommit(ts, closes, func(v *vault.Vault) error {
+		if err := s.teamPersistLocked(v, ts); err != nil {
+			return err
+		}
+		return teamSaveLocked(v, ts)
+	})
+	if err != nil {
+		return teamFail(err)
+	}
+	return okData(map[string]string{"grant": hex.EncodeToString(app.GrantID[:])})
+}
+
+// opTeamDeny: Arg request. The request leaves the inbox; the requester is
+// not told (no grant ever arrives).
+func (s *Server) opTeamDeny(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, _, closes, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	rb, pr, ok := s.findRequest(ts, q.Args["request"])
+	if !ok {
+		return fail(fmt.Errorf("%w: no such request", ErrNotFound))
+	}
+	ts.c.DropRequest(rb)
+	err = s.teamCommit(ts, closes, func(v *vault.Vault) error {
+		if err := s.teamPersistLocked(v, ts); err != nil {
+			return err
+		}
+		e := event(audit.KindTeamDeny, &r)
+		e.Item, e.ItemID, e.Decision = itemLabel(ts, pr.Request.ItemID, ""), hex.EncodeToString(pr.Request.ItemID[:]), "deny"
+		e.Method = fmt.Sprintf("team-deny request %x by %s (%s)", pr.Request.RequestID[:8], pr.Name, pr.Fingerprint)
+		return s.appendKeyed(e)
+	})
+	return teamFail(err)
+}
+
+// opTeamRevoke: Arg grant (an admin of its scope, or its grantee).
+func (s *Server) opTeamRevoke(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, v, closes, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	gid, err := parseItemID(q.Args["grant"])
+	if err != nil {
+		return fail(badRequest("grant: a grant id (32 hex digits)"))
+	}
+	label := fmt.Sprintf("team grant %x", gid[:8])
+	if g, ok := ts.c.Cache().Get(gid); ok {
+		label += " on " + itemLabel(ts, g.ItemID, g.Scope)
+	}
+	if err := s.teamConfirm(ctx, v, r, label, "revoke "+label); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-revoke", label, "", err)
+	}
+	if err := ts.c.Revoke(ctx, gid); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-revoke", label, "", err)
+	}
+	err = s.teamCommit(ts, closes, func(v *vault.Vault) error {
+		if err := s.teamPersistLocked(v, ts); err != nil {
+			return err
+		}
+		e := event(audit.KindTeamRevoke, &r)
+		e.Item, e.Decision, e.Method = label, "allow", "team-revoke"
+		return s.appendKeyed(e)
+	})
+	return teamFail(err)
+}
+
+// GrantInfo describes a held grant.
+type GrantInfo struct {
+	ID       string    `json:"id"`
+	Item     string    `json:"item"`
+	Name     string    `json:"name,omitempty"`
+	Scope    string    `json:"scope"`
+	V        uint64    `json:"v"`
+	Uses     uint32    `json:"uses"`
+	Edit     bool      `json:"edit,omitempty"`
+	NotAfter time.Time `json:"not_after"`
+	Cached   bool      `json:"cached,omitempty"`
+	// Reason is the approval's reason, opened with this member's envelope
+	// (R40a) and cleaned for display.
+	Reason string `json:"reason,omitempty"`
+}
+
+func (s *Server) opTeamGrants(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, _, _, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	names := ts.c.Names()
+	out := []GrantInfo{}
+	for _, g := range ts.c.Cache().List() {
+		out = append(out, GrantInfo{ID: hex.EncodeToString(g.GrantID[:]), Item: hex.EncodeToString(g.ItemID[:]), Name: hw.CleanText(names[g.ItemID]),
+			Scope: hw.CleanText(g.Scope), V: g.V, Uses: g.Uses, Edit: g.Rights == items.RightsEdit, NotAfter: time.Unix(g.NotAfter, 0).UTC(),
+			Cached: ts.c.Cache().Cached(g.GrantID), Reason: hw.CleanText(ts.c.GrantReason(g))})
+	}
+	return okData(out)
+}
+
+// printableName reports whether s is a non-empty name hw.CleanText shows
+// unchanged (no control, format, bidi or invisible runes; at most 256).
+func printableName(s string) bool { return s != "" && hw.CleanText(s) == s }
+
+// opTeamPut: Args scope (new item), name (new item; an edit keeps the
+// stored one), tier (standard, sensitive), item
+// (an existing item: the next version), base (its expected current
+// version); Secret: the content. One presence prompt.
+func (s *Server) opTeamPut(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, v, closes, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	var tier items.Tier
+	switch q.Args["tier"] {
+	case "", "standard":
+		tier = items.TierStandard
+		if q.Args["item"] != "" && q.Args["tier"] == "" {
+			tier = 0 // keep
+		}
+	case "sensitive":
+		tier = items.TierSensitive
+	default:
+		return fail(badRequest("tier: standard or sensitive"))
+	}
+	var item *[16]byte
+	scope := q.Args["scope"]
+	if a := q.Args["item"]; a != "" {
+		id, err := parseItemID(a)
+		if err != nil {
+			return fail(err)
+		}
+		item = &id
+	}
+	var base uint64
+	if b := q.Args["base"]; b != "" {
+		if base, err = strconv.ParseUint(b, 10, 64); err != nil {
+			return fail(badRequest("base: a version number"))
+		}
+	}
+	name := q.Args["name"]
+	if item != nil {
+		// An edit keeps the item's exact stored name (and the client its
+		// scope): never a display form sent back, which would rename it.
+		stored := ts.c.Names()[*item]
+		switch {
+		case stored != "" && name != "" && name != stored:
+			return fail(badRequest("name: an edit keeps the item's name (renaming is not supported); omit name"))
+		case stored != "":
+			name = stored
+		case name == "":
+			return fail(badRequest("name: the item's name is not known on this device; open it once (team-get) or give its name"))
+		case !printableName(name):
+			return fail(badRequest("name: control, format, bidi or invisible characters, or more than 256, are not allowed"))
+		}
+	} else if !printableName(name) || !printableName(scope) {
+		// A new item gets a name and scope every member sees as stored
+		// (hw.CleanText leaves them unchanged): nothing unprintable or
+		// spoofable.
+		return fail(badRequest("name and scope: required, without control, format, bidi or invisible characters, at most 256 characters"))
+	}
+	if q.box == nil {
+		return fail(badRequest("the content travels in the request secret"))
+	}
+	// Content a reader could not open would cost its grant use for
+	// nothing: refused before the prompt (items.DecodeContent).
+	err = q.withSecret(func() error {
+		_, err := items.DecodeContent(q.Secret)
+		return err
+	})
+	if err != nil {
+		return fail(badRequest("content: %v", err))
+	}
+	label := fmt.Sprintf("%s [team item, scope %s]", name, scope)
+	what := "write a new team item"
+	if item != nil {
+		// An edit's prompt names the item's real scope: that of its
+		// current version, fetched and verified (signed by an author
+		// allowed to write it) before the prompt, never the server's
+		// unverified item list or the caller's argument. The write is
+		// then refused if the stored scope is another (client.PutVersion),
+		// so what is consented to is what is written.
+		cur, err := ts.c.Version(ctx, *item)
+		if err != nil {
+			return s.teamRefuse(ts, closes, r, "team-put", itemLabel(ts, *item, "(not verified)"), hex.EncodeToString(item[:]), err)
+		}
+		scope = cur.Scope
+		label = itemLabel(ts, *item, hw.CleanText(scope))
+		what = "write a new version of a team item"
+	}
+	if err := s.teamConfirm(ctx, v, r, label, what); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-put", label, "", err)
+	}
+	content := func(use func([]byte) error) error {
+		return q.withSecret(func() error { return use(q.Secret) })
+	}
+	id, ver, err := ts.c.PutVersion(ctx, scope, name, tier, content, item, base)
+	if err != nil {
+		return s.teamRefuse(ts, closes, r, "team-put", label, "", err)
+	}
+	err = s.teamCommit(ts, closes, func(v *vault.Vault) error {
+		if err := s.teamPersistLocked(v, ts); err != nil {
+			return err
+		}
+		e := event(audit.KindTeamVersion, &r)
+		e.Item, e.ItemID, e.Decision = itemLabel(ts, id, hw.CleanText(scope)), hex.EncodeToString(id[:]), "allow"
+		e.Method = fmt.Sprintf("team-put version %d", ver)
+		return s.appendKeyed(e)
+	})
+	if err != nil {
+		return teamFail(err)
+	}
+	return okData(map[string]string{"item": hex.EncodeToString(id[:]), "v": strconv.FormatUint(ver, 10)})
+}
+
+// opTeamGet (team-get, team-copy): Arg item. The usual per-use prompt,
+// then the item opens through a held grant (W fetched when not cached);
+// the use is audited here and sent to the server (PostAudit, signed).
+// Nothing is released if the local audit entry cannot be written.
+func (s *Server) opTeamGet(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, v, closes, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	item, err := parseItemID(q.Args["item"])
+	if err != nil {
+		return fail(err)
+	}
+	expired := ts.c.ExpireGrants()
+	scope := ""
+	held := false
+	for _, g := range ts.c.Cache().List() {
+		if g.ItemID == item {
+			scope, held = g.Scope, true
+		}
+	}
+	label := itemLabel(ts, item, scope)
+	if !held {
+		err := client.ErrNoGrant
+		if len(expired) > 0 {
+			err = fmt.Errorf("%w: the grant expired", client.ErrExpired)
+		}
+		_ = s.teamCommit(ts, closes, func(v *vault.Vault) error {
+			if err := s.teamPersistLocked(v, ts); err != nil {
+				return err
+			}
+			return teamSaveLocked(v, ts)
+		})
+		return s.teamRefuse(ts, closes, r, q.Op, label, hex.EncodeToString(item[:]), err)
+	}
+	action := "use"
+	if q.Op == "team-copy" {
+		action = "copy"
+	}
+	if err := s.teamConfirm(ctx, v, r, label, action+" team item"); err != nil {
+		return s.teamRefuse(ts, closes, r, q.Op, label, hex.EncodeToString(item[:]), err)
+	}
+	if s.teamCallHook != nil {
+		s.teamCallHook(q.Op)
+	}
+	// Best effort: list the items first, so a grant for a version that is
+	// no longer current is refused even on the cached path, which never
+	// asks the server (R41 covers only W fetched from the server). If the
+	// list fails, Use still applies the last listed versions.
+	_, _ = ts.c.ListItems(ctx)
+	o, err := ts.c.Use(ctx, item)
+	if err != nil {
+		if !errors.Is(err, client.ErrLocked) {
+			_ = s.teamCommit(ts, closes, func(v *vault.Vault) error {
+				if perr := s.teamPersistLocked(v, ts); perr != nil {
+					return perr
+				}
+				return teamSaveLocked(v, ts)
+			})
+		}
+		return s.teamRefuse(ts, closes, r, q.Op, label, hex.EncodeToString(item[:]), err)
+	}
+	secret := o.Secret
+	ps := s.wipe.park(secret)
+	err = s.teamCommit(ts, closes, func(v *vault.Vault) error {
+		if err := s.teamPersistLocked(v, ts); err != nil {
+			return err
+		}
+		e := event(audit.KindTeamUse, &r)
+		e.Item, e.ItemID, e.Decision, e.Action = itemLabel(ts, item, o.Scope), hex.EncodeToString(item[:]), "allow", action
+		e.Method = fmt.Sprintf("%s grant %x version %d", q.Op, o.GrantID[:8], o.V)
+		if o.Fetched {
+			e.Method += " (W fetched)"
+		}
+		return s.appendKeyed(e)
+	})
+	if !s.wipe.unpark(ps) || err != nil {
+		secmem.Wipe(secret)
+		if err == nil {
+			err = ErrLocked
+		}
+		return teamFail(err)
+	}
+	// The server's copy of the record (spec §11.1); best effort, without
+	// s.mu (the content is already released to the requester).
+	go func() {
+		pctx, cancel := context.WithTimeout(context.Background(), client.RequestTimeout)
+		defer cancel()
+		_ = ts.c.PostAudit(pctx, client.AuditEvent{Kind: audit.KindTeamUse, ItemID: item, GrantID: o.GrantID, V: o.V,
+			Time: ts.c.Now().Unix(), Detail: action})
+	}()
+	return Response{OK: true, Data: mustJSON(map[string]string{"name": o.Name, "v": strconv.FormatUint(o.V, 10)}), Secret: secret}
+}
+
+// TeamItemInfo describes a team item in the member's scopes.
+type TeamItemInfo struct {
+	ID     string `json:"id"`
+	Name   string `json:"name,omitempty"`
+	Scope  string `json:"scope"`
+	V      uint64 `json:"v"`
+	Tier   string `json:"tier"`
+	Author string `json:"author"`
+}
+
+// tierName is a tier as team-list reports it: its real name, or
+// "unknown-N" (the CLI then applies the strictest ceiling).
+func tierName(t items.Tier) string {
+	switch t {
+	case items.TierStandard:
+		return "standard"
+	case items.TierSensitive:
+		return "sensitive"
+	case items.TierTop:
+		return "top"
+	}
+	return fmt.Sprintf("unknown-%d", t)
+}
+
+func (s *Server) opTeamList(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, _, _, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	l, err := ts.c.ListItems(ctx)
+	if err != nil {
+		return teamFail(err)
+	}
+	names := ts.c.Names()
+	out := []TeamItemInfo{}
+	for _, it := range l {
+		out = append(out, TeamItemInfo{ID: hex.EncodeToString(it.ItemID[:]), Name: hw.CleanText(names[it.ItemID]), Scope: hw.CleanText(it.Scope), V: it.V,
+			Tier: tierName(items.Tier(it.Tier)), Author: hw.CleanText(ts.c.MemberName(it.Author))})
+	}
+	return okData(out)
+}
+
+// TeamStatus is the Data of team-status.
+type TeamStatus struct {
+	Team        string    `json:"team"`
+	TeamID      string    `json:"team_id"`
+	Server      string    `json:"server"`
+	Me          string    `json:"me,omitempty"`
+	Fingerprint string    `json:"fingerprint"`
+	TeamAdmin   bool      `json:"team_admin,omitempty"`
+	Scopes      []string  `json:"scopes,omitempty"`
+	AdminOf     []string  `json:"admin_of,omitempty"`
+	Members     int       `json:"members"`
+	LogSize     uint64    `json:"log_size"`
+	HeadTime    time.Time `json:"head_time,omitempty"`
+	LastSync    time.Time `json:"last_sync,omitempty"`
+	SyncError   string    `json:"sync_error,omitempty"`
+	Requests    int       `json:"requests"`
+	Joins       int       `json:"joins"`
+	Grants      int       `json:"grants"`
+	Alarms      []string  `json:"alarms,omitempty"` // verified witness alarms (N15)
+	// Clock is "clock off by N s (...)" when the newest head the server
+	// served shows this computer's clock off (Review Focus 1).
+	Clock string `json:"clock,omitempty"`
+	// Waiting is how many entries the server holds beyond the newest
+	// published head at the last sync: not yet co-signed by the
+	// witnesses (client.SyncResult.Waiting; the server's claim).
+	Waiting uint64 `json:"waiting,omitempty"`
+}
+
+// opTeamStatus answers from memory (no network I/O).
+func (s *Server) opTeamStatus(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, _, _, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	c := ts.c
+	me := c.Keys().KeyID()
+	out := TeamStatus{TeamID: hex.EncodeToString(func() []byte { t := c.TeamID(); return t[:] }()), Server: c.Addr(),
+		Fingerprint: identity.Fingerprint(c.TeamID(), c.Keys().Public()), Grants: len(c.Cache().List())}
+	if st := c.State(); st != nil {
+		out.Team, out.Members, out.TeamAdmin = st.Name, len(st.Members), st.TeamAdmins[me]
+		if m, ok := st.Members[me]; ok {
+			out.Me, out.Scopes = m.Name, m.Scopes
+		}
+		for sc, admins := range st.Scopes {
+			if admins[me] {
+				out.AdminOf = append(out.AdminOf, sc)
+			}
+		}
+		slices.Sort(out.AdminOf)
+	}
+	if h, at := c.Head(); h != nil {
+		out.LogSize, out.HeadTime, out.LastSync = h.Head.Size, time.Unix(h.Head.Time, 0).UTC(), at
+	}
+	out.Waiting = c.Waiting()
+	if off, ok := c.ClockOffset(); ok {
+		dir := "ahead of"
+		if off < 0 {
+			dir, off = "behind", -off
+		}
+		out.Clock = fmt.Sprintf("clock off by %d s (at least: this computer's clock is %s the team server's, from the newest head's time)",
+			int64(off/time.Second), dir)
+	}
+	in := c.Inbox()
+	out.Requests, out.Joins = len(in.Requests), len(in.Joins)
+	s.lockMu()
+	out.SyncError = hw.CleanText(ts.lastErr) // B6
+	s.mu.Unlock()
+	for _, b := range in.Alarms {
+		a, err := c.VerifyAlarm(b)
+		if err != nil {
+			continue
+		}
+		line := fmt.Sprintf("witness %x at %s: %s", a.Witness[:8], time.Unix(a.Time, 0).UTC().Format(time.RFC3339), a.Reason)
+		if a.Conflict {
+			line += " [CONFLICTS with the verified log]"
+		}
+		if len(a.Evidence) > 0 {
+			line += "; " + strings.Join(a.Evidence, "; ")
+		}
+		out.Alarms = append(out.Alarms, hw.CleanText(line))
+	}
+	return okData(out)
+}
+
+// opTeamSync syncs now.
+func (s *Server) opTeamSync(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, _, _, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	res, err := s.teamSyncNow(ctx, ts, &r)
+	if err != nil {
+		return teamFail(err)
+	}
+	out := map[string]any{"log_size": res.Head.Size, "granted": len(res.Granted), "removed": len(res.Removed),
+		"requests": res.Requests, "joins": res.Joins, "alarms": len(res.Alarms)}
+	if res.Waiting > 0 {
+		out["waiting"] = res.Waiting
+	}
+	return okData(out)
+}
+
+func mustJSON(v any) []byte {
+	r := okData(v)
+	return r.Data
+}
+
+// handleTeam dispatches the team ops.
+func (s *Server) handleTeam(ctx context.Context, r policy.Requester, q *Request) (Response, bool) {
+	ops := map[string]func(context.Context, policy.Requester, *Request) Response{
+		"team-found-start": s.opTeamFoundStart, "team-found-join": s.opTeamFoundJoin, "team-found-finish": s.opTeamFoundFinish,
+		"team-status": s.opTeamStatus, "team-sync": s.opTeamSync, "team-invite": s.opTeamInvite, "team-invite-cancel": s.opTeamInviteCancel, "team-join": s.opTeamJoin, "team-join-wait": s.opTeamJoinWait,
+		"team-admit-list": s.opTeamAdmitList, "team-admit": s.opTeamAdmit, "team-propose": s.opTeamPropose,
+		"team-pending": s.opTeamPending, "team-cosign": s.opTeamCosign, "team-request": s.opTeamRequest,
+		"team-approve": s.opTeamApprove, "team-deny": s.opTeamDeny, "team-revoke": s.opTeamRevoke,
+		"team-grants": s.opTeamGrants, "team-put": s.opTeamPut, "team-get": s.opTeamGet, "team-copy": s.opTeamGet,
+		"team-list": s.opTeamList, "team-reset": s.opTeamReset, "team-requests": s.opTeamRequests,
+	}
+	op, ok := ops[q.Op]
+	if !ok {
+		return Response{}, false
+	}
+	return op(ctx, r, q), true
+}

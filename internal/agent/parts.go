@@ -48,6 +48,11 @@ func encodeParts(ps []Part) []byte {
 	return b
 }
 
+// EncodeParts is encodeParts for callers outside the package (the CLI
+// frames a multi-part Request.Secret with it, e.g. team-found-start's
+// token and knock). The caller wipes the result.
+func EncodeParts(ps []Part) []byte { return encodeParts(ps) }
+
 // decodeParts parses an encodeParts encoding strictly: the count at most
 // maxParts, every name 1..maxPartName bytes and unique, every length
 // within the input, and nothing left over. The values alias sec (wiping

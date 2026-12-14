@@ -1,19 +1,53 @@
 package main_test
 
-// Guard for ruling R16: coffer has no network transport. Its only sockets
+// Guard for ruling R16, as amended by the team-sharing project (spec §15,
+// ruling R6): network code exists only in the team network packages
+// (netDirs below):
+//
+//   - internal/team/transport, internal/team/server and cmd/coffer-server:
+//     crypto/tls, and TCP dial and listen;
+//   - internal/team/client: crypto/tls and TCP dial only (no listen);
+//   - internal/team/witness: TCP dial only, through transport.Dial (the
+//     witness of spec §9.3 is a client of the team server, like
+//     internal/team/client; no crypto/tls import and no listen). Only
+//     cmd/coffer-server links it.
+//
+// Everywhere else coffer has no network transport. Its only other sockets
 // are the local agent endpoints of package internal/ipc (Unix sockets; named
 // pipes via x/sys/windows on Windows), the D-Bus bus sockets of package
 // internal/dbus (Unix sockets only), plus the swtpm simulator socket of
 // the test harness in internal/tpm2 (a file built only with tag swtpm).
+// net/http, net/smtp and net/rpc stay forbidden everywhere, the team
+// packages included (no HTTP anywhere).
 //
-//   - TestNoNetworkImports: no package linked into coffer (for windows, linux
-//     and darwin, with and without test hooks) is net/http(/...), crypto/tls,
-//     net/smtp or net/rpc(/...).
+//   - TestNoNetworkImports, for windows, linux and darwin, with and without
+//     test hooks:
+//     (a) no package linked into any coffer binary is net/http(/...),
+//     net/smtp or net/rpc(/...);
+//     (b) import-graph rule (graphViolations): starting from every module
+//     package outside netDirs (so every package of the personal binaries
+//     cmd/coffer and cmd/cofferprobe, and every library package), following
+//     imports, no path reaches crypto/tls(/...) or a netDirs package, with
+//     one exception: an edge into internal/team/client from a package
+//     listed in clientImporters (the agent, since Task 10). That edge is
+//     the only sanctioned way for the personal binary to link network code; the walk does not continue
+//     past it, because internal/team/client is itself scanned by
+//     TestNoNetworkCalls. Instead, the import closure of
+//     internal/team/client is walked on its own: it may reach crypto/tls
+//     and internal/team/transport, but no other netDirs package (the
+//     server, cmd/coffer-server). So the personal binary can link at most
+//     the client and the transport; the client's source cannot call
+//     transport.Listen (source scan).
 //   - TestNoNetworkCalls: a source scan of every non-test .go file of the
 //     module (all GOOS / build tags: the parser ignores constraints) finds no
-//     such import, no net.Dial* / net.Listen* / net.Dialer / net.ListenConfig
-//     / net.File* outside internal/ipc and internal/dbus, only literal "unix"
-//     networks inside them (internal/dbus: Dial and DialTimeout only; and
+//     forbidden import (crypto/tls only in netDirs), no net.Dial* /
+//     net.Listen* / net.Dialer / net.ListenConfig / net.File* outside
+//     internal/ipc, internal/dbus and netDirs, in netDirs only TCP (a literal
+//     "tcp", "tcp4" or "tcp6" network for net.Dial / DialTimeout / DialTCP /
+//     Listen / ListenTCP; net.Dialer; net.ListenConfig) and no listening
+//     (net.Listen*, net.ListenConfig, tls.Listen / NewListener / Server, or
+//     transport.Listen) where only dial is allowed, only literal "unix"
+//     networks inside internal/ipc and internal/dbus (internal/dbus: Dial and DialTimeout only; and
 //     inside internal/tpm2 files whose build constraint requires
 //     the swtpm tag: the test-only simulator harness), no name resolution (net.Lookup*, net.Resolver, net.DefaultResolver:
 //     DNS is network I/O) anywhere, no raw socket syscalls and no SSH
@@ -27,6 +61,18 @@ package main_test
 //     with cgo (the machw build).
 //
 // Known limits, by design:
+//   - The personal binary links package net (internal/ipc uses it), so the
+//     net package's TCP dial code is in it; no source outside netDirs calls
+//     it (TestNoNetworkCalls).
+//   - Team addresses are literal IP:port only (ruling R22): transport.Dial
+//     parses them with netip.ParseAddrPort and refuses host names, so no
+//     resolver runs (tested in the transport package); explicit name
+//     resolution stays forbidden everywhere (above). The scan cannot see
+//     the address strings passed to Dialer methods, so this rule lives in
+//     transport.Dial and its tests.
+//   - Inside netDirs, the network argument of methods (net.Dialer.Dial*,
+//     net.ListenConfig.Listen) is not checked; only package-level net calls
+//     are. Code review covers those few call sites.
 //   - The binary links golang.org/x/crypto/ssh (key parsing and the agent
 //     protocol), which contains TCP client code (ssh.Dial). It is linked but
 //     unreachable: no coffer source calls it (checked above).
@@ -53,14 +99,141 @@ import (
 )
 
 // forbiddenImport reports whether import path p is a network protocol
-// package coffer must not use.
+// package: forbidden outside netDirs.
 func forbiddenImport(p string) bool {
-	for _, f := range []string{"net/http", "crypto/tls", "net/smtp", "net/rpc"} {
+	return alwaysForbidden(p) || hasPathPrefix(p, "crypto/tls")
+}
+
+// alwaysForbidden reports whether import path p is a network protocol
+// package no coffer package may use, netDirs included (no HTTP anywhere).
+func alwaysForbidden(p string) bool {
+	for _, f := range []string{"net/http", "net/smtp", "net/rpc"} {
 		if hasPathPrefix(p, f) {
 			return true
 		}
 	}
 	return false
+}
+
+// netRights says what network code a netDirs directory may hold.
+type netRights struct{ tls, dial, listen bool }
+
+// netDirs are the module directories (with their subdirectories) allowed
+// to hold network code (ruling R6). Everything else stays network-free.
+var netDirs = map[string]netRights{
+	"internal/team/transport": {tls: true, dial: true, listen: true},
+	"internal/team/server":    {tls: true, dial: true, listen: true},
+	"internal/team/client":    {tls: true, dial: true},
+	// The witness (spec §9.3) dials the server through transport.Dial as a
+	// client, like internal/team/client; it needs no crypto/tls import of
+	// its own and never listens.
+	"internal/team/witness": {dial: true},
+	"cmd/coffer-server":     {tls: true, dial: true, listen: true},
+}
+
+// teamClientPkg is the one network package the personal binary may link,
+// and only through the edges in clientImporters.
+const teamClientPkg = "coffer/internal/team/client"
+
+// clientImporters lists the module packages outside netDirs allowed to
+// import teamClientPkg: the agent's team module (Task 10), which keeps no
+// network code of its own (TestNoNetworkCalls scans it like any other
+// package). Adding an entry is a reviewed change to this guard.
+var clientImporters = map[string]bool{
+	"coffer/internal/agent": true,
+}
+
+// fileRights returns the rights of the netDirs directory holding file rel
+// (slash-separated, relative to the module root).
+func fileRights(rel string) (netRights, bool) {
+	dir := rel
+	if i := strings.LastIndexByte(rel, '/'); i >= 0 {
+		dir = rel[:i]
+	}
+	for d, r := range netDirs {
+		if hasPathPrefix(dir, d) {
+			return r, true
+		}
+	}
+	return netRights{}, false
+}
+
+// netPkg reports whether module import path p is in netDirs.
+func netPkg(p string) bool {
+	for d := range netDirs {
+		if hasPathPrefix(p, "coffer/"+d) {
+			return true
+		}
+	}
+	return false
+}
+
+// graphViolations applies rule (b) to an import graph (import path ->
+// direct imports): from every module package outside netDirs, no import
+// path may reach crypto/tls or a netDirs package, except an edge into
+// teamClientPkg from a package in allowClient, past which the walk does
+// not continue.
+func graphViolations(graph map[string][]string, allowClient map[string]bool) []string {
+	var v []string
+	seen := map[string]bool{}
+	reported := map[string]bool{}
+	var queue []string
+	for p := range graph {
+		if inModule(p) && !netPkg(p) {
+			seen[p] = true
+			queue = append(queue, p)
+		}
+	}
+	for len(queue) > 0 {
+		u := queue[0]
+		queue = queue[1:]
+		for _, w := range graph[u] {
+			var msg string
+			switch {
+			case netPkg(w) && w == teamClientPkg && allowClient[u] && inModule(u):
+				continue // the sanctioned edge; client is scanned on its own
+			case netPkg(w):
+				msg = fmt.Sprintf("%s imports network package %s", u, w)
+			case forbiddenImport(w):
+				msg = fmt.Sprintf("%s imports %s", u, w)
+			default:
+				if !seen[w] {
+					seen[w] = true
+					queue = append(queue, w)
+				}
+				continue
+			}
+			if !reported[msg] {
+				reported[msg] = true
+				v = append(v, msg)
+			}
+		}
+	}
+	// What the sanctioned edge links: the closure of the team client may
+	// hold crypto/tls and the transport, but no other team network package
+	// (the server's listener, cmd/coffer-server, a client subpackage).
+	// Checked whether or not clientImporters is empty.
+	seen = map[string]bool{teamClientPkg: true}
+	queue = []string{teamClientPkg}
+	for len(queue) > 0 {
+		u := queue[0]
+		queue = queue[1:]
+		for _, w := range graph[u] {
+			if netPkg(w) && w != teamClientPkg && w != transportPkg {
+				msg := fmt.Sprintf("%s imports %s (the team client may link only the transport)", u, w)
+				if !reported[msg] {
+					reported[msg] = true
+					v = append(v, msg)
+				}
+				continue
+			}
+			if !seen[w] {
+				seen[w] = true
+				queue = append(queue, w)
+			}
+		}
+	}
+	return v
 }
 
 // netEndpoint lists the net package identifiers that open or wrap sockets.
@@ -69,6 +242,45 @@ var netEndpoint = map[string]bool{
 	"Listen": true, "ListenPacket": true, "ListenTCP": true, "ListenUDP": true, "ListenIP": true,
 	"ListenUnix": true, "ListenUnixgram": true, "ListenMulticastUDP": true,
 	"Dialer": true, "ListenConfig": true, "FileConn": true, "FileListener": true, "FilePacketConn": true,
+}
+
+// tlsListen are the crypto/tls functions that act as a server.
+var tlsListen = map[string]bool{"Listen": true, "NewListener": true, "Server": true}
+
+// transportPkg is the team transport (its Listen is a listener).
+const transportPkg = "coffer/internal/team/transport"
+
+// netDirCall checks a net package identifier used in a netDirs file with
+// rights r: TCP only (tcp is whether its call has a literal TCP network),
+// dial and listen only where allowed. It returns "" if allowed.
+func netDirCall(sel string, r netRights, tcp bool) string {
+	switch sel {
+	case "Dial", "DialTimeout", "DialTCP":
+		if !r.dial {
+			return "dialing is not allowed here"
+		}
+		if !tcp {
+			return `the network must be a literal "tcp", "tcp4" or "tcp6"`
+		}
+	case "Dialer":
+		if !r.dial {
+			return "dialing is not allowed here"
+		}
+	case "Listen", "ListenTCP":
+		if !r.listen {
+			return "listening is not allowed here"
+		}
+		if !tcp {
+			return `the network must be a literal "tcp", "tcp4" or "tcp6"`
+		}
+	case "ListenConfig":
+		if !r.listen {
+			return "listening is not allowed here"
+		}
+	default:
+		return "TCP only"
+	}
+	return ""
 }
 
 // netResolve reports whether a net package identifier does name resolution
@@ -163,6 +375,8 @@ func scanNet(rel string, src []byte) ([]string, error) {
 	// can only be built with the swtpm (test harness) tag.
 	inIPC := strings.HasPrefix(rel, "internal/ipc/") || strings.HasPrefix(rel, "internal/dbus/") ||
 		(strings.HasPrefix(rel, "internal/tpm2/") && requiresTag(f, "swtpm"))
+	// TCP dial (and listen, where allowed) in the team network packages.
+	rights, inNet := fileRights(rel)
 	var v []string
 	bad := func(n ast.Node, format string, a ...any) {
 		v = append(v, fset.Position(n.Pos()).String()+": "+fmt.Sprintf(format, a...))
@@ -170,10 +384,10 @@ func scanNet(rel string, src []byte) ([]string, error) {
 	names := map[string]string{} // local name -> import path, for net and rawSocket packages
 	for _, im := range f.Imports {
 		p, _ := strconv.Unquote(im.Path.Value)
-		if forbiddenImport(p) {
+		if alwaysForbidden(p) || (forbiddenImport(p) && !rights.tls) {
 			bad(im, "imports %s", p)
 		}
-		if p != "net" && rawSocket[p] == nil {
+		if p != "net" && p != "crypto/tls" && p != transportPkg && rawSocket[p] == nil {
 			continue
 		}
 		name := p[strings.LastIndexByte(p, '/')+1:]
@@ -187,16 +401,23 @@ func scanNet(rel string, src []byte) ([]string, error) {
 		names[name] = p
 	}
 	scanNetLiterals(f, bad)
-	// Calls inside internal/ipc whose network is the literal "unix".
+	// Calls whose network is the literal "unix" (internal/ipc) or a TCP
+	// literal (netDirs).
 	unixCall := map[*ast.SelectorExpr]bool{}
+	tcpCall := map[*ast.SelectorExpr]bool{}
 	ast.Inspect(f, func(n ast.Node) bool {
 		c, ok := n.(*ast.CallExpr)
 		if !ok || len(c.Args) == 0 {
 			return true
 		}
 		if s, ok := c.Fun.(*ast.SelectorExpr); ok {
-			if lit, ok := c.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING && lit.Value == `"unix"` {
-				unixCall[s] = true
+			if lit, ok := c.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+				switch lit.Value {
+				case `"unix"`:
+					unixCall[s] = true
+				case `"tcp"`, `"tcp4"`, `"tcp6"`:
+					tcpCall[s] = true
+				}
 			}
 		}
 		return true
@@ -217,6 +438,13 @@ func scanNet(rel string, src []byte) ([]string, error) {
 		switch {
 		case p == "net" && netResolve(s.Sel.Name):
 			bad(s, "net.%s (name resolution is network I/O)", s.Sel.Name)
+		case p == "net" && netEndpoint[s.Sel.Name] && inNet:
+			if msg := netDirCall(s.Sel.Name, rights, tcpCall[s]); msg != "" {
+				bad(s, "net.%s in a team network package: %s", s.Sel.Name, msg)
+			}
+		case p == "crypto/tls" && tlsListen[s.Sel.Name] && !rights.listen,
+			p == transportPkg && s.Sel.Name == "Listen" && !rights.listen:
+			bad(s, "%s.%s where listening is not allowed", p, s.Sel.Name)
 		case p == "net" && netEndpoint[s.Sel.Name]:
 			if !inIPC {
 				bad(s, "net.%s outside internal/ipc", s.Sel.Name)
@@ -351,6 +579,48 @@ func TestNetGuardCatches(t *testing.T) {
 		{"unix dial in dbus", "internal/dbus/conn.go", `package dbus; import "net"; func f() { net.DialTimeout("unix", "/run/dbus/system_bus_socket", 0) }`, 0},
 		{"net types outside ipc", "internal/agent/a.go", `package a; import "net"; var _ net.Conn; var _ = net.ErrClosed`, 0},
 		{"ssh agent protocol", "internal/sshagent/k.go", `package s; import "golang.org/x/crypto/ssh"; var _ = ssh.ParsePublicKey`, 0},
+		// Ruling R6: network code only in the team network packages.
+		{"tls in transport", "internal/team/transport/t.go", `package transport; import "crypto/tls"; var _ = tls.Client`, 0},
+		{"tls in a transport subpackage", "internal/team/transport/x/t.go", `package x; import _ "crypto/tls"`, 0},
+		{"tls in server", "internal/team/server/s.go", `package server; import _ "crypto/tls"`, 0},
+		{"tls in client", "internal/team/client/c.go", `package client; import _ "crypto/tls"`, 0},
+		{"tls in coffer-server", "cmd/coffer-server/main.go", `package main; import _ "crypto/tls"`, 0},
+		{"tcp dial and listen in transport", "internal/team/transport/t.go",
+			`package transport; import "net"; var d net.Dialer; func f() { net.Listen("tcp", ":1"); net.DialTimeout("tcp6", "h:1", 0) }`, 0},
+		{"tcp dial in client", "internal/team/client/c.go",
+			`package client; import "net"; var d net.Dialer; func f() { net.Dial("tcp", "h:1") }`, 0},
+		{"tcp listen in server", "internal/team/server/s.go", `package server; import "net"; var lc net.ListenConfig; func f() { net.ListenTCP("tcp", nil) }`, 0},
+		{"transport listen in server", "internal/team/server/s.go",
+			`package server; import "coffer/internal/team/transport"; func f() { transport.Listen(":1", nil, nil) }`, 0},
+		{"tls in teamlog", "internal/team/teamlog/x.go", `package teamlog; import "crypto/tls"; var _ = tls.Client`, 1},
+		{"tls in knock", "internal/team/knock/x.go", `package knock; import _ "crypto/tls"`, 1},
+		{"tls in vault", "internal/vault/v.go", `package vault; import "crypto/tls"; var _ = tls.Client`, 1},
+		{"tls in coffer", "cmd/coffer/main.go", `package main; import _ "crypto/tls"`, 1},
+		{"tls in a transport look-alike", "internal/team/transportx/t.go", `package transportx; import _ "crypto/tls"`, 1},
+		{"tls in a coffer-server look-alike", "cmd/coffer-serverx/m.go", `package main; import _ "crypto/tls"`, 1},
+		{"tcp dial in teamlog", "internal/team/teamlog/x.go", `package teamlog; import "net"; func f() { net.Dial("tcp", "h:1") }`, 1},
+		{"listen in client", "internal/team/client/c.go", `package client; import "net"; func f() { net.Listen("tcp", ":1") }`, 1},
+		{"listen config in client", "internal/team/client/c.go", `package client; import "net"; var lc net.ListenConfig`, 1},
+		{"tls server in client", "internal/team/client/c.go", `package client; import "crypto/tls"; var _ = tls.Server`, 1},
+		{"tls listener in client", "internal/team/client/c.go", `package client; import t "crypto/tls"; var _ = t.NewListener`, 1},
+		{"transport listen in client", "internal/team/client/c.go",
+			`package client; import "coffer/internal/team/transport"; func f() { transport.Listen(":1", nil, nil) }`, 1},
+		{"http in transport", "internal/team/transport/t.go", `package transport; import _ "net/http"`, 1},
+		{"rpc in server", "internal/team/server/s.go", `package server; import _ "net/rpc"`, 1},
+		{"dns lookup in transport", "internal/team/transport/t.go", `package transport; import "net"; func f() { net.LookupHost("h") }`, 1},
+		{"udp in transport", "internal/team/transport/t.go", `package transport; import "net"; func f() { net.ListenPacket("udp", ":1") }`, 1},
+		{"udp dial in transport", "internal/team/transport/t.go", `package transport; import "net"; func f() { net.Dial("udp", "h:1") }`, 1},
+		{"variable network in transport", "internal/team/transport/t.go", `package transport; import "net"; func f(n string) { net.Listen(n, ":1") }`, 1},
+		{"unix listen in transport", "internal/team/transport/t.go", `package transport; import "net"; func f() { net.ListenUnix("unix", nil) }`, 1},
+		{"file conn in transport", "internal/team/transport/t.go", `package transport; import "net"; func f() { net.FileConn(nil) }`, 1},
+		{"raw socket in server", "internal/team/server/s.go", `package server; import "syscall"; func f() { syscall.Socket(2, 1, 0) }`, 1},
+		{"ssh dial in client", "internal/team/client/c.go", `package client; import "golang.org/x/crypto/ssh"; func f() { ssh.Dial("tcp", "h:22", nil) }`, 1},
+		{"transport dial in witness", "internal/team/witness/w.go",
+			`package witness; import "coffer/internal/team/transport"; func f() { transport.Dial(nil, "", nil, nil) }`, 0},
+		{"tls in witness", "internal/team/witness/w.go", `package witness; import _ "crypto/tls"`, 1},
+		{"listen in witness", "internal/team/witness/w.go", `package witness; import "net"; func f() { net.Listen("tcp", ":1") }`, 1},
+		{"transport listen in witness", "internal/team/witness/w.go",
+			`package witness; import "coffer/internal/team/transport"; func f() { transport.Listen(":1", nil, nil) }`, 1},
 	}
 	for _, c := range cases {
 		v, err := scanNet(c.rel, []byte(c.src))
@@ -368,6 +638,84 @@ func TestNetGuardCatches(t *testing.T) {
 		if got := forbiddenImport(p); got != want {
 			t.Errorf("forbiddenImport(%q) = %v, want %v", p, got, want)
 		}
+	}
+	for p, want := range map[string]bool{"net/http": true, "net/smtp": true, "net/rpc/jsonrpc": true, "crypto/tls": false} {
+		if got := alwaysForbidden(p); got != want {
+			t.Errorf("alwaysForbidden(%q) = %v, want %v", p, got, want)
+		}
+	}
+}
+
+// TestNetGraphCatches feeds rule (b) synthetic import graphs.
+func TestNetGraphCatches(t *testing.T) {
+	const (
+		coffer    = "coffer/cmd/coffer"
+		agent     = "coffer/internal/agent"
+		vault     = "coffer/internal/vault"
+		teamlog   = "coffer/internal/team/teamlog"
+		client    = "coffer/internal/team/client"
+		transport = "coffer/internal/team/transport"
+		server    = "coffer/internal/team/server"
+		srvMain   = "coffer/cmd/coffer-server"
+	)
+	base := func() map[string][]string {
+		return map[string][]string{
+			coffer:       {agent, vault},
+			agent:        {vault, "net"},
+			vault:        {"crypto/aes"},
+			teamlog:      {"crypto/sha256"},
+			client:       {transport},
+			transport:    {"crypto/tls", teamlog, "net"},
+			server:       {transport, teamlog},
+			srvMain:      {server, client},
+			"crypto/tls": {"crypto/tls/internal/fips140tls", "net"},
+			"net":        nil,
+		}
+	}
+	cases := []struct {
+		name  string
+		edit  func(g map[string][]string)
+		allow map[string]bool
+		want  int
+	}{
+		{"team packages use tls, personal binary does not", func(map[string][]string) {}, nil, 0},
+		{"vault imports tls", func(g map[string][]string) { g[vault] = append(g[vault], "crypto/tls") }, nil, 1},
+		{"vault reaches tls through the standard library", func(g map[string][]string) {
+			g[vault] = append(g[vault], "some/std")
+			g["some/std"] = []string{"crypto/tls"}
+		}, nil, 1},
+		{"teamlog imports tls", func(g map[string][]string) { g[teamlog] = append(g[teamlog], "crypto/tls") }, nil, 1},
+		{"coffer imports transport", func(g map[string][]string) { g[coffer] = append(g[coffer], transport) }, nil, 1},
+		{"teamlog imports transport", func(g map[string][]string) { g[teamlog] = append(g[teamlog], transport) }, nil, 1},
+		{"agent imports client, not allowed", func(g map[string][]string) { g[agent] = append(g[agent], client) }, nil, 1},
+		{"agent imports client, allowed", func(g map[string][]string) { g[agent] = append(g[agent], client) },
+			map[string]bool{agent: true}, 0},
+		{"vault imports client, only agent allowed", func(g map[string][]string) { g[vault] = append(g[vault], client) },
+			map[string]bool{agent: true}, 1},
+		{"agent imports server, agent allowed for client", func(g map[string][]string) { g[agent] = append(g[agent], server) },
+			map[string]bool{agent: true}, 1},
+		{"subpackage of client is not the sanctioned edge", func(g map[string][]string) {
+			g[agent] = append(g[agent], client+"/x")
+			g[client+"/x"] = nil
+		}, map[string]bool{agent: true}, 1},
+		{"client links server through agent's edge", func(g map[string][]string) {
+			g[agent] = append(g[agent], client)
+			g[client] = append(g[client], server)
+		}, map[string]bool{agent: true}, 1},
+		{"transport imports server", func(g map[string][]string) { g[transport] = append(g[transport], server) }, nil, 1},
+		{"client imports coffer-server", func(g map[string][]string) { g[client] = append(g[client], srvMain) }, nil, 1},
+		{"server may import transport and client", func(g map[string][]string) { g[server] = append(g[server], client) }, nil, 0},
+		{"http anywhere in the graph is rule (a), not (b)", func(g map[string][]string) { g[transport] = append(g[transport], "net/http") }, nil, 0},
+	}
+	for _, c := range cases {
+		g := base()
+		c.edit(g)
+		if v := graphViolations(g, c.allow); len(v) != c.want {
+			t.Errorf("%s: %d violations %q, want %d", c.name, len(v), v, c.want)
+		}
+	}
+	if len(clientImporters) != 0 {
+		t.Log("clientImporters:", clientImporters)
 	}
 }
 
@@ -462,10 +810,22 @@ func TestNoNetworkImports(t *testing.T) {
 	for _, c := range buildConfigs() {
 		t.Run(c.goos+"/"+c.tags+"/cgo"+c.cgo, func(t *testing.T) {
 			t.Parallel()
-			for _, p := range goList(t, c.goos, c.tags, c.cgo, "-deps", "-f", "{{.ImportPath}}", "./...") {
-				if forbiddenImport(p) {
-					t.Errorf("GOOS=%s tags=%q cgo=%s: coffer links %s (R16: no network transport)", c.goos, c.tags, c.cgo, p)
+			graph := map[string][]string{}
+			for _, line := range goList(t, c.goos, c.tags, c.cgo, "-deps", "-f",
+				"{{.ImportPath}}{{range .Imports}} {{.}}{{end}}", "./...") {
+				f := strings.Fields(line)
+				graph[f[0]] = f[1:]
+				// (a) No HTTP, SMTP or RPC anywhere.
+				if alwaysForbidden(f[0]) {
+					t.Errorf("GOOS=%s tags=%q cgo=%s: coffer links %s (R16: no HTTP, SMTP or RPC)", c.goos, c.tags, c.cgo, f[0])
 				}
+			}
+			if len(graph["coffer/cmd/coffer"]) == 0 {
+				t.Fatalf("GOOS=%s tags=%q: import graph has no coffer/cmd/coffer", c.goos, c.tags)
+			}
+			// (b) Network code only through the team network packages.
+			for _, x := range graphViolations(graph, clientImporters) {
+				t.Errorf("GOOS=%s tags=%q cgo=%s: %s (R16/R6: network code outside the team network packages)", c.goos, c.tags, c.cgo, x)
 			}
 		})
 	}

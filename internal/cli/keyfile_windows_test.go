@@ -24,6 +24,20 @@ func TestRecoveryKeyFileOwnerOnlyDACL(t *testing.T) {
 	if b, err := os.ReadFile(p); err != nil || string(b) != "ABCD-EFGH-IJKL\n" {
 		t.Fatalf("content %q %v", b, err)
 	}
+	assertOwnerOnlyDACL(t, p)
+	// Exclusive: never an existing file.
+	if err := writeKeyFile(p, display); err == nil {
+		t.Fatal("overwrote an existing file")
+	}
+}
+
+// assertOwnerOnlyDACL fails t unless p's security descriptor is owned by
+// the current user and has a protected DACL of exactly one explicit
+// full-access allow for that user. Compared as SIDs, not as SDDL text:
+// SDDL abbreviates well-known accounts (the built-in Administrator, RID
+// 500, prints as "LA"), so the same descriptor has more than one spelling.
+func assertOwnerOnlyDACL(t *testing.T, p string) {
+	t.Helper()
 	sd, err := windows.GetNamedSecurityInfo(p, windows.SE_FILE_OBJECT,
 		windows.DACL_SECURITY_INFORMATION|windows.OWNER_SECURITY_INFORMATION)
 	if err != nil {
@@ -34,9 +48,6 @@ func TestRecoveryKeyFileOwnerOnlyDACL(t *testing.T) {
 		t.Fatal(err)
 	}
 	me := tu.User.Sid
-	// Compared as SIDs, not as SDDL text: SDDL abbreviates well-known
-	// accounts (the built-in Administrator, RID 500, prints as "LA"), so
-	// the same descriptor has more than one spelling.
 	sddl := sd.String()
 	if owner, _, err := sd.Owner(); err != nil || owner == nil || !owner.Equals(me) {
 		t.Fatalf("owner is not the current user %s: %s (%v)", me, sddl, err)
@@ -59,9 +70,5 @@ func TestRecoveryKeyFileOwnerOnlyDACL(t *testing.T) {
 	}
 	if strings.Contains(sddl, ";ID;") {
 		t.Fatalf("inherited ACEs: %s", sddl)
-	}
-	// Exclusive: never an existing file.
-	if err := writeKeyFile(p, display); err == nil {
-		t.Fatal("overwrote an existing file")
 	}
 }

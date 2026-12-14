@@ -18,6 +18,8 @@ today, and whether a later plan fixes it.
     §17.
 - **Plan 3** adds packaging (a signed macOS `.app`), CI and the auditor
   pack.
+- **Team sharing** (core slice: `coffer team`, `coffer-server`) adds the
+  first network code; its limits are §42 to §53.
 
 The OS programs and libraries coffer relies on at run time are listed in
 [runtime-os-components.md](runtime-os-components.md). Per-OS setup:
@@ -45,7 +47,7 @@ numbers (code comments cite them); Plan 2 items start at §14.
 | 9 | Short enrollment-request fingerprint | still open |
 | 10 | Expiry uses the clocks only | still open |
 | 11 | Restore and audit-log ownership | still open (behaviour to know) |
-| 12 | No race-detector run yet | still open (Plan 3 CI) |
+| 12 | Race detector: Linux only | partly fixed: run on Linux (WSL), 2026-12-14; not on Windows or macOS |
 | 13 | Windows file locking | still open |
 | 14 | Audit rollback window | new in Plan 2 |
 | 15 | Windows rollback counter is a DPAPI file | new in Plan 2 |
@@ -74,6 +76,19 @@ numbers (code comments cite them); Plan 2 items start at §14.
 | 38 | No downgrade to an older coffer | new in items v2 (release note) |
 | 39 | Size limits | new in items v2 |
 | 40 | Field names are in the audit log | new in items v2 |
+| 41 | What a lock wipes, and when | new (residual r4); team secrets in §52 |
+| 42 | Team server keys are files, not TPM-sealed | new in team sharing (spec §10.5 deferred) |
+| 43 | Team witnesses | new in team sharing |
+| 44 | Team sharing: what the design cannot prevent (spec §13) | new in team sharing (residual risks, by design) |
+| 45 | One admin plus the server host can open `standard` and `sensitive` items | new in team sharing (`k` = 1 in this release) |
+| 46 | One server process holds every server role | new in team sharing (shards, standbys, front nodes deferred) |
+| 47 | An invite code is a secret | new in team sharing (behaviour to know) |
+| 48 | A removed member can still knock | new in team sharing (by design, spec §10.2) |
+| 49 | Grants on the member's device: revocation, expiry and versions | new in team sharing |
+| 50 | Connection limits per source address | new in team sharing |
+| 51 | Clocks | new in team sharing |
+| 52 | Team secrets in the agent, and what a lock wipes | new in team sharing (extends §41) |
+| 53 | Smaller team-sharing limits | new in team sharing; request and approval reasons encrypted to their recipients: **fixed in this release** (rulings R40, R40a) |
 
 ## 1. Presence prompts need an open terminal
 
@@ -690,16 +705,24 @@ master key lost, Keychain item deleted) is refused with
 `hw.ErrHardwareGone`, and the remedy is `coffer restore --force <backup>`
 with the recovery key. coffer never re-creates the counter on its own.
 
-## 12. No race-detector run yet
+## 12. Race detector: Linux only
 
-**Status: still open** (Plan 3 CI).
+**Status: partly fixed** (2026-12-14).
 
 **Limit.** The agent is concurrent (locks, gate generations, refusal
-limiter, SSH pumps, OS event watchers), and the test suite has never run
-under `-race`. Ruling R11: the Windows build machine has no cgo toolchain.
+limiter, SSH pumps, OS event watchers), and so are the team client,
+server and witness. Ruling R11: the Windows build machine has no cgo
+toolchain, so `-race` cannot run there.
 
-**Fixed by.** Plan 3 CI must run `go test -race ./...` (for example on
-Linux with gcc).
+**Done.** `go test -race -count=1 ./...` (every package) and the end-to-end
+suite with race-built `coffer` and `coffer-server` binaries passed in WSL
+Ubuntu (go1.25.4, cgo) on 2026-12-14
+([verification status](verification-status.md)).
+
+**Still open.** The Windows-only and macOS-only code (Windows Hello,
+DPAPI, the Windows event window; the macOS backend) has never run under
+`-race`. Plan 3 CI should run `-race` on every OS where cgo is
+available.
 
 ## 13. Windows file locking
 
@@ -1799,3 +1822,537 @@ process that can stall that read (a FIFO is refused, but a hung mount is
 not) can keep an unlock from finishing: a denial of service of the unlock
 only. It runs before anything is decrypted, outside the agent's lock, and
 it does not delay a lock or a shutdown.
+
+## 42. Team server keys are files, not TPM-sealed
+
+`coffer-server init` writes the node TLS key (`node.key`) and the
+storage key (`storage.key`) as files readable by the service account only
+(mode 0600 on Unix; on Windows a protected DACL granting only the user).
+`serve` refuses a key file that is not owned by the user or that others
+may read (mode on Unix; owner and every allow ACE on Windows).
+Spec §10.5 asks for TPM sealing where a TPM is available; that is deferred
+to a later plan. Until then, anyone who can read those files as that
+account (or as an administrator / root) can impersonate the node and
+decrypt the stored `W_v` parts. `W_v` alone opens nothing: an item also
+needs a share of `a_v`, which the server never holds (§6.3). The bootstrap
+token is stored only as its SHA-256; the knock keys are stored encrypted
+under the storage key.
+
+**Size limits of a team item (ruling R26).** A version always fits one
+1 MiB transport frame: content is at most 768 KiB (`items.MaxContent`) and
+a scope may have at most 64 admins (`items.MaxShares`), so the largest
+signed version (`items.MaxSignedVersion`) plus the upload envelope leaves
+more than 32 KiB spare. `NewVersion` refuses larger items with
+`ErrTooLarge`, and the server's decoder refuses a larger upload ("item too
+large"). A scope with more than 64 admins cannot hold items until shares
+are split across frames.
+
+**Mailboxes (ruling R27).** A mailbox holds at most 65 536 items; a member
+deletes its own items up to a cursor with `MailAck`. Requests and
+approvals are refused when the recipient's mailbox is full. Knock keys,
+revocation notices and join requests are never refused: they evict the
+oldest request or approval, or go over the cap when every held item is one
+of them (they are bounded by rotations, one notice per grant and one per
+invite and admin). An admin who never acknowledges loses old requests to
+these, never the reverse.
+
+**One server lock (ruling R28).** One mutex serialises every state change
+and the store writes it makes (fsyncs included), which is what makes the
+version compare-and-swap and the release record exact. The per-member
+X-Wing seals of a knock rotation run outside it; their mailbox writes do
+not. A large team or a slow disk makes requests wait on each other.
+Inclusion and consistency proofs are computed outside it, on a snapshot of
+the leaf hashes.
+
+**Per-member quotas.** At most 16 of one member's access requests wait in
+one admin's mailbox (`MaxHeldRequests`); further ones are refused until the
+admin acknowledges. A member stores at most 16 MiB of audit events
+(`MaxAuditBytes`, about 4096 events of the largest size); a team of 1000
+members can therefore make the server hold 16 GiB of audit data. Notices
+the server owes a member (knock keys, revocation and approval notices) that
+cannot be delivered are queued on disk and retried every tick, at most
+1024 per member (`store.MaxOutbox`); a revocation is never refused for a
+full queue, but its notice is then lost (the grant is still revoked).
+
+**Knock keys in memory.** A dropped knock key is wiped in the server's own
+list once the new list is stored, and every key is wiped on `Close`. The
+copy handed to the knock checker for a dropped key is left to the garbage
+collector, because a handshake in progress may still read it.
+
+## 43. Team witnesses
+
+A witness (`coffer-server witness run`, spec §9.3) co-signs a tree head
+only after replaying and checking the whole team log itself. Its limits:
+
+- **Pinned to one team (ruling R29).** The witness code carries the team id
+  and the genesis entry hash; the witness refuses (with the alarm) any
+  other genesis. A witness directory serves one team for good.
+- **An alarm is permanent.** Once a witness raises the alarm it never signs
+  again, across restarts, until an operator who has investigated deletes
+  the `alarm` file in its directory. Evidence: its log, the signed alarm
+  sent to the team admins, and any refused entry kept in `evidence/`. A
+  head whose time is more than 5 minutes from the witness's clock is only
+  refused, not alarmed on: check the clocks.
+- **The knock key reaches witnesses unsealed inside TLS.** Witnesses have
+  no encryption key in the team log, so the server sends them the current
+  knock key in the clear inside the mutually authenticated TLS 1.3 session
+  (X25519MLKEM768), never through a mailbox. Keys in the current witness
+  set get it, and so do outgoing witnesses until the handover head is
+  published (below); removing a witness still rotates the knock key within
+  `RemovalBatch` (50 minutes), like removing a member.
+- **Outgoing witnesses (ruling R30).** A replaced witness still co-signs
+  the handover head (the old set's quorum is needed, R17), then stops.
+  Until that head is published the server keeps admitting it at TLS with
+  the witness operations, and it keeps fetching the current knock key, so
+  the removal's knock rotation never locks it out and the team never gets
+  stuck: a handover only waits for the outgoing quorum to come back. So a
+  removed witness, if its operator keeps it running, can reach the server
+  port until the handover head is published. Its reads are capped at the
+  handover head (ruling R31): while a handover is pending, the server's
+  candidate head covers the log only up to the witness change, and
+  GetLog, GetProofs and GetHead give an outgoing witness nothing past
+  it, so it sees no team-log entry appended after its removal. Once the
+  head is published it is refused at TLS and gets no key, and publishing
+  that head schedules another knock rotation within `RemovalBatch` (the
+  due time is on disk before the head is published, or the head is not
+  published; at load, a handover head newer than the knock key with no
+  rotation recorded rotates it once the head can no longer have been
+  published under that key); the key it last fetched lapses `KnockGrace`
+  (24 hours) after that rotation. If it misses the publication it learns
+  of it only because the server refuses it, and it logs a hint to stop it.
+- **An outgoing witness can stall a handover.** The handover head needs a
+  quorum of the old witness set too (R17), so outgoing witnesses that
+  withhold their signatures stall it, and with it every later head and
+  witness change. This is inherent to R17. Operators: keep the witness
+  quorum below the witness count, so one withholding witness can't stall
+  a handover. An admin-signed recovery witness change is carried forward
+  to a later plan.
+- **A witness offline for more than 24 hours after a knock rotation** (30
+  days, or a removal) needs a fresh witness code.
+- **What a witness operator sees (final review m-2).** A witness replays
+  the whole team log, so it reads everything the log holds in the clear:
+  the team, scope and member names, roles, public keys, the node and
+  witness sets, and when each change was made. It also holds the current
+  knock key in the clear (above), so it can pass the knock and, like any
+  key holder, fill the knock nonce cache (§50). It has no item
+  operations and no encryption key in the log, so it never sees an
+  item, a version, a grant, a reason or a mailbox.
+- **Log consistency rests on the witness quorum.** Clients accept a head
+  only with the witnesses' quorum of signatures, and each witness checks
+  that every head extends the last one it signed. But clients do not
+  compare heads with each other (no client gossip in this release), so a
+  server that colludes with a quorum of witnesses (one witness, at
+  quorum 1) can show different clients different, internally consistent
+  logs: for example hide a member removal from some clients. Each
+  client's anchor still refuses a log that does not extend the one it
+  accepted before, so a split view is caught as soon as one client sees
+  both branches. Operators: run witnesses on hosts the server operator
+  does not control, and use a quorum above 1.
+
+## 44. Team sharing: what the design cannot prevent (spec §13)
+
+**Status: new in team sharing (residual risks, by design).**
+
+Team sharing (`coffer team`, `coffer-server`; spec
+`docs/superpowers/specs/2026-12-13-team-sharing-design.md`) shares
+secrets between people, so some risks are outside what any design can
+stop. The table lists each risk of spec §13 and what this release does
+about it. "Not in this release" means the spec's control is planned and
+has not been built; it is not a claim that the risk is covered.
+
+| Risk | What limits it in this release | Not in this release |
+|---|---|---|
+| An approved person copies or photographs a secret during their grant | Grants are short: `sensitive` at most 7 days (refused above it by the CLI, the agent and the server); `approve` gives one use by default (ruling R34), and `--unlimited` needs an explicit flag and prints a warning. `sensitive` approvals must carry a reason (refused without one by the client and the server; the reason is encrypted, so the server checks only that one is present, §53). Every use raises a presence prompt and is audited on the member's device and, best effort, on the server. `coffer team copy` puts the value on the clipboard and clears it after 30 s (§28 applies). | Use without display (SSH, git, TOTP from a team item), alerts (spec §11.2), the `top` tier and its rotation flag |
+| Malware on an approved person's computer during use | Items are decrypted only for a use, after the presence prompt; a lock wipes the team secrets the agent holds (§52). | Screen-capture exclusion (project 3). Malware that can read the screen or the agent's memory sees the secret. |
+| A modified coffer keeps `D_v` past expiry | Every edit creates a new version with new `D` and `a` (spec §6.3), and the server releases `W_v` only against a valid grant for that version, so a kept `D_v` opens only the versions that were current during the grant. | — |
+| An admin plus the server host, `k` = 1 | See §45: not held in this release. | `k` ≥ 2 (spec §6.5) |
+| `k` admins collude, or an admin approves an accomplice | With `k` = 1 one admin approves alone. Every request, approval, revocation and log entry is signed by its author and attributed; each admin's fingerprint comparison at an admission is audited locally and sent to the server as a signed event. A new member needs two admins (spec §9.1). | Alerts and audit reports |
+| A removed admin keeps an old share | With `k` = 1 each admin's share of a version is `a_v` itself. A removed admin keeps `a_v` of every version written while they were an admin; with a `W_v` (which the server releases only against a grant, sealed to the grantee) that opens the version. An edit makes a new version whose `a` is split to the current admins only. | Background re-share and bulk rotation (spec §6.5): until an item is edited, its current version stays openable by a removed admin who obtains its `W_v` (for example from a colluding grantee or the server host) |
+| Someone is coerced into unlocking | Per-use audit; short grants. | The emergency stop (spec §11.3; ruling R12) |
+| A recipient copies a team item with a modified coffer | A member gets only what was granted to them, and every grant is audited. | Must-lock and no-reshare (spec §8) are not in this release |
+| A witness operator, or the server colluding with witnesses | A witness sees the team log in the clear (names, roles, public keys) and the current knock key, never item data (§43). A split view needs the server and a quorum of witnesses together; each client's anchor refuses a log that does not extend the one it accepted. | Client gossip of heads (so split views are detected without one client seeing both branches) |
+| Metadata seen by the server | Item names, field names and contents, and request and approval reasons (§53), are encrypted end to end. The server sees who connects and when, item, version and grant ids, sizes (including a reason's length and how many recipients it has), grant windows and use counts, tiers, and the team log in the clear: team, scope and member names and roles. | — |
+| A flaw in our own code | Standard primitives only (Ed25519, X-Wing, HKDF-SHA-256, AES-256-GCM, HMAC-SHA-384, SHA-256 Merkle trees per RFC 9162, TLS 1.3 from the Go standard library). The server and every client check each rule (grant validity, log rules, heads). Fuzz tests cover every decoder reachable before authentication. | **The independent cryptographic review and penetration test** required before release (spec §16) has not been done. |
+
+Server and storage keys that are files, not TPM-sealed: §42. Witnesses:
+§43.
+
+## 45. One admin plus the server host can open `standard` and `sensitive` items
+
+**Status: new in team sharing (`k` = 1 in this release; by design until
+`k` ≥ 2 exists).**
+
+An item version is opened with `a_v` (each scope admin holds it: with
+`k` = 1 a "share" is `a_v` itself) and `W_v` (the server releases it only
+against a valid grant). With one approver the server is the second party
+(spec §6.3). So:
+
+- **One admin of a scope who also controls the server host can open every
+  item of that scope**: the admin has `a_v`, and the host reads `W_v` from
+  its own storage (the storage key is a file on that host, §42). No
+  release is logged when that happens, so it **cannot be detected after
+  the fact**.
+- The server operator must therefore not be an admin of any scope, and the
+  host must be run by someone the admins do not control. This is an
+  operational control, not a technical one.
+- The enforcement classes of spec §6.3 in this release (`k` = 1, no `top`
+  tier in the CLI):
+
+| Rule | Against one dishonest person or a modified coffer | Against the server alone | Against an admin plus the server host |
+|---|---|---|---|
+| A member without a grant cannot open | cryptographic (no `a_v`, no `W_v`) | cryptographic (the server never has `a_v`) | **not held** |
+| An admin cannot open without another admin | **server-enforced only** (the admin holds `a_v`; the server refuses `W_v` without another admin's approval: an admin may not approve their own request) | cryptographic | **not held** |
+| Expiry and revocation | server-enforced for anything not yet delivered; a delivered version: §49 | — | **not held** |
+| A grant covers one version | server-enforced for `W_v` fetched from the server (refused once a newer version is current, ruling R41); cached parts of an unlimited grant: client-side only (§49) | — (the server could release an old `W_v`, but the grantee then holds only that old version's parts) | **not held** |
+| One admin cannot create a member to grant to | cryptographic (an admission needs two admins' signatures in the team log, checked by every client and witness) | cryptographic (the server cannot sign log entries) | cryptographic |
+
+Raising `k` (spec §6.5) is the real control and is not built yet.
+
+## 46. One server process holds every server role
+
+**Status: new in team sharing (spec §10.6 deferred).**
+
+`coffer-server serve` is one process on one host: it is the front node
+(knock and TLS), the log node, the only storage shard and the mailbox
+relay. The spec's shards by scope, per-shard storage keys, standbys,
+front nodes, node-set changes and shard maps are not built. Consequences:
+
+- **No redundancy.** If the host or its disk is lost, the team log, the
+  stored versions and `W_v`, the grants and the mailboxes are lost with
+  it. Members keep their verified copy of the log and their cached
+  grants, which keep working until they end (spec §10.7), and admins still
+  hold `a_v`; there is no restore procedure for the server in this
+  release, and no server backup format.
+- **One storage key** protects every scope's `W_v`: compromising the host
+  exposes all of them (each still useless without `a_v`).
+- **One mutex** serialises every state change (§42, "One server lock").
+- **One witness process per witness directory** (it takes an OS lock on
+  the directory). The witness is a separate process, meant for a host the
+  server operator does not control (§43).
+
+## 47. An invite code is a secret
+
+**Status: new in team sharing (behaviour to know).**
+
+`coffer team invite` makes a one-time code, valid 7 days
+(`server.MaxInviteLife`). It holds the server's address and node key, the
+team id and genesis hash (so the newcomer pins the team), a per-invite
+knock key (ruling R36) and the one-time join token. Whoever holds it can,
+until it is used, cancelled or expired:
+
+- pass the knock (with that invite's own key, not the team's) and
+  complete TLS into a restricted session that may only send one join
+  request (ruling R3);
+- send that join request under a name of their choosing.
+
+They cannot become a member: an admission needs two admins, each of
+whom types the fingerprint the newcomer reads out to them, in person or on
+a video call (spec §9.2). An admin who skips that comparison defeats the
+control. The code is therefore written only to a new owner-only file
+(`--out`) or a terminal, never to a pipe, and the CLI warns when a code is
+passed on the command line. `coffer team invite cancel` revokes an unused
+code at once (ruling R37). Cancelling a code that was already used, before
+the newcomer is admitted, stops the admission (final review I-2): the
+server deletes the invite and its knock key, drops any pending admission
+of that newcomer, and refuses every later one, whether proposed,
+co-signed or sent fully signed. The server admits a new key only through
+a live, used, uncancelled invite whose join request is at most
+2 × `server.PendingLife` old (ruling R43), so after a cancel the newcomer
+needs a new invite. The join request stays in the admins' inboxes (this
+release has no cancel notice), but it can no longer be admitted. A
+newcomer who is already a member cannot be cancelled: remove the member
+instead. At most 32 unused invites are open per team
+and 8 live invite knock keys per inviter (`server.MaxOpenInvites`,
+`MaxInvitesPerInviter`). Once the token is used, the invite's knock key
+keeps opening the port until the newcomer is admitted (at most
+2 × `server.PendingLife`, 14 days) and after the admission until the
+member reaches the server with the team's key, which it fetches over its
+first member session (at most `PendingLife`, 7 days). A newcomer who is
+never admitted therefore keeps a working knock key for up to 14 days; it
+gets them no further than the restricted session.
+
+The bootstrap code of `coffer-server init` and the witness code of
+`coffer-server witness-code` are secrets in the same way (they hold a
+knock key, and the bootstrap code the one-time founding token); the
+founding code and the founder's answer hold the bootstrap token.
+
+## 48. A removed member can still knock
+
+**Status: new in team sharing (by design, spec §10.2).**
+
+Removing a member (`coffer team remove NAME --scope S`, from their last
+scope, co-signed by a second admin) takes effect at TLS at once: the server
+refuses the removed key in the handshake (tested end to end, step 11 of
+`e2e/team_test.go`: "refused the connection at TLS"), and the member's
+agent then drops its cached grant parts. But the knock key is shared by
+the team, so the removed member can still **pass the knock** until it is
+replaced and the replaced key's grace ends:
+
+- the removal schedules a rotation `server.RemovalBatch` (50 minutes)
+  after the first removal not yet covered, checked every
+  `server.TickInterval` (30 s);
+- the replaced key stays valid for `server.KnockGrace` (24 hours), so
+  offline members can catch up.
+
+So for **up to about 25 hours** after a removal, the removed member's
+connections are not silent: they complete the knock and get a TLS
+refusal. They learn that the server is still there, and they can spend the
+server's TLS handshake work (bounded by §50); they get no team data. The
+same holds for anyone a member gives the knock key to. A removed witness
+is treated the same way (§43).
+
+## 49. Grants on the member's device: revocation, expiry and versions
+
+**Status: new in team sharing.**
+
+- **Unlimited grants are cached; revocation reaches them at the next
+  sync.** A grant approved with `--unlimited` (ruling R33) keeps the
+  version's parts (`a_v` and the sealed `W_v`) in the member's vault, so
+  the item opens offline until the grant ends. A revocation stops the
+  server releasing `W_v` at once, but **the cached parts keep opening the
+  version until the member's agent next contacts the server**, when the
+  revocation notice drops them. An unlocked agent syncs every 15 minutes
+  (`agent.DefaultTeamSyncInterval`), and at every unlock; an agent that is
+  offline or locked keeps them until it is back, at most until the
+  grant's end. A modified coffer can ignore the notice (§44, "keeps
+  `D_v`"). Tested end to end (step 9).
+- **One-use and counted grants are never cached**: every use fetches
+  `W_v` from the server, which counts the use and refuses a revoked or
+  spent grant at once. They do not work offline.
+- **Expiry** uses this computer's wall clock locally (not a monotonic
+  clock, so sleep counts) and the server's clock for `W_v` releases. A
+  computer whose clock is set back can keep using cached parts longer
+  (§10, the same limit as for local items); the server's check is not
+  affected.
+- **A grant covers one version.** After an edit, a grant for the old
+  version no longer opens the item:
+  - **One-use and counted grants** fetch `W_v` from the server, which
+    refuses it once a newer version is current (ruling R41; error code
+    `CodeSuperseded`, reported as "the item has a newer version", with a
+    hint to request access again). The refusal does not spend a use.
+  - **Cached parts of an unlimited grant** are checked by the client only:
+    `coffer team get` and `copy` list the items first (best effort) and
+    refuse a grant older than the listed version, with the same hint. A
+    client that cannot reach the server, and so has not seen the newer
+    version, still opens the old version from cached parts and serves
+    that older content. A modified coffer can skip the check (§44, "keeps
+    `D_v`").
+- **Admins hold `a_v`.** An admin of a scope can open any version of its
+  items that they can get `W_v` for, which needs another admin's
+  approval (an admin cannot approve their own request; §45).
+
+## 50. Connection limits per source address
+
+**Status: new in team sharing.**
+
+The server limits connections per source (an IPv4 address or an IPv6
+/64; `transport` package): at most 5 new connections a second after a
+burst of 20 (`SourceRate`, `SourceBurst`), at most 8 connections from one
+source between accept and the end of the handshake
+(`MaxPendingPerSource`), and 256 over all sources (`MaxPending`). Excess
+connections are closed at once without a byte, like a failed knock.
+Consequences:
+
+- **A team behind one NAT address shares one budget.** Every team
+  operation dials anew, so each `coffer team` command opens one to four
+  connections. `coffer team get` and `coffer team copy` open up to four:
+  the item list (to find the item by name), the item list again inside
+  the use (to check the version is still current), the `W_v` fetch (when
+  the grant's parts are not cached) and the signed audit event sent to
+  the server. The agent's background sync adds one per sync, and each
+  witness one per poll. Many members working at the same
+  moment from one office address can have connections dropped; the
+  client then reports "the server did not answer (wrong address, wrong
+  knock key, the clock is off by more than 90 seconds: check the system
+  time, or too many connections from this address (rate limited): retry
+  in a few seconds)" (ruling R42: the drop stays silent on the wire, the
+  client's message names the possibility). Retrying after a few seconds
+  works. The end-to-end test paces its
+  commands for this reason (all its processes share 127.0.0.1).
+- **The rate limiter's table fails open** at 4096 tracked sources
+  (`maxRateSources`): a new source is then not rate-limited, and only the
+  pending caps above bound it (carry-forward N9).
+- **Key holders can fill the knock nonce cache.** Accepted knock nonces
+  are remembered for 180 s (`knock.NonceTTL`), at most 4096 per source and
+  65 536 in all (`MaxNoncesPerSource`, `MaxNonces`). At the global cap
+  every new knock is refused until entries expire. Only a holder of a
+  current knock key can add entries (the tag is checked first), and the
+  rate limit above keeps one source to about 920 entries in 180 s, so
+  filling the global cache takes a key holder (a member, a removed member
+  within §48's window, a holder of an open invite code, or a witness
+  operator: witnesses get the current key in the clear, §43) with roughly 70
+  or more source addresses. Such a holder can then deny the port to
+  everyone, for as long as they keep it full (carry-forward N8).
+- The server needs `Accept` called promptly and every connection given a
+  deadline by its caller (the server and witness do both; carry-forward
+  N9).
+
+## 51. Clocks
+
+**Status: new in team sharing.**
+
+- **Knock window ±90 s.** A computer whose clock is more than 90 seconds
+  from the server's cannot connect: the server stays silent, and the
+  client reports that the clock may be off (`coffer team status` shows
+  "clock off by N s" once it has seen a head). Fix the clock (NTP).
+- **Head freshness.** Clients accept a newest head at most 15 minutes old
+  and at most 5 minutes in the future (ruling R18;
+  `teamlog.DefaultMaxHeadAge`, `MaxHeadSkew`); the server makes a new head
+  candidate every 4 minutes (`server.RepublishAfter`), and witnesses
+  refuse heads more than 5 minutes from their own clock. **If no witness
+  quorum co-signs for more than about 15 minutes** (witnesses down, or
+  their clocks off), clients refuse the server's newest head and every
+  operation that needs a fresh head fails until the witnesses are back.
+  Log entries appended meanwhile take effect only when a head covering
+  them is published; until then `coffer team sync` and `coffer team
+  status` say "N log entries waiting for witnesses" (that count is the
+  server's claim and is shown only). Tested end to end (step 10).
+- Grant expiry: §49.
+
+## 52. Team secrets in the agent, and what a lock wipes
+
+**Status: new in team sharing (extends §41).**
+
+The guarantee of §41 extends to the team secrets the agent holds: the
+member's identity private keys (Ed25519 signing, X-Wing decryption) once
+unsealed from the vault, the knock key, cached grant parts (`a_v`, sealed
+`W_v`), and the `W_v`, `D_v` and decrypted content of a use in progress.
+A lock wipes them (the team client's `Wipe`) without waiting for network
+I/O: the agent holds its lock across no network call, every use of the
+identity keys (a signature, a decapsulation, a TLS handshake signature)
+runs under the key holder's own mutex as CPU work only, and a call
+waiting on the server is cancelled and fails with "locked".
+
+Limits, beyond those of §41 and §6:
+
+- The TLS stack (`crypto/tls`) keeps its own session keys and handshake
+  state in memory that coffer cannot reach or wipe; they are dropped when
+  the connection closes (a lock closes it).
+- An AES-GCM cipher keeps its expanded key schedule, which cannot be
+  wiped from outside the standard library (as for local items).
+- A team value already handed to the CLI (printed, written to a pipe or
+  copied) is outside the agent.
+- The identity private keys are stored in the vault as hidden internal
+  items, protected like any vault secret (device key and passphrase); they
+  are not separately TPM-sealed.
+- **Backups and transfers carry the team identity (final review m-5).**
+  A vault backup and a device transfer (`vault/backup.go`,
+  `ExportForTransfer`) re-seal the whole vault body, internal items
+  included: the team identity keys, the knock key, held grants, and the
+  fork-detection anchor. Restoring an old backup therefore clones the
+  identity (the same member keys on the restored device) and rolls the
+  anchor back to the backup's log position, so the client accepts any
+  log that extends that older head, not the newer one it had seen. A
+  transfer leaves two devices holding the same team identity until the
+  old vault is destroyed. Both copies are one member to the server: the
+  old one cannot be removed without the new one. Treat backups and
+  transfer files like the identity itself; if a copy may be out of your
+  control, have the member removed and admitted again with a new
+  identity (a new invite).
+
+## 53. Smaller team-sharing limits
+
+**Status: new in team sharing.**
+
+- **Reasons are encrypted to their recipients (spec §10.1; rulings R40,
+  R40a): fixed in this release.** The design (`internal/team/items/reason.go`):
+  - The signed request or approval carries only `C` = commit ‖ nonce ‖
+    AES-256-GCM(`k`, reason), under a fresh random 32-byte `k`, where
+    commit = HMAC-SHA-256(`k`, "coffer team reason commit" ‖ context).
+    The context, used as the GCM associated data, the commitment's input
+    and the envelopes' sealing info, binds the domain (request or
+    approval), the team id, the request or grant id, the signer's key id
+    (requester or approver), the item id and, for an approval, the
+    grantee's key id and the version. `C` is the reason plus 60 bytes: the
+    largest signed request is 1281 bytes (cap 4092) and the largest signed
+    approval 2796 bytes (cap 8188), so the body caps are unchanged
+    (`items.MaxSignedRequest`, `MaxSignedApproval`; tested).
+  - `k` is sealed to each recipient with the same X-Wing recipient
+    encryption as item shares (`identity.SealTo`), in envelopes keyed by
+    the recipient's key id. `k` is wiped after use.
+  - Recipients, taken from the sender's verified team state: a request
+    reason goes to every admin who may approve (the scope's admins and the
+    team admins). An approval reason goes to the grantee and those admins.
+  - The server checks the envelopes but cannot open them. The checks: at
+    most 65 (64 admins plus the grantee), each of the exact size, unique
+    recipient ids, each recipient a current member, and none without a
+    reason. Their cap is separate from the body caps.
+  - The server stores the approval's envelopes with the grant. Each
+    recipient's mail (and so their inbox entry) carries the signed body
+    and only that recipient's envelope, so one entry stays far below the
+    16 KiB mail limit (`proto.MaxMailBody`). The inbox is capped by count
+    (256 requests, 64 join requests, 32 alarms; the oldest drop first)
+    and saved in one vault file field of at most 1 MiB
+    (`vault.MaxFileValue`). With every list full of the largest entries
+    the client accepts (a verified request with one envelope is at most
+    2505 bytes, a join request 2496, a witness alarm 2772) the inbox is
+    at most 891 149 bytes, inside the field (tested:
+    `TestTeamInboxFitsItsField`), so a flood of requests cannot make the
+    team state unsavable.
+  - Admins see request reasons in `coffer team requests` and in the
+    approve prompt. The grantee sees the approval reason in
+    `coffer team grants`. Both are cleaned for display.
+
+  Limits of this design:
+  - **The envelopes are not signed.** Changing one does not let anyone
+    substitute a reason. An envelope only carries `k`, and `C` is signed
+    and commits to exactly one `k`: the reader checks the commitment (in
+    constant time) before GCM runs, then GCM authenticates the ciphertext
+    under `k`. A swapped, forged or replayed envelope gives another key,
+    the commitment does not match, and the reader sees "(reason
+    unreadable)". The request or approval itself still verifies. So
+    whoever carries the envelopes (the server) can deny a reader the
+    reason, as it can by not delivering the mail at all, but cannot change
+    it. This is a denial-of-service failure only.
+  - **The signer cannot equivocate either (final review I-1).** AES-GCM
+    alone is not key-committing: without the commitment a signer could
+    build one ciphertext that opens to two different reasons under two
+    keys and seal one key to some recipients and the other to the rest,
+    so that each saw a different "signed" reason. The commitment inside
+    the signed `C` names one key, so every recipient who can read the
+    reason reads the same one. A signer can still seal a wrong or
+    garbage key to some recipients: they see "(reason unreadable)", not
+    another reason. Because the context binds the signer, the item and
+    (for approvals) the grantee and version, a `C` copied into another
+    request or approval does not open.
+  - **Reasons sealed before this format do not open.** The commitment
+    and the wider context changed the signed format of requests and
+    approvals before any release; a grant or request stored by a
+    development build from before the change is refused as malformed (an
+    old approval whose reason is too short to hold a commitment) or shows
+    "(reason unreadable)". Ask for a new grant.
+  - The server still sees that a reason exists, its length, and how many
+    recipients it has. For `sensitive` items it can therefore only check
+    that a reason is present: a blank reason is refused where it is sealed
+    (the client) and treated as unreadable where it is opened.
+  - Approval reasons are sealed to the scope's admins and stored with the
+    grant on the server, but this release has no admin view that fetches
+    them, and the approver's client does not keep the reason it sealed.
+  - Recipients are fixed when the reason is sealed. An admin added later
+    cannot read older reasons. An admin removed later keeps the ability to
+    open what was sealed to them while they were an admin.
+- **Governance changes not available yet.** Lowering the witness quorum
+  (and other changes that the spec puts behind security keys) is refused
+  (ruling R11). Tier lowering and moving an item to another scope are
+  refused (ruling R23). Groups, approval policies, the emergency stop and
+  scope rename or split are not built (ruling R12). A member enters a scope
+  only through an admission (`coffer team admit --scope`): there is no
+  "add an existing member to another scope" change. A stalled witness
+  handover has no admin-signed recovery yet (§43, N16).
+- **A version proves its author, not its acceptance.** A client checks
+  that a stored version is signed by an author who was allowed to write
+  it when it was written; it cannot yet check, from signed server
+  records, that the server accepted it as the current version (that needs
+  the shard chain of spec §11.1; carry-forward N12).
+- **Names are shown as typed.** Team, scope, member and item names are
+  refused if they hold control, format, bidi or other invisible characters
+  of Unicode categories Cc, Cf, Zl and Zp, but some invisible or look-alike
+  characters of other categories pass. Two members can look alike by
+  name: compare fingerprints (the admission prompt and `coffer team
+  admit` show them), not names.
+- **Signatures are classical.** Identity, approval, log and TLS
+  certificate signatures are Ed25519; encryption to a person and the TLS
+  key exchange are post-quantum hybrid (X-Wing, X25519MLKEM768). The
+  migration path is spec §7.1.
+- **Item size.** §42 (ruling R26): at most 768 KiB of content and 64
+  admins per scope.
