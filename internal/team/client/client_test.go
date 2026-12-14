@@ -710,17 +710,19 @@ func TestClientHandoverWalk(t *testing.T) {
 	if _, err := tm.extra("bob", Anchor{}).Sync(ctx(t)); err != nil {
 		t.Fatalf("fresh client: %v", err)
 	}
-	refused := func(name string, e func(r *proto.SyncResp)) {
+	refused := func(name string, e func(r *proto.SyncResp)) error {
 		t.Helper()
 		edit = e
 		defer func() { edit = nil }()
 		c := tm.extra("bob", Anchor{})
-		if _, err := c.Sync(ctx(t)); !errors.Is(err, ErrHead) {
+		_, err := c.Sync(ctx(t))
+		if !errors.Is(err, ErrHead) {
 			t.Fatalf("%s: %v", name, err)
 		}
 		if c.State() != nil {
 			t.Fatalf("%s: state changed", name)
 		}
+		return err
 	}
 	refused("handover without the old set", func(r *proto.SyncResp) {
 		if len(r.Handovers) > 0 {
@@ -733,6 +735,16 @@ func TestClientHandoverWalk(t *testing.T) {
 			r.Handovers = r.Handovers[1:]
 		}
 	})
+	// [h0, h2]: the epoch jumps by two; neither the walk nor the paging
+	// stop (which would ask again from h0) may accept it.
+	err := refused("middle handover withheld [h0, h2]", func(r *proto.SyncResp) {
+		if len(r.Handovers) == 3 {
+			r.Handovers = append(r.Handovers[:1:1], r.Handovers[2])
+		}
+	})
+	if !strings.Contains(err.Error(), "exactly one witness change") {
+		t.Fatalf("[h0, h2] refused for another reason: %v", err)
+	}
 	// Paging: one handover per response; with three changes the walk
 	// must stop at the first handover and ask again.
 	edit = func(r *proto.SyncResp) {

@@ -1,8 +1,13 @@
 package agent
 
 import (
+	"context"
+	"crypto"
+	"crypto/ed25519"
 	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -321,5 +326,189 @@ func TestTeamPersistChecksIdentity(t *testing.T) {
 	ts.itemID = "another item"
 	if err := e.srv.teamPersistLocked(e.srv.v, ts); !errors.Is(err, errIdentityChanged) {
 		t.Fatalf("persist into another identity: %v", err)
+	}
+}
+
+// TestTeamFoundFinishResume: resume=1 needs the genesis an earlier
+// team-found-finish pinned; without it it refuses before any prompt and
+// pins nothing. After a real interruption it finishes, and its prompt
+// names the co-founder and fingerprint.
+func TestTeamFoundFinishResume(t *testing.T) {
+	w := newTeamWorld(t)
+	var drop atomic.Bool
+	w.dials["alice"] = func(ctx context.Context, addr string, sg crypto.Signer, node ed25519.PublicKey, knock []byte) (client.Conn, error) {
+		c, err := client.Dial(ctx, addr, sg, node, knock)
+		if err != nil {
+			return nil, err
+		}
+		return &replyDrop{Conn: c, drop: &drop}, nil
+	}
+	w.stopBeforeFinish = true
+	w.found()
+	before := len(w.gates["alice"].prompted())
+	if _, err := w.cl["alice"].Team("team-found-finish", map[string]string{"resume": "1"}, w.answer, nil); err == nil ||
+		!strings.Contains(err.Error(), "already pinned") {
+		t.Fatalf("resume of an unpinned founding: %v", err)
+	}
+	if len(w.gates["alice"].prompted()) != before {
+		t.Fatal("an unpinned resume prompted")
+	}
+	ids := w.internal("alice", vault.TypeTeamIdentity)
+	if _, ok := ids[0].Field("genesis"); ok {
+		t.Fatal("an unpinned resume pinned a genesis")
+	}
+	if _, ok := ids[0].Field("founding"); !ok {
+		t.Fatal("an unpinned resume cleared the founding")
+	}
+	// A real interruption: the genesis is pinned and the server takes it,
+	// but its answer is lost.
+	drop.Store(true)
+	if _, err := w.cl["alice"].Team("team-found-finish", nil, w.answer, nil); err == nil {
+		t.Fatal("finish with a lost answer succeeded")
+	}
+	drop.Store(false)
+	w.do("alice", "team-found-finish", map[string]string{"resume": "1"}, w.answer, nil)
+	p := lastPrompt(w.gates["alice"], "finish founding")
+	if !strings.Contains(p, `with "bob" (fingerprint `) {
+		t.Fatalf("resume prompt: %q", p)
+	}
+	w.f.CoSign()
+	w.sync("alice")
+}
+
+// replyDrop loses the server's answer to the genesis append while drop
+// is set (the server has processed it).
+type replyDrop struct {
+	client.Conn
+	drop *atomic.Bool
+	boot bool
+}
+
+func (c *replyDrop) WriteFrame(typ uint16, b []byte) error {
+	c.boot = typ == proto.TypeAppendLog && c.drop.Load()
+	return c.Conn.WriteFrame(typ, b)
+}
+
+func (c *replyDrop) ReadFrame() (uint16, []byte, error) {
+	typ, b, err := c.Conn.ReadFrame()
+	if c.boot && err == nil {
+		return 0, nil, errors.New("connection reset")
+	}
+	return typ, b, err
+}
+
+// TestTeamFailedSaveRetriedBeforeAck (R27): a sync whose vault save fails
+// sends no Ack; the next sync saves before it acknowledges, even though
+// nothing new arrived.
+func TestTeamFailedSaveRetriedBeforeAck(t *testing.T) {
+	w := newTeamWorld(t)
+	var mu sync.Mutex
+	saves, failNext, savesAtAck := 0, false, []int{}
+	w.dials["carol"] = func(ctx context.Context, addr string, sg crypto.Signer, node ed25519.PublicKey, knock []byte) (client.Conn, error) {
+		c, err := client.Dial(ctx, addr, sg, node, knock)
+		if err != nil {
+			return nil, err
+		}
+		return &ackSpy{Conn: c, fn: func() { mu.Lock(); savesAtAck = append(savesAtAck, saves); mu.Unlock() }}, nil
+	}
+	w.found()
+	w.admit("carol", nil)
+	item := w.put("k", "x")
+	var rq map[string]string
+	w.do("carol", "team-request", map[string]string{"item": item, "duration": "1h"}, nil, &rq)
+	w.sync("alice")
+	w.do("alice", "team-approve", map[string]string{"request": rq["request"], "duration": "1h"}, nil, nil)
+	real := saveVault
+	carolV := w.env["carol"].srv.v
+	saveVault = func(v *vault.Vault) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if v == carolV {
+			if failNext {
+				failNext = false
+				return errors.New("disk full")
+			}
+			saves++
+		}
+		return real(v)
+	}
+	t.Cleanup(func() { saveVault = real })
+	mu.Lock()
+	failNext, savesAtAck = true, nil
+	mu.Unlock()
+	if _, err := w.cl["carol"].Team("team-sync", nil, nil, nil); err == nil {
+		t.Fatal("a sync whose save failed succeeded")
+	}
+	mu.Lock()
+	if len(savesAtAck) != 0 {
+		t.Fatal("acknowledged mail the vault failed to save")
+	}
+	mu.Unlock()
+	w.sync("carol")
+	mu.Lock()
+	defer mu.Unlock()
+	if len(savesAtAck) == 0 || savesAtAck[0] < 1 {
+		t.Fatalf("acked before the retried save: saves at ack %v", savesAtAck)
+	}
+}
+
+// ackSpy runs fn as each MailAck is sent.
+type ackSpy struct {
+	client.Conn
+	fn func()
+}
+
+func (c *ackSpy) WriteFrame(typ uint16, b []byte) error {
+	if typ == proto.TypeMailAck {
+		c.fn()
+	}
+	return c.Conn.WriteFrame(typ, b)
+}
+
+// TestTeamResetAdmittedJoinNeedsAbandon: a join interrupted by a lock that
+// the log already admitted is active: reset without abandon checks the
+// verified log first and refuses.
+func TestTeamResetAdmittedJoinNeedsAbandon(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	code := w.do("alice", "team-invite", nil, nil, nil)
+	st := newStall()
+	st.typ = proto.TypeJoinRequest
+	w.agent("carol", st.dial)
+	st.arm()
+	done := make(chan error, 1)
+	go func() {
+		_, err := w.env["carol"].client(t).Team("team-join", map[string]string{"name": "carol"}, code, nil)
+		done <- err
+	}()
+	select {
+	case <-st.stalled:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no join request")
+	}
+	if err := w.cl["carol"].Lock(); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	st.mu.Lock()
+	st.armed = false
+	st.mu.Unlock()
+	if _, err := w.cl["carol"].Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	w.sync("alice")
+	var joins []JoinInfo
+	w.do("alice", "team-admit-list", nil, nil, &joins)
+	var p PendingInfo
+	w.do("alice", "team-admit", map[string]string{"join": joins[0].ID, "scope": "ops"}, nil, &p)
+	w.do("bob", "team-cosign", map[string]string{"id": p.ID}, nil, nil)
+	w.f.CoSign()
+	// carol has not synced: her identity still carries the marker.
+	before := len(w.gates["carol"].prompted())
+	if _, err := w.cl["carol"].Team("team-reset", nil, nil, nil); err == nil || !strings.Contains(err.Error(), "abandon=1 removes it") {
+		t.Fatalf("soft reset of an admitted join: %v", err)
+	}
+	if len(w.gates["carol"].prompted()) != before || len(w.internal("carol", vault.TypeTeamIdentity)) != 1 {
+		t.Fatal("the refused reset prompted or removed the identity")
 	}
 }

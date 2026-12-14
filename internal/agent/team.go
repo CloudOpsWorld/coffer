@@ -66,7 +66,7 @@ var (
 // teamSession is the team state of the unlocked vault.
 type teamSession struct {
 	c      *client.Client
-	itemID string // the identity item it was loaded from
+	itemID string        // the identity item it was loaded from
 	parked *parked       // c.Wipe, registered for the session
 	stop   chan struct{} // ends the background sync
 	// s.mu: the vault ids of the grant items and whether each holds the
@@ -77,9 +77,26 @@ type teamSession struct {
 	lastSync   time.Time
 	alarms     []client.Alarm
 	// persisted is a digest of the identity item's mutable fields as last
-	// written, and changed whether the last persist wrote anything (B10).
+	// written, and changed whether the vault needs saving after the last
+	// persist (B10): it wrote something, or an earlier write is not saved
+	// yet (unsaved, cleared only by a successful teamSaveLocked), so a
+	// failed save is retried and never followed by an Ack (R27).
 	persisted [32]byte
 	changed   bool
+	unsaved   bool
+}
+
+// teamSaveLocked saves the vault if the session's writes need it. s.mu
+// held.
+func teamSaveLocked(v *vault.Vault, ts *teamSession) error {
+	if !ts.changed && !ts.unsaved {
+		return nil
+	}
+	if err := saveVault(v); err != nil {
+		return err
+	}
+	ts.changed, ts.unsaved = false, false
+	return nil
 }
 
 func (s *Server) teamInterval() time.Duration {
@@ -334,8 +351,8 @@ func (s *Server) teamExpire(ts *teamSession) {
 	if len(ts.c.ExpireGrants()) == 0 {
 		return
 	}
-	if err := s.teamPersistLocked(s.v, ts); err == nil && ts.changed {
-		_ = saveVault(s.v)
+	if err := s.teamPersistLocked(s.v, ts); err == nil {
+		_ = teamSaveLocked(s.v, ts)
 	}
 }
 
@@ -543,6 +560,12 @@ func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 	if !sameIdentity(v, cur, ts.itemID, c.Keys().Public().Sign) {
 		return errIdentityChanged
 	}
+	defer func() {
+		if ts.changed {
+			ts.unsaved = true
+		}
+		ts.changed = ts.unsaved
+	}()
 	knock, created, err := c.Keys().Knock()
 	if err != nil {
 		return err
@@ -694,10 +717,7 @@ func (s *Server) teamSyncNow(ctx context.Context, ts *teamSession, r *policy.Req
 					}
 				}
 			}
-			if !ts.changed {
-				return nil // nothing new to write (B10)
-			}
-			return saveVault(v)
+			return teamSaveLocked(v, ts) // nothing to write: no save (B10)
 		})
 		if cerr != nil {
 			return res, cerr
@@ -1135,6 +1155,7 @@ func (s *Server) opTeamFoundFinish(ctx context.Context, r policy.Requester, q *R
 	}
 	fcode := unb64(reveal(s.v, it, "founding"))
 	sign := unb64(reveal(s.v, it, "sign-key"))
+	pinned := unb64(reveal(s.v, it, "genesis"))
 	v, closes, itemID := s.v, s.closes.Load(), it.ID
 	s.touchLocked()
 	s.mu.Unlock()
@@ -1158,9 +1179,16 @@ func (s *Server) opTeamFoundFinish(ctx context.Context, r policy.Requester, q *R
 		return fail(fmt.Errorf("%w: the answer is not a signature of this team's genesis", ErrBadRequest))
 	}
 	resume := q.Args["resume"] == "1"
+	ghash := teamlog.EntryHash(teamlog.KindGenesis, want)
+	if resume && !bytes.Equal(pinned, ghash[:]) {
+		// A real interruption pinned this genesis before any send; resume
+		// never pins (and so never activates) one the user did not see.
+		return fail(fmt.Errorf("%w: resume=1 needs this genesis already pinned by an earlier team-found-finish; run it without resume", ErrBadRequest))
+	}
 	reason := fmt.Sprintf("create team %q with %q (fingerprint %s)", p.TeamName, jc.BName, identity.Fingerprint(p.TeamID, bPub))
 	if resume {
-		reason = "finish founding team " + fmt.Sprintf("%q", p.TeamName) + " (the server already holds its genesis)"
+		reason = fmt.Sprintf("finish founding team %q with %q (fingerprint %s); the server already holds its genesis",
+			p.TeamName, jc.BName, identity.Fingerprint(p.TeamID, bPub))
 	}
 	if err := s.teamConfirm(ctx, v, r, "team "+p.TeamName, reason); err != nil {
 		return s.preRefuse(r, "team-found-finish", "team "+p.TeamName, err)
@@ -1175,7 +1203,6 @@ func (s *Server) opTeamFoundFinish(ctx context.Context, r policy.Requester, q *R
 	if _, err := teamlog.Apply(nil, e); err != nil {
 		return fail(fmt.Errorf("%w: genesis refused: %v", ErrBadRequest, err))
 	}
-	ghash := teamlog.EntryHash(e.Kind, e.Body)
 	// B7: the genesis is pinned before the server can take it, so a lock
 	// between the two loses nothing: team-found-finish again with
 	// resume=1 finishes locally, and the first sync checks the server
@@ -1198,8 +1225,12 @@ func (s *Server) opTeamFoundFinish(ctx context.Context, r policy.Requester, q *R
 		if err != nil {
 			return err
 		}
-		if g := unb64(reveal(v, cur, "genesis")); len(g) > 0 && !bytes.Equal(g, ghash[:]) {
+		g := unb64(reveal(v, cur, "genesis"))
+		if len(g) > 0 && !bytes.Equal(g, ghash[:]) {
 			return fmt.Errorf("%w: this vault pinned another genesis", ErrBadRequest)
+		}
+		if resume && len(g) == 0 {
+			return errIdentityChanged // the pin checked before the prompt is gone
 		}
 		if err := putInternal(v, &cur, teamIdentityName, vault.TypeTeamIdentity, map[string][]byte{"genesis": b64(ghash[:])}); err != nil {
 			return err
@@ -1474,6 +1505,18 @@ func teamUnfinished(it vault.Item) (bool, string) {
 	return false, "active member"
 }
 
+// teamUnfinishedLocked is teamUnfinished, except that a join the loaded
+// session's verified log already admitted is active. s.mu held.
+func (s *Server) teamUnfinishedLocked(it vault.Item) (bool, string) {
+	unfinished, state := teamUnfinished(it)
+	if _, joining := it.Field("joining"); joining && s.team != nil && s.team.itemID == it.ID {
+		if _, _, ok := s.team.c.Member(wire.KeyID(s.team.c.Keys().Public().Sign)); ok {
+			return false, "active member"
+		}
+	}
+	return unfinished, state
+}
+
 // opTeamReset (R35) removes this vault's team identity and its cached
 // grants. Without abandon=1 only an unfinished identity (founding due, or
 // a join not completed); abandon=1 also removes an active member identity,
@@ -1481,6 +1524,24 @@ func teamUnfinished(it vault.Item) (bool, string) {
 // delete.
 func (s *Server) opTeamReset(ctx context.Context, r policy.Requester, q *Request) Response {
 	abandon := q.Args["abandon"] == "1"
+	if !abandon {
+		// A join the verified log already admitted is an active identity:
+		// sync first (best effort), which clears the marker once the log
+		// shows the member, before choosing the soft path.
+		s.lockMu()
+		var ts *teamSession
+		if s.v != nil && !s.v.Wiped() {
+			if it, ok := teamItem(s.v); ok {
+				if _, joining := it.Field("joining"); joining {
+					ts, _ = s.loadTeamLocked()
+				}
+			}
+		}
+		s.mu.Unlock()
+		if ts != nil {
+			_, _ = s.teamSyncNow(ctx, ts, &r)
+		}
+	}
 	s.lockMu()
 	closes := s.closes.Load()
 	if s.v == nil || s.v.Wiped() {
@@ -1493,7 +1554,7 @@ func (s *Server) opTeamReset(ctx context.Context, r policy.Requester, q *Request
 		s.mu.Unlock()
 		return fail(errNoTeam)
 	}
-	unfinished, state := teamUnfinished(it)
+	unfinished, state := s.teamUnfinishedLocked(it)
 	name := hw.CleanText(string(reveal(s.v, it, "team-name")))
 	grants := 0
 	for _, gi := range s.v.Items() {
@@ -1528,7 +1589,7 @@ func (s *Server) opTeamReset(ctx context.Context, r policy.Requester, q *Request
 	if !ok || cur.ID != itemID {
 		return fail(fmt.Errorf("%w: the team identity changed during the prompt", ErrConflict))
 	}
-	if now, _ := teamUnfinished(cur); now != unfinished {
+	if now, _ := s.teamUnfinishedLocked(cur); now != unfinished {
 		return fail(fmt.Errorf("%w: the team identity changed during the prompt", ErrConflict))
 	}
 	e := event(audit.KindTeamReset, &r)
@@ -1943,7 +2004,7 @@ func (s *Server) opTeamApprove(ctx context.Context, r policy.Requester, q *Reque
 		if err := s.teamPersistLocked(v, ts); err != nil {
 			return err
 		}
-		return saveVault(v)
+		return teamSaveLocked(v, ts)
 	})
 	if err != nil {
 		return teamFail(err)
@@ -2135,7 +2196,7 @@ func (s *Server) opTeamGet(ctx context.Context, r policy.Requester, q *Request) 
 			if err := s.teamPersistLocked(v, ts); err != nil {
 				return err
 			}
-			return saveVault(v)
+			return teamSaveLocked(v, ts)
 		})
 		return s.teamRefuse(ts, closes, r, q.Op, label, hex.EncodeToString(item[:]), err)
 	}
@@ -2156,7 +2217,7 @@ func (s *Server) opTeamGet(ctx context.Context, r policy.Requester, q *Request) 
 				if perr := s.teamPersistLocked(v, ts); perr != nil {
 					return perr
 				}
-				return saveVault(v)
+				return teamSaveLocked(v, ts)
 			})
 		}
 		return s.teamRefuse(ts, closes, r, q.Op, label, hex.EncodeToString(item[:]), err)
