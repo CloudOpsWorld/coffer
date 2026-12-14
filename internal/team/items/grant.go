@@ -270,6 +270,9 @@ func ValidGrant(st *teamlog.State, ver Version, apps []wire.Signed, now time.Tim
 	if st == nil || len(apps) != 1 {
 		return Approval{}, fmt.Errorf("%w: need exactly 1 approval, have %d", ErrNoGrant, len(apps))
 	}
+	if _, ok := st.Scopes[ver.Scope]; !ok || ver.TeamID != st.TeamID {
+		return Approval{}, fmt.Errorf("%w: version is of another team or an unknown scope", ErrNoGrant)
+	}
 	s := apps[0]
 	if s.Domain != DomainApproval {
 		return Approval{}, fmt.Errorf("%w: domain %q", ErrNoGrant, s.Domain)

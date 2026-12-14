@@ -162,6 +162,20 @@ func TestValidGrantRules(t *testing.T) {
 	if _, err := ValidGrant(st, std, []wire.Signed{good}, now, DefaultCeilings); !errors.Is(err, ErrNotAdmin) {
 		t.Errorf("unknown approver: %v", err)
 	}
+	// A team admin's approval for a scope deleted since, or for a version
+	// of another team, is refused (team admins are admins of every scope
+	// that exists, not of any name).
+	ta := approve(t, std, w.ta1, w.m1.Public(), base)
+	st = w.st.Clone()
+	delete(st.Scopes, testScope)
+	if _, err := ValidGrant(st, std, []wire.Signed{ta}, now, DefaultCeilings); !errors.Is(err, ErrNoGrant) {
+		t.Errorf("deleted scope: %v", err)
+	}
+	st = w.st.Clone()
+	st.TeamID[0] ^= 1
+	if _, err := ValidGrant(st, std, []wire.Signed{ta}, now, DefaultCeilings); !errors.Is(err, ErrNoGrant) {
+		t.Errorf("other team: %v", err)
+	}
 }
 
 func TestApproveRequiresShare(t *testing.T) {
