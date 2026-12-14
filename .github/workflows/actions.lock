@@ -8,11 +8,24 @@ workflows:
         - 'actions/setup-go@v7'
         - 'actions/upload-artifact@v7'
     '.github/workflows/release.yml':
+        - 'actions/attest-build-provenance@v4'
         - 'actions/checkout@v7'
         - 'actions/download-artifact@v8'
         - 'actions/setup-go@v7'
         - 'actions/upload-artifact@v7'
 dependencies:
+    'actions/attest-build-provenance@v4':
+        ref: 'v4'
+        commit: 'sha1-4d101475d8b20a2381f78447822ac1eab6504dd8'
+        owner_id: 44036562
+        repo_id: 760702757
+        uses:
+            - 'actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d'
+    'actions/attest@508db95dd578ae2727ebd6217d5ba78e4fbda05d':
+        ref: 'v4.2.1'
+        commit: 'sha1-508db95dd578ae2727ebd6217d5ba78e4fbda05d'
+        owner_id: 44036562
+        repo_id: 760701061
     'actions/checkout@v7':
         ref: 'v7'
         commit: 'sha1-3d3c42e5aac5ba805825da76410c181273ba90b1'

@@ -21,3 +21,10 @@ Only the latest release receives security fixes.
 
 Every release lists a `SHA256SUMS` file. Check your download against it
 (`sha256sum -c SHA256SUMS`, or `Get-FileHash` on Windows) before installing.
+
+Every archive also carries a signed build-provenance attestation, which proves
+it was built by this repository's release workflow from the tagged commit:
+
+    gh attestation verify coffer_<version>_<os>_<arch>.tar.gz --repo CloudOpsWorld/coffer
+
+Releases are immutable: once published, their tag and files cannot change.
