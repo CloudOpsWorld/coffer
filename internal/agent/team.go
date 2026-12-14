@@ -1522,25 +1522,34 @@ func (s *Server) teamUnfinishedLocked(it vault.Item) (bool, string) {
 // a join not completed); abandon=1 also removes an active member identity,
 // after a prompt that warns so. Presence prompt; keyed audit before the
 // delete.
+//
+// For a "joining" identity the op first syncs, before the prompt and
+// bounded by 2*client.RequestTimeout, to check whether the verified log
+// admitted the member. If the log shows it, or the check cannot complete
+// (load or sync error: the server unreachable, or the join not admitted,
+// which the server does not tell apart), the identity counts as possibly
+// active: abandon=1 and the ABANDON prompt are needed.
 func (s *Server) opTeamReset(ctx context.Context, r policy.Requester, q *Request) Response {
 	abandon := q.Args["abandon"] == "1"
-	if !abandon {
-		// A join the verified log already admitted is an active identity:
-		// sync first (best effort), which clears the marker once the log
-		// shows the member, before choosing the soft path.
-		s.lockMu()
-		var ts *teamSession
-		if s.v != nil && !s.v.Wiped() {
-			if it, ok := teamItem(s.v); ok {
-				if _, joining := it.Field("joining"); joining {
-					ts, _ = s.loadTeamLocked()
-				}
+	checked := true
+	s.lockMu()
+	var ts *teamSession
+	joining := false
+	if s.v != nil && !s.v.Wiped() {
+		if it, ok := teamItem(s.v); ok {
+			if _, joining = it.Field("joining"); joining {
+				var lerr error
+				ts, lerr = s.loadTeamLocked()
+				checked = lerr == nil
 			}
 		}
-		s.mu.Unlock()
-		if ts != nil {
-			_, _ = s.teamSyncNow(ctx, ts, &r)
-		}
+	}
+	s.mu.Unlock()
+	if ts != nil {
+		sctx, cancel := context.WithTimeout(ctx, 2*client.RequestTimeout)
+		_, serr := s.teamSyncNow(sctx, ts, &r)
+		cancel()
+		checked = serr == nil
 	}
 	s.lockMu()
 	closes := s.closes.Load()
@@ -1555,6 +1564,9 @@ func (s *Server) opTeamReset(ctx context.Context, r policy.Requester, q *Request
 		return fail(errNoTeam)
 	}
 	unfinished, state := s.teamUnfinishedLocked(it)
+	if _, stillJoining := it.Field("joining"); unfinished && stillJoining && (!joining || !checked) {
+		unfinished, state = false, "admission could not be checked"
+	}
 	name := hw.CleanText(string(reveal(s.v, it, "team-name")))
 	grants := 0
 	for _, gi := range s.v.Items() {
@@ -1566,15 +1578,22 @@ func (s *Server) opTeamReset(ctx context.Context, r policy.Requester, q *Request
 	s.touchLocked()
 	s.mu.Unlock()
 	if !unfinished && !abandon {
+		if state != "active member" {
+			return fail(fmt.Errorf("%w: the team identity's admission could not be checked (server unreachable, or the join not admitted yet); abandon=1 removes it", ErrExists))
+		}
 		return fail(fmt.Errorf("%w: this vault holds an active team identity; abandon=1 removes it", ErrExists))
 	}
 	reason := fmt.Sprintf("reset: delete this vault's unfinished identity for team %q (%s) and %d cached grants", name, state, grants)
 	action := "reset"
 	if !unfinished {
 		action = "abandon"
-		reason = fmt.Sprintf("ABANDON team %q: delete this device's ACTIVE member identity and %d cached grants. "+
+		what := "this device's ACTIVE member identity"
+		if state != "active member" {
+			what = "this device's identity, which may be an ACTIVE member (admission could not be checked),"
+		}
+		reason = fmt.Sprintf("ABANDON team %q: delete %s and %d cached grants. "+
 			"This cannot be undone: the keys are gone, the team still lists you until an admin removes you, "+
-			"and rejoining needs a new invite", name, grants)
+			"and rejoining needs a new invite", name, what, grants)
 	}
 	label := "team " + name
 	if err := s.teamConfirm(ctx, v, r, label, reason); err != nil {
@@ -1589,7 +1608,7 @@ func (s *Server) opTeamReset(ctx context.Context, r policy.Requester, q *Request
 	if !ok || cur.ID != itemID {
 		return fail(fmt.Errorf("%w: the team identity changed during the prompt", ErrConflict))
 	}
-	if now, _ := s.teamUnfinishedLocked(cur); now != unfinished {
+	if now, _ := s.teamUnfinishedLocked(cur); action == "reset" && !now {
 		return fail(fmt.Errorf("%w: the team identity changed during the prompt", ErrConflict))
 	}
 	e := event(audit.KindTeamReset, &r)

@@ -120,8 +120,9 @@ func TestTeamResetUnfinishedFounding(t *testing.T) {
 }
 
 // TestTeamResetJoinInterruptedByLock (R35): a lock during team-join leaves
-// the identity marked unfinished; the retry is refused, team-reset
-// removes it, and a new invite joins.
+// the identity marked unfinished; the retry is refused, team-reset with
+// abandon=1 removes it (its admission cannot be checked), and a new
+// invite joins.
 func TestTeamResetJoinInterruptedByLock(t *testing.T) {
 	w := newTeamWorld(t)
 	w.found()
@@ -155,8 +156,14 @@ func TestTeamResetJoinInterruptedByLock(t *testing.T) {
 	if _, err := w.cl["carol"].Team("team-join", map[string]string{"name": "carol"}, code2, nil); err == nil || !strings.Contains(err.Error(), "already holds a team identity") {
 		t.Fatalf("join over an unfinished identity: %v", err)
 	}
-	w.do("carol", "team-reset", nil, nil, nil)
-	if p := lastPrompt(w.gates["carol"], "reset:"); !strings.Contains(p, "join not completed") {
+	// The join is not admitted, which the server does not tell apart
+	// from an unreachable server: the admission cannot be checked, so
+	// only abandon=1 removes the identity.
+	if _, err := w.cl["carol"].Team("team-reset", nil, nil, nil); err == nil || !strings.Contains(err.Error(), "admission could not be checked") {
+		t.Fatalf("soft reset of an unchecked join: %v", err)
+	}
+	w.do("carol", "team-reset", map[string]string{"abandon": "1"}, nil, nil)
+	if p := lastPrompt(w.gates["carol"], "ABANDON"); !strings.Contains(p, "admission could not be checked") {
 		t.Fatalf("reset prompt: %q", p)
 	}
 	w.do("carol", "team-join", map[string]string{"name": "carol"}, code2, nil)
@@ -510,5 +517,67 @@ func TestTeamResetAdmittedJoinNeedsAbandon(t *testing.T) {
 	}
 	if len(w.gates["carol"].prompted()) != before || len(w.internal("carol", vault.TypeTeamIdentity)) != 1 {
 		t.Fatal("the refused reset prompted or removed the identity")
+	}
+}
+
+// TestTeamResetJoinServerUnreachable: with the server unreachable a
+// "joining" identity's admission cannot be checked; reset without abandon
+// is refused before any prompt, and abandon=1 shows the ABANDON prompt.
+func TestTeamResetJoinServerUnreachable(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	code := w.do("alice", "team-invite", nil, nil, nil)
+	var down atomic.Bool
+	st := newStall()
+	st.typ = proto.TypeJoinRequest
+	w.agent("carol", func(ctx context.Context, addr string, sg crypto.Signer, node ed25519.PublicKey, knock []byte) (client.Conn, error) {
+		if down.Load() {
+			return nil, errors.New("connection refused")
+		}
+		return st.dial(ctx, addr, sg, node, knock)
+	})
+	st.arm()
+	done := make(chan error, 1)
+	go func() {
+		_, err := w.env["carol"].client(t).Team("team-join", map[string]string{"name": "carol"}, code, nil)
+		done <- err
+	}()
+	select {
+	case <-st.stalled:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no join request")
+	}
+	if err := w.cl["carol"].Lock(); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if _, err := w.cl["carol"].Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	// Admitted meanwhile, but carol cannot reach the server to see it.
+	w.sync("alice")
+	var joins []JoinInfo
+	w.do("alice", "team-admit-list", nil, nil, &joins)
+	var p PendingInfo
+	w.do("alice", "team-admit", map[string]string{"join": joins[0].ID, "scope": "ops"}, nil, &p)
+	w.do("bob", "team-cosign", map[string]string{"id": p.ID}, nil, nil)
+	w.f.CoSign()
+	down.Store(true)
+	before := len(w.gates["carol"].prompted())
+	if _, err := w.cl["carol"].Team("team-reset", nil, nil, nil); err == nil || !strings.Contains(err.Error(), "admission could not be checked") {
+		t.Fatalf("soft reset with the server unreachable: %v", err)
+	}
+	if len(w.gates["carol"].prompted()) != before || len(w.internal("carol", vault.TypeTeamIdentity)) != 1 {
+		t.Fatal("the refused reset prompted or removed the identity")
+	}
+	w.do("carol", "team-reset", map[string]string{"abandon": "1"}, nil, nil)
+	pr := lastPrompt(w.gates["carol"], "ABANDON")
+	for _, want := range []string{"may be an ACTIVE member", "admission could not be checked", "cannot be undone"} {
+		if !strings.Contains(pr, want) {
+			t.Fatalf("abandon prompt %q lacks %q", pr, want)
+		}
+	}
+	if len(w.internal("carol", vault.TypeTeamIdentity)) != 0 {
+		t.Fatal("abandon kept the identity")
 	}
 }
