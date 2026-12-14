@@ -1813,8 +1813,26 @@ needs a share of `a_v`, which the server never holds (§6.3). The bootstrap
 token is stored only as its SHA-256; the knock keys are stored encrypted
 under the storage key.
 
-The server's item upload is capped by the 1 MiB frame (`PutVersion`
-carries the whole signed version), so a team item's content plus its
-shares must fit in about 1 MiB, less than the 1 MiB content cap of
-`items.MaxContent` alone. Mailboxes are append-only with a cursor (no
-deletion yet), capped at 65 536 items posted by other members.
+**Size limits of a team item (ruling R26).** A version always fits one
+1 MiB transport frame: content is at most 768 KiB (`items.MaxContent`) and
+a scope may have at most 64 admins (`items.MaxShares`), so the largest
+signed version (`items.MaxSignedVersion`) plus the upload envelope leaves
+more than 32 KiB spare. `NewVersion` refuses larger items with
+`ErrTooLarge`, and the server's decoder refuses a larger upload ("item too
+large"). A scope with more than 64 admins cannot hold items until shares
+are split across frames.
+
+**Mailboxes (ruling R27).** A mailbox holds at most 65 536 items; a member
+deletes its own items up to a cursor with `MailAck`. Requests and
+approvals are refused when the recipient's mailbox is full. Knock keys,
+revocation notices and join requests are never refused: they evict the
+oldest request or approval, or go over the cap when every held item is one
+of them (they are bounded by rotations, one notice per grant and one per
+invite and admin). An admin who never acknowledges loses old requests to
+these, never the reverse.
+
+**One server lock (ruling R28).** One mutex serialises every state change
+and the store writes it makes (fsyncs included), which is what makes the
+version compare-and-swap and the release record exact. The per-member
+X-Wing seals of a knock rotation run outside it; their mailbox writes do
+not. A large team or a slow disk makes requests wait on each other.

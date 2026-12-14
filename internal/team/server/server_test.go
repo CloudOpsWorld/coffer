@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -145,11 +146,12 @@ func call(t testing.TB, s *Server, ss *session, typ uint16, body []byte) (resp [
 	return nil, nil, false
 }
 
-// ok calls and requires success.
+// ok calls and requires success (and, for a member or witness, that the
+// session continues).
 func (f *fx) ok(ss *session, typ uint16, body []byte) []byte {
 	f.t.Helper()
 	resp, perr, keep := call(f.t, f.s, ss, typ, body)
-	if perr != nil || !keep {
+	if perr != nil || (!keep && typ != proto.TypeAppendLog) {
 		f.t.Fatalf("request %d: %v (keep %v)", typ, perr, keep)
 	}
 	return resp
@@ -459,11 +461,25 @@ func TestBootstrapOnlyGenesis(t *testing.T) {
 		f.closed(ss, typ, body)
 	}
 
-	// A non-genesis entry is refused, and nothing is stored.
+	// One Bootstrap per session: a second one closes it.
 	ss = f.sess(f.f1)
 	f.ok(ss, proto.TypeBootstrap, proto.Bootstrap{Token: f.token}.Marshal())
+	f.closed(ss, proto.TypeBootstrap, proto.Bootstrap{Token: f.token}.Marshal())
+
+	// A non-genesis entry is refused, nothing is stored, and the session
+	// ends after its one AppendLog attempt.
+	booted := func() *session {
+		ss := f.sess(f.f1)
+		f.ok(ss, proto.TypeBootstrap, proto.Bootstrap{Token: f.token}.Marshal())
+		return ss
+	}
+	ss = booted()
 	bad := mkEntry(teamlog.KindScopeCreate, teamlog.ScopeChange{Header: teamlog.Header{TeamID: testTeam, Proposer: kid(f.f1)}, Scope: "x"}.Marshal(), f.f1, f.f2)
-	f.refused(ss, proto.TypeAppendLog, bad.Marshal(), proto.CodeRefused)
+	if _, perr, keep := call(t, f.s, ss, proto.TypeAppendLog, bad.Marshal()); perr == nil || perr.Code != proto.CodeRefused || keep {
+		t.Fatalf("non-genesis: %v keep %v", perr, keep)
+	}
+	f.closed(ss, proto.TypeAppendLog, f.genesis().Marshal())
+	ss = booted()
 	// A genesis that does not list this server as the log node is refused:
 	// it could never publish a head.
 	other := newEd(t)
@@ -477,7 +493,10 @@ func TestBootstrapOnlyGenesis(t *testing.T) {
 	if n := f.s.st.LogLen(); n != 0 {
 		t.Fatalf("log has %d entries", n)
 	}
-	f.ok(ss, proto.TypeAppendLog, f.genesis().Marshal())
+	ss = booted()
+	if _, perr, keep := call(t, f.s, ss, proto.TypeAppendLog, f.genesis().Marshal()); perr != nil || keep {
+		t.Fatalf("genesis: %v keep %v (the bootstrap session ends after it)", perr, keep)
+	}
 
 	// After genesis the token is dead: Bootstrap closes the session.
 	f.closed(f.sess(f.m3), proto.TypeBootstrap, proto.Bootstrap{Token: f.token}.Marshal())
@@ -1134,6 +1153,12 @@ func TestHostileFrames(t *testing.T) {
 	f.refused(f.sess(f.m1), proto.TypePutVersion, []byte{0, 0, 0, 1}, proto.CodeMalformed)
 	f.refused(f.sess(f.m1), proto.TypePutVersion, proto.PutVersion{Version: []byte{1}, W: make([]byte, proto.MaxW+1)}.Marshal(), proto.CodeMalformed)
 
+	// R26: a version over the frame-safe limit is "item too large".
+	big := proto.PutVersion{Version: make([]byte, items.MaxSignedVersion+1), W: []byte{1}}.Marshal()
+	if perr := f.refused(f.sess(f.m1), proto.TypePutVersion, big, proto.CodeMalformed); !strings.Contains(perr.Msg, "too large") {
+		t.Fatalf("oversized version: %q", perr.Msg)
+	}
+
 	// GetLog and GetProofs serve what a client needs to verify.
 	resp := f.ok(f.sess(f.m1), proto.TypeGetLog, proto.GetLog{From: 0, To: f.st.Seq}.Marshal())
 	le, err := proto.UnmarshalLogEntries(resp)
@@ -1198,8 +1223,9 @@ func grantRecord(t testing.TB, s wire.Signed) store.Grant {
 }
 
 // TestStrangerSessionsCapped: keys that are neither members nor witnesses
-// (admitted while an invite is open) share a small session cap, so they
-// cannot take the members' slots; a member still connects.
+// (admitted while an invite is open) share a small session cap; at the cap
+// the oldest stranger session is closed to make room, and a member still
+// connects.
 func TestStrangerSessionsCapped(t *testing.T) {
 	f := newFx(t)
 	f.team()
@@ -1207,48 +1233,134 @@ func TestStrangerSessionsCapped(t *testing.T) {
 	f.ok(f.sess(f.f1), proto.TypeInvite, proto.Invite{TokenHash: [32]byte{7}, NotAfter: f.clk.Now().Add(time.Hour).Unix()}.Marshal())
 	n := f.serve()
 	k := f.s.KnockKeys()[0]
+	waitStrangers := func(want int) {
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			f.s.sessMu.Lock()
+			got := f.s.strangers
+			f.s.sessMu.Unlock()
+			if got == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%d stranger sessions, want %d", got, want)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
 	var held []*transport.Conn
 	defer func() {
 		for _, c := range held {
 			c.Close()
 		}
 	}()
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 3; i++ {
 		c, err := f.dial(n, newEd(t).priv, k)
 		if err != nil {
 			t.Fatal(err)
 		}
 		held = append(held, c)
+		waitStrangers(min(i+1, 2))
 	}
-	// Wait until the server has registered both.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
+	// Wait for the server to register the third (evicting the first).
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
 		f.s.sessMu.Lock()
-		got := f.s.strangers
+		ev := f.s.evictions
 		f.s.sessMu.Unlock()
-		if got == 2 {
+		if ev == 1 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("%d stranger sessions registered", got)
+			t.Fatal("no eviction at the stranger cap")
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
-	c, err := f.dial(n, newEd(t).priv, k)
-	if err == nil {
-		_, _, err = rt(t, c, proto.TypeJoinRequest, proto.JoinRequest{Name: "x"}.Marshal())
-		c.Close()
+	// The oldest was closed; the newest is live.
+	if _, _, err := rt(t, held[0], proto.TypeJoinRequest, proto.JoinRequest{Name: "x"}.Marshal()); err == nil {
+		t.Fatal("the oldest stranger session survived the cap")
 	}
-	if err == nil {
-		t.Fatal("a stranger over the cap got a session")
+	if _, perr, err := rt(t, held[2], proto.TypeJoinRequest, proto.JoinRequest{Token: [32]byte{1}, Public: []byte{1}, Name: "x"}.Marshal()); err != nil || perr == nil {
+		t.Fatalf("newest stranger session: %v %v", err, perr)
 	}
-	c, err = f.dial(n, f.m1.Sign, k)
+	c, err := f.dial(n, f.m1.Sign, k)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
 	if _, perr, err := rt(t, c, proto.TypeSync, proto.Sync{}.Marshal()); err != nil || perr != nil {
 		t.Fatalf("member locked out: %v %v", err, perr)
+	}
+}
+
+// TestStrangerLifetime: a stranger (here a bootstrap) session has one
+// absolute deadline from accept, not one per frame.
+func TestStrangerLifetime(t *testing.T) {
+	f := newFx(t)
+	f.s.strangerLifetime = 600 * time.Millisecond
+	n := f.serve()
+	c, err := f.dial(n, f.f1.Sign, f.bootK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	time.Sleep(350 * time.Millisecond)
+	if _, perr, err := rt(t, c, proto.TypeBootstrap, proto.Bootstrap{Token: f.token}.Marshal()); err != nil || perr != nil {
+		t.Fatal(err, perr)
+	}
+	time.Sleep(350 * time.Millisecond) // within a per-frame deadline, past the lifetime
+	if _, _, err := rt(t, c, proto.TypeAppendLog, f.genesis().Marshal()); err == nil {
+		t.Fatal("stranger session outlived its lifetime")
+	}
+}
+
+// TestJoinKeepsInviteIfUndelivered: a join request no team admin received
+// does not use up the invite (retryable), and a stranger session carries
+// one JoinRequest only.
+func TestJoinKeepsInviteIfUndelivered(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	var token [32]byte
+	rand.Read(token[:])
+	f.ok(f.sess(f.f1), proto.TypeInvite, proto.Invite{TokenHash: sha256.Sum256(token[:]), NotAfter: f.clk.Now().Add(time.Hour).Unix()}.Marshal())
+	join := proto.JoinRequest{Token: token, Public: f.m3.Public().Marshal(), Name: "dana"}.Marshal()
+	deliverFail = func([32]byte) bool { return true }
+	_, perr, keep := call(t, f.s, f.sess(f.m3), proto.TypeJoinRequest, join)
+	deliverFail = nil
+	if perr == nil || perr.Code != proto.CodeUnavailable || !perr.Retryable() || keep {
+		t.Fatalf("undelivered join: %v keep %v", perr, keep)
+	}
+	if err := f.s.st.InviteValid(sha256.Sum256(token[:]), f.clk.Now()); err != nil {
+		t.Fatalf("invite used up by an undelivered join: %v", err)
+	}
+	ss := f.sess(f.m3)
+	if _, perr, _ := call(t, f.s, ss, proto.TypeJoinRequest, join); perr != nil {
+		t.Fatal(perr)
+	}
+	f.closed(ss, proto.TypeJoinRequest, join)
+}
+
+// TestKnockSealsOutsideTheLock (R28): the per-member seals of a knock
+// rotation run without the server mutex.
+func TestKnockSealsOutsideTheLock(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	seals, free := 0, 0
+	sealHook = func() {
+		seals++
+		if f.s.mu.TryLock() {
+			free++
+			f.s.mu.Unlock()
+		}
+	}
+	defer func() { sealHook = nil }()
+	f.s.tick(f.clk.Add(31 * 24 * time.Hour))
+	if seals != 4 || free != seals {
+		t.Fatalf("%d seals, %d with the mutex free", seals, free)
+	}
+	for _, id := range []*identity.Identity{f.f1, f.m1} {
+		got := f.knockKeysIn(id)
+		if len(got) == 0 || !bytes.Equal(got[len(got)-1], f.s.KnockKeys()[0]) {
+			t.Fatal("rotated key not delivered")
+		}
 	}
 }
 
@@ -1263,9 +1375,10 @@ func TestInviteLifeBounded(t *testing.T) {
 	f.ok(f.sess(f.f1), proto.TypeInvite, inv)
 }
 
-// TestMailboxBounded: revoking twice delivers one notice, and a mailbox at
-// its cap refuses what members post to it (a request is refused when no
-// admin mailbox takes it); knock keys still get through.
+// TestMailboxBounded (R27): revoking twice delivers one notice; a full
+// mailbox refuses members' requests, but knock keys, revocation notices
+// and join requests evict the oldest non-critical items; MailAck frees
+// room.
 func TestMailboxBounded(t *testing.T) {
 	f := newFx(t)
 	f.team()
@@ -1279,10 +1392,8 @@ func TestMailboxBounded(t *testing.T) {
 		t.Fatalf("%d revocation notices for one grant", got)
 	}
 
-	f.s.maxMailbox = f.s.st.MailNext(kid(f.f1)) + 2
-	if n := f.s.st.MailNext(kid(f.f2)); n+2 > f.s.maxMailbox {
-		f.s.maxMailbox = n + 2
-	}
+	// Fill both admins' mailboxes with requests.
+	f.s.maxMailbox = max(f.s.st.MailCount(kid(f.f1)), f.s.st.MailCount(kid(f.f2))) + 2
 	post := func(i byte) *proto.Error {
 		req, err := items.NewRequest(f.m1, items.Request{RequestID: [16]byte{i}, ItemID: ver.ItemID, Want: time.Hour, Reason: "r"})
 		if err != nil {
@@ -1298,14 +1409,42 @@ func TestMailboxBounded(t *testing.T) {
 	if last == nil || last.Code != proto.CodeFull {
 		t.Fatalf("full mailboxes: %v", last)
 	}
-	full := f.s.st.MailNext(kid(f.f1))
+	full := f.s.st.MailCount(kid(f.f1))
 	if full > f.s.maxMailbox {
-		t.Fatalf("mailbox grew past its cap: %d > %d", full, f.s.maxMailbox)
+		t.Fatalf("mailbox holds %d > cap %d", full, f.s.maxMailbox)
 	}
-	// A knock key rotation still reaches the full mailbox.
+	// A knock key rotation still reaches the full mailbox, evicting a request.
 	f.removeMember(f.m2, "ops")
+	nextBefore := f.s.st.MailNext(kid(f.f1))
 	f.s.tick(f.clk.Add(time.Hour))
-	if f.s.st.MailNext(kid(f.f1)) != full+1 {
-		t.Fatal("knock key not delivered to a full mailbox")
+	if f.s.st.MailNext(kid(f.f1)) != nextBefore+1 || f.s.st.MailCount(kid(f.f1)) != full {
+		t.Fatal("knock key not delivered to a full mailbox by eviction")
 	}
+	if got := f.knockKeysIn(f.f1); len(got) == 0 || !bytes.Equal(got[len(got)-1], f.s.KnockKeys()[0]) {
+		t.Fatal("new knock key not in the full mailbox")
+	}
+	// A join request (critical) also gets in.
+	var token [32]byte
+	rand.Read(token[:])
+	f.ok(f.sess(f.f1), proto.TypeInvite, proto.Invite{TokenHash: sha256.Sum256(token[:]), NotAfter: f.clk.Now().Add(time.Hour).Unix()}.Marshal())
+	if _, perr, _ := call(t, f.s, f.sess(f.m3), proto.TypeJoinRequest,
+		proto.JoinRequest{Token: token, Public: f.m3.Public().Marshal(), Name: "dana"}.Marshal()); perr != nil {
+		t.Fatalf("join into full mailboxes: %v", perr)
+	}
+
+	// MailAck frees room: the member's own items only, up to a cursor.
+	next := f.s.st.MailNext(kid(f.f1))
+	f.ok(f.sess(f.f1), proto.TypeMailAck, proto.MailAck{UpTo: next}.Marshal())
+	if n := f.s.st.MailCount(kid(f.f1)); n != 0 {
+		t.Fatalf("after ack: %d items", n)
+	}
+	if f.s.st.MailCount(kid(f.f2)) == 0 {
+		t.Fatal("ack touched another member's mailbox")
+	}
+	f.refused(f.sess(f.f1), proto.TypeMailAck, proto.MailAck{UpTo: next + 9}.Marshal(), proto.CodeRefused)
+	if perr := post(99); perr != nil {
+		t.Fatalf("request after ack: %v", perr)
+	}
+	// Strangers and witnesses cannot ack.
+	f.closed(f.sess(f.m3), proto.TypeMailAck, proto.MailAck{}.Marshal())
 }

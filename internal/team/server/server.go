@@ -35,6 +35,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -73,17 +74,20 @@ const (
 	MaxSessionsPerPeer = 8
 	// MaxStrangerSessions caps the sessions of keys that are neither
 	// members nor witnesses (bootstrap and join sessions) all together, so
-	// a knock-key holder minting fresh keys cannot take the member slots;
-	// such a session gets StrangerTimeout, not IdleTimeout, per frame.
+	// a knock-key holder minting fresh keys cannot take the member slots.
+	// At the cap the oldest stranger session is closed for a new one. A
+	// stranger session lives at most StrangerLifetime from accept (one
+	// absolute deadline) and carries one Bootstrap (then one AppendLog)
+	// or one JoinRequest.
 	MaxStrangerSessions = 16
-	StrangerTimeout     = 10 * time.Second
-	// MaxMailbox caps one mailbox. Every delivery a member's request
-	// triggers (requests, approvals, revocation notices, join requests) is
-	// refused once the mailbox holds MaxMailbox items: a request is then
-	// refused (CodeFull) if no recipient took it, and a notice is dropped.
-	// Knock key deliveries are exempt, so a full mailbox never cuts a
-	// member off; they happen only on rotations (30 days, or 2-admin
-	// removals batched per RemovalBatch, or genesis).
+	StrangerLifetime    = 10 * time.Second
+	// MaxMailbox caps the items one mailbox holds (R27); MailAck deletes
+	// a member's items up to a cursor. Requests and approvals are refused
+	// at the cap (CodeFull). Critical items (knock keys, revocation
+	// notices, join requests: proto.CriticalMail) are never refused: they
+	// evict the oldest non-critical item, or go over the cap if every held
+	// item is critical (they are bounded by their triggers: rotations,
+	// one notice per grant, one per invite and admin).
 	MaxMailbox = 1 << 16
 	// MaxAuditPerMember caps one member's stored audit events.
 	MaxAuditPerMember = 1 << 20
@@ -147,13 +151,23 @@ type Server struct {
 	view atomic.Pointer[peerView]
 	keys atomic.Pointer[[][]byte]
 
-	sessMu       sync.Mutex
-	sessions     map[*transport.Conn]bool // value: a stranger session
-	perPeer      map[[32]byte]int
-	strangers    int
-	maxStrangers int    // MaxStrangerSessions (tests lower it)
-	maxMailbox   uint64 // MaxMailbox (tests lower it)
-	closing      bool
+	// post holds work queued under s.mu to run after it is released
+	// (the per-member seals of a knock rotation, R28).
+	post []func()
+	// knockRetry holds knock key mail whose delivery failed, retried by
+	// tick.
+	knockRetry map[[32]byte][]byte
+
+	sessMu           sync.Mutex
+	sessions         map[*transport.Conn]*sessInfo
+	strangerQ        []*transport.Conn // stranger sessions, oldest first
+	perPeer          map[[32]byte]int
+	strangers        int
+	evictions        int           // stranger sessions closed at the cap (tests)
+	maxStrangers     int           // MaxStrangerSessions (tests lower it)
+	strangerLifetime time.Duration // StrangerLifetime (tests lower it)
+	maxMailbox       uint64        // MaxMailbox (tests lower it)
+	closing          bool
 }
 
 // Init prepares a new server directory: the bootstrap token (only its
@@ -199,11 +213,13 @@ func New(cfg Config) (*Server, error) {
 		cfg: cfg, now: cfg.Now,
 		nodeID:     wire.KeyID(cfg.NodeKey.Public().(ed25519.PublicKey)),
 		everMember: make(map[[32]byte]bool),
-		sessions:   make(map[*transport.Conn]bool),
+		sessions:   make(map[*transport.Conn]*sessInfo),
+		knockRetry: make(map[[32]byte][]byte),
 		perPeer:    make(map[[32]byte]int),
 
-		maxStrangers: MaxStrangerSessions,
-		maxMailbox:   MaxMailbox,
+		maxStrangers:     MaxStrangerSessions,
+		strangerLifetime: StrangerLifetime,
+		maxMailbox:       MaxMailbox,
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -411,17 +427,67 @@ func (s *Server) rotateKnock(now time.Time) error {
 	}
 	s.publishKeys()
 	s.rotateDue = time.Time{}
-	var firstErr error
+	recips := make(map[[32]byte][]byte, len(s.cur.Members))
 	for id, m := range s.cur.Members {
-		sealed, err := identity.SealTo(m.Public.Enc, proto.InfoKnock, k)
-		if err == nil {
-			_, err = s.st.Deliver(id, proto.MailKnockKey, proto.Sealed{N: uint64(now.Unix()), Sealed: sealed}.Marshal(), 0)
+		recips[id] = m.Public.Enc
+	}
+	kc := slices.Clone(k) // deliverKnock wipes its copy; s.knock keeps k
+	s.post = append(s.post, func() { s.deliverKnock(kc, now.Unix(), recips) })
+	return nil
+}
+
+// sealHook, when set, runs before each knock key seal (tests).
+var sealHook func()
+
+// deliverFail, when set, makes deliveries to the members it returns true
+// for fail (tests).
+var deliverFail func(member [32]byte) bool
+
+// deliver puts mail in member's mailbox under MaxMailbox; critical per
+// proto.CriticalMail. Call with s.mu held.
+func (s *Server) deliver(member [32]byte, kind uint8, body []byte) error {
+	if deliverFail != nil && deliverFail(member) {
+		return errors.New("delivery failed (test)")
+	}
+	_, err := s.st.Deliver(member, kind, body, s.maxMailbox, proto.CriticalMail(kind))
+	return err
+}
+
+// deliverKnock seals key k (a copy it wipes) to each recipient without holding s.mu (R28:
+// one X-Wing encapsulation per member), then delivers under s.mu to those
+// still members. A failed delivery is retried by tick; a member can also
+// fetch the current key with KnockKey.
+func (s *Server) deliverKnock(k []byte, created int64, recips map[[32]byte][]byte) {
+	defer secmem.Wipe(k)
+	sealed := make(map[[32]byte][]byte, len(recips))
+	for id, enc := range recips {
+		if sealHook != nil {
+			sealHook()
 		}
-		if err != nil && firstErr == nil {
-			firstErr = err // the member can still fetch it with KnockKey
+		b, err := identity.SealTo(enc, proto.InfoKnock, k)
+		if err != nil {
+			continue
+		}
+		sealed[id] = proto.Sealed{N: uint64(created), Sealed: b}.Marshal()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, body := range sealed {
+		if s.cur == nil || !s.isMember(id) {
+			continue
+		}
+		if s.deliver(id, proto.MailKnockKey, body) != nil {
+			s.knockRetry[id] = body
 		}
 	}
-	return firstErr
+}
+
+// runPost runs (outside s.mu) the work queued under it. Call right after
+// releasing s.mu, with the list taken under it.
+func runPost(fs []func()) {
+	for _, f := range fs {
+		f()
+	}
 }
 
 // newCandidate signs a head over the whole log at now. Call with s.mu held.
@@ -468,9 +534,21 @@ func (s *Server) tryPublish(now time.Time) (bool, error) {
 // removal), dropping lapsed knock keys, and head republication (R18).
 func (s *Server) tick(now time.Time) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.tickLocked(now)
+	post := s.post
+	s.post = nil
+	s.mu.Unlock()
+	runPost(post)
+}
+
+func (s *Server) tickLocked(now time.Time) {
 	if s.cur == nil {
 		return
+	}
+	for id, body := range s.knockRetry {
+		if !s.isMember(id) || s.deliver(id, proto.MailKnockKey, body) == nil {
+			delete(s.knockRetry, id)
+		}
 	}
 	cur := s.knock[len(s.knock)-1]
 	if !now.Before(time.Unix(cur.Created, 0).Add(KnockRotation)) || (!s.rotateDue.IsZero() && !now.Before(s.rotateDue)) {
@@ -503,7 +581,14 @@ const (
 type session struct {
 	pub          ed25519.PublicKey
 	id           [32]byte
+	bootTried    bool // a Bootstrap was attempted (one per session)
 	bootstrapped bool
+	done         bool // the session's single stranger attempt is over
+}
+
+// sessInfo is a registered connection's session state.
+type sessInfo struct {
+	stranger, evicted bool
 }
 
 func newSession(pub ed25519.PublicKey) *session {
@@ -536,7 +621,7 @@ var allowed = map[class]map[uint16]bool{
 		proto.TypeAppendLog: true, proto.TypeGetLog: true, proto.TypeGetHead: true, proto.TypeGetProofs: true,
 		proto.TypeSync: true, proto.TypePutVersion: true, proto.TypeGetVersion: true, proto.TypePostRequest: true,
 		proto.TypePostApproval: true, proto.TypeRevoke: true, proto.TypeFetchW: true, proto.TypePostAudit: true,
-		proto.TypeInvite: true, proto.TypeKnockKey: true,
+		proto.TypeInvite: true, proto.TypeKnockKey: true, proto.TypeMailAck: true,
 	},
 	classWitness:  {proto.TypeGetLog: true, proto.TypeGetHead: true, proto.TypeGetProofs: true, proto.TypeCoSign: true},
 	classStranger: {proto.TypeJoinRequest: true},
@@ -552,9 +637,20 @@ func (s *Server) handle(ss *session, typ uint16, body []byte) (uint16, []byte, b
 		return 0, nil, false
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	rt, rb, keep := s.handleLocked(ss, typ, body)
+	post := s.post
+	s.post = nil
+	s.mu.Unlock()
+	runPost(post)
+	return rt, rb, keep
+}
+
+func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []byte, bool) {
 	cls := s.classify(ss)
-	if !allowed[cls][typ] || (cls == classBoot && typ == proto.TypeAppendLog && !ss.bootstrapped) {
+	switch {
+	case ss.done, !allowed[cls][typ],
+		cls == classBoot && typ == proto.TypeAppendLog && !ss.bootstrapped,
+		cls == classBoot && typ == proto.TypeBootstrap && ss.bootTried:
 		return 0, nil, false
 	}
 	now := s.now()
@@ -595,10 +691,17 @@ func (s *Server) handle(ss *session, typ uint16, body []byte) (uint16, []byte, b
 		resp, perr = s.coSign(ss, body, now)
 	case proto.TypeKnockKey:
 		resp, perr = s.knockKey(ss)
+	case proto.TypeMailAck:
+		perr = s.mailAck(ss, body)
 	}
-	// Bootstrap and restricted sessions end at their first refusal; a
-	// restricted session ends after its one JoinRequest.
-	keep := cls == classMember || cls == classWitness || (cls == classBoot && perr == nil)
+	// A stranger session carries one attempt: a Bootstrap (which, if it
+	// succeeds, allows one AppendLog) or a JoinRequest; it ends after it
+	// or at its first refusal.
+	keep := cls == classMember || cls == classWitness ||
+		(cls == classBoot && typ == proto.TypeBootstrap && perr == nil)
+	if !keep {
+		ss.done = true
+	}
 	if perr != nil {
 		return proto.TypeError, perr.Marshal(), keep
 	}
@@ -617,6 +720,7 @@ func (s *Server) candidateHead() *teamlog.CoSigned {
 }
 
 func (s *Server) bootstrap(ss *session, body []byte) *proto.Error {
+	ss.bootTried = true
 	r, err := proto.UnmarshalBootstrap(body)
 	if err != nil {
 		return proto.Errf(proto.CodeMalformed, "bootstrap: %v", err)
@@ -704,14 +808,26 @@ func (s *Server) addSession(c *transport.Conn) (stranger, ok bool) {
 	stranger = !v.genesis || (!v.members[id] && !v.witnesses[id])
 	s.sessMu.Lock()
 	defer s.sessMu.Unlock()
-	if s.closing || len(s.sessions) >= MaxSessions || s.perPeer[id] >= MaxSessionsPerPeer ||
-		(stranger && s.strangers >= s.maxStrangers) {
+	if s.closing || len(s.sessions) >= MaxSessions || s.perPeer[id] >= MaxSessionsPerPeer {
 		return stranger, false
 	}
-	s.sessions[c] = stranger
+	if stranger && s.strangers >= s.maxStrangers {
+		if len(s.strangerQ) == 0 {
+			return stranger, false
+		}
+		// Evict the oldest stranger session; its goroutine unregisters it.
+		old := s.strangerQ[0]
+		s.strangerQ = s.strangerQ[1:]
+		s.sessions[old].evicted = true
+		s.strangers--
+		s.evictions++
+		old.Close()
+	}
+	s.sessions[c] = &sessInfo{stranger: stranger}
 	s.perPeer[id]++
 	if stranger {
 		s.strangers++
+		s.strangerQ = append(s.strangerQ, c)
 	}
 	return stranger, true
 }
@@ -721,8 +837,11 @@ func (s *Server) dropSession(c *transport.Conn) {
 	id := wire.KeyID(c.Peer())
 	s.sessMu.Lock()
 	defer s.sessMu.Unlock()
-	if s.sessions[c] {
+	if in := s.sessions[c]; in != nil && in.stranger && !in.evicted {
 		s.strangers--
+		if i := slices.Index(s.strangerQ, c); i >= 0 {
+			s.strangerQ = slices.Delete(s.strangerQ, i, i+1)
+		}
 	}
 	delete(s.sessions, c)
 	if s.perPeer[id]--; s.perPeer[id] <= 0 {
@@ -735,12 +854,13 @@ func (s *Server) dropSession(c *transport.Conn) {
 // its own).
 func (s *Server) serveConn(c *transport.Conn, stranger bool) {
 	ss := newSession(c.Peer())
-	timeout := IdleTimeout
 	if stranger {
-		timeout = StrangerTimeout
+		c.SetDeadline(time.Now().Add(s.strangerLifetime)) // absolute
 	}
 	for {
-		c.SetDeadline(time.Now().Add(timeout))
+		if !stranger {
+			c.SetDeadline(time.Now().Add(IdleTimeout))
+		}
 		typ, body, err := c.ReadFrame()
 		if err != nil {
 			return

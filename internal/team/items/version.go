@@ -67,6 +67,10 @@ var (
 	ErrMalformed      = errors.New("items: malformed encoding")
 	ErrNotAdmin       = errors.New("items: not an admin of the scope")
 	ErrNeedsTwoAdmins = errors.New("items: this change needs two admins (not in this slice)")
+	// ErrTooLarge: the item is too large: content over MaxContent, or a
+	// scope with more than MaxShares admins (R26: a signed version must
+	// fit one transport frame).
+	ErrTooLarge = errors.New("items: item too large (content over MaxContent or more than MaxShares admins)")
 )
 
 const (
@@ -79,13 +83,20 @@ const (
 	// shareSize is the size of an identity.SealTo of a 32-byte secret.
 	shareSize = xwing.CiphertextSize + nonceSize + keySize + tagSize
 
-	// MaxContent caps a version's plaintext.
-	MaxContent = 1 << 20
+	// MaxContent caps a version's plaintext and MaxShares its admins
+	// (the scope's admin set). Together they keep the largest signed
+	// version (MaxSignedVersion) plus the PutVersion envelope inside one
+	// 1 MiB transport frame with more than 32 KiB to spare (R26).
+	MaxContent = 768 << 10
+	MaxShares  = 64
 	maxCipher  = nonceSize + MaxContent + tagSize
-	maxShares  = 1024
+	maxShares  = MaxShares
 	maxScope   = 256
 	maxReason  = 1024
 	maxBody    = 2*16 + 4 + maxScope + 8 + 1 + 4 + maxCipher + 32 + 4 + maxShares*(32+4+shareSize) + 32
+	// MaxSignedVersion is the largest encoded wire.Signed of a version
+	// body: alg, signer, domain, body and signature with their prefixes.
+	MaxSignedVersion = 1 + 32 + 4 + len(DomainVersion) + 4 + maxBody + 4 + 64
 
 	// KDF and AAD labels. Each is followed by fixed-width fields or a
 	// length-prefixed scope, so every concatenation parses one way.
@@ -221,14 +232,20 @@ func NewVersion(teamID, itemID [16]byte, scope string, v uint64, tier Tier, cont
 	if err := checkTier(tier); err != nil {
 		return Version{}, err
 	}
-	if !validText(scope, maxScope, false) || v == 0 || len(content) > MaxContent {
-		return Version{}, fmt.Errorf("%w: bad scope, version number or content size", ErrBadVersion)
+	if len(content) > MaxContent {
+		return Version{}, fmt.Errorf("%w: %d bytes of content, at most %d", ErrTooLarge, len(content), MaxContent)
+	}
+	if !validText(scope, maxScope, false) || v == 0 {
+		return Version{}, fmt.Errorf("%w: bad scope or version number", ErrBadVersion)
 	}
 	if author == nil || !author.Public().Valid() {
 		return Version{}, fmt.Errorf("%w: bad author", ErrBadVersion)
 	}
-	if len(admins) == 0 || len(admins) > maxShares {
-		return Version{}, fmt.Errorf("%w: needs 1 to %d admins", ErrBadVersion, maxShares)
+	if len(admins) > maxShares {
+		return Version{}, fmt.Errorf("%w: %d admins, at most %d", ErrTooLarge, len(admins), maxShares)
+	}
+	if len(admins) == 0 {
+		return Version{}, fmt.Errorf("%w: needs at least one admin", ErrBadVersion)
 	}
 	ver := Version{
 		TeamID: teamID, ItemID: itemID, Scope: scope, V: v, Tier: tier,

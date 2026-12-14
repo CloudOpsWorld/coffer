@@ -13,9 +13,11 @@
 package proto
 
 import (
+	"errors"
 	"fmt"
 	"unicode/utf8"
 
+	"coffer/internal/team/items"
 	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
 )
@@ -39,6 +41,7 @@ const (
 	TypeJoinRequest  uint16 = 15
 	TypeCoSign       uint16 = 16
 	TypeKnockKey     uint16 = 17
+	TypeMailAck      uint16 = 18
 
 	// TypeError is the type of every refusal (body: Error).
 	TypeError uint16 = 0xffff
@@ -106,6 +109,7 @@ var maxBody = map[uint16]int{
 	TypeJoinRequest:  32 + 4 + 2048 + 4 + MaxName,
 	TypeCoSign:       4 + maxSig,
 	TypeKnockKey:     0,
+	TypeMailAck:      8,
 }
 
 // MaxBody returns the size cap of request type t, and false for a type that
@@ -137,6 +141,7 @@ const (
 	CodeReason          uint16 = 17
 	CodeNotMember       uint16 = 18
 	CodeNotImplemented  uint16 = 19
+	CodeUnavailable     uint16 = 20 // retryable: the server could not complete it now
 )
 
 // Error is the one refusal type.
@@ -151,7 +156,7 @@ func (e *Error) Error() string { return fmt.Sprintf("server refused (%d): %s", e
 // fresh state and try again.
 func (e *Error) Retryable() bool {
 	switch e.Code {
-	case CodeConflict, CodeAdminSetChanged, CodeHeadPending, CodeStale:
+	case CodeConflict, CodeAdminSetChanged, CodeHeadPending, CodeStale, CodeUnavailable:
 		return true
 	}
 	return false
@@ -385,6 +390,13 @@ const (
 	MailRevoked  uint8 = 5 // a grant id (16 bytes)
 )
 
+// CriticalMail reports whether mail of this kind is never refused at the
+// mailbox cap: knock keys, revocation notices and join requests (R27).
+// Delivering one to a full mailbox evicts the oldest non-critical item.
+func CriticalMail(kind uint8) bool {
+	return kind == MailKnockKey || kind == MailRevoked || kind == MailJoin
+}
+
 // Mail is one mailbox item.
 type Mail struct {
 	Seq  uint64
@@ -477,12 +489,32 @@ func (r PutVersion) Marshal() []byte {
 	return e.Out()
 }
 
+// ErrItemTooLarge: a PutVersion whose signed version is over
+// items.MaxSignedVersion (R26).
+var ErrItemTooLarge = errors.New("proto: item too large (the signed version is over items.MaxSignedVersion)")
+
 func UnmarshalPutVersion(b []byte) (PutVersion, error) {
 	d := wire.NewDec(b, MaxFrame)
-	r := PutVersion{Version: d.Bytes(MaxFrame), W: d.Bytes(MaxW), EditApproval: d.Bytes(MaxBodyPostApproval)}
+	r := PutVersion{Version: d.Bytes(MaxFrame)}
+	if len(r.Version) > items.MaxSignedVersion {
+		return PutVersion{}, ErrItemTooLarge
+	}
+	r.W = d.Bytes(MaxW)
+	r.EditApproval = d.Bytes(MaxBodyPostApproval)
 	if len(r.EditApproval) == 0 {
 		r.EditApproval = nil
 	}
+	return r, d.Done()
+}
+
+// MailAck deletes the caller's mailbox items below UpTo (R27).
+type MailAck struct{ UpTo uint64 }
+
+func (r MailAck) Marshal() []byte { var e wire.Enc; e.U64(r.UpTo); return e.Out() }
+
+func UnmarshalMailAck(b []byte) (MailAck, error) {
+	d := wire.NewDec(b, 8)
+	r := MailAck{UpTo: d.U64()}
 	return r, d.Done()
 }
 

@@ -121,6 +121,19 @@ type grantMeta struct {
 	editUsed bool
 }
 
+// mailEntry is one held mailbox item.
+type mailEntry struct {
+	seq  uint64
+	crit bool
+}
+
+// mailbox is a member's held items (ascending seq) and the next sequence
+// number, which never goes back.
+type mailbox struct {
+	next    uint64
+	entries []mailEntry
+}
+
 type invite struct {
 	notAfter int64
 	used     bool
@@ -138,7 +151,7 @@ type Store struct {
 	logN   uint64
 	items  map[[16]byte]uint64
 	grants map[[16]byte]*grantMeta
-	mail   map[[32]byte]uint64
+	mail   map[[32]byte]*mailbox
 	audit  map[[32]byte]uint64
 	inv    map[[32]byte]invite
 }
@@ -158,7 +171,7 @@ func Open(dir string) (*Store, error) {
 		dir: dir, unlock: unlock,
 		items:  make(map[[16]byte]uint64),
 		grants: make(map[[16]byte]*grantMeta),
-		mail:   make(map[[32]byte]uint64),
+		mail:   make(map[[32]byte]*mailbox),
 		audit:  make(map[[32]byte]uint64),
 		inv:    make(map[[32]byte]invite),
 	}
@@ -430,17 +443,15 @@ func (s *Store) index() error {
 	}); err != nil {
 		return err
 	}
-	for _, kind := range []struct {
-		dir string
-		m   map[[32]byte]uint64
-	}{{"mail", s.mail}, {"audit", s.audit}} {
-		if err := s.eachHexDir(kind.dir, 32, func(id []byte, dir string) error {
-			n, err := countSeq(dir, "")
-			kind.m[[32]byte(id)] = n
-			return err
-		}); err != nil {
-			return err
-		}
+	if err := s.eachHexDir("audit", 32, func(id []byte, dir string) error {
+		n, err := countSeq(dir, "")
+		s.audit[[32]byte(id)] = n
+		return err
+	}); err != nil {
+		return err
+	}
+	if err := s.eachHexDir("mail", 32, s.indexMailbox); err != nil {
+		return err
 	}
 	ns, err := names(filepath.Join(s.dir, "invites"))
 	if err != nil {
@@ -824,51 +835,198 @@ func (s *Store) MarkEditUsed(id [16]byte) error {
 }
 
 // ---- mailboxes ----
+//
+// A mailbox holds at most limit items (the caller's cap) at a time. A
+// non-critical item is refused (ErrFull) when the mailbox is full. A
+// critical item is never refused: it evicts the oldest non-critical item,
+// or, if every held item is critical, goes over the cap (critical items
+// are bounded by their triggers). Ack deletes the member's items below a
+// cursor. Sequence numbers only grow: the next one is kept in a "next"
+// file when acks empty the mailbox.
 
-// Deliver appends a mail item to member's mailbox and returns its sequence
-// number. With limit > 0, a mailbox already holding limit items refuses it
-// (ErrFull).
-func (s *Store) Deliver(member [32]byte, kind uint8, body []byte, limit uint64) (uint64, error) {
+func (s *Store) mailDir(m [32]byte) string {
+	return filepath.Join(s.dir, "mail", hex.EncodeToString(m[:]))
+}
+
+// indexMailbox loads one member's mailbox: the held sequence numbers, each
+// item's critical flag (its first byte) and the next sequence number.
+func (s *Store) indexMailbox(id []byte, dir string) error {
+	ns, err := names(dir)
+	if err != nil {
+		return err
+	}
+	mb := &mailbox{}
+	for _, n := range ns {
+		if n == "next" {
+			b, err := readFile(filepath.Join(dir, n), 8)
+			if err != nil || len(b) != 8 {
+				return fmt.Errorf("%w: mailbox next", ErrCorrupt)
+			}
+			mb.next = max(mb.next, wire.NewDec(b, 8).U64())
+			continue
+		}
+		seq, ok := parseNum(n)
+		if !ok {
+			return fmt.Errorf("%w: unexpected mail file %s", ErrCorrupt, n)
+		}
+		flag, err := firstByte(filepath.Join(dir, n))
+		if err != nil {
+			return err
+		}
+		mb.entries = append(mb.entries, mailEntry{seq: seq, crit: flag == 1})
+		mb.next = max(mb.next, seq+1)
+	}
+	slices.SortFunc(mb.entries, func(a, b mailEntry) int {
+		switch {
+		case a.seq < b.seq:
+			return -1
+		case a.seq > b.seq:
+			return 1
+		}
+		return 0
+	})
+	s.mail[[32]byte(id)] = mb
+	return nil
+}
+
+func firstByte(p string) (byte, error) {
+	f, err := fsx.OpenRegular(p)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	var b [1]byte
+	if _, err := io.ReadFull(f, b[:]); err != nil || b[0] > 1 {
+		return 0, fmt.Errorf("%w: mail file %s", ErrCorrupt, p)
+	}
+	return b[0], nil
+}
+
+func (s *Store) box(m [32]byte) *mailbox {
+	mb := s.mail[m]
+	if mb == nil {
+		mb = &mailbox{}
+		s.mail[m] = mb
+	}
+	return mb
+}
+
+// Deliver adds an item to member's mailbox and returns its sequence
+// number, under the rule above (limit 0: no cap).
+func (s *Store) Deliver(member [32]byte, kind uint8, body []byte, limit uint64, critical bool) (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	seq := s.mail[member]
-	if limit > 0 && seq >= limit {
-		return 0, ErrFull
+	mb := s.box(member)
+	if limit > 0 && uint64(len(mb.entries)) >= limit {
+		if !critical {
+			return 0, ErrFull
+		}
+		if i := slices.IndexFunc(mb.entries, func(e mailEntry) bool { return !e.crit }); i >= 0 {
+			if err := s.removeMail(member, mb.entries[i].seq); err != nil {
+				return 0, err
+			}
+			mb.entries = slices.Delete(mb.entries, i, i+1)
+		}
 	}
 	var e wire.Enc
+	if critical {
+		e.U8(1)
+	} else {
+		e.U8(0)
+	}
 	e.U8(kind)
 	e.Bytes(body)
+	seq := mb.next
 	if err := writeAtomic(s.mailPath(member, seq), e.Out()); err != nil {
 		return 0, err
 	}
-	s.mail[member] = seq + 1
+	mb.next++
+	mb.entries = append(mb.entries, mailEntry{seq: seq, crit: critical})
 	return seq, nil
+}
+
+func (s *Store) removeMail(member [32]byte, seq uint64) error {
+	err := os.Remove(s.mailPath(member, seq))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// Ack deletes member's items with a sequence number below upTo (at most
+// MailNext). The next sequence number is kept first, so it never goes
+// back even if a crash interrupts the deletions.
+func (s *Store) Ack(member [32]byte, upTo uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	mb := s.box(member)
+	if upTo > mb.next {
+		return fmt.Errorf("%w: ack past the last item", ErrNotFound)
+	}
+	var e wire.Enc
+	e.U64(mb.next)
+	if err := writeAtomic(filepath.Join(s.mailDir(member), "next"), e.Out()); err != nil {
+		return err
+	}
+	n := 0
+	for n < len(mb.entries) && mb.entries[n].seq < upTo {
+		if err := s.removeMail(member, mb.entries[n].seq); err != nil {
+			mb.entries = mb.entries[n:]
+			return err
+		}
+		n++
+	}
+	mb.entries = mb.entries[n:]
+	return fsx.SyncDir(s.mailDir(member))
 }
 
 // MailNext is the sequence number the next item of member's mailbox gets.
 func (s *Store) MailNext(member [32]byte) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.mail[member]
+	if mb := s.mail[member]; mb != nil {
+		return mb.next
+	}
+	return 0
 }
 
-// Mailbox returns member's items from cursor on: at most max items and,
-// past the first, at most maxBytes of bodies.
+// MailCount is the number of items member's mailbox holds.
+func (s *Store) MailCount(member [32]byte) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if mb := s.mail[member]; mb != nil {
+		return uint64(len(mb.entries))
+	}
+	return 0
+}
+
+// Mailbox returns member's held items from cursor on: at most max items
+// and, past the first, at most maxBytes of bodies.
 func (s *Store) Mailbox(member [32]byte, cursor uint64, max int, maxBytes int) ([]Mail, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next := s.mail[member]
+	mb := s.mail[member]
+	if mb == nil {
+		return nil, nil
+	}
 	var out []Mail
 	total := 0
-	for seq := cursor; seq < next && len(out) < max; seq++ {
-		b, err := readFile(s.mailPath(member, seq), maxSmallFile)
+	for _, ent := range mb.entries {
+		if ent.seq < cursor {
+			continue
+		}
+		if len(out) >= max {
+			break
+		}
+		b, err := readFile(s.mailPath(member, ent.seq), maxSmallFile)
 		if err != nil {
-			return nil, fmt.Errorf("%w: mail %d: %v", ErrCorrupt, seq, err)
+			return nil, fmt.Errorf("%w: mail %d: %v", ErrCorrupt, ent.seq, err)
 		}
 		d := wire.NewDec(b, maxSmallFile)
-		m := Mail{Seq: seq, Kind: d.U8(), Body: d.Bytes(maxSmallFile)}
+		d.U8() // critical flag
+		m := Mail{Seq: ent.seq, Kind: d.U8(), Body: d.Bytes(maxSmallFile)}
 		if err := d.Done(); err != nil {
-			return nil, fmt.Errorf("%w: mail %d: %v", ErrCorrupt, seq, err)
+			return nil, fmt.Errorf("%w: mail %d: %v", ErrCorrupt, ent.seq, err)
 		}
 		if len(out) > 0 && total+len(m.Body) > maxBytes {
 			break
@@ -904,6 +1062,21 @@ func (s *Store) PutInvite(h [32]byte, notAfter int64) error {
 		return ErrExists
 	}
 	return s.putInvite(h, invite{notAfter: notAfter})
+}
+
+// InviteValid reports whether an invite is unused and unexpired at now,
+// without using it (ErrNotFound / ErrExpired as UseInvite).
+func (s *Store) InviteValid(h [32]byte, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	iv, ok := s.inv[h]
+	switch {
+	case !ok || iv.used:
+		return ErrNotFound
+	case now.Unix() >= iv.notAfter:
+		return ErrExpired
+	}
+	return nil
 }
 
 // UseInvite burns an unused, unexpired invite (ErrNotFound for an unknown

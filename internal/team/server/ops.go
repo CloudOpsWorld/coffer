@@ -136,7 +136,7 @@ func (s *Server) appendLog(body []byte, now time.Time) ([]byte, *proto.Error) {
 	if old == nil {
 		// Genesis: the team knock key replaces the bootstrap key (which
 		// stays valid KnockGrace), sealed to the founders.
-		if s.rotateKnock(now) != nil {
+		if s.rotateKnock(now) != nil { // seals run after s.mu is released
 			s.rotateDue = now // retried at the next tick
 		}
 		s.st.ClearBootstrap()
@@ -464,12 +464,12 @@ func (s *Server) postRequest(ss *session, body []byte) *proto.Error {
 	}
 	delivered := 0
 	for id := range s.scopeAdmins(ver.Scope) {
-		if _, err := s.st.Deliver(id, proto.MailRequest, b.Data, s.maxMailbox); err == nil {
+		if s.deliver(id, proto.MailRequest, b.Data) == nil {
 			delivered++
 		}
 	}
 	if delivered == 0 {
-		return proto.Errf(proto.CodeFull, "request: no admin mailbox accepted it")
+		return proto.Errf(proto.CodeFull, "request: no admin mailbox accepted it (full)")
 	}
 	return nil
 }
@@ -509,6 +509,9 @@ func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Er
 	if _, err := items.ValidGrant(s.cur, ver, []wire.Signed{sa}, at, nil); err != nil {
 		return itemErr(err)
 	}
+	if s.st.MailCount(app.Grantee) >= s.maxMailbox {
+		return proto.Errf(proto.CodeFull, "approval: the grantee's mailbox is full")
+	}
 	err = s.st.PutApproval(store.Grant{ID: app.GrantID, ItemID: app.ItemID, Grantee: app.Grantee, Approval: b.Data})
 	if errors.Is(err, store.ErrExists) {
 		return proto.Errf(proto.CodeConflict, "approval: grant id in use")
@@ -516,7 +519,10 @@ func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Er
 	if err != nil {
 		return internal("approval", err)
 	}
-	s.st.Deliver(app.Grantee, proto.MailApproval, b.Data, s.maxMailbox) // new grant ids only
+	if err := s.deliver(app.Grantee, proto.MailApproval, b.Data); err != nil {
+		// The grant is stored and usable; only the notice is missing.
+		return proto.Errf(proto.CodeUnavailable, "approval: stored, but the grantee's notice was not delivered")
+	}
 	return nil
 }
 
@@ -545,7 +551,9 @@ func (s *Server) revoke(ss *session, body []byte) *proto.Error {
 		return internal("revoke", err)
 	}
 	if changed { // one notice per grant, however often it is revoked
-		s.st.Deliver(app.Grantee, proto.MailRevoked, r.ID[:], s.maxMailbox)
+		if err := s.deliver(app.Grantee, proto.MailRevoked, r.ID[:]); err != nil {
+			return internal("revoke: revoked, but the notice was not delivered", err)
+		}
 	}
 	return nil
 }
@@ -667,7 +675,7 @@ func (s *Server) joinRequest(ss *session, body []byte, now time.Time) *proto.Err
 		return proto.Errf(proto.CodeRefused, "join: the identity is not this connection's key")
 	}
 	h := sha256.Sum256(r.Token[:])
-	switch err := s.st.UseInvite(h, now); {
+	switch err := s.st.InviteValid(h, now); {
 	case errors.Is(err, store.ErrNotFound):
 		return proto.Errf(proto.CodeNotFound, "join: unknown or used invite")
 	case errors.Is(err, store.ErrExpired):
@@ -675,9 +683,20 @@ func (s *Server) joinRequest(ss *session, body []byte, now time.Time) *proto.Err
 	case err != nil:
 		return internal("join", err)
 	}
+	// The invite is used only once at least one team admin holds the
+	// request (critical mail: never refused at the cap).
 	j := proto.Join{Public: r.Public, Name: r.Name, Time: now.Unix()}.Marshal()
+	delivered := 0
 	for id := range s.cur.TeamAdmins {
-		s.st.Deliver(id, proto.MailJoin, j, s.maxMailbox) // one per invite
+		if s.deliver(id, proto.MailJoin, j) == nil {
+			delivered++
+		}
+	}
+	if delivered == 0 {
+		return proto.Errf(proto.CodeUnavailable, "join: no team admin received it; the invite is still valid, retry")
+	}
+	if err := s.st.UseInvite(h, now); err != nil {
+		return internal("join", err)
 	}
 	s.refreshView()
 	return nil
@@ -690,4 +709,19 @@ func (s *Server) knockKey(ss *session) ([]byte, *proto.Error) {
 		return nil, internal("knock key", err)
 	}
 	return proto.Sealed{N: uint64(k.Created), Sealed: sealed}.Marshal(), nil
+}
+
+// mailAck deletes the caller's own mailbox items below the cursor (R27).
+func (s *Server) mailAck(ss *session, body []byte) *proto.Error {
+	r, err := proto.UnmarshalMailAck(body)
+	if err != nil {
+		return malformed("mail ack", err)
+	}
+	if err := s.st.Ack(ss.id, r.UpTo); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return proto.Errf(proto.CodeRefused, "mail ack: past the last item")
+		}
+		return internal("mail ack", err)
+	}
+	return nil
 }

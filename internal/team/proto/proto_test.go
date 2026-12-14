@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"testing"
 
+	"coffer/internal/team/items"
 	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
 )
@@ -138,5 +139,35 @@ func TestHostileCounts(t *testing.T) {
 		if a := testing.AllocsPerRun(5, func() { dec() }); a > 64 {
 			t.Errorf("%s: %.0f allocations for a refused count", name, a)
 		}
+	}
+}
+
+// TestPutVersionTooLarge (R26): a version over items.MaxSignedVersion is
+// refused by the decoder with ErrItemTooLarge; one at the limit decodes.
+func TestPutVersionTooLarge(t *testing.T) {
+	ok := PutVersion{Version: make([]byte, items.MaxSignedVersion), W: []byte("w")}.Marshal()
+	if len(ok) > MaxFrame {
+		t.Fatalf("a maximal PutVersion is %d bytes", len(ok))
+	}
+	if _, err := UnmarshalPutVersion(ok); err != nil {
+		t.Fatal(err)
+	}
+	big := PutVersion{Version: make([]byte, items.MaxSignedVersion+1), W: []byte("w")}.Marshal()
+	if _, err := UnmarshalPutVersion(big); !errors.Is(err, ErrItemTooLarge) {
+		t.Fatalf("over the limit: %v", err)
+	}
+}
+
+func TestMailAck(t *testing.T) {
+	b := MailAck{UpTo: 7}.Marshal()
+	r, err := UnmarshalMailAck(b)
+	if err != nil || r.UpTo != 7 {
+		t.Fatal(err)
+	}
+	if n, ok := MaxBody(TypeMailAck); !ok || n != 8 {
+		t.Fatal("MailAck cap")
+	}
+	if !(&Error{Code: CodeUnavailable}).Retryable() {
+		t.Fatal("unavailable not retryable")
 	}
 }

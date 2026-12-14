@@ -303,14 +303,11 @@ func TestMailboxAndHeads(t *testing.T) {
 	s := open(t, dir, key32(t))
 	m := [32]byte{1}
 	for i := 0; i < 5; i++ {
-		if _, err := s.Deliver(m, 2, []byte{byte(i)}, 4); err != nil && i < 4 {
+		if _, err := s.Deliver(m, 2, []byte{byte(i)}, 4, false); err != nil && i < 4 {
 			t.Fatal(err)
 		} else if i == 4 && !errors.Is(err, ErrFull) {
 			t.Fatalf("mailbox cap: %v", err)
 		}
-	}
-	if _, err := s.Deliver(m, 3, []byte("system"), 0); err != nil {
-		t.Fatalf("uncapped delivery: %v", err)
 	}
 	h := teamlog.CoSigned{Head: teamlog.TreeHead{TeamID: testTeam, Size: 3, Time: 9}}
 	if err := s.PutHead(h); err != nil {
@@ -328,10 +325,6 @@ func TestMailboxAndHeads(t *testing.T) {
 	if err != nil || len(got) != 3 || got[0].Seq != 1 || got[0].Body[0] != 1 {
 		t.Fatalf("mailbox: %v %+v", err, got)
 	}
-	all, _ := s.Mailbox(m, 0, 100, 1<<20)
-	if len(all) != 5 || all[4].Kind != 3 {
-		t.Fatalf("mailbox after reopen: %+v", all)
-	}
 	hd, err := s.Head()
 	if err != nil || hd.Head.Size != 3 {
 		t.Fatalf("head: %v %+v", err, hd)
@@ -339,6 +332,68 @@ func TestMailboxAndHeads(t *testing.T) {
 	hs, err := s.HandoverHeads()
 	if err != nil || len(hs) != 1 || hs[0].Head.Size != 2 {
 		t.Fatalf("handovers: %v %+v", err, hs)
+	}
+}
+
+// TestMailboxEvictAndAck (R27): the cap counts items held, not items ever
+// delivered; a critical item delivered to a full mailbox evicts the oldest
+// non-critical one (or exceeds the cap if there is none); MailAck deletes
+// the member's items below a cursor, and sequence numbers never go back,
+// across restarts.
+func TestMailboxEvictAndAck(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir, key32(t))
+	m := [32]byte{2}
+	for i := 0; i < 3; i++ {
+		if _, err := s.Deliver(m, 1, []byte{byte(i)}, 3, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.Deliver(m, 1, []byte("x"), 3, false); !errors.Is(err, ErrFull) {
+		t.Fatalf("full: %v", err)
+	}
+	// A critical item evicts seq 0 (the oldest non-critical).
+	if seq, err := s.Deliver(m, 9, []byte("key"), 3, true); err != nil || seq != 3 {
+		t.Fatalf("critical: %d %v", seq, err)
+	}
+	all, _ := s.Mailbox(m, 0, 100, 1<<20)
+	if len(all) != 3 || all[0].Seq != 1 || all[2].Kind != 9 {
+		t.Fatalf("after eviction: %+v", all)
+	}
+	// Two more critical items: the non-critical ones go first.
+	s.Deliver(m, 9, []byte("k2"), 3, true)
+	s.Deliver(m, 9, []byte("k3"), 3, true)
+	all, _ = s.Mailbox(m, 0, 100, 1<<20)
+	if len(all) != 3 || all[0].Seq != 3 {
+		t.Fatalf("critical only: %+v", all)
+	}
+	// All critical: a critical item still gets in (over the cap).
+	if _, err := s.Deliver(m, 9, []byte("k4"), 3, true); err != nil {
+		t.Fatal(err)
+	}
+	if n := s.MailCount(m); n != 4 {
+		t.Fatalf("count %d", n)
+	}
+	// Ack frees room; sequence numbers keep growing, even after a restart
+	// with an empty mailbox.
+	if err := s.Ack(m, s.MailNext(m)); err != nil {
+		t.Fatal(err)
+	}
+	if n := s.MailCount(m); n != 0 {
+		t.Fatalf("count after ack %d", n)
+	}
+	next := s.MailNext(m)
+	s.Close()
+	s = open(t, dir, nil)
+	defer s.Close()
+	if s.MailNext(m) != next || s.MailCount(m) != 0 {
+		t.Fatalf("after restart: next %d (want %d), count %d", s.MailNext(m), next, s.MailCount(m))
+	}
+	if seq, err := s.Deliver(m, 1, []byte("y"), 3, false); err != nil || seq != next {
+		t.Fatalf("after ack: %d %v", seq, err)
+	}
+	if err := s.Ack(m, next+5); err == nil {
+		t.Fatal("ack past the end accepted")
 	}
 }
 
@@ -359,8 +414,17 @@ func TestInvites(t *testing.T) {
 	if err := s.UseInvite(h, now.Add(2*time.Hour)); !errors.Is(err, ErrExpired) {
 		t.Fatalf("expired token: %v", err)
 	}
+	if err := s.InviteValid(h, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.InviteValid(h, now.Add(2*time.Hour)); !errors.Is(err, ErrExpired) {
+		t.Fatal(err)
+	}
 	if err := s.UseInvite(h, now); err != nil {
 		t.Fatal(err)
+	}
+	if err := s.InviteValid(h, now); !errors.Is(err, ErrNotFound) {
+		t.Fatal("used invite still valid")
 	}
 	if err := s.UseInvite(h, now); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("used twice: %v", err)
