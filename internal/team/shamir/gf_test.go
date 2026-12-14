@@ -95,8 +95,14 @@ func TestGFNoSecretBranches(t *testing.T) {
 			switch n := n.(type) {
 			case *ast.IfStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt,
 				*ast.IndexExpr, *ast.IndexListExpr, *ast.SliceExpr, *ast.RangeStmt,
-				*ast.FuncLit, *ast.GoStmt, *ast.DeferStmt:
+				*ast.FuncLit, *ast.GoStmt, *ast.DeferStmt,
+				*ast.BranchStmt, *ast.LabeledStmt:
 				t.Errorf("%s: forbidden %T at %s", fd.Name.Name, n, fset.Position(n.Pos()))
+			case *ast.BinaryExpr:
+				// && and || short-circuit, which compiles to a branch.
+				if n.Op == token.LAND || n.Op == token.LOR {
+					t.Errorf("%s: short-circuit %s at %s", fd.Name.Name, n.Op, fset.Position(n.Pos()))
+				}
 			case *ast.ForStmt:
 				if !constBoundedFor(n) {
 					t.Errorf("%s: for loop at %s does not have constant bounds", fd.Name.Name, fset.Position(n.Pos()))
@@ -110,10 +116,15 @@ func TestGFNoSecretBranches(t *testing.T) {
 	}
 }
 
-// constBoundedFor accepts only `for i := C; i < C; i++`.
+// constBoundedFor accepts only `for i := C; i < C; i++` where the body never
+// assigns i, so the iteration count is a compile-time constant.
 func constBoundedFor(s *ast.ForStmt) bool {
 	init, ok := s.Init.(*ast.AssignStmt)
-	if !ok || len(init.Lhs) != 1 || len(init.Rhs) != 1 {
+	if !ok || init.Tok != token.DEFINE || len(init.Lhs) != 1 || len(init.Rhs) != 1 {
+		return false
+	}
+	v, ok := init.Lhs[0].(*ast.Ident)
+	if !ok {
 		return false
 	}
 	if _, ok := init.Rhs[0].(*ast.BasicLit); !ok {
@@ -123,9 +134,42 @@ func constBoundedFor(s *ast.ForStmt) bool {
 	if !ok || (cond.Op != token.LSS && cond.Op != token.LEQ) {
 		return false
 	}
+	if x, ok := cond.X.(*ast.Ident); !ok || x.Name != v.Name {
+		return false
+	}
 	if _, ok := cond.Y.(*ast.BasicLit); !ok {
 		return false
 	}
 	post, ok := s.Post.(*ast.IncDecStmt)
-	return ok && post.Tok == token.INC
+	if !ok || post.Tok != token.INC {
+		return false
+	}
+	if x, ok := post.X.(*ast.Ident); !ok || x.Name != v.Name {
+		return false
+	}
+	clean := true
+	isVar := func(e ast.Expr) bool {
+		id, ok := e.(*ast.Ident)
+		return ok && id.Name == v.Name
+	}
+	ast.Inspect(s.Body, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			for _, l := range n.Lhs {
+				if isVar(l) {
+					clean = false
+				}
+			}
+		case *ast.IncDecStmt:
+			if isVar(n.X) {
+				clean = false
+			}
+		case *ast.UnaryExpr:
+			if n.Op == token.AND && isVar(n.X) {
+				clean = false
+			}
+		}
+		return true
+	})
+	return clean
 }

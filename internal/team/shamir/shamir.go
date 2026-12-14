@@ -1,7 +1,8 @@
 // Package shamir implements Shamir secret sharing over GF(2^8), byte by
 // byte, for 32-byte secrets, together with the helpers for Desmedt-Jajodia
 // redistribution (a new sharing built from sub-shares of the old one,
-// without ever reassembling the secret). It uses the standard library only.
+// without ever reassembling the secret). It uses the standard library and
+// coffer/internal/secmem (to wipe secrets) only.
 //
 // A share is x || y[32], with x in 1..255. The secret is the value of the
 // polynomial at 0; k = 1 is the degree-0 case, where every y equals the
@@ -25,7 +26,8 @@ const (
 
 var (
 	// ErrParams reports invalid split parameters: k, the x-coordinates, the
-	// secret length or the randomness source.
+	// secret length, a nil randomness source, or a randomness source that
+	// cannot supply (k-1)*32 bytes (the read error is wrapped as well).
 	ErrParams = errors.New("shamir: invalid parameters")
 	// ErrShares reports malformed shares: wrong length, zero or duplicate x,
 	// or sub-shares that do not belong together.
@@ -58,7 +60,7 @@ func Split(secret []byte, k int, xs []byte, rnd io.Reader) ([][]byte, error) {
 	coef := make([]byte, (k-1)*SecretSize)
 	defer secmem.Wipe(coef)
 	if _, err := io.ReadFull(rnd, coef); err != nil {
-		return nil, fmt.Errorf("shamir: reading randomness: %w", err)
+		return nil, fmt.Errorf("%w: reading randomness: %w", ErrParams, err)
 	}
 	shares := make([][]byte, len(xs))
 	for i, x := range xs {

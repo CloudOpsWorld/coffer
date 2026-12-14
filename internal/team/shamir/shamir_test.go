@@ -370,23 +370,23 @@ func TestRefuses(t *testing.T) {
 	}
 	// Short rnd: error and nothing returned.
 	out, err := Split(secret, 3, []byte{1, 2, 3}, bytes.NewReader(make([]byte, 63)))
-	if err == nil || out != nil {
+	if !errors.Is(err, ErrParams) || !errors.Is(err, io.ErrUnexpectedEOF) || out != nil {
 		t.Errorf("short rnd: got %v, %v", out, err)
 	}
 
 	// Combine.
 	good := katShares(t)
-	bad := [][]struct {
+	bad := []struct {
 		name   string
 		shares [][]byte
-	}{{
+	}{
 		{"none", nil},
 		{"short share", [][]byte{good[0][:32], good[1]}},
 		{"long share", [][]byte{append(append([]byte{}, good[0]...), 0), good[1]}},
 		{"zero x", [][]byte{append([]byte{0}, good[0][1:]...), good[1]}},
 		{"duplicate x", [][]byte{good[0], good[0]}},
-	}}
-	for _, c := range bad[0] {
+	}
+	for _, c := range bad {
 		out, err := Combine(c.shares)
 		if !errors.Is(err, ErrShares) || out != nil {
 			t.Errorf("Combine %s: got %x, %v", c.name, out, err)
@@ -409,8 +409,14 @@ func TestRefuses(t *testing.T) {
 	if _, err := SubShares(good[0], 3, []byte{1, 2}, rnd()); !errors.Is(err, ErrParams) {
 		t.Errorf("SubShares k>n: %v", err)
 	}
-	subA, _ := SubShares(good[0], 1, []byte{9, 10}, rnd())
-	subB, _ := SubShares(good[1], 1, []byte{9, 10}, rnd())
+	subA, err := SubShares(good[0], 1, []byte{9, 10}, rnd())
+	if err != nil {
+		t.Fatal(err)
+	}
+	subB, err := SubShares(good[1], 1, []byte{9, 10}, rnd())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := CombineSubShares([]byte{1, 2}, [][]byte{subA[0], subB[0]}); err != nil {
 		t.Fatalf("CombineSubShares good: %v", err)
 	}
