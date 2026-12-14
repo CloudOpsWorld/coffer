@@ -259,3 +259,67 @@ func TestTeamJoinMarkerClearedOnceAdmitted(t *testing.T) {
 		t.Fatalf("reset of an admitted member: %v", err)
 	}
 }
+
+// TestTeamFoundFinishAfterResetPinsNothing: a team-reset and a new
+// team-found-start while team-found-finish waits in its prompt leave the
+// new identity without a pinned genesis, and the finish is refused.
+func TestTeamFoundFinishAfterResetPinsNothing(t *testing.T) {
+	w := newTeamWorld(t)
+	w.stopBeforeFinish = true
+	w.found()
+	g := w.gates["alice"]
+	g.set(2)
+	g.mu.Lock()
+	entered, release := g.entered, g.release
+	g.mu.Unlock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := w.env["alice"].client(t).Team("team-found-finish", nil, w.answer, nil)
+		done <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("found-finish did not prompt")
+	}
+	g.set(0)
+	w.do("alice", "team-reset", nil, nil, nil)
+	sec := encodeParts([]Part{{Name: "token", Value: w.f.Token[:]}, {Name: "knock", Value: w.f.BootKnock}})
+	w.do("alice", "team-found-start", map[string]string{"name": "alice", "team": "acme2", "server": w.f.Addr,
+		"node": client.B64.EncodeToString(w.f.Node), "witnesses": client.B64.EncodeToString(w.f.WitnessKeys()[0]), "quorum": "1"}, sec, nil)
+	close(release)
+	if err := <-done; err == nil || !strings.Contains(err.Error(), "identity changed") {
+		t.Fatalf("found-finish over a new identity: %v", err)
+	}
+	ids := w.internal("alice", vault.TypeTeamIdentity)
+	if len(ids) != 1 {
+		t.Fatalf("%d identities", len(ids))
+	}
+	if _, ok := ids[0].Field("genesis"); ok {
+		t.Fatal("the new identity got the old founding's genesis pinned")
+	}
+	if _, ok := ids[0].Field("founding"); !ok {
+		t.Fatal("the new founding's marker was cleared")
+	}
+}
+
+// TestTeamPersistChecksIdentity: a session persists only into the
+// identity item it was loaded from.
+func TestTeamPersistChecksIdentity(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	e := w.env["alice"]
+	e.srv.mu.Lock()
+	defer e.srv.mu.Unlock()
+	ts := e.srv.team
+	if ts == nil {
+		t.Fatal("no session")
+	}
+	if err := e.srv.teamPersistLocked(e.srv.v, ts); err != nil {
+		t.Fatalf("persist: %v", err)
+	}
+	ts.itemID = "another item"
+	if err := e.srv.teamPersistLocked(e.srv.v, ts); !errors.Is(err, errIdentityChanged) {
+		t.Fatalf("persist into another identity: %v", err)
+	}
+}

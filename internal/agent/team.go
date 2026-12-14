@@ -66,6 +66,7 @@ var (
 // teamSession is the team state of the unlocked vault.
 type teamSession struct {
 	c      *client.Client
+	itemID string // the identity item it was loaded from
 	parked *parked       // c.Wipe, registered for the session
 	stop   chan struct{} // ends the background sync
 	// s.mu: the vault ids of the grant items and whether each holds the
@@ -101,6 +102,21 @@ func (s *Server) teamClock() func() time.Time {
 func teamItem(v *vault.Vault) (vault.Item, bool) {
 	it, err := v.Get(teamIdentityName)
 	return it, err == nil && it.Type == vault.TypeTeamIdentity
+}
+
+// errIdentityChanged: a commit found another team identity than the one
+// its op began with (a team-reset, then a new identity); it writes nothing.
+var errIdentityChanged = fmt.Errorf("%w: the team identity changed during the operation", ErrConflict)
+
+// sameIdentity reports whether it is the identity item itemID and holds
+// the signing key of pub. s.mu held.
+func sameIdentity(v *vault.Vault, it vault.Item, itemID string, pub ed25519.PublicKey) bool {
+	if it.ID != itemID {
+		return false
+	}
+	sign := unb64(reveal(v, it, "sign-key"))
+	defer secmem.Wipe(sign)
+	return len(sign) == ed25519.PrivateKeySize && bytes.Equal(ed25519.PrivateKey(sign).Public().(ed25519.PublicKey), pub)
 }
 
 // reveal returns an internal item's field (nil if absent). The caller
@@ -166,7 +182,7 @@ func (s *Server) loadTeamLocked() (*teamSession, error) {
 	created, _ := strconv.ParseInt(string(reveal(v, it, "knock-created")), 10, 64)
 	keys := client.NewKeys(id, knock, created)
 	cache := client.NewCache()
-	ts := &teamSession{grantItems: map[[16]byte]string{}, grantParts: map[[16]byte]bool{}, stop: make(chan struct{})}
+	ts := &teamSession{itemID: it.ID, grantItems: map[[16]byte]string{}, grantParts: map[[16]byte]bool{}, stop: make(chan struct{})}
 	// Register the wipe at once: from here every secret is reachable by a
 	// lock.
 	ts.parked = s.wipe.parkFuncs(keys.Wipe, cache.Wipe)
@@ -524,6 +540,9 @@ func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 		return errNoTeam
 	}
 	c := ts.c
+	if !sameIdentity(v, cur, ts.itemID, c.Keys().Public().Sign) {
+		return errIdentityChanged
+	}
 	knock, created, err := c.Keys().Knock()
 	if err != nil {
 		return err
@@ -1116,7 +1135,7 @@ func (s *Server) opTeamFoundFinish(ctx context.Context, r policy.Requester, q *R
 	}
 	fcode := unb64(reveal(s.v, it, "founding"))
 	sign := unb64(reveal(s.v, it, "sign-key"))
-	v, closes := s.v, s.closes.Load()
+	v, closes, itemID := s.v, s.closes.Load(), it.ID
 	s.touchLocked()
 	s.mu.Unlock()
 	pk := s.wipe.park(fcode, sign)
@@ -1161,10 +1180,23 @@ func (s *Server) opTeamFoundFinish(ctx context.Context, r policy.Requester, q *R
 	// between the two loses nothing: team-found-finish again with
 	// resume=1 finishes locally, and the first sync checks the server
 	// holds exactly this genesis. The founding marker stays until then.
-	err = s.teamCommit(nil, closes, func(v *vault.Vault) error {
+	// Both commits check the identity is still the one this op began
+	// with, founding still due: a team-reset and a new identity in
+	// between get nothing pinned.
+	same := func(v *vault.Vault) (vault.Item, error) {
 		cur, ok := teamItem(v)
 		if !ok {
-			return errNoTeam
+			return cur, errIdentityChanged
+		}
+		if _, due := cur.Field("founding"); !due || !sameIdentity(v, cur, itemID, ed25519.PrivateKey(sign).Public().(ed25519.PublicKey)) {
+			return cur, errIdentityChanged
+		}
+		return cur, nil
+	}
+	err = s.teamCommit(nil, closes, func(v *vault.Vault) error {
+		cur, err := same(v)
+		if err != nil {
+			return err
 		}
 		if g := unb64(reveal(v, cur, "genesis")); len(g) > 0 && !bytes.Equal(g, ghash[:]) {
 			return fmt.Errorf("%w: this vault pinned another genesis", ErrBadRequest)
@@ -1190,9 +1222,9 @@ func (s *Server) opTeamFoundFinish(ctx context.Context, r policy.Requester, q *R
 		}
 	}
 	err = s.teamCommit(nil, closes, func(v *vault.Vault) error {
-		cur, ok := teamItem(v)
-		if !ok {
-			return errNoTeam
+		cur, err := same(v)
+		if err != nil {
+			return err
 		}
 		if err := putInternal(v, &cur, teamIdentityName, vault.TypeTeamIdentity, map[string][]byte{}, "founding"); err != nil {
 			return err
