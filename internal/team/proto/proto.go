@@ -42,6 +42,7 @@ const (
 	TypeCoSign       uint16 = 16
 	TypeKnockKey     uint16 = 17
 	TypeMailAck      uint16 = 18
+	TypeAlarm        uint16 = 19
 
 	// TypeError is the type of every refusal (body: Error).
 	TypeError uint16 = 0xffff
@@ -86,8 +87,10 @@ const (
 	MaxBodyPostRequest  = 4<<10 - 4
 	MaxBodyPostApproval = 8<<10 - 4
 	MaxBodyCoSignSig    = maxSig
-	maxMsg              = 256
-	maxSig              = 1024 // a wire.Signed head signature, generously
+	// MaxBodyAlarm caps the signed alarm inside an Alarm request's Blob.
+	MaxBodyAlarm = 4<<10 - 4
+	maxMsg       = 256
+	maxSig       = 1024 // a wire.Signed head signature, generously
 )
 
 // maxBody is the cap of each request body; a type not in it is unknown.
@@ -110,6 +113,7 @@ var maxBody = map[uint16]int{
 	TypeCoSign:       4 + maxSig,
 	TypeKnockKey:     0,
 	TypeMailAck:      8,
+	TypeAlarm:        4 + MaxBodyAlarm,
 }
 
 // MaxBody returns the size cap of request type t, and false for a type that
@@ -388,13 +392,15 @@ const (
 	MailKnockKey uint8 = 3 // a KnockKeyResp: the key sealed to the member
 	MailJoin     uint8 = 4 // a Join: a newcomer's join request
 	MailRevoked  uint8 = 5 // a grant id (16 bytes)
+	MailAlarm    uint8 = 6 // a witness's signed Alarm (wire.Signed, DomainAlarm)
 )
 
 // CriticalMail reports whether mail of this kind is never refused at the
-// mailbox cap: knock keys, revocation notices and join requests (R27).
+// mailbox cap: knock keys, revocation notices, join requests (R27) and
+// witness alarms.
 // Delivering one to a full mailbox evicts the oldest non-critical item.
 func CriticalMail(kind uint8) bool {
-	return kind == MailKnockKey || kind == MailRevoked || kind == MailJoin
+	return kind == MailKnockKey || kind == MailRevoked || kind == MailJoin || kind == MailAlarm
 }
 
 // Mail is one mailbox item.
@@ -699,6 +705,85 @@ func UnmarshalPublished(b []byte) (Published, error) {
 		return Published{}, wire.ErrTruncated
 	}
 	return Published{b[0] == 1}, nil
+}
+
+// WitnessKnock is the KnockKey response to a witness: the current knock
+// key and its creation time (Unix seconds). A witness has no encryption
+// key in the team log, so the key is not sealed: it travels only inside
+// the TLS 1.3 session (X25519MLKEM768, both ends authenticated) and is
+// never stored in a mailbox.
+type WitnessKnock struct {
+	Created int64
+	Key     []byte
+}
+
+func (r WitnessKnock) Marshal() []byte {
+	var e wire.Enc
+	e.U64(uint64(r.Created))
+	e.Bytes(r.Key)
+	return e.Out()
+}
+
+func UnmarshalWitnessKnock(b []byte) (WitnessKnock, error) {
+	d := wire.NewDec(b, 8+4+64)
+	r := WitnessKnock{Created: int64(d.U64()), Key: d.Bytes(64)}
+	if err := d.Done(); err != nil {
+		return WitnessKnock{}, err
+	}
+	if len(r.Key) != 32 {
+		return WitnessKnock{}, wire.ErrTruncated
+	}
+	return r, nil
+}
+
+// DomainAlarm is the signature domain of a witness alarm.
+const DomainAlarm = "team/witness-alarm"
+
+// Caps of an Alarm body.
+const (
+	MaxAlarmReason = 512
+	MaxAlarmHead   = 1024 // one encoded co-signed head (MarshalCoSigned)
+)
+
+// Alarm is what a witness signs (under DomainAlarm) and sends in an Alarm
+// request's Blob when it sees a rule broken or two inconsistent heads
+// (spec §9.3). The server delivers it as is to every team admin
+// (MailAlarm). Signed is the witness's last co-signed head and Seen the
+// head or entry context that contradicts it (either may be empty), each a
+// MarshalCoSigned encoding; Size is the witness's verified log size.
+type Alarm struct {
+	TeamID [16]byte
+	Size   uint64
+	Time   int64
+	Reason string
+	Signed []byte
+	Seen   []byte
+}
+
+func (a Alarm) Marshal() []byte {
+	var e wire.Enc
+	e.Fixed(a.TeamID[:])
+	e.U64(a.Size)
+	e.U64(uint64(a.Time))
+	e.String(a.Reason)
+	e.Bytes(a.Signed)
+	e.Bytes(a.Seen)
+	return e.Out()
+}
+
+func UnmarshalAlarm(b []byte) (Alarm, error) {
+	d := wire.NewDec(b, 16+8+8+4+MaxAlarmReason+2*(4+MaxAlarmHead))
+	var a Alarm
+	copy(a.TeamID[:], d.Fixed(16))
+	a.Size = d.U64()
+	a.Time = int64(d.U64())
+	a.Reason = d.String(MaxAlarmReason)
+	a.Signed = d.Bytes(MaxAlarmHead)
+	a.Seen = d.Bytes(MaxAlarmHead)
+	if err := d.Done(); err != nil {
+		return Alarm{}, err
+	}
+	return a, nil
 }
 
 // ---- co-signed heads ----

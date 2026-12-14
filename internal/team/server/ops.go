@@ -734,6 +734,11 @@ func (s *Server) joinRequest(ss *session, body []byte, now time.Time) *proto.Err
 
 func (s *Server) knockKey(ss *session) ([]byte, *proto.Error) {
 	k := s.knock[len(s.knock)-1]
+	if !s.isMember(ss.id) {
+		// A witness: it has no encryption key in the log, so the key goes
+		// in the clear inside this TLS session (never to a mailbox).
+		return proto.WitnessKnock{Created: k.Created, Key: k.Key}.Marshal(), nil
+	}
 	sealed, err := identity.SealTo(s.cur.Members[ss.id].Public.Enc, proto.InfoKnock, k.Key)
 	if err != nil {
 		return nil, internal("knock key", err)
@@ -752,6 +757,48 @@ func (s *Server) mailAck(ss *session, body []byte) *proto.Error {
 			return proto.Errf(proto.CodeRefused, "mail ack: past the last item")
 		}
 		return internal("mail ack", err)
+	}
+	return nil
+}
+
+// alarm takes a witness's signed alarm (spec §9.3: a witness that sees a
+// rule broken alarms every team admin) and delivers it, unchanged, to
+// every team admin's mailbox as critical mail. The server cannot forge or
+// alter it (the witness's signature); it can only withhold it, which the
+// witness's own log and exit status cover. At most MaxHeldAlarms per
+// witness wait in one admin's mailbox.
+func (s *Server) alarm(ss *session, body []byte) *proto.Error {
+	b, err := proto.UnmarshalBlob(body, proto.MaxBodyAlarm)
+	if err != nil {
+		return malformed("alarm", err)
+	}
+	sig, err := wire.UnmarshalSigned(b.Data)
+	if err != nil {
+		return malformed("alarm", err)
+	}
+	key, ok := s.witnessKeys()[ss.id]
+	if !ok || sig.Domain != proto.DomainAlarm || sig.Signer != ss.id || sig.Verify(key) != nil {
+		return proto.Errf(proto.CodeRefused, "alarm: not an alarm signed by this witness")
+	}
+	a, err := proto.UnmarshalAlarm(sig.Body)
+	if err != nil {
+		return malformed("alarm", err)
+	}
+	if a.TeamID != s.cur.TeamID {
+		return proto.Errf(proto.CodeRefused, "alarm: for another team")
+	}
+	delivered := 0
+	for admin := range s.cur.TeamAdmins {
+		if s.st.HeldFrom(admin, ss.id) >= MaxHeldAlarms {
+			continue
+		}
+		if _, err := s.st.DeliverFrom(admin, ss.id, proto.MailAlarm, b.Data, s.maxMailbox, true); err != nil {
+			return internal("alarm", err)
+		}
+		delivered++
+	}
+	if delivered == 0 {
+		return proto.Errf(proto.CodeFull, "alarm: this witness's alarms are already waiting")
 	}
 	return nil
 }

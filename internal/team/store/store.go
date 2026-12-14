@@ -350,6 +350,11 @@ func writeAtomic(path string, data []byte) (err error) {
 	return fsx.SyncDir(dir)
 }
 
+// WriteAtomic is writeAtomic for other team processes that keep their own
+// small files (the witness): atomic, durable, readable by the current user
+// only, creating missing parent directories.
+func WriteAtomic(path string, data []byte) error { return writeAtomic(path, data) }
+
 // ensureDir creates dir (and its parents) if missing, fsyncing each parent
 // that gained an entry.
 func ensureDir(dir string) error {
@@ -1320,6 +1325,19 @@ func (s *Store) KnockKeys() ([]KnockKey, error) {
 		return nil, fmt.Errorf("%w: knock keys: %v", ErrCorrupt, err)
 	}
 	return out, nil
+}
+
+// ReadKnockKeys reads the knock keys of the store in dir without taking
+// its lock, so it works while a server runs there (coffer-server
+// witness-code). Every write is an atomic rename, so it reads either the
+// old or the new set, never a mix.
+func ReadKnockKeys(dir string, storageKey []byte) ([]KnockKey, error) {
+	s := &Store{dir: dir}
+	if err := s.SetStorageKey(storageKey); err != nil {
+		return nil, err
+	}
+	defer secmem.Wipe(s.key)
+	return s.KnockKeys()
 }
 
 // SetRotateDue records that the knock key must rotate at t, keeping an

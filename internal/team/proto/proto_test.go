@@ -41,6 +41,9 @@ func TestRoundTrips(t *testing.T) {
 		{Invite{TokenHash: [32]byte{1}, NotAfter: 5}, func(b []byte) (any, error) { return UnmarshalInvite(b) }},
 		{Sealed{N: 3, Sealed: []byte("s")}, func(b []byte) (any, error) { return UnmarshalSealed(b) }},
 		{LogEntries{Entries: [][]byte{[]byte("a"), []byte("bc")}}, func(b []byte) (any, error) { return UnmarshalLogEntries(b) }},
+		{WitnessKnock{Created: 5, Key: make([]byte, 32)}, func(b []byte) (any, error) { return UnmarshalWitnessKnock(b) }},
+		{Alarm{TeamID: [16]byte{1}, Size: 3, Time: 4, Reason: "fork", Signed: MarshalCoSigned(ch), Seen: []byte("s")},
+			func(b []byte) (any, error) { return UnmarshalAlarm(b) }},
 	}
 	for _, c := range cases {
 		b := c.in.Marshal()
@@ -70,7 +73,7 @@ func TestCaps(t *testing.T) {
 	if _, ok := MaxBody(TypeError); ok {
 		t.Fatal("TypeError is a request")
 	}
-	for typ := TypeBootstrap; typ <= TypeKnockKey; typ++ {
+	for typ := TypeBootstrap; typ <= TypeAlarm; typ++ {
 		if n, ok := MaxBody(typ); !ok || n > MaxFrame {
 			t.Fatalf("type %d: cap %d %v", typ, n, ok)
 		}
@@ -169,5 +172,34 @@ func TestMailAck(t *testing.T) {
 	}
 	if !(&Error{Code: CodeUnavailable}).Retryable() {
 		t.Fatal("unavailable not retryable")
+	}
+}
+
+// TestAlarmCaps: the largest alarm a witness builds (reason and both heads
+// at their caps, signed) fits the Alarm request and a mailbox item; a
+// longer reason is refused; only 32-byte witness knock keys decode.
+func TestAlarmCaps(t *testing.T) {
+	big := make([]byte, MaxAlarmHead)
+	a := Alarm{Reason: string(make([]byte, MaxAlarmReason)), Signed: big, Seen: big}
+	_, sk, _ := ed25519.GenerateKey(rand.Reader)
+	s := wire.Sign(sk, DomainAlarm, a.Marshal()).Marshal()
+	if len(s) > MaxBodyAlarm || len(s) > MaxMailBody {
+		t.Fatalf("largest signed alarm is %d bytes", len(s))
+	}
+	if _, err := UnmarshalBlob(Blob{Data: s}.Marshal(), MaxBodyAlarm); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := MaxBody(TypeAlarm); n < len(Blob{Data: s}.Marshal()) {
+		t.Fatal("alarm request cap too small")
+	}
+	a.Reason += "x"
+	if _, err := UnmarshalAlarm(a.Marshal()); err == nil {
+		t.Fatal("over-long reason accepted")
+	}
+	if _, err := UnmarshalWitnessKnock(WitnessKnock{Key: make([]byte, 31)}.Marshal()); err == nil {
+		t.Fatal("31-byte knock key accepted")
+	}
+	if !CriticalMail(MailAlarm) {
+		t.Fatal("alarms are not critical mail")
 	}
 }

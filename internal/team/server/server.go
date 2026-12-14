@@ -11,7 +11,9 @@
 //     bootstrap token, then AppendLog of the genesis entry;
 //   - members: the member operations;
 //   - witnesses (and, until the handover head is published, the previous
-//     witness set): GetLog, GetHead, GetProofs and CoSign;
+//     witness set): GetLog, GetHead, GetProofs, CoSign, KnockKey (the key
+//     in the clear inside TLS: a witness has no encryption key) and
+//     Alarm;
 //   - anyone else: JoinRequest with an unused invite token, then the
 //     session ends.
 //
@@ -104,6 +106,10 @@ const (
 	// made) still opens the port for the whole life of the invite.
 	MaxOpenInvites = 256
 	MaxInviteLife  = KnockGrace
+	// MaxHeldAlarms caps the alarms one witness has waiting in one team
+	// admin's mailbox. An alarm is critical mail (never evicted); a
+	// witness raises one and then stops, so a few are plenty.
+	MaxHeldAlarms = 4
 )
 
 // Config configures a server.
@@ -721,7 +727,10 @@ var allowed = map[class]map[uint16]bool{
 		proto.TypePostApproval: true, proto.TypeRevoke: true, proto.TypeFetchW: true, proto.TypePostAudit: true,
 		proto.TypeInvite: true, proto.TypeKnockKey: true, proto.TypeMailAck: true,
 	},
-	classWitness:  {proto.TypeGetLog: true, proto.TypeGetHead: true, proto.TypeGetProofs: true, proto.TypeCoSign: true},
+	classWitness: {
+		proto.TypeGetLog: true, proto.TypeGetHead: true, proto.TypeGetProofs: true, proto.TypeCoSign: true,
+		proto.TypeKnockKey: true, proto.TypeAlarm: true,
+	},
 	classStranger: {proto.TypeJoinRequest: true},
 }
 
@@ -798,6 +807,8 @@ func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []b
 		resp, perr = s.knockKey(ss)
 	case proto.TypeMailAck:
 		perr = s.mailAck(ss, body)
+	case proto.TypeAlarm:
+		perr = s.alarm(ss, body)
 	}
 	// A stranger session carries one attempt: a Bootstrap (which, if it
 	// succeeds, allows one AppendLog) or a JoinRequest; it ends after it
