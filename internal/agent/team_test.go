@@ -1008,14 +1008,14 @@ func TestTeamPutNames(t *testing.T) {
 }
 
 // TestTeamEditPromptShowsScope: the edit prompt (the consent text) names
-// the item's real scope, from the cached item list, not the empty scope
-// argument an edit carries.
+// the item's real scope, from the verified current version (not the
+// server's unverified item list, which is not even fetched here, and not
+// the empty or wrong scope argument an edit may carry).
 func TestTeamEditPromptShowsScope(t *testing.T) {
 	w := newTeamWorld(t)
 	w.found()
 	item := w.put("k", "v1")
-	w.do("alice", "team-list", nil, nil, nil)
-	w.do("alice", "team-put", map[string]string{"item": item, "base": "1"}, tcontent("v2"), nil)
+	w.do("alice", "team-put", map[string]string{"item": item, "base": "1", "scope": "elsewhere"}, tcontent("v2"), nil)
 	ps := w.gates["alice"].promptedItems()
 	last := ps[len(ps)-1]
 	if !strings.Contains(last, "scope ops]") {

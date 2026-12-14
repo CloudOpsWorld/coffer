@@ -1206,3 +1206,30 @@ func TestClientReasonsEncrypted(t *testing.T) {
 		t.Fatalf("non-recipient reads the approval reason %q", r)
 	}
 }
+
+// TestClientEditScopeChecked: an edit given the scope its prompt showed
+// (from a verified version) is refused if the stored version's scope is
+// another, so what was consented to is what is written; an empty scope
+// keeps the stored one.
+func TestClientEditScopeChecked(t *testing.T) {
+	tm := newTeam(t)
+	tm.scope("ops")
+	tm.scope("eng")
+	id, _, err := tm.cl["alice"].PutVersion(ctx(t), "ops", "db", items.TierStandard, content("v1"), nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ver, err := tm.cl["alice"].Version(ctx(t), id)
+	if err != nil || ver.Scope != "ops" {
+		t.Fatalf("verified scope %q %v", ver.Scope, err)
+	}
+	if _, _, err := tm.cl["alice"].PutVersion(ctx(t), "eng", "db", 0, content("v2"), &id, 1); !errors.Is(err, ErrConflict) {
+		t.Fatalf("edit under another scope than the stored one: %v", err)
+	}
+	if _, v, err := tm.cl["alice"].PutVersion(ctx(t), "ops", "db", 0, content("v2"), &id, 1); err != nil || v != 2 {
+		t.Fatalf("edit with the verified scope: %d %v", v, err)
+	}
+	if _, v, err := tm.cl["alice"].PutVersion(ctx(t), "", "db", 0, content("v3"), &id, 2); err != nil || v != 3 {
+		t.Fatalf("edit without a scope: %d %v", v, err)
+	}
+}

@@ -1463,6 +1463,11 @@ func (c *Client) putOnce(ctx context.Context, scope, name string, tier items.Tie
 			if baseV != 0 && p.V != baseV {
 				return fmt.Errorf("%w: the current version is %d, not %d", ErrConflict, p.V, baseV)
 			}
+			// An edit given a scope (the one its prompt showed) writes
+			// only under that scope: what was consented to is written.
+			if scope != "" && p.Scope != scope {
+				return fmt.Errorf("%w: the item's scope is %q, not %q", ErrConflict, p.Scope, scope)
+			}
 			prev, v, scope = &p, p.V+1, p.Scope
 			if tier == 0 {
 				tier = p.Tier
