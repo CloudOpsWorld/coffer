@@ -20,11 +20,14 @@ type Grant struct {
 	Tier     uint8
 	Rights   uint8
 	Uses     uint32
-	NotAfter int64 // Unix seconds, wall clock
-	Approval []byte
-	Version  []byte
-	A        []byte // secret; nil until cached
-	SealedW  []byte // nil until cached
+	NotAfter int64  // Unix seconds, wall clock
+	Approval []byte // the signed approval
+	// Envelopes is this member's envelope of the approval reason's key
+	// (an items.EncodeEnvelopes list, R40a); nil if none came.
+	Envelopes []byte
+	Version   []byte
+	A         []byte // secret; nil until cached
+	SealedW   []byte // nil until cached
 }
 
 // Cacheable reports whether the grant's parts may be kept between uses
@@ -36,7 +39,7 @@ func (g *Grant) Cacheable() bool { return g.Uses == 0 }
 // public returns g without its secret parts.
 func (g Grant) public() Grant {
 	g.A, g.SealedW = nil, nil
-	g.Approval, g.Version = slices.Clone(g.Approval), slices.Clone(g.Version)
+	g.Approval, g.Version, g.Envelopes = slices.Clone(g.Approval), slices.Clone(g.Version), slices.Clone(g.Envelopes)
 	return g
 }
 

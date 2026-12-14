@@ -612,11 +612,14 @@ func TestTeamStatusSanitised(t *testing.T) {
 	f.data["team-admit-list"] = []agent.JoinInfo{{ID: "j", Name: "ev\x1bil", Fingerprint: "F", InvitedBy: "x\x1by"}}
 	f.data["team-requests"] = []agent.RequestInfo{{ID: "r", Item: "i", Requester: "c\x1b", Reason: "r\x1b[0m"}}
 	f.data["team-list"] = []agent.TeamItemInfo{{ID: "i", Name: "n\x1b", Scope: "s", Author: "a\x1b"}}
-	f.data["team-grants"] = []agent.GrantInfo{{ID: "g", Item: "i", Name: "n\x1b", Scope: "s"}}
+	f.data["team-grants"] = []agent.GrantInfo{{ID: "g", Item: "i", Name: "n\x1b", Scope: "s", Reason: "on \x1b[1mcall"}}
 	for _, sub := range []string{"status", "pending", "admit", "requests", "list", "grants"} {
 		code, out, errOut := teamRun(t, f, true, sub)
 		if code != ExitOK || strings.ContainsRune(out, 0x1b) || strings.ContainsRune(out, 0x07) {
 			t.Errorf("%s: exit %d %q %s", sub, code, out, errOut)
+		}
+		if sub == "grants" && !strings.Contains(out, "reason of g: on") {
+			t.Errorf("grants lacks the reason: %q", out)
 		}
 		if sub == "status" && (!strings.Contains(out, "clock off by 300 s") || !strings.Contains(out, "fork")) {
 			t.Errorf("status lacks clock or alarm: %q", out)

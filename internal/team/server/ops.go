@@ -480,12 +480,27 @@ func (s *Server) versionBody(item [16]byte, v uint64) (items.Version, bool) {
 
 // ---- requests and grants ----
 
+// checkEnvelopes checks a reason's envelopes (R40a): none without a
+// reason, and each addressed to a current member (count, size and unique
+// recipients are checked by the decoder). The server cannot read them.
+func (s *Server) checkEnvelopes(what string, reasonC []byte, envs []items.Envelope) *proto.Error {
+	if len(reasonC) == 0 && len(envs) > 0 {
+		return proto.Errf(proto.CodeMalformed, "%s: reason envelopes without a reason", what)
+	}
+	for _, e := range envs {
+		if _, ok := s.cur.Members[e.To]; !ok {
+			return proto.Errf(proto.CodeRefused, "%s: a reason envelope for someone who is not a member", what)
+		}
+	}
+	return nil
+}
+
 func (s *Server) postRequest(ss *session, body []byte) *proto.Error {
-	b, err := proto.UnmarshalBlob(body, proto.MaxBodyPostRequest)
+	b, err := proto.UnmarshalReasoned(body, proto.MaxBodyPostRequest, items.MaxEnvelopes)
 	if err != nil {
 		return malformed("request", err)
 	}
-	sr, err := wire.UnmarshalSigned(b.Data)
+	sr, err := wire.UnmarshalSigned(b.Signed)
 	if err != nil {
 		return malformed("request", err)
 	}
@@ -495,6 +510,9 @@ func (s *Server) postRequest(ss *session, body []byte) *proto.Error {
 	}
 	if req.Requester != ss.id {
 		return proto.Errf(proto.CodeRefused, "request: not the requester")
+	}
+	if perr := s.checkEnvelopes("request", req.ReasonC, b.Envelopes); perr != nil {
+		return perr
 	}
 	ver, ok := s.currentVersion(req.ItemID)
 	if !ok || !s.inScope(ss.id, ver.Scope) {
@@ -508,7 +526,9 @@ func (s *Server) postRequest(ss *session, body []byte) *proto.Error {
 			continue
 		}
 		if deliverFail == nil || !deliverFail(id) {
-			if _, err := s.st.DeliverFrom(id, ss.id, proto.MailRequest, b.Data, s.maxMailbox, false); err == nil {
+			// Each admin gets the request and only their own envelope.
+			mail := proto.Reasoned{Signed: b.Signed, Envelopes: items.EnvelopeFor(b.Envelopes, id)}.Marshal()
+			if _, err := s.st.DeliverFrom(id, ss.id, proto.MailRequest, mail, s.maxMailbox, false); err == nil {
 				delivered++
 			}
 		}
@@ -520,11 +540,11 @@ func (s *Server) postRequest(ss *session, body []byte) *proto.Error {
 }
 
 func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Error {
-	b, err := proto.UnmarshalBlob(body, proto.MaxBodyPostApproval)
+	b, err := proto.UnmarshalReasoned(body, proto.MaxBodyPostApproval, items.MaxEnvelopes)
 	if err != nil {
 		return malformed("approval", err)
 	}
-	sa, err := wire.UnmarshalSigned(b.Data)
+	sa, err := wire.UnmarshalSigned(b.Signed)
 	if err != nil {
 		return malformed("approval", err)
 	}
@@ -535,10 +555,13 @@ func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Er
 	if app.Approver != ss.id {
 		return proto.Errf(proto.CodeRefused, "approval: not the approver")
 	}
+	if perr := s.checkEnvelopes("approval", app.ReasonC, b.Envelopes); perr != nil {
+		return perr
+	}
 	// A retry of a stored approval (same bytes) succeeds: its notice is
 	// delivered or queued already (M5).
 	if g, err := s.st.Grant(app.GrantID); err == nil {
-		if bytes.Equal(g.Approval, b.Data) {
+		if bytes.Equal(g.Approval, b.Signed) {
 			return nil
 		}
 		return proto.Errf(proto.CodeConflict, "approval: grant id in use")
@@ -568,13 +591,18 @@ func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Er
 	// The notice is queued before the grant is stored, so a crash cannot
 	// leave a grant without one; tick drops a queued notice whose grant
 	// was never stored.
-	if err := s.st.QueueOut(app.Grantee, proto.MailApproval, app.GrantID, b.Data); err != nil {
+	// The grantee's notice carries only the grantee's envelope; every
+	// envelope (the scope's admins' too) is stored with the grant.
+	notice := proto.Reasoned{Signed: b.Signed, Envelopes: items.EnvelopeFor(b.Envelopes, app.Grantee)}.Marshal()
+	var envs wire.Enc
+	items.EncodeEnvelopes(&envs, b.Envelopes)
+	if err := s.st.QueueOut(app.Grantee, proto.MailApproval, app.GrantID, notice); err != nil {
 		if errors.Is(err, store.ErrFull) {
 			return proto.Errf(proto.CodeFull, "approval: the grantee's notice queue is full")
 		}
 		return internal("approval", err)
 	}
-	err = s.st.PutApproval(store.Grant{ID: app.GrantID, ItemID: app.ItemID, Grantee: app.Grantee, Approval: b.Data})
+	err = s.st.PutApproval(store.Grant{ID: app.GrantID, ItemID: app.ItemID, Grantee: app.Grantee, Approval: b.Signed, Envelopes: envs.Out()})
 	if err != nil {
 		s.st.DropOut(app.Grantee, proto.MailApproval, app.GrantID)
 		if errors.Is(err, store.ErrExists) {
@@ -582,7 +610,7 @@ func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Er
 		}
 		return internal("approval", err)
 	}
-	if s.deliver(app.Grantee, proto.MailApproval, b.Data) == nil {
+	if s.deliver(app.Grantee, proto.MailApproval, notice) == nil {
 		s.st.DropOut(app.Grantee, proto.MailApproval, app.GrantID) // else tick retries
 	}
 	return nil

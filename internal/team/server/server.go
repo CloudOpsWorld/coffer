@@ -724,6 +724,13 @@ func (s *Server) notify(member [32]byte, kind uint8, tag [16]byte, body []byte) 
 	return s.st.QueueOut(member, kind, tag, body)
 }
 
+// noticeOf reports whether body is the approval notice of g (a Reasoned
+// of g's signed approval).
+func noticeOf(g store.Grant, body []byte) bool {
+	r, err := proto.UnmarshalReasoned(body, proto.MaxBodyPostApproval, 1)
+	return err == nil && bytes.Equal(g.Approval, r.Signed)
+}
+
 // retryOutbox redelivers queued notices that still apply: to members only,
 // a revoked notice only for a revoked grant, an approval notice only for
 // the stored grant it announces. Call with s.mu held.
@@ -738,7 +745,7 @@ func (s *Server) retryOutbox() {
 			g, err := s.st.Grant(o.Tag)
 			valid = err == nil && g.Grantee == o.Member &&
 				(o.Kind != proto.MailRevoked || g.Revoked) &&
-				(o.Kind != proto.MailApproval || bytes.Equal(g.Approval, o.Body))
+				(o.Kind != proto.MailApproval || noticeOf(g, o.Body))
 		}
 		if !valid || s.deliver(o.Member, o.Kind, o.Body) == nil {
 			s.st.DropOut(o.Member, o.Kind, o.Tag)

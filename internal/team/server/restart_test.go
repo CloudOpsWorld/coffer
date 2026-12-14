@@ -169,7 +169,7 @@ func TestApprovalRetryIdempotent(t *testing.T) {
 	f.team()
 	ver := f.putItem([16]byte{4}, "ops", items.TierStandard)
 	sa, g := f.mkApproval(ver, f.f2, f.m1, 5, items.RightsUse, time.Hour)
-	body := proto.Blob{Data: sa.Marshal()}.Marshal()
+	body := proto.Reasoned{Signed: sa.Marshal()}.Marshal()
 	m1 := kid(f.m1)
 	deliverFail = func(id [32]byte) bool { return id == m1 }
 	f.ok(f.sess(f.f2), proto.TypePostApproval, body)
@@ -180,7 +180,7 @@ func TestApprovalRetryIdempotent(t *testing.T) {
 	f.s.tick(f.clk.Add(time.Second))
 	f.ok(f.sess(f.f2), proto.TypePostApproval, body)
 	as := f.mailOf(f.m1, proto.MailApproval)
-	if len(as) != 1 || !bytes.Equal(as[0], sa.Marshal()) {
+	if len(as) != 1 || !bytes.Equal(as[0], proto.Reasoned{Signed: sa.Marshal()}.Marshal()) {
 		t.Fatalf("approval notices: %d", len(as))
 	}
 	if _, err := f.s.st.Grant(g); err != nil {
@@ -253,11 +253,11 @@ func TestRequestsCappedPerSender(t *testing.T) {
 	f.putItem(item, "ops", items.TierStandard)
 	f.s.maxHeldRequests = 2
 	post := func(id *identity.Identity, n byte) (*proto.Error, bool) {
-		req, err := items.NewRequest(id, items.Request{RequestID: [16]byte{n}, ItemID: item, Want: time.Hour, Reason: "deploy"})
+		req, err := items.NewRequest(id, items.Request{RequestID: [16]byte{n}, ItemID: item, Want: time.Hour})
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, perr, keep := call(t, f.s, f.sess(id), proto.TypePostRequest, proto.Blob{Data: req.Marshal()}.Marshal())
+		_, perr, keep := call(t, f.s, f.sess(id), proto.TypePostRequest, proto.Reasoned{Signed: req.Marshal()}.Marshal())
 		return perr, keep
 	}
 	for i := byte(1); i <= 2; i++ {

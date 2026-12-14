@@ -20,8 +20,8 @@ func FuzzSignedObjects(f *testing.F) {
 		f.Fatal(err)
 	}
 	nb, na := now.Unix()-60, now.Unix()+3600
-	as := approve(f, ver, w.sa, w.m1.Public(), Approval{NotBefore: nb, NotAfter: na, Uses: 1, Rights: RightsUse, Reason: "r"})
-	rs, err := NewRequest(w.m1, Request{ItemID: testItem, Want: time.Hour, Reason: "r"})
+	as := approve(f, ver, w.sa, w.m1.Public(), Approval{NotBefore: nb, NotAfter: na, Uses: 1, Rights: RightsUse, ReasonC: rc("r")})
+	rs, err := NewRequest(w.m1, Request{ItemID: testItem, Want: time.Hour, ReasonC: rc("r")})
 	if err != nil {
 		f.Fatal(err)
 	}

@@ -170,7 +170,7 @@ func TestAcceptVersionChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	senEdit := editApp
-	senEdit.Reason = "fix the config"
+	senEdit.ReasonC = rc("fix the config")
 	senApps := []wire.Signed{approve(t, sv1, w.sa, w.m1.Public(), senEdit)}
 	_, keep := signed(t, testScope, 2, TierSensitive, w.admins(), w.m1)
 	if _, err := AcceptVersion(w.st, keep, &sprevB, senApps, now, nil); err != nil {

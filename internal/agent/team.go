@@ -285,7 +285,8 @@ func loadGrant(v *vault.Vault, gi vault.Item) (*client.Grant, bool) {
 		return drop()
 	}
 	g := &client.Grant{GrantID: app.GrantID, ItemID: app.ItemID, V: app.V, Scope: app.Scope, Tier: uint8(app.Tier),
-		Rights: app.Rights, Uses: app.Uses, NotAfter: app.NotAfter, Approval: ab, Version: vb}
+		Rights: app.Rights, Uses: app.Uses, NotAfter: app.NotAfter, Approval: ab, Version: vb,
+		Envelopes: unb64(reveal(v, gi, "envelopes"))}
 	a := unb64(reveal(v, gi, "a"))
 	w := unb64(reveal(v, gi, "sealed-w"))
 	if a != nil && w != nil {
@@ -634,6 +635,9 @@ func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 			"not-after": []byte(time.Unix(g.NotAfter, 0).UTC().Format(time.RFC3339)),
 			"approval":  b64(g.Approval),
 			"version":   g.Version,
+		}
+		if len(g.Envelopes) > 0 {
+			gv["envelopes"] = b64(g.Envelopes)
 		}
 		var clr []string
 		if cached {
@@ -2385,7 +2389,7 @@ func (s *Server) opTeamRequests(ctx context.Context, r policy.Requester, q *Requ
 		}
 		out = append(out, RequestInfo{ID: hex.EncodeToString(pr.Request.RequestID[:]), Item: hex.EncodeToString(pr.Request.ItemID[:]),
 			Name: hw.CleanText(names[pr.Request.ItemID]), Requester: hw.CleanText(pr.Name), Fingerprint: pr.Fingerprint,
-			Want: pr.Request.Want.String(), Reason: hw.CleanText(pr.Request.Reason)})
+			Want: pr.Request.Want.String(), Reason: hw.CleanText(pr.Reason)})
 	}
 	return okData(out)
 }
@@ -2444,12 +2448,12 @@ func (s *Server) opTeamApprove(ctx context.Context, r policy.Requester, q *Reque
 			s.teamClock()().Add(dur).UTC().Format(time.RFC3339))
 	}
 	reason := fmt.Sprintf("approve: give %q, who claims to be that member (fingerprint %s), %s access for %s, %s; their reason: %q",
-		pr.Name, pr.Fingerprint, map[uint8]string{items.RightsUse: "use", items.RightsEdit: "use+edit"}[rights], dur, usesText, pr.Request.Reason)
+		pr.Name, pr.Fingerprint, map[uint8]string{items.RightsUse: "use", items.RightsEdit: "use+edit"}[rights], dur, usesText, hw.CleanText(pr.Reason))
 	itemHex := hex.EncodeToString(pr.Version.ItemID[:])
 	if err := s.teamConfirm(ctx, v, r, label, reason); err != nil {
 		return s.teamRefuse(ts, closes, r, "team-approve", label, itemHex, err)
 	}
-	app, sa, err := ts.c.BuildApproval(pr, dur, uses, rights, q.Args["reason"])
+	app, ba, err := ts.c.BuildApproval(pr, dur, uses, rights, q.Args["reason"])
 	if err != nil {
 		return s.teamRefuse(ts, closes, r, "team-approve", label, itemHex, err)
 	}
@@ -2464,7 +2468,7 @@ func (s *Server) opTeamApprove(ctx context.Context, r policy.Requester, q *Reque
 	if err != nil {
 		return teamFail(err)
 	}
-	if err := ts.c.PostApproval(ctx, sa); err != nil {
+	if err := ts.c.PostApproval(ctx, ba); err != nil {
 		return s.teamRefuse(ts, closes, r, "team-approve", label, itemHex, fmt.Errorf("grant %x not delivered: %w", app.GrantID[:8], err))
 	}
 	ts.c.DropRequest(rb)
@@ -2546,6 +2550,9 @@ type GrantInfo struct {
 	Edit     bool      `json:"edit,omitempty"`
 	NotAfter time.Time `json:"not_after"`
 	Cached   bool      `json:"cached,omitempty"`
+	// Reason is the approval's reason, opened with this member's envelope
+	// (R40a) and cleaned for display.
+	Reason string `json:"reason,omitempty"`
 }
 
 func (s *Server) opTeamGrants(ctx context.Context, r policy.Requester, q *Request) Response {
@@ -2558,7 +2565,7 @@ func (s *Server) opTeamGrants(ctx context.Context, r policy.Requester, q *Reques
 	for _, g := range ts.c.Cache().List() {
 		out = append(out, GrantInfo{ID: hex.EncodeToString(g.GrantID[:]), Item: hex.EncodeToString(g.ItemID[:]), Name: hw.CleanText(names[g.ItemID]),
 			Scope: hw.CleanText(g.Scope), V: g.V, Uses: g.Uses, Edit: g.Rights == items.RightsEdit, NotAfter: time.Unix(g.NotAfter, 0).UTC(),
-			Cached: ts.c.Cache().Cached(g.GrantID)})
+			Cached: ts.c.Cache().Cached(g.GrantID), Reason: hw.CleanText(ts.c.GrantReason(g))})
 	}
 	return okData(out)
 }

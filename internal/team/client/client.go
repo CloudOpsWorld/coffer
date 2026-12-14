@@ -883,7 +883,11 @@ func (c *Client) Sync(ctx context.Context) (*SyncResult, error) {
 			if m.Kind != proto.MailApproval {
 				continue
 			}
-			app, _, err := decodeApproval(m.Body)
+			rs, err := proto.UnmarshalReasoned(m.Body, proto.MaxBodyPostApproval, 1)
+			if err != nil {
+				continue
+			}
+			app, _, err := decodeApproval(rs.Signed)
 			if err != nil || app.Grantee != me {
 				continue
 			}
@@ -990,7 +994,11 @@ func (c *Client) processMail(mail []proto.Mail, versions map[[24]byte][]byte, re
 	for _, m := range mail {
 		switch m.Kind {
 		case proto.MailRequest:
-			sr, err := wire.UnmarshalSigned(m.Body)
+			rs, err := proto.UnmarshalReasoned(m.Body, proto.MaxBodyPostRequest, 1)
+			if err != nil {
+				continue
+			}
+			sr, err := wire.UnmarshalSigned(rs.Signed)
 			if err != nil {
 				continue
 			}
@@ -1040,16 +1048,22 @@ func (c *Client) processMail(mail []proto.Mail, versions map[[24]byte][]byte, re
 				res.Removed = append(res.Removed, [16]byte(m.Body))
 			}
 		case proto.MailApproval:
-			app, _, err := decodeApproval(m.Body)
+			rs, err := proto.UnmarshalReasoned(m.Body, proto.MaxBodyPostApproval, 1)
+			if err != nil {
+				continue
+			}
+			app, _, err := decodeApproval(rs.Signed)
 			if err != nil || app.Grantee != me {
 				continue
 			}
+			var envs wire.Enc
+			items.EncodeEnvelopes(&envs, items.EnvelopeFor(rs.Envelopes, me))
 			if _, held := c.cfg.Cache.Get(app.GrantID); held {
 				continue
 			}
 			g := Grant{GrantID: app.GrantID, ItemID: app.ItemID, V: app.V, Scope: app.Scope, Tier: uint8(app.Tier),
-				Rights: app.Rights, Uses: app.Uses, NotAfter: app.NotAfter, Approval: slices.Clone(m.Body),
-				Version: versions[verKey(app.ItemID, app.V)]}
+				Rights: app.Rights, Uses: app.Uses, NotAfter: app.NotAfter, Approval: slices.Clone(rs.Signed),
+				Envelopes: envs.Out(), Version: versions[verKey(app.ItemID, app.V)]}
 			if c.grantValid(st, g, now) != nil {
 				continue
 			}
@@ -1666,22 +1680,70 @@ func approvalNotBefore(g Grant) int64 {
 // ---- requests and grants ----
 
 // Request asks the scope's admins for access to item for want (spec §6.4).
+// A reason is encrypted to the admins who may approve (the scope's admins
+// and the team admins on the verified state now; R40a): the server cannot
+// read it.
 func (c *Client) Request(ctx context.Context, item [16]byte, want time.Duration, reason string) ([16]byte, error) {
 	var rid [16]byte
 	rand.Read(rid[:])
-	var sr wire.Signed
-	err := c.cfg.Keys.With(func(id *identity.Identity) error {
-		var err error
-		sr, err = items.NewRequest(id, items.Request{RequestID: rid, ItemID: item, Requester: wire.KeyID(id.Public().Sign), Want: want, Reason: reason})
-		return err
-	})
-	if err != nil {
+	if _, _, err := items.SealReason(reason, nil, nil); err != nil { // the reason's text, before any I/O
 		return rid, err
 	}
+	if want <= 0 {
+		return rid, fmt.Errorf("%w: request fields", items.ErrMalformed)
+	}
 	return rid, c.do(ctx, func(s *session) error {
-		_, err := s.call(proto.TypePostRequest, proto.Blob{Data: sr.Marshal()}.Marshal())
+		req := items.Request{RequestID: rid, ItemID: item, Want: want}
+		var envs []items.Envelope
+		if reason != "" {
+			ver, _, err := s.getVersion(item, 0)
+			if err != nil {
+				return err
+			}
+			if envs, err = items.SealRequestReason(c.State(), c.cfg.TeamID, ver.Scope, &req, reason); err != nil {
+				return err
+			}
+		}
+		var sr wire.Signed
+		err := c.cfg.Keys.With(func(id *identity.Identity) error {
+			var err error
+			sr, err = items.NewRequest(id, req)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		_, err = s.call(proto.TypePostRequest, proto.Reasoned{Signed: sr.Marshal(), Envelopes: envs}.Marshal())
 		return err
 	})
+}
+
+// ReasonUnreadable is shown for a reason that does not open: no envelope
+// for this member, or a swapped or forged one (R40a).
+const ReasonUnreadable = "(reason unreadable)"
+
+// openReason opens a reason for this member; "" for none.
+func (c *Client) openReason(rctx, reasonC []byte, envs []items.Envelope) (string, error) {
+	return items.OpenReason(c.cfg.Keys.Open, c.cfg.Keys.KeyID(), rctx, reasonC, envs)
+}
+
+// GrantReason is the approval reason of a held grant, opened with this
+// member's envelope; ReasonUnreadable if it does not open, "" for none.
+func (c *Client) GrantReason(g Grant) string {
+	app, _, err := decodeApproval(g.Approval)
+	if err != nil {
+		return ReasonUnreadable
+	}
+	d := wire.NewDec(g.Envelopes, items.MaxEnvelopesSize)
+	envs := items.DecodeEnvelopes(d, 1)
+	if len(g.Envelopes) > 0 && d.Done() != nil {
+		return ReasonUnreadable
+	}
+	r, err := c.openReason(app.ReasonContext(), app.ReasonC, envs)
+	if err != nil {
+		return ReasonUnreadable
+	}
+	return r
 }
 
 // PendingRequest is an access request an admin is deciding, with the
@@ -1693,12 +1755,20 @@ type PendingRequest struct {
 	Name        string // the requester's directory name
 	Fingerprint string
 	Version     items.Version
+	// Reason is the request's reason, opened with this admin's envelope
+	// (R40a): "" for none, ReasonUnreadable if it does not open.
+	Reason string
 }
 
-// DecodeRequest checks a signed request from the inbox on the verified
-// state (no I/O).
+// DecodeRequest checks a request from the inbox (a Reasoned: the signed
+// request and this admin's envelope) on the verified state, and opens its
+// reason (no I/O). Signed is b, the inbox entry.
 func (c *Client) DecodeRequest(b []byte) (PendingRequest, error) {
-	sr, err := wire.UnmarshalSigned(b)
+	rs, err := proto.UnmarshalReasoned(b, proto.MaxBodyPostRequest, 1)
+	if err != nil {
+		return PendingRequest{}, err
+	}
+	sr, err := wire.UnmarshalSigned(rs.Signed)
 	if err != nil {
 		return PendingRequest{}, err
 	}
@@ -1711,8 +1781,12 @@ func (c *Client) DecodeRequest(b []byte) (PendingRequest, error) {
 		return PendingRequest{}, err
 	}
 	m := st.Members[req.Requester]
+	reason, err := c.openReason(req.ReasonContext(c.cfg.TeamID), req.ReasonC, rs.Envelopes)
+	if err != nil {
+		reason = ReasonUnreadable
+	}
 	return PendingRequest{Signed: b, Request: req, Requester: m.Public, Name: m.Name,
-		Fingerprint: identity.Fingerprint(c.cfg.TeamID, m.Public)}, nil
+		Fingerprint: identity.Fingerprint(c.cfg.TeamID, m.Public), Reason: reason}, nil
 }
 
 // PrepareApprove fetches and verifies the version a request would be
@@ -1742,43 +1816,56 @@ func (c *Client) PrepareApprove(ctx context.Context, b []byte) (PendingRequest, 
 // tier's ceiling), checks it with items.ValidGrant as the server will, and
 // posts it. uses 1 makes a one-use grant.
 func (c *Client) Approve(ctx context.Context, pr PendingRequest, dur time.Duration, uses uint32, rights uint8, reason string) (items.Approval, error) {
-	app, sa, err := c.BuildApproval(pr, dur, uses, rights, reason)
+	app, ba, err := c.BuildApproval(pr, dur, uses, rights, reason)
 	if err != nil {
 		return app, err
 	}
-	return app, c.PostApproval(ctx, sa)
+	return app, c.PostApproval(ctx, ba)
+}
+
+// BuiltApproval is a signed approval and the envelopes of its reason key.
+type BuiltApproval struct {
+	Signed    wire.Signed
+	Envelopes []items.Envelope
 }
 
 // BuildApproval signs and checks an approval of pr (CPU only), so the
 // agent can record it before it is sent (B3). uses 0 is unlimited until
 // NotAfter (R33).
-func (c *Client) BuildApproval(pr PendingRequest, dur time.Duration, uses uint32, rights uint8, reason string) (items.Approval, wire.Signed, error) {
+func (c *Client) BuildApproval(pr PendingRequest, dur time.Duration, uses uint32, rights uint8, reason string) (items.Approval, BuiltApproval, error) {
 	if pr.Request.Requester == c.cfg.Keys.KeyID() {
-		return items.Approval{}, wire.Signed{}, ErrSelfApproval
+		return items.Approval{}, BuiltApproval{}, ErrSelfApproval
 	}
 	now := c.Now()
-	app := items.Approval{NotBefore: now.Unix(), NotAfter: now.Add(dur).Unix(), Uses: uses, Rights: rights, Reason: reason}
+	app := items.Approval{NotBefore: now.Unix(), NotAfter: now.Add(dur).Unix(), Uses: uses, Rights: rights}
 	rand.Read(app.GrantID[:])
+	// The reason is encrypted to the grantee and the scope's admins (R40a).
+	envs, err := items.SealApprovalReason(c.State(), pr.Version, pr.Requester, &app, reason)
+	if err != nil {
+		return app, BuiltApproval{}, err
+	}
 	var sa wire.Signed
-	err := c.cfg.Keys.With(func(id *identity.Identity) error {
+	err = c.cfg.Keys.With(func(id *identity.Identity) error {
 		var err error
 		sa, err = items.Approve(pr.Version, id, pr.Requester, app)
 		return err
 	})
+	ba := BuiltApproval{Signed: sa, Envelopes: envs}
 	if err != nil {
-		return app, sa, err
+		return app, ba, err
 	}
 	got, err := items.ValidGrant(c.State(), pr.Version, []wire.Signed{sa}, now, nil)
 	if err != nil {
-		return app, sa, err
+		return app, ba, err
 	}
-	return got, sa, nil
+	return got, ba, nil
 }
 
-// PostApproval sends a built approval to the server.
-func (c *Client) PostApproval(ctx context.Context, sa wire.Signed) error {
+// PostApproval sends a built approval and its reason envelopes to the
+// server.
+func (c *Client) PostApproval(ctx context.Context, ba BuiltApproval) error {
 	return c.do(ctx, func(s *session) error {
-		_, err := s.call(proto.TypePostApproval, proto.Blob{Data: sa.Marshal()}.Marshal())
+		_, err := s.call(proto.TypePostApproval, proto.Reasoned{Signed: ba.Signed.Marshal(), Envelopes: ba.Envelopes}.Marshal())
 		return err
 	})
 }

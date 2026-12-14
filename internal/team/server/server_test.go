@@ -402,24 +402,35 @@ func (f *fx) putReq(ver items.Version, author *identity.Identity, edit []byte) [
 // signed approval.
 func (f *fx) approve(ver items.Version, approver, grantee *identity.Identity, uses uint32, rights uint8, d time.Duration) (wire.Signed, [16]byte) {
 	f.t.Helper()
-	s, id := f.mkApproval(ver, approver, grantee, uses, rights, d)
-	f.ok(f.sess(approver), proto.TypePostApproval, proto.Blob{Data: s.Marshal()}.Marshal())
+	s, envs, id := f.mkApprovalEnv(ver, approver, grantee, uses, rights, d)
+	f.ok(f.sess(approver), proto.TypePostApproval, proto.Reasoned{Signed: s.Marshal(), Envelopes: envs}.Marshal())
 	return s, id
 }
 
+// mkApproval is mkApprovalEnv without the reason envelopes (posted so, the
+// reason is unreadable to everyone, which the server accepts).
 func (f *fx) mkApproval(ver items.Version, approver, grantee *identity.Identity, uses uint32, rights uint8, d time.Duration) (wire.Signed, [16]byte) {
+	s, _, id := f.mkApprovalEnv(ver, approver, grantee, uses, rights, d)
+	return s, id
+}
+
+// mkApprovalEnv builds an approval whose reason "on call" is sealed to the
+// grantee and the scope's admins, with its envelopes.
+func (f *fx) mkApprovalEnv(ver items.Version, approver, grantee *identity.Identity, uses uint32, rights uint8, d time.Duration) (wire.Signed, []items.Envelope, [16]byte) {
 	f.t.Helper()
 	var id [16]byte
 	rand.Read(id[:])
 	now := f.clk.Now()
-	s, err := items.Approve(ver, approver, grantee.Public(), items.Approval{
-		GrantID: id, NotBefore: now.Add(-time.Minute).Unix(), NotAfter: now.Add(d).Unix(),
-		Uses: uses, Rights: rights, Reason: "on call",
-	})
+	app := items.Approval{GrantID: id, NotBefore: now.Add(-time.Minute).Unix(), NotAfter: now.Add(d).Unix(), Uses: uses, Rights: rights}
+	envs, err := items.SealApprovalReason(f.s.cur, ver, grantee.Public(), &app, "on call")
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	return s, id
+	s, err := items.Approve(ver, approver, grantee.Public(), app)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return s, envs, id
 }
 
 func (f *fx) fetchW(id *identity.Identity, grant [16]byte) ([]byte, *proto.Error) {
@@ -731,7 +742,7 @@ func TestFetchWRules(t *testing.T) {
 	// Self-approved: refused when posted, and refused by FetchW even if it
 	// reached the store some other way.
 	self, sid := f.mkApproval(ver, f.f1, f.f1, 5, items.RightsUse, time.Hour)
-	f.refused(f.sess(f.f1), proto.TypePostApproval, proto.Blob{Data: self.Marshal()}.Marshal(), proto.CodeSelfApproval)
+	f.refused(f.sess(f.f1), proto.TypePostApproval, proto.Reasoned{Signed: self.Marshal()}.Marshal(), proto.CodeSelfApproval)
 	if err := f.s.st.PutApproval(grantRecord(t, self)); err != nil {
 		t.Fatal(err)
 	}
@@ -740,7 +751,7 @@ func TestFetchWRules(t *testing.T) {
 	}
 	// An approval from a non-admin is refused.
 	bad, _ := f.mkApprovalBy(ver, f.m2, f.m1)
-	f.refused(f.sess(f.m2), proto.TypePostApproval, proto.Blob{Data: bad.Marshal()}.Marshal(), proto.CodeNotAdmin)
+	f.refused(f.sess(f.m2), proto.TypePostApproval, proto.Reasoned{Signed: bad.Marshal()}.Marshal(), proto.CodeNotAdmin)
 }
 
 // mkApprovalBy forges an approval by a non-admin (who holds no share): it
@@ -752,7 +763,7 @@ func (f *fx) mkApprovalBy(ver items.Version, signer, grantee *identity.Identity)
 	now := f.clk.Now()
 	app := items.Approval{GrantID: id, TeamID: ver.TeamID, ItemID: ver.ItemID, V: ver.V, Tier: ver.Tier, Scope: ver.Scope,
 		Grantee: kid(grantee), NotBefore: now.Add(-time.Minute).Unix(), NotAfter: now.Add(time.Hour).Unix(),
-		Uses: 1, Rights: items.RightsUse, Reason: "x", Approver: kid(signer), ShareToGrantee: share}
+		Uses: 1, Rights: items.RightsUse, ReasonC: make([]byte, 29), Approver: kid(signer), ShareToGrantee: share}
 	return wire.Sign(signer.Sign, items.DomainApproval, app.Marshal()), id
 }
 
@@ -1248,7 +1259,7 @@ func TestHostileFrames(t *testing.T) {
 	f.closed(f.sess(f.m1), 999, nil)
 	f.closed(f.sess(f.m1), proto.TypeSync, make([]byte, 17))
 	f.closed(f.sess(f.m1), proto.TypeGetHead, []byte{0})
-	f.closed(f.sess(f.m1), proto.TypePostRequest, make([]byte, 5<<10))
+	f.closed(f.sess(f.m1), proto.TypePostRequest, make([]byte, 4+proto.MaxBodyPostRequest+items.MaxEnvelopesSize+1))
 	f.refused(f.sess(f.m1), proto.TypeSync, make([]byte, 3), proto.CodeMalformed)
 	f.refused(f.sess(f.m1), proto.TypeGetLog, proto.GetLog{From: 0, To: 1 << 40}.Marshal(), proto.CodeNotFound)
 	f.refused(f.sess(f.m1), proto.TypeGetProofs, proto.GetProofs{Size: 1 << 40}.Marshal(), proto.CodeNotFound)
@@ -1284,22 +1295,29 @@ func TestPostRequestDelivered(t *testing.T) {
 	f.team()
 	item := [16]byte{0x25}
 	f.putItem(item, "ops", items.TierStandard)
-	req, err := items.NewRequest(f.m1, items.Request{RequestID: [16]byte{1}, ItemID: item, Want: time.Hour, Reason: "deploy"})
+	r := items.Request{RequestID: [16]byte{1}, ItemID: item, Want: time.Hour}
+	envs, err := items.SealRequestReason(f.s.cur, testTeam, "ops", &r, "deploy")
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.ok(f.sess(f.m1), proto.TypePostRequest, proto.Blob{Data: req.Marshal()}.Marshal())
+	req, err := items.NewRequest(f.m1, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := proto.Reasoned{Signed: req.Marshal(), Envelopes: envs}.Marshal()
+	f.ok(f.sess(f.m1), proto.TypePostRequest, post)
 	for _, adm := range []*identity.Identity{f.f1, f.f2} {
 		got := false
 		for _, m := range f.sync(adm, 0, 0).Mail {
-			got = got || (m.Kind == proto.MailRequest && bytes.Equal(m.Body, req.Marshal()))
+			got = got || (m.Kind == proto.MailRequest && bytes.Equal(m.Body,
+				proto.Reasoned{Signed: req.Marshal(), Envelopes: items.EnvelopeFor(envs, kid(adm))}.Marshal()))
 		}
 		if !got {
-			t.Fatal("admin did not get the request")
+			t.Fatal("admin did not get the request with its own envelope")
 		}
 	}
 	// Someone else's request cannot be posted by another member.
-	f.refused(f.sess(f.m2), proto.TypePostRequest, proto.Blob{Data: req.Marshal()}.Marshal(), proto.CodeRefused)
+	f.refused(f.sess(f.m2), proto.TypePostRequest, post, proto.CodeRefused)
 	// An audit event must be signed by the session's member.
 	ev := wire.Sign(f.m1.Sign, proto.DomainAudit, []byte("grant used"))
 	f.ok(f.sess(f.m1), proto.TypePostAudit, proto.Blob{Data: ev.Marshal()}.Marshal())
@@ -1496,11 +1514,11 @@ func TestMailboxBounded(t *testing.T) {
 	// Fill both admins' mailboxes with requests.
 	f.s.maxMailbox = max(f.s.st.MailCount(kid(f.f1)), f.s.st.MailCount(kid(f.f2))) + 2
 	post := func(i byte) *proto.Error {
-		req, err := items.NewRequest(f.m1, items.Request{RequestID: [16]byte{i}, ItemID: ver.ItemID, Want: time.Hour, Reason: "r"})
+		req, err := items.NewRequest(f.m1, items.Request{RequestID: [16]byte{i}, ItemID: ver.ItemID, Want: time.Hour})
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, perr, _ := call(t, f.s, f.sess(f.m1), proto.TypePostRequest, proto.Blob{Data: req.Marshal()}.Marshal())
+		_, perr, _ := call(t, f.s, f.sess(f.m1), proto.TypePostRequest, proto.Reasoned{Signed: req.Marshal()}.Marshal())
 		return perr
 	}
 	var last *proto.Error

@@ -18,6 +18,10 @@ func window(d time.Duration) (int64, int64) {
 	return nb, nb + int64(d/time.Second)
 }
 
+// rc is filler of a reason ciphertext's shape (ValidGrant checks only that
+// one is present; reason_test.go covers sealing and opening).
+func rc(s string) []byte { return bytes.Repeat([]byte{0xc1}, nonceSize+len(s)+tagSize) }
+
 func approve(t testing.TB, ver Version, approver *identity.Identity, grantee identity.Public, app Approval) wire.Signed {
 	t.Helper()
 	s, err := Approve(ver, approver, grantee, app)
@@ -51,10 +55,10 @@ func TestValidGrantRules(t *testing.T) {
 	sen := w.version(t, 3, TierSensitive, []byte("sensitive secret"))
 
 	nb, na := window(4 * time.Hour)
-	base := Approval{GrantID: [16]byte{9}, NotBefore: nb, NotAfter: na, Uses: 5, Rights: RightsUse, Reason: "incident 42"}
+	base := Approval{GrantID: [16]byte{9}, NotBefore: nb, NotAfter: na, Uses: 5, Rights: RightsUse, ReasonC: rc("incident 42")}
 	forever := base
 	forever.NotAfter = math.MaxInt64
-	forever.Reason = ""
+	forever.ReasonC = nil
 
 	// Valid: standard, until revoked, no reason; the grantee opens with W.
 	s := approve(t, std, w.sa, w.m1.Public(), forever)
@@ -101,9 +105,9 @@ func TestValidGrantRules(t *testing.T) {
 	inverted := base
 	inverted.NotBefore, inverted.NotAfter = na, nb
 	noReason := base
-	noReason.Reason = ""
-	blankReason := base
-	blankReason.Reason = " \t "
+	noReason.ReasonC = nil
+	badReason := base
+	badReason.ReasonC = make([]byte, nonceSize+tagSize) // no room for a reason
 	long := base
 	long.NotAfter = long.NotBefore + int64(7*24*3600) + 1
 	exact7d := base
@@ -139,13 +143,13 @@ func TestValidGrantRules(t *testing.T) {
 		{"other-scope approver", std, []wire.Signed{forge(w.eng, std, w.m1, base)}, now, DefaultCeilings, ErrNotAdmin},
 		{"grantee outside scope", std, []wire.Signed{approve(t, std, w.sa, w.eng.Public(), base)}, now, DefaultCeilings, ErrNotMember},
 		{"sensitive over 7d", sen, []wire.Signed{approve(t, sen, w.sa, w.m1.Public(), long)}, now, DefaultCeilings, ErrCeiling},
-		{"sensitive until revoked", sen, []wire.Signed{approve(t, sen, w.sa, w.m1.Public(), func() Approval { a := forever; a.Reason = "r"; return a }())}, now, DefaultCeilings, ErrCeiling},
+		{"sensitive until revoked", sen, []wire.Signed{approve(t, sen, w.sa, w.m1.Public(), func() Approval { a := forever; a.ReasonC = rc("r"); return a }())}, now, DefaultCeilings, ErrCeiling},
 		{"sensitive ceiling 0 is not unlimited", sen, []wire.Signed{approve(t, sen, w.sa, w.m1.Public(), long)}, now, map[Tier]time.Duration{TierSensitive: 0}, ErrCeiling},
 		{"sensitive ceiling over default clamped", sen, []wire.Signed{approve(t, sen, w.sa, w.m1.Public(), long)}, now, map[Tier]time.Duration{TierSensitive: 30 * 24 * time.Hour}, ErrCeiling},
 		{"standard shortened ceiling", std, []wire.Signed{approve(t, std, w.sa, w.m1.Public(), base)}, now, map[Tier]time.Duration{TierStandard: time.Hour}, ErrCeiling},
 		{"overflowing window", sen, []wire.Signed{approve(t, sen, w.sa, w.m1.Public(), wrap)}, now, DefaultCeilings, ErrCeiling},
 		{"sensitive no reason", sen, []wire.Signed{approve(t, sen, w.sa, w.m1.Public(), noReason)}, now, DefaultCeilings, ErrReasonRequired},
-		{"blank reason is malformed", sen, []wire.Signed{forge(w.sa, sen, w.m1, blankReason)}, now, DefaultCeilings, ErrNoGrant},
+		{"malformed reason ciphertext", sen, []wire.Signed{forge(w.sa, sen, w.m1, badReason)}, now, DefaultCeilings, ErrNoGrant},
 		{"approval names another team", std, []wire.Signed{forge(w.sa, std, w.m1, func() Approval { a := base; a.TeamID = [16]byte{0xff}; return a }())}, now, DefaultCeilings, ErrNoGrant},
 		{"approval names another tier", sen, []wire.Signed{forge(w.sa, sen, w.m1, func() Approval { a := base; a.Tier = TierStandard; return a }())}, now, DefaultCeilings, ErrNoGrant},
 		{"approval names another scope", std, []wire.Signed{forge(w.sa, std, w.m1, func() Approval { a := base; a.Scope = "eng"; return a }())}, now, DefaultCeilings, ErrNoGrant},
@@ -222,7 +226,7 @@ func TestGranteeShareBinding(t *testing.T) {
 
 func TestRequestSignVerify(t *testing.T) {
 	w := newWorld(t)
-	req := Request{RequestID: [16]byte{7}, ItemID: testItem, Want: 8 * time.Hour, Reason: "deploy"}
+	req := Request{RequestID: [16]byte{7}, ItemID: testItem, Want: 8 * time.Hour, ReasonC: rc("deploy")}
 	s, err := NewRequest(w.m1, req)
 	if err != nil {
 		t.Fatal(err)
@@ -234,7 +238,7 @@ func TestRequestSignVerify(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Requester != kid(w.m1) || got.Want != 8*time.Hour || got.Reason != "deploy" {
+	if got.Requester != kid(w.m1) || got.Want != 8*time.Hour || !bytes.Equal(got.ReasonC, rc("deploy")) {
 		t.Fatalf("%+v", got)
 	}
 	if _, err := VerifyRequest(w.st, wire.Sign(w.m1.Sign, DomainApproval, s.Body)); err == nil {
@@ -251,9 +255,9 @@ func TestRequestSignVerify(t *testing.T) {
 		}
 	}
 	r := req
-	r.Reason = "bad\x00reason"
+	r.ReasonC = make([]byte, nonceSize+tagSize+maxReason+1)
 	if _, err := NewRequest(w.m1, r); err == nil {
-		t.Fatal("control character accepted")
+		t.Fatal("oversized reason ciphertext accepted")
 	}
 	st := w.st.Clone()
 	delete(st.Members, kid(w.m1))
@@ -263,7 +267,7 @@ func TestRequestSignVerify(t *testing.T) {
 }
 
 func TestApprovalMarshalStrict(t *testing.T) {
-	app := Approval{GrantID: [16]byte{1}, TeamID: testTeam, ItemID: testItem, V: 2, Tier: TierSensitive, Scope: testScope, Grantee: [32]byte{3}, NotBefore: -5, NotAfter: 99, Uses: 1, Rights: RightsEdit, Reason: "r", Approver: [32]byte{4}, ShareToGrantee: bytes.Repeat([]byte{5}, shareSize)}
+	app := Approval{GrantID: [16]byte{1}, TeamID: testTeam, ItemID: testItem, V: 2, Tier: TierSensitive, Scope: testScope, Grantee: [32]byte{3}, NotBefore: -5, NotAfter: 99, Uses: 1, Rights: RightsEdit, ReasonC: rc("r"), Approver: [32]byte{4}, ShareToGrantee: bytes.Repeat([]byte{5}, shareSize)}
 	b := app.Marshal()
 	got, err := UnmarshalApproval(b)
 	if err != nil {

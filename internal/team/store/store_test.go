@@ -254,7 +254,7 @@ func TestGrantsAndReleases(t *testing.T) {
 	dir := t.TempDir()
 	s := open(t, dir, key32(t))
 	id := [16]byte{4}
-	g := Grant{ID: id, ItemID: testItem, Grantee: [32]byte{5}, Approval: []byte("signed approval")}
+	g := Grant{ID: id, ItemID: testItem, Grantee: [32]byte{5}, Approval: []byte("signed approval"), Envelopes: []byte("envelopes")}
 	if err := s.PutApproval(g); err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +286,7 @@ func TestGrantsAndReleases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Uses != 3 || !got.Revoked || !got.EditUsed || !bytes.Equal(got.Approval, g.Approval) || got.Grantee != g.Grantee {
+	if got.Uses != 3 || !got.Revoked || !got.EditUsed || !bytes.Equal(got.Approval, g.Approval) || !bytes.Equal(got.Envelopes, g.Envelopes) || got.Grantee != g.Grantee {
 		t.Fatalf("grant after reopen: %+v", got)
 	}
 	rs, err := s.Releases(id)

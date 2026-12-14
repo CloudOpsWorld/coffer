@@ -1138,3 +1138,71 @@ func TestDescribeJoinChecks(t *testing.T) {
 		}
 	}
 }
+
+// TestClientReasonsEncrypted (R40a): a request reason reaches each admin
+// who may approve, and an approval reason the grantee, through the server
+// without it reading them; a member who is not a recipient reads
+// ReasonUnreadable; a swapped envelope gives ReasonUnreadable while the
+// request still verifies.
+func TestClientReasonsEncrypted(t *testing.T) {
+	tm := newTeam(t)
+	tm.scope("ops")
+	tm.admit("carol", "ops")
+	tm.admit("dave", "ops")
+	id, _, err := tm.cl["alice"].PutVersion(ctx(t), "ops", "db", items.TierSensitive, content("v1"), nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const why = "incident 4711: rotate the db password"
+	if _, err := tm.cl["carol"].Request(ctx(t), id, time.Hour, why); err != nil {
+		t.Fatal(err)
+	}
+	tm.sync("alice")
+	tm.sync("bob")
+	rb := tm.cl["alice"].Inbox().Requests[0]
+	if bytes.Contains(rb, []byte("4711")) {
+		t.Fatal("the inbox entry holds the plaintext reason")
+	}
+	for _, admin := range []string{"alice", "bob"} {
+		pr, err := tm.cl[admin].DecodeRequest(tm.cl[admin].Inbox().Requests[0])
+		if err != nil || pr.Reason != why {
+			t.Fatalf("%s reads %q, %v", admin, pr.Reason, err)
+		}
+	}
+	// dave (a member of the scope, not an admin) holding alice's entry.
+	if pr, err := tm.cl["dave"].DecodeRequest(rb); err != nil || pr.Reason != ReasonUnreadable {
+		t.Fatalf("non-recipient reads %q, %v", pr.Reason, err)
+	}
+	// bob's envelope in alice's entry: the request verifies, the reason
+	// is unreadable.
+	ra, _ := proto.UnmarshalReasoned(rb, proto.MaxBodyPostRequest, 1)
+	rbob, _ := proto.UnmarshalReasoned(tm.cl["bob"].Inbox().Requests[0], proto.MaxBodyPostRequest, 1)
+	swapped := proto.Reasoned{Signed: ra.Signed, Envelopes: []items.Envelope{{To: tm.kid("alice"), Box: rbob.Envelopes[0].Box}}}.Marshal()
+	if pr, err := tm.cl["alice"].DecodeRequest(swapped); err != nil || pr.Reason != ReasonUnreadable {
+		t.Fatalf("swapped envelope: %q, %v", pr.Reason, err)
+	}
+
+	pr, err := tm.cl["alice"].PrepareApprove(ctx(t), rb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tm.cl["alice"].Approve(ctx(t), pr, time.Hour, 1, items.RightsUse, ""); !errors.Is(err, items.ErrReasonRequired) {
+		t.Fatalf("sensitive approval without a reason: %v", err)
+	}
+	if _, err := tm.cl["alice"].Approve(ctx(t), pr, time.Hour, 1, items.RightsUse, "ok for 4711"); err != nil {
+		t.Fatal(err)
+	}
+	if g := tm.sync("carol"); len(g.Granted) != 1 {
+		t.Fatalf("carol got %d grants", len(g.Granted))
+	}
+	gs := tm.cl["carol"].Cache().List()
+	if len(gs) != 1 || bytes.Contains(gs[0].Approval, []byte("4711")) {
+		t.Fatal("the grant holds the plaintext reason")
+	}
+	if r := tm.cl["carol"].GrantReason(gs[0]); r != "ok for 4711" {
+		t.Fatalf("grantee reads %q", r)
+	}
+	if r := tm.cl["dave"].GrantReason(gs[0]); r != ReasonUnreadable {
+		t.Fatalf("non-recipient reads the approval reason %q", r)
+	}
+}

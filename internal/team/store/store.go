@@ -72,6 +72,9 @@ func isTemp(name string) bool { return strings.HasPrefix(name, tempPrefix) }
 const (
 	maxVersionFile = proto.MaxFrame + 1024
 	maxSmallFile   = 64 << 10
+	// maxGrantFile caps a stored grant: ids, the signed approval and its
+	// reason envelopes (items.MaxEnvelopesSize, about 80 KiB).
+	maxGrantFile = 128 << 10
 )
 
 // Version is one stored item version: the author's signed version body as
@@ -91,9 +94,12 @@ type Grant struct {
 	ItemID   [16]byte
 	Grantee  [32]byte
 	Approval []byte // wire.Signed of the approval body
-	Uses     uint32
-	Revoked  bool
-	EditUsed bool
+	// Envelopes is the approval reason's key sealed to each recipient
+	// (items.EncodeEnvelopes list; R40a), opaque to the store.
+	Envelopes []byte
+	Uses      uint32
+	Revoked   bool
+	EditUsed  bool
 }
 
 // Release is one recorded release of W (spec §9.4: the server records each
@@ -831,6 +837,7 @@ func (s *Store) PutApproval(g Grant) error {
 	e.Fixed(g.ItemID[:])
 	e.Fixed(g.Grantee[:])
 	e.Bytes(g.Approval)
+	e.Bytes(g.Envelopes)
 	if err := writeAtomic(filepath.Join(s.grantDir(g.ID), "approval"), e.Out()); err != nil {
 		return err
 	}
@@ -846,15 +853,16 @@ func (s *Store) Grant(id [16]byte) (Grant, error) {
 	if !ok {
 		return Grant{}, ErrNotFound
 	}
-	b, err := readFile(filepath.Join(s.grantDir(id), "approval"), maxSmallFile)
+	b, err := readFile(filepath.Join(s.grantDir(id), "approval"), maxGrantFile)
 	if err != nil {
 		return Grant{}, fmt.Errorf("%w: grant %x: %v", ErrCorrupt, id, err)
 	}
-	d := wire.NewDec(b, maxSmallFile)
+	d := wire.NewDec(b, maxGrantFile)
 	g := Grant{ID: id, Uses: m.uses, Revoked: m.revoked, EditUsed: m.editUsed}
 	copy(g.ItemID[:], d.Fixed(16))
 	copy(g.Grantee[:], d.Fixed(32))
 	g.Approval = d.Bytes(maxSmallFile)
+	g.Envelopes = d.Bytes(maxGrantFile)
 	if err := d.Done(); err != nil {
 		return Grant{}, fmt.Errorf("%w: grant %x: %v", ErrCorrupt, id, err)
 	}

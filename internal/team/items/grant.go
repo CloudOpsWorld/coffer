@@ -3,7 +3,6 @@ package items
 import (
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"coffer/internal/secmem"
@@ -37,15 +36,16 @@ var DefaultCeilings = map[Tier]time.Duration{TierStandard: 0 /*until revoked*/, 
 const sensitiveMax = 7 * 24 * time.Hour
 
 const (
-	approvalSize = 16 + 16 + 16 + 8 + 1 + 4 + maxScope + 32 + 8 + 8 + 4 + 1 + 4 + maxReason + 32 + 4 + shareSize
-	requestSize  = 16 + 16 + 32 + 8 + 4 + maxReason
+	approvalSize = 16 + 16 + 16 + 8 + 1 + 4 + maxScope + 32 + 8 + 8 + 4 + 1 + 4 + maxReasonC + 32 + 4 + shareSize
+	requestSize  = 16 + 16 + 32 + 8 + 4 + maxReasonC
 )
 
 // Approval is one admin's signed approval (spec §6.4 step 2), signed under
 // DomainApproval. NotBefore and NotAfter are Unix seconds; the window is
 // [NotBefore, NotAfter). ShareToGrantee is a_v sealed to the grantee.
 // TeamID, Tier and Scope repeat the version's, so an approval cannot be
-// read against a version of another team, tier or scope.
+// read against a version of another team, tier or scope. ReasonC is the
+// reason encrypted to the grantee and the scope's admins (reason.go).
 type Approval struct {
 	GrantID             [16]byte
 	TeamID              [16]byte
@@ -57,19 +57,30 @@ type Approval struct {
 	NotBefore, NotAfter int64
 	Uses                uint32 // 0: unlimited until NotAfter (R33); else the server counts them
 	Rights              uint8  /*1 use, 2 use+edit*/
-	Reason              string
+	ReasonC             []byte // SealReason output under ReasonContext(); empty: no reason
 	Approver            [32]byte
 	ShareToGrantee      []byte
 }
 
 // Request is a member's signed request for access, signed under
-// DomainRequest.
+// DomainRequest. ReasonC is the reason encrypted to the admins who may
+// approve it (reason.go).
 type Request struct {
 	RequestID [16]byte
 	ItemID    [16]byte
 	Requester [32]byte
 	Want      time.Duration
-	Reason    string
+	ReasonC   []byte // SealReason output under ReasonContext(team); empty: no reason
+}
+
+// ReasonContext is the context the request's reason is sealed under.
+func (r Request) ReasonContext(teamID [16]byte) []byte {
+	return ReasonContext(DomainRequest, teamID, r.RequestID)
+}
+
+// ReasonContext is the context the approval's reason is sealed under.
+func (a Approval) ReasonContext() []byte {
+	return ReasonContext(DomainApproval, a.TeamID, a.GrantID)
 }
 
 // Marshal is the canonical approval body.
@@ -86,14 +97,14 @@ func (a Approval) Marshal() []byte {
 	e.U64(uint64(a.NotAfter))
 	e.U32(a.Uses)
 	e.U8(a.Rights)
-	e.String(a.Reason)
+	e.Bytes(a.ReasonC)
 	e.Fixed(a.Approver[:])
 	e.Bytes(a.ShareToGrantee)
 	return e.Out()
 }
 
 // UnmarshalApproval strictly decodes an approval body: bounded, exact share
-// size, a reason of valid text, no trailing bytes.
+// size, a well-formed reason ciphertext, no trailing bytes.
 func UnmarshalApproval(b []byte) (Approval, error) {
 	d := wire.NewDec(b, approvalSize)
 	var a Approval
@@ -108,13 +119,13 @@ func UnmarshalApproval(b []byte) (Approval, error) {
 	a.NotAfter = int64(d.U64())
 	a.Uses = d.U32()
 	a.Rights = d.U8()
-	a.Reason = d.String(maxReason)
+	a.ReasonC = d.Bytes(maxReasonC)
 	copy(a.Approver[:], d.Fixed(32))
 	a.ShareToGrantee = d.Bytes(shareSize)
 	if err := d.Done(); err != nil {
 		return Approval{}, fmt.Errorf("%w: approval: %w", ErrMalformed, err)
 	}
-	if len(a.ShareToGrantee) != shareSize || !validText(a.Reason, maxReason, true) || !validText(a.Scope, maxScope, false) {
+	if len(a.ShareToGrantee) != shareSize || !validReasonC(a.ReasonC) || !validText(a.Scope, maxScope, false) {
 		return Approval{}, fmt.Errorf("%w: approval fields", ErrMalformed)
 	}
 	return a, nil
@@ -127,7 +138,7 @@ func (r Request) Marshal() []byte {
 	e.Fixed(r.ItemID[:])
 	e.Fixed(r.Requester[:])
 	e.U64(uint64(r.Want))
-	e.String(r.Reason)
+	e.Bytes(r.ReasonC)
 	return e.Out()
 }
 
@@ -139,24 +150,24 @@ func UnmarshalRequest(b []byte) (Request, error) {
 	copy(r.ItemID[:], d.Fixed(16))
 	copy(r.Requester[:], d.Fixed(32))
 	r.Want = time.Duration(d.U64())
-	r.Reason = d.String(maxReason)
+	r.ReasonC = d.Bytes(maxReasonC)
 	if err := d.Done(); err != nil {
 		return Request{}, fmt.Errorf("%w: request: %w", ErrMalformed, err)
 	}
-	if r.Want <= 0 || !validText(r.Reason, maxReason, true) {
+	if r.Want <= 0 || !validReasonC(r.ReasonC) {
 		return Request{}, fmt.Errorf("%w: request fields", ErrMalformed)
 	}
 	return r, nil
 }
 
-// NewRequest signs req as id (it sets Requester). Want must be positive and
-// the reason valid text.
+// NewRequest signs req as id (it sets Requester). Want must be positive;
+// req.ReasonC is empty or a SealReason output (SealRequestReason).
 func NewRequest(id *identity.Identity, req Request) (wire.Signed, error) {
 	if id == nil || !id.Public().Valid() {
 		return wire.Signed{}, fmt.Errorf("%w: bad identity", ErrMalformed)
 	}
 	req.Requester = wire.KeyID(id.Public().Sign)
-	if req.Want <= 0 || !validText(req.Reason, maxReason, true) {
+	if req.Want <= 0 || !validReasonC(req.ReasonC) {
 		return wire.Signed{}, fmt.Errorf("%w: request fields", ErrMalformed)
 	}
 	return wire.Sign(id.Sign, DomainRequest, req.Marshal()), nil
@@ -193,13 +204,14 @@ func grantShareInfo(ver *Version, grantID [16]byte, grantee [32]byte) string {
 // Approve opens approver's own share of ver, seals a_v to grantee, and
 // signs the approval under DomainApproval. It sets app's TeamID, ItemID, V,
 // Tier, Scope, Grantee, Approver and ShareToGrantee; the caller sets GrantID, the
-// window, Uses, Rights and Reason. a_v is wiped before return. It does not
+// window, Uses, Rights and ReasonC (sealed under ReasonContext with this
+// version's team id). a_v is wiped before return. It does not
 // check the approval's validity: ValidGrant does, on every side.
 func Approve(ver Version, approver *identity.Identity, grantee identity.Public, app Approval) (wire.Signed, error) {
 	if err := checkTier(ver.Tier); err != nil {
 		return wire.Signed{}, err
 	}
-	if !grantee.Valid() || !validText(app.Reason, maxReason, true) {
+	if !grantee.Valid() || !validReasonC(app.ReasonC) {
 		return wire.Signed{}, fmt.Errorf("%w: bad grantee or reason", ErrMalformed)
 	}
 	a, err := ShareOf(ver, approver)
@@ -268,7 +280,9 @@ func ceilingFor(tier Tier, ceiling map[Tier]time.Duration) (time.Duration, error
 //   - NotBefore < NotAfter, NotBefore ≤ now < NotAfter (ErrExpired);
 //     Uses 0 is unlimited within the window (R33), else the server counts
 //     the releases;
-//   - for sensitive, a reason that is not blank (ErrReasonRequired);
+//   - for sensitive, a reason (ErrReasonRequired). The reason is encrypted
+//     (ReasonC), so this checks only that one is present; a blank reason
+//     is refused where it is sealed (SealReason) and where it is opened;
 //   - NotAfter − NotBefore ≤ the tier ceiling (ErrCeiling).
 //
 // Revocation and counting uses are the server's (and the caller's) job.
@@ -322,7 +336,7 @@ func ValidGrant(st *teamlog.State, ver Version, apps []wire.Signed, now time.Tim
 	if app.NotBefore >= app.NotAfter || t < app.NotBefore || t >= app.NotAfter {
 		return Approval{}, fmt.Errorf("%w: window", ErrExpired)
 	}
-	if ver.Tier == TierSensitive && strings.TrimSpace(app.Reason) == "" {
+	if ver.Tier == TierSensitive && len(app.ReasonC) == 0 {
 		return Approval{}, ErrReasonRequired
 	}
 	c, err := ceilingFor(ver.Tier, ceiling)

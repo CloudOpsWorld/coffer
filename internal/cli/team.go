@@ -1163,7 +1163,7 @@ func teamList(e *Env, args []string) error {
 func teamRequest(e *Env, args []string) error {
 	fs := teamFlags(e, "request")
 	forS := fs.String("for", "", "how long (`DUR`: 8h, 90m, 2d)")
-	reason := fs.String("reason", "", "why (shown to the admins)")
+	reason := fs.String("reason", "", "why (encrypted to the admins who may approve; the server cannot read it)")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
@@ -1225,7 +1225,7 @@ func teamPrintRequests(e *Env, c teamAgent) error {
 func teamApprove(e *Env, args []string) error {
 	fs := teamFlags(e, "approve")
 	forS := fs.String("for", "", "how long (`DUR`: 8h, 90m, 2d)")
-	reason := fs.String("reason", "", "a note recorded with the grant")
+	reason := fs.String("reason", "", "why (required for sensitive items; encrypted to the member and the scope's admins)")
 	edit := fs.Bool("edit", false, "also allow writing new versions")
 	once := fs.Bool("once", false, "one use (the default)")
 	unlimited := fs.Bool("unlimited", false, "any number of uses until the grant ends, kept on the member's device")
@@ -1309,7 +1309,15 @@ func teamPrintGrants(e *Env, c teamAgent) error {
 		fmt.Fprintf(tw, "%s\t%s/%s\t%d\t%s\t%s\t%s\n", clean(g.ID), clean(g.Scope), clean(name), g.V, uses, rights,
 			g.NotAfter.Local().Format(time.RFC3339))
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	for _, g := range l {
+		if g.Reason != "" {
+			fmt.Fprintf(e.Stdout, "reason of %s: %s\n", clean(g.ID), clean(g.Reason))
+		}
+	}
+	return nil
 }
 
 // usedNote follows every failure after team-get or team-copy released an

@@ -93,7 +93,9 @@ const (
 	// MaxAuditEvent caps a signed audit event.
 	MaxAuditEvent = 4 << 10
 	// MaxBodyPostRequest, MaxBodyPostApproval and MaxBodyCoSignSig cap the
-	// signed object inside those requests' Blob.
+	// signed object inside those requests' Blob (Reasoned for requests and
+	// approvals, whose reason envelopes have their own cap,
+	// items.MaxEnvelopesSize).
 	MaxBodyPostRequest  = 4<<10 - 4
 	MaxBodyPostApproval = 8<<10 - 4
 	MaxBodyCoSignSig    = maxSig
@@ -113,8 +115,8 @@ var maxBody = map[uint16]int{
 	TypeSync:         16,
 	TypePutVersion:   MaxFrame,
 	TypeGetVersion:   16 + 8,
-	TypePostRequest:  4 + MaxBodyPostRequest,
-	TypePostApproval: 4 + MaxBodyPostApproval,
+	TypePostRequest:  4 + MaxBodyPostRequest + items.MaxEnvelopesSize,
+	TypePostApproval: 4 + MaxBodyPostApproval + items.MaxEnvelopesSize,
 	TypeRevoke:       16,
 	TypeFetchW:       16,
 	TypePostAudit:    4 + MaxAuditEvent,
@@ -578,6 +580,40 @@ func UnmarshalBlob(b []byte, max int) (Blob, error) {
 	}
 	if len(r.Data) == 0 {
 		return Blob{}, wire.ErrTruncated
+	}
+	return r, nil
+}
+
+// Reasoned is a signed request or approval with the envelopes of its
+// reason key (items.Envelope; ruling R40a). It is the body of PostRequest
+// and PostApproval, with every recipient's envelope, and of a MailRequest
+// or MailApproval, with only the receiving member's envelope. The
+// envelopes are outside the signature: a changed envelope can only make
+// the reason unreadable (items/reason.go).
+type Reasoned struct {
+	Signed    []byte
+	Envelopes []items.Envelope
+}
+
+func (r Reasoned) Marshal() []byte {
+	var e wire.Enc
+	e.Bytes(r.Signed)
+	items.EncodeEnvelopes(&e, r.Envelopes)
+	return e.Out()
+}
+
+// UnmarshalReasoned decodes a Reasoned of at most maxSigned signed bytes
+// and maxEnvelopes envelopes (items.DecodeEnvelopes checks their size and
+// unique recipients).
+func UnmarshalReasoned(b []byte, maxSigned, maxEnvelopes int) (Reasoned, error) {
+	d := wire.NewDec(b, 4+maxSigned+items.MaxEnvelopesSize)
+	r := Reasoned{Signed: d.Bytes(maxSigned)}
+	r.Envelopes = items.DecodeEnvelopes(d, maxEnvelopes)
+	if err := d.Done(); err != nil {
+		return Reasoned{}, err
+	}
+	if len(r.Signed) == 0 {
+		return Reasoned{}, wire.ErrTruncated
 	}
 	return r, nil
 }

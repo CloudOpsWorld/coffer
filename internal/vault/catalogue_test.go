@@ -151,7 +151,7 @@ func TestTeamIdentityHidden(t *testing.T) {
 		t.Fatal("team-grant not an internal type")
 	}
 	for _, f := range g.Fields {
-		secret := f.Name == "approval" || f.Name == "a" || f.Name == "sealed-w" || f.Name == "version"
+		secret := f.Name == "approval" || f.Name == "a" || f.Name == "sealed-w" || f.Name == "version" || f.Name == "envelopes"
 		if secret != (f.Level == LevelSecret) {
 			t.Errorf("grant field %+v level", f)
 		}

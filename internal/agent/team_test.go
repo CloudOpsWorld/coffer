@@ -356,6 +356,37 @@ func TestTeamGetCachedGrantAfterNewVersion(t *testing.T) {
 	}
 }
 
+// TestTeamReasonsShown (R40a): the admin's request list shows the
+// requester's reason and the member's grant list the approver's, both
+// opened with the reader's own envelope; neither is in the clear in the
+// vault's stored grant.
+func TestTeamReasonsShown(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	w.admit("carol", nil)
+	item := w.put("k", "x")
+	var rq map[string]string
+	w.do("carol", "team-request", map[string]string{"item": item, "duration": "1h", "reason": "deploy 4711"}, nil, &rq)
+	w.sync("alice")
+	var reqs []RequestInfo
+	w.do("alice", "team-requests", nil, nil, &reqs)
+	if len(reqs) != 1 || reqs[0].Reason != "deploy 4711" {
+		t.Fatalf("requests: %+v", reqs)
+	}
+	w.do("alice", "team-approve", map[string]string{"request": rq["request"], "duration": "1h", "uses": "0", "reason": "ok for 4711"}, nil, nil)
+	w.sync("carol")
+	var gs []GrantInfo
+	w.do("carol", "team-grants", nil, nil, &gs)
+	if len(gs) != 1 || gs[0].Reason != "ok for 4711" {
+		t.Fatalf("grants: %+v", gs)
+	}
+	for _, it := range w.internal("carol", vault.TypeTeamGrant) {
+		if f, ok := it.Field("approval"); ok && strings.Contains(string(f.Value), "4711") {
+			t.Fatal("the stored grant holds the plaintext reason")
+		}
+	}
+}
+
 // TestTeamOneUseFetchesEachTime: a one-use grant keeps nothing; its second
 // use is refused.
 func TestTeamOneUseFetchesEachTime(t *testing.T) {
