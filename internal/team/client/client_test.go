@@ -1007,4 +1007,20 @@ func TestDescribeJoinChecks(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
+
+	// A scope admin's approval counts for its own scope only (as on the
+	// server: TestInviteApprovalAndKnock).
+	tm.scope("eng")
+	tm.govern("alice", "bob", teamlog.KindScopeAdminAdd, func(h teamlog.Header) []byte {
+		return teamlog.ScopeAdminChange{Header: h, Scope: "ops", Key: tm.kid("carol")}.Marshal()
+	})
+	tm.sync("alice")
+	if err := join(approval(tm.ids["carol"], h1, now+3600, "ops"), now, claimSig(h1)); err != nil {
+		t.Fatalf("scope admin, own scope: %v", err)
+	}
+	for _, sc := range []string{"", "eng"} {
+		if err := join(approval(tm.ids["carol"], h1, now+3600, sc), now, claimSig(h1)); !errors.Is(err, ErrInvite) {
+			t.Errorf("scope admin of ops, approval for %q: %v", sc, err)
+		}
+	}
 }
