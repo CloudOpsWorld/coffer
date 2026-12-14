@@ -78,8 +78,13 @@ const (
 	MaxName = 128
 	// MaxAuditEvent caps a signed audit event.
 	MaxAuditEvent = 4 << 10
-	maxMsg        = 256
-	maxSig        = 1024 // a wire.Signed head signature, generously
+	// MaxBodyPostRequest, MaxBodyPostApproval and MaxBodyCoSignSig cap the
+	// signed object inside those requests' Blob.
+	MaxBodyPostRequest  = 4<<10 - 4
+	MaxBodyPostApproval = 8<<10 - 4
+	MaxBodyCoSignSig    = maxSig
+	maxMsg              = 256
+	maxSig              = 1024 // a wire.Signed head signature, generously
 )
 
 // maxBody is the cap of each request body; a type not in it is unknown.
@@ -92,8 +97,8 @@ var maxBody = map[uint16]int{
 	TypeSync:         16,
 	TypePutVersion:   MaxFrame,
 	TypeGetVersion:   16 + 8,
-	TypePostRequest:  4 << 10,
-	TypePostApproval: 8 << 10,
+	TypePostRequest:  4 + MaxBodyPostRequest,
+	TypePostApproval: 4 + MaxBodyPostApproval,
 	TypeRevoke:       16,
 	TypeFetchW:       16,
 	TypePostAudit:    4 + MaxAuditEvent,
@@ -474,7 +479,7 @@ func (r PutVersion) Marshal() []byte {
 
 func UnmarshalPutVersion(b []byte) (PutVersion, error) {
 	d := wire.NewDec(b, MaxFrame)
-	r := PutVersion{Version: d.Bytes(MaxFrame), W: d.Bytes(MaxW), EditApproval: d.Bytes(maxBody[TypePostApproval])}
+	r := PutVersion{Version: d.Bytes(MaxFrame), W: d.Bytes(MaxW), EditApproval: d.Bytes(MaxBodyPostApproval)}
 	if len(r.EditApproval) == 0 {
 		r.EditApproval = nil
 	}

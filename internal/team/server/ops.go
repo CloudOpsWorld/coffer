@@ -1,0 +1,690 @@
+package server
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"errors"
+	"maps"
+	"time"
+
+	"coffer/internal/team/identity"
+	"coffer/internal/team/items"
+	"coffer/internal/team/merkle"
+	"coffer/internal/team/proto"
+	"coffer/internal/team/store"
+	"coffer/internal/team/teamlog"
+	"coffer/internal/team/wire"
+)
+
+// Every op runs with s.mu held (handle), after the class check.
+
+func malformed(what string, err error) *proto.Error {
+	return proto.Errf(proto.CodeMalformed, "%s: %v", what, err)
+}
+
+func internal(what string, err error) *proto.Error {
+	return proto.Errf(proto.CodeInternal, "%s: storage error", what)
+}
+
+// itemErr maps an items error to a protocol error.
+func itemErr(err error) *proto.Error {
+	code := proto.CodeRefused
+	switch {
+	case errors.Is(err, items.ErrSelfApproval):
+		code = proto.CodeSelfApproval
+	case errors.Is(err, items.ErrExpired):
+		code = proto.CodeExpired
+	case errors.Is(err, items.ErrNoGrant):
+		code = proto.CodeNoGrant
+	case errors.Is(err, items.ErrCeiling):
+		code = proto.CodeCeiling
+	case errors.Is(err, items.ErrReasonRequired):
+		code = proto.CodeReason
+	case errors.Is(err, items.ErrNotMember):
+		code = proto.CodeNotMember
+	case errors.Is(err, items.ErrNotAdmin):
+		code = proto.CodeNotAdmin
+	case errors.Is(err, items.ErrNotImplemented):
+		code = proto.CodeNotImplemented
+	case errors.Is(err, items.ErrMalformed):
+		code = proto.CodeMalformed
+	}
+	return proto.Errf(code, "%v", err)
+}
+
+// scopeAdmins is the admin set of a scope: its scope admins plus the team
+// admins (nil if the scope does not exist).
+func (s *Server) scopeAdmins(scope string) map[[32]byte]bool {
+	sa, ok := s.cur.Scopes[scope]
+	if !ok {
+		return nil
+	}
+	out := maps.Clone(sa)
+	for id := range s.cur.TeamAdmins {
+		out[id] = true
+	}
+	return out
+}
+
+// inScope reports whether id may see the scope's items: a member of it or
+// one of its admins.
+func (s *Server) inScope(id [32]byte, scope string) bool {
+	if s.scopeAdmins(scope)[id] {
+		return true
+	}
+	m, ok := s.cur.Members[id]
+	if !ok {
+		return false
+	}
+	for _, sc := range m.Scopes {
+		if sc == scope {
+			return true
+		}
+	}
+	return false
+}
+
+// ---- log and heads ----
+
+func (s *Server) appendLog(body []byte, now time.Time) ([]byte, *proto.Error) {
+	r, err := proto.UnmarshalAppendLog(body)
+	if err != nil {
+		return nil, malformed("append", err)
+	}
+	e, err := teamlog.UnmarshalEntry(r.Entry)
+	if err != nil {
+		return nil, malformed("append", err)
+	}
+	if !bytes.Equal(e.Marshal(), r.Entry) { // N5: the stored bytes are the received ones
+		return nil, malformed("append", errors.New("entry not in canonical form"))
+	}
+	if s.cur == nil && e.Kind != teamlog.KindGenesis {
+		return nil, proto.Errf(proto.CodeRefused, "append: the first entry must be the genesis")
+	}
+	ns, err := teamlog.Apply(s.cur, e)
+	if err != nil {
+		return nil, proto.Errf(proto.CodeRefused, "append: %v", err)
+	}
+	if s.cur == nil {
+		isLog := false
+		for _, n := range ns.Nodes {
+			isLog = isLog || (n.Role == teamlog.RoleLog && wire.KeyID(n.Key) == s.nodeID)
+		}
+		if !isLog {
+			return nil, proto.Errf(proto.CodeRefused, "append: the genesis does not list this server's key as the log node")
+		}
+	}
+	// R17: at most one witness change per head span, and none before the
+	// first head (whose span starts at genesis).
+	var pubEpoch uint64
+	if s.pub != nil {
+		pubEpoch = s.pub.WitnessEpoch
+	}
+	if ns.WitnessEpoch > pubEpoch+1 || (s.pub == nil && ns.WitnessEpoch > 0) {
+		return nil, proto.Errf(proto.CodeHeadPending, "append: a witness change waits for the next co-signed head")
+	}
+	idx, err := s.st.AppendLog(e)
+	if err != nil {
+		return nil, internal("append", err)
+	}
+	old := s.cur
+	s.cur = ns
+	s.leaves = append(s.leaves, merkle.LeafHash(r.Entry))
+	for _, k := range addedKeys(e) {
+		s.everMember[k] = true
+	}
+	if old == nil {
+		// Genesis: the team knock key replaces the bootstrap key (which
+		// stays valid KnockGrace), sealed to the founders.
+		if s.rotateKnock(now) != nil {
+			s.rotateDue = now // retried at the next tick
+		}
+		s.st.ClearBootstrap()
+	} else if s.rotateDue.IsZero() {
+		for id := range old.Members {
+			if _, ok := ns.Members[id]; !ok {
+				s.rotateDue = now.Add(RemovalBatch)
+				break
+			}
+		}
+	}
+	s.newCandidate(now)
+	s.refreshView()
+	return proto.Index{Index: idx}.Marshal(), nil
+}
+
+func (s *Server) getLog(body []byte) ([]byte, *proto.Error) {
+	r, err := proto.UnmarshalGetLog(body)
+	if err != nil {
+		return nil, malformed("get log", err)
+	}
+	if r.From >= r.To || r.To > s.cur.Seq {
+		return nil, proto.Errf(proto.CodeNotFound, "get log: range outside the log")
+	}
+	to := min(r.To, r.From+proto.MaxLogBatch)
+	es, err := s.st.LogRange(r.From, to)
+	if err != nil {
+		return nil, internal("get log", err)
+	}
+	var out proto.LogEntries
+	budget := proto.MaxFrame - 64
+	for _, e := range es {
+		b := e.Marshal()
+		if len(out.Entries) > 0 && budget < len(b)+4 {
+			break
+		}
+		budget -= len(b) + 4
+		out.Entries = append(out.Entries, b)
+	}
+	return out.Marshal(), nil
+}
+
+func (s *Server) getProofs(body []byte) ([]byte, *proto.Error) {
+	r, err := proto.UnmarshalGetProofs(body)
+	if err != nil {
+		return nil, malformed("get proofs", err)
+	}
+	if r.Size == 0 || r.Size > s.cur.Seq || r.OldSize > r.Size {
+		return nil, proto.Errf(proto.CodeNotFound, "get proofs: size outside the log")
+	}
+	leaves := s.leaves[:r.Size]
+	var out proto.Proofs
+	for _, i := range r.Indices {
+		p, err := merkle.InclusionProof(i, leaves)
+		if err != nil {
+			return nil, proto.Errf(proto.CodeNotFound, "get proofs: index %d outside the tree", i)
+		}
+		out.Inclusion = append(out.Inclusion, p)
+	}
+	if r.OldSize > 0 {
+		if out.Consistency, err = merkle.ConsistencyProof(r.OldSize, leaves); err != nil {
+			return nil, proto.Errf(proto.CodeNotFound, "get proofs: %v", err)
+		}
+	}
+	return out.Marshal(), nil
+}
+
+func (s *Server) coSign(ss *session, body []byte, now time.Time) ([]byte, *proto.Error) {
+	b, err := proto.UnmarshalBlob(body, proto.MaxBodyCoSignSig)
+	if err != nil {
+		return nil, malformed("co-sign", err)
+	}
+	sig, err := wire.UnmarshalSigned(b.Data)
+	if err != nil {
+		return nil, malformed("co-sign", err)
+	}
+	if sig.Domain != teamlog.HeadDomain || sig.Signer != ss.id {
+		return nil, proto.Errf(proto.CodeRefused, "co-sign: not a head signature by this witness")
+	}
+	if s.cand == nil || !bytes.Equal(sig.Body, s.cand.body) {
+		return nil, proto.Errf(proto.CodeStale, "co-sign: not the current candidate head")
+	}
+	key, ok := s.witnessKeys()[ss.id]
+	if !ok {
+		return nil, proto.Errf(proto.CodeRefused, "co-sign: not a witness")
+	}
+	if err := sig.Verify(key); err != nil {
+		return nil, proto.Errf(proto.CodeRefused, "co-sign: bad signature")
+	}
+	dup := false
+	for _, w := range s.cand.ch.Witnesses {
+		dup = dup || w.Signer == sig.Signer
+	}
+	if !dup {
+		if len(s.cand.ch.Witnesses) >= proto.MaxWitnessSigs {
+			return nil, proto.Errf(proto.CodeFull, "co-sign: too many signatures")
+		}
+		s.cand.ch.Witnesses = append(s.cand.ch.Witnesses, sig)
+	}
+	pub, err := s.tryPublish(now)
+	if err != nil {
+		return nil, internal("co-sign", err)
+	}
+	return proto.Published{Published: pub}.Marshal(), nil
+}
+
+func (s *Server) sync(ss *session, body []byte) ([]byte, *proto.Error) {
+	r, err := proto.UnmarshalSync(body)
+	if err != nil {
+		return nil, malformed("sync", err)
+	}
+	out := proto.SyncResp{LogSize: s.cur.Seq, Head: s.published}
+	budget := proto.MaxFrame / 4
+	for _, h := range s.handovers {
+		if h.Head.Size <= r.SinceSize {
+			continue
+		}
+		n := len(proto.MarshalCoSigned(h))
+		if len(out.Handovers) >= proto.MaxHandovers || n > budget {
+			break // the client syncs again from the last one
+		}
+		budget -= n
+		out.Handovers = append(out.Handovers, h)
+	}
+	ms, err := s.st.Mailbox(ss.id, r.Cursor, proto.MaxMail, proto.MaxFrame/2)
+	if err != nil {
+		return nil, internal("sync", err)
+	}
+	out.Next = r.Cursor
+	for _, m := range ms {
+		out.Mail = append(out.Mail, proto.Mail{Seq: m.Seq, Kind: m.Kind, Body: m.Body})
+		out.Next = m.Seq + 1
+	}
+	out.More = out.Next < s.st.MailNext(ss.id)
+	return out.Marshal(), nil
+}
+
+// ---- versions ----
+
+func (s *Server) putVersion(ss *session, body []byte, now time.Time) *proto.Error {
+	r, err := proto.UnmarshalPutVersion(body)
+	if err != nil {
+		return malformed("put version", err)
+	}
+	sv, err := wire.UnmarshalSigned(r.Version)
+	if err != nil {
+		return malformed("put version", err)
+	}
+	ver, err := items.UnmarshalVersion(sv.Body)
+	if err != nil {
+		return malformed("put version", err)
+	}
+	if ver.Author != ss.id {
+		return proto.Errf(proto.CodeRefused, "put version: the author must upload it")
+	}
+	// N11: the stored current version is prev; creating needs the item id
+	// unused in every scope (the store indexes items by id alone).
+	var prev *items.Version
+	curV := s.st.CurrentV(ver.ItemID)
+	if ver.V != curV+1 {
+		return proto.Errf(proto.CodeConflict, "put version: the current version is %d", curV)
+	}
+	if curV > 0 {
+		stored, err := s.st.GetVersion(ver.ItemID, curV)
+		if err != nil {
+			return internal("put version", err)
+		}
+		wipe(stored.W)
+		ps, err := wire.UnmarshalSigned(stored.Signed)
+		if err != nil {
+			return internal("put version", err)
+		}
+		pv, err := items.UnmarshalVersion(ps.Body)
+		if err != nil {
+			return internal("put version", err)
+		}
+		prev = &pv
+	}
+	// N10: shares built for another admin set get a distinct retryable
+	// error.
+	if admins := s.scopeAdmins(ver.Scope); admins != nil {
+		same := len(admins) == len(ver.Shares)
+		for id := range ver.Shares {
+			same = same && admins[id]
+		}
+		if !same {
+			return proto.Errf(proto.CodeAdminSetChanged, "put version: the scope's admin set changed; rebuild the shares")
+		}
+	}
+	var editApps []wire.Signed
+	var editGrant *store.Grant
+	if r.EditApproval != nil {
+		app, perr := s.storedApproval(r.EditApproval)
+		if perr != nil {
+			return perr
+		}
+		g, err := s.st.Grant(app.GrantID)
+		if err != nil {
+			return internal("put version", err)
+		}
+		switch {
+		case g.Revoked:
+			return proto.Errf(proto.CodeRevoked, "put version: the edit grant is revoked")
+		case g.EditUsed:
+			return proto.Errf(proto.CodeNoGrant, "put version: the edit grant was used")
+		}
+		sa, _ := wire.UnmarshalSigned(r.EditApproval)
+		editApps, editGrant = []wire.Signed{sa}, &g
+	}
+	acc, err := items.AcceptVersion(s.cur, sv, prev, editApps, now, nil)
+	if err != nil {
+		return itemErr(err)
+	}
+	if err := items.CheckW(acc, r.W); err != nil {
+		return malformed("put version", err)
+	}
+	err = s.st.PutVersion(store.Version{TeamID: acc.TeamID, ItemID: acc.ItemID, V: acc.V, Signed: r.Version, W: r.W}, curV)
+	if errors.Is(err, store.ErrConflict) {
+		return proto.Errf(proto.CodeConflict, "put version: the current version moved")
+	}
+	if err != nil {
+		return internal("put version", err)
+	}
+	if editGrant != nil && !s.isAdminOf(ss.id, acc.Scope) {
+		if err := s.st.MarkEditUsed(editGrant.ID); err != nil {
+			return internal("put version", err)
+		}
+	}
+	return nil
+}
+
+func (s *Server) isAdminOf(id [32]byte, scope string) bool { return s.scopeAdmins(scope)[id] }
+
+// storedApproval decodes a signed approval and checks that it is,
+// byte for byte, the one stored under its grant id.
+func (s *Server) storedApproval(b []byte) (items.Approval, *proto.Error) {
+	sa, err := wire.UnmarshalSigned(b)
+	if err != nil {
+		return items.Approval{}, malformed("approval", err)
+	}
+	app, err := items.UnmarshalApproval(sa.Body)
+	if err != nil {
+		return items.Approval{}, malformed("approval", err)
+	}
+	g, err := s.st.Grant(app.GrantID)
+	if err != nil || !bytes.Equal(g.Approval, b) {
+		return items.Approval{}, proto.Errf(proto.CodeNoGrant, "no such grant")
+	}
+	return app, nil
+}
+
+func (s *Server) getVersion(ss *session, body []byte) ([]byte, *proto.Error) {
+	r, err := proto.UnmarshalGetVersion(body)
+	if err != nil {
+		return nil, malformed("get version", err)
+	}
+	v := r.V
+	if v == 0 {
+		v = s.st.CurrentV(r.ItemID)
+	}
+	notFound := proto.Errf(proto.CodeNotFound, "get version: no such version")
+	ver, err := s.st.GetVersion(r.ItemID, v)
+	if err != nil {
+		return nil, notFound
+	}
+	wipe(ver.W)
+	sv, err := wire.UnmarshalSigned(ver.Signed)
+	if err != nil {
+		return nil, internal("get version", err)
+	}
+	body2, err := items.UnmarshalVersion(sv.Body)
+	if err != nil {
+		return nil, internal("get version", err)
+	}
+	if !s.inScope(ss.id, body2.Scope) {
+		return nil, notFound
+	}
+	return proto.Blob{Data: ver.Signed}.Marshal(), nil
+}
+
+// currentVersion is the decoded current version of item.
+func (s *Server) currentVersion(item [16]byte) (items.Version, bool) {
+	v := s.st.CurrentV(item)
+	if v == 0 {
+		return items.Version{}, false
+	}
+	return s.versionBody(item, v)
+}
+
+func (s *Server) versionBody(item [16]byte, v uint64) (items.Version, bool) {
+	sv, err := s.st.GetVersion(item, v)
+	if err != nil {
+		return items.Version{}, false
+	}
+	wipe(sv.W)
+	signed, err := wire.UnmarshalSigned(sv.Signed)
+	if err != nil {
+		return items.Version{}, false
+	}
+	ver, err := items.UnmarshalVersion(signed.Body)
+	return ver, err == nil
+}
+
+// ---- requests and grants ----
+
+func (s *Server) postRequest(ss *session, body []byte) *proto.Error {
+	b, err := proto.UnmarshalBlob(body, proto.MaxBodyPostRequest)
+	if err != nil {
+		return malformed("request", err)
+	}
+	sr, err := wire.UnmarshalSigned(b.Data)
+	if err != nil {
+		return malformed("request", err)
+	}
+	req, err := items.VerifyRequest(s.cur, sr)
+	if err != nil {
+		return proto.Errf(proto.CodeRefused, "request: %v", err)
+	}
+	if req.Requester != ss.id {
+		return proto.Errf(proto.CodeRefused, "request: not the requester")
+	}
+	ver, ok := s.currentVersion(req.ItemID)
+	if !ok || !s.inScope(ss.id, ver.Scope) {
+		return proto.Errf(proto.CodeNotFound, "request: no such item")
+	}
+	delivered := 0
+	for id := range s.scopeAdmins(ver.Scope) {
+		if _, err := s.st.Deliver(id, proto.MailRequest, b.Data, MaxMailbox); err == nil {
+			delivered++
+		}
+	}
+	if delivered == 0 {
+		return proto.Errf(proto.CodeFull, "request: no admin mailbox accepted it")
+	}
+	return nil
+}
+
+func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Error {
+	b, err := proto.UnmarshalBlob(body, proto.MaxBodyPostApproval)
+	if err != nil {
+		return malformed("approval", err)
+	}
+	sa, err := wire.UnmarshalSigned(b.Data)
+	if err != nil {
+		return malformed("approval", err)
+	}
+	app, err := items.UnmarshalApproval(sa.Body)
+	if err != nil {
+		return malformed("approval", err)
+	}
+	if app.Approver != ss.id {
+		return proto.Errf(proto.CodeRefused, "approval: not the approver")
+	}
+	ver, ok := s.currentVersion(app.ItemID)
+	if !ok {
+		return proto.Errf(proto.CodeNotFound, "approval: no such item")
+	}
+	if ver.V != app.V {
+		return proto.Errf(proto.CodeConflict, "approval: the current version is %d", ver.V)
+	}
+	if app.NotAfter <= now.Unix() {
+		return proto.Errf(proto.CodeExpired, "approval: already expired")
+	}
+	// Every rule but the window's start is independent of time, so a
+	// future window is checked at its start.
+	at := now
+	if app.NotBefore > now.Unix() {
+		at = time.Unix(app.NotBefore, 0)
+	}
+	if _, err := items.ValidGrant(s.cur, ver, []wire.Signed{sa}, at, nil); err != nil {
+		return itemErr(err)
+	}
+	err = s.st.PutApproval(store.Grant{ID: app.GrantID, ItemID: app.ItemID, Grantee: app.Grantee, Approval: b.Data})
+	if errors.Is(err, store.ErrExists) {
+		return proto.Errf(proto.CodeConflict, "approval: grant id in use")
+	}
+	if err != nil {
+		return internal("approval", err)
+	}
+	s.st.Deliver(app.Grantee, proto.MailApproval, b.Data, MaxMailbox)
+	return nil
+}
+
+func (s *Server) revoke(ss *session, body []byte) *proto.Error {
+	r, err := proto.UnmarshalGrantID(body)
+	if err != nil {
+		return malformed("revoke", err)
+	}
+	g, err := s.st.Grant(r.ID)
+	if err != nil {
+		return proto.Errf(proto.CodeNotFound, "revoke: no such grant")
+	}
+	sa, err := wire.UnmarshalSigned(g.Approval)
+	if err != nil {
+		return internal("revoke", err)
+	}
+	app, err := items.UnmarshalApproval(sa.Body)
+	if err != nil {
+		return internal("revoke", err)
+	}
+	if ss.id != app.Grantee && !s.isAdminOf(ss.id, app.Scope) {
+		return proto.Errf(proto.CodeNotAdmin, "revoke: only the scope's admins or the grantee")
+	}
+	if err := s.st.Revoke(r.ID); err != nil {
+		return internal("revoke", err)
+	}
+	s.st.Deliver(app.Grantee, proto.MailRevoked, r.ID[:], 0)
+	return nil
+}
+
+// fetchW releases W of a grant's version, sealed to the grantee (spec
+// §6.3). The use count and the release are recorded durably before the
+// response exists, so a crash cannot leave an unrecorded release.
+func (s *Server) fetchW(ss *session, body []byte, now time.Time) ([]byte, *proto.Error) {
+	r, err := proto.UnmarshalGrantID(body)
+	if err != nil {
+		return nil, malformed("fetch", err)
+	}
+	noGrant := proto.Errf(proto.CodeNoGrant, "fetch: no such grant")
+	g, err := s.st.Grant(r.ID)
+	if err != nil || g.Grantee != ss.id {
+		return nil, noGrant // another member's grant looks like none
+	}
+	if g.Revoked {
+		return nil, proto.Errf(proto.CodeRevoked, "fetch: grant revoked")
+	}
+	sa, err := wire.UnmarshalSigned(g.Approval)
+	if err != nil {
+		return nil, internal("fetch", err)
+	}
+	app, err := items.UnmarshalApproval(sa.Body)
+	if err != nil || app.Grantee != ss.id || app.GrantID != r.ID {
+		return nil, noGrant
+	}
+	sv, err := s.st.GetVersion(app.ItemID, app.V)
+	if err != nil {
+		return nil, noGrant
+	}
+	defer wipe(sv.W)
+	signed, err := wire.UnmarshalSigned(sv.Signed)
+	if err != nil {
+		return nil, internal("fetch", err)
+	}
+	ver, err := items.UnmarshalVersion(signed.Body)
+	if err != nil {
+		return nil, internal("fetch", err)
+	}
+	if _, err := items.ValidGrant(s.cur, ver, []wire.Signed{sa}, now, nil); err != nil {
+		return nil, itemErr(err)
+	}
+	if g.Uses >= app.Uses {
+		return nil, proto.Errf(proto.CodeExhausted, "fetch: no uses left")
+	}
+	m := s.cur.Members[ss.id] // a member: ValidGrant checked the grantee
+	sealed, err := identity.SealTo(m.Public.Enc, proto.InfoW, sv.W)
+	if err != nil {
+		return nil, internal("fetch", err)
+	}
+	if err := s.st.RecordRelease(r.ID, ss.id, app.V, now); err != nil {
+		if errors.Is(err, store.ErrRevoked) {
+			return nil, proto.Errf(proto.CodeRevoked, "fetch: grant revoked")
+		}
+		return nil, internal("fetch", err)
+	}
+	return proto.Sealed{N: app.V, Sealed: sealed}.Marshal(), nil
+}
+
+// ---- audit, invites, joins, knock key ----
+
+func (s *Server) postAudit(ss *session, body []byte) *proto.Error {
+	b, err := proto.UnmarshalBlob(body, proto.MaxAuditEvent)
+	if err != nil {
+		return malformed("audit", err)
+	}
+	ev, err := wire.UnmarshalSigned(b.Data)
+	if err != nil {
+		return malformed("audit", err)
+	}
+	if ev.Domain != proto.DomainAudit || ev.Signer != ss.id || ev.Verify(ss.pub) != nil {
+		return proto.Errf(proto.CodeRefused, "audit: not an audit event signed by this member")
+	}
+	if err := s.st.AppendAudit(ss.id, b.Data, MaxAuditPerMember); err != nil {
+		if errors.Is(err, store.ErrFull) {
+			return proto.Errf(proto.CodeFull, "audit: quota reached")
+		}
+		return internal("audit", err)
+	}
+	return nil
+}
+
+func (s *Server) invite(ss *session, body []byte, now time.Time) *proto.Error {
+	r, err := proto.UnmarshalInvite(body)
+	if err != nil {
+		return malformed("invite", err)
+	}
+	if !s.cur.TeamAdmins[ss.id] {
+		return proto.Errf(proto.CodeNotAdmin, "invite: team admins only")
+	}
+	if r.NotAfter <= now.Unix() || r.NotAfter > now.Add(MaxInviteLife).Unix() {
+		return proto.Errf(proto.CodeRefused, "invite: expiry must be within %v", MaxInviteLife)
+	}
+	if s.st.OpenInvites(now) >= MaxOpenInvites {
+		return proto.Errf(proto.CodeFull, "invite: too many open invites")
+	}
+	if err := s.st.PutInvite(r.TokenHash, r.NotAfter); err != nil {
+		if errors.Is(err, store.ErrExists) {
+			return proto.Errf(proto.CodeConflict, "invite: token in use")
+		}
+		return internal("invite", err)
+	}
+	s.refreshView()
+	return nil
+}
+
+func (s *Server) joinRequest(ss *session, body []byte, now time.Time) *proto.Error {
+	r, err := proto.UnmarshalJoinRequest(body)
+	if err != nil {
+		return malformed("join", err)
+	}
+	pub, err := identity.UnmarshalPublic(r.Public)
+	if err != nil || !pub.Valid() {
+		return malformed("join", errors.New("bad identity"))
+	}
+	if wire.KeyID(pub.Sign) != ss.id {
+		return proto.Errf(proto.CodeRefused, "join: the identity is not this connection's key")
+	}
+	h := sha256.Sum256(r.Token[:])
+	switch err := s.st.UseInvite(h, now); {
+	case errors.Is(err, store.ErrNotFound):
+		return proto.Errf(proto.CodeNotFound, "join: unknown or used invite")
+	case errors.Is(err, store.ErrExpired):
+		return proto.Errf(proto.CodeExpired, "join: invite expired")
+	case err != nil:
+		return internal("join", err)
+	}
+	j := proto.Join{Public: r.Public, Name: r.Name, Time: now.Unix()}.Marshal()
+	for id := range s.cur.TeamAdmins {
+		s.st.Deliver(id, proto.MailJoin, j, 0) // bounded by the invite count
+	}
+	s.refreshView()
+	return nil
+}
+
+func (s *Server) knockKey(ss *session) ([]byte, *proto.Error) {
+	k := s.knock[len(s.knock)-1]
+	sealed, err := identity.SealTo(s.cur.Members[ss.id].Public.Enc, proto.InfoKnock, k.Key)
+	if err != nil {
+		return nil, internal("knock key", err)
+	}
+	return proto.Sealed{N: uint64(k.Created), Sealed: sealed}.Marshal(), nil
+}

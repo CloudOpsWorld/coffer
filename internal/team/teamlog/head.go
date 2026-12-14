@@ -24,9 +24,9 @@ const (
 	// DefaultMaxHeadAge is the oldest head CheckHead accepts as the newest
 	// head (handover heads have no age limit, R20).
 	//
-	// TODO(Task 8, server): publish a fresh co-signed head at least every
-	// 5 minutes, even when no entry was appended, so that an honest head is
-	// never older than this.
+	// The server (package server, RepublishAfter) makes a fresh head
+	// candidate every 4 minutes, even when no entry was appended, so that
+	// an honest co-signed head is never older than this.
 	DefaultMaxHeadAge = 15 * time.Minute
 )
 

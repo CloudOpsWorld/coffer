@@ -1799,3 +1799,22 @@ process that can stall that read (a FIFO is refused, but a hung mount is
 not) can keep an unlock from finishing: a denial of service of the unlock
 only. It runs before anything is decrypted, outside the agent's lock, and
 it does not delay a lock or a shutdown.
+
+## 42. Team server keys are files, not TPM-sealed
+
+`coffer-server init` writes the node TLS key (`node.key`) and the
+storage key (`storage.key`) as files readable by the service account only
+(mode 0600 on Unix; on Windows a protected DACL granting only the user).
+Spec §10.5 asks for TPM sealing where a TPM is available; that is deferred
+to a later plan. Until then, anyone who can read those files as that
+account (or as an administrator / root) can impersonate the node and
+decrypt the stored `W_v` parts. `W_v` alone opens nothing: an item also
+needs a share of `a_v`, which the server never holds (§6.3). The bootstrap
+token is stored only as its SHA-256; the knock keys are stored encrypted
+under the storage key.
+
+The server's item upload is capped by the 1 MiB frame (`PutVersion`
+carries the whole signed version), so a team item's content plus its
+shares must fit in about 1 MiB, less than the 1 MiB content cap of
+`items.MaxContent` alone. Mailboxes are append-only with a cursor (no
+deletion yet), capped at 65 536 items posted by other members.
