@@ -32,6 +32,20 @@ func (c *Client) Invite(ctx context.Context, token [32]byte, knock []byte, notAf
 	})
 }
 
+// CancelInvite deletes the invite of tokenHash, with its knock key (the
+// inviting admin, a team admin, or an admin of its scope; unused, or used
+// but not yet admitted).
+func (c *Client) CancelInvite(ctx context.Context, tokenHash [32]byte) error {
+	sc, err := c.cfg.Keys.Sign(proto.DomainInviteCancel, proto.InviteCancel{TeamID: c.cfg.TeamID, TokenHash: tokenHash}.Marshal())
+	if err != nil {
+		return err
+	}
+	return c.do(ctx, func(s *session) error {
+		_, err := s.call(proto.TypeInviteCancel, sc.Marshal())
+		return err
+	})
+}
+
 // JoinRequestInfo is a join request from the inbox, decoded and checked.
 type JoinRequestInfo struct {
 	Public identity.Public

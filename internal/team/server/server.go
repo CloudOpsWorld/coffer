@@ -100,23 +100,32 @@ const (
 	// MaxHeldRequests caps the access requests one member has waiting in
 	// one admin's mailbox, so a member cannot fill an admin's mailbox.
 	MaxHeldRequests = 16
-	// MaxOpenInvites caps unused invites; MaxInviteLife their lifetime
-	// (spec §9.2: 7 days).
+	// MaxOpenInvites caps unused invites, MaxInvitesPerInviter one
+	// admin's share of them (so one scope admin cannot use up the team's);
+	// MaxInviteLife is their lifetime (spec §9.2: 7 days).
 	//
 	// An invite code carries the invite's own knock key, never the
-	// team's (a rotation would end a team key 24 h later, inside the
+	// team's (R36: a rotation would end a team key 24 h later, inside the
 	// invite's life, and an invite code would otherwise leak the team
-	// key). The server accepts an invite's key at the knock while the
-	// invite is open and, once its token is used, for InviteKnockAfterUse:
-	// long enough for the two admins to admit the newcomer (a proposal
-	// lives PendingLife) and for the admitted member to fetch the current
-	// team key over its first member session (carry-forward N13).
+	// key). The server accepts an invite's key at the knock (see
+	// InviteKeyLife):
+	//   - while the invite is open;
+	//   - once its token is used, until the newcomer is admitted, for at
+	//     most 2×PendingLife: an admin proposes the admission within
+	//     PendingLife of the join request (propose refuses it later) and
+	//     the proposal lives PendingLife. Live here, a knock the server
+	//     ignores means a clock off by more than 90 s, which the
+	//     newcomer's team-join-wait reports (a non-member gets no further
+	//     than TLS);
+	//   - once admitted, until the member reaches the server with another
+	//     knock key (it fetched the team's over its first member session,
+	//     carry-forward N13), for at most PendingLife.
 	// MaxInviteKnocks caps the live invite keys, used or not, so a knock
 	// costs at most a few dozen HMACs more.
-	MaxOpenInvites      = 32
-	MaxInviteLife       = 7 * 24 * time.Hour
-	InviteKnockAfterUse = PendingLife + KnockGrace
-	MaxInviteKnocks     = 64
+	MaxOpenInvites       = 32
+	MaxInvitesPerInviter = 8
+	MaxInviteLife        = 7 * 24 * time.Hour
+	MaxInviteKnocks      = 64
 	// MaxHeldAlarms caps the alarms one witness has waiting in one team
 	// admin's mailbox. An alarm is critical mail (never evicted); a
 	// witness raises one and then stops, so a few are plenty.
@@ -349,7 +358,14 @@ func (s *Server) load() error {
 		_ = s.scheduleRotation(later(s.now(), coverBy)) // on failure, load sees it again
 	}
 	s.handovers = hs
-	s.publishKeys()
+	// A crash between an admission's append and its invite's record:
+	// mark the invites of current members admitted now.
+	if s.cur != nil {
+		for id := range s.cur.Members {
+			_, _ = s.st.InviteAdmitted(id, s.now()) // the next admission or load retries
+		}
+	}
+	s.publishKeys(s.now())
 	s.refreshView()
 	return nil
 }
@@ -497,6 +513,10 @@ func (s *Server) PeerCheck(pub ed25519.PublicKey) error {
 	return errors.New("not a member")
 }
 
+// InviteKeyLife is how long a used invite's knock key opens the port
+// (see MaxOpenInvites).
+var InviteKeyLife = store.InviteKeyLife{BeforeAdmit: 2 * PendingLife, AfterAdmit: PendingLife, KeepExpired: KnockGrace}
+
 // KnockKeys returns the knock keys the listener accepts, current first.
 func (s *Server) KnockKeys() [][]byte {
 	if s.cfg.KnockKeys != nil {
@@ -554,7 +574,7 @@ func (s *Server) refreshView() {
 // The listener gets copies: the knock checker reads them without s.mu, so
 // s.knock's keys can be wiped when dropped. A dropped key's published copy
 // is left to the garbage collector (a reader may still hold it).
-func (s *Server) publishKeys() {
+func (s *Server) publishKeys(now time.Time) {
 	ks := make([][]byte, 0, len(s.knock))
 	for i := len(s.knock) - 1; i >= 0; i-- {
 		ks = append(ks, slices.Clone(s.knock[i].Key))
@@ -562,7 +582,7 @@ func (s *Server) publishKeys() {
 	// Then the live invites' own keys (N13; at most MaxInviteKnocks). On
 	// a read failure they are left out (the invites then wait for the
 	// next tick); the team keys are never held back.
-	if inv, err := s.st.InviteKnockKeys(s.now(), InviteKnockAfterUse); err == nil {
+	if inv, err := s.st.InviteKnockKeys(now, InviteKeyLife); err == nil {
 		ks = append(ks, inv...)
 	}
 	s.keys.Store(&ks)
@@ -601,7 +621,7 @@ func (s *Server) setKnock(ks, dropped []store.KnockKey) error {
 		return err
 	}
 	s.knock = ks
-	s.publishKeys()
+	s.publishKeys(s.now())
 	for _, k := range dropped {
 		wipe(k.Key)
 	}
@@ -821,8 +841,8 @@ func (s *Server) tickLocked(now time.Time) {
 	}
 	// Invites expire: their knock keys leave the listener, and their
 	// files (sealed keys included) go once nothing needs them.
-	_ = s.st.PruneInvites(now, InviteKnockAfterUse) // retried at the next tick
-	s.publishKeys()
+	_ = s.st.PruneInvites(now, InviteKeyLife) // retried at the next tick
+	s.publishKeys(now)
 	s.refreshView()
 }
 
@@ -843,6 +863,8 @@ type session struct {
 	bootTried    bool // a Bootstrap was attempted (one per session)
 	bootstrapped bool
 	done         bool // the session's single stranger attempt is over
+	knockID      [32]byte
+	inviteDone   bool // the member's invite key was checked for retirement
 }
 
 // sessInfo is a registered connection's session state.
@@ -882,6 +904,7 @@ var allowed = map[class]map[uint16]bool{
 		proto.TypePostApproval: true, proto.TypeRevoke: true, proto.TypeFetchW: true, proto.TypePostAudit: true,
 		proto.TypeInvite: true, proto.TypeKnockKey: true, proto.TypeMailAck: true,
 		proto.TypePropose: true, proto.TypePending: true, proto.TypeCoSignEntry: true, proto.TypeListItems: true,
+		proto.TypeInviteCancel: true,
 	},
 	classWitness: {
 		proto.TypeGetLog: true, proto.TypeGetHead: true, proto.TypeGetProofs: true, proto.TypeCoSign: true,
@@ -924,6 +947,10 @@ func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []b
 		return 0, nil, false
 	}
 	now := s.now()
+	if cls == classMember && !ss.inviteDone {
+		ss.inviteDone = true
+		s.retireInviteKey(ss, now)
+	}
 	var resp []byte
 	var perr *proto.Error
 	switch typ {
@@ -955,6 +982,8 @@ func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []b
 		perr = s.postAudit(ss, body)
 	case proto.TypeInvite:
 		perr = s.invite(ss, body, now)
+	case proto.TypeInviteCancel:
+		perr = s.inviteCancel(ss, body, now)
 	case proto.TypeJoinRequest:
 		perr = s.joinRequest(ss, body, now)
 	case proto.TypeCoSign:
@@ -1134,6 +1163,7 @@ func (s *Server) dropSession(c *transport.Conn) {
 // its own).
 func (s *Server) serveConn(c *transport.Conn, stranger bool) {
 	ss := newSession(c.Peer())
+	ss.knockID = c.KnockID()
 	if stranger {
 		c.SetDeadline(time.Now().Add(s.strangerLifetime)) // absolute
 	}

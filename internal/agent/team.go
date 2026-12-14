@@ -1399,6 +1399,22 @@ func (s *Server) opTeamInvite(ctx context.Context, r policy.Requester, q *Reques
 	pt := s.wipe.park(token[:], knock) // B1: owned until returned
 	defer func() { s.wipe.unpark(pt); secmem.Wipe(token[:]); secmem.Wipe(knock) }()
 	notAfter := ts.c.Now().Add(InviteLife - time.Minute)
+	th := sha256.Sum256(token[:])
+	id := hex.EncodeToString(th[:])
+	// B3: the invite is on record before it is registered, so a lock in
+	// between cannot leave a live invite nobody audited.
+	err = s.teamCommit(ts, closes, func(*vault.Vault) error {
+		if s.wipe.isWiped(pt) {
+			return ErrLocked
+		}
+		e := event(audit.KindTeamAdmit, &r)
+		e.Item, e.Decision, e.Action = "team "+teamName, "allow", "invite"
+		e.Method = fmt.Sprintf("team-invite: invite %s requested, scope %q, until %s", id, scope, notAfter.UTC().Format(time.RFC3339))
+		return s.appendKeyed(e)
+	})
+	if err != nil {
+		return teamFail(err)
+	}
 	if err := ts.c.Invite(ctx, token, knock, notAfter, scope); err != nil {
 		return s.teamRefuse(ts, closes, r, "team-invite", "team "+teamName, "", err)
 	}
@@ -1409,19 +1425,79 @@ func (s *Server) opTeamInvite(ctx context.Context, r policy.Requester, q *Reques
 		if s.wipe.isWiped(pt) {
 			return ErrLocked
 		}
-		e := event(audit.KindTeamAdmit, &r)
-		e.Item, e.Decision, e.Action = "team "+teamName, "allow", "invite"
-		e.Method = fmt.Sprintf("team-invite: scope %q, until %s", scope, notAfter.UTC().Format(time.RFC3339))
-		if err := s.appendKeyed(e); err != nil {
-			return err
-		}
 		out = inviteText(ic.marshal())
 		return nil
 	})
 	if err != nil {
 		return teamFail(err)
 	}
-	return Response{OK: true, Secret: out}
+	resp := okData(map[string]any{"id": id, "scope": scope, "expires": notAfter.UTC()})
+	resp.Secret = out
+	return resp
+}
+
+// opTeamInviteCancel (the inviting admin, a team admin, or an admin of the
+// invite's scope; R37): Arg id (team-invite's id: the token's SHA-256 in
+// hex), or Secret: the invite code. After a presence prompt the server
+// deletes the invite and its knock key: unused, or used but not yet
+// admitted (its newcomer can then no longer reach the server).
+func (s *Server) opTeamInviteCancel(ctx context.Context, r policy.Requester, q *Request) Response {
+	var th [32]byte
+	byCode := false
+	err := q.withSecret(func() error {
+		if len(q.Secret) == 0 {
+			return nil
+		}
+		byCode = true
+		raw, err := inviteFromText(q.Secret)
+		if err != nil {
+			return badRequest("not an invite code")
+		}
+		defer secmem.Wipe(raw)
+		ic, err := unmarshalInviteCode(raw)
+		if err != nil {
+			return badRequest("not an invite code")
+		}
+		th = sha256.Sum256(ic.Token[:])
+		secmem.Wipe(ic.Token[:])
+		secmem.Wipe(ic.Knock)
+		return nil
+	})
+	if err != nil {
+		return fail(err)
+	}
+	if !byCode {
+		b, err := hex.DecodeString(q.Args["id"])
+		if err != nil || len(b) != 32 {
+			return fail(badRequest("id: the invite id team-invite answered (64 hex digits), or the code as the secret"))
+		}
+		th = [32]byte(b)
+	}
+	id := hex.EncodeToString(th[:])
+	ts, v, closes, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	if ts.c.State() == nil {
+		if _, err := s.teamSyncNow(ctx, ts, &r); err != nil {
+			return s.teamRefuse(ts, closes, r, "team-invite-cancel", "invite "+id, "", err)
+		}
+	}
+	if err := s.teamConfirm(ctx, v, r, "invite "+id[:16], "cancel this invite (its code stops working; a newcomer who used it and is not yet admitted can no longer reach the team server)"); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-invite-cancel", "invite "+id, "", err)
+	}
+	err = s.teamCommit(ts, closes, func(*vault.Vault) error {
+		e := event(audit.KindTeamAdmit, &r)
+		e.Item, e.Decision, e.Action, e.Method = "invite "+id, "allow", "invite-cancel", "team-invite-cancel: invite "+id+" cancel requested"
+		return s.appendKeyed(e)
+	})
+	if err != nil {
+		return teamFail(err)
+	}
+	if err := ts.c.CancelInvite(ctx, th); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-invite-cancel", "invite "+id, "", err)
+	}
+	return okData(map[string]any{"id": id, "cancelled": true})
 }
 
 // opTeamJoin (newcomer): Arg name; Secret: the invite code (text). It
@@ -1538,7 +1614,8 @@ func (s *Server) opTeamJoin(ctx context.Context, r policy.Requester, q *Request)
 			return err
 		}
 		cur, _ := teamItem(v)
-		if err := putInternal(v, &cur, teamIdentityName, vault.TypeTeamIdentity, map[string][]byte{}, "joining"); err != nil {
+		at := []byte(strconv.FormatInt(s.teamClock()().Unix(), 10)) // team-join-wait: is the invite's key still live?
+		if err := putInternal(v, &cur, teamIdentityName, vault.TypeTeamIdentity, map[string][]byte{"joined-at": at}, "joining"); err != nil {
 			return err
 		}
 		return saveVault(v)
@@ -1558,6 +1635,16 @@ func stMembers(st *teamlog.State) map[[32]byte]teamlog.Member {
 
 // DefaultJoinPoll is how often team-join-wait asks the server.
 const DefaultJoinPoll = 3 * time.Second
+
+// AdmitWindow is how long after a join request an admission may be
+// proposed (the server refuses it later): the proposal then completes
+// within JoinKeyLife.
+const AdmitWindow = 7 * 24 * time.Hour
+
+// JoinKeyLife is how long, from the join request, the server accepts a
+// newcomer's invite knock key while it waits for its admission (the
+// server's InviteKeyLife.BeforeAdmit: twice the 7-day proposal life).
+const JoinKeyLife = 14 * 24 * time.Hour
 
 // MaxJoinWait bounds one team-join-wait.
 const MaxJoinWait = 10 * time.Minute
@@ -1594,6 +1681,23 @@ func (s *Server) opTeamJoinWait(ctx context.Context, r policy.Requester, q *Requ
 	if poll <= 0 {
 		poll = DefaultJoinPoll
 	}
+	// The invite's knock key is live from the join request until the
+	// admission, for at most JoinKeyLife (the server's
+	// InviteKeyLife.BeforeAdmit): a knock the server ignores meanwhile is
+	// this clock (or the server is down), not "not admitted yet".
+	keyLive := true
+	s.lockMu()
+	if s.v != nil {
+		if it, ok := teamItem(s.v); ok && it.ID == ts.itemID {
+			if f, ok := it.Field("joined-at"); ok {
+				if n, err := strconv.ParseInt(string(f.Value), 10, 64); err == nil {
+					keyLive = ts.c.Now().Before(time.Unix(n, 0).Add(JoinKeyLife))
+				}
+			}
+		}
+	}
+	s.mu.Unlock()
+	var lastErr string
 	for {
 		_, err := s.teamSyncNow(cctx, ts, &r)
 		if s.closes.Load() != closes || errors.Is(err, ErrLocked) || errors.Is(err, client.ErrLocked) {
@@ -1601,6 +1705,15 @@ func (s *Server) opTeamJoinWait(ctx context.Context, r policy.Requester, q *Requ
 		}
 		if errors.Is(err, client.ErrHead) || errors.Is(err, client.ErrNoHead) {
 			return teamFail(err) // the log itself is refused: not a wait
+		}
+		switch {
+		case err == nil, errors.Is(err, client.ErrTLSRefused), cctx.Err() != nil:
+			// a member now, or not yet (refused at TLS), or the wait ended
+		case errors.Is(err, client.ErrUnreachable) && keyLive:
+			return teamFail(fmt.Errorf("%w (the invite's knock key is still valid, so this computer's clock is probably off "+
+				"from the team server's by more than 90 seconds: fix it and wait again)", err))
+		default:
+			lastErr = hw.CleanText(err.Error())
 		}
 		st := ts.c.State()
 		if _, member := stMembers(st)[me]; err == nil && member {
@@ -1624,7 +1737,14 @@ func (s *Server) opTeamJoinWait(ctx context.Context, r policy.Requester, q *Requ
 			if s.closes.Load() != closes {
 				return fail(ErrLocked)
 			}
-			return okData(map[string]any{"admitted": false, "fingerprint": fp})
+			out := map[string]any{"admitted": false, "fingerprint": fp}
+			if lastErr != "" {
+				out["last_error"] = lastErr
+			}
+			if !keyLive {
+				out["note"] = "the invite's knock key has lapsed (14 days after the join request with no admission): ask for a new invite"
+			}
+			return okData(out)
 		case <-time.After(poll):
 		}
 	}
@@ -1950,11 +2070,20 @@ func (s *Server) opTeamAdmit(ctx context.Context, r policy.Requester, q *Request
 	}
 	var pc *client.PendingChange
 	var ma teamlog.MemberAdd
+	// Another admin's proposal for this key first: with two (proposed at
+	// once), this admin co-signs the other's rather than being told it
+	// signed already.
 	for i := range ps {
 		var m teamlog.MemberAdd
-		if ps[i].Entry.Kind == teamlog.KindMemberAdd && m.Unmarshal(ps[i].Entry.Body) == nil && m.Member.Sign.Equal(ji.Public.Sign) {
+		if ps[i].Entry.Kind == teamlog.KindMemberAdd && m.Unmarshal(ps[i].Entry.Body) == nil && m.Member.Sign.Equal(ji.Public.Sign) &&
+			(pc == nil || pc.Proposer == me) {
 			pc, ma = &ps[i], m
 		}
+	}
+	if pc == nil && !ts.c.Now().Before(ji.Time.Add(AdmitWindow)) {
+		return s.teamRefuse(ts, closes, r, "team-admit", name, "", fmt.Errorf("%w: the join request is from %s, more than 7 days ago: "+
+			"an admission proposed now could not complete while the newcomer can still reach the server; ask them for a new invite",
+			client.ErrExpired, ji.Time.UTC().Format(time.RFC3339)))
 	}
 	step := "propose"
 	if pc != nil {
@@ -2705,7 +2834,7 @@ func mustJSON(v any) []byte {
 func (s *Server) handleTeam(ctx context.Context, r policy.Requester, q *Request) (Response, bool) {
 	ops := map[string]func(context.Context, policy.Requester, *Request) Response{
 		"team-found-start": s.opTeamFoundStart, "team-found-join": s.opTeamFoundJoin, "team-found-finish": s.opTeamFoundFinish,
-		"team-status": s.opTeamStatus, "team-sync": s.opTeamSync, "team-invite": s.opTeamInvite, "team-join": s.opTeamJoin, "team-join-wait": s.opTeamJoinWait,
+		"team-status": s.opTeamStatus, "team-sync": s.opTeamSync, "team-invite": s.opTeamInvite, "team-invite-cancel": s.opTeamInviteCancel, "team-join": s.opTeamJoin, "team-join-wait": s.opTeamJoinWait,
 		"team-admit-list": s.opTeamAdmitList, "team-admit": s.opTeamAdmit, "team-propose": s.opTeamPropose,
 		"team-pending": s.opTeamPending, "team-cosign": s.opTeamCosign, "team-request": s.opTeamRequest,
 		"team-approve": s.opTeamApprove, "team-deny": s.opTeamDeny, "team-revoke": s.opTeamRevoke,

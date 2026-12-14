@@ -40,6 +40,7 @@ func TestRoundTrips(t *testing.T) {
 		{JoinRequest{Token: [32]byte{1}, Public: []byte("p"), Name: "Dana", Sig: make([]byte, 64)}, func(b []byte) (any, error) { return UnmarshalJoinRequest(b) }},
 		{Invite{Approval: []byte("a"), Knock: make([]byte, InviteKnockSize)}, func(b []byte) (any, error) { return UnmarshalInvite(b) }},
 		{InviteApproval{TeamID: [16]byte{1}, TokenHash: [32]byte{2}, NotAfter: 5, Scope: "ops"}, func(b []byte) (any, error) { return UnmarshalInviteApproval(b) }},
+		{InviteCancel{TeamID: [16]byte{1}, TokenHash: [32]byte{2}}, func(b []byte) (any, error) { return UnmarshalInviteCancel(b) }},
 		{Join{Public: []byte("p"), Name: "Dana", Time: 3, Invite: []byte("i"), Sig: []byte("s")}, func(b []byte) (any, error) { return UnmarshalJoin(b) }},
 		{Sealed{N: 3, Sealed: []byte("s")}, func(b []byte) (any, error) { return UnmarshalSealed(b) }},
 		{LogEntries{Entries: [][]byte{[]byte("a"), []byte("bc")}}, func(b []byte) (any, error) { return UnmarshalLogEntries(b) }},

@@ -99,6 +99,17 @@ func (s *Server) propose(ss *session, body []byte, now time.Time) ([]byte, *prot
 	if sig.Verify(ss.pub) != nil {
 		return nil, proto.Errf(proto.CodeRefused, "propose: bad signature")
 	}
+	// An admission is proposed within PendingLife of the join request, so
+	// it completes while the newcomer's invite key is live (InviteKeyLife).
+	if e.Kind == teamlog.KindMemberAdd {
+		var m teamlog.MemberAdd
+		if m.Unmarshal(e.Body) == nil {
+			if rec, err := s.st.InviteOf(wire.KeyID(m.Member.Sign)); err == nil && rec.AdmittedAt == 0 &&
+				!now.Before(time.Unix(rec.UsedAt, 0).Add(PendingLife)) {
+				return nil, proto.Errf(proto.CodeExpired, "propose: the newcomer's join request is older than %v; a new invite is needed", PendingLife)
+			}
+		}
+	}
 	id := teamlog.EntryHash(e.Kind, e.Body)
 	all, stored := s.livePending(now)
 	mine := 0

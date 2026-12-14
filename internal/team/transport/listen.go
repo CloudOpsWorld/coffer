@@ -316,7 +316,7 @@ func (l *Listener) establish(c net.Conn, src netip.Addr) *Conn {
 		return nil
 	}
 	c.SetDeadline(time.Time{})
-	return &Conn{tc: tc, peer: pub}
+	return &Conn{tc: tc, peer: pub, knockID: knock.KeyID(key)}
 }
 
 // linger closes c after a refusal during TLS: it half-closes, then drains

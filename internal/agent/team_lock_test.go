@@ -98,6 +98,13 @@ var lockCases = []lockCase{
 		w.do("alice", "team-admit", map[string]string{"join": w.joinOf("alice", "carol").ID, "fingerprint": fp}, nil, nil)
 		return "team-admit", map[string]string{"join": w.joinOf("bob", "carol").ID, "fingerprint": fp}, nil
 	}},
+	{"invite-cancel", "alice", func(w *teamWorld, st *stalling) (string, map[string]string, []byte) {
+		st.typ = proto.TypeInviteCancel
+		w.dials["alice"] = st.dial
+		w.found()
+		code := w.do("alice", "team-invite", nil, nil, nil)
+		return "team-invite-cancel", nil, code
+	}},
 	{"found-finish", "alice", func(w *teamWorld, st *stalling) (string, map[string]string, []byte) {
 		w.dials["alice"] = st.dial
 		w.stopBeforeFinish = true

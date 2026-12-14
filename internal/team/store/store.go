@@ -178,11 +178,15 @@ func (mb *mailbox) forget(e mailEntry) {
 }
 
 type invite struct {
-	notAfter int64
-	used     bool
-	usedAt   int64  // Unix seconds, once used
-	approval []byte // the inviting admin's signed approval
-	knock    []byte // the invite's knock key, sealed under the storage key
+	notAfter   int64
+	used       bool
+	usedAt     int64    // Unix seconds, once used
+	joiner     [32]byte // the newcomer's key id, once used
+	admittedAt int64    // Unix seconds a MemberAdd for joiner was appended (0: not yet)
+	inviter    [32]byte // the approval's signer
+	knockID    [32]byte // knock.KeyID of the invite's knock key
+	approval   []byte   // the inviting admin's signed approval
+	knock      []byte   // the invite's knock key, sealed under the storage key
 }
 
 // Store is a team server's storage directory. Its methods are safe for
@@ -1178,17 +1182,21 @@ func (s *Store) Mailbox(member [32]byte, cursor uint64, max int, maxBytes int) (
 
 // maxInviteFile caps an invite file: the header, the signed approval and
 // the sealed knock key.
-const maxInviteFile = 64 + 4 + 1024 + 4 + 64
+const maxInviteFile = 160 + 4 + 1024 + 4 + 64
 
 func decodeInvite(b []byte) (invite, error) {
 	d := wire.NewDec(b, maxInviteFile)
 	var iv invite
-	if d.U8() != 2 {
+	if d.U8() != 3 {
 		return iv, errors.New("unknown invite format")
 	}
 	iv.notAfter = int64(d.U64())
 	used := d.U8()
 	iv.usedAt = int64(d.U64())
+	copy(iv.joiner[:], d.Fixed(32))
+	iv.admittedAt = int64(d.U64())
+	copy(iv.inviter[:], d.Fixed(32))
+	copy(iv.knockID[:], d.Fixed(32))
 	iv.approval = d.Bytes(1024)
 	iv.knock = d.Bytes(64)
 	if err := d.Done(); err != nil {
@@ -1207,7 +1215,7 @@ func inviteAAD(h [32]byte) []byte {
 
 func (s *Store) putInvite(h [32]byte, iv invite) error {
 	var e wire.Enc
-	e.U8(2)
+	e.U8(3)
 	e.U64(uint64(iv.notAfter))
 	if iv.used {
 		e.U8(1)
@@ -1215,6 +1223,10 @@ func (s *Store) putInvite(h [32]byte, iv invite) error {
 		e.U8(0)
 	}
 	e.U64(uint64(iv.usedAt))
+	e.Fixed(iv.joiner[:])
+	e.U64(uint64(iv.admittedAt))
+	e.Fixed(iv.inviter[:])
+	e.Fixed(iv.knockID[:])
 	e.Bytes(iv.approval)
 	e.Bytes(iv.knock)
 	if err := writeAtomic(filepath.Join(s.dir, "invites", hex.EncodeToString(h[:])), e.Out()); err != nil {
@@ -1224,10 +1236,21 @@ func (s *Store) putInvite(h [32]byte, iv invite) error {
 	return nil
 }
 
+// delInvite removes an invite, its sealed knock key with it. Call with
+// s.mu held.
+func (s *Store) delInvite(h [32]byte) error {
+	if err := os.Remove(filepath.Join(s.dir, "invites", hex.EncodeToString(h[:]))); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	delete(s.inv, h)
+	return nil
+}
+
 // PutInvite registers an invite token hash, valid until notAfter, with
-// the inviting admin's signed approval and the invite's knock key (kept
-// sealed under the storage key).
-func (s *Store) PutInvite(h [32]byte, notAfter int64, approval, knock []byte) error {
+// the inviting admin's key id and signed approval, and the invite's knock
+// key (kept sealed under the storage key) and its id (knock.KeyID: the
+// listener reports it for each connection).
+func (s *Store) PutInvite(h [32]byte, notAfter int64, inviter [32]byte, approval, knock []byte, knockID [32]byte) error {
 	if len(approval) > 1024 || len(knock) == 0 || len(knock) > 32 {
 		return errors.New("store: invite approval or knock key out of range")
 	}
@@ -1240,7 +1263,7 @@ func (s *Store) PutInvite(h [32]byte, notAfter int64, approval, knock []byte) er
 	if err != nil {
 		return err
 	}
-	return s.putInvite(h, invite{notAfter: notAfter, approval: bytes.Clone(approval), knock: sealed})
+	return s.putInvite(h, invite{notAfter: notAfter, inviter: inviter, knockID: knockID, approval: bytes.Clone(approval), knock: sealed})
 }
 
 // InviteValid reports whether an invite is unused and unexpired at now,
@@ -1258,20 +1281,48 @@ func (s *Store) InviteValid(h [32]byte, now time.Time) error {
 	return nil
 }
 
-// InviteApproval returns an invite's signed approval.
-func (s *Store) InviteApproval(h [32]byte) ([]byte, error) {
+// InviteRecord describes a stored invite.
+type InviteRecord struct {
+	Inviter    [32]byte
+	Approval   []byte
+	Used       bool
+	UsedAt     int64
+	Joiner     [32]byte
+	AdmittedAt int64
+}
+
+// Invite returns the invite registered under h (ErrNotFound).
+func (s *Store) Invite(h [32]byte) (InviteRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	iv, ok := s.inv[h]
 	if !ok {
-		return nil, ErrNotFound
+		return InviteRecord{}, ErrNotFound
 	}
-	return bytes.Clone(iv.approval), nil
+	return InviteRecord{Inviter: iv.inviter, Approval: bytes.Clone(iv.approval), Used: iv.used, UsedAt: iv.usedAt, Joiner: iv.joiner, AdmittedAt: iv.admittedAt}, nil
 }
 
-// UseInvite burns an unused, unexpired invite (ErrNotFound for an unknown
-// or used one, ErrExpired after its time).
-func (s *Store) UseInvite(h [32]byte, now time.Time) error {
+// InviteApproval returns an invite's signed approval.
+func (s *Store) InviteApproval(h [32]byte) ([]byte, error) {
+	r, err := s.Invite(h)
+	return r.Approval, err
+}
+
+// InviteOf returns the used invite whose newcomer is joiner (ErrNotFound).
+func (s *Store) InviteOf(joiner [32]byte) (InviteRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, iv := range s.inv {
+		if iv.used && iv.joiner == joiner {
+			return InviteRecord{Inviter: iv.inviter, Approval: bytes.Clone(iv.approval), Used: true, UsedAt: iv.usedAt, Joiner: iv.joiner, AdmittedAt: iv.admittedAt}, nil
+		}
+	}
+	return InviteRecord{}, ErrNotFound
+}
+
+// UseInvite burns an unused, unexpired invite for the newcomer joiner
+// (ErrNotFound for an unknown or used one, ErrExpired after its time).
+func (s *Store) UseInvite(h [32]byte, now time.Time, joiner [32]byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	iv, ok := s.inv[h]
@@ -1281,27 +1332,104 @@ func (s *Store) UseInvite(h [32]byte, now time.Time) error {
 	case now.Unix() >= iv.notAfter:
 		return ErrExpired
 	}
-	iv.used, iv.usedAt = true, now.Unix()
+	iv.used, iv.usedAt, iv.joiner = true, now.Unix(), joiner
 	return s.putInvite(h, iv)
 }
 
-// inviteKnockLive reports whether an invite's knock key opens the port at
-// now: while it is unused and unexpired, and for afterUse once used.
-func inviteKnockLive(iv invite, now time.Time, afterUse time.Duration) bool {
-	if iv.used {
-		return now.Before(time.Unix(iv.usedAt, 0).Add(afterUse))
+// UnuseInvite undoes UseInvite (the join request reached no admin).
+func (s *Store) UnuseInvite(h [32]byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	iv, ok := s.inv[h]
+	if !ok || !iv.used || iv.admittedAt != 0 {
+		return ErrNotFound
 	}
-	return now.Unix() < iv.notAfter
+	iv.used, iv.usedAt, iv.joiner = false, 0, [32]byte{}
+	return s.putInvite(h, iv)
+}
+
+// InviteAdmitted records that joiner was admitted at now: its invite's
+// knock key is then live only until the member has the team's key
+// (RetireInviteOf), for at most InviteKeyLife.AfterAdmit. It reports
+// whether an invite changed.
+func (s *Store) InviteAdmitted(joiner [32]byte, now time.Time) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	for h, iv := range s.inv {
+		if iv.used && iv.joiner == joiner && iv.admittedAt == 0 {
+			iv.admittedAt = now.Unix()
+			if err := s.putInvite(h, iv); err != nil {
+				return changed, err
+			}
+			changed = true
+		}
+	}
+	return changed, nil
+}
+
+// RetireInviteOf deletes the invite (and its knock key) of the admitted
+// member joiner once it reached the server with another knock key
+// (knockID: the session's), so it holds the team's. It reports whether
+// one was deleted.
+func (s *Store) RetireInviteOf(joiner, knockID [32]byte) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	done := false
+	for h, iv := range s.inv {
+		if iv.used && iv.joiner == joiner && iv.admittedAt != 0 && iv.knockID != knockID {
+			if err := s.delInvite(h); err != nil {
+				return done, err
+			}
+			done = true
+		}
+	}
+	return done, nil
+}
+
+// CancelInvite deletes the invite registered under h, with its knock key
+// (ErrNotFound).
+func (s *Store) CancelInvite(h [32]byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.inv[h]; !ok {
+		return ErrNotFound
+	}
+	return s.delInvite(h)
+}
+
+// InviteKeyLife says how long a used invite's knock key opens the port:
+// from the join request until the admission (BeforeAdmit), then from the
+// admission until the member has the team's key (at most AfterAdmit).
+type InviteKeyLife struct {
+	BeforeAdmit, AfterAdmit time.Duration
+	// KeepExpired keeps an unused invite's record (its key dead) this
+	// long past its expiry, so a late join is told "expired".
+	KeepExpired time.Duration
+}
+
+// inviteKnockLive reports whether an invite's knock key opens the port at
+// now: while the invite is unused and unexpired; once used, until
+// BeforeAdmit after the join request; once admitted, until AfterAdmit
+// after the admission (RetireInviteOf ends it sooner).
+func inviteKnockLive(iv invite, now time.Time, life InviteKeyLife) bool {
+	switch {
+	case !iv.used:
+		return now.Unix() < iv.notAfter
+	case iv.admittedAt == 0:
+		return now.Before(time.Unix(iv.usedAt, 0).Add(life.BeforeAdmit))
+	}
+	return now.Before(time.Unix(iv.admittedAt, 0).Add(life.AfterAdmit))
 }
 
 // InviteKnockKeys returns the knock keys of the invites live at now (see
 // inviteKnockLive), decrypted (the caller owns and wipes them).
-func (s *Store) InviteKnockKeys(now time.Time, afterUse time.Duration) ([][]byte, error) {
+func (s *Store) InviteKnockKeys(now time.Time, life InviteKeyLife) ([][]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out [][]byte
 	for h, iv := range s.inv {
-		if !inviteKnockLive(iv, now, afterUse) {
+		if !inviteKnockLive(iv, now, life) {
 			continue
 		}
 		k, err := s.open(iv.knock, inviteAAD(h))
@@ -1317,33 +1445,46 @@ func (s *Store) InviteKnockKeys(now time.Time, afterUse time.Duration) ([][]byte
 }
 
 // LiveInviteKnocks counts the invites whose knock key is live at now.
-func (s *Store) LiveInviteKnocks(now time.Time, afterUse time.Duration) int {
+func (s *Store) LiveInviteKnocks(now time.Time, life InviteKeyLife) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	n := 0
 	for _, iv := range s.inv {
-		if inviteKnockLive(iv, now, afterUse) {
+		if inviteKnockLive(iv, now, life) {
 			n++
 		}
 	}
 	return n
 }
 
-// PruneInvites deletes the invites whose token and knock key have both
-// ended at now (their sealed knock keys go with them).
-func (s *Store) PruneInvites(now time.Time, afterUse time.Duration) error {
+// PruneInvites deletes the invites whose knock key has ended at now: an
+// unused one KeepExpired past its expiry, a used one not admitted within BeforeAdmit,
+// an admitted one past AfterAdmit (their sealed knock keys go with them).
+func (s *Store) PruneInvites(now time.Time, life InviteKeyLife) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for h, iv := range s.inv {
-		if inviteKnockLive(iv, now, afterUse) || !iv.used && now.Unix() < iv.notAfter {
+		if inviteKnockLive(iv, now, life) || !iv.used && now.Before(time.Unix(iv.notAfter, 0).Add(life.KeepExpired)) {
 			continue
 		}
-		if err := os.Remove(filepath.Join(s.dir, "invites", hex.EncodeToString(h[:]))); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := s.delInvite(h); err != nil {
 			return err
 		}
-		delete(s.inv, h)
 	}
 	return nil
+}
+
+// OpenInvitesBy counts the unused invites valid at now made by inviter.
+func (s *Store) OpenInvitesBy(inviter [32]byte, now time.Time) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := 0
+	for _, iv := range s.inv {
+		if !iv.used && now.Unix() < iv.notAfter && iv.inviter == inviter {
+			n++
+		}
+	}
+	return n
 }
 
 // OpenInvites counts the unused invites valid at now.

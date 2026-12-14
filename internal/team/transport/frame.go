@@ -66,13 +66,18 @@ func writeFrame(w io.Writer, typ uint16, body []byte) error {
 // may be called concurrently with each other; each is serialised with
 // itself.
 type Conn struct {
-	tc   *tls.Conn
-	peer ed25519.PublicKey
+	tc      *tls.Conn
+	peer    ed25519.PublicKey
+	knockID [32]byte // server side: knock.KeyID of the key the peer knocked with
 
 	rmu, wmu  sync.Mutex
 	closeOnce sync.Once
 	closeErr  error
 }
+
+// KnockID is, on a server's connection, knock.KeyID of the key the peer
+// knocked with (zero on a client's).
+func (c *Conn) KnockID() [32]byte { return c.knockID }
 
 // Peer returns the peer's Ed25519 key (a copy).
 func (c *Conn) Peer() ed25519.PublicKey { return append(ed25519.PublicKey(nil), c.peer...) }

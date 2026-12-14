@@ -401,24 +401,28 @@ func TestInvites(t *testing.T) {
 	s := open(t, t.TempDir(), key32(t))
 	defer s.Close()
 	now := time.Unix(1_800_000_000, 0)
-	h := [32]byte{3}
+	life := InviteKeyLife{BeforeAdmit: 2 * time.Hour, AfterAdmit: time.Hour}
+	h, inviter, joiner, kid := [32]byte{3}, [32]byte{0xa}, [32]byte{0xb}, [32]byte{0xc}
 	knock := bytes.Repeat([]byte{7}, 32)
-	if err := s.PutInvite(h, now.Add(time.Hour).Unix(), []byte("approval"), knock); err != nil {
+	if err := s.PutInvite(h, now.Add(time.Hour).Unix(), inviter, []byte("approval"), knock, kid); err != nil {
 		t.Fatal(err)
 	}
 	if a, err := s.InviteApproval(h); err != nil || string(a) != "approval" {
 		t.Fatalf("approval %q %v", a, err)
 	}
-	if ks, err := s.InviteKnockKeys(now, time.Hour); err != nil || len(ks) != 1 || !bytes.Equal(ks[0], knock) {
+	if ks, err := s.InviteKnockKeys(now, life); err != nil || len(ks) != 1 || !bytes.Equal(ks[0], knock) {
 		t.Fatalf("invite knock keys %v %v", ks, err)
 	}
 	if !s.HasInvites(now) || s.HasInvites(now.Add(2*time.Hour)) {
 		t.Fatal("HasInvites")
 	}
-	if err := s.UseInvite([32]byte{4}, now); !errors.Is(err, ErrNotFound) {
+	if s.OpenInvitesBy(inviter, now) != 1 || s.OpenInvitesBy(joiner, now) != 0 {
+		t.Fatal("OpenInvitesBy")
+	}
+	if err := s.UseInvite([32]byte{4}, now, joiner); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unknown token: %v", err)
 	}
-	if err := s.UseInvite(h, now.Add(2*time.Hour)); !errors.Is(err, ErrExpired) {
+	if err := s.UseInvite(h, now.Add(2*time.Hour), joiner); !errors.Is(err, ErrExpired) {
 		t.Fatalf("expired token: %v", err)
 	}
 	if err := s.InviteValid(h, now); err != nil {
@@ -427,48 +431,133 @@ func TestInvites(t *testing.T) {
 	if err := s.InviteValid(h, now.Add(2*time.Hour)); !errors.Is(err, ErrExpired) {
 		t.Fatal(err)
 	}
-	if err := s.UseInvite(h, now); err != nil {
+	// Used, then given back (no admin got the request), then used again.
+	if err := s.UseInvite(h, now, joiner); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UnuseInvite(h); err != nil || s.InviteValid(h, now) != nil {
+		t.Fatalf("unuse: %v", err)
+	}
+	if err := s.UseInvite(h, now, joiner); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.InviteValid(h, now); !errors.Is(err, ErrNotFound) {
 		t.Fatal("used invite still valid")
 	}
-	if err := s.UseInvite(h, now); !errors.Is(err, ErrNotFound) {
+	if err := s.UseInvite(h, now, joiner); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("used twice: %v", err)
 	}
 	if s.HasInvites(now) {
 		t.Fatal("used invite still counted")
 	}
-	// A used invite's knock key stays live for afterUse, then the invite
-	// is pruned (the sealed key with it), across a reopen.
-	if ks, _ := s.InviteKnockKeys(now.Add(30*time.Minute), time.Hour); len(ks) != 1 {
-		t.Fatal("used invite's knock key not live")
+	if rec, err := s.InviteOf(joiner); err != nil || rec.Inviter != inviter || rec.UsedAt != now.Unix() {
+		t.Fatalf("InviteOf %+v %v", rec, err)
 	}
-	if ks, _ := s.InviteKnockKeys(now.Add(2*time.Hour), time.Hour); len(ks) != 0 {
-		t.Fatal("used invite's knock key live after afterUse")
+	// Used, not admitted: live for BeforeAdmit after the join request.
+	if n := s.LiveInviteKnocks(now.Add(time.Hour+30*time.Minute), life); n != 1 {
+		t.Fatal("used invite's knock key not live before the admission")
 	}
-	if err := s.PruneInvites(now.Add(30*time.Minute), time.Hour); err != nil || s.LiveInviteKnocks(now.Add(30*time.Minute), time.Hour) != 1 {
-		t.Fatalf("pruned a live invite: %v", err)
+	if n := s.LiveInviteKnocks(now.Add(2*time.Hour), life); n != 0 {
+		t.Fatal("used invite's knock key live after BeforeAdmit")
 	}
-	if err := s.PruneInvites(now.Add(2*time.Hour), time.Hour); err != nil || s.LiveInviteKnocks(now, time.Hour) != 0 {
-		t.Fatalf("prune: %v", err)
+	// Admitted: live for AfterAdmit after the admission (whatever the use
+	// time), and retired when the member comes with another key.
+	at := now.Add(90 * time.Minute)
+	if ch, err := s.InviteAdmitted(joiner, at); err != nil || !ch {
+		t.Fatalf("admitted: %v %v", ch, err)
 	}
-	if err := s.UseInvite(h, now); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("pruned token: %v", err)
+	if n := s.LiveInviteKnocks(at.Add(50*time.Minute), life); n != 1 {
+		t.Fatal("admitted member's invite key not live")
+	}
+	if n := s.LiveInviteKnocks(at.Add(time.Hour), life); n != 0 {
+		t.Fatal("admitted member's invite key live after AfterAdmit")
+	}
+	if err := s.UnuseInvite(h); err == nil {
+		t.Fatal("an admitted invite given back")
+	}
+	if done, _ := s.RetireInviteOf(joiner, kid); done {
+		t.Fatal("retired while the member still knocks with the invite's key")
+	}
+	if done, err := s.RetireInviteOf(joiner, [32]byte{0xd}); err != nil || !done {
+		t.Fatalf("retire: %v %v", done, err)
+	}
+	if _, err := s.Invite(h); !errors.Is(err, ErrNotFound) {
+		t.Fatal("retired invite kept")
 	}
 }
 
-// TestInviteReload: an invite (approval, sealed knock key, used state)
-// survives a reopen.
+// TestInvitePrune: an unused invite goes at its expiry; a used one not
+// admitted within BeforeAdmit; an admitted one after AfterAdmit; a
+// cancelled one at once. A live one stays.
+func TestInvitePrune(t *testing.T) {
+	dir, key := t.TempDir(), key32(t)
+	s := open(t, dir, key)
+	now := time.Unix(1_800_000_000, 0)
+	life := InviteKeyLife{BeforeAdmit: 2 * time.Hour, AfterAdmit: time.Hour}
+	k := bytes.Repeat([]byte{7}, 32)
+	put := func(h byte) [32]byte {
+		if err := s.PutInvite([32]byte{h}, now.Add(time.Hour).Unix(), [32]byte{1}, []byte("a"), k, [32]byte{h}); err != nil {
+			t.Fatal(err)
+		}
+		return [32]byte{h}
+	}
+	unused, used, admitted, cancelled := put(1), put(2), put(3), put(4)
+	_ = unused
+	if err := s.UseInvite(used, now, [32]byte{0x22}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UseInvite(admitted, now, [32]byte{0x33}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.InviteAdmitted([32]byte{0x33}, now.Add(30*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CancelInvite(cancelled); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CancelInvite(cancelled); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cancel twice: %v", err)
+	}
+	left := func(at time.Time) int {
+		if err := s.PruneInvites(at, life); err != nil {
+			t.Fatal(err)
+		}
+		return len(s.inv)
+	}
+	if n := left(now.Add(30 * time.Minute)); n != 3 {
+		t.Fatalf("%d invites at +30m", n)
+	}
+	if n := left(now.Add(time.Hour)); n != 2 { // the unused one expired
+		t.Fatalf("%d invites at +1h", n)
+	}
+	if n := left(now.Add(90 * time.Minute)); n != 1 { // admitted at +30m: AfterAdmit over
+		t.Fatalf("%d invites at +90m", n)
+	}
+	s.Close()
+	s = open(t, dir, key) // the pruned files are gone
+	defer s.Close()
+	if len(s.inv) != 1 {
+		t.Fatalf("%d invites after reopen", len(s.inv))
+	}
+	if n := left(now.Add(2 * time.Hour)); n != 0 { // used, not admitted within BeforeAdmit
+		t.Fatalf("%d invites at +2h", n)
+	}
+}
+
+// TestInviteReload: an invite (approval, sealed knock key, used state,
+// joiner, admission) survives a reopen.
 func TestInviteReload(t *testing.T) {
 	dir, key := t.TempDir(), key32(t)
 	s := open(t, dir, key)
 	now := time.Unix(1_800_000_000, 0)
 	knock := bytes.Repeat([]byte{9}, 32)
-	if err := s.PutInvite([32]byte{5}, now.Add(time.Hour).Unix(), []byte("ap"), knock); err != nil {
+	if err := s.PutInvite([32]byte{5}, now.Add(time.Hour).Unix(), [32]byte{1}, []byte("ap"), knock, [32]byte{2}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.UseInvite([32]byte{5}, now); err != nil {
+	if err := s.UseInvite([32]byte{5}, now, [32]byte{6}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.InviteAdmitted([32]byte{6}, now); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
@@ -477,7 +566,12 @@ func TestInviteReload(t *testing.T) {
 	if err := s.InviteValid([32]byte{5}, now); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("used invite after reload: %v", err)
 	}
-	if ks, err := s.InviteKnockKeys(now, time.Hour); err != nil || len(ks) != 1 || !bytes.Equal(ks[0], knock) {
+	rec, err := s.Invite([32]byte{5})
+	if err != nil || rec.Joiner != [32]byte{6} || rec.AdmittedAt != now.Unix() || rec.Inviter != [32]byte{1} {
+		t.Fatalf("after reload %+v %v", rec, err)
+	}
+	life := InviteKeyLife{BeforeAdmit: time.Hour, AfterAdmit: time.Hour}
+	if ks, err := s.InviteKnockKeys(now, life); err != nil || len(ks) != 1 || !bytes.Equal(ks[0], knock) {
 		t.Fatalf("knock key after reload %v %v", ks, err)
 	}
 }

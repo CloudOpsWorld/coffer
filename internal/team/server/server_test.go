@@ -93,6 +93,7 @@ type fx struct {
 	f1, f2 *identity.Identity
 	m1, m2 *identity.Identity
 	m3     *identity.Identity // never a member
+	m4id   *identity.Identity // made on first use (m4)
 	wits   map[[32]byte]*witness.Witness
 }
 
@@ -1631,14 +1632,18 @@ func TestInviteApprovalAndKnock(t *testing.T) {
 			t.Fatalf("admin %s: join mail without the signed approval (%v)", adm.Public().Sign, err)
 		}
 	}
-	// Used: the key stays for InviteKnockAfterUse, then goes.
+	// Used, not admitted: the key stays (the newcomer's join-wait knocks
+	// with it) for at most InviteKeyLife.BeforeAdmit, then goes.
 	f.s.tick(f.clk.Add(2 * time.Hour))
 	if !has(f.s.KnockKeys()) {
-		t.Fatal("a used invite's knock key left before the admission window")
+		t.Fatal("a used invite's knock key left before the admission")
 	}
-	f.s.tick(f.clk.Add(InviteKnockAfterUse))
+	f.s.tick(f.clk.Add(InviteKeyLife.BeforeAdmit))
 	if has(f.s.KnockKeys()) {
-		t.Fatal("a used invite's knock key outlived InviteKnockAfterUse")
+		t.Fatal("a used invite's knock key outlived InviteKeyLife.BeforeAdmit with no admission")
+	}
+	if _, err := f.s.st.Invite(sha256.Sum256(token[:])); err == nil {
+		t.Fatal("a used invite never admitted was not pruned")
 	}
 	// Unused past its time: refused as expired, and its key gone.
 	rand.Read(token[:])
@@ -1654,4 +1659,178 @@ func TestInviteApprovalAndKnock(t *testing.T) {
 	if has(f.s.KnockKeys()) {
 		t.Fatal("an expired invite's knock key is still on the listener")
 	}
+}
+
+// m4 is a fifth identity, made on first use.
+func (f *fx) m4() *identity.Identity {
+	if f.m4id == nil {
+		f.m4id = ids(f.t, 6)[5]
+	}
+	return f.m4id
+}
+
+// invited registers an invite by admin for scope and has id send its join
+// request; it returns the invite's knock key and token hash.
+func (f *fx) invited(admin, id *identity.Identity, scope string) ([]byte, [32]byte) {
+	f.t.Helper()
+	var token [32]byte
+	rand.Read(token[:])
+	h := sha256.Sum256(token[:])
+	body := f.inviteReq(admin, h, f.clk.Now().Add(time.Hour).Unix(), scope)
+	inv, _ := proto.UnmarshalInvite(body)
+	f.ok(f.sess(admin), proto.TypeInvite, body)
+	if _, perr, _ := call(f.t, f.s, f.sess(id), proto.TypeJoinRequest, joinReq(id, token, "dana")); perr != nil {
+		f.t.Fatal(perr)
+	}
+	return inv.Knock, h
+}
+
+func listed(keys [][]byte, k []byte) bool {
+	for _, x := range keys {
+		if bytes.Equal(x, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestInviteKeyAdmission (R36, fix round 1 I-1): a used invite's knock key
+// is anchored to the admission, not the join request. A second admin
+// signing more than 8 days after the request (inside the proposal's life)
+// still admits a newcomer who can reach the server; the key goes once the
+// member comes with another knock key (it has the team's), or AfterAdmit
+// after the admission if it never does.
+func TestInviteKeyAdmission(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	k, _ := f.invited(f.f1, f.m3, "ops")
+	// Day 6: an admin proposes; day 12 the second co-signs (the log did
+	// not move in between: the proposal is still good).
+	f.s.tick(f.clk.Add(6 * 24 * time.Hour))
+	h := f.header()
+	h.Proposer = kid(f.f1)
+	add := teamlog.MemberAdd{Header: h, Member: f.m3.Public(), Name: "dana", Scope: "ops"}.Marshal()
+	f.ok(f.sess(f.f1), proto.TypePropose, proto.Blob{Data: mkEntry(teamlog.KindMemberAdd, add, f.f1).Marshal()}.Marshal())
+	f.s.tick(f.clk.Add(6 * 24 * time.Hour))
+	if !listed(f.s.KnockKeys(), k) {
+		t.Fatal("the newcomer's key left before the admission (day 12)")
+	}
+	f.apply(mkEntry(teamlog.KindMemberAdd, add, f.f1, f.f2))
+	f.s.tick(f.clk.Add(3 * 24 * time.Hour)) // day 15: past 2×PendingLife from the request
+	if !listed(f.s.KnockKeys(), k) {
+		t.Fatal("an admitted member's invite key left before it took the team's key")
+	}
+	// A session knocked with the invite key does not retire it.
+	ss := f.sess(f.m3)
+	ss.knockID = knock.KeyID(k)
+	f.sync(f.m3, 0, 0)
+	call(t, f.s, ss, proto.TypeKnockKey, nil)
+	if !listed(f.s.KnockKeys(), k) {
+		t.Fatal("retired while the member still knocks with the invite key")
+	}
+	// A session knocked with the team key retires it.
+	ss = f.sess(f.m3)
+	ss.knockID = knock.KeyID(f.s.TeamKnockKeys()[0])
+	call(t, f.s, ss, proto.TypeGetHead, nil)
+	if listed(f.s.KnockKeys(), k) {
+		t.Fatal("the invite key outlived the member's first team-key session")
+	}
+
+	// A member admitted who never comes: AfterAdmit after the admission.
+	k2, _ := f.invited(f.f1, f.m4(), "ops")
+	f.addMember(f.m4(), "erin", "ops")
+	f.s.tick(f.clk.Add(InviteKeyLife.AfterAdmit - time.Hour))
+	if !listed(f.s.KnockKeys(), k2) {
+		t.Fatal("left before AfterAdmit")
+	}
+	f.s.tick(f.clk.Add(time.Hour))
+	if listed(f.s.KnockKeys(), k2) {
+		t.Fatal("outlived AfterAdmit")
+	}
+}
+
+// TestInviteProposeLate: an admission is proposed within PendingLife of the
+// join request (so it completes while the newcomer's key is live).
+func TestInviteProposeLate(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	f.invited(f.f1, f.m3, "ops")
+	f.s.tick(f.clk.Add(PendingLife))
+	h := f.header()
+	h.Proposer = kid(f.f1)
+	add := teamlog.MemberAdd{Header: h, Member: f.m3.Public(), Name: "dana", Scope: "ops"}.Marshal()
+	f.refused(f.sess(f.f1), proto.TypePropose, proto.Blob{Data: mkEntry(teamlog.KindMemberAdd, add, f.f1).Marshal()}.Marshal(), proto.CodeExpired)
+}
+
+// TestInviteKeyAdmittedAcrossRestart: an invite's admission (and its live
+// key) survives a restart.
+func TestInviteKeyAdmittedAcrossRestart(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	k, h := f.invited(f.f1, f.m3, "ops")
+	f.addMember(f.m3, "dana", "ops")
+	f.reopen()
+	rec, err := f.s.st.Invite(h)
+	if err != nil || rec.AdmittedAt == 0 {
+		t.Fatalf("admission after reload: %+v %v", rec, err)
+	}
+	if !listed(f.s.KnockKeys(), k) {
+		t.Fatal("key lost on restart")
+	}
+}
+
+// TestInviteCancel (R37): the inviting admin, a team admin or an admin of
+// the invite's scope deletes an invite, with its knock key: a join is then
+// refused. A plain member cannot; an admitted newcomer's invite is not
+// cancelled (remove the member instead).
+func TestInviteCancel(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	f.apply(mkEntry(teamlog.KindScopeAdminAdd, teamlog.ScopeAdminChange{Header: f.header(), Scope: "ops", Key: kid(f.m1)}.Marshal(), f.f1, f.f2))
+	cancel := func(by *identity.Identity, h [32]byte) []byte {
+		return wire.Sign(by.Sign, proto.DomainInviteCancel, proto.InviteCancel{TeamID: testTeam, TokenHash: h}.Marshal()).Marshal()
+	}
+	var token [32]byte
+	rand.Read(token[:])
+	h := sha256.Sum256(token[:])
+	body := f.inviteReq(f.f1, h, f.clk.Now().Add(time.Hour).Unix(), "ops")
+	inv, _ := proto.UnmarshalInvite(body)
+	f.ok(f.sess(f.f1), proto.TypeInvite, body)
+	f.refused(f.sess(f.m2), proto.TypeInviteCancel, cancel(f.m2, h), proto.CodeNotAdmin) // a plain member
+	f.refused(f.sess(f.m1), proto.TypeInviteCancel, cancel(f.f1, h), proto.CodeRefused)  // signed by another key
+	wrong := wire.Sign(f.m1.Sign, proto.DomainInvite, proto.InviteCancel{TeamID: testTeam, TokenHash: h}.Marshal()).Marshal()
+	f.refused(f.sess(f.m1), proto.TypeInviteCancel, wrong, proto.CodeRefused) // N1: another domain
+	f.ok(f.sess(f.m1), proto.TypeInviteCancel, cancel(f.m1, h))               // the scope's admin
+	if listed(f.s.KnockKeys(), inv.Knock) {
+		t.Fatal("cancelled invite's key still on the listener")
+	}
+	if _, perr, _ := call(t, f.s, f.sess(f.m3), proto.TypeJoinRequest, joinReq(f.m3, token, "dana")); perr == nil || perr.Code != proto.CodeNotFound {
+		t.Fatalf("join after cancel: %v", perr)
+	}
+	f.refused(f.sess(f.f1), proto.TypeInviteCancel, cancel(f.f1, h), proto.CodeNotFound)
+
+	// Used, not admitted: cancelling retires the newcomer's key.
+	k, h2 := f.invited(f.f1, f.m3, "ops")
+	f.ok(f.sess(f.f2), proto.TypeInviteCancel, cancel(f.f2, h2)) // a team admin
+	if listed(f.s.KnockKeys(), k) {
+		t.Fatal("cancelled used invite's key still on the listener")
+	}
+	// Admitted: refused.
+	_, h3 := f.invited(f.f1, f.m4(), "ops")
+	f.addMember(f.m4(), "erin", "ops")
+	f.refused(f.sess(f.f1), proto.TypeInviteCancel, cancel(f.f1, h3), proto.CodeRefused)
+}
+
+// TestInvitesPerInviter (m-7): one admin holds at most MaxInvitesPerInviter
+// open invites, so a scope admin cannot use up the team's MaxOpenInvites.
+func TestInvitesPerInviter(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	f.apply(mkEntry(teamlog.KindScopeAdminAdd, teamlog.ScopeAdminChange{Header: f.header(), Scope: "ops", Key: kid(f.m1)}.Marshal(), f.f1, f.f2))
+	exp := f.clk.Now().Add(time.Hour).Unix()
+	for i := 0; i < MaxInvitesPerInviter; i++ {
+		f.ok(f.sess(f.m1), proto.TypeInvite, f.inviteReq(f.m1, [32]byte{byte(i + 1)}, exp, "ops"))
+	}
+	f.refused(f.sess(f.m1), proto.TypeInvite, f.inviteReq(f.m1, [32]byte{0x40}, exp, "ops"), proto.CodeFull)
+	f.ok(f.sess(f.f1), proto.TypeInvite, f.inviteReq(f.f1, [32]byte{0x41}, exp, ""))
 }

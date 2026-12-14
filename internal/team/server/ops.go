@@ -9,6 +9,7 @@ import (
 
 	"coffer/internal/team/identity"
 	"coffer/internal/team/items"
+	"coffer/internal/team/knock"
 	"coffer/internal/team/merkle"
 	"coffer/internal/team/proto"
 	"coffer/internal/team/store"
@@ -150,6 +151,18 @@ func (s *Server) appendEntry(e teamlog.Entry, raw []byte, now time.Time) ([]byte
 		_ = s.st.DropPending(p.ID) // a leftover is stale and refused by Apply
 	}
 	s.noteMembers(ns)
+	if old != nil {
+		admitted := false
+		for id := range ns.Members {
+			if _, was := old.Members[id]; !was {
+				ch, _ := s.st.InviteAdmitted(id, now) // load retries a failed write
+				admitted = admitted || ch
+			}
+		}
+		if admitted {
+			s.publishKeys(now)
+		}
+	}
 	if old == nil {
 		// Genesis: the team knock key replaces the bootstrap key (which
 		// stays valid KnockGrace), sealed to the founders.
@@ -724,18 +737,81 @@ func (s *Server) invite(ss *session, body []byte, now time.Time) *proto.Error {
 	case a.NotAfter <= now.Unix() || a.NotAfter > now.Add(MaxInviteLife).Unix():
 		return proto.Errf(proto.CodeRefused, "invite: expiry must be within %v", MaxInviteLife)
 	}
-	if s.st.OpenInvites(now) >= MaxOpenInvites || s.st.LiveInviteKnocks(now, InviteKnockAfterUse) >= MaxInviteKnocks {
+	if s.st.OpenInvites(now) >= MaxOpenInvites || s.st.LiveInviteKnocks(now, InviteKeyLife) >= MaxInviteKnocks {
 		return proto.Errf(proto.CodeFull, "invite: too many open invites")
 	}
-	if err := s.st.PutInvite(a.TokenHash, a.NotAfter, r.Approval, r.Knock); err != nil {
+	if s.st.OpenInvitesBy(ss.id, now) >= MaxInvitesPerInviter {
+		return proto.Errf(proto.CodeFull, "invite: this admin has %d open invites already", MaxInvitesPerInviter)
+	}
+	if err := s.st.PutInvite(a.TokenHash, a.NotAfter, ss.id, r.Approval, r.Knock, knock.KeyID(r.Knock)); err != nil {
 		if errors.Is(err, store.ErrExists) {
 			return proto.Errf(proto.CodeConflict, "invite: token in use")
 		}
 		return internal("invite", err)
 	}
-	s.publishKeys()
+	s.publishKeys(now)
 	s.refreshView()
 	return nil
+}
+
+// inviteCancel deletes an invite and its knock key (R37), unused or used
+// but not yet admitted, under a signed InviteCancel: by the admin who made
+// it, a team admin, or an admin of the scope it names.
+func (s *Server) inviteCancel(ss *session, body []byte, now time.Time) *proto.Error {
+	sc, err := wire.UnmarshalSigned(body)
+	if err != nil {
+		return malformed("invite cancel", err)
+	}
+	// N1: our own domain, signed by this session's key.
+	if sc.Domain != proto.DomainInviteCancel || sc.Signer != ss.id || sc.Verify(ss.pub) != nil {
+		return proto.Errf(proto.CodeRefused, "invite cancel: not a cancel request signed by this member")
+	}
+	c, err := proto.UnmarshalInviteCancel(sc.Body)
+	if err != nil {
+		return malformed("invite cancel", err)
+	}
+	if c.TeamID != s.cur.TeamID {
+		return proto.Errf(proto.CodeRefused, "invite cancel: for another team")
+	}
+	rec, err := s.st.Invite(c.TokenHash)
+	if errors.Is(err, store.ErrNotFound) {
+		return proto.Errf(proto.CodeNotFound, "invite cancel: no such invite")
+	}
+	if err != nil {
+		return internal("invite cancel", err)
+	}
+	scope := ""
+	if sa, err := wire.UnmarshalSigned(rec.Approval); err == nil {
+		if a, err := proto.UnmarshalInviteApproval(sa.Body); err == nil {
+			scope = a.Scope
+		}
+	}
+	if rec.Inviter != ss.id && !s.cur.TeamAdmins[ss.id] && (scope == "" || !s.cur.Scopes[scope][ss.id]) {
+		return proto.Errf(proto.CodeNotAdmin, "invite cancel: the inviting admin, team admins, or admins of the invite's scope only")
+	}
+	if rec.AdmittedAt != 0 {
+		return proto.Errf(proto.CodeRefused, "invite cancel: the newcomer is a member already (remove the member instead)")
+	}
+	if err := s.st.CancelInvite(c.TokenHash); err != nil {
+		return internal("invite cancel", err)
+	}
+	s.publishKeys(now)
+	s.refreshView()
+	return nil
+}
+
+// retireInviteKey ends an admitted member's invite key once the member
+// reaches the server with another knock key: it holds the team's then
+// (fetched over its first member session, N13). Retiring at the fetch
+// itself could strand the member if the response were lost. Call with
+// s.mu held.
+func (s *Server) retireInviteKey(ss *session, now time.Time) {
+	if ss.knockID == ([32]byte{}) {
+		return
+	}
+	if done, err := s.st.RetireInviteOf(ss.id, ss.knockID); err == nil && done {
+		s.publishKeys(now)
+	}
 }
 
 func (s *Server) joinRequest(ss *session, body []byte, now time.Time) *proto.Error {
@@ -778,6 +854,16 @@ func (s *Server) joinRequest(ss *session, body []byte, now time.Time) *proto.Err
 		}
 	}
 	j := proto.Join{Public: r.Public, Name: r.Name, Time: now.Unix(), Invite: approval, Sig: r.Sig}.Marshal()
+	// The token is used before any mail goes out (one request per token
+	// whatever happens), and given back if no admin received it.
+	switch err := s.st.UseInvite(h, now, ss.id); {
+	case errors.Is(err, store.ErrNotFound):
+		return proto.Errf(proto.CodeNotFound, "join: unknown or used invite")
+	case errors.Is(err, store.ErrExpired):
+		return proto.Errf(proto.CodeExpired, "join: invite expired")
+	case err != nil:
+		return internal("join", err)
+	}
 	delivered := 0
 	for id, ok := range to {
 		if ok && s.deliver(id, proto.MailJoin, j) == nil {
@@ -785,11 +871,12 @@ func (s *Server) joinRequest(ss *session, body []byte, now time.Time) *proto.Err
 		}
 	}
 	if delivered == 0 {
+		if err := s.st.UnuseInvite(h); err != nil {
+			return internal("join", err)
+		}
 		return proto.Errf(proto.CodeUnavailable, "join: no admin received it; the invite is still valid, retry")
 	}
-	if err := s.st.UseInvite(h, now); err != nil {
-		return internal("join", err)
-	}
+	s.publishKeys(now)
 	s.refreshView()
 	return nil
 }

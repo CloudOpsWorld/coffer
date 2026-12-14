@@ -51,6 +51,8 @@ const (
 	TypeCoSignEntry uint16 = 22
 	// TypeListItems lists the current versions in the caller's scopes.
 	TypeListItems uint16 = 23
+	// TypeInviteCancel deletes an invite and its knock key (R37).
+	TypeInviteCancel uint16 = 24
 
 	// TypeError is the type of every refusal (body: Error).
 	TypeError uint16 = 0xffff
@@ -126,6 +128,7 @@ var maxBody = map[uint16]int{
 	TypePending:      0,
 	TypeCoSignEntry:  32 + 4 + 64,
 	TypeListItems:    16,
+	TypeInviteCancel: MaxInviteApproval,
 }
 
 // MaxBody returns the size cap of request type t, and false for a type that
@@ -654,6 +657,37 @@ func UnmarshalInviteApproval(b []byte) (InviteApproval, error) {
 	copy(r.TokenHash[:], d.Fixed(32))
 	r.NotAfter = int64(d.U64())
 	r.Scope = d.String(MaxName)
+	return r, d.Done()
+}
+
+// DomainInviteCancel is the signature domain of an InviteCancel.
+const DomainInviteCancel = "team/invite-cancel"
+
+// InviteCancel is an admin's signed request (a wire.Signed,
+// DomainInviteCancel, by the session's key; the TypeInviteCancel body) to
+// delete the invite of this token hash, with its knock key: unused, or
+// used but not yet admitted.
+type InviteCancel struct {
+	TeamID    [16]byte
+	TokenHash [32]byte
+}
+
+func (r InviteCancel) Marshal() []byte {
+	var e wire.Enc
+	e.U8(1)
+	e.Fixed(r.TeamID[:])
+	e.Fixed(r.TokenHash[:])
+	return e.Out()
+}
+
+func UnmarshalInviteCancel(b []byte) (InviteCancel, error) {
+	var r InviteCancel
+	d := wire.NewDec(b, MaxInviteApproval)
+	if d.U8() != 1 {
+		d.Fail(wire.ErrTrailing)
+	}
+	copy(r.TeamID[:], d.Fixed(16))
+	copy(r.TokenHash[:], d.Fixed(32))
 	return r, d.Done()
 }
 

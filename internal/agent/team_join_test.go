@@ -14,6 +14,7 @@ import (
 	"coffer/internal/audit"
 	"coffer/internal/team/client"
 	"coffer/internal/team/proto"
+	"coffer/internal/team/teamlog"
 	"coffer/internal/vault"
 )
 
@@ -273,8 +274,10 @@ func TestInviteTokenSingleUse(t *testing.T) {
 	}
 }
 
-// TestInviteExpired: an invite works for 7 days and no longer; the
-// refused newcomer keeps no identity.
+// TestInviteExpired: an invite works for 7 days and no longer: the
+// server refuses the token as expired (a code whose own expiry is forged
+// later, knocking with another open invite's key, reaches it); the refused
+// newcomer keeps no identity.
 func TestInviteExpired(t *testing.T) {
 	w := newTeamWorld(t)
 	w.found()
@@ -287,16 +290,23 @@ func TestInviteExpired(t *testing.T) {
 	var j joinOut
 	w.do("carol", "team-join", map[string]string{"name": "carol"}, code1, &j)
 	w.f.Advance(2 * time.Hour)
-	w.do("alice", "team-invite", nil, nil, nil) // keeps the server open to strangers
-	_, err := w.cl["dave"].Team("team-join", map[string]string{"name": "dave"}, code2, nil)
-	if err == nil {
-		t.Fatal("expired invite accepted")
-	}
-	if !strings.Contains(err.Error(), "expired") && !strings.Contains(err.Error(), "did not answer") {
+	open := w.do("alice", "team-invite", nil, nil, nil) // keeps the server open to strangers
+	var openKey []byte
+	reInvite(t, open, func(ic *inviteCode) { openKey = bytes.Clone(ic.Knock) })
+	forged := reInvite(t, code2, func(ic *inviteCode) {
+		ic.Expires = w.f.Clock.Now().Add(time.Hour).Unix()
+		ic.Knock = openKey
+	})
+	_, err := w.cl["dave"].Team("team-join", map[string]string{"name": "dave"}, forged, nil)
+	if !errors.Is(err, ErrExpired) || !strings.Contains(err.Error(), "expired") {
 		t.Fatalf("expired invite: %v", err)
 	}
 	if n := len(w.internal("dave", vault.TypeTeamIdentity)); n != 0 {
 		t.Fatalf("%d identities after an expired invite", n)
+	}
+	// The code as issued is refused by the agent itself.
+	if _, err := w.cl["dave"].Team("team-join", map[string]string{"name": "dave"}, code2, nil); !errors.Is(err, ErrExpired) {
+		t.Fatalf("expired code: %v", err)
 	}
 }
 
@@ -476,5 +486,179 @@ func TestJoinWaitLock(t *testing.T) {
 	}
 	if d := time.Since(start); d > 2*time.Second {
 		t.Fatalf("lock took %v", d)
+	}
+}
+
+// inviteKey returns the knock key an invite code carries.
+func inviteKey(t *testing.T, code []byte) []byte {
+	var k []byte
+	reInvite(t, code, func(ic *inviteCode) { k = bytes.Clone(ic.Knock) })
+	return k
+}
+
+func listed(keys [][]byte, k []byte) bool {
+	for _, x := range keys {
+		if bytes.Equal(x, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestJoinSlowSecondAdmin (fix round 1 I-1): the second admin signs 12
+// days after the join request (the proposal, made on day 6, is still
+// good): the newcomer is admitted, reaches the server with its invite key,
+// takes the team's; its next session (with the team's key) retires the
+// invite key from the listener.
+func TestJoinSlowSecondAdmin(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	code, fp := w.inviteJoin("carol", "ops")
+	k := inviteKey(t, code)
+	w.f.Advance(6 * 24 * time.Hour)
+	w.sync("alice", "bob")
+	j := w.joinOf("alice", "carol")
+	w.do("alice", "team-admit", map[string]string{"join": j.ID, "fingerprint": fp}, nil, nil)
+	w.f.Advance(6 * 24 * time.Hour)
+	w.sync("alice", "bob")
+	if !listed(w.f.Server.KnockKeys(), k) {
+		t.Fatal("the newcomer's invite key left before the admission")
+	}
+	w.do("bob", "team-admit", map[string]string{"join": w.joinOf("bob", "carol").ID, "fingerprint": fp}, nil, nil)
+	w.f.CoSign()
+	if o := w.joinWait("carol"); !o.Admitted {
+		t.Fatalf("not admitted: %+v", o)
+	}
+	if !listed(w.f.Server.KnockKeys(), k) {
+		t.Fatal("the invite key left before the member came with the team's")
+	}
+	w.sync("carol") // with the team's key now
+	if listed(w.f.Server.KnockKeys(), k) {
+		t.Fatal("the invite key outlived the member's first team-key session")
+	}
+	w.sync("carol")
+}
+
+// TestJoinTooLateToPropose: an admission is not proposed for a join request
+// more than 7 days old (it could not complete while the newcomer can reach
+// the server).
+func TestJoinTooLateToPropose(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	_, fp := w.inviteJoin("carol", "ops")
+	w.f.Advance(7*24*time.Hour + time.Hour)
+	w.sync("alice")
+	_, err := w.cl["alice"].Team("team-admit", map[string]string{"join": w.joinOf("alice", "carol").ID, "fingerprint": fp}, nil, nil)
+	if !errors.Is(err, ErrExpired) || !strings.Contains(err.Error(), "new invite") {
+		t.Fatalf("late admission: %v", err)
+	}
+	if ps := w.pending("bob"); len(ps) != 0 {
+		t.Fatalf("pending: %+v", ps)
+	}
+}
+
+// TestJoinWaitClock (fix round 1 I-2): while the invite's key is live, a
+// knock the server ignores is this clock: team-join-wait says so (90 s)
+// instead of "not admitted yet".
+func TestJoinWaitClock(t *testing.T) {
+	w := newTeamWorld(t)
+	var skew atomic.Int64
+	w.dials["carol"] = client.DialAt(func() time.Time { return time.Now().Add(time.Duration(skew.Load())) })
+	w.found()
+	w.inviteJoin("carol", "ops")
+	if o := w.joinWait("carol"); o.Admitted {
+		t.Fatal("admitted")
+	}
+	skew.Store(int64(100 * time.Second))
+	_, err := w.cl["carol"].Team("team-join-wait", map[string]string{"timeout": "5"}, nil, nil)
+	if !errors.Is(err, ErrTeam) || !strings.Contains(err.Error(), "clock") || !strings.Contains(err.Error(), "90 seconds") {
+		t.Fatalf("join-wait with a clock 100 s ahead: %v", err)
+	}
+}
+
+// TestInviteCancelOp (R37): team-invite-cancel by id or by code; a join
+// with a cancelled code is refused; a plain member cannot cancel; a
+// cancelled used invite stops its newcomer reaching the server.
+func TestInviteCancelOp(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	w.admit("erin", nil) // a plain member
+	var inv struct {
+		ID string `json:"id"`
+	}
+	code := w.do("alice", "team-invite", map[string]string{"scope": "ops"}, nil, &inv)
+	if len(inv.ID) != 64 {
+		t.Fatalf("invite id %q", inv.ID)
+	}
+	if _, err := w.cl["erin"].Team("team-invite-cancel", map[string]string{"id": inv.ID}, nil, nil); !errors.Is(err, ErrTeam) || !strings.Contains(err.Error(), "admin") {
+		t.Fatalf("plain member's cancel: %v", err)
+	}
+	w.do("bob", "team-invite-cancel", nil, code, nil) // a team admin, by code
+	if listed(w.f.Server.KnockKeys(), inviteKey(t, code)) {
+		t.Fatal("cancelled invite's key still on the listener")
+	}
+	w.do("alice", "team-invite", nil, nil, nil) // another stays open: strangers reach the server
+	w.agent("carol", nil)
+	if _, err := w.cl["carol"].Team("team-join", map[string]string{"name": "carol"}, code, nil); err == nil {
+		t.Fatal("join with a cancelled code")
+	}
+	if n := len(w.internal("carol", vault.TypeTeamIdentity)); n != 0 {
+		t.Fatalf("%d identities after a cancelled code", n)
+	}
+
+	// Used, not admitted: cancelled, the newcomer can no longer knock.
+	code2, _ := w.inviteJoin("dave", "ops")
+	w.do("alice", "team-invite-cancel", nil, code2, nil)
+	if listed(w.f.Server.KnockKeys(), inviteKey(t, code2)) {
+		t.Fatal("cancelled used invite's key still on the listener")
+	}
+	if _, err := w.cl["dave"].Team("team-join-wait", map[string]string{"timeout": "5"}, nil, nil); !errors.Is(err, ErrTeam) {
+		t.Fatalf("join-wait after cancel: %v", err)
+	}
+}
+
+// TestAdmitConcurrentProposals (m-2): two admins proposed the same
+// admission at once; the next team-admit co-signs the other admin's
+// proposal instead of refusing as "already signed".
+func TestAdmitConcurrentProposals(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	_, fp := w.inviteJoin("carol", "ops")
+	j := w.joinOf("alice", "carol")
+	w.do("alice", "team-admit", map[string]string{"join": j.ID, "fingerprint": fp}, nil, nil)
+	// bob proposes the same admission himself (racing alice).
+	ji := w.joinOf("bob", "carol")
+	e := w.env["bob"]
+	e.srv.mu.Lock()
+	c := e.srv.team.c
+	e.srv.mu.Unlock()
+	var pub []byte
+	for _, b := range c.Inbox().Joins {
+		if joinID(b) == ji.ID {
+			pub = b
+		}
+	}
+	info, err := c.DescribeJoin(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Propose(t.Context(), teamlog.KindMemberAdd, func(h teamlog.Header) []byte {
+		return teamlog.MemberAdd{Header: h, Member: info.Public, Name: info.Name, Scope: "ops"}.Marshal()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ps := w.pending("alice"); len(ps) != 2 {
+		t.Fatalf("pending: %+v", ps)
+	}
+	var out struct {
+		Step string `json:"step"`
+	}
+	w.do("alice", "team-admit", map[string]string{"join": j.ID, "fingerprint": fp}, nil, &out)
+	if out.Step != "admitted" {
+		t.Fatalf("alice's second admit: %+v", out)
+	}
+	w.f.CoSign()
+	if o := w.joinWait("carol"); !o.Admitted {
+		t.Fatalf("not admitted: %+v", o)
 	}
 }

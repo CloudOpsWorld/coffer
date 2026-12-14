@@ -129,6 +129,18 @@ func Bind(key, ekm []byte, dir Direction) [32]byte {
 	return out
 }
 
+// KeyID names a knock key without revealing it: HMAC-SHA256 under the key
+// of a fixed label. The listener reports it for each connection (which key
+// the peer knocked with), so the server can tell an invite's key from the
+// team's.
+func KeyID(key []byte) [32]byte {
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte("coffer knock key id"))
+	var out [32]byte
+	m.Sum(out[:0])
+	return out
+}
+
 // Checker verifies knocks on the server. It is safe for concurrent use.
 // Build it with NewChecker: a Checker not built that way (a literal, the
 // zero value or nil) refuses every knock. Keys and Now may be replaced
