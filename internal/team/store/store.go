@@ -1340,6 +1340,22 @@ func ReadKnockKeys(dir string, storageKey []byte) ([]KnockKey, error) {
 	return s.KnockKeys()
 }
 
+// ReadGenesis reads log entry 0 of the store in dir without taking its
+// lock (coffer-server witness-code, while a server runs). ErrNotFound
+// before genesis.
+func ReadGenesis(dir string) (teamlog.Entry, error) {
+	s := &Store{dir: dir}
+	b, err := readFile(s.logPath(0), proto.MaxFrame)
+	if err != nil {
+		return teamlog.Entry{}, err
+	}
+	e, err := teamlog.UnmarshalEntry(b)
+	if err != nil {
+		return teamlog.Entry{}, fmt.Errorf("%w: genesis: %v", ErrCorrupt, err)
+	}
+	return e, nil
+}
+
 // SetRotateDue records that the knock key must rotate at t, keeping an
 // earlier recorded time. It survives a restart until ClearRotateDue.
 func (s *Store) SetRotateDue(t time.Time) error {

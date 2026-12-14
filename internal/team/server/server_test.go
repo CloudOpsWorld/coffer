@@ -308,6 +308,9 @@ func (f *fx) cosign(w edKey) bool {
 			f.t.Fatal(err)
 		}
 		wt.Now, wt.Logf = f.clk.Now, f.t.Logf
+		if err := wt.Pin(f.st.TeamID, f.st.GenesisHash); err != nil {
+			f.t.Fatal(err)
+		}
 		if f.wits == nil {
 			f.wits = make(map[[32]byte]*witness.Witness)
 		}

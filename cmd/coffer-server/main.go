@@ -15,8 +15,9 @@
 // device-transfer code.
 //
 // witness-code prints the witness code of the server in D: its address
-// (--public, default the listen address), its node key and its current
-// knock key. It reads D without its lock, so it works while serve runs.
+// (--public, default the listen address), its node key, its current knock
+// key, and the team id and genesis entry hash, which pin the team in the
+// witness (R29: no trust on first use; so it refuses before the genesis). It reads D without its lock, so it works while serve runs.
 // The code is a secret (it holds the knock key): give it to the witness
 // operators privately. Run it again after a knock rotation if a witness
 // was offline for longer than the replaced key stays valid (24 hours).
@@ -62,6 +63,7 @@ import (
 	"coffer/internal/team/knock"
 	"coffer/internal/team/server"
 	tstore "coffer/internal/team/store"
+	"coffer/internal/team/teamlog"
 	"coffer/internal/team/transport"
 	"coffer/internal/team/wire"
 	"coffer/internal/team/witness"
@@ -216,6 +218,18 @@ func witnessCode(dir, public string, out io.Writer) error {
 	if ap.Addr().Unmap().IsUnspecified() {
 		return fmt.Errorf("the listen address %s is a wildcard: give --public IP:PORT, the address the witnesses dial", addr)
 	}
+	// R29: the code pins the team, so it exists only after the genesis.
+	g, err := tstore.ReadGenesis(dir)
+	if errors.Is(err, tstore.ErrNotFound) {
+		return errors.New("no team yet: run witness-code after the founders' genesis (the code pins the team)")
+	}
+	if err != nil {
+		return err
+	}
+	gs, err := teamlog.Apply(nil, g)
+	if err != nil {
+		return fmt.Errorf("the stored genesis does not check: %w", err)
+	}
 	ks, err := tstore.ReadKnockKeys(dir, skey)
 	if err != nil {
 		return err
@@ -232,7 +246,8 @@ func witnessCode(dir, public string, out io.Writer) error {
 	defer secmem.Wipe(priv)
 	cur := ks[len(ks)-1]
 	fmt.Fprintf(out, "witness code (secret: give it to the witness operators privately):\n%s\n",
-		witness.EncodeCode(witness.ServerInfo{Addr: ap.String(), Node: priv.Public().(ed25519.PublicKey), Knock: cur.Key}))
+		witness.EncodeCode(witness.ServerInfo{Addr: ap.String(), Node: priv.Public().(ed25519.PublicKey), Knock: cur.Key,
+			TeamID: gs.TeamID, Genesis: gs.GenesisHash}))
 	return nil
 }
 

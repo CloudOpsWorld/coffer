@@ -10,12 +10,16 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"coffer/internal/team/identity"
 	"coffer/internal/team/server"
+	tstore "coffer/internal/team/store"
+	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
 	"coffer/internal/team/witness"
 )
@@ -212,10 +216,16 @@ func TestWitnessCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	_, node, kk, _, err := ParseBootstrapCode(lines[len(lines)-1])
+	_, node, _, _, err := ParseBootstrapCode(lines[len(lines)-1])
 	if err != nil {
 		t.Fatal(err)
 	}
+
+	// R29: no witness code before the genesis (the code pins the team).
+	if err := run([]string{"witness-code", "--dir", dir}, &out); err == nil || !strings.Contains(err.Error(), "genesis") {
+		t.Fatalf("witness-code before the genesis: %v", err)
+	}
+	gen := writeGenesis(t, dir, node)
 
 	// witness-code works while serve runs (it takes no lock).
 	ctx, cancel := context.WithCancel(context.Background())
@@ -238,8 +248,11 @@ func TestWitnessCommands(t *testing.T) {
 	}
 	lines = strings.Split(strings.TrimSpace(out.String()), "\n")
 	srv, err := witness.ParseCode(lines[len(lines)-1])
-	if err != nil || srv.Addr != addr || !srv.Node.Equal(node) || !bytes.Equal(srv.Knock, kk) {
+	if err != nil || srv.Addr != addr || !srv.Node.Equal(node) || len(srv.Knock) != 32 {
 		t.Fatalf("witness code: %v %+v", err, srv)
+	}
+	if srv.TeamID != gen.TeamID || srv.Genesis != gen.GenesisHash {
+		t.Fatal("the witness code does not pin the team's id and genesis")
 	}
 	out.Reset()
 	if err := run([]string{"witness-code", "--dir", dir, "--public", "192.0.2.9:7443"}, &out); err != nil {
@@ -280,4 +293,48 @@ func TestWitnessCommands(t *testing.T) {
 	if err := run([]string{"witness", "run", "--dir", t.TempDir()}, &out); err == nil {
 		t.Fatal("run without a key succeeded")
 	}
+}
+
+// writeGenesis appends a valid genesis (log node: node) to the server
+// store in dir, as the founders would, and returns its state.
+func writeGenesis(t *testing.T, dir string, node ed25519.PublicKey) *teamlog.State {
+	t.Helper()
+	team := [16]byte{0xaa, 1}
+	var fs [2]teamlog.Founder
+	var ids []*identity.Identity
+	for i, n := range []string{"alice", "bob"} {
+		id, err := identity.New(team)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+		fs[i] = teamlog.Founder{Public: id.Public(), Name: n}
+	}
+	wpub, _, _ := ed25519.GenerateKey(nil)
+	g := teamlog.Genesis{
+		Header:    teamlog.Header{TeamID: team, Proposer: wire.KeyID(ids[0].Public().Sign)},
+		Name:      "acme",
+		Founders:  fs,
+		Nodes:     []teamlog.Node{{Key: node, Role: teamlog.RoleLog, Addr: "127.0.0.1:7000"}},
+		Witnesses: []ed25519.PublicKey{wpub}, Quorum: 1, KnockPort: 7000, Created: time.Now().Unix(),
+	}
+	body := g.Marshal()
+	e := teamlog.Entry{Kind: teamlog.KindGenesis, Body: body}
+	for _, id := range ids {
+		e.Sigs = append(e.Sigs, wire.Sign(id.Sign, teamlog.KindGenesis.Domain(), body))
+	}
+	slices.SortFunc(e.Sigs, func(a, b wire.Signed) int { return bytes.Compare(a.Signer[:], b.Signer[:]) })
+	st, err := teamlog.Apply(nil, e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := tstore.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.AppendLog(e); err != nil {
+		t.Fatal(err)
+	}
+	return st
 }

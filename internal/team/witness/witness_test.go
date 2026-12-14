@@ -295,13 +295,17 @@ func (f *fake) handle(typ uint16, body []byte) (uint16, []byte) {
 // sent reports whether a request of type typ was sent.
 func (f *fake) sent(typ uint16) bool { return slices.Contains(f.reqs, typ) }
 
-func openWitness(t testing.TB, dir string, key ed25519.PrivateKey) *Witness {
+// openWitness opens a witness pinned to tm's team id and genesis (R29).
+func openWitness(t testing.TB, dir string, key ed25519.PrivateKey, tm *team) *Witness {
 	t.Helper()
 	w, err := New(dir, key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { w.Close() })
+	if err := w.Pin(tm.st.TeamID, tm.st.GenesisHash); err != nil {
+		t.Fatal(err)
+	}
 	return w
 }
 
@@ -373,7 +377,7 @@ func TestWitnessCoSignsConsistent(t *testing.T) {
 	tm := newTeam(t, 1, pubOf(wk))
 	tm.scope("ops")
 	dir := t.TempDir()
-	w := openWitness(t, dir, wk)
+	w := openWitness(t, dir, wk, tm)
 	f := newFake(t, tm)
 	if err := step(t, w, f); err != nil {
 		t.Fatal(err)
@@ -414,7 +418,7 @@ func TestWitnessCoSignsConsistent(t *testing.T) {
 
 	// Restart: the witness resumes from its persisted head and log.
 	w.Close()
-	w = openWitness(t, dir, wk)
+	w = openWitness(t, dir, wk, tm)
 	if w.Size() != 6 {
 		t.Fatalf("after restart: size %d", w.Size())
 	}
@@ -432,7 +436,7 @@ func TestWitnessRefusesFork(t *testing.T) {
 	wk := newKey(t)
 	tm := newTeam(t, 1, pubOf(wk))
 	tm.scope("ops")
-	w := openWitness(t, t.TempDir(), wk)
+	w := openWitness(t, t.TempDir(), wk, tm)
 	f := newFake(t, tm)
 	if err := step(t, w, f); err != nil {
 		t.Fatal(err)
@@ -453,7 +457,7 @@ func TestWitnessRefusesFork(t *testing.T) {
 func TestWitnessRefusesForkSameSize(t *testing.T) {
 	wk := newKey(t)
 	tm := newTeam(t, 1, pubOf(wk))
-	w := openWitness(t, t.TempDir(), wk)
+	w := openWitness(t, t.TempDir(), wk, tm)
 	f := newFake(t, tm)
 	if err := step(t, w, f); err != nil {
 		t.Fatal(err)
@@ -468,7 +472,7 @@ func TestWitnessRefusesForkedPublishedHead(t *testing.T) {
 	wk := newKey(t)
 	tm := newTeam(t, 1, pubOf(wk))
 	tm.scope("ops")
-	w := openWitness(t, t.TempDir(), wk)
+	w := openWitness(t, t.TempDir(), wk, tm)
 	f := newFake(t, tm)
 	if err := step(t, w, f); err != nil {
 		t.Fatal(err)
@@ -486,7 +490,7 @@ func TestWitnessRefusesRollback(t *testing.T) {
 	wk := newKey(t)
 	tm := newTeam(t, 1, pubOf(wk))
 	tm.scope("ops")
-	w := openWitness(t, t.TempDir(), wk)
+	w := openWitness(t, t.TempDir(), wk, tm)
 	f := newFake(t, tm)
 	if err := step(t, w, f); err != nil {
 		t.Fatal(err)
@@ -501,7 +505,7 @@ func TestWitnessRefusesRollback(t *testing.T) {
 func TestWitnessRefusesRuleBreak(t *testing.T) {
 	wk := newKey(t)
 	tm := newTeam(t, 1, pubOf(wk))
-	w := openWitness(t, t.TempDir(), wk)
+	w := openWitness(t, t.TempDir(), wk, tm)
 	f := newFake(t, tm)
 	if err := step(t, w, f); err != nil {
 		t.Fatal(err)
@@ -527,7 +531,7 @@ func TestWitnessRefusesOtherTeam(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			wk := newKey(t)
 			tm := newTeam(t, 1, pubOf(wk))
-			w := openWitness(t, t.TempDir(), wk)
+			w := openWitness(t, t.TempDir(), wk, tm)
 			f := newFake(t, tm)
 			f.tamper = tc.tamper
 			requireAlarm(t, step(t, w, f), f, w, 0, wk, "another team")
@@ -540,7 +544,7 @@ func TestWitnessRefusesOtherTeam(t *testing.T) {
 func TestWitnessRefusesBadServerSignature(t *testing.T) {
 	wk := newKey(t)
 	tm := newTeam(t, 1, pubOf(wk))
-	w := openWitness(t, t.TempDir(), wk)
+	w := openWitness(t, t.TempDir(), wk, tm)
 	f := newFake(t, tm)
 	tm.node = newKey(t) // the server now signs with a key not in the node set
 	requireAlarm(t, step(t, w, f), f, w, 0, wk, "server signature")
@@ -553,7 +557,7 @@ func TestWitnessRefusesBadServerSignature(t *testing.T) {
 func TestWitnessRefusesSkewedHead(t *testing.T) {
 	wk := newKey(t)
 	tm := newTeam(t, 1, pubOf(wk))
-	w := openWitness(t, t.TempDir(), wk)
+	w := openWitness(t, t.TempDir(), wk, tm)
 	base := time.Unix(1_900_000_000, 0)
 	w.Now = func() time.Time { return base }
 	f := newFake(t, tm)
@@ -579,13 +583,13 @@ func TestWitnessAlarmPersists(t *testing.T) {
 	wk := newKey(t)
 	tm := newTeam(t, 1, pubOf(wk))
 	dir := t.TempDir()
-	w := openWitness(t, dir, wk)
+	w := openWitness(t, dir, wk, tm)
 	f := newFake(t, tm)
 	f.tamper = func(h *teamlog.TreeHead) { h.TeamID[1] ^= 1 }
 	requireAlarm(t, step(t, w, f), f, w, 0, wk, "another team")
 	w.Close()
 
-	w = openWitness(t, dir, wk)
+	w = openWitness(t, dir, wk, tm)
 	if !w.Alarmed() {
 		t.Fatal("alarm lost on restart")
 	}
@@ -599,7 +603,7 @@ func TestWitnessAlarmPersists(t *testing.T) {
 	wk2 := newKey(t)
 	tm2 := newTeam(t, 1, pubOf(wk2))
 	dir2 := t.TempDir()
-	w2 := openWitness(t, dir2, wk2)
+	w2 := openWitness(t, dir2, wk2, tm2)
 	f3 := newFake(t, tm2)
 	f3.tamper = func(h *teamlog.TreeHead) { h.GenesisHash[1] ^= 1 }
 	f3.failAlarm = true
@@ -607,7 +611,7 @@ func TestWitnessAlarmPersists(t *testing.T) {
 		t.Fatal(err)
 	}
 	w2.Close()
-	w2 = openWitness(t, dir2, wk2)
+	w2 = openWitness(t, dir2, wk2, tm2)
 	f4 := newFake(t, tm2)
 	if err := step(t, w2, f4); !errors.Is(err, ErrAlarm) {
 		t.Fatal(err)
@@ -629,7 +633,7 @@ func TestWitnessHandover(t *testing.T) {
 	k1, k2 := newKey(t), newKey(t)
 	tm := newTeam(t, 1, pubOf(k1))
 	tm.scope("ops")
-	w1 := openWitness(t, t.TempDir(), k1)
+	w1 := openWitness(t, t.TempDir(), k1, tm)
 	f := newFake(t, tm)
 	if err := step(t, w1, f); err != nil {
 		t.Fatal(err)
@@ -637,7 +641,7 @@ func TestWitnessHandover(t *testing.T) {
 	prev := tm.st
 	tm.push(tm.witnessSetEntry(1, pubOf(k2)))
 
-	w2 := openWitness(t, t.TempDir(), k2)
+	w2 := openWitness(t, t.TempDir(), k2, tm)
 	f.publish = false
 	if err := step(t, w2, f); err != nil {
 		t.Fatalf("new witness: %v", err)
@@ -670,7 +674,7 @@ func TestWitnessStopsWhenRemoved(t *testing.T) {
 	k1, k2, k3 := newKey(t), newKey(t), newKey(t)
 	tm := newTeam(t, 1, pubOf(k1))
 	dir := t.TempDir()
-	w1 := openWitness(t, dir, k1)
+	w1 := openWitness(t, dir, k1, tm)
 	f := newFake(t, tm)
 	if err := step(t, w1, f); err != nil {
 		t.Fatal(err)
@@ -684,7 +688,7 @@ func TestWitnessStopsWhenRemoved(t *testing.T) {
 		t.Fatalf("removed witness co-signed (%d) or alarmed (%d)", len(f.cosigs), len(f.alarms))
 	}
 	w1.Close()
-	w1 = openWitness(t, dir, k1)
+	w1 = openWitness(t, dir, k1, tm)
 	f2 := newFake(t, tm)
 	if err := step(t, w1, f2); !errors.Is(err, ErrRetired) || len(f2.reqs) != 0 {
 		t.Fatalf("after restart: %v, %v", err, f2.reqs)
@@ -696,7 +700,7 @@ func TestWitnessStopsWhenRemoved(t *testing.T) {
 func TestWitnessNotYetAdded(t *testing.T) {
 	tm := newTeam(t, 1, pubOf(newKey(t)))
 	wk := newKey(t)
-	w := openWitness(t, t.TempDir(), wk)
+	w := openWitness(t, t.TempDir(), wk, tm)
 	f := newFake(t, tm)
 	if err := step(t, w, f); !errors.Is(err, ErrNotWitness) {
 		t.Fatalf("not a witness: %v", err)
@@ -708,14 +712,19 @@ func TestWitnessNotYetAdded(t *testing.T) {
 
 // TestWitnessCode: the witness code round-trips and refuses garbage.
 func TestWitnessCode(t *testing.T) {
-	srv := ServerInfo{Addr: "192.0.2.7:7443", Node: pubOf(newKey(t)), Knock: bytes.Repeat([]byte{7}, 32)}
+	srv := ServerInfo{Addr: "192.0.2.7:7443", Node: pubOf(newKey(t)), Knock: bytes.Repeat([]byte{7}, 32),
+		TeamID: testTeam, Genesis: [32]byte{9, 9}}
 	got, err := ParseCode(EncodeCode(srv))
-	if err != nil || got.Addr != srv.Addr || !got.Node.Equal(srv.Node) || !bytes.Equal(got.Knock, srv.Knock) {
+	if err != nil || got.Addr != srv.Addr || !got.Node.Equal(srv.Node) || !bytes.Equal(got.Knock, srv.Knock) ||
+		got.TeamID != srv.TeamID || got.Genesis != srv.Genesis {
 		t.Fatalf("round trip: %v %+v", err, got)
 	}
+	noPin := srv
+	noPin.Genesis = [32]byte{}
 	for _, bad := range []string{"", "coffer-bootstrap-1:AAAA", CodePrefix + "!!", CodePrefix + "AAAA",
-		EncodeCode(ServerInfo{Addr: "example.com:7443", Node: srv.Node, Knock: srv.Knock}),
-		EncodeCode(ServerInfo{Addr: srv.Addr, Node: srv.Node, Knock: []byte{1}})} {
+		EncodeCode(ServerInfo{Addr: "example.com:7443", Node: srv.Node, Knock: srv.Knock, TeamID: testTeam, Genesis: srv.Genesis}),
+		EncodeCode(ServerInfo{Addr: srv.Addr, Node: srv.Node, Knock: []byte{1}, TeamID: testTeam, Genesis: srv.Genesis}),
+		EncodeCode(noPin)} {
 		if _, err := ParseCode(bad); err == nil {
 			t.Fatalf("accepted %q", bad)
 		}
@@ -791,7 +800,7 @@ func startLive(t *testing.T, tm *team) *live {
 }
 
 func (l *live) info() ServerInfo {
-	return ServerInfo{Addr: l.addr, Node: pubOf(l.tm.node), Knock: l.knock}
+	return ServerInfo{Addr: l.addr, Node: pubOf(l.tm.node), Knock: l.knock, TeamID: l.tm.st.TeamID, Genesis: l.tm.st.GenesisHash}
 }
 
 func (l *live) dial(key ed25519.PrivateKey) *transport.Conn {
@@ -854,7 +863,7 @@ func TestServerCoSignedByWitness(t *testing.T) {
 	wk := newKey(t)
 	tm := newTeam(t, 1, pubOf(wk))
 	l := startLive(t, tm)
-	w := openWitness(t, t.TempDir(), wk)
+	w := openWitness(t, t.TempDir(), wk, tm)
 	if err := l.stepLive(w, wk); err != nil {
 		t.Fatal(err)
 	}
@@ -886,7 +895,7 @@ func TestServerWaitsForQuorum(t *testing.T) {
 	k1, k2 := newKey(t), newKey(t)
 	tm := newTeam(t, 2, pubOf(k1), pubOf(k2))
 	l := startLive(t, tm)
-	w1 := openWitness(t, t.TempDir(), k1)
+	w1 := openWitness(t, t.TempDir(), k1, tm)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- w1.Run(ctx, l.info(), 20*time.Millisecond) }()
@@ -901,7 +910,7 @@ func TestServerWaitsForQuorum(t *testing.T) {
 	if hs := l.heads(); hs.Published != nil {
 		t.Fatal("head published with one co-signature of a quorum of 2")
 	}
-	w2 := openWitness(t, t.TempDir(), k2)
+	w2 := openWitness(t, t.TempDir(), k2, tm)
 	if err := l.stepLive(w2, k2); err != nil {
 		t.Fatal(err)
 	}
@@ -935,13 +944,13 @@ func TestServerHandover(t *testing.T) {
 	k1, k2 := newKey(t), newKey(t)
 	tm := newTeam(t, 1, pubOf(k1))
 	l := startLive(t, tm)
-	w1 := openWitness(t, t.TempDir(), k1)
+	w1 := openWitness(t, t.TempDir(), k1, tm)
 	if err := l.stepLive(w1, k1); err != nil {
 		t.Fatal(err)
 	}
 	prev := tm.st
 	l.append(tm.witnessSetEntry(1, pubOf(k2)))
-	w2 := openWitness(t, t.TempDir(), k2)
+	w2 := openWitness(t, t.TempDir(), k2, tm)
 	if err := l.stepLive(w2, k2); err != nil {
 		t.Fatal(err)
 	}
@@ -974,7 +983,7 @@ func TestServerReceivesAlarm(t *testing.T) {
 	wk := newKey(t)
 	tm := newTeam(t, 1, pubOf(wk))
 	l := startLive(t, tm)
-	w := openWitness(t, t.TempDir(), wk)
+	w := openWitness(t, t.TempDir(), wk, tm)
 	if err := l.stepLive(w, wk); err != nil {
 		t.Fatal(err)
 	}
@@ -1016,7 +1025,7 @@ func TestWitnessAlarmsOnlyOnSignedHeads(t *testing.T) {
 	wk := newKey(t)
 	tm := newTeam(t, 1, pubOf(wk))
 	tm.scope("ops")
-	w := openWitness(t, t.TempDir(), wk)
+	w := openWitness(t, t.TempDir(), wk, tm)
 	f := newFake(t, tm)
 	f.publish = false
 	bad := f.head()
@@ -1035,4 +1044,62 @@ func TestWitnessAlarmsOnlyOnSignedHeads(t *testing.T) {
 	tm.node, other = other, tm.node // signed by a key that is not the log node
 	requireAlarm(t, step(t, w, f), f, w, 1, wk, "server signature")
 	tm.node = other
+}
+
+// TestWitnessPinsGenesis (R29: no trust on first use): a witness pinned
+// to a team refuses, with the alarm, a server that serves another
+// genesis (another team id, or the same team id with another genesis);
+// it signs nothing unpinned; the pin persists and cannot be changed.
+func TestWitnessPinsGenesis(t *testing.T) {
+	wk := newKey(t)
+	mine := newTeam(t, 1, pubOf(wk))
+	for _, name := range []string{"same team id", "other team id"} {
+		t.Run(name, func(t *testing.T) {
+			fakeTeam := newTeam(t, 1, pubOf(wk)) // another genesis (another node key)
+			if name == "other team id" {
+				pinned := *mine.st
+				pinned.TeamID[0] ^= 1
+				other := &team{st: &pinned}
+				w := openWitness(t, t.TempDir(), wk, other)
+				f := newFake(t, fakeTeam)
+				requireAlarm(t, step(t, w, f), f, w, 0, wk, "pinned")
+				return
+			}
+			w := openWitness(t, t.TempDir(), wk, mine)
+			f := newFake(t, fakeTeam)
+			requireAlarm(t, step(t, w, f), f, w, 0, wk, "pinned")
+		})
+	}
+
+	dir := t.TempDir()
+	w, err := New(dir, wk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newFake(t, mine)
+	if err := step(t, w, f); !errors.Is(err, ErrNotPinned) || len(f.reqs) != 0 {
+		t.Fatalf("unpinned witness: %v, %v", err, f.reqs)
+	}
+	if err := w.Pin(mine.st.TeamID, mine.st.GenesisHash); err != nil {
+		t.Fatal(err)
+	}
+	if err := step(t, w, f); err != nil || len(f.cosigs) != 1 {
+		t.Fatalf("pinned witness: %v", err)
+	}
+	w.Close()
+	w, err = New(dir, wk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err := w.Pin(mine.st.TeamID, [32]byte{1}); err == nil {
+		t.Fatal("pin changed")
+	}
+	if err := w.Run(context.Background(), ServerInfo{Addr: "127.0.0.1:1", Node: pubOf(mine.node), Knock: make([]byte, 32),
+		TeamID: mine.st.TeamID, Genesis: [32]byte{1}}, time.Millisecond); err == nil || !strings.Contains(err.Error(), "pinned") {
+		t.Fatalf("Run with a code for another genesis: %v", err)
+	}
+	if err := step(t, w, f); err != nil {
+		t.Fatalf("pin lost on restart: %v", err)
+	}
 }

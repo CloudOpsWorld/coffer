@@ -6,7 +6,10 @@
 // that shows two inconsistent logs (a fork) therefore needs an honest
 // witness to sign both, which it never does.
 //
-// The witness trusts nothing the server says about state:
+// The witness trusts nothing the server says about state, not even on
+// first use (R29): it is pinned to its team's id and genesis entry hash
+// (from the witness code, persisted in its directory), and a server that
+// serves another genesis raises the alarm.
 //
 //   - every entry is decoded strictly, must be in canonical form, and is
 //     applied with teamlog.Apply to the witness's own state, replayed from
@@ -74,6 +77,7 @@ const (
 	alarmFile   = "alarm"       // the raised alarm: delivered flag + signed alarm
 	retiredFile = "retired"     // present once the witness is no longer needed
 	serverFile  = "server"      // the server's address, node key and knock key (secret)
+	pinFile     = "pin"         // the pinned team id and genesis hash (R29)
 	logDir      = "log"         // entry i in log/<i as 20 digits>, as received
 	lockFile    = "lock"
 )
@@ -100,6 +104,9 @@ var (
 	// ErrNotWitness: the key is in no witness set of the log yet.
 	// Transient.
 	ErrNotWitness = errors.New("witness: this key is not in the team's witness set")
+	// ErrNotPinned: no team is pinned yet (Pin, or Run with a witness
+	// code); the witness signs nothing until one is.
+	ErrNotPinned = errors.New("witness: no team pinned (give a witness code)")
 )
 
 // Conn is the connection Step talks over: *transport.Conn, or a test
@@ -148,6 +155,9 @@ type Witness struct {
 	alarm    *alarmRec
 	retired  bool
 	srv      *ServerInfo
+	pinned   bool
+	pinTeam  [16]byte
+	pinGen   [32]byte
 }
 
 // New opens (creating if needed) the witness directory dir for key and
@@ -295,6 +305,16 @@ func (w *Witness) load() error {
 		}
 		w.srv = &srv
 	}
+	if b, err := readFile(w.path(pinFile), 48, false); err != nil {
+		return err
+	} else if b != nil {
+		if len(b) != 48 {
+			return fmt.Errorf("witness: %s: corrupt", pinFile)
+		}
+		copy(w.pinTeam[:], b[:16])
+		copy(w.pinGen[:], b[16:])
+		w.pinned = true
+	}
 	hb, err := readFile(w.path(headFile), 64<<10, false)
 	if err != nil || hb == nil {
 		return err
@@ -324,6 +344,9 @@ func (w *Witness) load() error {
 	}
 	if merkle.Root(leaves) != ch.Head.Root || ch.Head.TeamID != st.TeamID || ch.Head.GenesisHash != st.GenesisHash {
 		return errors.New("witness: local log does not match the last co-signed head: the directory is corrupt")
+	}
+	if !w.pinned || st.TeamID != w.pinTeam || st.GenesisHash != w.pinGen {
+		return errors.New("witness: local log is not of the pinned team: the directory is corrupt")
 	}
 	for i, e := range entries {
 		w.noteSet(e, uint64(i)+1)
@@ -389,6 +412,33 @@ func (w *Witness) everIn() bool {
 		}
 	}
 	return false
+}
+
+// Pin pins the witness to a team id and genesis entry hash (R29), on disk
+// before it is used. Pinning again to the same values is a no-op; to other
+// values, an error: a witness directory serves one team for good.
+func (w *Witness) Pin(team [16]byte, genesis [32]byte) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.pin(team, genesis)
+}
+
+func (w *Witness) pin(team [16]byte, genesis [32]byte) error {
+	if team == ([16]byte{}) || genesis == ([32]byte{}) {
+		return errors.New("witness: pin: empty team id or genesis hash")
+	}
+	if w.pinned {
+		if team != w.pinTeam || genesis != w.pinGen {
+			return errors.New("witness: this directory is pinned to another team or genesis (one witness directory per team)")
+		}
+		return nil
+	}
+	b := append(team[:], genesis[:]...)
+	if err := tstore.WriteAtomic(w.path(pinFile), b); err != nil {
+		return err
+	}
+	w.pinned, w.pinTeam, w.pinGen = true, team, genesis
+	return nil
 }
 
 // ---- requests ----
@@ -457,6 +507,9 @@ func (w *Witness) Step(ctx context.Context, c Conn) error {
 	}
 	if w.retired {
 		return ErrRetired
+	}
+	if !w.pinned {
+		return ErrNotPinned
 	}
 	// Cancelling ctx unblocks a pending read or write.
 	stop := context.AfterFunc(ctx, func() { c.SetDeadline(time.Unix(1, 0)) })
@@ -541,9 +594,15 @@ func (w *Witness) accept(raw []byte) error {
 	if !bytes.Equal(e.Marshal(), raw) {
 		return alarmf(nil, "log entry %d: the server sent an entry that is not in canonical form", i)
 	}
+	if i == 0 && (e.Kind != teamlog.KindGenesis || teamlog.EntryHash(e.Kind, e.Body) != w.pinGen) {
+		return alarmf(nil, "the server's genesis entry is not the pinned one (another team or another log)")
+	}
 	ns, err := teamlog.Apply(w.st, e)
 	if err != nil {
 		return alarmf(nil, "log entry %d breaks a rule (the server accepted it): %v", i, err)
+	}
+	if ns.TeamID != w.pinTeam || ns.GenesisHash != w.pinGen {
+		return alarmf(nil, "the server's log is not of the pinned team (team id or genesis hash differ)")
 	}
 	if err := tstore.WriteAtomic(w.entryPath(i), raw); err != nil {
 		return fmt.Errorf("witness: saving log entry %d: %w", i, err)
@@ -795,6 +854,10 @@ type ServerInfo struct {
 	Node         ed25519.PublicKey
 	Knock        []byte
 	KnockCreated int64 // Unix seconds; 0 if unknown (from a code)
+	// TeamID and Genesis (the genesis entry's teamlog.EntryHash) pin the
+	// team (R29): the witness never trusts a genesis on first use.
+	TeamID  [16]byte
+	Genesis [32]byte
 }
 
 func (s ServerInfo) clone() ServerInfo {
@@ -808,6 +871,8 @@ func (s ServerInfo) encode(withCreated bool) []byte {
 	e.String(s.Addr)
 	e.Fixed(s.Node)
 	e.Bytes(s.Knock)
+	e.Fixed(s.TeamID[:])
+	e.Fixed(s.Genesis[:])
 	if withCreated {
 		e.U64(uint64(s.KnockCreated))
 	}
@@ -820,6 +885,8 @@ func decodeServer(b []byte, withCreated bool) (ServerInfo, error) {
 	s.Addr = d.String(64)
 	s.Node = ed25519.PublicKey(bytes.Clone(d.Fixed(ed25519.PublicKeySize)))
 	s.Knock = bytes.Clone(d.Bytes(64))
+	copy(s.TeamID[:], d.Fixed(16))
+	copy(s.Genesis[:], d.Fixed(32))
 	if withCreated {
 		s.KnockCreated = int64(d.U64())
 	}
@@ -836,11 +903,15 @@ func decodeServer(b []byte, withCreated bool) (ServerInfo, error) {
 	if len(s.Knock) != 32 {
 		return ServerInfo{}, errors.New("bad knock key")
 	}
+	if s.TeamID == ([16]byte{}) || s.Genesis == ([32]byte{}) {
+		return ServerInfo{}, errors.New("no team id or genesis hash")
+	}
 	return s, nil
 }
 
 // EncodeCode encodes the witness code: CodePrefix, then base64url of the
-// server address, node key and knock key (coffer-server witness-code).
+// server address, node key, knock key, team id and genesis entry hash
+// (coffer-server witness-code).
 func EncodeCode(s ServerInfo) string {
 	return CodePrefix + base64.RawURLEncoding.EncodeToString(s.encode(false))
 }
@@ -935,7 +1006,9 @@ func (w *Witness) Run(ctx context.Context, srv ServerInfo, poll time.Duration) e
 	w.mu.Lock()
 	var err error
 	if srv.Addr != "" {
-		err = w.setServer(srv)
+		if err = w.pin(srv.TeamID, srv.Genesis); err == nil {
+			err = w.setServer(srv)
+		}
 	} else if w.srv == nil {
 		err = errors.New("witness: no server: give a witness code (--server)")
 	}
