@@ -330,6 +330,11 @@ func lostKey(old, ns *teamlog.State) bool {
 			return true
 		}
 	}
+	return lostWitness(old, ns)
+}
+
+// lostWitness reports whether a witness of old is not a witness of ns.
+func lostWitness(old, ns *teamlog.State) bool {
 	for _, w := range old.Witnesses {
 		if !hasKey(ns.Witnesses, wire.KeyID(w)) {
 			return true
@@ -642,6 +647,13 @@ func (s *Server) tryPublish(now time.Time) (bool, error) {
 	if handover {
 		if err := teamlog.CheckHandoverHead(s.pub, c.state, c.ch, now); err != nil {
 			return false, nil
+		}
+		// Until now the outgoing witnesses could fetch the current knock
+		// key (R30); a witness left the set, so rotate it again, as for a
+		// removal. The due time is on disk before the head is, so a crash
+		// in between costs at most an extra rotation.
+		if lostWitness(s.pub, c.state) {
+			s.scheduleRotation(now.Add(RemovalBatch))
 		}
 		if err := s.st.PutHandoverHead(c.ch); err != nil {
 			return false, err

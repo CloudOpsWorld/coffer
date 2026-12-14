@@ -1886,8 +1886,9 @@ only after replaying and checking the whole team log itself. Its limits:
   removed witness, if its operator keeps it running, can reach the server
   port until the handover head is published (it can read the team log,
   as every witness can, but co-signing is all it is needed for). Once the
-  head is published it is refused at TLS and gets no key; the knock key it
-  last fetched lapses at the next rotation plus `KnockGrace` (24 hours).
+  head is published it is refused at TLS and gets no key, and publishing
+  that head schedules another knock rotation within `RemovalBatch`; the
+  key it last fetched lapses `KnockGrace` (24 hours) after that rotation.
   If it misses the publication it learns of it only because the server
   refuses it, and it logs a hint to stop it.
 - **A witness offline for more than 24 hours after a knock rotation** (30

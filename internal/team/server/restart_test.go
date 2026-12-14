@@ -387,3 +387,40 @@ func TestOutgoingWitnessNeverStuck(t *testing.T) {
 	}
 	f.closed(newSession(f.wit.pub), proto.TypeKnockKey, nil)
 }
+
+// TestHandoverRotatesKnock: under R30 an outgoing witness may have fetched
+// the current knock key until the handover head; publishing that head
+// schedules another rotation (persisted, within RemovalBatch), so the
+// removed witness does not keep the port key, and it cannot fetch the new
+// one.
+func TestHandoverRotatesKnock(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	if !f.cosign(f.wit) {
+		t.Fatal("first head")
+	}
+	w2 := newEd(t)
+	f.apply(mkEntry(teamlog.KindWitnessSet, teamlog.WitnessSet{Header: f.header(), Witnesses: []ed25519.PublicKey{w2.pub}, Quorum: 1}.Marshal(), f.f1, f.f2))
+	f.s.tick(f.clk.Add(RemovalBatch + time.Minute)) // the removal's rotation
+	got, err := proto.UnmarshalWitnessKnock(f.ok(newSession(f.wit.pub), proto.TypeKnockKey, nil))
+	if err != nil || !bytes.Equal(got.Key, f.s.KnockKeys()[0]) {
+		t.Fatalf("outgoing witness: %v", err)
+	}
+	f.cosign(w2)
+	if !f.cosign(f.wit) {
+		t.Fatal("handover head not published")
+	}
+	if _, ok := f.s.st.RotateDue(); !ok {
+		t.Fatal("no rotation scheduled at the handover")
+	}
+	f.reopen()
+	f.s.tick(f.clk.Add(time.Minute))
+	if !bytes.Equal(f.s.KnockKeys()[0], got.Key) {
+		t.Fatal("rotated before the batch window ended")
+	}
+	f.s.tick(f.clk.Add(RemovalBatch))
+	if bytes.Equal(f.s.KnockKeys()[0], got.Key) {
+		t.Fatal("the key the outgoing witness fetched is still current after the handover")
+	}
+	f.closed(newSession(f.wit.pub), proto.TypeKnockKey, nil)
+}
