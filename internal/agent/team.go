@@ -749,6 +749,9 @@ func unmarshalFoundParams(b []byte) (foundParams, error) {
 	if err := d.Done(); err != nil {
 		return p, fmt.Errorf("%w: founding code: %v", ErrBadRequest, err)
 	}
+	if _, err := netip.ParseAddrPort(p.Addr); err != nil {
+		return p, fmt.Errorf("%w: founding code: the server address is not a literal IP:port", ErrBadRequest)
+	}
 	return p, nil
 }
 
@@ -851,6 +854,9 @@ func unmarshalInviteCode(b []byte) (inviteCode, error) {
 	copy(c.Token[:], d.Fixed(32))
 	if err := d.Done(); err != nil {
 		return c, fmt.Errorf("%w: invite code: %v", ErrBadRequest, err)
+	}
+	if _, err := netip.ParseAddrPort(c.Addr); err != nil {
+		return c, fmt.Errorf("%w: invite code: the server address is not a literal IP:port", ErrBadRequest)
 	}
 	return c, nil
 }
@@ -968,7 +974,7 @@ func (s *Server) opTeamFoundStart(ctx context.Context, r policy.Requester, q *Re
 	v, closes := s.v, s.closes.Load()
 	s.touchLocked()
 	s.mu.Unlock()
-	if err := s.teamConfirm(ctx, v, r, "team "+p.TeamName, fmt.Sprintf("found team %q on %s as %q", p.TeamName, p.Addr, p.AName)); err != nil {
+	if err := s.teamConfirm(ctx, v, r, "team "+p.TeamName, fmt.Sprintf("found team %q on %q as %q", p.TeamName, p.Addr, p.AName)); err != nil {
 		return s.preRefuse(r, "team-found-start", "team "+p.TeamName, err)
 	}
 	rand.Read(p.TeamID[:])
@@ -1038,7 +1044,7 @@ func (s *Server) opTeamFoundJoin(ctx context.Context, r policy.Requester, q *Req
 	v, closes := s.v, s.closes.Load()
 	s.touchLocked()
 	s.mu.Unlock()
-	reason := fmt.Sprintf("co-found team %q on %s with %q (fingerprint %s)", p.TeamName, p.Addr, p.AName, identity.Fingerprint(p.TeamID, aPub))
+	reason := fmt.Sprintf("co-found team %q on %q with %q (fingerprint %s)", p.TeamName, p.Addr, p.AName, identity.Fingerprint(p.TeamID, aPub))
 	if err := s.teamConfirm(ctx, v, r, "team "+p.TeamName, reason); err != nil {
 		return s.preRefuse(r, "team-found-join", "team "+p.TeamName, err)
 	}
@@ -1301,7 +1307,7 @@ func (s *Server) opTeamJoin(ctx context.Context, r policy.Requester, q *Request)
 	v, closes := s.v, s.closes.Load()
 	s.touchLocked()
 	s.mu.Unlock()
-	if err := s.teamConfirm(ctx, v, r, "team "+ic.TeamName, fmt.Sprintf("join team %q on %s as %q", ic.TeamName, ic.Addr, name)); err != nil {
+	if err := s.teamConfirm(ctx, v, r, "team "+ic.TeamName, fmt.Sprintf("join team %q on %q as %q", ic.TeamName, ic.Addr, name)); err != nil {
 		return s.preRefuse(r, "team-join", "team "+ic.TeamName, err)
 	}
 	id, err := identity.New(ic.TeamID)

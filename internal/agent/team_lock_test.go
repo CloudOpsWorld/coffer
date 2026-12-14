@@ -425,3 +425,20 @@ func TestTeamApproveAuditedBeforeSent(t *testing.T) {
 		t.Fatal("approval sent before it was recorded")
 	}
 }
+
+// TestTeamCosignAuditedBeforeSent (B3): the co-signature is in the audit
+// log before the server receives it.
+func TestTeamCosignAuditedBeforeSent(t *testing.T) {
+	w := newTeamWorld(t)
+	var before, hooked bool
+	w.dials["bob"] = hookDial(proto.TypeCoSignEntry, func() {
+		hooked = true
+		for _, ev := range w.env["bob"].events(t) {
+			before = before || ev.Kind == "team-log" && ev.Action == "cosign"
+		}
+	})
+	w.found() // bob co-signs the scope "ops"
+	if !hooked || !before {
+		t.Fatalf("co-signature sent before it was recorded (hooked %v)", hooked)
+	}
+}

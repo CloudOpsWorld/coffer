@@ -37,6 +37,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"coffer/internal/secmem"
@@ -185,6 +186,9 @@ type Client struct {
 	cfg  Config
 	life context.Context
 	stop context.CancelFunc
+	// lastLogBytes (tests) is the log bytes the last walk counted
+	// against maxSyncBytes, over all its pages.
+	lastLogBytes atomic.Int64
 
 	syncMu sync.Mutex // one log fetch at a time (held across its I/O; Wipe never takes it)
 
@@ -747,6 +751,7 @@ func (c *Client) fetchVerified(s *session, b snapshot, cursor uint64) (*verified
 func (c *Client) fetchPages(s *session, b snapshot, cursor uint64) (*verified, proto.SyncResp, error) {
 	// Key, name and witness history proved by earlier pages.
 	keys, names, wits := map[[32]byte]identity.Public{}, map[[32]byte]string{}, map[[32]byte]ed25519.PublicKey{}
+	total := 0 // log bytes over every page: the cap is per Sync (A2)
 	for range maxHandoverPages {
 		rb, err := s.call(proto.TypeSync, proto.Sync{SinceSize: uint64(len(b.leaves)), Cursor: cursor}.Marshal())
 		if err != nil {
@@ -763,11 +768,14 @@ func (c *Client) fetchPages(s *session, b snapshot, cursor uint64) (*verified, p
 			return nil, r, err
 		}
 		w := c.newWalker(b, r.Handovers, c.Now())
+		w.bytes = total
 		stop, err := s.streamLog(w, uint64(len(b.leaves)), r.Head.Head.Size)
+		total = w.bytes
 		if err != nil {
 			return nil, r, err
 		}
 		if !stop {
+			c.lastLogBytes.Store(int64(total))
 			v, err := w.finish(*r.Head)
 			if v != nil {
 				for k, x := range keys {

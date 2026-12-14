@@ -770,6 +770,46 @@ func TestClientSyncBytesCapped(t *testing.T) {
 	}
 }
 
+// TestClientSyncBytesCappedAcrossPages: the byte cap counts every page of
+// a paged handover walk, not each page alone.
+func TestClientSyncBytesCappedAcrossPages(t *testing.T) {
+	tm := newTeam(t)
+	var edit func(r *proto.SyncResp)
+	tm.dial = func(ctx context.Context, addr string, s crypto.Signer, node ed25519.PublicKey, knock []byte) (Conn, error) {
+		c, err := Dial(ctx, addr, s, node, knock)
+		if err != nil {
+			return nil, err
+		}
+		return &forging{Conn: c, edit: edit}, nil
+	}
+	for range 3 {
+		tm.swapWitness()
+	}
+	// An unpaged walk counts the log once; a paged one counts every
+	// page against the same cap (the overlap is fetched again).
+	whole := tm.extra("bob", Anchor{})
+	if _, err := whole.Sync(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	edit = func(r *proto.SyncResp) {
+		if len(r.Handovers) > 1 {
+			r.Handovers = r.Handovers[:1]
+		}
+	}
+	paged := tm.extra("bob", Anchor{})
+	if _, err := paged.Sync(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	if paged.lastLogBytes.Load() <= whole.lastLogBytes.Load() {
+		t.Fatalf("paged walk counted %d bytes, the log is %d: pages not summed", paged.lastLogBytes.Load(), whole.lastLogBytes.Load())
+	}
+	defer func(n int) { maxSyncBytes = n }(maxSyncBytes)
+	maxSyncBytes = int(paged.lastLogBytes.Load()) - 1
+	if _, err := tm.extra("bob", Anchor{}).Sync(ctx(t)); !errors.Is(err, ErrHead) || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("paged log over the cap: %v", err)
+	}
+}
+
 // TestClientDescribeKeySets (R32): a witness-set or node-set change is
 // described against the verified state with every key that enters and
 // leaves (fingerprint; role and address for nodes) and the new quorum.

@@ -748,6 +748,10 @@ func TestTeamInvitePinsGenesis(t *testing.T) {
 	if len(w.internal("carol", vault.TypeTeamIdentity)) != 0 {
 		t.Fatal("an unpinned code stored an identity")
 	}
+	spoof := reInvite(t, code, func(ic *inviteCode) { ic.Addr = "1.2.3.4:5; as admin" })
+	if _, err := w.cl["carol"].Team("team-join", map[string]string{"name": "carol"}, spoof, nil); !errors.Is(err, ErrBadRequest) {
+		t.Fatalf("join with a non-literal address: %v", err)
+	}
 	other := reInvite(t, code, func(ic *inviteCode) { ic.Genesis[0] ^= 1 })
 	w.do("carol", "team-join", map[string]string{"name": "carol"}, other, nil)
 	w.sync("alice")
