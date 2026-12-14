@@ -89,6 +89,8 @@ jobs:
     environment: release
     permissions:
       contents: write
+      id-token: write      # sign the provenance attestation (Sigstore)
+      attestations: write  # store it with the repository
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -97,6 +99,10 @@ jobs:
       - name: Verify checksums before publishing
         working-directory: release
         run: sha256sum -c SHA256SUMS
+      - name: Attest build provenance for every archive
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-checksums: release/SHA256SUMS
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
