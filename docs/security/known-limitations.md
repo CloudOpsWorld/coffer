@@ -1805,6 +1805,8 @@ it does not delay a lock or a shutdown.
 `coffer-server init` writes the node TLS key (`node.key`) and the
 storage key (`storage.key`) as files readable by the service account only
 (mode 0600 on Unix; on Windows a protected DACL granting only the user).
+`serve` refuses a key file that is not owned by the user or that others
+may read (mode on Unix; owner and every allow ACE on Windows).
 Spec §10.5 asks for TPM sealing where a TPM is available; that is deferred
 to a later plan. Until then, anyone who can read those files as that
 account (or as an administrator / root) can impersonate the node and

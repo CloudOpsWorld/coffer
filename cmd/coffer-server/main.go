@@ -1,11 +1,13 @@
 // Command coffer-server is the team relay server (spec §10).
 //
-//	coffer-server init  --dir D --listen IP:PORT
+//	coffer-server init  --dir D --listen IP:PORT [--public IP:PORT]
 //	coffer-server serve --dir D
 //
 // init creates the node key, the storage key, the bootstrap token and the
-// bootstrap knock key, and prints the node key's fingerprint and the
-// bootstrap code. The bootstrap code is a secret (it holds the knock key
+// bootstrap knock key in D (which must be absent or empty), and prints the
+// node key's fingerprint and the bootstrap code. A wildcard --listen
+// address (0.0.0.0, ::) needs --public, the address the founders dial; a
+// failed init removes what it created. The bootstrap code is a secret (it holds the knock key
 // and the one-time token): give it to the founders privately, as with a
 // device-transfer code.
 //
@@ -28,7 +30,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -57,7 +58,7 @@ func main() {
 }
 
 func usage() error {
-	return errors.New("usage: coffer-server init --dir D --listen IP:PORT | serve --dir D")
+	return errors.New("usage: coffer-server init --dir D --listen IP:PORT [--public IP:PORT] | serve --dir D")
 }
 
 func run(args []string, out io.Writer) error {
@@ -70,10 +71,11 @@ func run(args []string, out io.Writer) error {
 	switch args[0] {
 	case "init":
 		listen := fs.String("listen", "", "listen address, literal IP:PORT")
+		public := fs.String("public", "", "address the founders dial, literal IP:PORT (default: --listen)")
 		if err := fs.Parse(args[1:]); err != nil || *dir == "" || *listen == "" || fs.NArg() != 0 {
 			return usage()
 		}
-		return initDir(*dir, *listen, out)
+		return initDir(*dir, *listen, *public, out)
 	case "serve":
 		if err := fs.Parse(args[1:]); err != nil || *dir == "" || fs.NArg() != 0 {
 			return usage()
@@ -87,18 +89,64 @@ func run(args []string, out io.Writer) error {
 	return usage()
 }
 
-// initDir creates a server directory. It refuses one that has keys.
-func initDir(dir, listen string, out io.Writer) error {
-	ap, err := netip.ParseAddrPort(listen)
+// serverInit is server.Init (tests replace it).
+var serverInit = server.Init
+
+// literalAddr parses a literal IP:PORT with a non-zero port.
+func literalAddr(flag, s string) (netip.AddrPort, error) {
+	ap, err := netip.ParseAddrPort(s)
 	if err != nil || ap.Port() == 0 {
-		return fmt.Errorf("--listen must be a literal IP:PORT (no host names): %q", listen)
+		return ap, fmt.Errorf("--%s must be a literal IP:PORT (no host names): %q", flag, s)
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	return ap, nil
+}
+
+// initDir creates a server directory, which must be absent or empty. On
+// failure it removes what it created (the directory too, if it made it).
+func initDir(dir, listen, public string, out io.Writer) (err error) {
+	ap, err := literalAddr("listen", listen)
+	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(filepath.Join(dir, nodeKeyFile)); err == nil {
-		return fmt.Errorf("%s already holds a server", dir)
+	pub := ap
+	if public != "" {
+		if pub, err = literalAddr("public", public); err != nil {
+			return err
+		}
 	}
+	// Unmap: [::ffff:0.0.0.0] is the IPv4 wildcard too.
+	if pub.Addr().Unmap().IsUnspecified() {
+		if public != "" {
+			return fmt.Errorf("--public must be the address the founders dial, not a wildcard: %q", public)
+		}
+		return fmt.Errorf("--listen %s is a wildcard: give --public IP:PORT, the address the founders dial", listen)
+	}
+	created := false
+	switch es, err := os.ReadDir(dir); {
+	case errors.Is(err, os.ErrNotExist):
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+		created = true
+	case err != nil:
+		return err
+	case len(es) != 0:
+		return fmt.Errorf("%s is not empty (init needs a new or empty directory)", dir)
+	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		// The directory was empty or new: everything in it is ours.
+		if created {
+			os.RemoveAll(dir)
+			return
+		}
+		es, _ := os.ReadDir(dir)
+		for _, e := range es {
+			os.RemoveAll(filepath.Join(dir, e.Name()))
+		}
+	}()
 	seed := make([]byte, ed25519.SeedSize)
 	skey := make([]byte, 32)
 	defer secmem.Wipe(seed)
@@ -117,16 +165,18 @@ func initDir(dir, listen string, out io.Writer) error {
 			return err
 		}
 	}
-	token, kk, err := server.Init(dir, skey, time.Now())
+	token, kk, err := serverInit(dir, skey, time.Now())
 	if err != nil {
 		return err
 	}
 	defer secmem.Wipe(kk)
-	pub := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
-	id := wire.KeyID(pub)
+	priv := ed25519.NewKeyFromSeed(seed)
+	defer secmem.Wipe(priv)
+	node := priv.Public().(ed25519.PublicKey)
+	id := wire.KeyID(node)
 	fmt.Fprintf(out, "node key fingerprint: %s\n", hex.EncodeToString(id[:]))
 	fmt.Fprintf(out, "bootstrap code (secret: give it to the founders privately):\n%s\n",
-		BootstrapCode(ap.String(), pub, kk, token))
+		BootstrapCode(pub.String(), node, kk, token))
 	return nil
 }
 
@@ -183,22 +233,17 @@ func writePrivate(path string, data []byte) error {
 }
 
 // readPrivate reads a key file of exactly n bytes (n < 0: up to 256) that
-// only the current user can read (checked by mode on Unix; on Windows the
-// file was created with a user-only DACL).
+// only the current user can read: owned by the user, and mode 0600 on
+// Unix or a DACL granting no one else on Windows (checked on the open
+// file).
 func readPrivate(path string, n int) ([]byte, error) {
 	f, err := fsx.OpenRegular(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	if runtime.GOOS != "windows" {
-		fi, err := f.Stat()
-		if err != nil {
-			return nil, err
-		}
-		if fi.Mode().Perm()&0o077 != 0 {
-			return nil, fmt.Errorf("%s is readable by others (mode %v): chmod 600 it", path, fi.Mode().Perm())
-		}
+	if err := fsx.CheckPrivate(f); err != nil {
+		return nil, err
 	}
 	b, err := io.ReadAll(io.LimitReader(f, 257))
 	if err != nil {
@@ -230,7 +275,9 @@ func serve(ctx context.Context, dir string, out io.Writer) error {
 	if _, err := netip.ParseAddrPort(addr); err != nil {
 		return fmt.Errorf("%s: not a literal IP:PORT", listenFile)
 	}
-	srv, err := server.New(server.Config{Dir: dir, NodeKey: ed25519.NewKeyFromSeed(seed), StorageKey: skey})
+	priv := ed25519.NewKeyFromSeed(seed)
+	defer secmem.Wipe(priv) // deferred first: runs after srv.Close
+	srv, err := server.New(server.Config{Dir: dir, NodeKey: priv, StorageKey: skey})
 	if err != nil {
 		return err
 	}

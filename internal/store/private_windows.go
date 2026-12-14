@@ -40,3 +40,45 @@ func CreatePrivate(path string) (*os.File, error) {
 	}
 	return os.NewFile(uintptr(h), path), nil
 }
+
+// CheckPrivate checks that the open file f is owned by the current user
+// and that its DACL grants access to no one else: every allow ACE is for
+// the user (deny ACEs are fine). A null DACL (everyone) is refused. It
+// reads the descriptor of the open handle, not of a path, so it checks
+// the file actually read.
+func CheckPrivate(f *os.File) error {
+	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return fmt.Errorf("store: current user: %w", err)
+	}
+	me := tu.User.Sid
+	sd, err := windows.GetSecurityInfo(windows.Handle(f.Fd()), windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		return fmt.Errorf("%s: security info: %w", f.Name(), err)
+	}
+	owner, _, err := sd.Owner()
+	if err != nil || owner == nil || !owner.Equals(me) {
+		return fmt.Errorf("%s is not owned by the current user", f.Name())
+	}
+	acl, _, err := sd.DACL()
+	if err != nil || acl == nil {
+		return fmt.Errorf("%s has no DACL (open to everyone)", f.Name())
+	}
+	for i := uint32(0); i < uint32(acl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(acl, i, &ace); err != nil {
+			return fmt.Errorf("%s: DACL: %w", f.Name(), err)
+		}
+		switch ace.Header.AceType {
+		case windows.ACCESS_DENIED_ACE_TYPE:
+			continue
+		case windows.ACCESS_ALLOWED_ACE_TYPE:
+			if (*windows.SID)(unsafe.Pointer(&ace.SidStart)).Equals(me) {
+				continue
+			}
+		}
+		return fmt.Errorf("%s grants access to others: recreate it with coffer-server init, or restrict its ACL to your user", f.Name())
+	}
+	return nil
+}
