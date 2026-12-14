@@ -129,33 +129,39 @@ func (s *Server) appendLog(body []byte, now time.Time) ([]byte, *proto.Error) {
 	}
 	old := s.cur
 	s.cur = ns
+	if old != nil && ns.WitnessEpoch != old.WitnessEpoch {
+		s.hand = ns // the handover head covers exactly this (R31)
+	}
 	s.leaves = append(s.leaves, merkle.LeafHash(r.Entry))
 	s.noteMembers(ns)
 	if old == nil {
 		// Genesis: the team knock key replaces the bootstrap key (which
 		// stays valid KnockGrace), sealed to the founders.
 		if s.rotateKnock(now) != nil { // seals run after s.mu is released
-			s.scheduleRotation(now) // retried at the next tick
+			_ = s.scheduleRotation(now) // retried at the next tick; load rotates a pre-genesis key
 		}
 		s.st.ClearBootstrap()
 	} else if lostKey(old, ns) { // a member or a witness left
-		s.scheduleRotation(now.Add(RemovalBatch)) // keeps an earlier time
+		_ = s.scheduleRotation(now.Add(RemovalBatch)) // keeps an earlier time; load's check covers a lost record
 	}
-	s.newCandidate(now)
+	if s.cand == nil || s.cand.state != s.target() { // a pending handover head keeps its co-signatures
+		s.newCandidate(now)
+	}
 	s.refreshView()
 	return proto.Index{Index: idx}.Marshal(), nil
 }
 
-func (s *Server) getLog(body []byte) ([]byte, *proto.Error) {
+func (s *Server) getLog(ss *session, body []byte) ([]byte, *proto.Error) {
 	r, err := proto.UnmarshalGetLog(body)
 	if err != nil {
 		return nil, malformed("get log", err)
 	}
-	if r.From >= r.To || r.To > s.cur.Seq {
+	lim := s.readCap(ss) // R31
+	if r.From >= r.To || r.To > s.cur.Seq || r.From >= lim {
 		return nil, proto.Errf(proto.CodeNotFound, "get log: range outside the log")
 	}
 	// The store reads no entry past the frame budget (M3).
-	to := min(r.To, r.From+proto.MaxLogBatch)
+	to := min(r.To, lim, r.From+proto.MaxLogBatch)
 	es, err := s.st.LogRangeBudget(r.From, to, proto.MaxFrame-64)
 	if err != nil {
 		return nil, internal("get log", err)
@@ -171,12 +177,12 @@ func (s *Server) getLog(body []byte) ([]byte, *proto.Error) {
 // run after s.mu is released (M3). The work reads a snapshot of the
 // leaves: they are append-only, and the snapshot's capacity ends at its
 // length, so a later append never writes where it reads.
-func (s *Server) getProofs(body []byte) (func() ([]byte, *proto.Error), *proto.Error) {
+func (s *Server) getProofs(ss *session, body []byte) (func() ([]byte, *proto.Error), *proto.Error) {
 	r, err := proto.UnmarshalGetProofs(body)
 	if err != nil {
 		return nil, malformed("get proofs", err)
 	}
-	if r.Size == 0 || r.Size > s.cur.Seq || r.OldSize > r.Size {
+	if r.Size == 0 || r.Size > s.readCap(ss) || r.OldSize > r.Size { // R31
 		return nil, proto.Errf(proto.CodeNotFound, "get proofs: size outside the log")
 	}
 	leaves := s.leaves[:r.Size:r.Size]

@@ -154,11 +154,13 @@ type Server struct {
 	cur        *teamlog.State // nil before genesis
 	leaves     [][32]byte
 	pub        *teamlog.State // state at the published head
+	hand       *teamlog.State // state right after the latest witness change
 	published  *teamlog.CoSigned
 	handovers  []teamlog.CoSigned
 	cand       *candidate
 	knock      []store.KnockKey // oldest first
 	rotateDue  time.Time
+	dueSaved   bool // rotateDue is on disk
 	everMember map[[32]byte]bool
 
 	view atomic.Pointer[peerView]
@@ -285,6 +287,17 @@ func (s *Server) load() error {
 	// the two loses only the record (I1).
 	keySize := ks[len(ks)-1].LogSize
 	shrank := false
+	hs, err := s.st.HandoverHeads()
+	if err != nil {
+		return err
+	}
+	handSizes := make(map[uint64]bool)
+	for _, h := range hs {
+		handSizes[h.Head.Size] = true
+	}
+	dropped := false // the epoch reached by the latest witness change dropped a witness
+	keyAt := time.Unix(ks[len(ks)-1].Created, 0)
+	var coverBy time.Time // a rotation at or after this covers the handovers
 	for i, e := range entries {
 		ns, err := teamlog.Apply(s.cur, e)
 		if err != nil {
@@ -293,21 +306,38 @@ func (s *Server) load() error {
 		if uint64(i) >= keySize && s.cur != nil && lostKey(s.cur, ns) {
 			shrank = true
 		}
+		if s.cur != nil && ns.WitnessEpoch != s.cur.WitnessEpoch {
+			s.hand, dropped = ns, lostWitness(s.cur, ns)
+		}
 		s.cur = ns
 		s.noteMembers(ns)
 		if uint64(i)+1 == pubSize {
 			s.pub = ns
 		}
+		// A handover head that dropped a witness: its outgoing witnesses
+		// could fetch any knock key made before it was published, which
+		// is at most DefaultMaxHeadAge after its time (CheckHead), so a key
+		// made later than that is safe.
+		if handSizes[ns.Seq] && dropped && ns == s.hand {
+			for _, h := range hs {
+				end := time.Unix(h.Head.Time, 0).Add(teamlog.DefaultMaxHeadAge)
+				if h.Head.Size == ns.Seq && !keyAt.After(end) && end.After(coverBy) {
+					coverBy = end.Add(time.Second)
+				}
+			}
+		}
 		s.leaves = append(s.leaves, merkle.LeafHash(e.Marshal()))
 	}
 	if due, ok := s.st.RotateDue(); ok {
-		s.rotateDue = due
+		s.rotateDue, s.dueSaved = due, true
 	} else if s.cur != nil && (shrank || keySize == 0) {
 		s.rotateDue = s.now()
+	} else if !coverBy.IsZero() {
+		// The rotation recorded at the handover is lost; rotate once the
+		// head can no longer have been published under the current key.
+		_ = s.scheduleRotation(later(s.now(), coverBy)) // on failure, load sees it again
 	}
-	if s.handovers, err = s.st.HandoverHeads(); err != nil {
-		return err
-	}
+	s.handovers = hs
 	s.publishKeys()
 	s.refreshView()
 	return nil
@@ -356,12 +386,64 @@ func hasKey(keys []ed25519.PublicKey, id [32]byte) bool {
 // scheduleRotation records that the knock key must rotate at t (on disk
 // first, so a restart keeps it), keeping an earlier due time. Call with
 // s.mu held.
-func (s *Server) scheduleRotation(t time.Time) {
-	if !s.rotateDue.IsZero() && !t.Before(s.rotateDue) {
-		return
+func (s *Server) scheduleRotation(t time.Time) error {
+	if !s.rotateDue.IsZero() {
+		if s.dueSaved && !t.Before(s.rotateDue) {
+			return nil
+		}
+		if s.rotateDue.Before(t) {
+			t = s.rotateDue // an earlier time not yet on disk
+		}
 	}
-	s.st.SetRotateDue(t) // on failure, load's check still catches a removal
-	s.rotateDue = t
+	s.rotateDue, s.dueSaved = t, false // while the server runs, it rotates even if the record failed
+	if rotateDueHook != nil {
+		if err := rotateDueHook(); err != nil {
+			return err
+		}
+	}
+	if err := s.st.SetRotateDue(t); err != nil {
+		return err
+	}
+	s.dueSaved = true
+	return nil
+}
+
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}
+
+// rotateDueHook, when set, runs before each rotate-due record is written;
+// an error stands in for a failed write (tests).
+var rotateDueHook func() error
+
+// target is the state the candidate head covers: while a handover is
+// pending, the state right after the witness change (R17, R31: the
+// outgoing witnesses co-sign that head and read nothing past it); else
+// the whole log. Call with s.mu held.
+func (s *Server) target() *teamlog.State {
+	if s.handoverPending() {
+		return s.hand
+	}
+	return s.cur
+}
+
+// handoverPending reports whether a witness change waits for its handover
+// head. Call with s.mu held.
+func (s *Server) handoverPending() bool {
+	return s.pub != nil && s.hand != nil && s.pub.WitnessEpoch != s.cur.WitnessEpoch
+}
+
+// readCap is the log size ss may read: an outgoing witness (in the
+// previous witness set only, not a member) reads up to the handover head
+// (R31). Call with s.mu held.
+func (s *Server) readCap(ss *session) uint64 {
+	if s.handoverPending() && !s.isMember(ss.id) && !hasKey(s.cur.Witnesses, ss.id) {
+		return s.hand.Seq
+	}
+	return s.cur.Seq
 }
 
 // Close wipes the knock keys and closes the store. Call it after Serve
@@ -520,7 +602,7 @@ func (s *Server) rotateKnock(now time.Time) error {
 		wipe(k)
 		return err
 	}
-	s.rotateDue = time.Time{}
+	s.rotateDue, s.dueSaved = time.Time{}, false
 	s.st.ClearRotateDue() // on failure, one extra rotation after a restart
 	recips := make(map[[32]byte][]byte, len(s.cur.Members))
 	for id, m := range s.cur.Members {
@@ -622,17 +704,18 @@ func runPost(fs []func()) {
 	}
 }
 
-// newCandidate signs a head over the whole log at now. Call with s.mu held.
+// newCandidate signs a head over the target state's log at now. Call with s.mu held.
 func (s *Server) newCandidate(now time.Time) {
+	st := s.target()
 	h := teamlog.TreeHead{
-		TeamID: s.cur.TeamID, GenesisHash: s.cur.GenesisHash,
-		Size: s.cur.Seq, Root: merkle.Root(s.leaves), Time: now.Unix(),
+		TeamID: st.TeamID, GenesisHash: st.GenesisHash,
+		Size: st.Seq, Root: merkle.Root(s.leaves[:st.Seq]), Time: now.Unix(),
 	}
 	body := h.Marshal()
 	s.cand = &candidate{
 		ch:    teamlog.CoSigned{Head: h, Server: wire.Sign(s.cfg.NodeKey, teamlog.HeadDomain, body)},
 		body:  body,
-		state: s.cur,
+		state: st,
 	}
 }
 
@@ -650,10 +733,13 @@ func (s *Server) tryPublish(now time.Time) (bool, error) {
 		}
 		// Until now the outgoing witnesses could fetch the current knock
 		// key (R30); a witness left the set, so rotate it again, as for a
-		// removal. The due time is on disk before the head is, so a crash
-		// in between costs at most an extra rotation.
+		// removal. The due time is on disk before the head is, or the head
+		// is not published; a crash in between costs at most an extra
+		// rotation (and load's check covers a lost record).
 		if lostWitness(s.pub, c.state) {
-			s.scheduleRotation(now.Add(RemovalBatch))
+			if err := s.scheduleRotation(now.Add(RemovalBatch)); err != nil {
+				return false, err
+			}
 		}
 		if err := s.st.PutHandoverHead(c.ch); err != nil {
 			return false, err
@@ -693,7 +779,7 @@ func (s *Server) tickLocked(now time.Time) {
 	}
 	stale := func(t int64) bool { return !now.Before(time.Unix(t, 0).Add(RepublishAfter)) }
 	if s.published == nil || s.published.Head.Size != s.cur.Seq || stale(s.published.Head.Time) {
-		if s.cand == nil || s.cand.state != s.cur || stale(s.cand.ch.Head.Time) {
+		if s.cand == nil || s.cand.state != s.target() || stale(s.cand.ch.Head.Time) {
 			s.newCandidate(now)
 		}
 	}
@@ -805,11 +891,11 @@ func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []b
 	case proto.TypeAppendLog:
 		resp, perr = s.appendLog(body, now)
 	case proto.TypeGetLog:
-		resp, perr = s.getLog(body)
+		resp, perr = s.getLog(ss, body)
 	case proto.TypeGetHead:
 		resp = proto.Heads{Published: s.published, Candidate: s.candidateHead()}.Marshal()
 	case proto.TypeGetProofs:
-		s.job, perr = s.getProofs(body)
+		s.job, perr = s.getProofs(ss, body)
 	case proto.TypeSync:
 		resp, perr = s.sync(ss, body)
 	case proto.TypePutVersion:

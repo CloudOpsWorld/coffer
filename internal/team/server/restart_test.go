@@ -424,3 +424,126 @@ func TestHandoverRotatesKnock(t *testing.T) {
 	}
 	f.closed(newSession(f.wit.pub), proto.TypeKnockKey, nil)
 }
+
+// TestOutgoingWitnessReadsCapped (R31): while a handover is pending, the
+// server keeps its candidate at the handover size (the first head
+// spanning the witness change), and an outgoing witness reads nothing
+// past it: GetLog, GetProofs and GetHead stop there. It still co-signs
+// that candidate; after the handover the next head covers the rest.
+func TestOutgoingWitnessReadsCapped(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	if !f.cosign(f.wit) {
+		t.Fatal("first head")
+	}
+	w2 := newEd(t)
+	f.apply(mkEntry(teamlog.KindWitnessSet, teamlog.WitnessSet{Header: f.header(), Witnesses: []ed25519.PublicKey{w2.pub}, Quorum: 1}.Marshal(), f.f1, f.f2))
+	hand := f.st.Seq
+	f.scope("later") // appended after the witness change
+	f.s.tick(f.clk.Add(5 * time.Minute))
+
+	out := newSession(f.wit.pub)
+	hs, err := proto.UnmarshalHeads(f.ok(out, proto.TypeGetHead, nil))
+	if err != nil || hs.Candidate == nil || hs.Candidate.Head.Size != hand {
+		t.Fatalf("candidate during the handover: %v %+v", err, hs.Candidate)
+	}
+	le, err := proto.UnmarshalLogEntries(f.ok(out, proto.TypeGetLog, proto.GetLog{From: 0, To: f.st.Seq}.Marshal()))
+	if err != nil || uint64(len(le.Entries)) != hand {
+		t.Fatalf("outgoing GetLog returned %d entries, cap %d (%v)", len(le.Entries), hand, err)
+	}
+	f.refused(out, proto.TypeGetLog, proto.GetLog{From: hand, To: f.st.Seq}.Marshal(), proto.CodeNotFound)
+	f.refused(out, proto.TypeGetProofs, proto.GetProofs{Size: f.st.Seq, OldSize: 1}.Marshal(), proto.CodeNotFound)
+	// The new witness reads everything.
+	if le, err := proto.UnmarshalLogEntries(f.ok(newSession(w2.pub), proto.TypeGetLog, proto.GetLog{From: hand, To: f.st.Seq}.Marshal())); err != nil || len(le.Entries) != 1 {
+		t.Fatalf("new witness GetLog: %v", err)
+	}
+
+	// Both co-sign the handover candidate; it is published at its size.
+	f.cosign(w2)
+	if !f.cosign(f.wit) {
+		t.Fatal("handover head not published")
+	}
+	r := f.sync(f.m1, 0, 0)
+	if r.Head == nil || r.Head.Head.Size != hand || len(r.Handovers) != 1 {
+		t.Fatalf("published %+v, %d handovers", r.Head, len(r.Handovers))
+	}
+	// The next head covers the entries after the change (new set only).
+	f.s.tick(f.clk.Add(time.Minute))
+	if !f.cosign(w2) {
+		t.Fatal("post-handover head not published")
+	}
+	if r := f.sync(f.m1, 0, 0); r.Head.Head.Size != f.st.Seq {
+		t.Fatal("post-handover head does not cover the later entries")
+	}
+}
+
+// handoverAfterRemovalRotation builds a pending handover that drops f.wit,
+// lets the removal's own rotation fire, and returns the new witness.
+func handoverAfterRemovalRotation(t *testing.T, f *fx) edKey {
+	if !f.cosign(f.wit) {
+		t.Fatal("first head")
+	}
+	w2 := newEd(t)
+	f.apply(mkEntry(teamlog.KindWitnessSet, teamlog.WitnessSet{Header: f.header(), Witnesses: []ed25519.PublicKey{w2.pub}, Quorum: 1}.Marshal(), f.f1, f.f2))
+	f.s.tick(f.clk.Add(RemovalBatch + time.Minute))
+	if _, ok := f.s.st.RotateDue(); ok {
+		t.Fatal("fixture: the removal's rotation is still due")
+	}
+	f.cosign(w2)
+	return w2
+}
+
+// TestHandoverRotationNotPersisted: if the rotation due at a handover can't
+// be recorded, the handover head is not published; once it can, it is.
+func TestHandoverRotationNotPersisted(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	handoverAfterRemovalRotation(t, f)
+	rotateDueHook = func() error { return errors.New("disk full") }
+	defer func() { rotateDueHook = nil }()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	f.wits[wire.KeyID(f.wit.pub)].Step(ctx, &handleConn{s: f.s, ss: newSession(f.wit.pub)})
+	if h, _ := f.s.st.HandoverHeads(); len(h) != 0 {
+		t.Fatal("handover head stored without its rotation on disk")
+	}
+	if hs, _ := proto.UnmarshalHeads(f.ok(f.sess(f.f1), proto.TypeGetHead, nil)); hs.Published.Head.Size == f.st.Seq {
+		t.Fatal("handover head published without its rotation on disk")
+	}
+	rotateDueHook = nil
+	if !f.cosign(f.wit) {
+		t.Fatal("handover head not published once the record can be written")
+	}
+	if _, ok := f.s.st.RotateDue(); !ok {
+		t.Fatal("no rotation recorded")
+	}
+}
+
+// TestHandoverRotationSafetyNet: a published handover head that dropped a
+// witness and is newer than the knock key, with no rotation recorded,
+// rotates the key after load, once the head can no longer have been
+// published under the current key (at most DefaultMaxHeadAge after its
+// time); once rotated, a restart rotates no more.
+func TestHandoverRotationSafetyNet(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	handoverAfterRemovalRotation(t, f)
+	if !f.cosign(f.wit) {
+		t.Fatal("handover head not published")
+	}
+	if err := f.s.st.ClearRotateDue(); err != nil {
+		t.Fatal(err)
+	}
+	old := bytes.Clone(f.s.KnockKeys()[0])
+	f.reopen()
+	f.s.tick(f.clk.Add(teamlog.DefaultMaxHeadAge + time.Second))
+	got := bytes.Clone(f.s.KnockKeys()[0]) // Close wipes the served keys
+	if bytes.Equal(got, old) {
+		t.Fatal("load did not rotate the key the outgoing witness could fetch")
+	}
+	f.reopen()
+	f.s.tick(f.clk.Add(time.Second))
+	if !bytes.Equal(f.s.KnockKeys()[0], got) {
+		t.Fatal("rotated again after the handover was covered")
+	}
+}

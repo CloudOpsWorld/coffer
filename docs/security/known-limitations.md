@@ -1884,12 +1884,25 @@ only after replaying and checking the whole team log itself. Its limits:
   the removal's knock rotation never locks it out and the team never gets
   stuck: a handover only waits for the outgoing quorum to come back. So a
   removed witness, if its operator keeps it running, can reach the server
-  port until the handover head is published (it can read the team log,
-  as every witness can, but co-signing is all it is needed for). Once the
+  port until the handover head is published. Its reads are capped at the
+  handover head (ruling R31): while a handover is pending, the server's
+  candidate head covers the log only up to the witness change, and
+  GetLog, GetProofs and GetHead give an outgoing witness nothing past
+  it, so it sees no team-log entry appended after its removal. Once the
   head is published it is refused at TLS and gets no key, and publishing
-  that head schedules another knock rotation within `RemovalBatch`; the
-  key it last fetched lapses `KnockGrace` (24 hours) after that rotation.
-  If it misses the publication it learns of it only because the server
-  refuses it, and it logs a hint to stop it.
+  that head schedules another knock rotation within `RemovalBatch` (the
+  due time is on disk before the head is published, or the head is not
+  published; at load, a handover head newer than the knock key with no
+  rotation recorded rotates it once the head can no longer have been
+  published under that key); the key it last fetched lapses `KnockGrace`
+  (24 hours) after that rotation. If it misses the publication it learns
+  of it only because the server refuses it, and it logs a hint to stop it.
+- **An outgoing witness can stall a handover.** The handover head needs a
+  quorum of the old witness set too (R17), so outgoing witnesses that
+  withhold their signatures stall it, and with it every later head and
+  witness change. This is inherent to R17. Operators: keep the witness
+  quorum below the witness count, so one withholding witness can't stall
+  a handover. An admin-signed recovery witness change is carried forward
+  to a later plan.
 - **A witness offline for more than 24 hours after a knock rotation** (30
   days, or a removal) needs a fresh witness code.
