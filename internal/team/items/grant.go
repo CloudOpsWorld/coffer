@@ -37,17 +37,22 @@ var DefaultCeilings = map[Tier]time.Duration{TierStandard: 0 /*until revoked*/, 
 const sensitiveMax = 7 * 24 * time.Hour
 
 const (
-	approvalSize = 16 + 16 + 8 + 32 + 8 + 8 + 4 + 1 + 4 + maxReason + 32 + 4 + shareSize
+	approvalSize = 16 + 16 + 16 + 8 + 1 + 4 + maxScope + 32 + 8 + 8 + 4 + 1 + 4 + maxReason + 32 + 4 + shareSize
 	requestSize  = 16 + 16 + 32 + 8 + 4 + maxReason
 )
 
 // Approval is one admin's signed approval (spec §6.4 step 2), signed under
 // DomainApproval. NotBefore and NotAfter are Unix seconds; the window is
 // [NotBefore, NotAfter). ShareToGrantee is a_v sealed to the grantee.
+// TeamID, Tier and Scope repeat the version's, so an approval cannot be
+// read against a version of another team, tier or scope.
 type Approval struct {
 	GrantID             [16]byte
+	TeamID              [16]byte
 	ItemID              [16]byte
 	V                   uint64
+	Tier                Tier
+	Scope               string
 	Grantee             [32]byte
 	NotBefore, NotAfter int64
 	Uses                uint32
@@ -71,8 +76,11 @@ type Request struct {
 func (a Approval) Marshal() []byte {
 	var e wire.Enc
 	e.Fixed(a.GrantID[:])
+	e.Fixed(a.TeamID[:])
 	e.Fixed(a.ItemID[:])
 	e.U64(a.V)
+	e.U8(uint8(a.Tier))
+	e.String(a.Scope)
 	e.Fixed(a.Grantee[:])
 	e.U64(uint64(a.NotBefore))
 	e.U64(uint64(a.NotAfter))
@@ -90,8 +98,11 @@ func UnmarshalApproval(b []byte) (Approval, error) {
 	d := wire.NewDec(b, approvalSize)
 	var a Approval
 	copy(a.GrantID[:], d.Fixed(16))
+	copy(a.TeamID[:], d.Fixed(16))
 	copy(a.ItemID[:], d.Fixed(16))
 	a.V = d.U64()
+	a.Tier = Tier(d.U8())
+	a.Scope = d.String(maxScope)
 	copy(a.Grantee[:], d.Fixed(32))
 	a.NotBefore = int64(d.U64())
 	a.NotAfter = int64(d.U64())
@@ -103,7 +114,7 @@ func UnmarshalApproval(b []byte) (Approval, error) {
 	if err := d.Done(); err != nil {
 		return Approval{}, fmt.Errorf("%w: approval: %w", ErrMalformed, err)
 	}
-	if len(a.ShareToGrantee) != shareSize || !validText(a.Reason, maxReason, true) {
+	if len(a.ShareToGrantee) != shareSize || !validText(a.Reason, maxReason, true) || !validText(a.Scope, maxScope, false) {
 		return Approval{}, fmt.Errorf("%w: approval fields", ErrMalformed)
 	}
 	return a, nil
@@ -180,8 +191,8 @@ func grantShareInfo(ver *Version, grantID [16]byte, grantee [32]byte) string {
 }
 
 // Approve opens approver's own share of ver, seals a_v to grantee, and
-// signs the approval under DomainApproval. It sets app's ItemID, V,
-// Grantee, Approver and ShareToGrantee; the caller sets GrantID, the
+// signs the approval under DomainApproval. It sets app's TeamID, ItemID, V,
+// Tier, Scope, Grantee, Approver and ShareToGrantee; the caller sets GrantID, the
 // window, Uses, Rights and Reason. a_v is wiped before return. It does not
 // check the approval's validity: ValidGrant does, on every side.
 func Approve(ver Version, approver *identity.Identity, grantee identity.Public, app Approval) (wire.Signed, error) {
@@ -196,7 +207,7 @@ func Approve(ver Version, approver *identity.Identity, grantee identity.Public, 
 		return wire.Signed{}, err
 	}
 	defer secmem.Wipe(a)
-	app.ItemID, app.V = ver.ItemID, ver.V
+	app.TeamID, app.ItemID, app.V, app.Tier, app.Scope = ver.TeamID, ver.ItemID, ver.V, ver.Tier, ver.Scope
 	app.Grantee = wire.KeyID(grantee.Sign)
 	app.Approver = wire.KeyID(approver.Public().Sign)
 	if app.ShareToGrantee, err = identity.SealTo(grantee.Enc, grantShareInfo(&ver, app.GrantID, app.Grantee), a); err != nil {
@@ -248,7 +259,7 @@ func ceilingFor(tier Tier, ceiling map[Tier]time.Duration) (time.Duration, error
 //   - ver's tier is implemented (TierTop: ErrNotImplemented);
 //   - exactly one approval (ErrNoGrant), under DomainApproval, well formed,
 //     whose body names its signer as approver, signed by that member's key,
-//     for ver's item and version, with rights use or use+edit (ErrNoGrant;
+//     for ver's team, item, version, tier and scope, with rights use or use+edit (ErrNoGrant;
 //     an approver unknown to st: ErrNotAdmin);
 //   - the approver is not the grantee (ErrSelfApproval);
 //   - the approver is an admin of ver.Scope: a scope admin or a team admin
@@ -291,8 +302,8 @@ func ValidGrant(st *teamlog.State, ver Version, apps []wire.Signed, now time.Tim
 	if err := s.Verify(m.Public.Sign); err != nil {
 		return Approval{}, fmt.Errorf("%w: %w", ErrNoGrant, err)
 	}
-	if app.ItemID != ver.ItemID || app.V != ver.V {
-		return Approval{}, fmt.Errorf("%w: approval is for another item or version", ErrNoGrant)
+	if app.TeamID != ver.TeamID || app.ItemID != ver.ItemID || app.V != ver.V || app.Tier != ver.Tier || app.Scope != ver.Scope {
+		return Approval{}, fmt.Errorf("%w: approval is for another team, item, version, tier or scope", ErrNoGrant)
 	}
 	if app.Rights != RightsUse && app.Rights != RightsEdit {
 		return Approval{}, fmt.Errorf("%w: rights %d", ErrNoGrant, app.Rights)

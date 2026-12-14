@@ -54,7 +54,9 @@ func FuzzSignedObjects(f *testing.F) {
 			}
 		case 3:
 			if s, err := wire.UnmarshalSigned(b); err == nil {
-				_, _ = VerifyVersion(w.st, s, nil)
+				_, _ = AcceptVersion(w.st, s, nil, nil, now, nil)
+				_, _ = AcceptVersion(w.st, s, &ver, []wire.Signed{as}, now, nil)
+				_, _ = VerifyStored(testTeam, s, w.sa.Public().Sign)
 			}
 		case 4:
 			if s, err := wire.UnmarshalSigned(b); err == nil {

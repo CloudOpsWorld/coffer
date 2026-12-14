@@ -22,14 +22,17 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/ed25519"
 	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -63,6 +66,7 @@ var (
 	ErrBadVersion     = errors.New("items: bad version")
 	ErrMalformed      = errors.New("items: malformed encoding")
 	ErrNotAdmin       = errors.New("items: not an admin of the scope")
+	ErrNeedsTwoAdmins = errors.New("items: this change needs two admins (not in this slice)")
 )
 
 const (
@@ -212,8 +216,7 @@ func randKey() ([]byte, error) {
 // NewVersion encrypts content as version v of an item. It generates fresh
 // D and a, seals a to every admin in admins, computes W, and wipes D and a
 // before returning. admins must be the admins of the scope (its scope
-// admins plus the team admins); VerifyVersion refuses a share to anyone
-// else. author is recorded as the author; sign the result with Sign.
+// admins plus the team admins); AcceptVersion refuses any other set. author is recorded as the author; sign the result with Sign.
 func NewVersion(teamID, itemID [16]byte, scope string, v uint64, tier Tier, content []byte, admins []identity.Public, author *identity.Identity) (Version, error) {
 	if err := checkTier(tier); err != nil {
 		return Version{}, err
@@ -277,7 +280,7 @@ func NewVersion(teamID, itemID [16]byte, scope string, v uint64, tier Tier, cont
 
 // OpenVersion decrypts ver's content with a (a_v, from ShareOf or
 // GranteeShare) and w (W_v, from the server). It uses only the w given,
-// never ver.W. Every failure is ErrOpen (or ErrNotImplemented / ErrTier).
+// never ver.W, and w must match ver.WSum (a zero WSum is refused). Every failure is ErrOpen (or ErrNotImplemented / ErrTier).
 // D is wiped before return; the caller owns and wipes the content.
 func OpenVersion(ver Version, a []byte, w []byte) (content []byte, err error) {
 	if err := checkTier(ver.Tier); err != nil {
@@ -286,10 +289,8 @@ func OpenVersion(ver Version, a []byte, w []byte) (content []byte, err error) {
 	if len(a) != keySize || len(w) != wSize {
 		return nil, ErrOpen
 	}
-	if ver.WSum != ([32]byte{}) {
-		if s := sha256.Sum256(w); subtle.ConstantTimeCompare(s[:], ver.WSum[:]) != 1 {
-			return nil, ErrOpen
-		}
+	if s := sha256.Sum256(w); ver.WSum == ([32]byte{}) || subtle.ConstantTimeCompare(s[:], ver.WSum[:]) != 1 {
+		return nil, ErrOpen
 	}
 	wk, err := wrapKey(a, ver.TeamID, ver.ItemID, ver.V)
 	if err != nil {
@@ -375,7 +376,7 @@ func (ver Version) Marshal() []byte {
 
 // UnmarshalVersion strictly decodes a version body: bounded, canonical
 // (share key ids strictly ascending, exact share size), no trailing bytes.
-// It does not check signatures or eligibility; see VerifyVersion.
+// It does not check signatures or eligibility; see AcceptVersion and VerifyStored.
 func UnmarshalVersion(b []byte) (Version, error) {
 	d := wire.NewDec(b, maxBody)
 	var ver Version
@@ -409,7 +410,7 @@ func UnmarshalVersion(b []byte) (Version, error) {
 	if err := d.Done(); err != nil {
 		return Version{}, fmt.Errorf("%w: version: %w", ErrMalformed, err)
 	}
-	if !validText(ver.Scope, maxScope, false) || len(ver.Ciphertext) < nonceSize+tagSize {
+	if !validText(ver.Scope, maxScope, false) || len(ver.Ciphertext) < nonceSize+tagSize || ver.WSum == ([32]byte{}) {
 		return Version{}, fmt.Errorf("%w: version fields", ErrMalformed)
 	}
 	return ver, nil
@@ -449,25 +450,10 @@ func inScope(st *teamlog.State, scope string, id [32]byte) bool {
 	return slices.Contains(m.Scopes, scope) || isScopeAdmin(st, scope, id)
 }
 
-// VerifyVersion checks a signed version against st, the team state at the
-// time of checking, and returns it (with W nil: fetch W from the server and
-// check it with CheckW). It checks: the domain; the body; the team id; the
-// tier; that the scope exists; that the signer is the author, a member, and
-// signed it; that every share is addressed to an admin of the scope; and
-// that the author may write it:
-//
-//   - an admin of the scope (spec §9.1: create an item, raise its tier), or
-//   - the grantee of edit, a use+edit approval for version V-1 of the same
-//     item, who is in the scope. The caller must already have validated
-//     edit with ValidGrant against version V-1 (spec §6.4); VerifyVersion
-//     checks only that it names this author, item, version and rights.
-//
-// Errors wrap ErrBadVersion, ErrMalformed, ErrNotAdmin, ErrTier or
-// ErrNotImplemented.
-func VerifyVersion(st *teamlog.State, s wire.Signed, edit *Approval) (Version, error) {
-	if st == nil {
-		return Version{}, fmt.Errorf("%w: no state", ErrBadVersion)
-	}
+// decodeSigned is the checks shared by AcceptVersion and VerifyStored: the
+// domain, a strict body (which refuses a zero WSum), an implemented tier,
+// the team id, V ≥ 1, and that the signer is the author.
+func decodeSigned(teamID [16]byte, s wire.Signed) (Version, error) {
 	if s.Domain != DomainVersion {
 		return Version{}, fmt.Errorf("%w: domain %q", ErrBadVersion, s.Domain)
 	}
@@ -478,14 +464,84 @@ func VerifyVersion(st *teamlog.State, s wire.Signed, edit *Approval) (Version, e
 	if err := checkTier(ver.Tier); err != nil {
 		return Version{}, err
 	}
-	if ver.TeamID != st.TeamID || ver.V == 0 {
+	if ver.TeamID != teamID || ver.V == 0 {
 		return Version{}, fmt.Errorf("%w: other team or version 0", ErrBadVersion)
-	}
-	if _, ok := st.Scopes[ver.Scope]; !ok {
-		return Version{}, fmt.Errorf("%w: no scope %q", ErrBadVersion, ver.Scope)
 	}
 	if s.Signer != ver.Author {
 		return Version{}, fmt.Errorf("%w: signer is not the author", ErrBadVersion)
+	}
+	return ver, nil
+}
+
+// VerifyStored checks a version that was already accepted (AcceptVersion)
+// when it is read back: the domain, the strict body, a non-zero WSum, the
+// tier, the team id, and the author's signature with authorPub, the key the
+// log recorded for ver.Author (the caller looks it up in the log history:
+// the author may have left since). It checks no current membership: that
+// was checked against the log when the version was accepted. Content stays
+// bound to team, item, version, tier and scope by the AEAD AAD, which
+// OpenVersion checks.
+func VerifyStored(teamID [16]byte, s wire.Signed, authorPub ed25519.PublicKey) (Version, error) {
+	ver, err := decodeSigned(teamID, s)
+	if err != nil {
+		return Version{}, err
+	}
+	if err := s.Verify(authorPub); err != nil {
+		return Version{}, fmt.Errorf("%w: %w", ErrBadVersion, err)
+	}
+	return ver, nil
+}
+
+// scopeAdminSet is the admins of scope in st: its scope admins plus the
+// team admins, each a member (as isScopeAdmin counts them).
+func scopeAdminSet(st *teamlog.State, scope string) map[[32]byte]bool {
+	out := make(map[[32]byte]bool)
+	for id := range st.TeamAdmins {
+		if isScopeAdmin(st, scope, id) {
+			out[id] = true
+		}
+	}
+	for id := range st.Scopes[scope] {
+		if isScopeAdmin(st, scope, id) {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+// AcceptVersion is the write-time check for a new version, strict against
+// st, the team state now. prev is the current accepted version of the item
+// (nil only when creating it). editApps and ceiling are the grant of a
+// non-admin editor, checked with ValidGrant(st, *prev, editApps, now,
+// ceiling). It returns the version with W nil; the server then checks W
+// with CheckW before storing it. It refuses:
+//
+//   - a wrong domain, a malformed body, a zero WSum, an unknown or top tier,
+//     another team, a signer who is not the author, an author who is not a
+//     member, or a bad signature (ErrBadVersion, ErrMalformed, ErrTier,
+//     ErrNotImplemented);
+//   - a scope that does not exist (ErrBadVersion);
+//   - prev == nil and V ≠ 1, or an author who is not an admin of the scope
+//     (spec §9.1: 1 admin creates an item) (ErrBadVersion, ErrNotAdmin);
+//   - with prev: another team, item or V ≠ prev.V+1 (ErrBadVersion); another
+//     scope (a move needs 2 admins, spec §9.1; not in this slice) or a lower
+//     tier (2 admins) (ErrNeedsTwoAdmins); a higher tier by a non-admin
+//     (ErrNotAdmin);
+//   - a non-admin author without a valid grant for prev (ValidGrant's
+//     errors) whose approval has rights use+edit and names the author as
+//     grantee (ErrNotAdmin);
+//   - shares whose key set is not exactly the scope's current admins
+//     (a non-admin: ErrNotAdmin; a missing admin: ErrBadVersion).
+func AcceptVersion(st *teamlog.State, s wire.Signed, prev *Version, editApps []wire.Signed, now time.Time, ceiling map[Tier]time.Duration) (Version, error) {
+	if st == nil {
+		return Version{}, fmt.Errorf("%w: no state", ErrBadVersion)
+	}
+	ver, err := decodeSigned(st.TeamID, s)
+	if err != nil {
+		return Version{}, err
+	}
+	if _, ok := st.Scopes[ver.Scope]; !ok {
+		return Version{}, fmt.Errorf("%w: no scope %q", ErrBadVersion, ver.Scope)
 	}
 	m, ok := st.Members[ver.Author]
 	if !ok {
@@ -494,20 +550,45 @@ func VerifyVersion(st *teamlog.State, s wire.Signed, edit *Approval) (Version, e
 	if err := s.Verify(m.Public.Sign); err != nil {
 		return Version{}, fmt.Errorf("%w: %w", ErrBadVersion, err)
 	}
-	if !isScopeAdmin(st, ver.Scope, ver.Author) {
-		ok := edit != nil && edit.Grantee == ver.Author && edit.ItemID == ver.ItemID &&
-			edit.V == ver.V-1 && edit.Rights == RightsEdit && inScope(st, ver.Scope, ver.Author)
-		if !ok {
-			return Version{}, fmt.Errorf("%w: author may not write this version", ErrNotAdmin)
+	admin := isScopeAdmin(st, ver.Scope, ver.Author)
+	if prev == nil {
+		if ver.V != 1 {
+			return Version{}, fmt.Errorf("%w: a new item starts at version 1", ErrBadVersion)
+		}
+		if !admin {
+			return Version{}, fmt.Errorf("%w: only an admin of the scope creates an item", ErrNotAdmin)
+		}
+	} else {
+		if ver.TeamID != prev.TeamID || ver.ItemID != prev.ItemID || prev.V == math.MaxUint64 || ver.V != prev.V+1 {
+			return Version{}, fmt.Errorf("%w: not the next version of the item", ErrBadVersion)
+		}
+		if ver.Scope != prev.Scope {
+			return Version{}, fmt.Errorf("%w: moving an item to another scope", ErrNeedsTwoAdmins)
+		}
+		if ver.Tier < prev.Tier {
+			return Version{}, fmt.Errorf("%w: lowering an item's tier", ErrNeedsTwoAdmins)
+		}
+		if ver.Tier > prev.Tier && !admin {
+			return Version{}, fmt.Errorf("%w: only an admin of the scope raises a tier", ErrNotAdmin)
+		}
+		if !admin {
+			app, err := ValidGrant(st, *prev, editApps, now, ceiling)
+			if err != nil {
+				return Version{}, err
+			}
+			if app.Rights != RightsEdit || app.Grantee != ver.Author {
+				return Version{}, fmt.Errorf("%w: no use+edit grant for the author", ErrNotAdmin)
+			}
 		}
 	}
-	if len(ver.Shares) == 0 {
-		return Version{}, fmt.Errorf("%w: no shares", ErrBadVersion)
-	}
+	want := scopeAdminSet(st, ver.Scope)
 	for k := range ver.Shares {
-		if !isScopeAdmin(st, ver.Scope, k) {
+		if !want[k] {
 			return Version{}, fmt.Errorf("%w: share to a non-admin", ErrNotAdmin)
 		}
+	}
+	if len(ver.Shares) != len(want) {
+		return Version{}, fmt.Errorf("%w: shares must go to every admin of the scope", ErrBadVersion)
 	}
 	return ver, nil
 }

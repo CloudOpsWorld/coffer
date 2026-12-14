@@ -31,6 +31,15 @@ func approve(t testing.TB, ver Version, approver *identity.Identity, grantee ide
 // client): the share field is filler of the right size.
 func forge(signer *identity.Identity, ver Version, grantee *identity.Identity, app Approval) wire.Signed {
 	app.ItemID, app.V = ver.ItemID, ver.V
+	if app.TeamID == ([16]byte{}) {
+		app.TeamID = ver.TeamID
+	}
+	if app.Tier == 0 {
+		app.Tier = ver.Tier
+	}
+	if app.Scope == "" {
+		app.Scope = ver.Scope
+	}
 	app.Grantee, app.Approver = kid(grantee), kid(signer)
 	app.ShareToGrantee = bytes.Repeat([]byte{0x5a}, shareSize)
 	return wire.Sign(signer.Sign, DomainApproval, app.Marshal())
@@ -137,6 +146,9 @@ func TestValidGrantRules(t *testing.T) {
 		{"overflowing window", sen, []wire.Signed{approve(t, sen, w.sa, w.m1.Public(), wrap)}, now, DefaultCeilings, ErrCeiling},
 		{"sensitive no reason", sen, []wire.Signed{approve(t, sen, w.sa, w.m1.Public(), noReason)}, now, DefaultCeilings, ErrReasonRequired},
 		{"blank reason is malformed", sen, []wire.Signed{forge(w.sa, sen, w.m1, blankReason)}, now, DefaultCeilings, ErrNoGrant},
+		{"approval names another team", std, []wire.Signed{forge(w.sa, std, w.m1, func() Approval { a := base; a.TeamID = [16]byte{0xff}; return a }())}, now, DefaultCeilings, ErrNoGrant},
+		{"approval names another tier", sen, []wire.Signed{forge(w.sa, sen, w.m1, func() Approval { a := base; a.Tier = TierStandard; return a }())}, now, DefaultCeilings, ErrNoGrant},
+		{"approval names another scope", std, []wire.Signed{forge(w.sa, std, w.m1, func() Approval { a := base; a.Scope = "eng"; return a }())}, now, DefaultCeilings, ErrNoGrant},
 		{"top tier", topVer, []wire.Signed{good}, now, DefaultCeilings, ErrNotImplemented},
 	}
 	for _, c := range cases {
@@ -251,7 +263,7 @@ func TestRequestSignVerify(t *testing.T) {
 }
 
 func TestApprovalMarshalStrict(t *testing.T) {
-	app := Approval{GrantID: [16]byte{1}, ItemID: testItem, V: 2, Grantee: [32]byte{3}, NotBefore: -5, NotAfter: 99, Uses: 1, Rights: RightsEdit, Reason: "r", Approver: [32]byte{4}, ShareToGrantee: bytes.Repeat([]byte{5}, shareSize)}
+	app := Approval{GrantID: [16]byte{1}, TeamID: testTeam, ItemID: testItem, V: 2, Tier: TierSensitive, Scope: testScope, Grantee: [32]byte{3}, NotBefore: -5, NotAfter: 99, Uses: 1, Rights: RightsEdit, Reason: "r", Approver: [32]byte{4}, ShareToGrantee: bytes.Repeat([]byte{5}, shareSize)}
 	b := app.Marshal()
 	got, err := UnmarshalApproval(b)
 	if err != nil {
