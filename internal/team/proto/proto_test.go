@@ -3,6 +3,7 @@ package proto
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"reflect"
 	"testing"
 
@@ -90,5 +91,52 @@ func TestCaps(t *testing.T) {
 	}
 	if e := (&Error{Code: CodeConflict}); !e.Retryable() {
 		t.Fatal("conflict not retryable")
+	}
+}
+
+// TestHostileCounts: a body claiming a huge count is refused with
+// ErrTooLong before any loop runs, in bounded time and allocation (a
+// count over its cap used to fail the decoder but still run the loop up
+// to 2^32 times).
+func TestHostileCounts(t *testing.T) {
+	u32 := func(prefix []byte, n uint32) []byte {
+		var e wire.Enc
+		e.Fixed(prefix)
+		e.U32(n)
+		return e.Out()
+	}
+	u16 := func(prefix []byte, n uint16) []byte {
+		var e wire.Enc
+		e.Fixed(prefix)
+		e.U16(n)
+		return e.Out()
+	}
+	var z16 [16]byte
+	ch := head(t, 0)
+	cs := MarshalCoSigned(ch)
+	csPrefix := cs[:len(cs)-2]                                    // up to the witness count
+	syncPrefix := append(append([]byte{}, make([]byte, 8)...), 0) // LogSize, no head
+	var mailPrefix wire.Enc
+	mailPrefix.Fixed(syncPrefix)
+	mailPrefix.U16(0) // no handovers
+	cases := map[string]func() error{
+		"LogEntries": func() error { _, err := UnmarshalLogEntries(u32(nil, ^uint32(0))); return err },
+		"GetProofs":  func() error { _, err := UnmarshalGetProofs(u32(z16[:], ^uint32(0))); return err },
+		"Proofs":     func() error { _, err := UnmarshalProofs(u32(nil, ^uint32(0))); return err },
+		"Proofs path": func() error {
+			_, err := UnmarshalProofs(u16(u32(nil, 1), 0xffff)) // one path claiming 65535 hashes
+			return err
+		},
+		"SyncResp handovers": func() error { _, err := UnmarshalSyncResp(u16(syncPrefix, 0xffff)); return err },
+		"SyncResp mail":      func() error { _, err := UnmarshalSyncResp(u16(mailPrefix.Out(), 0xffff)); return err },
+		"CoSigned":           func() error { _, err := UnmarshalCoSigned(u16(csPrefix, 0xffff)); return err },
+	}
+	for name, dec := range cases {
+		if err := dec(); !errors.Is(err, wire.ErrTooLong) {
+			t.Errorf("%s: %v, want ErrTooLong", name, err)
+		}
+		if a := testing.AllocsPerRun(5, func() { dec() }); a > 64 {
+			t.Errorf("%s: %.0f allocations for a refused count", name, a)
+		}
 	}
 }

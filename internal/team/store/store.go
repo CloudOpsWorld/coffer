@@ -1010,10 +1010,10 @@ func (s *Store) KnockKeys() ([]KnockKey, error) {
 	d := wire.NewDec(plain, maxSmallFile)
 	n := d.U32()
 	if n > 64 {
-		d.Fail(wire.ErrTooLong)
+		return nil, fmt.Errorf("%w: knock keys: %v", ErrCorrupt, wire.ErrTooLong)
 	}
 	var out []KnockKey
-	for i := uint32(0); i < n; i++ {
+	for i := uint32(0); i < n && d.Err() == nil; i++ {
 		out = append(out, KnockKey{Key: d.Bytes(64), Created: int64(d.U64())})
 	}
 	if err := d.Done(); err != nil {

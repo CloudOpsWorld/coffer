@@ -393,3 +393,25 @@ func TestLogGapIsCorrupt(t *testing.T) {
 		t.Fatalf("gap in the log: %v", err)
 	}
 }
+
+// TestKnockKeysHostileCount: a knock-key file claiming 2^32-1 keys is
+// refused at once (it must still be sealed under the storage key, so only
+// someone holding that key could write one; refused anyway).
+func TestKnockKeysHostileCount(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir, key32(t))
+	defer s.Close()
+	sealed, err := s.seal([]byte{0xff, 0xff, 0xff, 0xff}, knockAAD)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAtomic(filepath.Join(dir, "knock"), sealed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.KnockKeys(); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("hostile count: %v", err)
+	}
+	if a := testing.AllocsPerRun(5, func() { s.KnockKeys() }); a > 64 {
+		t.Fatalf("%.0f allocations", a)
+	}
+}

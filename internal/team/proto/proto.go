@@ -243,10 +243,10 @@ func UnmarshalLogEntries(b []byte) (LogEntries, error) {
 	d := wire.NewDec(b, MaxFrame)
 	n := d.U32()
 	if n > MaxLogBatch {
-		d.Fail(wire.ErrTooLong)
+		return LogEntries{}, wire.ErrTooLong
 	}
 	var r LogEntries
-	for i := uint32(0); i < n; i++ {
+	for i := uint32(0); i < n && d.Err() == nil; i++ {
 		x := d.Bytes(MaxLogEntry)
 		if x == nil {
 			break
@@ -299,9 +299,9 @@ func UnmarshalGetProofs(b []byte) (GetProofs, error) {
 	r := GetProofs{Size: d.U64(), OldSize: d.U64()}
 	n := d.U32()
 	if n > MaxProofIndices {
-		d.Fail(wire.ErrTooLong)
+		return GetProofs{}, wire.ErrTooLong
 	}
-	for i := uint32(0); i < n; i++ {
+	for i := uint32(0); i < n && d.Err() == nil; i++ {
 		r.Indices = append(r.Indices, d.U64())
 	}
 	return r, d.Done()
@@ -327,7 +327,7 @@ func getPath(d *wire.Dec) [][32]byte {
 		return nil
 	}
 	p := make([][32]byte, 0, n)
-	for i := uint16(0); i < n; i++ {
+	for i := uint16(0); i < n && d.Err() == nil; i++ {
 		var h [32]byte
 		copy(h[:], d.Fixed(32))
 		p = append(p, h)
@@ -349,10 +349,10 @@ func UnmarshalProofs(b []byte) (Proofs, error) {
 	d := wire.NewDec(b, MaxFrame)
 	n := d.U32()
 	if n > MaxProofIndices {
-		d.Fail(wire.ErrTooLong)
+		return Proofs{}, wire.ErrTooLong
 	}
 	var r Proofs
-	for i := uint32(0); i < n; i++ {
+	for i := uint32(0); i < n && d.Err() == nil; i++ {
 		r.Inclusion = append(r.Inclusion, getPath(d))
 	}
 	r.Consistency = getPath(d)
@@ -427,9 +427,9 @@ func UnmarshalSyncResp(b []byte) (SyncResp, error) {
 	r := SyncResp{LogSize: d.U64(), Head: getOptHead(d)}
 	n := d.U16()
 	if n > MaxHandovers {
-		d.Fail(wire.ErrTooLong)
+		return SyncResp{}, wire.ErrTooLong
 	}
-	for i := uint16(0); i < n; i++ {
+	for i := uint16(0); i < n && d.Err() == nil; i++ {
 		ch, err := UnmarshalCoSigned(d.Bytes(maxCoSigned))
 		if err != nil {
 			d.Fail(err)
@@ -439,9 +439,9 @@ func UnmarshalSyncResp(b []byte) (SyncResp, error) {
 	}
 	m := d.U16()
 	if m > MaxMail {
-		d.Fail(wire.ErrTooLong)
+		return SyncResp{}, wire.ErrTooLong
 	}
-	for i := uint16(0); i < m; i++ {
+	for i := uint16(0); i < m && d.Err() == nil; i++ {
 		r.Mail = append(r.Mail, Mail{Seq: d.U64(), Kind: d.U8(), Body: d.Bytes(MaxMailBody)})
 	}
 	r.Next = d.U64()
@@ -694,9 +694,9 @@ func UnmarshalCoSigned(b []byte) (teamlog.CoSigned, error) {
 	ch.Server = getSig(d)
 	n := d.U16()
 	if n > MaxWitnessSigs {
-		d.Fail(wire.ErrTooLong)
+		return teamlog.CoSigned{}, wire.ErrTooLong
 	}
-	for i := uint16(0); i < n; i++ {
+	for i := uint16(0); i < n && d.Err() == nil; i++ {
 		ch.Witnesses = append(ch.Witnesses, getSig(d))
 	}
 	if err := d.Done(); err != nil {

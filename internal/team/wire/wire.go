@@ -135,6 +135,11 @@ func (d *Dec) Fail(err error) {
 	}
 }
 
+// Err reports the first error recorded so far (nil if none). Count loops
+// check it to stop at the first failure instead of running to a hostile
+// count.
+func (d *Dec) Err() error { return d.err }
+
 // Done reports the first error, or ErrTrailing if input remains.
 func (d *Dec) Done() error {
 	if d.err != nil {
