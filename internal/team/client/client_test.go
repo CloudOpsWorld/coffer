@@ -189,7 +189,7 @@ func (tm *team) admit(name, scope string) *Client {
 	if err := tm.cl["alice"].Invite(ctx(tm.t), token, knock, tm.f.Clock.Now().Add(time.Hour), scope); err != nil {
 		tm.t.Fatal(err)
 	}
-	if err := Join(ctx(tm.t), Endpoint{Addr: tm.f.Addr, Node: tm.f.Node, Knock: knock}, id.Sign, token, id.Public(), name); err != nil {
+	if err := Join(ctx(tm.t), Endpoint{Addr: tm.f.Addr, Node: tm.f.Node, Knock: knock}, id, token, name); err != nil {
 		tm.t.Fatalf("join: %v", err)
 	}
 	if r := tm.sync("alice"); r.Joins != 1 {
@@ -964,5 +964,47 @@ func TestClientApprovalNotAckedOnFetchFailure(t *testing.T) {
 	}
 	if g := tm.sync("carol"); len(g.Granted) != 1 {
 		t.Fatalf("approval not redelivered: %+v", g)
+	}
+}
+
+// TestDescribeJoinChecks: a join request's invite approval counts only if
+// signed by a current team admin (or an admin of the scope it names), if
+// the request came before the approval's NotAfter, and if the newcomer
+// signed its claim over that approval's token hash.
+func TestDescribeJoinChecks(t *testing.T) {
+	tm := newTeam(t)
+	tm.scope("ops")
+	tm.admit("carol", "ops")
+	tm.sync("alice")
+	newcomer := tm.newID("dana")
+	now := tm.f.Clock.Now().Unix()
+	approval := func(by *identity.Identity, tokenHash [32]byte, notAfter int64, scope string) []byte {
+		a := proto.InviteApproval{TeamID: tm.teamID, TokenHash: tokenHash, NotAfter: notAfter, Scope: scope}.Marshal()
+		return wire.Sign(by.Sign, proto.DomainInvite, a).Marshal()
+	}
+	claimSig := func(tokenHash [32]byte) []byte {
+		c := proto.JoinClaim{TeamID: tm.teamID, TokenHash: tokenHash, Public: newcomer.Public().Marshal(), Name: "dana"}.Marshal()
+		return wire.Sign(newcomer.Sign, proto.DomainJoin, c).Sig
+	}
+	h1, h2 := [32]byte{1}, [32]byte{2}
+	join := func(app []byte, at int64, sig []byte) error {
+		_, err := tm.cl["alice"].DescribeJoin(proto.Join{Public: newcomer.Public().Marshal(), Name: "dana", Time: at, Invite: app, Sig: sig}.Marshal())
+		return err
+	}
+	if err := join(approval(tm.ids["alice"], h1, now+3600, "ops"), now, claimSig(h1)); err != nil {
+		t.Fatalf("good request: %v", err)
+	}
+	cases := map[string]error{
+		"member-signed":     join(approval(tm.ids["carol"], h1, now+3600, "ops"), now, claimSig(h1)),
+		"member, scopeless": join(approval(tm.ids["carol"], h1, now+3600, ""), now, claimSig(h1)),
+		"expired":           join(approval(tm.ids["alice"], h1, now, "ops"), now+1, claimSig(h1)),
+		"future time":       join(approval(tm.ids["alice"], h1, now+99999, "ops"), now+3600, claimSig(h1)),
+		"another invite":    join(approval(tm.ids["alice"], h1, now+3600, "ops"), now, claimSig(h2)),
+		"no claim":          join(approval(tm.ids["alice"], h1, now+3600, "ops"), now, nil),
+	}
+	for name, err := range cases {
+		if !errors.Is(err, ErrInvite) {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }

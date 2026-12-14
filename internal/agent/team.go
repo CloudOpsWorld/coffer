@@ -1518,7 +1518,7 @@ func (s *Server) opTeamJoin(ctx context.Context, r policy.Requester, q *Request)
 	ep := client.Endpoint{Addr: ic.Addr, Node: ed25519.PublicKey(ic.Node), Knock: ic.Knock, Dial: s.teamDial}
 	cctx, cancel := s.teamCtx(ctx, closes)
 	defer cancel()
-	err = client.Join(cctx, ep, id.Sign, ic.Token, id.Public(), name)
+	err = client.Join(cctx, ep, id, ic.Token, name)
 	if err != nil && s.closes.Load() != closes {
 		err = ErrLocked
 	}

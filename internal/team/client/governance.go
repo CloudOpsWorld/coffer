@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -397,8 +398,14 @@ func Bootstrap(ctx context.Context, ep Endpoint, signer crypto.Signer, token [32
 
 // Join sends a newcomer's join request with an invite token; the team
 // admins see it in their inbox and propose adding the newcomer.
-func Join(ctx context.Context, ep Endpoint, signer crypto.Signer, token [32]byte, pub identity.Public, name string) error {
-	_, err := ep.call(ctx, signer,
-		[2]any{proto.TypeJoinRequest, proto.JoinRequest{Token: token, Public: pub.Marshal(), Name: name}.Marshal()})
+// The request carries the newcomer's signature of its JoinClaim (this
+// team, the token's hash, its identity and name), which binds it to this
+// invite's approval.
+func Join(ctx context.Context, ep Endpoint, id *identity.Identity, token [32]byte, name string) error {
+	pub := id.Public().Marshal()
+	claim := proto.JoinClaim{TeamID: id.TeamID, TokenHash: sha256.Sum256(token[:]), Public: pub, Name: name}.Marshal()
+	sig := wire.Sign(id.Sign, proto.DomainJoin, claim)
+	_, err := ep.call(ctx, id.Sign,
+		[2]any{proto.TypeJoinRequest, proto.JoinRequest{Token: token, Public: pub, Name: name, Sig: sig.Sig}.Marshal()})
 	return err
 }

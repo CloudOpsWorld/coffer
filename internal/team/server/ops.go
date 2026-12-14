@@ -751,6 +751,10 @@ func (s *Server) joinRequest(ss *session, body []byte, now time.Time) *proto.Err
 		return proto.Errf(proto.CodeRefused, "join: the identity is not this connection's key")
 	}
 	h := sha256.Sum256(r.Token[:])
+	claim := proto.JoinClaim{TeamID: s.cur.TeamID, TokenHash: h, Public: r.Public, Name: r.Name}.Marshal()
+	if (wire.Signed{Alg: wire.AlgEd25519, Signer: ss.id, Domain: proto.DomainJoin, Body: claim, Sig: r.Sig}).Verify(pub.Sign) != nil {
+		return proto.Errf(proto.CodeRefused, "join: the request is not signed by the newcomer for this invite")
+	}
 	switch err := s.st.InviteValid(h, now); {
 	case errors.Is(err, store.ErrNotFound):
 		return proto.Errf(proto.CodeNotFound, "join: unknown or used invite")
@@ -773,7 +777,7 @@ func (s *Server) joinRequest(ss *session, body []byte, now time.Time) *proto.Err
 			maps.Copy(to, s.cur.Scopes[a.Scope])
 		}
 	}
-	j := proto.Join{Public: r.Public, Name: r.Name, Time: now.Unix(), Invite: approval}.Marshal()
+	j := proto.Join{Public: r.Public, Name: r.Name, Time: now.Unix(), Invite: approval, Sig: r.Sig}.Marshal()
 	delivered := 0
 	for id, ok := range to {
 		if ok && s.deliver(id, proto.MailJoin, j) == nil {

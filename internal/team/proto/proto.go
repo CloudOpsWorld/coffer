@@ -117,7 +117,7 @@ var maxBody = map[uint16]int{
 	TypeFetchW:       16,
 	TypePostAudit:    4 + MaxAuditEvent,
 	TypeInvite:       4 + MaxInviteApproval + 4 + InviteKnockSize,
-	TypeJoinRequest:  32 + 4 + 2048 + 4 + MaxName,
+	TypeJoinRequest:  32 + 4 + 2048 + 4 + MaxName + 4 + 64,
 	TypeCoSign:       4 + maxSig,
 	TypeKnockKey:     0,
 	TypeMailAck:      8,
@@ -699,6 +699,32 @@ type JoinRequest struct {
 	Token  [32]byte
 	Public []byte // identity.Public.Marshal
 	Name   string
+	Sig    []byte // the newcomer's signature of its JoinClaim (DomainJoin)
+}
+
+// DomainJoin is the signature domain of a newcomer's JoinClaim.
+const DomainJoin = "team/join"
+
+// JoinClaim is what a newcomer signs with its identity key: this team,
+// the invite it answers (its token's SHA-256), its identity and its name.
+// It binds the join request to one invite approval: the admins check the
+// signature against the approval's token hash, so a server cannot attach
+// another invite's approval to the request.
+type JoinClaim struct {
+	TeamID    [16]byte
+	TokenHash [32]byte
+	Public    []byte
+	Name      string
+}
+
+func (c JoinClaim) Marshal() []byte {
+	var e wire.Enc
+	e.U8(1)
+	e.Fixed(c.TeamID[:])
+	e.Fixed(c.TokenHash[:])
+	e.Bytes(c.Public)
+	e.String(c.Name)
+	return e.Out()
 }
 
 func (r JoinRequest) Marshal() []byte {
@@ -706,6 +732,7 @@ func (r JoinRequest) Marshal() []byte {
 	e.Fixed(r.Token[:])
 	e.Bytes(r.Public)
 	e.String(r.Name)
+	e.Bytes(r.Sig)
 	return e.Out()
 }
 
@@ -715,10 +742,11 @@ func UnmarshalJoinRequest(b []byte) (JoinRequest, error) {
 	copy(r.Token[:], d.Fixed(32))
 	r.Public = d.Bytes(2048)
 	r.Name = d.String(MaxName)
+	r.Sig = d.Bytes(64)
 	if err := d.Done(); err != nil {
 		return JoinRequest{}, err
 	}
-	if !ValidName(r.Name) {
+	if !ValidName(r.Name) || len(r.Sig) != 64 {
 		return JoinRequest{}, wire.ErrTruncated
 	}
 	return r, nil
@@ -743,6 +771,7 @@ type Join struct {
 	Name   string
 	Time   int64
 	Invite []byte // the inviting admin's signed InviteApproval
+	Sig    []byte // the newcomer's JoinClaim signature (JoinRequest.Sig)
 }
 
 func (r Join) Marshal() []byte {
@@ -751,12 +780,13 @@ func (r Join) Marshal() []byte {
 	e.String(r.Name)
 	e.U64(uint64(r.Time))
 	e.Bytes(r.Invite)
+	e.Bytes(r.Sig)
 	return e.Out()
 }
 
 func UnmarshalJoin(b []byte) (Join, error) {
 	d := wire.NewDec(b, MaxMailBody)
-	r := Join{Public: d.Bytes(2048), Name: d.String(MaxName), Time: int64(d.U64()), Invite: d.Bytes(MaxInviteApproval)}
+	r := Join{Public: d.Bytes(2048), Name: d.String(MaxName), Time: int64(d.U64()), Invite: d.Bytes(MaxInviteApproval), Sig: d.Bytes(64)}
 	return r, d.Done()
 }
 

@@ -180,6 +180,13 @@ func (f *fx) closed(ss *session, typ uint16, body []byte) {
 
 func (f *fx) sess(id *identity.Identity) *session { return newSession(id.Public().Sign) }
 
+// joinReq is id's JoinRequest for token, with its signed JoinClaim.
+func joinReq(id *identity.Identity, token [32]byte, name string) []byte {
+	pub := id.Public().Marshal()
+	claim := proto.JoinClaim{TeamID: testTeam, TokenHash: sha256.Sum256(token[:]), Public: pub, Name: name}.Marshal()
+	return proto.JoinRequest{Token: token, Public: pub, Name: name, Sig: wire.Sign(id.Sign, proto.DomainJoin, claim).Sig}.Marshal()
+}
+
 // inviteReq is an Invite request: the approval of token hash h until
 // notAfter (Unix seconds) for scope, signed by id, and a fresh knock key.
 func (f *fx) inviteReq(id *identity.Identity, h [32]byte, notAfter int64, scope string) []byte {
@@ -932,14 +939,14 @@ func TestRestrictedSession(t *testing.T) {
 
 	join := func(id *identity.Identity, tok [32]byte) ([]byte, *proto.Error, bool) {
 		return call(t, f.s, f.sess(id), proto.TypeJoinRequest,
-			proto.JoinRequest{Token: tok, Public: id.Public().Marshal(), Name: "dana"}.Marshal())
+			joinReq(id, tok, "dana"))
 	}
 	if _, perr, keep := join(f.m3, [32]byte{1}); perr == nil || perr.Code != proto.CodeNotFound || keep {
 		t.Fatalf("bad token: %v keep %v", perr, keep)
 	}
 	// The identity must be the TLS key's.
 	_, perr, _ := call(t, f.s, f.sess(f.m3), proto.TypeJoinRequest,
-		proto.JoinRequest{Token: token, Public: f.m1.Public().Marshal(), Name: "dana"}.Marshal())
+		joinReq(f.m1, token, "dana"))
 	if perr == nil || perr.Code != proto.CodeRefused {
 		t.Fatalf("someone else's identity: %v", perr)
 	}
@@ -962,7 +969,7 @@ func TestRestrictedSession(t *testing.T) {
 		}
 	}
 	// Members may not send JoinRequest.
-	f.closed(f.sess(f.m1), proto.TypeJoinRequest, proto.JoinRequest{Token: token, Public: f.m1.Public().Marshal(), Name: "x"}.Marshal())
+	f.closed(f.sess(f.m1), proto.TypeJoinRequest, joinReq(f.m1, token, "x"))
 }
 
 // TestPutVersionCreationUnique (N11): an item id can be created once, in
@@ -1383,7 +1390,7 @@ func TestJoinKeepsInviteIfUndelivered(t *testing.T) {
 	var token [32]byte
 	rand.Read(token[:])
 	f.ok(f.sess(f.f1), proto.TypeInvite, f.inviteReq(f.f1, sha256.Sum256(token[:]), f.clk.Now().Add(time.Hour).Unix(), ""))
-	join := proto.JoinRequest{Token: token, Public: f.m3.Public().Marshal(), Name: "dana"}.Marshal()
+	join := joinReq(f.m3, token, "dana")
 	deliverFail = func([32]byte) bool { return true }
 	_, perr, keep := call(t, f.s, f.sess(f.m3), proto.TypeJoinRequest, join)
 	deliverFail = nil
@@ -1489,7 +1496,7 @@ func TestMailboxBounded(t *testing.T) {
 	rand.Read(token[:])
 	f.ok(f.sess(f.f1), proto.TypeInvite, f.inviteReq(f.f1, sha256.Sum256(token[:]), f.clk.Now().Add(time.Hour).Unix(), ""))
 	if _, perr, _ := call(t, f.s, f.sess(f.m3), proto.TypeJoinRequest,
-		proto.JoinRequest{Token: token, Public: f.m3.Public().Marshal(), Name: "dana"}.Marshal()); perr != nil {
+		joinReq(f.m3, token, "dana")); perr != nil {
 		t.Fatalf("join into full mailboxes: %v", perr)
 	}
 
@@ -1581,12 +1588,22 @@ func TestInviteApprovalAndKnock(t *testing.T) {
 	f.refused(f.sess(f.m1), proto.TypeInvite, f.inviteReq(f.m1, [32]byte{1}, exp, "eng"), proto.CodeNotAdmin)
 	f.refused(f.sess(f.m1), proto.TypeInvite, f.inviteReq(f.m1, [32]byte{1}, exp, ""), proto.CodeNotAdmin)
 	f.refused(f.sess(f.f1), proto.TypeInvite, f.inviteReq(f.f1, [32]byte{1}, exp, "nosuch"), proto.CodeRefused)
+	f.refused(f.sess(f.m2), proto.TypeInvite, f.inviteReq(f.m2, [32]byte{1}, exp, "ops"), proto.CodeNotAdmin) // a plain member
 
 	var token [32]byte
 	rand.Read(token[:])
 	body := f.inviteReq(f.m1, sha256.Sum256(token[:]), exp, "ops")
 	inv, _ := proto.UnmarshalInvite(body)
 	f.ok(f.sess(f.m1), proto.TypeInvite, body)
+	// A request whose claim names another invite is refused (the token
+	// stays unused).
+	var other2 [32]byte
+	other2[0] = 0x77
+	bad := proto.JoinClaim{TeamID: testTeam, TokenHash: sha256.Sum256(other2[:]), Public: f.m3.Public().Marshal(), Name: "dana"}.Marshal()
+	badReq := proto.JoinRequest{Token: token, Public: f.m3.Public().Marshal(), Name: "dana", Sig: wire.Sign(f.m3.Sign, proto.DomainJoin, bad).Sig}.Marshal()
+	if _, perr, _ := call(t, f.s, f.sess(f.m3), proto.TypeJoinRequest, badReq); perr == nil || perr.Code != proto.CodeRefused {
+		t.Fatalf("claim for another invite: %v", perr)
+	}
 	has := func(keys [][]byte) bool {
 		for _, x := range keys {
 			if bytes.Equal(x, inv.Knock) {
@@ -1599,7 +1616,7 @@ func TestInviteApprovalAndKnock(t *testing.T) {
 		t.Fatal("the invite's knock key is not (only) on the listener")
 	}
 	if _, perr, _ := call(t, f.s, f.sess(f.m3), proto.TypeJoinRequest,
-		proto.JoinRequest{Token: token, Public: f.m3.Public().Marshal(), Name: "dana"}.Marshal()); perr != nil {
+		joinReq(f.m3, token, "dana")); perr != nil {
 		t.Fatal(perr)
 	}
 	for _, adm := range []*identity.Identity{f.f1, f.f2, f.m1} {
@@ -1630,7 +1647,7 @@ func TestInviteApprovalAndKnock(t *testing.T) {
 	f.ok(f.sess(f.f1), proto.TypeInvite, body)
 	f.clk.Add(MaxInviteLife)
 	if _, perr, _ := call(t, f.s, f.sess(f.m3), proto.TypeJoinRequest,
-		proto.JoinRequest{Token: token, Public: f.m3.Public().Marshal(), Name: "dana"}.Marshal()); perr == nil || perr.Code != proto.CodeExpired {
+		joinReq(f.m3, token, "dana")); perr == nil || perr.Code != proto.CodeExpired {
 		t.Fatalf("expired invite: %v", perr)
 	}
 	f.s.tick(f.clk.Now())

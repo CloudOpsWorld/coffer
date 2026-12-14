@@ -47,11 +47,17 @@ type JoinRequestInfo struct {
 // ErrInvite: a join request whose invite approval does not verify.
 var ErrInvite = errors.New("team: the join request's invite is not signed by an admin of this team")
 
-// DescribeJoin decodes a join request from the inbox and verifies the
-// invite approval it carries: our domain (N1), this team, and a signature
-// by a key the verified log names as a member (now or before). The
-// approval is the server's to attach, so a refusal here means the server
-// or the request is not to be trusted.
+// DescribeJoin decodes a join request from the inbox and checks the
+// invite approval it carries against the verified state (the server
+// attaches it, so none of this is taken on its word):
+//   - our domain (N1), this team, a valid signature;
+//   - by a current team admin, or by a current admin of the scope the
+//     approval names (the server enforces the same at registration);
+//   - the request arrived (the server's recorded time) before the
+//     approval's NotAfter, and that time is not ahead of this computer's
+//     clock by more than teamlog.MaxHeadSkew;
+//   - the newcomer signed its JoinClaim over this approval's token hash,
+//     so the approval is the one of the invite the newcomer answered.
 func (c *Client) DescribeJoin(b []byte) (JoinRequestInfo, error) {
 	j, err := proto.UnmarshalJoin(b)
 	if err != nil {
@@ -62,19 +68,37 @@ func (c *Client) DescribeJoin(b []byte) (JoinRequestInfo, error) {
 		return JoinRequestInfo{}, err
 	}
 	out := JoinRequestInfo{Public: p, Name: j.Name, Time: time.Unix(j.Time, 0)}
+	bad := func(why string) (JoinRequestInfo, error) { return out, fmt.Errorf("%w: %s", ErrInvite, why) }
+	st := c.State()
+	if st == nil {
+		return out, ErrNoHead
+	}
 	sa, err := wire.UnmarshalSigned(j.Invite)
 	if err != nil || sa.Domain != proto.DomainInvite {
-		return out, ErrInvite
-	}
-	inviter, name, ok := c.Member(sa.Signer)
-	if !ok || sa.Verify(inviter.Sign) != nil {
-		return out, ErrInvite
+		return bad("no invite approval")
 	}
 	a, err := proto.UnmarshalInviteApproval(sa.Body)
 	if err != nil || a.TeamID != c.cfg.TeamID {
-		return out, ErrInvite
+		return bad("the approval is not for this team")
 	}
-	out.Inviter, out.InviterName, out.Scope, out.InviteEnds = sa.Signer, name, a.Scope, time.Unix(a.NotAfter, 0)
+	m, ok := st.Members[sa.Signer]
+	if !ok || sa.Verify(m.Public.Sign) != nil {
+		return bad("the approval is not signed by a current member")
+	}
+	if !st.TeamAdmins[sa.Signer] && (a.Scope == "" || !st.Scopes[a.Scope][sa.Signer]) {
+		return bad("the approval is not signed by a team admin or an admin of its scope")
+	}
+	if j.Time >= a.NotAfter {
+		return bad("the request came after the invite expired")
+	}
+	if time.Unix(j.Time, 0).After(c.Now().Add(teamlog.MaxHeadSkew)) {
+		return bad("the request's time is in the future")
+	}
+	claim := proto.JoinClaim{TeamID: c.cfg.TeamID, TokenHash: a.TokenHash, Public: j.Public, Name: j.Name}.Marshal()
+	if (wire.Signed{Alg: wire.AlgEd25519, Signer: wire.KeyID(p.Sign), Domain: proto.DomainJoin, Body: claim, Sig: j.Sig}).Verify(p.Sign) != nil {
+		return bad("the newcomer did not sign for this invite")
+	}
+	out.Inviter, out.InviterName, out.Scope, out.InviteEnds = sa.Signer, m.Name, a.Scope, time.Unix(a.NotAfter, 0)
 	return out, nil
 }
 
