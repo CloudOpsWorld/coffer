@@ -416,6 +416,13 @@ func (s *Server) putVersion(ss *session, body []byte, now time.Time) *proto.Erro
 	if err != nil {
 		return itemErr(err)
 	}
+	// A non-admin's edit grant is also bound to prev's stored share
+	// definition (items.CheckGrantDef).
+	if editGrant != nil && prev != nil && !s.isAdminOf(ss.id, acc.Scope) {
+		if perr := s.validGrantOn(*prev, editApps, now); perr != nil {
+			return perr
+		}
+	}
 	if err := items.CheckW(acc, r.W); err != nil {
 		return malformed("put version", err)
 	}
@@ -530,6 +537,30 @@ func (s *Server) currentVersion(item [16]byte) (items.Version, bool) {
 		return items.Version{}, false
 	}
 	return s.versionBody(item, v)
+}
+
+// validGrantOn is items.ValidGrant of apps for ver on the current state at
+// t, bound with items.CheckGrantDef to the stored share definition of
+// ver's epoch: the K that sets the number of approvals needed is the
+// definition's, never the approvals' claim.
+func (s *Server) validGrantOn(ver items.Version, apps []wire.Signed, t time.Time) *proto.Error {
+	g, err := items.ValidGrant(s.cur, ver, apps, t)
+	if err != nil {
+		return itemErr(err)
+	}
+	sv, err := s.st.GetVersion(ver.ItemID, ver.V)
+	if err != nil {
+		return proto.Errf(proto.CodeNoGrant, "grant: no such version")
+	}
+	wipe(sv.W)
+	def, err := items.UnmarshalShareDef(sv.Def)
+	if err != nil {
+		return internal("grant", err)
+	}
+	if err := items.CheckGrantDef(ver, def, g); err != nil {
+		return itemErr(err)
+	}
+	return nil
 }
 
 func (s *Server) versionBody(item [16]byte, v uint64) (items.Version, bool) {
@@ -650,8 +681,8 @@ func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Er
 	if app.NotBefore > now.Unix() {
 		at = time.Unix(app.NotBefore, 0)
 	}
-	if _, err := items.ValidGrant(s.cur, ver, []wire.Signed{sa}, at); err != nil {
-		return itemErr(err)
+	if perr := s.validGrantOn(ver, []wire.Signed{sa}, at); perr != nil {
+		return perr
 	}
 	if s.st.MailCount(app.Grantee) >= s.maxMailbox {
 		return proto.Errf(proto.CodeFull, "approval: the grantee's mailbox is full")
@@ -765,8 +796,8 @@ func (s *Server) fetchW(ss *session, body []byte, now time.Time) ([]byte, *proto
 	if err != nil {
 		return nil, internal("fetch", err)
 	}
-	if _, err := items.ValidGrant(s.cur, ver, []wire.Signed{sa}, now); err != nil {
-		return nil, itemErr(err)
+	if perr := s.validGrantOn(ver, []wire.Signed{sa}, now); perr != nil {
+		return nil, perr
 	}
 	if app.Uses != 0 && g.Uses >= app.Uses { // 0: unlimited within the window (R33)
 		return nil, proto.Errf(proto.CodeExhausted, "fetch: no uses left")

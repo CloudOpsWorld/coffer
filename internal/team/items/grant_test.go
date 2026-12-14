@@ -700,3 +700,61 @@ func TestApprovalMarshalStrict(t *testing.T) {
 		t.Fatal("short share accepted")
 	}
 }
+
+// TestGrantDefBinding: the K, Epoch and DefHash a grant is counted by come
+// from the version's trusted share definition, not the approvals' claim.
+// Under a policy k below the epoch's K (a later weakening), approvals
+// re-signed to claim K 1 pass ValidGrant on their own, and CheckGrantDef
+// refuses them.
+func TestGrantDefBinding(t *testing.T) {
+	w := newWorld(t)
+	b := w.versionK(t, 1, TierStandard, []byte("bound"), 2)
+	ver := b.Version
+	nb, na := window(time.Hour)
+	app := Approval{RequestID: [16]byte{6}, NotBefore: nb, NotAfter: na, Rights: RightsUse}
+	a1, a2 := approve(t, b, w.ta1, w.m1.Public(), app), approve(t, b, w.sa, w.m1.Public(), app)
+
+	g, err := ValidGrant(w.st, ver, []wire.Signed{a1, a2}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckGrantDef(ver, b.Def, g); err != nil {
+		t.Fatalf("honest 2 of 2: %v", err)
+	}
+	k1 := w.version(t, 1, TierStandard, []byte("k1"))
+	g1, err := ValidGrant(w.st, k1.Version, []wire.Signed{approve(t, k1, w.sa, w.m1.Public(), app)}, now)
+	if err != nil || CheckGrantDef(k1.Version, k1.Def, g1) != nil {
+		t.Fatalf("honest k 1: %v", err)
+	}
+
+	// The approver re-signs its honest approval with another claim.
+	resign := func(s wire.Signed, by *identity.Identity, edit func(*Approval)) wire.Signed {
+		a := decodeApp(t, s)
+		edit(&a)
+		return wire.Sign(by.Sign, DomainApproval, a.Marshal())
+	}
+	for name, edit := range map[string]func(*Approval){
+		"K 1":      func(a *Approval) { a.K = 1 },
+		"epoch":    func(a *Approval) { a.Epoch = 1 },
+		"def hash": func(a *Approval) { a.DefHash = k1.Def.Hash() },
+	} {
+		claim := resign(a1, w.ta1, edit)
+		var apps []wire.Signed
+		if name == "K 1" {
+			apps = []wire.Signed{claim} // one approval, under policy k 1
+		} else {
+			apps = []wire.Signed{claim, resign(a2, w.sa, edit)}
+		}
+		g, err := ValidGrant(w.st, ver, apps, now)
+		if err != nil {
+			t.Fatalf("%s: ValidGrant alone: %v", name, err)
+		}
+		if err := CheckGrantDef(ver, b.Def, g); !errors.Is(err, ErrMismatch) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	// A definition of another version does not bind this one.
+	if err := CheckGrantDef(ver, k1.Def, g); !errors.Is(err, ErrMismatch) {
+		t.Errorf("another version's def: %v", err)
+	}
+}

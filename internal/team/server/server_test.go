@@ -2182,3 +2182,43 @@ func TestEditGrantMarkedBeforeVersionRetry(t *testing.T) {
 		t.Fatal("edit not recorded")
 	}
 }
+
+// TestGrantBoundToDef: the approvals needed are counted with the stored
+// share definition's K, not the approvals' claim. With the policy below
+// the epoch's K (a later weakening, simulated on the server's state), one
+// admin's approval re-signed to claim K 1 is refused, and a grant of it
+// slipped into the store releases no W.
+func TestGrantBoundToDef(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	f.apply(mkEntry(teamlog.KindScopeAdminAdd, teamlog.ScopeAdminChange{Header: f.header(), Scope: "ops", Key: kid(f.m1)}.Marshal(), f.f1, f.f2))
+	f.setPolicy("ops", items.TierStandard, 2)
+	item := [16]byte{0x44}
+	b := f.putItem(item, "ops", items.TierStandard)
+	if b.Def.K != 2 {
+		t.Fatalf("def K %d", b.Def.K)
+	}
+	f.s.mu.Lock()
+	ns := f.s.cur.Clone()
+	delete(ns.Policies, teamlog.PolicyKey{Scope: "ops", Tier: uint8(items.TierStandard)})
+	f.s.cur = ns
+	f.s.mu.Unlock()
+
+	honest, _ := f.mkApproval(b, f.f1, f.m2, 0, items.RightsUse, time.Hour)
+	app, err := items.UnmarshalApproval(honest.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.K = 1
+	claim := wire.Sign(f.f1.Sign, items.DomainApproval, app.Marshal())
+	f.refused(f.sess(f.f1), proto.TypePostApproval, proto.Reasoned{Signed: claim.Marshal()}.Marshal(), proto.CodeRefused)
+	if _, err := f.s.st.Grant(app.GrantID); err == nil {
+		t.Fatal("the K 1 claim was stored")
+	}
+	if err := f.s.st.PutApproval(store.Grant{ID: app.GrantID, ItemID: item, Grantee: kid(f.m2), Approval: claim.Marshal()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, perr := f.fetchW(f.m2, app.GrantID); perr == nil {
+		t.Fatal("W released for one approval of a K 2 version")
+	}
+}

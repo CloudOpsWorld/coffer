@@ -486,6 +486,28 @@ func ValidPending(st *teamlog.State, ver Version, apps []wire.Signed, now time.T
 	return g, nil
 }
 
+// CheckGrantDef binds a grant ValidGrant or ValidPending accepted to def,
+// the trusted share definition of ver's epoch that the caller holds (the
+// server's stored definition, which AcceptVersion or the re-share checks
+// verified): def must be of ver (team, item, V and VersionHash), and the
+// grant's Epoch, K and DefHash must be def's (ErrMismatch). The approvals
+// agree on those fields (ValidPending), so this binds every one of them.
+// Need = max(policy k, K) then uses the definition's real K, not a claim
+// of the approvals: a grant claiming K 1 under a K 2 definition is
+// refused here, and so never releases W.
+func CheckGrantDef(ver Version, def ShareDef, g Grant) error {
+	if def.TeamID != ver.TeamID || def.ItemID != ver.ItemID || def.V != ver.V || def.VersionHash != versionHashOf(ver.Marshal()) {
+		return fmt.Errorf("%w: the share definition is not of this version", ErrMismatch)
+	}
+	if g.ItemID != ver.ItemID || g.V != ver.V || g.Epoch != def.Epoch || g.K != def.K || g.DefHash != def.Hash() {
+		return fmt.Errorf("%w: the grant names epoch %d, K %d, not the definition's epoch %d, K %d", ErrMismatch, g.Epoch, g.K, def.Epoch, def.K)
+	}
+	if g.Need < int(def.K) || len(g.Approvals) == 0 {
+		return fmt.Errorf("%w: the grant needs %d approvals", ErrMismatch, def.K)
+	}
+	return nil
+}
+
 // commonPart is the encoding of the fields every approval of one grant
 // shares: all but Approver, ShareToGrantee, ReasonC and NotAfter.
 func commonPart(a Approval) []byte {
