@@ -16,6 +16,8 @@ in [known limitations](../security/known-limitations.md). The Windows Hello
 real-hardware tests and the manual lock checks below are **still pending**
 ([verification status](../security/verification-status.md)).
 
+To try team sharing on one PC with dummy secrets, see [team-trial.md](team-trial.md).
+
 ## 1. Windows Hello is required for hardware protection
 
 Set up Windows Hello for your account: **Settings → Accounts → Sign-in
