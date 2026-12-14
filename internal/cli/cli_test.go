@@ -109,7 +109,7 @@ func newHarness(t *testing.T) *harness {
 // newHarnessOpt is newHarness with serverOpt applied to its agent.
 func newHarnessOpt(t *testing.T, serverOpt func(*agent.Server)) *harness {
 	t.Helper()
-	home := t.TempDir()
+	home := ipctest.Dir(t) // short: store.SocketPath puts sockets in it (sun_path)
 	t.Setenv("COFFER_HOME", home)
 	h := &harness{t: t, home: home, be: soft.NewFakeHardware(), presence: &switchPresence{}, clip: &fakeClipboard{},
 		serverOpt: serverOpt}
@@ -498,7 +498,7 @@ func TestExitCodeNoPresence(t *testing.T) {
 // detached agent: it fails with the same guidance (exit 5), and nothing is
 // left running.
 func TestDefaultConnectRefusesDetachedAgent(t *testing.T) {
-	home := t.TempDir()
+	home := ipctest.Dir(t) // the default endpoint is a socket in it: short (sun_path)
 	t.Setenv("COFFER_HOME", home)
 	e := DefaultEnv("test", func(dir string) hw.Selection {
 		return hw.Selection{Backend: soft.NewNone(), Presence: soft.NewPresence(false), Counter: soft.NewCounter(dir)}

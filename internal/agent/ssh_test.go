@@ -13,6 +13,7 @@ import (
 	xagent "golang.org/x/crypto/ssh/agent"
 
 	"coffer/internal/hw/soft"
+	"coffer/internal/ipc/ipctest"
 	"coffer/internal/store"
 )
 
@@ -20,7 +21,7 @@ import (
 // serves SSH on store.SSHSocketPath() unless NoSSH; a caller-supplied
 // control endpoint does not get the global SSH endpoint implicitly.
 func TestSSHDefaults(t *testing.T) {
-	t.Setenv("COFFER_HOME", t.TempDir())
+	t.Setenv("COFFER_HOME", ipctest.Dir(t)) // SSHSocketPath is a socket in it: short (sun_path)
 	want, err := store.SSHSocketPath()
 	if err != nil {
 		t.Fatal(err)

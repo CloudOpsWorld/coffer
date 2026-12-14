@@ -12,6 +12,7 @@ import (
 	"coffer/internal/audit"
 	"coffer/internal/hw"
 	"coffer/internal/hw/soft"
+	"coffer/internal/ipc/ipctest"
 	"coffer/internal/transfer"
 	"coffer/internal/vault"
 )
@@ -45,7 +46,7 @@ func fileGeneration(t *testing.T, path string) uint64 {
 // newRequest makes an enrollment request in a separate "new machine" home.
 func newRequest(t *testing.T) *transfer.Request {
 	t.Helper()
-	t.Setenv("COFFER_HOME", t.TempDir())
+	t.Setenv("COFFER_HOME", ipctest.Dir(t)) // a COFFER_HOME: short, as its sockets need (sun_path)
 	req, err := transfer.NewRequest()
 	if err != nil {
 		t.Fatal(err)
