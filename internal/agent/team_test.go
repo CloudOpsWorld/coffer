@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"coffer/internal/audit"
+	"coffer/internal/hw"
 	"coffer/internal/hw/soft"
 	"coffer/internal/team/client"
 	"coffer/internal/team/proto"
@@ -27,21 +28,64 @@ import (
 // of its members, all on one fake clock (the agents' team clocks; the
 // knock and TLS use the real one).
 type teamWorld struct {
-	t   *testing.T
-	f   *servertest.Fixture
-	env map[string]*env
-	cl  map[string]*Client
+	t     *testing.T
+	f     *servertest.Fixture
+	env   map[string]*env
+	cl    map[string]*Client
+	dials map[string]client.DialFunc // per agent, set before it starts
+	gates map[string]*teamGate
+	// stopBeforeFinish makes found stop before team-found-finish, leaving
+	// the second founder's answer in answer.
+	stopBeforeFinish bool
+	answer           []byte
 }
 
 func newTeamWorld(t *testing.T) *teamWorld {
-	return &teamWorld{t: t, f: servertest.New(t, servertest.NewClock(), 1), env: map[string]*env{}, cl: map[string]*Client{}}
+	return &teamWorld{t: t, f: servertest.New(t, servertest.NewClock(), 1), env: map[string]*env{}, cl: map[string]*Client{},
+		dials: map[string]client.DialFunc{}, gates: map[string]*teamGate{}}
 }
 
-// agent starts and unlocks name's agent; dial (optional) wraps its team
-// connections.
+// teamGate is a presence the tests switch: allow (default), deny, or block
+// until released (then allow).
+type teamGate struct {
+	mu      sync.Mutex
+	mode    int // 0 allow, 1 deny, 2 block
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *teamGate) set(mode int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.mode = mode
+	if mode == 2 {
+		g.entered, g.release = make(chan struct{}, 1), make(chan struct{})
+	}
+}
+
+func (g *teamGate) Confirm(ctx context.Context, _ hw.Prompt) error {
+	g.mu.Lock()
+	mode, entered, release := g.mode, g.entered, g.release
+	g.mu.Unlock()
+	switch mode {
+	case 1:
+		return hw.ErrDenied
+	case 2:
+		entered <- struct{}{}
+		<-release // approves even if the vault locked meanwhile
+	}
+	return nil
+}
+
+// agent starts and unlocks name's agent; dial (optional, else
+// w.dials[name]) wraps its team connections.
 func (w *teamWorld) agent(name string, dial client.DialFunc) *Client {
 	w.t.Helper()
-	e := newEnv(w.t, soft.NewPresence(true), 0, func(s *Server) {
+	if dial == nil {
+		dial = w.dials[name]
+	}
+	g := &teamGate{}
+	e := newEnv(w.t, g, 0, func(s *Server) {
 		s.TeamSyncInterval = -1
 		s.teamNow = w.f.Clock.Now
 		s.teamDial = dial
@@ -50,7 +94,7 @@ func (w *teamWorld) agent(name string, dial client.DialFunc) *Client {
 	if _, err := c.Unlock(pass); err != nil {
 		w.t.Fatal(err)
 	}
-	w.env[name], w.cl[name] = e, c
+	w.env[name], w.cl[name], w.gates[name] = e, c, g
 	return c
 }
 
@@ -79,6 +123,10 @@ func (w *teamWorld) found() {
 	code := w.do("alice", "team-found-start", map[string]string{"name": "alice", "team": "acme", "server": w.f.Addr,
 		"node": client.B64.EncodeToString(w.f.Node), "witnesses": client.B64.EncodeToString(w.f.WitnessKeys()[0]), "quorum": "1"}, sec, nil)
 	answer := w.do("bob", "team-found-join", map[string]string{"name": "bob"}, code, nil)
+	if w.stopBeforeFinish {
+		w.answer = answer
+		return
+	}
 	w.do("alice", "team-found-finish", nil, answer, nil)
 	w.f.CoSign()
 	w.sync("alice", "bob")
@@ -237,7 +285,7 @@ func TestTeamExpiryWallClock(t *testing.T) {
 	}
 	w.f.Clock.Add(3 * time.Second)
 	_, err := w.cl["carol"].Team("team-get", map[string]string{"item": item}, nil, nil)
-	if !errors.Is(err, ErrExpired) && !errors.Is(err, ErrNoGrant) {
+	if !errors.Is(err, ErrExpired) {
 		t.Fatalf("expired grant: %v", err)
 	}
 	if n := len(w.internal("carol", vault.TypeTeamGrant)); n != 0 {

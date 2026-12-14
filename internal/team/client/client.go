@@ -1677,8 +1677,19 @@ func (c *Client) PrepareApprove(ctx context.Context, b []byte) (PendingRequest, 
 // tier's ceiling), checks it with items.ValidGrant as the server will, and
 // posts it. uses 1 makes a one-use grant.
 func (c *Client) Approve(ctx context.Context, pr PendingRequest, dur time.Duration, uses uint32, rights uint8, reason string) (items.Approval, error) {
+	app, sa, err := c.BuildApproval(pr, dur, uses, rights, reason)
+	if err != nil {
+		return app, err
+	}
+	return app, c.PostApproval(ctx, sa)
+}
+
+// BuildApproval signs and checks an approval of pr (CPU only), so the
+// agent can record it before it is sent (B3). uses 0 is unlimited until
+// NotAfter (R33).
+func (c *Client) BuildApproval(pr PendingRequest, dur time.Duration, uses uint32, rights uint8, reason string) (items.Approval, wire.Signed, error) {
 	if pr.Request.Requester == c.cfg.Keys.KeyID() {
-		return items.Approval{}, ErrSelfApproval
+		return items.Approval{}, wire.Signed{}, ErrSelfApproval
 	}
 	now := c.Now()
 	app := items.Approval{NotBefore: now.Unix(), NotAfter: now.Add(dur).Unix(), Uses: uses, Rights: rights, Reason: reason}
@@ -1690,17 +1701,21 @@ func (c *Client) Approve(ctx context.Context, pr PendingRequest, dur time.Durati
 		return err
 	})
 	if err != nil {
-		return app, err
+		return app, sa, err
 	}
 	got, err := items.ValidGrant(c.State(), pr.Version, []wire.Signed{sa}, now, nil)
 	if err != nil {
-		return app, err
+		return app, sa, err
 	}
-	err = c.do(ctx, func(s *session) error {
+	return got, sa, nil
+}
+
+// PostApproval sends a built approval to the server.
+func (c *Client) PostApproval(ctx context.Context, sa wire.Signed) error {
+	return c.do(ctx, func(s *session) error {
 		_, err := s.call(proto.TypePostApproval, proto.Blob{Data: sa.Marshal()}.Marshal())
 		return err
 	})
-	return got, err
 }
 
 // DropRequest removes a request from the inbox (after a decision).
