@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -52,6 +53,14 @@ type teamGate struct {
 	mode    int // 0 allow, 1 deny, 2 block
 	entered chan struct{}
 	release chan struct{}
+	reasons []string // every prompt's reason, in order
+}
+
+// prompted returns the reasons of the prompts so far.
+func (g *teamGate) prompted() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.reasons)
 }
 
 func (g *teamGate) set(mode int) {
@@ -63,8 +72,9 @@ func (g *teamGate) set(mode int) {
 	}
 }
 
-func (g *teamGate) Confirm(ctx context.Context, _ hw.Prompt) error {
+func (g *teamGate) Confirm(ctx context.Context, p hw.Prompt) error {
 	g.mu.Lock()
+	g.reasons = append(g.reasons, p.Reason)
 	mode, entered, release := g.mode, g.entered, g.release
 	g.mu.Unlock()
 	switch mode {

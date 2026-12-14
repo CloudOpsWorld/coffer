@@ -557,7 +557,15 @@ func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 	var digest [32]byte
 	h.Sum(digest[:0])
 	ts.changed = false
-	if digest != ts.persisted {
+	// A join the log shows admitted is finished, even if the lock came
+	// before team-join cleared its marker (R35).
+	joined := false
+	if _, ok := cur.Field("joining"); ok {
+		if _, _, ok := c.Member(wire.KeyID(c.Keys().Public().Sign)); ok {
+			clear, joined = append(clear, "joining"), true
+		}
+	}
+	if digest != ts.persisted || joined {
 		err = putInternal(v, &cur, teamIdentityName, vault.TypeTeamIdentity, vals, clear...)
 		if err == nil {
 			ts.persisted, ts.changed = digest, true
@@ -1326,6 +1334,12 @@ func (s *Server) opTeamJoin(ctx context.Context, r policy.Requester, q *Request)
 		if err := newIdentityLocked(v, id, ic.TeamName, ic.Addr, ic.Node, ic.Knock, ic.Created, &ic.Genesis, nil); err != nil {
 			return err
 		}
+		// The joining marker stays until the server took the request: a
+		// lock in between leaves an identity team-reset may remove (R35).
+		cur, _ := teamItem(v)
+		if err := putInternal(v, &cur, teamIdentityName, vault.TypeTeamIdentity, map[string][]byte{"joining": []byte("1")}); err != nil {
+			return err
+		}
 		return saveVault(v)
 	})
 	if err != nil {
@@ -1347,10 +1361,17 @@ func (s *Server) opTeamJoin(ctx context.Context, r policy.Requester, q *Request)
 		return teamFail(err)
 	}
 	pub := id.Public()
-	err = s.joinCommit(closes, &pub, func(*vault.Vault) error {
+	err = s.joinCommit(closes, &pub, func(v *vault.Vault) error {
 		e := event(audit.KindTeamJoin, &r)
 		e.Item, e.Decision, e.Method = "team "+ic.TeamName, "allow", "team-join: fingerprint "+identity.Fingerprint(ic.TeamID, id.Public())
-		return s.appendKeyed(e)
+		if err := s.appendKeyed(e); err != nil {
+			return err
+		}
+		cur, _ := teamItem(v)
+		if err := putInternal(v, &cur, teamIdentityName, vault.TypeTeamIdentity, map[string][]byte{}, "joining"); err != nil {
+			return err
+		}
+		return saveVault(v)
 	})
 	return teamFail(err)
 }
@@ -1407,6 +1428,102 @@ func (s *Server) teamUndoJoin(closes uint64, pub identity.Public) error {
 		return err
 	}
 	return saveVault(s.v)
+}
+
+// teamUnfinished says whether v's team identity is unfinished: founding
+// due, or a join the server never confirmed. s.mu held.
+func teamUnfinished(it vault.Item) (bool, string) {
+	if _, ok := it.Field("founding"); ok {
+		return true, "founding not finished"
+	}
+	if _, ok := it.Field("joining"); ok {
+		return true, "join not completed"
+	}
+	return false, "active member"
+}
+
+// opTeamReset (R35) removes this vault's team identity and its cached
+// grants. Without abandon=1 only an unfinished identity (founding due, or
+// a join not completed); abandon=1 also removes an active member identity,
+// after a prompt that warns so. Presence prompt; keyed audit before the
+// delete.
+func (s *Server) opTeamReset(ctx context.Context, r policy.Requester, q *Request) Response {
+	abandon := q.Args["abandon"] == "1"
+	s.lockMu()
+	closes := s.closes.Load()
+	if s.v == nil || s.v.Wiped() {
+		s.deniedLocked(r, q)
+		s.mu.Unlock()
+		return fail(ErrLocked)
+	}
+	it, ok := teamItem(s.v)
+	if !ok {
+		s.mu.Unlock()
+		return fail(errNoTeam)
+	}
+	unfinished, state := teamUnfinished(it)
+	name := hw.CleanText(string(reveal(s.v, it, "team-name")))
+	grants := 0
+	for _, gi := range s.v.Items() {
+		if gi.Type == vault.TypeTeamGrant {
+			grants++
+		}
+	}
+	v, itemID := s.v, it.ID
+	s.touchLocked()
+	s.mu.Unlock()
+	if !unfinished && !abandon {
+		return fail(fmt.Errorf("%w: this vault holds an active team identity; abandon=1 removes it", ErrExists))
+	}
+	reason := fmt.Sprintf("reset: delete this vault's unfinished identity for team %q (%s) and %d cached grants", name, state, grants)
+	action := "reset"
+	if !unfinished {
+		action = "abandon"
+		reason = fmt.Sprintf("ABANDON team %q: delete this device's ACTIVE member identity and %d cached grants. "+
+			"This cannot be undone: the keys are gone, the team still lists you until an admin removes you, "+
+			"and rejoining needs a new invite", name, grants)
+	}
+	label := "team " + name
+	if err := s.teamConfirm(ctx, v, r, label, reason); err != nil {
+		return s.preRefuse(r, "team-reset", label, err)
+	}
+	s.lockMu()
+	defer s.mu.Unlock()
+	if s.v == nil || s.v.Wiped() || s.closes.Load() != closes {
+		return fail(ErrLocked)
+	}
+	cur, ok := teamItem(s.v)
+	if !ok || cur.ID != itemID {
+		return fail(fmt.Errorf("%w: the team identity changed during the prompt", ErrConflict))
+	}
+	if now, _ := teamUnfinished(cur); now != unfinished {
+		return fail(fmt.Errorf("%w: the team identity changed during the prompt", ErrConflict))
+	}
+	e := event(audit.KindTeamReset, &r)
+	e.Item, e.Decision, e.Action, e.Method = label, "allow", action, fmt.Sprintf("team-reset: %s, %d cached grants", state, grants)
+	if err := s.appendKeyed(e); err != nil {
+		return fail(err)
+	}
+	if s.team != nil {
+		s.wipe.unpark(s.team.parked)
+		s.team.c.Wipe()
+		close(s.team.stop)
+		s.team = nil
+	}
+	for _, gi := range s.v.Items() {
+		if gi.Type == vault.TypeTeamGrant {
+			if err := s.v.Delete(gi.ID); err != nil {
+				return fail(err)
+			}
+		}
+	}
+	if err := s.v.Delete(cur.ID); err != nil {
+		return fail(err)
+	}
+	if err := saveVault(s.v); err != nil {
+		return fail(err)
+	}
+	return okData(map[string]string{"reset": action})
 }
 
 // JoinInfo describes a join request waiting in the inbox.
@@ -1723,7 +1840,8 @@ func (s *Server) findRequest(ts *teamSession, id string) ([]byte, client.Pending
 }
 
 // opTeamApprove (an admin of the item's scope): Args request, duration,
-// uses (default 1000; 1: one use), edit ("1": use+edit), reason. The
+// uses (default 1: one use, fetched from the server; 0 only when asked:
+// unlimited until the grant ends, kept on the device; R34), edit ("1": use+edit), reason. The
 // presence prompt names the item, the requester (grantee) and the
 // duration.
 func (s *Server) opTeamApprove(ctx context.Context, r policy.Requester, q *Request) Response {
@@ -1735,11 +1853,11 @@ func (s *Server) opTeamApprove(ctx context.Context, r policy.Requester, q *Reque
 	if err != nil || dur <= 0 {
 		return fail(badRequest("duration: e.g. 1h"))
 	}
-	var uses uint32 // 0: unlimited until it ends (R33)
+	uses := uint32(1) // R34: one use unless the approver asks for more
 	if u := q.Args["uses"]; u != "" {
 		n, err := strconv.ParseUint(u, 10, 32)
 		if err != nil {
-			return fail(badRequest("uses: a number (0: unlimited until the grant ends)"))
+			return fail(badRequest("uses: a number (default 1; 0: unlimited until the grant ends)"))
 		}
 		uses = uint32(n)
 	}
@@ -1756,9 +1874,13 @@ func (s *Server) opTeamApprove(ctx context.Context, r policy.Requester, q *Reque
 		return s.teamRefuse(ts, closes, r, "team-approve", "", hex.EncodeToString(pr.Request.ItemID[:]), err)
 	}
 	label := itemLabel(ts, pr.Version.ItemID, pr.Version.Scope)
-	usesText := "unlimited uses until it ends (kept on their device)"
-	if uses > 0 {
-		usesText = fmt.Sprintf("%d uses, each fetched from the server", uses)
+	usesText := fmt.Sprintf("%d uses, each fetched from the server; a revoke takes effect at once", uses)
+	if uses == 1 {
+		usesText = "one use, fetched from the server; a revoke takes effect at once"
+	}
+	if uses == 0 {
+		usesText = fmt.Sprintf("unlimited uses until %s; a revoke takes effect at the member's next sync",
+			s.teamClock()().Add(dur).UTC().Format(time.RFC3339))
 	}
 	reason := fmt.Sprintf("approve: give %q, who claims to be that member (fingerprint %s), %s access for %s, %s; their reason: %q",
 		pr.Name, pr.Fingerprint, map[uint8]string{items.RightsUse: "use", items.RightsEdit: "use+edit"}[rights], dur, usesText, pr.Request.Reason)
@@ -2168,7 +2290,7 @@ func (s *Server) handleTeam(ctx context.Context, r policy.Requester, q *Request)
 		"team-pending": s.opTeamPending, "team-cosign": s.opTeamCosign, "team-request": s.opTeamRequest,
 		"team-approve": s.opTeamApprove, "team-deny": s.opTeamDeny, "team-revoke": s.opTeamRevoke,
 		"team-grants": s.opTeamGrants, "team-put": s.opTeamPut, "team-get": s.opTeamGet, "team-copy": s.opTeamGet,
-		"team-list": s.opTeamList,
+		"team-list": s.opTeamList, "team-reset": s.opTeamReset,
 	}
 	op, ok := ops[q.Op]
 	if !ok {

@@ -81,7 +81,7 @@ var internalCatalogue = []TypeInfo{
 	// the larger blobs are KindFile fields.
 	{TypeTeamIdentity, "", []FieldTemplate{ft("team-id", KindText, ls), ft("sign-key", KindText, ls), ft("enc-seed", KindText, ls), ft("server", KindText, lp), ft("team-name", KindText, lp),
 		ft("node-key", KindText, lp), ft("genesis", KindText, lp), ft("knock-key", KindText, ls), ft("knock-created", KindText, lp),
-		ft("anchor", KindText, lp), ft("inbox", KindFile, ls), ft("names", KindFile, ls), ft("founding", KindText, ls)}},
+		ft("anchor", KindText, lp), ft("inbox", KindFile, ls), ft("names", KindFile, ls), ft("founding", KindText, ls), ft("joining", KindText, lp)}},
 	{TypeTeamGrant, "", []FieldTemplate{ft("grant-id", KindText, lp), ft("item-id", KindText, lp), ft("not-after", KindText, lp),
 		ft("approval", KindText, ls), ft("a", KindText, ls), ft("sealed-w", KindText, ls), ft("version", KindFile, ls)}},
 }

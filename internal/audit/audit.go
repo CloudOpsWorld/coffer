@@ -116,6 +116,7 @@ const (
 	KindTeamLog     = "team-log"     // proposed or co-signed another governance change
 	KindTeamSync    = "team-sync"    // the server's log or head was refused (forged, forked, stale)
 	KindTeamAlarm   = "team-alarm"   // a witness alarm arrived (verified), or one was refused
+	KindTeamReset   = "team-reset"   // removed this vault's team identity (Action: reset, or abandon for an active one)
 	KindItemLock    = "item-lock"    // item lock set, changed or removed (Action says which); a wrong lock password is KindDenied with Action lock-failed
 )
 

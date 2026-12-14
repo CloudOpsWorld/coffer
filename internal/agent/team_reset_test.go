@@ -1,0 +1,261 @@
+package agent
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"coffer/internal/audit"
+	"coffer/internal/team/client"
+	"coffer/internal/team/proto"
+	"coffer/internal/vault"
+)
+
+// lastPrompt is the newest prompt reason containing sub ("" if none).
+func lastPrompt(g *teamGate, sub string) string {
+	rs := g.prompted()
+	for i := len(rs) - 1; i >= 0; i-- {
+		if strings.Contains(rs[i], sub) {
+			return rs[i]
+		}
+	}
+	return ""
+}
+
+// TestTeamApproveDefaultOneUse (R34): with no uses argument a grant is
+// one use, fetched from the server, and the prompt says so.
+func TestTeamApproveDefaultOneUse(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	w.admit("carol", nil)
+	item := w.put("k", "x")
+	w.grant("carol", item, "1h", "")
+	p := lastPrompt(w.gates["alice"], "approve:")
+	if !strings.Contains(p, "one use, fetched from the server; a revoke takes effect at once") {
+		t.Fatalf("approve prompt: %q", p)
+	}
+	if s := w.do("carol", "team-get", map[string]string{"item": item}, nil, nil); string(s) != "x" {
+		t.Fatalf("get %q", s)
+	}
+	for _, it := range w.internal("carol", vault.TypeTeamGrant) {
+		if _, ok := it.Field("a"); ok {
+			t.Fatal("a default grant cached its parts")
+		}
+	}
+	if _, err := w.cl["carol"].Team("team-get", map[string]string{"item": item}, nil, nil); !errors.Is(err, ErrNoGrant) {
+		t.Fatalf("second use of a default grant: %v", err)
+	}
+}
+
+// TestTeamApproveUnlimitedExplicit (R34): uses=0 is unlimited until the
+// grant ends, kept on the device, and the prompt names the end and when a
+// revoke takes effect.
+func TestTeamApproveUnlimitedExplicit(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	w.admit("carol", nil)
+	item := w.put("k", "x")
+	w.grant("carol", item, "1h", "0")
+	p := lastPrompt(w.gates["alice"], "approve:")
+	end := w.f.Clock.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	if !strings.Contains(p, "unlimited uses until "+end+"; a revoke takes effect at the member's next sync") {
+		t.Fatalf("approve prompt: %q (want the end %s)", p, end)
+	}
+	for range 3 {
+		if s := w.do("carol", "team-get", map[string]string{"item": item}, nil, nil); string(s) != "x" {
+			t.Fatalf("get %q", s)
+		}
+	}
+}
+
+func resetEvents(e *env, t *testing.T) []audit.Event {
+	var out []audit.Event
+	for _, ev := range e.events(t) {
+		if ev.Kind == audit.KindTeamReset {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+// TestTeamResetUnfinishedFounding (R35): a founding that never finished is
+// removed without abandon, after a prompt, and founding can start again.
+func TestTeamResetUnfinishedFounding(t *testing.T) {
+	w := newTeamWorld(t)
+	w.stopBeforeFinish = true
+	w.found()
+	w.gates["alice"].set(1)
+	if _, err := w.cl["alice"].Team("team-reset", nil, nil, nil); !errors.Is(err, ErrDenied) {
+		t.Fatalf("refused reset: %v", err)
+	}
+	if len(w.internal("alice", vault.TypeTeamIdentity)) != 1 {
+		t.Fatal("a refused reset removed the identity")
+	}
+	w.gates["alice"].set(0)
+	w.do("alice", "team-reset", nil, nil, nil)
+	if p := lastPrompt(w.gates["alice"], "reset:"); !strings.Contains(p, "founding not finished") {
+		t.Fatalf("reset prompt: %q", p)
+	}
+	if len(w.internal("alice", vault.TypeTeamIdentity)) != 0 {
+		t.Fatal("identity kept")
+	}
+	evs := resetEvents(w.env["alice"], t)
+	if len(evs) != 1 || evs[0].Action != "reset" || evs[0].Decision != "allow" {
+		t.Fatalf("reset audit: %+v", evs)
+	}
+	if _, err := w.cl["alice"].Team("team-status", nil, nil, nil); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("status after reset: %v", err)
+	}
+	// Founding can start again.
+	w.stopBeforeFinish = false
+	sec := encodeParts([]Part{{Name: "token", Value: w.f.Token[:]}, {Name: "knock", Value: w.f.BootKnock}})
+	w.do("alice", "team-found-start", map[string]string{"name": "alice", "team": "acme", "server": w.f.Addr,
+		"node": client.B64.EncodeToString(w.f.Node), "witnesses": client.B64.EncodeToString(w.f.WitnessKeys()[0]), "quorum": "1"}, sec, nil)
+}
+
+// TestTeamResetJoinInterruptedByLock (R35): a lock during team-join leaves
+// the identity marked unfinished; the retry is refused, team-reset
+// removes it, and a new invite joins.
+func TestTeamResetJoinInterruptedByLock(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	code := w.do("alice", "team-invite", nil, nil, nil)
+	st := newStall()
+	w.agent("carol", st.dial)
+	st.arm()
+	done := make(chan error, 1)
+	go func() {
+		_, err := w.env["carol"].client(t).Team("team-join", map[string]string{"name": "carol"}, code, nil)
+		done <- err
+	}()
+	select {
+	case <-st.stalled:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no join request")
+	}
+	if err := w.cl["carol"].Lock(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, ErrLocked) {
+		t.Fatalf("interrupted join: %v", err)
+	}
+	st.mu.Lock()
+	st.armed = false
+	st.mu.Unlock()
+	if _, err := w.cl["carol"].Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	code2 := w.do("alice", "team-invite", nil, nil, nil)
+	if _, err := w.cl["carol"].Team("team-join", map[string]string{"name": "carol"}, code2, nil); err == nil || !strings.Contains(err.Error(), "already holds a team identity") {
+		t.Fatalf("join over an unfinished identity: %v", err)
+	}
+	w.do("carol", "team-reset", nil, nil, nil)
+	if p := lastPrompt(w.gates["carol"], "reset:"); !strings.Contains(p, "join not completed") {
+		t.Fatalf("reset prompt: %q", p)
+	}
+	w.do("carol", "team-join", map[string]string{"name": "carol"}, code2, nil)
+	for _, it := range w.internal("carol", vault.TypeTeamIdentity) {
+		if _, ok := it.Field("joining"); ok {
+			t.Fatal("a completed join kept its marker")
+		}
+	}
+}
+
+// TestTeamResetActiveNeedsAbandon (R35): an active member identity is
+// refused without abandon=1; with it the prompt warns, and the identity
+// and its cached grants go.
+func TestTeamResetActiveNeedsAbandon(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	w.admit("carol", nil)
+	item := w.put("k", "x")
+	w.grant("carol", item, "1h", "0")
+	w.do("carol", "team-get", map[string]string{"item": item}, nil, nil)
+	before := len(w.gates["carol"].prompted())
+	if _, err := w.cl["carol"].Team("team-reset", nil, nil, nil); err == nil || !strings.Contains(err.Error(), "abandon=1 removes it") {
+		t.Fatalf("reset of an active identity: %v", err)
+	}
+	if len(w.gates["carol"].prompted()) != before {
+		t.Fatal("a refused reset prompted")
+	}
+	w.gates["carol"].set(1)
+	if _, err := w.cl["carol"].Team("team-reset", map[string]string{"abandon": "1"}, nil, nil); !errors.Is(err, ErrDenied) {
+		t.Fatalf("denied abandon: %v", err)
+	}
+	if len(w.internal("carol", vault.TypeTeamIdentity)) != 1 || len(w.internal("carol", vault.TypeTeamGrant)) != 1 {
+		t.Fatal("a denied abandon removed items")
+	}
+	w.gates["carol"].set(0)
+	w.do("carol", "team-reset", map[string]string{"abandon": "1"}, nil, nil)
+	p := lastPrompt(w.gates["carol"], "ABANDON")
+	for _, want := range []string{"ACTIVE member identity", "1 cached grants", "cannot be undone", "new invite"} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("abandon prompt %q lacks %q", p, want)
+		}
+	}
+	if len(w.internal("carol", vault.TypeTeamIdentity)) != 0 || len(w.internal("carol", vault.TypeTeamGrant)) != 0 {
+		t.Fatal("abandon kept team items")
+	}
+	evs := resetEvents(w.env["carol"], t)
+	if len(evs) != 1 || evs[0].Action != "abandon" {
+		t.Fatalf("abandon audit: %+v", evs)
+	}
+	if _, err := w.cl["carol"].Team("team-get", map[string]string{"item": item}, nil, nil); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("get after abandon: %v", err)
+	}
+}
+
+// TestTeamJoinMarkerClearedOnceAdmitted (R35): a join interrupted by a
+// lock after the server took the request is finished once the log admits
+// the member; the identity is then active and reset needs abandon=1.
+func TestTeamJoinMarkerClearedOnceAdmitted(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	code := w.do("alice", "team-invite", nil, nil, nil)
+	st := newStall()
+	st.typ = proto.TypeJoinRequest
+	w.agent("carol", st.dial)
+	st.arm()
+	done := make(chan error, 1)
+	go func() {
+		_, err := w.env["carol"].client(t).Team("team-join", map[string]string{"name": "carol"}, code, nil)
+		done <- err
+	}()
+	select {
+	case <-st.stalled:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no join request")
+	}
+	if err := w.cl["carol"].Lock(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, ErrLocked) {
+		t.Fatalf("interrupted join: %v", err)
+	}
+	st.mu.Lock()
+	st.armed = false
+	st.mu.Unlock()
+	if _, err := w.cl["carol"].Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	w.sync("alice")
+	var joins []JoinInfo
+	w.do("alice", "team-admit-list", nil, nil, &joins)
+	if len(joins) != 1 {
+		t.Fatalf("the server did not take the join: %+v", joins)
+	}
+	var p PendingInfo
+	w.do("alice", "team-admit", map[string]string{"join": joins[0].ID, "scope": "ops"}, nil, &p)
+	w.do("bob", "team-cosign", map[string]string{"id": p.ID}, nil, nil)
+	w.f.CoSign()
+	w.sync("carol")
+	for _, it := range w.internal("carol", vault.TypeTeamIdentity) {
+		if _, ok := it.Field("joining"); ok {
+			t.Fatal("an admitted member kept the joining marker")
+		}
+	}
+	if _, err := w.cl["carol"].Team("team-reset", nil, nil, nil); err == nil || !strings.Contains(err.Error(), "abandon=1 removes it") {
+		t.Fatalf("reset of an admitted member: %v", err)
+	}
+}
