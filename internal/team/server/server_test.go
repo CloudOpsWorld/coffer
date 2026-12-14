@@ -1987,3 +1987,38 @@ func TestInviteCancelStopsAdmission(t *testing.T) {
 	// An existing member enters another scope without an invite.
 	f.apply(mkEntry(teamlog.KindMemberAdd, teamlog.MemberAdd{Header: f.header(), Member: f.m1.Public(), Name: "m1", Scope: "eng"}.Marshal(), f.f1, f.f2))
 }
+
+// TestEditGrantMarkedBeforeVersion (final review m-3): a one-time edit
+// grant is marked used before the version is stored, and given back if
+// the version write fails, so no failure (or crash) between the two
+// writes leaves a stored version with its edit grant still usable.
+func TestEditGrantMarkedBeforeVersion(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	item := [16]byte{0x23}
+	v1 := f.putItem(item, "ops", items.TierStandard)
+	app, g := f.approve(v1, f.f2, f.m1, 1, items.RightsEdit, time.Hour)
+	v2, err := items.NewVersion(testTeam, item, "ops", 2, items.TierStandard, []byte("edited"), f.admins(), f.m1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { storeFail = nil }()
+	// The mark fails: nothing is stored.
+	storeFail = func(op string) bool { return op == "mark-edit" }
+	f.refused(f.sess(f.m1), proto.TypePutVersion, f.putReq(v2, f.m1, app.Marshal()), proto.CodeInternal)
+	if v := f.s.st.CurrentV(item); v != 1 {
+		t.Fatalf("version %d stored although its edit grant could not be marked", v)
+	}
+	// The version write fails after the mark: the mark is given back.
+	storeFail = func(op string) bool { return op == "put-version" }
+	f.refused(f.sess(f.m1), proto.TypePutVersion, f.putReq(v2, f.m1, app.Marshal()), proto.CodeInternal)
+	if gr, _ := f.s.st.Grant(g); gr.EditUsed || f.s.st.CurrentV(item) != 1 {
+		t.Fatalf("after a failed version write: edit used %v, version %d", gr.EditUsed, f.s.st.CurrentV(item))
+	}
+	// Then it works once.
+	storeFail = nil
+	f.ok(f.sess(f.m1), proto.TypePutVersion, f.putReq(v2, f.m1, app.Marshal()))
+	if gr, _ := f.s.st.Grant(g); !gr.EditUsed || f.s.st.CurrentV(item) != 2 {
+		t.Fatal("edit not recorded")
+	}
+}

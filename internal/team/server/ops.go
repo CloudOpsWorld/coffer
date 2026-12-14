@@ -399,20 +399,40 @@ func (s *Server) putVersion(ss *session, body []byte, now time.Time) *proto.Erro
 	if err := items.CheckW(acc, r.W); err != nil {
 		return malformed("put version", err)
 	}
-	err = s.st.PutVersion(store.Version{TeamID: acc.TeamID, ItemID: acc.ItemID, V: acc.V, Signed: r.Version, W: r.W}, curV)
+	// A one-time edit grant is marked used before the version is stored
+	// and given back if the store write fails (final review m-3): a crash
+	// between the two writes can cost the grantee the edit, never give it
+	// a second one.
+	marked := false
+	if editGrant != nil && !s.isAdminOf(ss.id, acc.Scope) {
+		if storeFail != nil && storeFail("mark-edit") {
+			return internal("put version", errors.New("injected"))
+		}
+		if err := s.st.MarkEditUsed(editGrant.ID); err != nil {
+			return internal("put version", err)
+		}
+		marked = true
+	}
+	if storeFail != nil && storeFail("put-version") {
+		err = errors.New("injected")
+	} else {
+		err = s.st.PutVersion(store.Version{TeamID: acc.TeamID, ItemID: acc.ItemID, V: acc.V, Signed: r.Version, W: r.W}, curV)
+	}
+	if err != nil && marked {
+		_ = s.st.UnmarkEditUsed(editGrant.ID) // on failure the edit stays spent: safe side
+	}
 	if errors.Is(err, store.ErrConflict) {
 		return proto.Errf(proto.CodeConflict, "put version: the current version moved")
 	}
 	if err != nil {
 		return internal("put version", err)
 	}
-	if editGrant != nil && !s.isAdminOf(ss.id, acc.Scope) {
-		if err := s.st.MarkEditUsed(editGrant.ID); err != nil {
-			return internal("put version", err)
-		}
-	}
 	return nil
 }
+
+// storeFail, when set and true for op ("mark-edit", "put-version"), makes
+// that store write of putVersion fail (tests).
+var storeFail func(op string) bool
 
 func (s *Server) isAdminOf(id [32]byte, scope string) bool { return s.scopeAdmins(scope)[id] }
 

@@ -957,6 +957,22 @@ func (s *Store) MarkEditUsed(id [16]byte) error {
 	return nil
 }
 
+// UnmarkEditUsed gives a grant's edit back (MarkEditUsed undone): the
+// upload it was marked for was not stored.
+func (s *Store) UnmarkEditUsed(id [16]byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.grants[id]
+	if !ok {
+		return ErrNotFound
+	}
+	if err := os.Remove(filepath.Join(s.grantDir(id), "edit-used")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	m.editUsed = false
+	return nil
+}
+
 // ---- mailboxes ----
 //
 // A mailbox holds at most limit items (the caller's cap) at a time. A
