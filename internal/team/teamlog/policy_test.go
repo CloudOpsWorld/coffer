@@ -196,8 +196,12 @@ func TestRemovalKeepsK(t *testing.T) {
 	st = mustApply(t, st, memberAdd(st, T, "ta", "ops", A, A, B))
 	st = mustApply(t, st, teamAdminAdd(st, T, A, A, B))
 	st = mustApply(t, st, scopeAdminRemove(st, S2, "ops", A, A, B)) // A, B, T = 3
+	before = st.Clone()
 	_, err = Apply(st, teamAdminRemove(st, T, A, A, B))
 	wantRule(t, err)
+	if !reflect.DeepEqual(st, before) {
+		t.Fatal("Apply mutated its input")
+	}
 	if !strings.Contains(err.Error(), `"ops"`) || !strings.Contains(err.Error(), "sensitive") {
 		t.Fatalf("error does not name scope and tier: %v", err)
 	}
@@ -248,6 +252,19 @@ func TestStuck(t *testing.T) {
 	}
 	if st.Approvable("ops", TierSensitive) {
 		t.Fatal("stuck tier approvable")
+	}
+	// While stuck at k = N, a change to another field is refused, and the
+	// error names the existing k as the blocker.
+	_, err := Apply(st, policySet(st, "ops", TierSensitive, 3, 3600, true, A, A, B))
+	wantRule(t, err)
+	if !strings.Contains(err.Error(), "existing k 3") || !strings.Contains(err.Error(), "stuck") {
+		t.Fatalf("error does not name the existing k: %v", err)
+	}
+	// Raising k is refused with the plain message.
+	_, err = Apply(st, policySet(st, "ops", TierSensitive, 4, 604800, true, A, A, B))
+	wantRule(t, err)
+	if strings.Contains(err.Error(), "existing k") {
+		t.Fatalf("k raise reported as stuck: %v", err)
 	}
 	if !st.Approvable("ops", TierStandard) {
 		t.Fatal("standard should still be approvable")
@@ -363,4 +380,29 @@ func TestPolicySetEncoding(t *testing.T) {
 	if KindPolicySet != 12 || KindPolicySet.String() != "policy-set" || KindPolicySet.Domain() != "teamlog/policy-set" {
 		t.Fatal("kind identity")
 	}
+}
+
+// policySet's final checkOpenable is defence in depth: through Apply on a
+// replayed state it cannot fail (step 8 covers the changed tier, and Apply
+// keeps every other tier openable). It does refuse a valid entry on a state
+// that already breaks P2-7, such as one built by hand.
+func TestPolicySetRefusesBrokenState(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	A, B := w.founders[0], w.founders[1]
+	st := w.start(t)
+	st = mustApply(t, st, scopeCreate(st, "ops", A, A, B))
+	st = mustApply(t, st, scopeCreate(st, "eng", A, A, B))
+	bad := st.Clone()
+	bad.Policies[PolicyKey{"eng", TierSensitive}] = Policy{K: 3, Ceiling: 3600, ReasonRequired: true} // 2 admins < k
+	before := bad.Clone()
+	_, err := Apply(bad, policySet(bad, "ops", TierStandard, 1, 0, true, A, A, B))
+	wantRule(t, err)
+	if !strings.Contains(err.Error(), `"eng"`) || !strings.Contains(err.Error(), "sensitive") {
+		t.Fatalf("error does not name the broken tier: %v", err)
+	}
+	if !reflect.DeepEqual(bad, before) {
+		t.Fatal("Apply mutated its input")
+	}
+	// The same entry on the sound state is accepted.
+	mustApply(t, st, policySet(st, "ops", TierStandard, 1, 0, true, A, A, B))
 }

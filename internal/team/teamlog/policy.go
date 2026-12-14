@@ -98,15 +98,31 @@ type StuckTier struct {
 	K      int
 }
 
+// tierCount is a scope's admin count N and a tier's k: the one place the
+// §6.5 thresholds are defined, for Stuck, Approvable, checkOpenable and
+// policySet.
+type tierCount struct{ n, k int }
+
+func (st *State) tierCount(scope string, tier uint8) tierCount {
+	return tierCount{n: len(st.ScopeAdmins(scope)), k: int(st.Policy(scope, tier).K)}
+}
+
+// approvable: k approvers besides the requester, so at least k+1 admins.
+// Below that the tier is stuck.
+func (c tierCount) approvable() bool { return c.n >= c.k+1 }
+
+// openable: at least k admins, so existing grants can still be completed
+// and the versions re-shared. Apply never lets a tier fall below it (P2-7).
+func (c tierCount) openable() bool { return c.n >= c.k }
+
 // Stuck lists every stuck (scope, standard or sensitive) tier, sorted by
 // scope and then tier.
 func (st *State) Stuck() []StuckTier {
 	var out []StuckTier
 	for _, s := range slices.Sorted(maps.Keys(st.Scopes)) {
-		n := len(st.ScopeAdmins(s))
 		for _, tier := range openTiers {
-			if k := int(st.Policy(s, tier).K); n < k+1 {
-				out = append(out, StuckTier{Scope: s, Tier: tier, Admins: n, K: k})
+			if c := st.tierCount(s, tier); !c.approvable() {
+				out = append(out, StuckTier{Scope: s, Tier: tier, Admins: c.n, K: c.k})
 			}
 		}
 	}
@@ -121,7 +137,7 @@ func (st *State) Approvable(scope string, tier uint8) bool {
 	if _, ok := st.Scopes[scope]; !ok || !slices.Contains(openTiers, tier) {
 		return false
 	}
-	return len(st.ScopeAdmins(scope)) >= int(st.Policy(scope, tier).K)+1
+	return st.tierCount(scope, tier).approvable()
 }
 
 // checkOpenable refuses a state in which any scope's standard or sensitive
@@ -129,10 +145,9 @@ func (st *State) Approvable(scope string, tier uint8) bool {
 // the change made, before writing to st.
 func (st *State) checkOpenable(what string) error {
 	for _, s := range slices.Sorted(maps.Keys(st.Scopes)) {
-		n := len(st.ScopeAdmins(s))
 		for _, tier := range openTiers {
-			if k := st.Policy(s, tier).K; n < int(k) {
-				return rule("%s: scope %q %s would have %d admins, fewer than its k = %d", what, s, tierName(tier), n, k)
+			if c := st.tierCount(s, tier); !c.openable() {
+				return rule("%s: scope %q %s would have %d admins, fewer than its k = %d", what, s, tierName(tier), c.n, c.k)
 			}
 		}
 	}
@@ -210,9 +225,16 @@ func (st *State) policySet(e Entry) error {
 	if next == cur {
 		return rule("policy set: no change")
 	}
-	if n := len(st.ScopeAdmins(b.Scope)); int(next.K) > n-1 {
-		return rule("policy set: k %d needs at least %d admins of scope %q, has %d", next.K, int(next.K)+1, b.Scope, n)
+	if c := (tierCount{n: len(st.ScopeAdmins(b.Scope)), k: int(next.K)}); !c.approvable() {
+		if next.K == cur.K {
+			return rule("policy set: scope %q %s is stuck: its existing k %d needs at least %d admins, has %d; add an admin before changing its other settings",
+				b.Scope, tierName(b.Tier), c.k, c.k+1, c.n)
+		}
+		return rule("policy set: k %d needs at least %d admins of scope %q, has %d", c.k, c.k+1, b.Scope, c.n)
 	}
+	// Defence in depth: the check above keeps this tier openable, and Apply
+	// keeps every other tier so, so this fails only on a state that already
+	// breaks P2-7 (one built or decoded by hand).
 	key := PolicyKey{b.Scope, b.Tier}
 	after := *st
 	after.Policies = maps.Clone(st.Policies)
