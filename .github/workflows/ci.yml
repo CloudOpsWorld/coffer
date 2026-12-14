@@ -95,7 +95,33 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
-      - name: vet + unit tests + race
-        run: make test
+      # -race for every package but internal/agent, which alone takes over
+      # an hour under -race on macOS: job macos-race-agent races it.
+      - name: vet + unit tests + race (all but internal/agent)
+        run: make test RACE_EXCLUDE=coffer/internal/agent
       - name: end-to-end
         run: make e2e
+
+  # internal/agent under -race on macOS: only on pushes to main and manual
+  # runs of this workflow (not pull requests, and not when release.yml
+  # calls it: there github.workflow is "release"; macOS minutes are
+  # expensive). Linux races every package on every run.
+  macos-race-agent:
+    name: macos (race, internal/agent)
+    if: >-
+      github.workflow == 'ci' &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: race (internal/agent)
+        run: make race-agent

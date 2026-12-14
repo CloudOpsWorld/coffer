@@ -1,6 +1,9 @@
 # coffer build targets (Unix). On Windows use make.ps1 (same targets).
 #
 #   make test   vet + unit tests; -race only if cgo and a C compiler are available
+#               (RACE_EXCLUDE=<import paths>: -race skips those packages)
+#   make race-agent  -race for internal/agent alone (macOS CI runs it in a
+#               separate job: there it alone takes over an hour under -race)
 #   make e2e    end-to-end tests against a testhooks build of the binary
 #   make cross  release builds for every platform (into dist/): CGO_ENABLED=0,
 #               modules from vendor/ only, version from git describe
@@ -23,6 +26,10 @@ CONCURRENT_PKGS := ./internal/agent ./internal/sshagent ./internal/policy ./inte
 TEST_TIMEOUT  := 20m
 COUNT_TIMEOUT := 45m
 RACE_TIMEOUT  := 60m
+# Packages for -race: all, less RACE_EXCLUDE (import paths, e.g.
+# RACE_EXCLUDE=coffer/internal/agent, which macOS CI races separately).
+RACE_EXCLUDE ?=
+RACE_PKGS = $(if $(strip $(RACE_EXCLUDE)),$(filter-out $(RACE_EXCLUDE),$(shell $(GO) list ./...)),./...)
 # Packages with tests tagged swtpm (grep -rl '^//go:build.*swtpm').
 SWTPM_PKGS := ./internal/tpm2 ./internal/hw/tpmhw ./internal/hw/linuxhw
 # Release builds: the version from git, modules only from vendor/, never the
@@ -45,7 +52,7 @@ endif
 LDFLAGS   := -ldflags '-X main.Version=$(SAFE_VERSION)'
 RELEASE_ENV := CGO_ENABLED=0 GOFLAGS=-mod=vendor GOPROXY=off GOTOOLCHAIN=local
 
-.PHONY: all build test vet e2e swtpm-test cross testhooks-cross clean
+.PHONY: all build test vet e2e swtpm-test cross testhooks-cross clean race-agent
 
 all: test
 
@@ -60,10 +67,14 @@ test: vet
 	$(GO) test -timeout $(TEST_TIMEOUT) ./...
 	$(GO) test -timeout $(COUNT_TIMEOUT) -count=3 $(CONCURRENT_PKGS)
 	@if [ "$$($(GO) env CGO_ENABLED)" = "1" ] && command -v "$$($(GO) env CC)" >/dev/null 2>&1; then \
-		echo "$(GO) test -timeout $(RACE_TIMEOUT) -race ./..."; $(GO) test -timeout $(RACE_TIMEOUT) -race ./...; \
+		echo "$(GO) test -timeout $(RACE_TIMEOUT) -race $(RACE_PKGS)"; $(GO) test -timeout $(RACE_TIMEOUT) -race $(RACE_PKGS); \
 	else \
 		echo "skipping -race: it needs cgo and a C compiler (CGO_ENABLED=$$($(GO) env CGO_ENABLED), CC=$$($(GO) env CC))"; \
 	fi
+
+# internal/agent under -race on its own, with room for slow runners.
+race-agent:
+	$(GO) test -timeout 150m -race ./internal/agent
 
 e2e:
 	$(GO) test -count=1 -v -tags e2e,testhooks ./e2e/
