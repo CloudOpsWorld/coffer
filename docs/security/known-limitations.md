@@ -2031,7 +2031,17 @@ a video call (spec §9.2). An admin who skips that comparison defeats the
 control. The code is therefore written only to a new owner-only file
 (`--out`) or a terminal, never to a pipe, and the CLI warns when a code is
 passed on the command line. `coffer team invite cancel` revokes an unused
-code at once (ruling R37). At most 32 unused invites are open per team
+code at once (ruling R37). Cancelling a code that was already used, before
+the newcomer is admitted, stops the admission (final review I-2): the
+server deletes the invite and its knock key, drops any pending admission
+of that newcomer, and refuses every later one, whether proposed,
+co-signed or sent fully signed. The server admits a new key only through
+a live, used, uncancelled invite whose join request is at most
+2 × `server.PendingLife` old (ruling R43), so after a cancel the newcomer
+needs a new invite. The join request stays in the admins' inboxes (this
+release has no cancel notice), but it can no longer be admitted. A
+newcomer who is already a member cannot be cancelled: remove the member
+instead. At most 32 unused invites are open per team
 and 8 live invite knock keys per inviter (`server.MaxOpenInvites`,
 `MaxInvitesPerInviter`). Once the token is used, the invite's knock key
 keeps opening the port until the newcomer is admitted (at most
