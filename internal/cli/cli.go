@@ -175,6 +175,7 @@ func init() {
 		{"enroll-request", "[--code-file FILE] [--allow-weak]", "new machine: start enrolling from another machine's vault (prints a code)", cmdEnrollRequest},
 		{"enroll-approve", "<code>|--code-file F --out FILE", "old machine: approve a new machine's enrollment code", cmdEnrollApprove},
 		{"enroll-complete", "<vault-file> [--allow-weak]", "new machine: adopt the transfer file copied from the old machine", cmdEnrollComplete},
+		{"team", "<sub-command> (coffer team help)", "team sharing: found or join a team, invite and admit members, share items, request and approve access", cmdTeam},
 		{"version", "", "print the version", cmdVersion},
 	}
 }

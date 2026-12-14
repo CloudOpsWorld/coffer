@@ -1,0 +1,1472 @@
+package cli
+
+// coffer team: the user-facing layer over the agent's team ops (spec §6,
+// §9, §17; internal/agent/team.go has each op's arguments).
+//
+// Every string the agent hands back that a person or the team server
+// chose (team, member, item and scope names, reasons, change
+// descriptions, errors, alarms) goes through clean() before printing.
+// Codes that are secrets (founding code, founder's answer, invite code)
+// go to a new owner-only file (--out) or to a terminal, never to a pipe.
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/netip"
+	"os"
+	"strconv"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"coffer/internal/agent"
+	"coffer/internal/secmem"
+	"coffer/internal/store"
+	"coffer/internal/team/wire"
+	"coffer/internal/vault"
+)
+
+// teamAgent is what the team commands need from the agent: an
+// *agent.Client (tests substitute a fake).
+type teamAgent interface {
+	Team(op string, args map[string]string, secret []byte, out any) ([]byte, error)
+	Show(nameOrID string) (agent.ItemMeta, error)
+	RevealField(nameOrID, field string, lockPass []byte) ([]byte, agent.FieldInfo, error)
+	Close() error
+}
+
+// teamConnect returns a client to the agent (starting it if needed).
+var teamConnect = func(e *Env) (teamAgent, error) {
+	c, err := connect(e)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+type teamSub struct {
+	name, args, help string
+	run              func(e *Env, args []string) error
+}
+
+var teamSubs []teamSub
+
+func init() {
+	teamSubs = []teamSub{
+		{"found start", "--bootstrap CODE|--bootstrap-file F --name TEAM --as YOU --witness KEY... --quorum N [--out FILE]",
+			"first founder: start a team on a fresh server (CODE from `coffer-server init`; KEY: a witness public key " +
+				"as `coffer-server witness init` prints it); prints the founding code for the second founder", teamFoundStart},
+		{"found join", "FILE --as YOU [--out FILE]",
+			"second founder: co-sign the team in the founding code read from FILE; prints the answer for the first founder", teamFoundJoin},
+		{"found finish", "FILE [--resume]",
+			"first founder: check the second founder's answer (FILE) and create the team; --resume finishes one interrupted after the genesis was pinned", teamFoundFinish},
+		{"status", "", "show this vault's team membership, sync state, clock check and alarms", teamSimple("team-status", teamPrintStatus)},
+		{"sync", "", "sync with the team server now", teamSimple("team-sync", teamPrintSync)},
+		{"invite cancel", "ID|--code-file F", "cancel an invite (its code stops working)", teamInviteCancel},
+		{"invite", "[--scope S] [--out FILE]",
+			"make a one-time invite code, valid 7 days (a secret: written to a new file readable only by you, or shown on a terminal)", teamInvite},
+		{"join", "CODE|--code-file F --name NAME [--timeout DUR] | --resume [--timeout DUR]",
+			"ask to join with an invite code, print your fingerprint for the admins, and wait (default 10m) for the admission; --resume waits again", teamJoin},
+		{"admit", "[JOINID --fingerprint F [--scope S]]",
+			"list join requests; with JOINID, admit the newcomer after comparing the fingerprint they read out to you (two admins each do this)", teamAdmit},
+		{"scope create", "NAME", "propose a new scope (a second admin co-signs)", teamPropose("scope-create", 1)},
+		{"scope delete", "NAME", "propose deleting a scope (a second admin co-signs)", teamPropose("scope-delete", 1)},
+		{"scope admin add", "SCOPE MEMBER", "propose MEMBER as an admin of SCOPE (a second admin co-signs)", teamPropose("scope-admin-add", 2)},
+		{"scope admin remove", "SCOPE MEMBER", "propose removing MEMBER as an admin of SCOPE (a second admin co-signs)", teamPropose("scope-admin-remove", 2)},
+		{"remove", "MEMBER [--scope S]", "propose removing a member (from the team, or from scope S; a second admin co-signs)", teamPropose("member-remove", 0)},
+		{"admin add", "MEMBER", "propose MEMBER as a team admin (a second team admin co-signs)", teamPropose("team-admin-add", 0)},
+		{"admin remove", "MEMBER", "propose removing MEMBER as a team admin (a second team admin co-signs)", teamPropose("team-admin-remove", 0)},
+		{"pending", "", "list the proposed changes waiting for a second admin", teamSimple("team-pending", teamPrintPending)},
+		{"cosign", "ID", "co-sign a proposed change (shown in the confirmation prompt)", teamCosign},
+		{"add", "SCOPE/NAME --tier standard|sensitive --from PERSONAL-ITEM",
+			"share a copy of a personal item's fields as a new team item (each secret field of PERSONAL-ITEM is released once)", teamAdd},
+		{"edit", "SCOPE/NAME --from PERSONAL-ITEM", "write a new version of a team item from a personal item's fields", teamEdit},
+		{"list", "[SCOPE]", "list the team items in your scopes (no secrets)", teamList},
+		{"requests", "", "list the access requests waiting for an admin", teamSimple("team-requests", teamPrintRequests)},
+		{"request", "SCOPE/NAME --for DUR [--reason R]",
+			"ask the scope's admins for access to an item (DUR like 8h or 2d; sensitive items: at most 7 days)", teamRequest},
+		{"approve", "REQID --for DUR [--once|--unlimited] [--edit] [--reason R]",
+			"grant a request: one use by default (--once); --unlimited allows any number of uses until it ends; --edit also allows new versions", teamApprove},
+		{"deny", "REQID", "deny a request (the requester is not told)", teamOneArg("team-deny", "request", "Request denied.")},
+		{"revoke", "GRANTID", "revoke a grant (yours, or one on an item of a scope you administer)", teamOneArg("team-revoke", "grant", "Grant revoked.")},
+		{"grants", "", "list the grants this vault holds", teamSimple("team-grants", teamPrintGrants)},
+		{"get", "SCOPE/NAME [FIELD] [--force|--reveal]",
+			"write a field (default: the main one) of a team item you hold a grant for to stdout: --force to a pipe or file, --reveal to a terminal", teamGet},
+		{"copy", "SCOPE/NAME [FIELD] [--no-clear]", "copy a field of a team item to the clipboard (cleared after 30 s)", teamCopy},
+		{"reset", "[--abandon]",
+			"delete this vault's unfinished team identity (founding or join not completed); --abandon also deletes an active " +
+				"one, or a join whose admission cannot be checked (cannot be undone: rejoining needs a new invite)", teamReset},
+	}
+}
+
+func teamUsageText() string {
+	var b strings.Builder
+	b.WriteString("usage: coffer team <sub-command> [arguments]\n\nsub-commands:\n")
+	for _, s := range teamSubs {
+		fmt.Fprintf(&b, "  coffer team %s %s\n      %s\n", s.name, s.args, s.help)
+	}
+	b.WriteString("\nMEMBER is a member's name or key id; SCOPE/NAME a team item (or its id from `coffer team list`).\n")
+	return b.String()
+}
+
+func cmdTeam(e *Env, args []string) error {
+	if len(args) == 0 {
+		fmt.Fprint(e.Stderr, teamUsageText())
+		return usagef("a sub-command is required")
+	}
+	switch args[0] {
+	case "help", "-h", "--help", "-help":
+		fmt.Fprint(e.Stdout, teamUsageText())
+		return nil
+	}
+	best, words := -1, 0
+	for i, s := range teamSubs {
+		w := strings.Fields(s.name)
+		if len(w) > len(args) || len(w) <= words {
+			continue
+		}
+		match := true
+		for j := range w {
+			if args[j] != w[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			best, words = i, len(w)
+		}
+	}
+	if best < 0 {
+		fmt.Fprint(e.Stderr, teamUsageText())
+		return usagef("unknown sub-command %q", args[0])
+	}
+	return teamSubs[best].run(e, args[words:])
+}
+
+// teamUsage is the usage error of sub-command name.
+func teamUsage(name string) error {
+	for _, s := range teamSubs {
+		if s.name == name {
+			return usagef("usage: coffer team %s %s", s.name, s.args)
+		}
+	}
+	return usagef("usage: coffer team %s", name)
+}
+
+// teamDo connects, runs op and closes.
+func teamDo(e *Env, op string, args map[string]string, secret []byte, out any) ([]byte, error) {
+	c, err := teamConnect(e)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	return c.Team(op, args, secret, out)
+}
+
+func teamSimple(op string, print func(e *Env, c teamAgent) error) func(*Env, []string) error {
+	return func(e *Env, args []string) error {
+		name := strings.TrimPrefix(op, "team-")
+		pos, err := parse(flags(e, "team "+name), args)
+		if err != nil {
+			return err
+		}
+		if len(pos) > 0 {
+			return teamUsage(name)
+		}
+		c, err := teamConnect(e)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		return print(e, c)
+	}
+}
+
+func teamOneArg(op, arg, done string) func(*Env, []string) error {
+	return func(e *Env, args []string) error {
+		name := strings.TrimPrefix(op, "team-")
+		pos, err := parse(flags(e, "team "+name), args)
+		if err != nil {
+			return err
+		}
+		if len(pos) != 1 || pos[0] == "" {
+			return teamUsage(name)
+		}
+		if _, err := teamDo(e, op, map[string]string{arg: pos[0]}, nil, nil); err != nil {
+			return err
+		}
+		fmt.Fprintln(e.Stdout, done)
+		return nil
+	}
+}
+
+// ---- durations and tiers ----
+
+// teamDuration parses a grant duration: a Go duration (8h, 90m) or a
+// whole number of days (2d). It must be positive.
+func teamDuration(s string) (time.Duration, error) {
+	bad := usagef("--for wants a positive duration like 8h, 90m or 2d, got %q", s)
+	if n, ok := strings.CutSuffix(s, "d"); ok {
+		d, err := strconv.ParseUint(n, 10, 32)
+		if err != nil || d == 0 || d > math.MaxInt64/uint64(24*time.Hour) {
+			return 0, bad
+		}
+		return time.Duration(d) * 24 * time.Hour, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d <= 0 {
+		return 0, bad
+	}
+	return d, nil
+}
+
+// teamCeiling is a tier's grant ceiling (spec §6.5; 0: until revoked).
+func teamCeiling(tier string) time.Duration {
+	switch tier {
+	case "standard":
+		return 0
+	case "top":
+		return 24 * time.Hour
+	default: // sensitive, and anything this build does not know
+		return 7 * 24 * time.Hour
+	}
+}
+
+func ceilingText(d time.Duration) string {
+	if d%(24*time.Hour) == 0 {
+		return fmt.Sprintf("%d days", d/(24*time.Hour))
+	}
+	return d.String()
+}
+
+// checkCeiling refuses d above tier's ceiling (the agent and the server
+// refuse it too; this says so before anything is sent).
+func checkCeiling(ref, tier string, d time.Duration) error {
+	if c := teamCeiling(tier); c > 0 && d > c {
+		return fmt.Errorf("--for %s is above the %s tier's ceiling of %s for %s", d, clean(tier), ceilingText(c), clean(ref))
+	}
+	return nil
+}
+
+// ---- items ----
+
+// isItemID reports whether s is a team item id (32 hex digits).
+func isItemID(s string) bool {
+	b, err := hex.DecodeString(s)
+	return err == nil && len(b) == 16
+}
+
+// splitRef splits SCOPE/NAME.
+func splitRef(ref string) (scope, name string, ok bool) {
+	scope, name, ok = strings.Cut(ref, "/")
+	return scope, name, ok && scope != "" && name != ""
+}
+
+// validRef reports whether ref is SCOPE/NAME or an item id.
+func validRef(ref string) bool {
+	_, _, ok := splitRef(ref)
+	return ok || isItemID(ref)
+}
+
+// resolveItem finds the team item ref (SCOPE/NAME, or its id) in team-list.
+// An id not listed is returned as is (found false), for the agent to judge.
+func resolveItem(c teamAgent, ref string) (agent.TeamItemInfo, bool, error) {
+	var l []agent.TeamItemInfo
+	if _, err := c.Team("team-list", nil, nil, &l); err != nil {
+		return agent.TeamItemInfo{}, false, err
+	}
+	if isItemID(ref) {
+		for _, it := range l {
+			if strings.EqualFold(it.ID, ref) {
+				return it, true, nil
+			}
+		}
+		return agent.TeamItemInfo{ID: strings.ToLower(ref)}, false, nil
+	}
+	scope, name, _ := splitRef(ref)
+	var found []agent.TeamItemInfo
+	for _, it := range l {
+		if it.Scope == scope && it.Name == name {
+			found = append(found, it)
+		}
+	}
+	switch len(found) {
+	case 1:
+		return found[0], true, nil
+	case 0:
+		return agent.TeamItemInfo{}, false, fmt.Errorf("no team item %s in your scopes (names are known once an item "+
+			"was written or opened on this device; `coffer team list` shows the ids)", clean(ref))
+	}
+	return agent.TeamItemInfo{}, false, fmt.Errorf("%d team items are called %s: use the id from `coffer team list`", len(found), clean(ref))
+}
+
+// ---- team item content ----
+
+// teamField is one field of a team item's content.
+type teamField struct {
+	Name   string
+	Secret bool // not a plain field in the personal item it came from
+	Value  []byte
+}
+
+// teamContentMagic starts the content of a team item the CLI writes:
+// "coffer-ti" and a format byte, then u16 count and count × (u8 nameLen |
+// name | u8 flags (1: secret) | u32 len | value), big endian. The main
+// field is the first.
+const teamContentMagic = "coffer-ti\x01"
+
+// maxTeamFields bounds a team item's fields.
+const maxTeamFields = 300
+
+// encodeTeamContent frames fs; the caller wipes the result.
+func encodeTeamContent(fs []teamField) []byte {
+	n := len(teamContentMagic) + 2
+	for _, f := range fs {
+		n += 1 + len(f.Name) + 1 + 4 + len(f.Value)
+	}
+	b := make([]byte, 0, n)
+	b = append(b, teamContentMagic...)
+	b = binary.BigEndian.AppendUint16(b, uint16(len(fs)))
+	for _, f := range fs {
+		b = append(b, byte(len(f.Name)))
+		b = append(b, f.Name...)
+		flag := byte(0)
+		if f.Secret {
+			flag = 1
+		}
+		b = append(b, flag)
+		b = binary.BigEndian.AppendUint32(b, uint32(len(f.Value)))
+		b = append(b, f.Value...)
+	}
+	return b
+}
+
+var errTeamContent = errors.New("the team item's content is not in a format this coffer reads")
+
+// decodeTeamContent parses an encodeTeamContent encoding strictly: names
+// of 1 to 255 bytes and unique, every length within the input, nothing
+// left over. The values alias b (wiping b wipes them).
+func decodeTeamContent(b []byte) ([]teamField, error) {
+	rest, ok := bytes.CutPrefix(b, []byte(teamContentMagic))
+	if !ok || len(rest) < 2 {
+		return nil, errTeamContent
+	}
+	count := int(binary.BigEndian.Uint16(rest))
+	rest = rest[2:]
+	if count > maxTeamFields {
+		return nil, errTeamContent
+	}
+	seen := map[string]bool{}
+	out := make([]teamField, 0, count)
+	for range count {
+		if len(rest) < 1 || rest[0] == 0 || len(rest) < 1+int(rest[0])+5 {
+			return nil, errTeamContent
+		}
+		nl := int(rest[0])
+		name := string(rest[1 : 1+nl])
+		flag := rest[1+nl]
+		vl := binary.BigEndian.Uint32(rest[2+nl:])
+		rest = rest[6+nl:]
+		if flag > 1 || seen[name] || uint64(vl) > uint64(len(rest)) {
+			return nil, errTeamContent
+		}
+		seen[name] = true
+		out = append(out, teamField{Name: name, Secret: flag == 1, Value: rest[:vl:vl]})
+		rest = rest[vl:]
+	}
+	if len(rest) != 0 {
+		return nil, errTeamContent
+	}
+	return out, nil
+}
+
+// contentFromPersonal reads every field of the personal item name: plain
+// non-file values from its metadata, the others released one by one
+// (each prompted and audited as a reveal), the main field first. The
+// caller wipes the result.
+func contentFromPersonal(e *Env, c teamAgent, name string) ([]byte, error) {
+	m, err := c.Show(name)
+	if err != nil {
+		return nil, fmt.Errorf("personal item %q: %w", clean(name), err)
+	}
+	main := mainFieldOf(m)
+	order := make([]agent.FieldMeta, 0, len(m.Fields))
+	for _, f := range m.Fields {
+		if f.Name == main {
+			order = append([]agent.FieldMeta{f}, order...)
+		} else {
+			order = append(order, f)
+		}
+	}
+	if len(order) == 0 {
+		return nil, fmt.Errorf("personal item %q has no fields", clean(name))
+	}
+	var fs []teamField
+	defer func() {
+		for _, f := range fs {
+			secmem.Wipe(f.Value)
+		}
+	}()
+	for _, f := range order {
+		plain := f.Level == string(vault.LevelPlain)
+		if plain && f.Kind != string(vault.KindFile) {
+			fs = append(fs, teamField{Name: f.Name, Value: []byte(f.Value)})
+			continue
+		}
+		lock, err := lockFor(e, m, f, true)
+		if err != nil {
+			return nil, err
+		}
+		v, _, err := c.RevealField(m.ID, f.Name, lock)
+		secmem.Wipe(lock)
+		if err != nil {
+			return nil, fmt.Errorf("personal item %q, field %q: %w", clean(name), clean(f.Name), err)
+		}
+		fs = append(fs, teamField{Name: f.Name, Secret: !plain, Value: v})
+	}
+	return encodeTeamContent(fs), nil
+}
+
+// pickField returns field name of fs ("": the first, the main one).
+func pickField(fs []teamField, name string) (teamField, error) {
+	if len(fs) == 0 {
+		return teamField{}, errTeamContent
+	}
+	if name == "" {
+		return fs[0], nil
+	}
+	for _, f := range fs {
+		if f.Name == name {
+			return f, nil
+		}
+	}
+	return teamField{}, fmt.Errorf("the team item has no field %q", clean(name))
+}
+
+// ---- secret codes ----
+
+// maxTeamCode bounds a code file (an invite code is base32 of at most
+// 32 KiB).
+const maxTeamCode = 128 << 10
+
+// readTeamCode reads a code from path ("-": stdin); the caller wipes it.
+func readTeamCode(e *Env, path string) ([]byte, error) {
+	var r io.Reader = e.Stdin
+	if path != "-" {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		r = f
+	}
+	b, err := io.ReadAll(io.LimitReader(r, maxTeamCode+1))
+	if err != nil {
+		secmem.Wipe(b)
+		return nil, err
+	}
+	if len(b) > maxTeamCode {
+		secmem.Wipe(b)
+		return nil, fmt.Errorf("%s is too large to be a code", path)
+	}
+	return b, nil
+}
+
+// codeOut is where a secret code goes: a new owner-only file, or (f nil)
+// the terminal.
+type codeOut struct {
+	path string
+	f    *os.File
+}
+
+// openCodeOut checks where the code what will go before anything is asked
+// of the agent: --out creates the new file now (exclusively, owner-only:
+// mode 0600, on Windows a protected owner-only DACL; store.CreatePrivate),
+// so an existing file is refused before an invite or identity is made;
+// without --out stdout must be a terminal (a log, pipe or file would keep
+// the secret).
+func openCodeOut(e *Env, path, what string) (*codeOut, error) {
+	if path == "" {
+		if !e.StdoutTTY() {
+			return nil, fmt.Errorf("refusing to write the %s to standard output, which is not a terminal (a log, pipe "+
+				"or file would keep it): run this in a terminal, or use --out FILE (a new file, readable only by you)", what)
+		}
+		return &codeOut{}, nil
+	}
+	f, err := store.CreatePrivate(path)
+	if err != nil {
+		if _, serr := os.Lstat(path); serr == nil {
+			return nil, fmt.Errorf("%s exists: refusing to overwrite it (give a new file)", path)
+		}
+		return nil, fmt.Errorf("cannot create %s: %w", path, err)
+	}
+	return &codeOut{path: path, f: f}, nil
+}
+
+// abort removes the file openCodeOut created (the code never came).
+func (o *codeOut) abort() {
+	if o.f != nil {
+		o.f.Close()
+		os.Remove(o.path)
+	}
+}
+
+// write writes code (and wipes it): to the file, or indented on the
+// terminal. The bytes go straight to the writer, not through fmt.
+func (o *codeOut) write(e *Env, code []byte, what string) error {
+	defer secmem.Wipe(code)
+	if o.f == nil {
+		io.WriteString(e.Stdout, "\n")
+		e.Stdout.Write(code)
+		io.WriteString(e.Stdout, "\n\n")
+		return nil
+	}
+	_, err := o.f.Write(code)
+	if err == nil {
+		_, err = o.f.Write([]byte{'\n'})
+	}
+	if err == nil {
+		err = o.f.Sync()
+	}
+	if cerr := o.f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(o.path)
+		return fmt.Errorf("cannot write the %s to %s: %w", what, o.path, err)
+	}
+	fmt.Fprintf(e.Stdout, "The %s is in %s (readable only by you). It is a secret: hand it over privately, then delete the file.\n", what, o.path)
+	return nil
+}
+
+// ---- founding ----
+
+const bootstrapPrefix = "coffer-bootstrap-1:"
+
+// parseBootstrapCode decodes `coffer-server init`'s bootstrap code, as
+// ParseBootstrapCode in cmd/coffer-server (a main package, which cannot be
+// imported): address, node key, bootstrap knock key and token. The caller
+// wipes knock and token.
+func parseBootstrapCode(code []byte) (addr string, node ed25519.PublicKey, knock []byte, token [32]byte, err error) {
+	bad := errors.New("not a bootstrap code (copy the whole code `coffer-server init` printed)")
+	rest, ok := bytes.CutPrefix(bytes.TrimSpace(code), []byte(bootstrapPrefix))
+	if !ok {
+		return "", nil, nil, token, bad
+	}
+	b := make([]byte, base64.RawURLEncoding.DecodedLen(len(rest)))
+	defer secmem.Wipe(b)
+	n, err := base64.RawURLEncoding.Decode(b, rest)
+	if err != nil {
+		return "", nil, nil, token, bad
+	}
+	d := wire.NewDec(b[:n], 512)
+	addr = d.String(64)
+	node = bytes.Clone(d.Fixed(ed25519.PublicKeySize))
+	knock = bytes.Clone(d.Bytes(64))
+	copy(token[:], d.Fixed(32))
+	if d.Done() != nil || len(knock) == 0 {
+		secmem.Wipe(knock)
+		secmem.Wipe(token[:])
+		return "", nil, nil, token, bad
+	}
+	if _, err := netip.ParseAddrPort(addr); err != nil {
+		secmem.Wipe(knock)
+		secmem.Wipe(token[:])
+		return "", nil, nil, token, errors.New("the bootstrap code's server address is not a literal IP:port")
+	}
+	return addr, node, knock, token, nil
+}
+
+// witnessKey parses a witness public key: hex (as `coffer-server witness
+// init` prints it) or base64; it answers the agent's base64 form.
+func witnessKey(s string) (string, error) {
+	k, err := hex.DecodeString(s)
+	if err != nil {
+		k, err = base64.StdEncoding.DecodeString(s)
+	}
+	if err != nil || len(k) != ed25519.PublicKeySize {
+		return "", usagef("--witness wants a witness public key (64 hex digits, as `coffer-server witness init` prints it), got %q", s)
+	}
+	return base64.StdEncoding.EncodeToString(k), nil
+}
+
+func teamFoundStart(e *Env, args []string) error {
+	fs := flags(e, "team found start")
+	boot := fs.String("bootstrap", "", "the bootstrap `code` coffer-server init printed")
+	bootFile := fs.String("bootstrap-file", "", "read the bootstrap code from this `file` (- for stdin)")
+	team := fs.String("name", "", "the team's `name`")
+	as := fs.String("as", "", "your `name` in the team")
+	var wits multi
+	fs.Var(&wits, "witness", "a witness public `key` (repeatable)")
+	quorum := fs.Int("quorum", 0, "how many witnesses must co-sign each head (`N`, 1 to the number of witnesses)")
+	out := fs.String("out", "", "write the founding code to this new `file` instead of the terminal")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 || (*boot == "") == (*bootFile == "") || *team == "" || *as == "" {
+		return teamUsage("found start")
+	}
+	var keys []string
+	for _, w := range wits {
+		k, err := witnessKey(w)
+		if err != nil {
+			return err
+		}
+		keys = append(keys, k)
+	}
+	if len(keys) == 0 {
+		return usagef("at least one --witness is required (a team cannot be created without one)")
+	}
+	if *quorum < 1 || *quorum > len(keys) {
+		return usagef("--quorum is required: 1 to the number of witnesses (%d)", len(keys))
+	}
+	code := []byte(*boot)
+	if *bootFile != "" {
+		if code, err = readTeamCode(e, *bootFile); err != nil {
+			return err
+		}
+		defer secmem.Wipe(code)
+	}
+	addr, node, knock, token, err := parseBootstrapCode(code)
+	if err != nil {
+		return err
+	}
+	defer func() { secmem.Wipe(knock); secmem.Wipe(token[:]) }()
+	secret := agent.EncodeParts([]agent.Part{{Name: "token", Value: token[:]}, {Name: "knock", Value: knock}})
+	defer secmem.Wipe(secret)
+	o, err := openCodeOut(e, *out, "founding code")
+	if err != nil {
+		return err
+	}
+	fc, err := teamDo(e, "team-found-start", map[string]string{"team": *team, "name": *as, "server": addr,
+		"node": base64.StdEncoding.EncodeToString(node), "witnesses": strings.Join(keys, ","), "quorum": strconv.Itoa(*quorum)}, secret, nil)
+	if err != nil {
+		o.abort()
+		return err
+	}
+	if err := o.write(e, fc, "founding code"); err != nil {
+		return err
+	}
+	fmt.Fprintln(e.Stdout, "Give the founding code to the second founder privately. They run `coffer team found join FILE --as NAME`,")
+	fmt.Fprintln(e.Stdout, "and you then run `coffer team found finish ANSWER-FILE` with the answer they give back.")
+	return nil
+}
+
+func teamFoundJoin(e *Env, args []string) error {
+	fs := flags(e, "team found join")
+	as := fs.String("as", "", "your `name` in the team")
+	out := fs.String("out", "", "write the answer to this new `file` instead of the terminal")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 || *as == "" {
+		return teamUsage("found join")
+	}
+	code, err := readTeamCode(e, pos[0])
+	if err != nil {
+		return err
+	}
+	defer secmem.Wipe(code)
+	o, err := openCodeOut(e, *out, "founder's answer")
+	if err != nil {
+		return err
+	}
+	ans, err := teamDo(e, "team-found-join", map[string]string{"name": *as}, code, nil)
+	if err != nil {
+		o.abort()
+		return err
+	}
+	if err := o.write(e, ans, "founder's answer"); err != nil {
+		return err
+	}
+	fmt.Fprintln(e.Stdout, "Give the answer to the first founder privately; they run `coffer team found finish FILE`.")
+	return nil
+}
+
+func teamFoundFinish(e *Env, args []string) error {
+	fs := flags(e, "team found finish")
+	resume := fs.Bool("resume", false, "finish a founding interrupted after this vault pinned the genesis")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return teamUsage("found finish")
+	}
+	code, err := readTeamCode(e, pos[0])
+	if err != nil {
+		return err
+	}
+	defer secmem.Wipe(code)
+	a := map[string]string{}
+	if *resume {
+		a["resume"] = "1"
+	}
+	if _, err := teamDo(e, "team-found-finish", a, code, nil); err != nil {
+		return err
+	}
+	fmt.Fprintln(e.Stdout, "Team founded. `coffer team status` shows it; `coffer team invite` invites members.")
+	return nil
+}
+
+// ---- status ----
+
+func teamPrintStatus(e *Env, c teamAgent) error {
+	var st agent.TeamStatus
+	if _, err := c.Team("team-status", nil, nil, &st); err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(e.Stdout, 0, 4, 2, ' ', 0)
+	row := func(k, v string) {
+		if v != "" {
+			fmt.Fprintf(tw, "%s\t%s\n", k, clean(v))
+		}
+	}
+	row("team:", fmt.Sprintf("%s (id %s)", st.Team, st.TeamID))
+	row("server:", st.Server)
+	me := st.Me
+	if me == "" {
+		me = "(not a member in the verified log yet)"
+	}
+	row("you:", me)
+	row("fingerprint:", st.Fingerprint)
+	if st.TeamAdmin {
+		row("team admin:", "yes")
+	}
+	row("scopes:", strings.Join(st.Scopes, ", "))
+	row("admin of:", strings.Join(st.AdminOf, ", "))
+	row("members:", strconv.Itoa(st.Members))
+	log := fmt.Sprintf("size %d", st.LogSize)
+	if !st.HeadTime.IsZero() {
+		log += ", newest head " + st.HeadTime.Local().Format(time.RFC3339)
+	}
+	row("log:", log)
+	if !st.LastSync.IsZero() {
+		row("last sync:", st.LastSync.Local().Format(time.RFC3339))
+	}
+	row("sync error:", st.SyncError)
+	row("clock:", st.Clock)
+	row("inbox:", fmt.Sprintf("%d access requests, %d join requests", st.Requests, st.Joins))
+	row("grants:", strconv.Itoa(st.Grants))
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	for _, a := range st.Alarms {
+		fmt.Fprintf(e.Stdout, "ALARM: %s\n", clean(a))
+	}
+	return nil
+}
+
+func teamPrintSync(e *Env, c teamAgent) error {
+	var r struct {
+		LogSize  uint64 `json:"log_size"`
+		Granted  int    `json:"granted"`
+		Removed  int    `json:"removed"`
+		Requests int    `json:"requests"`
+		Joins    int    `json:"joins"`
+		Alarms   int    `json:"alarms"`
+	}
+	if _, err := c.Team("team-sync", nil, nil, &r); err != nil {
+		return err
+	}
+	fmt.Fprintf(e.Stdout, "synced: log size %d; %d new grants, %d removed; inbox: %d access requests, %d join requests\n",
+		r.LogSize, r.Granted, r.Removed, r.Requests, r.Joins)
+	if r.Alarms > 0 {
+		fmt.Fprintf(e.Stdout, "ALARM: %d witness alarms: see `coffer team status`\n", r.Alarms)
+	}
+	return nil
+}
+
+// ---- invites and joining ----
+
+func teamInvite(e *Env, args []string) error {
+	fs := flags(e, "team invite")
+	scope := fs.String("scope", "", "invite to this `scope`")
+	out := fs.String("out", "", "write the invite code to this new `file` (readable only by you) instead of the terminal")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return teamUsage("invite")
+	}
+	o, err := openCodeOut(e, *out, "invite code")
+	if err != nil {
+		return err
+	}
+	a := map[string]string{}
+	if *scope != "" {
+		a["scope"] = *scope
+	}
+	var info struct {
+		ID      string    `json:"id"`
+		Scope   string    `json:"scope"`
+		Expires time.Time `json:"expires"`
+	}
+	code, err := teamDo(e, "team-invite", a, nil, &info)
+	if err != nil {
+		o.abort()
+		return err
+	}
+	where := ""
+	if info.Scope != "" {
+		where = fmt.Sprintf(" to scope %q", clean(info.Scope))
+	}
+	fmt.Fprintf(e.Stdout, "Invite %s%s, valid until %s (one use).\n", clean(info.ID), where, info.Expires.Local().Format(time.RFC3339))
+	if err := o.write(e, code, "invite code"); err != nil {
+		return err
+	}
+	fmt.Fprintln(e.Stdout, "The newcomer runs `coffer team join --code-file FILE --name NAME`. Cancel it with `coffer team invite cancel ID`.")
+	return nil
+}
+
+func teamInviteCancel(e *Env, args []string) error {
+	fs := flags(e, "team invite cancel")
+	codeFile := fs.String("code-file", "", "cancel the invite whose code is in this `file` (- for stdin)")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	a := map[string]string{}
+	var secret []byte
+	switch {
+	case len(pos) == 1 && *codeFile == "":
+		a["id"] = pos[0]
+	case len(pos) == 0 && *codeFile != "":
+		if secret, err = readTeamCode(e, *codeFile); err != nil {
+			return err
+		}
+		defer secmem.Wipe(secret)
+	default:
+		return teamUsage("invite cancel")
+	}
+	var r struct {
+		ID string `json:"id"`
+	}
+	if _, err := teamDo(e, "team-invite-cancel", a, secret, &r); err != nil {
+		return err
+	}
+	fmt.Fprintf(e.Stdout, "Invite %s cancelled.\n", clean(r.ID))
+	return nil
+}
+
+// maxJoinWaitCall is the longest one team-join-wait may wait.
+const maxJoinWaitCall = 600 * time.Second
+
+func teamJoin(e *Env, args []string) error {
+	fs := flags(e, "team join")
+	codeFile := fs.String("code-file", "", "read the invite code from this `file` (- for stdin)")
+	name := fs.String("name", "", "your `name` in the team")
+	resume := fs.Bool("resume", false, "only wait for the admission of an earlier join")
+	timeout := fs.Duration("timeout", 10*time.Minute, "how long to wait for the admission")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if *timeout <= 0 {
+		return usagef("--timeout must be positive")
+	}
+	var code []byte
+	switch {
+	case *resume && len(pos) == 0 && *codeFile == "" && *name == "":
+	case !*resume && len(pos) == 1 && *codeFile == "" && *name != "":
+		code = []byte(pos[0])
+	case !*resume && len(pos) == 0 && *codeFile != "" && *name != "":
+		if code, err = readTeamCode(e, *codeFile); err != nil {
+			return err
+		}
+	default:
+		return teamUsage("join")
+	}
+	defer secmem.Wipe(code)
+	c, err := teamConnect(e)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	if !*resume {
+		var r struct {
+			Fingerprint string `json:"fingerprint"`
+			Team        string `json:"team"`
+			Scope       string `json:"scope"`
+		}
+		if _, err := c.Team("team-join", map[string]string{"name": *name}, code, &r); err != nil {
+			return err
+		}
+		where := ""
+		if r.Scope != "" {
+			where = fmt.Sprintf(" (scope %q)", clean(r.Scope))
+		}
+		fmt.Fprintf(e.Stdout, "Join request sent to team %q%s.\n\nYour fingerprint:\n\n    %s\n\n", clean(r.Team), where, clean(r.Fingerprint))
+		fmt.Fprintln(e.Stdout, "Read it out to two admins of the team, in person or on a video call where you see each other;")
+		fmt.Fprintln(e.Stdout, "each of them types it into `coffer team admit`.")
+	}
+	fmt.Fprintf(e.Stderr, "waiting up to %s for the admission...\n", *timeout)
+	deadline := time.Now().Add(*timeout)
+	calls := int((*timeout + maxJoinWaitCall - 1) / maxJoinWaitCall)
+	var r struct {
+		Admitted    bool   `json:"admitted"`
+		Fingerprint string `json:"fingerprint"`
+		LogSize     uint64 `json:"log_size"`
+		LastError   string `json:"last_error"`
+		Note        string `json:"note"`
+	}
+	for range calls {
+		secs := max(int64((min(time.Until(deadline), maxJoinWaitCall)+time.Second-1)/time.Second), 1)
+		r.LastError, r.Note = "", ""
+		if _, err := c.Team("team-join-wait", map[string]string{"timeout": strconv.FormatInt(secs, 10)}, nil, &r); err != nil {
+			return err
+		}
+		if r.Admitted {
+			fmt.Fprintf(e.Stdout, "Admitted: you are a member (fingerprint %s; log verified to size %d).\n", clean(r.Fingerprint), r.LogSize)
+			return nil
+		}
+	}
+	if r.LastError != "" {
+		fmt.Fprintf(e.Stderr, "last error: %s\n", clean(r.LastError))
+	}
+	if r.Note != "" {
+		fmt.Fprintf(e.Stderr, "note: %s\n", clean(r.Note))
+	}
+	return fmt.Errorf("not admitted yet (fingerprint %s): run `coffer team join --resume` to wait again", clean(r.Fingerprint))
+}
+
+func teamAdmit(e *Env, args []string) error {
+	fs := flags(e, "team admit")
+	fp := fs.String("fingerprint", "", "the `fingerprint` the newcomer reads out to you")
+	scope := fs.String("scope", "", "admit to this `scope` (the invite's, when it names one)")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) == 0 && *fp == "" && *scope == "" {
+		c, err := teamConnect(e)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		return teamPrintJoins(e, c)
+	}
+	if len(pos) != 1 || *fp == "" {
+		return teamUsage("admit")
+	}
+	a := map[string]string{"join": pos[0], "fingerprint": *fp}
+	if *scope != "" {
+		a["scope"] = *scope
+	}
+	var r struct {
+		Step        string `json:"step"`
+		ID          string `json:"id"`
+		Change      string `json:"change"`
+		LogEntry    uint64 `json:"log_entry"`
+		Fingerprint string `json:"fingerprint"`
+	}
+	if _, err := teamDo(e, "team-admit", a, nil, &r); err != nil {
+		return err
+	}
+	if r.Step == "admitted" {
+		fmt.Fprintf(e.Stdout, "Admitted %s (log entry %d).\n", clean(r.Fingerprint), r.LogEntry)
+		return nil
+	}
+	fmt.Fprintf(e.Stdout, "Admission proposed: %s (id %s).\n", clean(r.Change), clean(r.ID))
+	fmt.Fprintln(e.Stdout, "A second admin must compare the fingerprint with the newcomer and run `coffer team admit JOINID --fingerprint F` within 7 days.")
+	return nil
+}
+
+func teamPrintJoins(e *Env, c teamAgent) error {
+	var l []agent.JoinInfo
+	if _, err := c.Team("team-admit-list", nil, nil, &l); err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(e.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "JOINID\tNAME (CLAIMED)\tFINGERPRINT\tSCOPE\tINVITED BY\tTIME")
+	for _, j := range l {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", clean(j.ID), clean(j.Name), clean(j.Fingerprint), clean(j.Scope),
+			clean(j.InvitedBy), j.Time.Local().Format(time.RFC3339))
+	}
+	return tw.Flush()
+}
+
+// ---- governance ----
+
+// teamPropose proposes change. nargs is its positionals: 1 SCOPE, 2 SCOPE
+// MEMBER, 0 MEMBER (member-remove also takes --scope).
+func teamPropose(change string, nargs int) func(*Env, []string) error {
+	sub := map[string]string{"scope-create": "scope create", "scope-delete": "scope delete", "scope-admin-add": "scope admin add",
+		"scope-admin-remove": "scope admin remove", "member-remove": "remove", "team-admin-add": "admin add",
+		"team-admin-remove": "admin remove"}[change]
+	return func(e *Env, args []string) error {
+		fs := flags(e, "team "+sub)
+		var scope *string
+		if change == "member-remove" {
+			scope = fs.String("scope", "", "remove from this `scope` only")
+		}
+		pos, err := parse(fs, args)
+		if err != nil {
+			return err
+		}
+		a := map[string]string{"change": change}
+		switch nargs {
+		case 1:
+			if len(pos) != 1 || pos[0] == "" {
+				return teamUsage(sub)
+			}
+			a["scope"] = pos[0]
+		case 2:
+			if len(pos) != 2 || pos[0] == "" || pos[1] == "" {
+				return teamUsage(sub)
+			}
+			a["scope"], a["member"] = pos[0], pos[1]
+		default:
+			if len(pos) != 1 || pos[0] == "" {
+				return teamUsage(sub)
+			}
+			a["member"] = pos[0]
+			if scope != nil && *scope != "" {
+				a["scope"] = *scope
+			}
+		}
+		var p agent.PendingInfo
+		if _, err := teamDo(e, "team-propose", a, nil, &p); err != nil {
+			return err
+		}
+		fmt.Fprintf(e.Stdout, "Proposed: %s\nid %s\n", clean(p.Change), clean(p.ID))
+		fmt.Fprintln(e.Stdout, "A second admin must run `coffer team cosign ID` within 7 days.")
+		return nil
+	}
+}
+
+func teamPrintPending(e *Env, c teamAgent) error {
+	var l []agent.PendingInfo
+	if _, err := c.Team("team-pending", nil, nil, &l); err != nil {
+		return err
+	}
+	for _, p := range l {
+		fmt.Fprintf(e.Stdout, "%s\n    %s\n    proposed by %s, expires %s\n", clean(p.ID), clean(p.Change), clean(p.Proposer),
+			p.Expires.Local().Format(time.RFC3339))
+	}
+	return nil
+}
+
+func teamCosign(e *Env, args []string) error {
+	pos, err := parse(flags(e, "team cosign"), args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 || pos[0] == "" {
+		return teamUsage("cosign")
+	}
+	var r struct {
+		LogEntry uint64 `json:"log_entry"`
+	}
+	if _, err := teamDo(e, "team-cosign", map[string]string{"id": pos[0]}, nil, &r); err != nil {
+		return err
+	}
+	fmt.Fprintf(e.Stdout, "Co-signed: appended as log entry %d.\n", r.LogEntry)
+	return nil
+}
+
+// ---- items ----
+
+func teamAdd(e *Env, args []string) error {
+	fs := flags(e, "team add")
+	tier := fs.String("tier", "", "standard or sensitive")
+	from := fs.String("from", "", "the personal `item` whose fields the team item gets")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 || *from == "" || (*tier != "standard" && *tier != "sensitive") {
+		return teamUsage("add")
+	}
+	scope, name, ok := splitRef(pos[0])
+	if !ok {
+		return usagef("a new team item is named SCOPE/NAME, got %q", pos[0])
+	}
+	c, err := teamConnect(e)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	content, err := contentFromPersonal(e, c, *from)
+	if err != nil {
+		return err
+	}
+	defer secmem.Wipe(content)
+	var r struct {
+		Item string `json:"item"`
+		V    string `json:"v"`
+	}
+	if _, err := c.Team("team-put", map[string]string{"scope": scope, "name": name, "tier": *tier}, content, &r); err != nil {
+		return err
+	}
+	fmt.Fprintf(e.Stdout, "Added %s/%s (id %s, version %s).\n", clean(scope), clean(name), clean(r.Item), clean(r.V))
+	return nil
+}
+
+func teamEdit(e *Env, args []string) error {
+	fs := flags(e, "team edit")
+	from := fs.String("from", "", "the personal `item` whose fields the new version gets")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 || *from == "" || !validRef(pos[0]) {
+		return teamUsage("edit")
+	}
+	c, err := teamConnect(e)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	it, found, err := resolveItem(c, pos[0])
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("no team item %s in your scopes", clean(pos[0]))
+	}
+	content, err := contentFromPersonal(e, c, *from)
+	if err != nil {
+		return err
+	}
+	defer secmem.Wipe(content)
+	var r struct {
+		Item string `json:"item"`
+		V    string `json:"v"`
+	}
+	a := map[string]string{"item": it.ID, "base": strconv.FormatUint(it.V, 10), "scope": it.Scope, "name": it.Name}
+	if _, err := c.Team("team-put", a, content, &r); err != nil {
+		return err
+	}
+	fmt.Fprintf(e.Stdout, "Wrote version %s of %s/%s.\n", clean(r.V), clean(it.Scope), clean(it.Name))
+	return nil
+}
+
+func teamList(e *Env, args []string) error {
+	pos, err := parse(flags(e, "team list"), args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 1 {
+		return teamUsage("list")
+	}
+	var l []agent.TeamItemInfo
+	if _, err := teamDo(e, "team-list", nil, nil, &l); err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(e.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "ITEM\tID\tTIER\tVERSION\tAUTHOR")
+	for _, it := range l {
+		if len(pos) == 1 && it.Scope != pos[0] {
+			continue
+		}
+		name := it.Name
+		if name == "" {
+			name = "(name not known here)"
+		}
+		fmt.Fprintf(tw, "%s/%s\t%s\t%s\t%d\t%s\n", clean(it.Scope), clean(name), clean(it.ID), clean(it.Tier), it.V, clean(it.Author))
+	}
+	return tw.Flush()
+}
+
+// ---- access ----
+
+func teamRequest(e *Env, args []string) error {
+	fs := flags(e, "team request")
+	forS := fs.String("for", "", "how long (`DUR`: 8h, 90m, 2d)")
+	reason := fs.String("reason", "", "why (shown to the admins)")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 || *forS == "" || !validRef(pos[0]) {
+		return teamUsage("request")
+	}
+	d, err := teamDuration(*forS)
+	if err != nil {
+		return err
+	}
+	c, err := teamConnect(e)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	it, found, err := resolveItem(c, pos[0])
+	if err != nil {
+		return err
+	}
+	if found {
+		if err := checkCeiling(pos[0], it.Tier, d); err != nil {
+			return err
+		}
+	}
+	a := map[string]string{"item": it.ID, "duration": d.String()}
+	if *reason != "" {
+		a["reason"] = *reason
+	}
+	var r struct {
+		Request string `json:"request"`
+	}
+	if _, err := c.Team("team-request", a, nil, &r); err != nil {
+		return err
+	}
+	fmt.Fprintf(e.Stdout, "Request %s sent; an admin of the scope approves it with `coffer team approve`.\n", clean(r.Request))
+	return nil
+}
+
+func teamPrintRequests(e *Env, c teamAgent) error {
+	var l []agent.RequestInfo
+	if _, err := c.Team("team-requests", nil, nil, &l); err != nil {
+		return err
+	}
+	for _, q := range l {
+		name := q.Name
+		if name == "" {
+			name = "(name not known here)"
+		}
+		fmt.Fprintf(e.Stdout, "%s\n    %s (item %s) for %s\n    by %s, fingerprint %s\n", clean(q.ID), clean(name), clean(q.Item),
+			clean(q.Want), clean(q.Requester), clean(q.Fingerprint))
+		if q.Reason != "" {
+			fmt.Fprintf(e.Stdout, "    reason: %s\n", clean(q.Reason))
+		}
+	}
+	return nil
+}
+
+func teamApprove(e *Env, args []string) error {
+	fs := flags(e, "team approve")
+	forS := fs.String("for", "", "how long (`DUR`: 8h, 90m, 2d)")
+	reason := fs.String("reason", "", "a note recorded with the grant")
+	edit := fs.Bool("edit", false, "also allow writing new versions")
+	once := fs.Bool("once", false, "one use (the default)")
+	unlimited := fs.Bool("unlimited", false, "any number of uses until the grant ends, kept on the member's device")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 || pos[0] == "" || *forS == "" || *once && *unlimited {
+		return teamUsage("approve")
+	}
+	d, err := teamDuration(*forS)
+	if err != nil {
+		return err
+	}
+	c, err := teamConnect(e)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	// The tier's ceiling, when the request and its item are known here.
+	var reqs []agent.RequestInfo
+	if _, err := c.Team("team-requests", nil, nil, &reqs); err != nil {
+		return err
+	}
+	for _, q := range reqs {
+		if q.ID != pos[0] {
+			continue
+		}
+		it, found, err := resolveItem(c, q.Item)
+		if err != nil {
+			return err
+		}
+		if found {
+			if err := checkCeiling("request "+pos[0], it.Tier, d); err != nil {
+				return err
+			}
+		}
+	}
+	a := map[string]string{"request": pos[0], "duration": d.String(), "uses": "1"}
+	if *unlimited {
+		a["uses"] = "0"
+		fmt.Fprintf(e.Stderr, "WARNING: --unlimited: the member may use the item any number of times for %s, from a copy kept "+
+			"on their device; a revoke takes effect only at their next sync.\n", d)
+	}
+	if *edit {
+		a["edit"] = "1"
+	}
+	if *reason != "" {
+		a["reason"] = *reason
+	}
+	var r struct {
+		Grant string `json:"grant"`
+	}
+	if _, err := c.Team("team-approve", a, nil, &r); err != nil {
+		return err
+	}
+	fmt.Fprintf(e.Stdout, "Grant %s delivered.\n", clean(r.Grant))
+	return nil
+}
+
+func teamPrintGrants(e *Env, c teamAgent) error {
+	var l []agent.GrantInfo
+	if _, err := c.Team("team-grants", nil, nil, &l); err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(e.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "GRANT\tITEM\tVERSION\tUSES\tRIGHTS\tUNTIL")
+	for _, g := range l {
+		name := g.Name
+		if name == "" {
+			name = g.Item
+		}
+		uses := "unlimited"
+		if g.Uses > 0 {
+			uses = strconv.FormatUint(uint64(g.Uses), 10)
+		}
+		rights := "use"
+		if g.Edit {
+			rights = "use+edit"
+		}
+		fmt.Fprintf(tw, "%s\t%s/%s\t%d\t%s\t%s\t%s\n", clean(g.ID), clean(g.Scope), clean(name), g.V, uses, rights,
+			g.NotAfter.Local().Format(time.RFC3339))
+	}
+	return tw.Flush()
+}
+
+// teamOpen fetches the team item ref through op (team-get, team-copy):
+// its content (the caller wipes it) and the field asked for.
+func teamOpen(c teamAgent, op, ref, field string) ([]byte, teamField, error) {
+	it, _, err := resolveItem(c, ref)
+	if err != nil {
+		return nil, teamField{}, err
+	}
+	content, err := c.Team(op, map[string]string{"item": it.ID}, nil, nil)
+	if err != nil {
+		return nil, teamField{}, err
+	}
+	fs, err := decodeTeamContent(content)
+	if err != nil {
+		secmem.Wipe(content)
+		return nil, teamField{}, err
+	}
+	f, err := pickField(fs, field)
+	if err != nil {
+		secmem.Wipe(content)
+		return nil, teamField{}, err
+	}
+	return content, f, nil
+}
+
+func teamGet(e *Env, args []string) error {
+	fs := flags(e, "team get")
+	force := fs.Bool("force", false, "allow writing the value to a stdout that is not a terminal (a pipe or file)")
+	reveal := fs.Bool("reveal", false, "allow printing the value to a terminal")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) < 1 || len(pos) > 2 || !validRef(pos[0]) {
+		return teamUsage("get")
+	}
+	field := ""
+	if len(pos) == 2 {
+		field = pos[1]
+	}
+	// Refused before the agent is asked: a one-use grant is not spent.
+	tty := e.StdoutTTY()
+	switch {
+	case tty && !*reveal:
+		return errors.New("refusing to print a team secret to a terminal: use `coffer team copy`, or add --reveal")
+	case !tty && !*force:
+		return errors.New("refusing to write a team secret to standard output, which is not a terminal (a log, pipe " +
+			"or file would keep it): add --force, or use `coffer team copy`")
+	}
+	c, err := teamConnect(e)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	content, f, err := teamOpen(c, "team-get", pos[0], field)
+	if err != nil {
+		return err
+	}
+	defer secmem.Wipe(content)
+	if !tty {
+		_, err := e.Stdout.Write(f.Value)
+		return err
+	}
+	// Another member wrote it: no terminal control sequences.
+	if clean(string(f.Value)) != string(f.Value) {
+		return errors.New("the value holds control characters and is not printed to a terminal: use --force with a pipe, or `coffer team copy`")
+	}
+	if _, err := e.Stdout.Write(f.Value); err != nil {
+		return err
+	}
+	fmt.Fprintln(e.Stdout)
+	return nil
+}
+
+func teamCopy(e *Env, args []string) error {
+	fs := flags(e, "team copy")
+	noClear := fs.Bool("no-clear", false, "do not clear the clipboard after 30 s")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) < 1 || len(pos) > 2 || !validRef(pos[0]) {
+		return teamUsage("copy")
+	}
+	field := ""
+	if len(pos) == 2 {
+		field = pos[1]
+	}
+	if a, ok := e.Clipboard.(interface{ Available() error }); ok {
+		if err := a.Available(); err != nil {
+			return err // before releasing anything
+		}
+	}
+	c, err := teamConnect(e)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	content, f, err := teamOpen(c, "team-copy", pos[0], field)
+	if err != nil {
+		return err
+	}
+	defer secmem.Wipe(content)
+	return copyToClipboard(e, bytes.Clone(f.Value), *noClear)
+}
+
+// ---- reset ----
+
+func teamReset(e *Env, args []string) error {
+	fs := flags(e, "team reset")
+	abandon := fs.Bool("abandon", false, "also delete an active member identity (cannot be undone)")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return teamUsage("reset")
+	}
+	a := map[string]string{}
+	if *abandon {
+		a["abandon"] = "1"
+	}
+	var r struct {
+		Reset string `json:"reset"`
+	}
+	if _, err := teamDo(e, "team-reset", a, nil, &r); err != nil {
+		if !*abandon && strings.Contains(err.Error(), "abandon=1") {
+			return fmt.Errorf("%w (to delete it anyway: `coffer team reset --abandon`)", err)
+		}
+		return err
+	}
+	if r.Reset == "abandon" {
+		fmt.Fprintln(e.Stdout, "Team identity abandoned and deleted. The team lists you until an admin removes you.")
+		return nil
+	}
+	fmt.Fprintln(e.Stdout, "Unfinished team identity deleted.")
+	return nil
+}

@@ -2361,10 +2361,33 @@ func (s *Server) opTeamRequest(ctx context.Context, r policy.Requester, q *Reque
 type RequestInfo struct {
 	ID          string `json:"id"`
 	Item        string `json:"item"`
+	Name        string `json:"name,omitempty"` // the item's name, when known here
 	Requester   string `json:"requester"`
 	Fingerprint string `json:"fingerprint"`
 	Want        string `json:"want"`
 	Reason      string `json:"reason,omitempty"`
+}
+
+// opTeamRequests lists the access requests in the inbox that verify on
+// the verified state (no I/O, no prompt; the requester's name and reason
+// are cleaned for display).
+func (s *Server) opTeamRequests(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, _, _, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	names := ts.c.Names()
+	out := []RequestInfo{}
+	for _, b := range ts.c.Inbox().Requests {
+		pr, err := ts.c.DecodeRequest(b)
+		if err != nil {
+			continue
+		}
+		out = append(out, RequestInfo{ID: hex.EncodeToString(pr.Request.RequestID[:]), Item: hex.EncodeToString(pr.Request.ItemID[:]),
+			Name: hw.CleanText(names[pr.Request.ItemID]), Requester: hw.CleanText(pr.Name), Fingerprint: pr.Fingerprint,
+			Want: pr.Request.Want.String(), Reason: hw.CleanText(pr.Request.Reason)})
+	}
+	return okData(out)
 }
 
 func (s *Server) findRequest(ts *teamSession, id string) ([]byte, client.PendingRequest, bool) {
@@ -2839,7 +2862,7 @@ func (s *Server) handleTeam(ctx context.Context, r policy.Requester, q *Request)
 		"team-pending": s.opTeamPending, "team-cosign": s.opTeamCosign, "team-request": s.opTeamRequest,
 		"team-approve": s.opTeamApprove, "team-deny": s.opTeamDeny, "team-revoke": s.opTeamRevoke,
 		"team-grants": s.opTeamGrants, "team-put": s.opTeamPut, "team-get": s.opTeamGet, "team-copy": s.opTeamGet,
-		"team-list": s.opTeamList, "team-reset": s.opTeamReset,
+		"team-list": s.opTeamList, "team-reset": s.opTeamReset, "team-requests": s.opTeamRequests,
 	}
 	op, ok := ops[q.Op]
 	if !ok {

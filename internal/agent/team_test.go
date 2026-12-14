@@ -817,3 +817,28 @@ func TestTeamJoinFailureUndone(t *testing.T) {
 	}
 	w.do("carol", "team-join", map[string]string{"name": "carol"}, code, nil)
 }
+
+// TestTeamRequestsList: team-requests lists an inbox request with its
+// item, requester, wanted duration and reason; it leaves the
+// inbox after a deny.
+func TestTeamRequestsList(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	w.admit("carol", nil)
+	item := w.put("k", "x")
+	var rq map[string]string
+	w.do("carol", "team-request", map[string]string{"item": item, "duration": "2h", "reason": "deploy now"}, nil, &rq)
+	w.sync("alice")
+	var l []RequestInfo
+	w.do("alice", "team-requests", nil, nil, &l)
+	if len(l) != 1 || l[0].ID != rq["request"] || l[0].Item != item || l[0].Requester != "carol" || l[0].Want != "2h0m0s" ||
+		l[0].Reason != "deploy now" {
+		t.Fatalf("requests %+v (want id %s item %s)", l, rq["request"], item)
+	}
+	w.do("alice", "team-deny", map[string]string{"request": rq["request"]}, nil, nil)
+	l = nil
+	w.do("alice", "team-requests", nil, nil, &l)
+	if len(l) != 0 {
+		t.Fatalf("after deny: %+v", l)
+	}
+}
