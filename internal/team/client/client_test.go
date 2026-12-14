@@ -1,0 +1,646 @@
+package client
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/ed25519"
+	"crypto/rand"
+	"errors"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"coffer/internal/team/identity"
+	"coffer/internal/team/items"
+	"coffer/internal/team/proto"
+	"coffer/internal/team/server/servertest"
+	"coffer/internal/team/teamlog"
+	"coffer/internal/team/wire"
+	"coffer/internal/team/witness"
+)
+
+// team is a server with one witness on loopback and the clients of its
+// members, all on one fake clock.
+type team struct {
+	t       *testing.T
+	f       *servertest.Fixture
+	teamID  [16]byte
+	genesis [32]byte
+	ids     map[string]*identity.Identity
+	pubs    map[string]identity.Public
+	cl      map[string]*Client
+	mu      sync.Mutex
+	events  []Event
+	dial    DialFunc
+}
+
+func ctx(t *testing.T) context.Context {
+	c, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	t.Cleanup(cancel)
+	return c
+}
+
+// newTeam founds a team: alice and bob are the founders (team admins).
+func newTeam(t *testing.T) *team {
+	t.Helper()
+	tm := &team{t: t, f: servertest.New(t, servertest.NewClock(), 1), ids: map[string]*identity.Identity{},
+		pubs: map[string]identity.Public{}, cl: map[string]*Client{}}
+	rand.Read(tm.teamID[:])
+	for _, n := range []string{"alice", "bob"} {
+		tm.newID(n)
+	}
+	g := teamlog.Genesis{
+		Header: teamlog.Header{TeamID: tm.teamID, Proposer: tm.kid("alice")},
+		Name:   "acme",
+		Founders: [2]teamlog.Founder{
+			{Public: tm.pubs["alice"], Name: "alice"},
+			{Public: tm.pubs["bob"], Name: "bob"},
+		},
+		Nodes:     []teamlog.Node{{Key: tm.f.Node, Role: teamlog.RoleLog, Addr: tm.f.Addr}},
+		Witnesses: tm.f.WitnessKeys(),
+		Quorum:    1,
+		KnockPort: 1,
+		Created:   tm.f.Clock.Now().Unix(),
+	}
+	body := g.Marshal()
+	e := teamlog.Entry{Kind: teamlog.KindGenesis, Body: body}
+	for _, n := range []string{"alice", "bob"} {
+		e.Sigs = append(e.Sigs, wire.Sign(tm.ids[n].Sign, e.Kind.Domain(), body))
+	}
+	slices.SortFunc(e.Sigs, func(a, b wire.Signed) int { return bytes.Compare(a.Signer[:], b.Signer[:]) })
+	tm.genesis = teamlog.EntryHash(e.Kind, body)
+	ep := Endpoint{Addr: tm.f.Addr, Node: tm.f.Node, Knock: tm.f.BootKnock}
+	if err := Bootstrap(ctx(t), ep, tm.ids["alice"].Sign, tm.f.Token, e); err != nil {
+		t.Fatal(err)
+	}
+	tm.f.CoSign()
+	tm.client("alice")
+	tm.client("bob")
+	tm.syncAll()
+	return tm
+}
+
+func (tm *team) newID(name string) *identity.Identity {
+	id, err := identity.New(tm.teamID)
+	if err != nil {
+		tm.t.Fatal(err)
+	}
+	tm.ids[name], tm.pubs[name] = id, id.Public()
+	return id
+}
+
+func (tm *team) kid(name string) [32]byte { return wire.KeyID(tm.pubs[name].Sign) }
+
+// client makes name's client, with a copy of its identity and the
+// bootstrap knock key.
+func (tm *team) client(name string) *Client {
+	tm.t.Helper()
+	id := tm.ids[name]
+	cp := &identity.Identity{TeamID: id.TeamID, Sign: slices.Clone(id.Sign), EncSeed: slices.Clone(id.EncSeed)}
+	c, err := New(Config{TeamID: tm.teamID, Genesis: tm.genesis, Addr: tm.f.Addr, Node: tm.f.Node,
+		Keys: NewKeys(cp, slices.Clone(tm.f.BootKnock), 0), Now: tm.f.Clock.Now, Dial: tm.dial,
+		Audit: func(e Event) { tm.mu.Lock(); tm.events = append(tm.events, e); tm.mu.Unlock() }})
+	if err != nil {
+		tm.t.Fatal(err)
+	}
+	tm.cl[name] = c
+	tm.t.Cleanup(c.Wipe)
+	return c
+}
+
+// extra makes another client for name's identity, not tracked in tm.cl,
+// starting from anchor.
+func (tm *team) extra(name string, anchor Anchor) *Client {
+	tm.t.Helper()
+	id := tm.ids[name]
+	cp := &identity.Identity{TeamID: id.TeamID, Sign: slices.Clone(id.Sign), EncSeed: slices.Clone(id.EncSeed)}
+	c, err := New(Config{TeamID: tm.teamID, Genesis: tm.genesis, Addr: tm.f.Addr, Node: tm.f.Node, Anchor: anchor,
+		Keys: NewKeys(cp, slices.Clone(tm.f.BootKnock), 0), Now: tm.f.Clock.Now, Dial: tm.dial,
+		Audit: func(e Event) { tm.mu.Lock(); tm.events = append(tm.events, e); tm.mu.Unlock() }})
+	if err != nil {
+		tm.t.Fatal(err)
+	}
+	tm.t.Cleanup(c.Wipe)
+	return c
+}
+
+func (tm *team) sync(name string) *SyncResult {
+	tm.t.Helper()
+	r, err := tm.cl[name].Sync(ctx(tm.t))
+	if err != nil {
+		tm.t.Fatalf("%s sync: %v", name, err)
+	}
+	if err := tm.cl[name].Ack(ctx(tm.t), r.Next); err != nil {
+		tm.t.Fatalf("%s ack: %v", name, err)
+	}
+	return r
+}
+
+func (tm *team) syncAll() {
+	for _, n := range slices.Sorted(func(yield func(string) bool) {
+		for n := range tm.cl {
+			if !yield(n) {
+				return
+			}
+		}
+	}) {
+		tm.sync(n)
+	}
+}
+
+// govern has a propose and b co-sign an entry, then the witness co-sign.
+func (tm *team) govern(a, b string, kind teamlog.Kind, build func(h teamlog.Header) []byte) {
+	tm.t.Helper()
+	tm.sync(a)
+	pc, err := tm.cl[a].Propose(ctx(tm.t), kind, build)
+	if err != nil {
+		tm.t.Fatalf("propose: %v", err)
+	}
+	tm.sync(b)
+	ps, err := tm.cl[b].Pending(ctx(tm.t))
+	if err != nil || len(ps) != 1 || ps[0].ID != pc.ID {
+		tm.t.Fatalf("pending: %v %v", ps, err)
+	}
+	if _, err := tm.cl[b].CoSign(ctx(tm.t), ps[0]); err != nil {
+		tm.t.Fatalf("co-sign %s: %v", ps[0].Desc, err)
+	}
+	tm.f.CoSign()
+	tm.syncAll()
+}
+
+func (tm *team) scope(name string) {
+	tm.govern("alice", "bob", teamlog.KindScopeCreate, func(h teamlog.Header) []byte {
+		return teamlog.ScopeChange{Header: h, Scope: name}.Marshal()
+	})
+}
+
+// admit invites name, has it send its join request, and adds it to scope.
+func (tm *team) admit(name, scope string) *Client {
+	tm.t.Helper()
+	id := tm.newID(name)
+	var token [32]byte
+	rand.Read(token[:])
+	if err := tm.cl["alice"].Invite(ctx(tm.t), token, tm.f.Clock.Now().Add(time.Hour)); err != nil {
+		tm.t.Fatal(err)
+	}
+	knock, _, _ := tm.cl["alice"].Keys().Knock()
+	if err := Join(ctx(tm.t), Endpoint{Addr: tm.f.Addr, Node: tm.f.Node, Knock: knock}, id.Sign, token, id.Public(), name); err != nil {
+		tm.t.Fatalf("join: %v", err)
+	}
+	if r := tm.sync("alice"); r.Joins != 1 {
+		tm.t.Fatalf("alice saw %d join requests", r.Joins)
+	}
+	jb := tm.cl["alice"].Inbox().Joins[0]
+	pub, jn, _, err := DescribeJoin(tm.teamID, jb)
+	if err != nil || jn != name || !pub.Sign.Equal(id.Public().Sign) {
+		tm.t.Fatalf("join request %q %v", jn, err)
+	}
+	tm.govern("alice", "bob", teamlog.KindMemberAdd, func(h teamlog.Header) []byte {
+		return teamlog.MemberAdd{Header: h, Member: pub, Name: jn, Scope: scope}.Marshal()
+	})
+	tm.cl["alice"].DropJoin(jb)
+	c := tm.client(name)
+	tm.sync(name)
+	return c
+}
+
+func content(s string) ContentSource {
+	return func(use func([]byte) error) error { return use([]byte(s)) }
+}
+
+// grant: requester asks for item, approver approves for dur with uses.
+func (tm *team) grant(requester, approver string, item [16]byte, dur time.Duration, uses uint32) items.Approval {
+	tm.t.Helper()
+	if _, err := tm.cl[requester].Request(ctx(tm.t), item, dur, "deploy"); err != nil {
+		tm.t.Fatalf("request: %v", err)
+	}
+	r := tm.sync(approver)
+	if r.Requests != 1 {
+		tm.t.Fatalf("approver saw %d requests", r.Requests)
+	}
+	rb := tm.cl[approver].Inbox().Requests[0]
+	pr, err := tm.cl[approver].PrepareApprove(ctx(tm.t), rb)
+	if err != nil {
+		tm.t.Fatalf("prepare approve: %v", err)
+	}
+	app, err := tm.cl[approver].Approve(ctx(tm.t), pr, dur, uses, items.RightsUse, "ok")
+	if err != nil {
+		tm.t.Fatalf("approve: %v", err)
+	}
+	tm.cl[approver].DropRequest(rb)
+	if g := tm.sync(requester); len(g.Granted) != 1 {
+		tm.t.Fatalf("requester got %d grants", len(g.Granted))
+	}
+	return app
+}
+
+func (tm *team) audited(kind, decision string) bool {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	for _, e := range tm.events {
+		if e.Kind == kind && e.Decision == decision {
+			return true
+		}
+	}
+	return false
+}
+
+// TestClientFlow: found, admit a member, write, request, approve, use;
+// the second use opens from the cache without the server.
+func TestClientFlow(t *testing.T) {
+	tm := newTeam(t)
+	tm.scope("ops")
+	tm.admit("carol", "ops")
+	id, v, err := tm.cl["alice"].PutVersion(ctx(t), "ops", "db password", items.TierStandard, content("hunter2"), nil, 0)
+	if err != nil || v != 1 {
+		t.Fatalf("put: %v %d", err, v)
+	}
+	if l, err := tm.cl["carol"].ListItems(ctx(t)); err != nil || len(l) != 1 || l[0].ItemID != id {
+		t.Fatalf("list: %v %v", l, err)
+	}
+	if _, err := tm.cl["carol"].Use(ctx(t), id); !errors.Is(err, ErrNoGrant) {
+		t.Fatalf("use without grant: %v", err)
+	}
+	tm.grant("carol", "alice", id, time.Hour, 10)
+	o, err := tm.cl["carol"].Use(ctx(t), id)
+	if err != nil || string(o.Secret) != "hunter2" || o.Name != "db password" || !o.Fetched || !o.Cached {
+		t.Fatalf("use: %+v %v", o, err)
+	}
+	o, err = tm.cl["carol"].Use(ctx(t), id)
+	if err != nil || string(o.Secret) != "hunter2" || o.Fetched {
+		t.Fatalf("cached use: %+v %v", o, err)
+	}
+}
+
+// TestClientSelfApproveRefused: an admin cannot approve its own request
+// (client side; the server refuses too, in package server).
+func TestClientSelfApproveRefused(t *testing.T) {
+	tm := newTeam(t)
+	tm.scope("ops")
+	id, _, err := tm.cl["alice"].PutVersion(ctx(t), "ops", "k", items.TierStandard, content("x"), nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tm.cl["alice"].Request(ctx(t), id, time.Hour, "me"); err != nil {
+		t.Fatal(err)
+	}
+	tm.sync("alice")
+	in := tm.cl["alice"].Inbox().Requests
+	if len(in) != 1 {
+		t.Fatalf("%d requests", len(in))
+	}
+	if _, err := tm.cl["alice"].PrepareApprove(ctx(t), in[0]); !errors.Is(err, ErrSelfApproval) {
+		t.Fatalf("self approve: %v", err)
+	}
+}
+
+// TestClientOneUse: a one-use grant fetches W and caches nothing; the
+// second use is refused by the server.
+func TestClientOneUse(t *testing.T) {
+	tm := newTeam(t)
+	tm.scope("ops")
+	tm.admit("carol", "ops")
+	id, _, _ := tm.cl["alice"].PutVersion(ctx(t), "ops", "k", items.TierStandard, content("x"), nil, 0)
+	tm.grant("carol", "alice", id, time.Hour, 1)
+	o, err := tm.cl["carol"].Use(ctx(t), id)
+	if err != nil || !o.Fetched || o.Cached {
+		t.Fatalf("one use: %+v %v", o, err)
+	}
+	if _, err := tm.cl["carol"].Use(ctx(t), id); !errors.Is(err, ErrExhausted) {
+		t.Fatalf("second use: %v", err)
+	}
+}
+
+// forging wraps the connections of a client and rewrites Sync responses.
+type forging struct {
+	Conn
+	edit func(r *proto.SyncResp)
+}
+
+func (f *forging) ReadFrame() (uint16, []byte, error) {
+	typ, b, err := f.Conn.ReadFrame()
+	if err == nil && typ == proto.Resp(proto.TypeSync) && f.edit != nil {
+		r, derr := proto.UnmarshalSyncResp(b)
+		if derr == nil {
+			f.edit(&r)
+			b = r.Marshal()
+		}
+	}
+	return typ, b, err
+}
+
+// TestClientRejectsForgedHead: a head without witness quorum, a head whose
+// root is not the log's, and a head older than one accepted are all
+// refused, change nothing, and are audited.
+func TestClientRejectsForgedHead(t *testing.T) {
+	tm := newTeam(t)
+	var edit func(r *proto.SyncResp)
+	tm.dial = func(ctx context.Context, addr string, s crypto.Signer, node ed25519.PublicKey, knock []byte) (Conn, error) {
+		c, err := Dial(ctx, addr, s, node, knock)
+		if err != nil {
+			return nil, err
+		}
+		return &forging{Conn: c, edit: edit}, nil
+	}
+	tm.scope("ops")
+	c := tm.extra("alice", Anchor{})
+	cases := []struct {
+		name string
+		edit func(r *proto.SyncResp)
+	}{
+		{"no witness quorum", func(r *proto.SyncResp) { r.Head.Witnesses = nil }},
+		{"root not the log's", func(r *proto.SyncResp) { r.Head.Head.Root[0] ^= 1 }},
+	}
+	for _, k := range cases {
+		edit = k.edit
+		tm.mu.Lock()
+		tm.events = nil
+		tm.mu.Unlock()
+		if _, err := c.Sync(ctx(t)); !errors.Is(err, ErrHead) {
+			t.Fatalf("%s: sync %v", k.name, err)
+		}
+		if c.State() != nil {
+			t.Fatalf("%s: state changed", k.name)
+		}
+		if !tm.audited("team-sync", "refused") {
+			t.Fatalf("%s: not audited", k.name)
+		}
+	}
+	edit = nil
+	if _, err := c.Sync(ctx(t)); err != nil {
+		t.Fatalf("honest sync: %v", err)
+	}
+	// A rollback: the client accepted size n; a fresh client with the
+	// same anchor refuses a smaller head (server returns an older one).
+	a := c.Anchor()
+	stale := a
+	stale.Size++
+	if _, err := tm.extra("alice", stale).Sync(ctx(t)); !errors.Is(err, ErrHead) || !strings.Contains(err.Error(), "older") {
+		t.Fatalf("rollback: %v", err)
+	}
+	// A fork: the anchor's root is not the root of the log served.
+	fork := a
+	fork.Root[0] ^= 1
+	if _, err := tm.extra("alice", fork).Sync(ctx(t)); !errors.Is(err, ErrHead) || !strings.Contains(err.Error(), "fork") {
+		t.Fatalf("fork: %v", err)
+	}
+	// A stale head: the clock moved past the head's freshness.
+	tm.f.Clock.Add(teamlog.DefaultMaxHeadAge + time.Minute)
+	if _, err := c.Sync(ctx(t)); !errors.Is(err, ErrHead) || !strings.Contains(err.Error(), "clock") {
+		t.Fatalf("stale head: %v", err)
+	}
+}
+
+// TestClientProposeCoSign: a governance change needs a second admin; the
+// proposer cannot co-sign; an expired proposal cannot be co-signed.
+func TestClientProposeCoSign(t *testing.T) {
+	tm := newTeam(t)
+	build := func(h teamlog.Header) []byte { return teamlog.ScopeChange{Header: h, Scope: "ops"}.Marshal() }
+	pc, err := tm.cl["alice"].Propose(ctx(t), teamlog.KindScopeCreate, build)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(pc.Desc, `create scope "ops"`) {
+		t.Fatalf("desc %q", pc.Desc)
+	}
+	ps, err := tm.cl["alice"].Pending(ctx(t))
+	if err != nil || len(ps) != 1 {
+		t.Fatalf("pending %v %v", ps, err)
+	}
+	if _, err := tm.cl["alice"].CoSign(ctx(t), ps[0]); !errors.Is(err, ErrSameAdmin) {
+		t.Fatalf("same admin: %v", err)
+	}
+	if _, err := tm.cl["bob"].CoSign(ctx(t), ps[0]); err != nil {
+		t.Fatalf("co-sign: %v", err)
+	}
+	tm.f.CoSign()
+	tm.syncAll()
+	if _, ok := tm.cl["bob"].State().Scopes["ops"]; !ok {
+		t.Fatal("scope not created")
+	}
+	// Expiry: 7 days later the proposal is gone, and the client refuses
+	// to co-sign the copy it saw.
+	pc, err = tm.cl["alice"].Propose(ctx(t), teamlog.KindScopeCreate, func(h teamlog.Header) []byte {
+		return teamlog.ScopeChange{Header: h, Scope: "eng"}.Marshal()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps, _ = tm.cl["bob"].Pending(ctx(t))
+	if len(ps) != 1 {
+		t.Fatalf("pending %v", ps)
+	}
+	tm.f.Advance(7*24*time.Hour + time.Minute)
+	tm.syncAll()
+	if _, err := tm.cl["bob"].CoSign(ctx(t), ps[0]); !errors.Is(err, ErrExpired) {
+		t.Fatalf("expired: %v", err)
+	}
+	if ps, _ := tm.cl["bob"].Pending(ctx(t)); len(ps) != 0 {
+		t.Fatalf("expired still pending: %v", ps)
+	}
+}
+
+// TestClientAdminSetChangedRetry (N10): a writer whose state predates a
+// change of the scope's admins rebuilds the shares and succeeds.
+func TestClientAdminSetChangedRetry(t *testing.T) {
+	tm := newTeam(t)
+	tm.scope("ops")
+	tm.admit("carol", "ops")
+	// A client of alice that synced before carol became a scope admin.
+	old := tm.extra("alice", Anchor{})
+	if _, err := old.Sync(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	tm.govern("bob", "alice", teamlog.KindScopeAdminAdd, func(h teamlog.Header) []byte {
+		return teamlog.ScopeAdminChange{Header: h, Scope: "ops", Key: tm.kid("carol")}.Marshal()
+	})
+	before := old.Anchor()
+	id, v, err := old.PutVersion(ctx(t), "ops", "k", items.TierStandard, content("x"), nil, 0)
+	if err != nil || v != 1 {
+		t.Fatalf("put after the admin set changed: %v", err)
+	}
+	if old.Anchor().Size <= before.Size {
+		t.Fatal("the client did not refresh its state")
+	}
+	ver, err := tm.cl["bob"].Version(ctx(t), id)
+	if err != nil || len(ver.Shares) != 3 {
+		t.Fatalf("shares: %d %v", len(ver.Shares), err)
+	}
+}
+
+// TestClientRemovedAuthorStillVerifies (R24): a version written by a member
+// who later left still verifies with the key from the log's history.
+func TestClientRemovedAuthorStillVerifies(t *testing.T) {
+	tm := newTeam(t)
+	tm.scope("ops")
+	tm.admit("carol", "ops")
+	tm.govern("alice", "bob", teamlog.KindScopeAdminAdd, func(h teamlog.Header) []byte {
+		return teamlog.ScopeAdminChange{Header: h, Scope: "ops", Key: tm.kid("carol")}.Marshal()
+	})
+	id, _, err := tm.cl["carol"].PutVersion(ctx(t), "ops", "k", items.TierStandard, content("x"), nil, 0)
+	if err != nil {
+		t.Fatalf("carol put: %v", err)
+	}
+	tm.govern("alice", "bob", teamlog.KindScopeAdminRemove, func(h teamlog.Header) []byte {
+		return teamlog.ScopeAdminChange{Header: h, Scope: "ops", Key: tm.kid("carol")}.Marshal()
+	})
+	carol := tm.cl["carol"]
+	delete(tm.cl, "carol")
+	tm.govern("alice", "bob", teamlog.KindMemberRemove, func(h teamlog.Header) []byte {
+		return teamlog.MemberRemove{Header: h, Key: tm.kid("carol"), Scope: "ops"}.Marshal() // her last scope: she leaves the team
+	})
+	if _, err := carol.Sync(ctx(t)); !errors.Is(err, ErrTLSRefused) {
+		t.Fatalf("removed member's sync: %v", err)
+	}
+	// A fresh client replays the whole log and still knows carol's key.
+	d := tm.admit("dave", "ops")
+	ver, err := d.Version(ctx(t), id)
+	if err != nil || ver.Author != tm.kid("carol") {
+		t.Fatalf("version by a removed author: %v", err)
+	}
+	if _, ok := d.State().Members[tm.kid("carol")]; ok {
+		t.Fatal("carol still a member")
+	}
+}
+
+// TestClientMailAckAfterProcessing (R27): mail is delivered again until
+// acknowledged.
+func TestClientMailAckAfterProcessing(t *testing.T) {
+	tm := newTeam(t)
+	tm.scope("ops")
+	tm.admit("carol", "ops")
+	id, _, _ := tm.cl["alice"].PutVersion(ctx(t), "ops", "k", items.TierStandard, content("x"), nil, 0)
+	if _, err := tm.cl["carol"].Request(ctx(t), id, time.Hour, "r"); err != nil {
+		t.Fatal(err)
+	}
+	r1, err := tm.cl["alice"].Sync(ctx(t))
+	if err != nil || r1.Requests != 1 {
+		t.Fatalf("first sync %+v %v", r1, err)
+	}
+	// Not acknowledged: a client that lost its inbox sees it again.
+	fresh := func() *Client { return tm.extra("alice", Anchor{}) }
+	if r, err := fresh().Sync(ctx(t)); err != nil || r.Requests != 1 {
+		t.Fatalf("redelivery: %+v %v", r, err)
+	}
+	if err := tm.cl["alice"].Ack(ctx(t), r1.Next); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := fresh().Sync(ctx(t)); err != nil || r.Requests != 0 {
+		t.Fatalf("after ack: %+v %v", r, err)
+	}
+}
+
+// TestClientAlarm (N15): an alarm signed by a witness is verified, shown
+// with its evidence and kept in the inbox; one signed by another key is
+// refused and audited.
+func TestClientAlarm(t *testing.T) {
+	tm := newTeam(t)
+	wk := tm.f.Witnesses[0]
+	h, _ := tm.cl["alice"].Head()
+	forged := *h
+	forged.Head.Root[0] ^= 1
+	forged.Witnesses = []wire.Signed{wire.Sign(wk, teamlog.HeadDomain, forged.Head.Marshal())}
+	a := proto.Alarm{TeamID: tm.teamID, Size: h.Head.Size, Time: tm.f.Clock.Now().Unix(), Reason: "inconsistent heads",
+		Signed: proto.MarshalCoSigned(forged)}
+	signed := wire.Sign(wk, proto.DomainAlarm, a.Marshal())
+	// Delivered by the server: the witness posts it.
+	post := func(key ed25519.PrivateKey, body wire.Signed) {
+		c, err := witness.DialServer(ctx(t), witness.ServerInfo{Addr: tm.f.Addr, Node: tm.f.Node, Knock: tm.f.Server.KnockKeys()[0]}, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		if _, err := call(c, func(e error) error { return e }, proto.TypeAlarm, proto.Blob{Data: body.Marshal()}.Marshal()); err != nil {
+			t.Fatalf("post alarm: %v", err)
+		}
+	}
+	post(wk, signed)
+	r := tm.sync("alice")
+	if len(r.Alarms) != 1 || !r.Alarms[0].Conflict || r.Alarms[0].Reason != "inconsistent heads" {
+		t.Fatalf("alarm: %+v", r.Alarms)
+	}
+	if len(tm.cl["alice"].Inbox().Alarms) != 1 {
+		t.Fatal("alarm not kept")
+	}
+	// Verification by hand: a non-witness key, and another team.
+	_, other, _ := ed25519.GenerateKey(rand.Reader)
+	if _, err := tm.cl["alice"].VerifyAlarm(wire.Sign(other, proto.DomainAlarm, a.Marshal()).Marshal()); err == nil {
+		t.Fatal("alarm by a non-witness accepted")
+	}
+	b := a
+	b.TeamID[0] ^= 1
+	if _, err := tm.cl["alice"].VerifyAlarm(wire.Sign(wk, proto.DomainAlarm, b.Marshal()).Marshal()); err == nil {
+		t.Fatal("alarm for another team accepted")
+	}
+	ok := a
+	ok.Signed = proto.MarshalCoSigned(*h)
+	got, err := tm.cl["alice"].VerifyAlarm(wire.Sign(wk, proto.DomainAlarm, ok.Marshal()).Marshal())
+	if err != nil || got.Conflict || len(got.Evidence) != 1 || !strings.Contains(got.Evidence[0], "matches") {
+		t.Fatalf("consistent evidence: %+v %v", got, err)
+	}
+}
+
+// stallConn blocks every read until closed.
+type stallConn struct {
+	Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (s *stallConn) ReadFrame() (uint16, []byte, error) {
+	<-s.closed
+	return 0, nil, errors.New("closed")
+}
+
+func (s *stallConn) Close() error {
+	s.once.Do(func() { close(s.closed) })
+	return s.Conn.Close()
+}
+
+// TestClientWipeCancels: Wipe during a stalled call zeroes the keys and
+// cached parts at once and the call returns ErrLocked.
+func TestClientWipeCancels(t *testing.T) {
+	tm := newTeam(t)
+	tm.scope("ops")
+	tm.admit("carol", "ops")
+	id, _, _ := tm.cl["alice"].PutVersion(ctx(t), "ops", "k", items.TierStandard, content("x"), nil, 0)
+	tm.grant("carol", "alice", id, time.Hour, 5)
+	c := tm.cl["carol"]
+	if _, err := c.Use(ctx(t), id); err != nil {
+		t.Fatal(err)
+	}
+	stall := make(chan struct{}, 1)
+	c.cfg.Dial = func(ctx context.Context, addr string, s crypto.Signer, node ed25519.PublicKey, knock []byte) (Conn, error) {
+		cn, err := Dial(ctx, addr, s, node, knock)
+		if err != nil {
+			return nil, err
+		}
+		stall <- struct{}{}
+		return &stallConn{Conn: cn, closed: make(chan struct{})}, nil
+	}
+	done := make(chan error, 1)
+	go func() { _, err := c.Sync(context.Background()); done <- err }()
+	<-stall
+	start := time.Now()
+	c.Wipe()
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("wipe took %v", d)
+	}
+	if !c.Keys().Zero() || !c.Cache().Zero() {
+		t.Fatal("secrets not zero after wipe")
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrLocked) {
+			t.Fatalf("stalled call: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("stalled call did not return")
+	}
+	if _, err := c.Use(ctx(t), id); !errors.Is(err, ErrLocked) {
+		t.Fatalf("use after wipe: %v", err)
+	}
+}

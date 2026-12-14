@@ -38,7 +38,7 @@ func (f *fx) pendingList(id *identity.Identity) proto.PendingList {
 
 func cosignReq(e teamlog.Entry, id [32]byte, by *identity.Identity) []byte {
 	sig := wire.Sign(by.Sign, e.Kind.Domain(), e.Body)
-	return proto.CoSignEntry{ID: id, Sig: sig.Marshal()}.Marshal()
+	return proto.CoSignEntry{ID: id, Sig: sig.Sig}.Marshal()
 }
 
 // TestProposeCoSign: a pending entry is listed to admins, the proposer
@@ -55,7 +55,7 @@ func TestProposeCoSign(t *testing.T) {
 	}
 	f.refused(f.sess(f.m1), proto.TypePending, nil, proto.CodeNotAdmin)
 	f.refused(f.sess(f.f1), proto.TypeCoSignEntry, cosignReq(e, id, f.f1), proto.CodeSameSigner)
-	// Another member's signature, sent by f2, is refused.
+	// Another member's signature, sent by f2, does not verify as f2's.
 	f.refused(f.sess(f.f2), proto.TypeCoSignEntry, cosignReq(e, id, f.m1), proto.CodeRefused)
 	n := f.s.cur.Seq
 	idx, err := proto.UnmarshalIndex(f.ok(f.sess(f.f2), proto.TypeCoSignEntry, cosignReq(e, id, f.f2)))

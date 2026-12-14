@@ -135,10 +135,6 @@ func (s *Server) coSignEntry(ss *session, body []byte, now time.Time) ([]byte, *
 	if err != nil {
 		return nil, malformed("co-sign entry", err)
 	}
-	sig, err := wire.UnmarshalSigned(r.Sig)
-	if err != nil {
-		return nil, malformed("co-sign entry", err)
-	}
 	p, err := s.st.PendingByID(r.ID)
 	if err != nil {
 		return nil, proto.Errf(proto.CodeNotFound, "co-sign entry: no such pending entry (expired, or the log moved)")
@@ -151,13 +147,10 @@ func (s *Server) coSignEntry(ss *session, body []byte, now time.Time) ([]byte, *
 	if err != nil {
 		return nil, internal("co-sign entry", err)
 	}
+	sig := wire.Signed{Alg: wire.AlgEd25519, Signer: ss.id, Domain: e.Kind.Domain(), Body: e.Body, Sig: r.Sig}
 	switch {
-	case sig.Signer != ss.id:
-		return nil, proto.Errf(proto.CodeRefused, "co-sign entry: not a signature by this member")
-	case sig.Signer == p.Proposer:
+	case ss.id == p.Proposer:
 		return nil, proto.Errf(proto.CodeSameSigner, "co-sign entry: the proposer cannot co-sign its own entry")
-	case sig.Domain != e.Kind.Domain() || !bytes.Equal(sig.Body, e.Body):
-		return nil, proto.Errf(proto.CodeRefused, "co-sign entry: signature over another entry")
 	case sig.Verify(ss.pub) != nil:
 		return nil, proto.Errf(proto.CodeRefused, "co-sign entry: bad signature")
 	}

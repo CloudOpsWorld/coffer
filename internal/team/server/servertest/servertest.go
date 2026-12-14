@@ -82,7 +82,10 @@ func New(t testing.TB, clk *Clock, n int) *Fixture {
 		t.Fatal(err)
 	}
 	f.Server = s
-	ln, err := transport.Listen("127.0.0.1:0", s.TLSConfig(), knock.NewChecker(s.KnockKeys))
+	// Every client of a test connects from 127.0.0.1: lift the per-source
+	// connection rate limit (the knock and TLS checks are unchanged).
+	ln, err := transport.ListenWith("127.0.0.1:0", s.TLSConfig(), knock.NewChecker(s.KnockKeys),
+		transport.ListenOptions{SourceRate: 1e6, SourceBurst: 1e6})
 	if err != nil {
 		t.Fatal(err)
 	}

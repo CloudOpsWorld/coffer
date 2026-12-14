@@ -124,7 +124,7 @@ var maxBody = map[uint16]int{
 	TypeAlarm:        4 + MaxBodyAlarm,
 	TypePropose:      4 + MaxPendingEntry,
 	TypePending:      0,
-	TypeCoSignEntry:  32 + 4 + maxSig,
+	TypeCoSignEntry:  32 + 4 + 64,
 	TypeListItems:    16,
 }
 

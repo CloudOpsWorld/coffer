@@ -2,6 +2,7 @@ package proto
 
 import (
 	"coffer/internal/team/wire"
+	"crypto/ed25519"
 )
 
 // Caps of the pending-entry and item-list messages.
@@ -71,7 +72,9 @@ func UnmarshalPendingList(b []byte) (PendingList, error) {
 }
 
 // CoSignEntry adds the caller's signature to the pending entry ID: Sig is
-// a wire.Signed over the entry's body under its kind's domain.
+// the caller's Ed25519 signature (wire.AlgEd25519) over the entry's body
+// under its kind's domain, as in the entry's compact form (R14); the
+// server rebuilds the wire.Signed from the entry.
 type CoSignEntry struct {
 	ID  [32]byte
 	Sig []byte
@@ -85,10 +88,10 @@ func (r CoSignEntry) Marshal() []byte {
 }
 
 func UnmarshalCoSignEntry(b []byte) (CoSignEntry, error) {
-	d := wire.NewDec(b, 32+4+maxSig)
+	d := wire.NewDec(b, 32+4+ed25519.SignatureSize)
 	var r CoSignEntry
 	copy(r.ID[:], d.Fixed(32))
-	r.Sig = d.Bytes(maxSig)
+	r.Sig = d.Bytes(ed25519.SignatureSize)
 	return r, d.Done()
 }
 

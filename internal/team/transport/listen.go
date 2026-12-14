@@ -110,6 +110,24 @@ func Listen(addr string, cfg *tls.Config, kc *knock.Checker) (*Listener, error) 
 	return listen(addr, cfg, kc, defaultLimits())
 }
 
+// ListenOptions overrides the per-source connection rate limit of a
+// Listener; zero fields keep SourceRate and SourceBurst. It is for test
+// fixtures, whose clients all connect from 127.0.0.1 many times a second;
+// servers use Listen.
+type ListenOptions struct{ SourceRate, SourceBurst float64 }
+
+// ListenWith is Listen with o applied.
+func ListenWith(addr string, cfg *tls.Config, kc *knock.Checker, o ListenOptions) (*Listener, error) {
+	lim := defaultLimits()
+	if o.SourceRate > 0 {
+		lim.rate = o.SourceRate
+	}
+	if o.SourceBurst > 0 {
+		lim.burst = o.SourceBurst
+	}
+	return listen(addr, cfg, kc, lim)
+}
+
 func listen(addr string, cfg *tls.Config, kc *knock.Checker, lim limits) (*Listener, error) {
 	if err := checkConfig(cfg, true); err != nil {
 		return nil, err
