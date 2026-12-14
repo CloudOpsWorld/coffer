@@ -1,0 +1,196 @@
+package server
+
+import (
+	"bytes"
+	"errors"
+	"slices"
+	"time"
+
+	"coffer/internal/team/proto"
+	"coffer/internal/team/store"
+	"coffer/internal/team/teamlog"
+	"coffer/internal/team/wire"
+)
+
+// Pending log entries (R1, spec §9.1). An admin proposes an entry signed
+// by itself alone; the server keeps it apart from the log for PendingLife;
+// a second admin co-signs it, and the server appends the entry with both
+// signatures once teamlog.Apply accepts it. The server decides nothing
+// itself: Apply's rules do, at co-sign time, against the state then.
+const (
+	// PendingLife is how long a proposal waits for its co-signature.
+	PendingLife = 7 * 24 * time.Hour
+	// MaxPending caps the pending entries; MaxPendingPerProposer one
+	// admin's share of them.
+	MaxPending            = proto.MaxPendingList
+	MaxPendingPerProposer = 8
+)
+
+func pendingExpiry(p store.PendingEntry) time.Time {
+	return time.Unix(p.Created, 0).Add(PendingLife)
+}
+
+// isAdmin reports whether id is a team admin or a scope admin of any scope.
+func (s *Server) isAdmin(id [32]byte) bool {
+	if s.cur.TeamAdmins[id] {
+		return true
+	}
+	for _, sa := range s.cur.Scopes {
+		if sa[id] {
+			return true
+		}
+	}
+	return false
+}
+
+// pruneExpired drops pending entries past their life. Call with s.mu held.
+func (s *Server) pruneExpired(now time.Time) {
+	for _, p := range s.st.Pending() {
+		if !now.Before(pendingExpiry(p)) {
+			_ = s.st.DropPending(p.ID) // retried at the next call
+		}
+	}
+}
+
+func (s *Server) propose(ss *session, body []byte, now time.Time) ([]byte, *proto.Error) {
+	b, err := proto.UnmarshalBlob(body, proto.MaxPendingEntry)
+	if err != nil {
+		return nil, malformed("propose", err)
+	}
+	e, err := teamlog.UnmarshalEntry(b.Data)
+	if err != nil {
+		return nil, malformed("propose", err)
+	}
+	if !bytes.Equal(e.Marshal(), b.Data) {
+		return nil, malformed("propose", errors.New("entry not in canonical form"))
+	}
+	if !s.isAdmin(ss.id) {
+		return nil, proto.Errf(proto.CodeNotAdmin, "propose: admins only")
+	}
+	if e.Kind == teamlog.KindGenesis || !e.Kind.Known() {
+		return nil, proto.Errf(proto.CodeRefused, "propose: not a kind that can be proposed")
+	}
+	h, err := teamlog.BodyHeader(e.Body)
+	if err != nil {
+		return nil, malformed("propose", err)
+	}
+	switch {
+	case h.TeamID != s.cur.TeamID:
+		return nil, proto.Errf(proto.CodeRefused, "propose: for another team")
+	case h.Proposer != ss.id:
+		return nil, proto.Errf(proto.CodeRefused, "propose: the proposer must send it")
+	case h.Seq != s.cur.Seq || h.Prev != s.cur.LastHash:
+		return nil, proto.Errf(proto.CodeEntryStale, "propose: the log moved; rebuild the entry")
+	case len(e.Sigs) != 1 || e.Sigs[0].Signer != ss.id:
+		return nil, proto.Errf(proto.CodeRefused, "propose: exactly one signature, the proposer's")
+	}
+	sig := e.Sigs[0]
+	sig.Domain, sig.Body = e.Kind.Domain(), e.Body // implied by the compact form (R14)
+	if sig.Verify(ss.pub) != nil {
+		return nil, proto.Errf(proto.CodeRefused, "propose: bad signature")
+	}
+	s.pruneExpired(now)
+	id := teamlog.EntryHash(e.Kind, e.Body)
+	all := s.st.Pending()
+	mine := 0
+	for _, p := range all {
+		if p.Proposer == ss.id {
+			mine++
+		}
+	}
+	if len(all) >= MaxPending || mine >= MaxPendingPerProposer {
+		return nil, proto.Errf(proto.CodeFull, "propose: too many pending entries")
+	}
+	err = s.st.PutPending(store.PendingEntry{ID: id, Proposer: ss.id, Entry: b.Data, Created: now.Unix()})
+	if errors.Is(err, store.ErrExists) {
+		return nil, proto.Errf(proto.CodeConflict, "propose: already pending")
+	}
+	if err != nil {
+		return nil, internal("propose", err)
+	}
+	return proto.Hash{H: id}.Marshal(), nil
+}
+
+// pending lists the entries still waiting, to admins only. Entries built
+// on an earlier log head are dropped when the log moves (appendEntry).
+func (s *Server) pending(ss *session, now time.Time) ([]byte, *proto.Error) {
+	if !s.isAdmin(ss.id) {
+		return nil, proto.Errf(proto.CodeNotAdmin, "pending: admins only")
+	}
+	s.pruneExpired(now)
+	var out proto.PendingList
+	for _, p := range s.st.Pending() {
+		if len(out.Entries) >= proto.MaxPendingList {
+			break
+		}
+		out.Entries = append(out.Entries, proto.Pending{Entry: p.Entry, Created: p.Created, Expires: pendingExpiry(p).Unix()})
+	}
+	return out.Marshal(), nil
+}
+
+// coSignEntry adds the caller's signature to a pending entry and appends
+// it if teamlog.Apply accepts it.
+func (s *Server) coSignEntry(ss *session, body []byte, now time.Time) ([]byte, *proto.Error) {
+	r, err := proto.UnmarshalCoSignEntry(body)
+	if err != nil {
+		return nil, malformed("co-sign entry", err)
+	}
+	sig, err := wire.UnmarshalSigned(r.Sig)
+	if err != nil {
+		return nil, malformed("co-sign entry", err)
+	}
+	p, err := s.st.PendingByID(r.ID)
+	if err != nil {
+		return nil, proto.Errf(proto.CodeNotFound, "co-sign entry: no such pending entry (expired, or the log moved)")
+	}
+	if !now.Before(pendingExpiry(p)) {
+		_ = s.st.DropPending(p.ID)
+		return nil, proto.Errf(proto.CodeExpired, "co-sign entry: the proposal expired")
+	}
+	e, err := teamlog.UnmarshalEntry(p.Entry)
+	if err != nil {
+		return nil, internal("co-sign entry", err)
+	}
+	switch {
+	case sig.Signer != ss.id:
+		return nil, proto.Errf(proto.CodeRefused, "co-sign entry: not a signature by this member")
+	case sig.Signer == p.Proposer:
+		return nil, proto.Errf(proto.CodeSameSigner, "co-sign entry: the proposer cannot co-sign its own entry")
+	case sig.Domain != e.Kind.Domain() || !bytes.Equal(sig.Body, e.Body):
+		return nil, proto.Errf(proto.CodeRefused, "co-sign entry: signature over another entry")
+	case sig.Verify(ss.pub) != nil:
+		return nil, proto.Errf(proto.CodeRefused, "co-sign entry: bad signature")
+	}
+	if h, err := teamlog.BodyHeader(e.Body); err != nil || h.Seq != s.cur.Seq || h.Prev != s.cur.LastHash {
+		_ = s.st.DropPending(p.ID)
+		return nil, proto.Errf(proto.CodeEntryStale, "co-sign entry: the log moved; propose it again")
+	}
+	e.Sigs = append(e.Sigs, sig)
+	slices.SortFunc(e.Sigs, func(a, b wire.Signed) int { return bytes.Compare(a.Signer[:], b.Signer[:]) })
+	return s.appendEntry(e, e.Marshal(), now)
+}
+
+// listItems answers ListItems: the current version of every item in a
+// scope the caller is in or administers, by ascending id.
+func (s *Server) listItems(ss *session, body []byte) ([]byte, *proto.Error) {
+	r, err := proto.UnmarshalListItems(body)
+	if err != nil {
+		return nil, malformed("list items", err)
+	}
+	var out proto.ItemList
+	for _, id := range s.st.Items() {
+		if bytes.Compare(id[:], r.After[:]) <= 0 {
+			continue
+		}
+		ver, ok := s.currentVersion(id)
+		if !ok || !s.inScope(ss.id, ver.Scope) {
+			continue
+		}
+		if len(out.Items) >= proto.MaxItemList {
+			out.More = true
+			break
+		}
+		out.Items = append(out.Items, proto.ItemInfo{ItemID: id, Scope: ver.Scope, V: ver.V, Tier: uint8(ver.Tier), Author: ver.Author})
+	}
+	return out.Marshal(), nil
+}

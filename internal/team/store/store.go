@@ -199,6 +199,7 @@ type Store struct {
 	inv    map[[32]byte]invite
 	out    map[outKey]bool
 	outN   map[[32]byte]int
+	pend   map[[32]byte]PendingEntry
 }
 
 // Open opens (creating if needed) the store in dir, takes its lock,
@@ -222,6 +223,7 @@ func Open(dir string) (*Store, error) {
 		out:    make(map[outKey]bool),
 		outN:   make(map[[32]byte]int),
 		inv:    make(map[[32]byte]invite),
+		pend:   make(map[[32]byte]PendingEntry),
 	}
 	if err := s.index(); err != nil {
 		unlock()
@@ -552,7 +554,7 @@ func (s *Store) index() error {
 		d := wire.NewDec(b, 9)
 		s.inv[[32]byte(h)] = invite{notAfter: int64(d.U64()), used: d.U8() == 1}
 	}
-	return nil
+	return s.indexPending()
 }
 
 // eachHexDir calls f for each subdirectory of dir/sub named by the hex of

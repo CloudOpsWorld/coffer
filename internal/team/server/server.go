@@ -755,6 +755,10 @@ func (s *Server) tryPublish(now time.Time) (bool, error) {
 	return true, nil
 }
 
+// Tick runs the timers once, now (Serve runs them every TickInterval):
+// for tests and for operators who changed the clock.
+func (s *Server) Tick() { s.tick(s.now()) }
+
 // tick runs the timers at now: knock rotation (every 30 days, and after a
 // removal), dropping lapsed knock keys, and head republication (R18).
 func (s *Server) tick(now time.Time) {
@@ -844,6 +848,7 @@ var allowed = map[class]map[uint16]bool{
 		proto.TypeSync: true, proto.TypePutVersion: true, proto.TypeGetVersion: true, proto.TypePostRequest: true,
 		proto.TypePostApproval: true, proto.TypeRevoke: true, proto.TypeFetchW: true, proto.TypePostAudit: true,
 		proto.TypeInvite: true, proto.TypeKnockKey: true, proto.TypeMailAck: true,
+		proto.TypePropose: true, proto.TypePending: true, proto.TypeCoSignEntry: true, proto.TypeListItems: true,
 	},
 	classWitness: {
 		proto.TypeGetLog: true, proto.TypeGetHead: true, proto.TypeGetProofs: true, proto.TypeCoSign: true,
@@ -927,6 +932,14 @@ func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []b
 		perr = s.mailAck(ss, body)
 	case proto.TypeAlarm:
 		perr = s.alarm(ss, body)
+	case proto.TypePropose:
+		resp, perr = s.propose(ss, body, now)
+	case proto.TypePending:
+		resp, perr = s.pending(ss, now)
+	case proto.TypeCoSignEntry:
+		resp, perr = s.coSignEntry(ss, body, now)
+	case proto.TypeListItems:
+		resp, perr = s.listItems(ss, body)
 	}
 	// A stranger session carries one attempt: a Bootstrap (which, if it
 	// succeeds, allows one AppendLog) or a JoinRequest; it ends after it

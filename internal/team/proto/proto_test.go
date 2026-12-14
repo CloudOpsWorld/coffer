@@ -45,6 +45,12 @@ func TestRoundTrips(t *testing.T) {
 		{Alarm{TeamID: [16]byte{1}, Size: 3, Time: 4, Reason: "fork", Signed: MarshalCoSigned(ch), Seen: []byte("s"),
 			HasEntry: true, EntryIndex: 7, EntryHash: [32]byte{5}},
 			func(b []byte) (any, error) { return UnmarshalAlarm(b) }},
+		{Hash{H: [32]byte{9}}, func(b []byte) (any, error) { return UnmarshalHash(b) }},
+		{PendingList{Entries: []Pending{{Entry: []byte("e"), Created: 1, Expires: 2}}}, func(b []byte) (any, error) { return UnmarshalPendingList(b) }},
+		{CoSignEntry{ID: [32]byte{3}, Sig: []byte("sig")}, func(b []byte) (any, error) { return UnmarshalCoSignEntry(b) }},
+		{ListItems{After: [16]byte{4}}, func(b []byte) (any, error) { return UnmarshalListItems(b) }},
+		{ItemList{Items: []ItemInfo{{ItemID: [16]byte{1}, Scope: "ops", V: 2, Tier: 1, Author: [32]byte{7}}}, More: true},
+			func(b []byte) (any, error) { return UnmarshalItemList(b) }},
 	}
 	for _, c := range cases {
 		b := c.in.Marshal()
@@ -135,6 +141,8 @@ func TestHostileCounts(t *testing.T) {
 		"SyncResp handovers": func() error { _, err := UnmarshalSyncResp(u16(syncPrefix, 0xffff)); return err },
 		"SyncResp mail":      func() error { _, err := UnmarshalSyncResp(u16(mailPrefix.Out(), 0xffff)); return err },
 		"CoSigned":           func() error { _, err := UnmarshalCoSigned(u16(csPrefix, 0xffff)); return err },
+		"PendingList":        func() error { _, err := UnmarshalPendingList(u32(nil, ^uint32(0))); return err },
+		"ItemList":           func() error { _, err := UnmarshalItemList(u32(nil, ^uint32(0))); return err },
 	}
 	for name, dec := range cases {
 		if err := dec(); !errors.Is(err, wire.ErrTooLong) {

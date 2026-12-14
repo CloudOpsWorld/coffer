@@ -189,6 +189,18 @@ func (h Header) enc(e *wire.Enc) {
 	e.Fixed(h.Proposer[:])
 }
 
+// BodyHeader decodes the Header at the start of an entry body of any kind,
+// without decoding or checking the rest (Apply does that).
+func BodyHeader(body []byte) (Header, error) {
+	const n = 16 + 8 + 32 + 32
+	if len(body) < n {
+		return Header{}, wire.ErrTruncated
+	}
+	var h Header
+	h.dec(wire.NewDec(body[:n], n))
+	return h, nil
+}
+
 // hdr gives every body type (they all embed Header) a way to reach it.
 func (h Header) hdr() Header { return h }
 

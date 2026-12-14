@@ -1,0 +1,168 @@
+package proto
+
+import (
+	"coffer/internal/team/wire"
+)
+
+// Caps of the pending-entry and item-list messages.
+const (
+	// MaxPendingEntry caps a proposed log entry. Governance entries are
+	// small (a member add carries one public identity of about 1.3 KiB);
+	// a node set of many nodes is the largest.
+	MaxPendingEntry = 64 << 10
+	// MaxPendingList is the most pending entries one Pending response
+	// carries (the server holds at most this many).
+	MaxPendingList = 64
+	// MaxItemList is the most items one ListItems response carries.
+	MaxItemList = 4096
+	// MaxScope caps a scope name in an item list.
+	MaxScope = 256
+)
+
+// Hash is the Propose response: the pending entry's id, its
+// teamlog.EntryHash.
+type Hash struct{ H [32]byte }
+
+func (r Hash) Marshal() []byte { var e wire.Enc; e.Fixed(r.H[:]); return e.Out() }
+
+func UnmarshalHash(b []byte) (Hash, error) {
+	d := wire.NewDec(b, 32)
+	var r Hash
+	copy(r.H[:], d.Fixed(32))
+	return r, d.Done()
+}
+
+// Pending is one pending (partially signed) log entry as the server holds
+// it: the proposed entry bytes (teamlog.Entry.Marshal, with the proposer's
+// signature), when it was proposed and when it expires (Unix seconds).
+type Pending struct {
+	Entry   []byte
+	Created int64
+	Expires int64
+}
+
+// PendingList is the Pending response, oldest first.
+type PendingList struct{ Entries []Pending }
+
+func (r PendingList) Marshal() []byte {
+	var e wire.Enc
+	e.U32(uint32(len(r.Entries)))
+	for _, p := range r.Entries {
+		e.Bytes(p.Entry)
+		e.U64(uint64(p.Created))
+		e.U64(uint64(p.Expires))
+	}
+	return e.Out()
+}
+
+func UnmarshalPendingList(b []byte) (PendingList, error) {
+	d := wire.NewDec(b, MaxFrame)
+	n := d.U32()
+	if n > MaxPendingList {
+		return PendingList{}, wire.ErrTooLong
+	}
+	var r PendingList
+	for i := uint32(0); i < n && d.Err() == nil; i++ {
+		p := Pending{Entry: d.Bytes(MaxPendingEntry)}
+		p.Created, p.Expires = int64(d.U64()), int64(d.U64())
+		r.Entries = append(r.Entries, p)
+	}
+	return r, d.Done()
+}
+
+// CoSignEntry adds the caller's signature to the pending entry ID: Sig is
+// a wire.Signed over the entry's body under its kind's domain.
+type CoSignEntry struct {
+	ID  [32]byte
+	Sig []byte
+}
+
+func (r CoSignEntry) Marshal() []byte {
+	var e wire.Enc
+	e.Fixed(r.ID[:])
+	e.Bytes(r.Sig)
+	return e.Out()
+}
+
+func UnmarshalCoSignEntry(b []byte) (CoSignEntry, error) {
+	d := wire.NewDec(b, 32+4+maxSig)
+	var r CoSignEntry
+	copy(r.ID[:], d.Fixed(32))
+	r.Sig = d.Bytes(maxSig)
+	return r, d.Done()
+}
+
+// ListItems asks for the current versions of the items in the caller's
+// scopes whose id is above After, in ascending id order.
+type ListItems struct{ After [16]byte }
+
+func (r ListItems) Marshal() []byte { var e wire.Enc; e.Fixed(r.After[:]); return e.Out() }
+
+func UnmarshalListItems(b []byte) (ListItems, error) {
+	d := wire.NewDec(b, 16)
+	var r ListItems
+	copy(r.After[:], d.Fixed(16))
+	return r, d.Done()
+}
+
+// ItemInfo is the public metadata of an item's current version: what the
+// server sees anyway (spec §13: ids, tiers and scopes; names and contents
+// stay encrypted).
+type ItemInfo struct {
+	ItemID [16]byte
+	Scope  string
+	V      uint64
+	Tier   uint8
+	Author [32]byte
+}
+
+// ItemList is the ListItems response; More means items above the last one
+// remain.
+type ItemList struct {
+	Items []ItemInfo
+	More  bool
+}
+
+func (r ItemList) Marshal() []byte {
+	var e wire.Enc
+	e.U32(uint32(len(r.Items)))
+	for _, it := range r.Items {
+		e.Fixed(it.ItemID[:])
+		e.String(it.Scope)
+		e.U64(it.V)
+		e.U8(it.Tier)
+		e.Fixed(it.Author[:])
+	}
+	if r.More {
+		e.U8(1)
+	} else {
+		e.U8(0)
+	}
+	return e.Out()
+}
+
+func UnmarshalItemList(b []byte) (ItemList, error) {
+	d := wire.NewDec(b, MaxFrame)
+	n := d.U32()
+	if n > MaxItemList {
+		return ItemList{}, wire.ErrTooLong
+	}
+	var r ItemList
+	for i := uint32(0); i < n && d.Err() == nil; i++ {
+		var it ItemInfo
+		copy(it.ItemID[:], d.Fixed(16))
+		it.Scope = d.String(MaxScope)
+		it.V = d.U64()
+		it.Tier = d.U8()
+		copy(it.Author[:], d.Fixed(32))
+		r.Items = append(r.Items, it)
+	}
+	switch d.U8() {
+	case 0:
+	case 1:
+		r.More = true
+	default:
+		d.Fail(wire.ErrTrailing)
+	}
+	return r, d.Done()
+}

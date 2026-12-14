@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
@@ -18,11 +19,18 @@ import (
 // hex). Peers never validate it as a certificate; only its key is used (see
 // CertKey). The transport wraps the DER in a tls.Certificate; this package
 // imports no network code and is checked against the verified team state.
-func SelfCertDER(priv ed25519.PrivateKey) ([]byte, error) {
-	if len(priv) != ed25519.PrivateKeySize {
-		return nil, fmt.Errorf("%w: signing key length %d", ErrKey, len(priv))
+//
+// priv is an ed25519.PrivateKey or any crypto.Signer whose public key is
+// Ed25519 (the team client's key holder, which a lock can wipe while a
+// handshake waits).
+func SelfCertDER(priv crypto.Signer) ([]byte, error) {
+	if k, ok := priv.(ed25519.PrivateKey); ok && len(k) != ed25519.PrivateKeySize {
+		return nil, fmt.Errorf("%w: signing key length %d", ErrKey, len(k))
 	}
-	pub := priv.Public().(ed25519.PublicKey)
+	pub, ok := priv.Public().(ed25519.PublicKey)
+	if !ok || len(pub) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf("%w: not an Ed25519 signer", ErrKey)
+	}
 	kid := wire.KeyID(pub)
 	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 120))
 	if err != nil {

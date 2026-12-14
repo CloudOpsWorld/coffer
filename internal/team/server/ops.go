@@ -98,8 +98,19 @@ func (s *Server) appendLog(body []byte, now time.Time) ([]byte, *proto.Error) {
 	if !bytes.Equal(e.Marshal(), r.Entry) { // N5: the stored bytes are the received ones
 		return nil, malformed("append", errors.New("entry not in canonical form"))
 	}
+	return s.appendEntry(e, r.Entry, now)
+}
+
+// appendEntry appends e, whose canonical encoding is raw, if teamlog.Apply
+// accepts it (AppendLog, and a co-signed pending entry).
+func (s *Server) appendEntry(e teamlog.Entry, raw []byte, now time.Time) ([]byte, *proto.Error) {
 	if s.cur == nil && e.Kind != teamlog.KindGenesis {
 		return nil, proto.Errf(proto.CodeRefused, "append: the first entry must be the genesis")
+	}
+	// A pending entry whose proposal expired is not appended, whoever
+	// gathered its signatures (R1: pending entries live 7 days).
+	if p, err := s.st.PendingByID(teamlog.EntryHash(e.Kind, e.Body)); err == nil && !now.Before(pendingExpiry(p)) {
+		return nil, proto.Errf(proto.CodeExpired, "append: the proposal expired")
 	}
 	ns, err := teamlog.Apply(s.cur, e)
 	if err != nil {
@@ -132,7 +143,12 @@ func (s *Server) appendLog(body []byte, now time.Time) ([]byte, *proto.Error) {
 	if old != nil && ns.WitnessEpoch != old.WitnessEpoch {
 		s.hand = ns // the handover head covers exactly this (R31)
 	}
-	s.leaves = append(s.leaves, merkle.LeafHash(r.Entry))
+	s.leaves = append(s.leaves, merkle.LeafHash(raw))
+	// Every pending entry was built on the previous log head (its Header
+	// binds Seq and Prev, R7): none can apply any more.
+	for _, p := range s.st.Pending() {
+		_ = s.st.DropPending(p.ID) // a leftover is stale and refused by Apply
+	}
 	s.noteMembers(ns)
 	if old == nil {
 		// Genesis: the team knock key replaces the bootstrap key (which

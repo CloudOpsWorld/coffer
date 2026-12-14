@@ -43,6 +43,14 @@ const (
 	TypeKnockKey     uint16 = 17
 	TypeMailAck      uint16 = 18
 	TypeAlarm        uint16 = 19
+	// Pending log entries (R1, spec §9.1): an admin proposes a partially
+	// signed entry, other admins list it, and a second admin co-signs it;
+	// the server appends it once teamlog.Apply accepts it.
+	TypePropose     uint16 = 20
+	TypePending     uint16 = 21
+	TypeCoSignEntry uint16 = 22
+	// TypeListItems lists the current versions in the caller's scopes.
+	TypeListItems uint16 = 23
 
 	// TypeError is the type of every refusal (body: Error).
 	TypeError uint16 = 0xffff
@@ -114,6 +122,10 @@ var maxBody = map[uint16]int{
 	TypeKnockKey:     0,
 	TypeMailAck:      8,
 	TypeAlarm:        4 + MaxBodyAlarm,
+	TypePropose:      4 + MaxPendingEntry,
+	TypePending:      0,
+	TypeCoSignEntry:  32 + 4 + maxSig,
+	TypeListItems:    16,
 }
 
 // MaxBody returns the size cap of request type t, and false for a type that
@@ -146,6 +158,8 @@ const (
 	CodeNotMember       uint16 = 18
 	CodeNotImplemented  uint16 = 19
 	CodeUnavailable     uint16 = 20 // retryable: the server could not complete it now
+	CodeEntryStale      uint16 = 21 // the log moved since the entry was built: rebuild and propose it again
+	CodeSameSigner      uint16 = 22 // the proposer cannot also co-sign its own entry
 )
 
 // Error is the one refusal type.
@@ -160,7 +174,7 @@ func (e *Error) Error() string { return fmt.Sprintf("server refused (%d): %s", e
 // fresh state and try again.
 func (e *Error) Retryable() bool {
 	switch e.Code {
-	case CodeConflict, CodeAdminSetChanged, CodeHeadPending, CodeStale, CodeUnavailable:
+	case CodeConflict, CodeAdminSetChanged, CodeHeadPending, CodeStale, CodeUnavailable, CodeEntryStale:
 		return true
 	}
 	return false

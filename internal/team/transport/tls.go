@@ -30,6 +30,7 @@
 package transport
 
 import (
+	"crypto"
 	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
@@ -69,7 +70,7 @@ type PeerCheck func(pub ed25519.PublicKey) error
 // (a resumed session skips VerifyPeerCertificate, so a removed member
 // holding a ticket would skip PeerCheck), and key's self-issued
 // certificate.
-func baseConfig(key ed25519.PrivateKey) *tls.Config {
+func baseConfig(key crypto.Signer) *tls.Config {
 	cfg := &tls.Config{
 		MinVersion:             tls.VersionTLS13,
 		MaxVersion:             tls.VersionTLS13,
@@ -178,7 +179,11 @@ func ServerTLS(nodeKey ed25519.PrivateKey, client PeerCheck) *tls.Config {
 // to vouch for other keys. So InsecureSkipVerify turns off the CA chain
 // and name checks, and VerifyConnection checks the key itself on every
 // connection (it runs on every handshake, resumed or not). No SNI is sent.
-func ClientTLS(id ed25519.PrivateKey, server PeerCheck) *tls.Config {
+//
+// id is an ed25519.PrivateKey or a crypto.Signer with an Ed25519 public key
+// (the team client passes a key holder that a lock can wipe: a handshake
+// under way then fails instead of signing with wiped memory).
+func ClientTLS(id crypto.Signer, server PeerCheck) *tls.Config {
 	cfg := baseConfig(id)
 	cfg.InsecureSkipVerify = true
 	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
