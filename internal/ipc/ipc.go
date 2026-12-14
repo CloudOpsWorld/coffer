@@ -15,6 +15,11 @@ import "errors"
 // ErrInUse is returned by Listen when a live endpoint with that name exists.
 var ErrInUse = errors.New("ipc: endpoint already in use (is an agent running?)")
 
+// ErrPathTooLong is returned by Listen and Dial on Unix when the socket
+// path does not fit the system's limit (sun_path: 103 bytes on macOS, 107
+// on Linux); the kernel would only say "invalid argument".
+var ErrPathTooLong = errors.New("ipc: socket path too long")
+
 // ErrForeignUser is returned by Peer when the connecting process runs as a
 // different user (Unix; on Windows the pipe DACL already excludes them).
 var ErrForeignUser = errors.New("ipc: peer runs as a different user")

@@ -30,6 +30,9 @@ var errLocked = errors.New("ipc: endpoint lock held")
 // Close unlinks the socket only if it is still the one this listener
 // created (same inode).
 func Listen(name string) (net.Listener, error) {
+	if err := checkPathLen(name); err != nil {
+		return nil, err
+	}
 	dir := filepath.Dir(name)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("ipc: socket dir: %w", err)
@@ -121,7 +124,25 @@ func (l *unixListener) Close() error {
 
 // Dial connects to the Unix socket at path name.
 func Dial(name string) (net.Conn, error) {
+	if err := checkPathLen(name); err != nil {
+		return nil, err
+	}
 	return net.Dial("unix", name)
+}
+
+// maxPathLen is the longest Unix socket path the system takes: sun_path
+// less its terminating NUL (103 bytes on macOS and the BSDs, 107 on Linux).
+var maxPathLen = len(syscall.RawSockaddrUnix{}.Path) - 1
+
+// checkPathLen fails with ErrPathTooLong, naming the limit, for a socket
+// path bind(2) and connect(2) would reject with a bare EINVAL (a long
+// COFFER_HOME, or a long home directory on macOS).
+func checkPathLen(name string) error {
+	if len(name) > maxPathLen {
+		return fmt.Errorf("%w: %s is %d bytes, over the %d-byte limit for Unix socket paths on this system; "+
+			"set COFFER_HOME to a shorter directory", ErrPathTooLong, name, len(name), maxPathLen)
+	}
+	return nil
 }
 
 // rawFD runs f with the socket's file descriptor.

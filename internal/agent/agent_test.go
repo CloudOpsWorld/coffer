@@ -559,6 +559,23 @@ func TestEnsureRunningNoSpawnForTerminalPresence(t *testing.T) {
 	c.Close()
 }
 
+// A socket path over the system's limit (a long COFFER_HOME; macOS allows
+// 103 bytes): the client says so and why, and starts no agent that could
+// never listen there.
+func TestEnsureRunningSocketPathTooLong(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("named pipes have no socket path limit")
+	}
+	name := filepath.Join(ipctest.Dir(t), strings.Repeat("d", 120), "agent.sock")
+	spawn := func() error { t.Fatal("spawned an agent for a socket path that cannot work"); return nil }
+	for _, allow := range []bool{true, false} {
+		_, err := ensureRunning(name, spawn, allow, time.Second)
+		if !errors.Is(err, ipc.ErrPathTooLong) || !strings.Contains(err.Error(), "COFFER_HOME") {
+			t.Fatalf("ensureRunning (spawn %v) = %v, want ErrPathTooLong naming COFFER_HOME", allow, err)
+		}
+	}
+}
+
 type unavailablePresence struct{}
 
 func (unavailablePresence) Confirm(context.Context, hw.Prompt) error {
