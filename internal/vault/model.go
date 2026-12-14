@@ -33,6 +33,9 @@ const (
 	// TypeTeamIdentity is internal: a member's team identity keys. It is not
 	// in Catalogue, LegacyType (so no CLI/agent add) or any list.
 	TypeTeamIdentity ItemType = "team-identity"
+	// TypeTeamGrant is internal: one held team grant (its approval and
+	// version, and its cached a and sealed W until NotAfter).
+	TypeTeamGrant ItemType = "team-grant"
 )
 
 // valid reports whether t is a catalogue type.

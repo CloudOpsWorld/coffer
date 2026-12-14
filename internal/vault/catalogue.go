@@ -77,7 +77,13 @@ var catalogue = []TypeInfo{
 // validate) but are not in Catalogue, are not resolved by LegacyType, and
 // are never SSH-usable.
 var internalCatalogue = []TypeInfo{
-	{TypeTeamIdentity, "", []FieldTemplate{ft("team-id", KindText, ls), ft("sign-key", KindText, ls), ft("enc-seed", KindText, ls), ft("server", KindText, lp), ft("team-name", KindText, lp)}},
+	// Binary values are standard padded base64 in KindText fields (N4);
+	// the larger blobs are KindFile fields.
+	{TypeTeamIdentity, "", []FieldTemplate{ft("team-id", KindText, ls), ft("sign-key", KindText, ls), ft("enc-seed", KindText, ls), ft("server", KindText, lp), ft("team-name", KindText, lp),
+		ft("node-key", KindText, lp), ft("genesis", KindText, lp), ft("knock-key", KindText, ls), ft("knock-created", KindText, lp),
+		ft("anchor", KindText, lp), ft("inbox", KindFile, ls), ft("names", KindFile, ls)}},
+	{TypeTeamGrant, "", []FieldTemplate{ft("grant-id", KindText, lp), ft("item-id", KindText, lp), ft("not-after", KindText, lp),
+		ft("approval", KindText, ls), ft("a", KindText, ls), ft("sealed-w", KindText, ls), ft("version", KindFile, ls)}},
 }
 
 // IsInternalType reports whether t is an internal type: hidden from

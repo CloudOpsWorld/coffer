@@ -168,8 +168,11 @@ func (s *Server) opStatus() Response {
 	if s.v != nil {
 		st.Weak = s.v.Weak()
 		items := s.v.Items()
-		st.Items = len(items)
 		for _, it := range items {
+			if vault.IsInternalType(it.Type) {
+				continue // N3: the team module's own items are not the user's
+			}
+			st.Items++
 			if it.Type == vault.TypeSSHKey && len(st.SSHUnavailable) < maxUnavailable {
 				if ok, why := vault.SSHUsable(it); !ok {
 					st.SSHUnavailable = append(st.SSHUnavailable, it.Name+": "+why)
@@ -465,7 +468,7 @@ func (s *Server) deniedLocked(r policy.Requester, q *Request) {
 }
 
 func (s *Server) opShow(v *vault.Vault, r *policy.Requester, q *Request) Response {
-	it, err := v.Get(q.Args["name"])
+	it, err := getUser(v, q.Args["name"])
 	if err != nil {
 		if errors.Is(err, vault.ErrNotFound) {
 			s.refusedUnprompted(*r, "not-found", q.Op, q.Args["name"], nil)
@@ -670,7 +673,9 @@ func (s *Server) opItemHistory(v *vault.Vault, q *Request) (logRead, Response) {
 		limit = n
 	}
 	id := nameOrID
-	if it, err := v.Get(nameOrID); err == nil {
+	if it, err := v.Get(nameOrID); err == nil && vault.IsInternalType(it.Type) {
+		return nil, fail(vault.ErrNotFound) // N3: internal items have no public history
+	} else if err == nil {
 		id = it.ID
 	} else if !errors.Is(err, vault.ErrNotFound) || !isItemID(nameOrID) {
 		return nil, fail(err)

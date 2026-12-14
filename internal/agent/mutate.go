@@ -260,7 +260,7 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 		}
 		var cur vault.Item
 		if id := a["id"]; id != "" {
-			c, err := v.Get(id)
+			c, err := getUser(v, id)
 			if err != nil || c.ID != id {
 				return change{}, vault.ErrNotFound
 			}
@@ -302,7 +302,7 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 	case opLockSet, opLockChange, opLockRemove:
 		return s.planLockOp(v, q)
 	case "delete":
-		cur, err := v.Get(a["name"])
+		cur, err := getUser(v, a["name"])
 		if err != nil {
 			return change{}, err
 		}

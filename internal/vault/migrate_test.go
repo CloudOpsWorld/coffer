@@ -351,7 +351,7 @@ func TestMigrateKeepsIdentity(t *testing.T) {
 }
 
 func TestBodyVersionUnknownRefused(t *testing.T) {
-	for _, ver := range []any{3, 1, -1, "2"} {
+	for _, ver := range []any{4, 1, -1, "2"} {
 		e := newEnv(t, soft.NewNone())
 		v, _ := e.create(t)
 		if err := v.Save(); err != nil {
@@ -471,5 +471,73 @@ func TestMigrateManyFields(t *testing.T) {
 	}
 	if s := reveal(t, x, got.ID, FieldToken); s != "tok" {
 		t.Fatal("refused write changed the item")
+	}
+}
+
+// bodyVersionOf reads the body_version of the vault file at path.
+func bodyVersionOf(t *testing.T, path string, vdk []byte) int {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, hb, sealed, err := parseFile(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pt, err := openUnder(vdk, infoBody, sealed, hb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var peek struct {
+		Version int `json:"body_version"`
+	}
+	if err := json.Unmarshal(pt, &peek); err != nil {
+		t.Fatal(err)
+	}
+	return peek.Version
+}
+
+// TestBodyVersionInternal (N6): a vault holding an internal item is written
+// as body version 3 (an older coffer says "unsupported body version", not
+// "corrupt"), reads back, and returns to version 2 once the last internal
+// item is gone.
+func TestBodyVersionInternal(t *testing.T) {
+	e := newEnv(t, soft.NewNone())
+	v, _ := e.create(t)
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if got := bodyVersionOf(t, e.path, v.vdk); got != BodyVersion {
+		t.Fatalf("plain vault: body_version %d", got)
+	}
+	it := Item{Name: "coffer.team-grant.x", Type: TypeTeamGrant, Fields: []Field{{Name: "grant-id", Kind: KindText, Level: LevelPlain}}}
+	if err := v.Put(it, map[string][]byte{"grant-id": []byte("x")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if got := bodyVersionOf(t, e.path, v.vdk); got != BodyVersionInternal {
+		t.Fatalf("vault with an internal item: body_version %d", got)
+	}
+	v.Close()
+	v, err := Open(e.path, pass, e.be, e.ctr)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer v.Close()
+	got, err := v.Get("coffer.team-grant.x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Delete(got.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if got := bodyVersionOf(t, e.path, v.vdk); got != BodyVersion {
+		t.Fatalf("after the internal item went: body_version %d", got)
 	}
 }
