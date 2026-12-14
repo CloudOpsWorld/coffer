@@ -26,7 +26,10 @@
            folder instead.
   -Clean   stop the trial's coffer agents and any process started from the
            trial's bin folder, then delete the trial folder, but only if it
-           holds the script's marker file. Asks first, unless -Yes.
+           holds the script's marker file. Asks first, unless -Yes. Before
+           deleting, it reads each trial vault's Windows Hello key name
+           from the vault file (read-only) and prints the exact certutil
+           -delkey line for it; it never deletes a key itself.
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\scripts\team-trial.ps1
 .EXAMPLE
@@ -75,6 +78,59 @@ function Get-FreePort {
     try { return $l.LocalEndpoint.Port } finally { $l.Stop() }
 }
 
+# Read-only: the Windows Hello key of a trial vault (its person folder), from
+# the vault file's clear-text header (internal/vault/format.go: "COFFER\0",
+# version byte, u32 big-endian header length, header JSON). A windows-hello
+# device slot's handle is 0x02, padding byte, then the key's domain
+# "coffer-vault-<32 hex vault id>-<16 hex>", then a 256-byte ciphertext
+# (internal/hw/winhw/hello.go parseHandle); the key coffer creates is named
+# "<SID>//<domain>//<domain>" (keyName). Nothing here touches the key store.
+function Get-TrialVaultKey([string]$Person) {
+    $f = Join-Path (Join-Path $Root $Person) 'vault.coffer'
+    $r = [pscustomobject]@{ Person = $Person; VaultId = $null; Backend = $null; Domain = $null; Note = $null }
+    try {
+        $b = [IO.File]::ReadAllBytes($f)
+        if ($b.Length -lt 12 -or [Text.Encoding]::ASCII.GetString($b, 0, 7) -ne "COFFER`0") { $r.Note = 'not a coffer vault file'; return $r }
+        $hl = ([int]$b[8] -shl 24) -bor ([int]$b[9] -shl 16) -bor ([int]$b[10] -shl 8) -bor [int]$b[11]
+        if ($hl -le 0 -or 12 + $hl -gt $b.Length) { $r.Note = 'bad header length'; return $r }
+        $h = [Text.Encoding]::UTF8.GetString($b, 12, $hl) | ConvertFrom-Json
+        $r.VaultId = -join ([Convert]::FromBase64String($h.vault_id) | ForEach-Object { $_.ToString('x2') })
+        $slot = @($h.slots | Where-Object { $_.type -eq 'device' }) | Select-Object -First 1
+        if (-not $slot) { $r.Note = 'no device slot'; return $r }
+        $r.Backend = $slot.backend
+        if ($slot.backend -ne 'windows-hello') { $r.Note = "device backend $($slot.backend): no Windows Hello key"; return $r }
+        $hd = [Convert]::FromBase64String($slot.handle)
+        $domLen = 'coffer-vault-'.Length + 32 + 1 + 16
+        if ($hd.Length -ne 2 + $domLen + 256 -or $hd[0] -ne 2) { $r.Note = 'unknown handle format'; return $r }
+        $dom = [Text.Encoding]::ASCII.GetString($hd, 2, $domLen)
+        if ($dom -cnotmatch '^coffer-vault-([0-9a-f]{32})-[0-9a-f]{16}$' -or $Matches[1] -ne $r.VaultId) { $r.Note = 'malformed key name'; return $r }
+        $r.Domain = $dom
+    } catch { $r.Note = "unreadable: $($_.Exception.Message)" }
+    return $r
+}
+
+function Write-KeyCleanup($Keys) {
+    if (-not $Keys -or $Keys.Count -eq 0) { return }
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    Write-Host ''
+    Write-Host "Windows Hello keys of the trial vaults (this script deletes none). They are listed by"
+    Write-Host "  certutil -csp `"Microsoft Passport Key Storage Provider`" -key"
+    Write-Host "as $sid/<guid>/<domain>//<domain>. Delete ONLY these, one per trial vault:"
+    foreach ($k in $Keys) {
+        if ($k.Domain) {
+            Write-Host "  $($k.Person): vault id $($k.VaultId), key domain $($k.Domain)"
+            Write-Host "    certutil -csp `"Microsoft Passport Key Storage Provider`" -delkey `"$sid//$($k.Domain)//$($k.Domain)`""
+        } elseif ($k.Backend -and $k.Backend -ne 'windows-hello') {
+            Write-Host "  $($k.Person): vault id $($k.VaultId): device backend $($k.Backend), no Windows Hello key to delete"
+        } elseif ($k.VaultId) {
+            Write-Host "  $($k.Person): vault id $($k.VaultId): no key name ($($k.Note)); its key, if any, has a domain starting coffer-vault-$($k.VaultId)-"
+        } else {
+            Write-Host "  $($k.Person): $($k.Note)"
+        }
+    }
+    Write-Host 'Do not delete any other key: not coffer-presence-v2, not your own vault''s coffer-vault-... key.'
+}
+
 function Invoke-Clean {
     if (-not (Test-Path -LiteralPath $Root)) { Write-Host "nothing to clean: $Root does not exist"; return }
     if (-not (Test-Path -LiteralPath $Marker -PathType Leaf)) {
@@ -87,6 +143,8 @@ function Invoke-Clean {
     # Stop each person's agent (COFFER_HOME set for that child only).
     $exe = Join-Path $Bin 'coffer.exe'
     $vaults = @($People | Where-Object { Test-Path -LiteralPath (Join-Path (Join-Path $Root $_) 'vault.coffer') })
+    # Read the key names before anything is deleted.
+    $keys = @($vaults | ForEach-Object { Get-TrialVaultKey $_ })
     if (Test-Path -LiteralPath $exe) {
         $saved = $env:COFFER_HOME
         $savedEAP = $ErrorActionPreference
@@ -113,10 +171,7 @@ function Invoke-Clean {
     }
     Remove-Item -LiteralPath $Root -Recurse -Force
     Write-Host "deleted $Root"
-    if ($vaults.Count -gt 0) {
-        Write-Host "The trial vaults ($($vaults -join ', ')) each left a Windows Hello key (coffer-vault-...) in the key store:"
-        Write-Host 'see "Clean up" in docs/setup/team-trial.md to delete them.'
-    }
+    Write-KeyCleanup $keys
 }
 
 function Install-Binaries {

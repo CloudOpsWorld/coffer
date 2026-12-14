@@ -516,24 +516,34 @@ and then `coffer team get ITEM-ID --reveal` prints `dummy-db-password-2`.
    into the trial folder. Add `-Root FOLDER` if you chose another folder in
    step 1.
 
-4. Each trial vault left a Windows Hello key, named
-   `coffer-vault-<32 hex vault id>-<16 hex>`. coffer has no command to delete
-   a discarded vault's key. List the keys:
+4. Each trial vault left a Windows Hello key. coffer has no command to
+   delete a discarded vault's key, and the script never deletes one itself.
+   Before it deletes the folder, `-Clean` reads each trial vault's key name
+   from that vault's file. It only reads the file and never touches the key
+   store. It then prints, for each of alice, bob and carol, the vault id, the
+   key's domain (`coffer-vault-<32 hex vault id>-<16 hex>`) and the exact
+   command that deletes that key:
+
+   ```
+   certutil -csp "Microsoft Passport Key Storage Provider" -delkey "<your SID>//coffer-vault-...//coffer-vault-..."
+   ```
+
+   First check that each printed domain is in the list of keys:
 
    ```powershell
    certutil -csp "Microsoft Passport Key Storage Provider" -key
    ```
 
-   Delete only the trial ones, one at a time, by name (add `-user` if your
-   keys are not listed):
-
-   ```powershell
-   certutil -csp "Microsoft Passport Key Storage Provider" -delkey KEY-NAME
-   ```
-
-   To tell the trial keys apart from your own vault's, compare their creation
-   time with the trial's start. Do not delete `coffer-presence-v2` or
-   your own vault's key (see [windows.md](windows.md#checking-a-machine-by-hand)).
+   Each key appears there as `<your SID>/<guid>/<domain>//<domain>` (add
+   `-user` if your keys are not listed). Then run the printed `-delkey`
+   lines, and only those. Never delete a key whose domain was not printed by
+   `-Clean`: not `coffer-presence-v2`, and not your own vault's
+   `coffer-vault-...` key (see [windows.md](windows.md#checking-a-machine-by-hand)).
+   The `-delkey` name form is the one coffer creates the key under. It has
+   not been tried on real hardware yet. If certutil refuses it, give the
+   matching line from the `-key` list instead. If the printed text says
+   "no key name" for a vault, its file could not be read. Leave that vault's
+   key alone, or match it only by the full vault id shown.
 
 ## Not covered here
 
