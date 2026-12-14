@@ -173,14 +173,24 @@ func UnmarshalAuditEvent(b []byte) (AuditEvent, error) {
 	return a, d.Done()
 }
 
+// MaxNames caps the item names a member keeps (MaxNames full-length names
+// fit UnmarshalNames' 4 MiB limit).
+const MaxNames = 8192
+
 // EncodeNames encodes the item names this member learnt (kept in the
 // identity item: names stay encrypted on the server, spec §13).
+//
+// At most MaxNames are kept (UnmarshalNames refuses more); past that the
+// encoding keeps the first MaxNames by id.
 func EncodeNames(m map[[16]byte]string) []byte {
 	ids := make([][16]byte, 0, len(m))
 	for id := range m {
 		ids = append(ids, id)
 	}
 	slices.SortFunc(ids, compare16)
+	if len(ids) > MaxNames {
+		ids = ids[:MaxNames]
+	}
 	var e wire.Enc
 	e.U32(uint32(len(ids)))
 	for _, id := range ids {
@@ -194,7 +204,7 @@ func EncodeNames(m map[[16]byte]string) []byte {
 func UnmarshalNames(b []byte) (map[[16]byte]string, error) {
 	d := wire.NewDec(b, 4<<20)
 	n := d.U32()
-	if n > 1<<16 {
+	if n > MaxNames {
 		return nil, wire.ErrTooLong
 	}
 	out := make(map[[16]byte]string, n)

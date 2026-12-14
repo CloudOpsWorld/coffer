@@ -58,6 +58,10 @@ const (
 	maxLogRounds = 1 << 16
 )
 
+// errTransient marks a connection failure (not a refusal, not a bad
+// answer): what it interrupted is tried again later.
+var errTransient = errors.New("team: connection failed")
+
 // Errors. Server refusals wrap the sentinel matching their code.
 var (
 	ErrLocked       = errors.New("locked")
@@ -317,9 +321,28 @@ func (c *Client) MemberName(id [32]byte) string {
 	return fmt.Sprintf("%x", id[:6])
 }
 
+// noteNameLocked records an item's name, keeping at most MaxNames (an
+// arbitrary other one goes when full). c.mu held.
+func (c *Client) noteNameLocked(id [16]byte, name string) {
+	if _, ok := c.names[id]; !ok && len(c.names) >= MaxNames {
+		for k := range c.names {
+			delete(c.names, k)
+			break
+		}
+	}
+	c.names[id] = name
+}
+
 // Now is the client's wall clock.
 func (c *Client) Now() time.Time { return c.cfg.Now() }
 
+// audit reports e to the agent. Lock order (B9): the agent's Audit
+// callback takes the agent's s.mu, and the agent calls into this client
+// while holding s.mu, so audit must never run with c.mu or a Keys or
+// Cache mutex held (every caller, fetchVerified and processMail, runs
+// outside them). It may run with c.syncMu held (Sync, refresh): the
+// agent never calls those with s.mu held, so s.mu is never taken under
+// c.syncMu by one goroutine while another waits for c.syncMu under s.mu.
 func (c *Client) audit(e Event) {
 	if c.cfg.Audit != nil {
 		c.cfg.Audit(e)
@@ -813,7 +836,7 @@ func (c *Client) Sync(ctx context.Context) (*SyncResult, error) {
 		}
 		// The versions the new approvals cover, to check them.
 		me := c.cfg.Keys.KeyID()
-		for _, m := range r.Mail {
+		for i, m := range r.Mail {
 			if m.Kind != proto.MailApproval {
 				continue
 			}
@@ -828,6 +851,14 @@ func (c *Client) Sync(ctx context.Context) (*SyncResult, error) {
 			_, raw, err := s.getVersionWith(app.ItemID, app.V, v.keys, c)
 			if errors.Is(err, ErrLocked) {
 				return err
+			}
+			if errors.Is(err, errTransient) {
+				// A transient failure (the connection): this approval and
+				// the mail after it are not processed and not acknowledged
+				// (Next stays below it), so they come again next Sync.
+				r.Next, r.More = m.Seq, true
+				r.Mail = r.Mail[:i]
+				break
 			}
 			if err == nil {
 				versions[k] = raw
@@ -1254,6 +1285,9 @@ func (s *session) getVersion(item [16]byte, v uint64) (items.Version, []byte, er
 func (s *session) getVersionWith(item [16]byte, v uint64, extra map[[32]byte]identity.Public, c *Client) (items.Version, []byte, error) {
 	b, err := s.call(proto.TypeGetVersion, proto.GetVersion{ItemID: item, V: v}.Marshal())
 	if err != nil {
+		if se := (*ServerError)(nil); !errors.As(err, &se) && !errors.Is(err, ErrLocked) {
+			err = fmt.Errorf("%w: %w", errTransient, err)
+		}
 		return items.Version{}, nil, err
 	}
 	bl, err := proto.UnmarshalBlob(b, items.MaxSignedVersion)
@@ -1411,7 +1445,7 @@ func (c *Client) putOnce(ctx context.Context, scope, name string, tier items.Tie
 	})
 	if err == nil {
 		c.mu.Lock()
-		c.names[id] = name
+		c.noteNameLocked(id, name)
 		c.mu.Unlock()
 	}
 	return v, err
@@ -1547,7 +1581,7 @@ func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
 	}
 	out.Name, out.Secret = name, slices.Clone(secret)
 	c.mu.Lock()
-	c.names[item] = name
+	c.noteNameLocked(item, name)
 	c.mu.Unlock()
 	if c.life.Err() != nil {
 		secmem.Wipe(out.Secret)

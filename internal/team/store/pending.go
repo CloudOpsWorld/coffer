@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -31,31 +30,44 @@ func (s *Store) pendingPath(id [32]byte) string {
 	return filepath.Join(s.dir, "pending", hex.EncodeToString(id[:]))
 }
 
-// indexPending loads the pending entries (called by index).
+// indexPending loads the pending entries (called by index). Pending
+// entries are proposals, not log state: a damaged file (a crash, a disk
+// error) is removed and skipped rather than stopping the server, and the
+// proposer proposes again.
 func (s *Store) indexPending() error {
-	ns, err := names(filepath.Join(s.dir, "pending"))
+	dir := filepath.Join(s.dir, "pending")
+	ns, err := names(dir)
 	if err != nil {
 		return err
 	}
 	for _, n := range ns {
-		id, err := hex.DecodeString(n)
-		if err != nil || len(id) != 32 {
-			return fmt.Errorf("%w: unexpected pending file %s", ErrCorrupt, n)
-		}
-		b, err := readFile(filepath.Join(s.dir, "pending", n), maxPendingFile)
-		if err != nil {
-			return fmt.Errorf("%w: pending %s", ErrCorrupt, n)
-		}
-		d := wire.NewDec(b, maxPendingFile)
-		p := PendingEntry{ID: [32]byte(id), Created: int64(d.U64())}
-		copy(p.Proposer[:], d.Fixed(32))
-		p.Entry = d.Bytes(proto.MaxPendingEntry)
-		if d.Done() != nil || len(p.Entry) == 0 {
-			return fmt.Errorf("%w: pending %s", ErrCorrupt, n)
+		p, ok := readPending(filepath.Join(dir, n), n)
+		if !ok {
+			_ = os.Remove(filepath.Join(dir, n))
+			continue
 		}
 		s.pend[p.ID] = p
 	}
 	return nil
+}
+
+func readPending(path, name string) (PendingEntry, bool) {
+	id, err := hex.DecodeString(name)
+	if err != nil || len(id) != 32 {
+		return PendingEntry{}, false
+	}
+	b, err := readFile(path, maxPendingFile)
+	if err != nil {
+		return PendingEntry{}, false
+	}
+	d := wire.NewDec(b, maxPendingFile)
+	p := PendingEntry{ID: [32]byte(id), Created: int64(d.U64())}
+	copy(p.Proposer[:], d.Fixed(32))
+	p.Entry = d.Bytes(proto.MaxPendingEntry)
+	if d.Done() != nil || len(p.Entry) == 0 {
+		return PendingEntry{}, false
+	}
+	return p, true
 }
 
 // PutPending stores a proposed entry (ErrExists if its id is held).

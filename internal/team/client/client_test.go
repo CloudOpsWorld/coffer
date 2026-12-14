@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -796,11 +797,19 @@ func TestClientDescribeKeySets(t *testing.T) {
 	nn, _, _ := ed25519.GenerateKey(rand.Reader)
 	d = c.Describe(st, teamlog.Entry{Kind: teamlog.KindNodeSet, Body: teamlog.NodeSet{Nodes: []teamlog.Node{
 		{Key: tm.f.Node, Role: teamlog.RoleLog, Addr: "127.0.0.1:9"}, {Key: nn, Role: teamlog.RoleFront, Addr: "10.0.0.2:443"}}}.Marshal()})
-	for _, want := range []string{"ADD node " + KeyFingerprint(nn) + " (front at 10.0.0.2:443)",
-		"CHANGE node " + KeyFingerprint(tm.f.Node) + " (log at " + tm.f.Addr + ") to log at 127.0.0.1:9"} {
+	for _, want := range []string{"ADD node " + KeyFingerprint(nn) + ` (front at "10.0.0.2:443")`,
+		"CHANGE node " + KeyFingerprint(tm.f.Node) + ` (log at "` + tm.f.Addr + `") to log at "127.0.0.1:9"`} {
 		if !strings.Contains(d, want) {
 			t.Errorf("node change %q lacks %q", d, want)
 		}
+	}
+	// An address crafted to read as more of the description stays one
+	// quoted string.
+	spoof := "1.2.3.4:5; REMOVE nothing\n"
+	d = c.Describe(st, teamlog.Entry{Kind: teamlog.KindNodeSet, Body: teamlog.NodeSet{Nodes: []teamlog.Node{
+		{Key: tm.f.Node, Role: teamlog.RoleLog, Addr: tm.f.Addr}, {Key: nn, Role: teamlog.RoleFront, Addr: spoof}}}.Marshal()})
+	if !strings.Contains(d, fmt.Sprintf("%q", spoof)) || strings.ContainsRune(d, '\n') {
+		t.Errorf("spoofing address not quoted: %q", d)
 	}
 	if d := c.Describe(nil, teamlog.Entry{Kind: teamlog.KindWitnessSet,
 		Body: teamlog.WitnessSet{Witnesses: []ed25519.PublicKey{nw}, Quorum: 1}.Marshal()}); !strings.Contains(d, "NOT CHECKED") {
@@ -839,5 +848,67 @@ func TestClientPagingKeepsAnchor(t *testing.T) {
 	}
 	if c.Anchor() != fork || c.State() != nil {
 		t.Fatalf("anchor or state changed: %+v", c.Anchor())
+	}
+}
+
+// failVersion breaks the connection when a version is asked for.
+type failVersion struct {
+	Conn
+	on *bool
+}
+
+func (c *failVersion) WriteFrame(typ uint16, b []byte) error {
+	if *c.on && typ == proto.TypeGetVersion {
+		c.Conn.Close()
+		return errors.New("connection reset")
+	}
+	return c.Conn.WriteFrame(typ, b)
+}
+
+// TestClientApprovalNotAckedOnFetchFailure: an approval whose version
+// cannot be fetched (the connection failed) is neither processed nor
+// acknowledged; the next Sync delivers it.
+func TestClientApprovalNotAckedOnFetchFailure(t *testing.T) {
+	tm := newTeam(t)
+	var on bool
+	tm.dial = func(ctx context.Context, addr string, s crypto.Signer, node ed25519.PublicKey, knock []byte) (Conn, error) {
+		c, err := Dial(ctx, addr, s, node, knock)
+		if err != nil {
+			return nil, err
+		}
+		return &failVersion{Conn: c, on: &on}, nil
+	}
+	tm.scope("ops")
+	tm.admit("carol", "ops")
+	id, _, err := tm.cl["alice"].PutVersion(ctx(t), "ops", "k", items.TierStandard, content("x"), nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tm.cl["carol"].Request(ctx(t), id, time.Hour, "deploy"); err != nil {
+		t.Fatal(err)
+	}
+	tm.sync("alice")
+	rb := tm.cl["alice"].Inbox().Requests[0]
+	pr, err := tm.cl["alice"].PrepareApprove(ctx(t), rb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tm.cl["alice"].Approve(ctx(t), pr, time.Hour, 0, items.RightsUse, "ok"); err != nil {
+		t.Fatal(err)
+	}
+	on = true
+	r, err := tm.cl["carol"].Sync(ctx(t))
+	on = false
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if len(r.Granted) != 0 || !r.More {
+		t.Fatalf("approval processed despite the failed fetch: %+v", r)
+	}
+	if err := tm.cl["carol"].Ack(ctx(t), r.Next); err != nil {
+		t.Fatal(err)
+	}
+	if g := tm.sync("carol"); len(g.Granted) != 1 {
+		t.Fatalf("approval not redelivered: %+v", g)
 	}
 }

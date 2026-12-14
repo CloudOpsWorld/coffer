@@ -320,7 +320,7 @@ func describeNodes(st *teamlog.State, next []teamlog.Node) string {
 		return "replace the server node set (NOT CHECKED: no verified state to compare with; sync first)"
 	}
 	node := func(n teamlog.Node) string {
-		return fmt.Sprintf("%s (%s at %s)", KeyFingerprint(n.Key), roleName(n.Role), n.Addr)
+		return fmt.Sprintf("%s (%s at %q)", KeyFingerprint(n.Key), roleName(n.Role), n.Addr)
 	}
 	old := map[[32]byte]teamlog.Node{}
 	for _, n := range st.Nodes {
@@ -336,7 +336,7 @@ func describeNodes(st *teamlog.State, next []teamlog.Node) string {
 		case !ok:
 			fmt.Fprintf(&b, "; ADD node %s", node(n))
 		case o.Role != n.Role || o.Addr != n.Addr:
-			fmt.Fprintf(&b, "; CHANGE node %s to %s at %s", node(o), roleName(n.Role), n.Addr)
+			fmt.Fprintf(&b, "; CHANGE node %s to %s at %q", node(o), roleName(n.Role), n.Addr)
 		}
 	}
 	for _, n := range st.Nodes {

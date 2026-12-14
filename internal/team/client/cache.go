@@ -57,12 +57,17 @@ func NewCache() *Cache { return &Cache{m: map[[16]byte]*Grant{}} }
 func (c *Cache) Put(g Grant) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.dead {
+	if c.dead || !g.Cacheable() {
 		secmem.Wipe(g.A)
-		return
+		secmem.Wipe(g.SealedW)
+		g.A, g.SealedW = nil, nil
+		if c.dead {
+			return
+		}
 	}
 	if old := c.m[g.GrantID]; old != nil {
 		secmem.Wipe(old.A)
+		secmem.Wipe(old.SealedW)
 	}
 	c.m[g.GrantID] = &g
 }
@@ -74,6 +79,7 @@ func (c *Cache) Remove(id [16]byte) bool {
 	g, ok := c.m[id]
 	if ok {
 		secmem.Wipe(g.A)
+		secmem.Wipe(g.SealedW)
 		delete(c.m, id)
 	}
 	return ok
@@ -88,6 +94,7 @@ func (c *Cache) DropParts() [][16]byte {
 	for id, g := range c.m {
 		if g.A != nil || g.SealedW != nil {
 			secmem.Wipe(g.A)
+			secmem.Wipe(g.SealedW)
 			g.A, g.SealedW = nil, nil
 			out = append(out, id)
 		}
@@ -147,8 +154,8 @@ func (c *Cache) withParts(id [16]byte, fn func(a, sealedW []byte) error) (ok boo
 		return false, ErrLocked
 	}
 	g, has := c.m[id]
-	if !has || g.A == nil || g.SealedW == nil {
-		return false, nil
+	if !has || g.A == nil || g.SealedW == nil || !g.Cacheable() {
+		return false, nil // a counted grant is never used from the cache (R33)
 	}
 	return true, fn(g.A, g.SealedW)
 }
@@ -159,11 +166,13 @@ func (c *Cache) setParts(id [16]byte, a, sealedW []byte) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	g, ok := c.m[id]
-	if c.dead || !ok {
+	if c.dead || !ok || !g.Cacheable() {
 		secmem.Wipe(a)
+		secmem.Wipe(sealedW)
 		return false
 	}
 	secmem.Wipe(g.A)
+	secmem.Wipe(g.SealedW)
 	g.A, g.SealedW = a, sealedW
 	return true
 }

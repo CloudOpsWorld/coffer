@@ -107,7 +107,7 @@ func TestPendingStaleAndExpired(t *testing.T) {
 	if n := len(f.pendingList(f.f2).Entries); n != 0 {
 		t.Fatalf("%d pending after expiry", n)
 	}
-	f.refused(f.sess(f.f2), proto.TypeCoSignEntry, cosignReq(c, idc, f.f2), proto.CodeNotFound)
+	f.refused(f.sess(f.f2), proto.TypeCoSignEntry, cosignReq(c, idc, f.f2), proto.CodeExpired) // a tombstone until the log moves
 	// Gathering both signatures elsewhere does not get round the expiry.
 	c2, idc2 := f.proposeScope(f.f1, "d")
 	f.clk.Add(PendingLife)
@@ -146,5 +146,47 @@ func TestListItems(t *testing.T) {
 	l, _ = proto.UnmarshalItemList(f.ok(f.sess(f.f1), proto.TypeListItems, proto.ListItems{After: [16]byte{1}}.Marshal()))
 	if len(l.Items) != 1 || l.Items[0].ItemID != ([16]byte{2}) {
 		t.Fatalf("list after: %+v", l)
+	}
+}
+
+// TestPendingExpiryAfterPrune: listing the pending entries after their
+// expiry (which used to prune them) does not reopen the door: the fully
+// signed entry is still refused as expired.
+func TestPendingExpiryAfterPrune(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	e, _ := f.proposeScope(f.f1, "late")
+	f.clk.Add(PendingLife)
+	if n := len(f.pendingList(f.f2).Entries); n != 0 {
+		t.Fatalf("%d pending listed after expiry", n)
+	}
+	full := mkEntry(e.Kind, e.Body, f.f1, f.f2)
+	f.refused(f.sess(f.f2), proto.TypeAppendLog, full.Marshal(), proto.CodeExpired)
+	// After restart too.
+	f.reopen()
+	f.refused(f.sess(f.f2), proto.TypeAppendLog, full.Marshal(), proto.CodeExpired)
+}
+
+// TestPendingIneligibleCoSigner: a plain member's co-signature, and a
+// scope admin's on a team-admin change, do not append the entry.
+func TestPendingIneligibleCoSigner(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	e, id := f.proposeScope(f.f1, "infra")
+	if _, perr, _ := call(t, f.s, f.sess(f.m1), proto.TypeCoSignEntry, cosignReq(e, id, f.m1)); perr == nil {
+		t.Fatal("a plain member's co-signature appended the entry")
+	}
+	f.apply(mkEntry(teamlog.KindScopeAdminAdd, teamlog.ScopeAdminChange{Header: f.header(), Scope: "ops", Key: kid(f.m1)}.Marshal(), f.f1, f.f2))
+	h := f.header()
+	ta := mkEntry(teamlog.KindTeamAdminAdd, teamlog.TeamAdminChange{Header: h, Key: kid(f.m2)}.Marshal(), f.f1)
+	r, err := proto.UnmarshalHash(f.ok(f.sess(f.f1), proto.TypePropose, proto.Blob{Data: ta.Marshal()}.Marshal()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, perr, _ := call(t, f.s, f.sess(f.m1), proto.TypeCoSignEntry, cosignReq(ta, r.H, f.m1)); perr == nil {
+		t.Fatal("a scope admin's co-signature appended a team-admin change")
+	}
+	if f.s.cur.TeamAdmins[kid(f.m2)] {
+		t.Fatal("m2 became a team admin")
 	}
 }

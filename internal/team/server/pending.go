@@ -43,14 +43,24 @@ func (s *Server) isAdmin(id [32]byte) bool {
 	return false
 }
 
-// pruneExpired drops pending entries past their life. Call with s.mu held.
-func (s *Server) pruneExpired(now time.Time) {
-	for _, p := range s.st.Pending() {
-		if !now.Before(pendingExpiry(p)) {
-			_ = s.st.DropPending(p.ID) // retried at the next call
+// livePending returns the pending entries still in their life. Expired
+// ones stay stored, as tombstones, until the next append drops every
+// pending entry (they are stale then): while the log has not moved, the
+// fully signed entry of an expired proposal is refused by appendEntry,
+// whether or not anyone listed the pending entries in between. Call with
+// s.mu held.
+func (s *Server) livePending(now time.Time) (live []store.PendingEntry, stored int) {
+	all := s.st.Pending()
+	for _, p := range all {
+		if now.Before(pendingExpiry(p)) {
+			live = append(live, p)
 		}
 	}
+	return live, len(all)
 }
+
+// maxPendingStored caps the pending entries kept, tombstones included.
+const maxPendingStored = 4 * MaxPending
 
 func (s *Server) propose(ss *session, body []byte, now time.Time) ([]byte, *proto.Error) {
 	b, err := proto.UnmarshalBlob(body, proto.MaxPendingEntry)
@@ -89,16 +99,15 @@ func (s *Server) propose(ss *session, body []byte, now time.Time) ([]byte, *prot
 	if sig.Verify(ss.pub) != nil {
 		return nil, proto.Errf(proto.CodeRefused, "propose: bad signature")
 	}
-	s.pruneExpired(now)
 	id := teamlog.EntryHash(e.Kind, e.Body)
-	all := s.st.Pending()
+	all, stored := s.livePending(now)
 	mine := 0
 	for _, p := range all {
 		if p.Proposer == ss.id {
 			mine++
 		}
 	}
-	if len(all) >= MaxPending || mine >= MaxPendingPerProposer {
+	if len(all) >= MaxPending || mine >= MaxPendingPerProposer || stored >= maxPendingStored {
 		return nil, proto.Errf(proto.CodeFull, "propose: too many pending entries")
 	}
 	err = s.st.PutPending(store.PendingEntry{ID: id, Proposer: ss.id, Entry: b.Data, Created: now.Unix()})
@@ -117,9 +126,9 @@ func (s *Server) pending(ss *session, now time.Time) ([]byte, *proto.Error) {
 	if !s.isAdmin(ss.id) {
 		return nil, proto.Errf(proto.CodeNotAdmin, "pending: admins only")
 	}
-	s.pruneExpired(now)
 	var out proto.PendingList
-	for _, p := range s.st.Pending() {
+	live, _ := s.livePending(now)
+	for _, p := range live {
 		if len(out.Entries) >= proto.MaxPendingList {
 			break
 		}
@@ -139,8 +148,7 @@ func (s *Server) coSignEntry(ss *session, body []byte, now time.Time) ([]byte, *
 	if err != nil {
 		return nil, proto.Errf(proto.CodeNotFound, "co-sign entry: no such pending entry (expired, or the log moved)")
 	}
-	if !now.Before(pendingExpiry(p)) {
-		_ = s.st.DropPending(p.ID)
+	if !now.Before(pendingExpiry(p)) { // kept as a tombstone (livePending)
 		return nil, proto.Errf(proto.CodeExpired, "co-sign entry: the proposal expired")
 	}
 	e, err := teamlog.UnmarshalEntry(p.Entry)
