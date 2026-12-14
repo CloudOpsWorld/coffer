@@ -650,7 +650,7 @@ func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Er
 	if app.NotBefore > now.Unix() {
 		at = time.Unix(app.NotBefore, 0)
 	}
-	if _, err := items.ValidGrant(s.cur, ver, []wire.Signed{sa}, at, nil); err != nil {
+	if _, err := items.ValidGrant(s.cur, ver, []wire.Signed{sa}, at); err != nil {
 		return itemErr(err)
 	}
 	if s.st.MailCount(app.Grantee) >= s.maxMailbox {
@@ -765,7 +765,7 @@ func (s *Server) fetchW(ss *session, body []byte, now time.Time) ([]byte, *proto
 	if err != nil {
 		return nil, internal("fetch", err)
 	}
-	if _, err := items.ValidGrant(s.cur, ver, []wire.Signed{sa}, now, nil); err != nil {
+	if _, err := items.ValidGrant(s.cur, ver, []wire.Signed{sa}, now); err != nil {
 		return nil, itemErr(err)
 	}
 	if app.Uses != 0 && g.Uses >= app.Uses { // 0: unlimited within the window (R33)

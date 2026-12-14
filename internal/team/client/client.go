@@ -35,6 +35,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1062,8 +1063,8 @@ func (c *Client) processMail(mail []proto.Mail, versions map[[24]byte][]byte, re
 				continue
 			}
 			g := Grant{GrantID: app.GrantID, ItemID: app.ItemID, V: app.V, Scope: app.Scope, Tier: uint8(app.Tier),
-				Rights: app.Rights, Uses: app.Uses, NotAfter: app.NotAfter, Approval: slices.Clone(rs.Signed),
-				Envelopes: envs.Out(), Version: versions[verKey(app.ItemID, app.V)]}
+				Rights: app.Rights, Uses: app.Uses, NotAfter: app.NotAfter, Approvals: [][]byte{slices.Clone(rs.Signed)},
+				Envelopes: [][]byte{envs.Out()}, Version: versions[verKey(app.ItemID, app.V)]}
 			if c.grantValid(st, g, now) != nil {
 				continue
 			}
@@ -1109,26 +1110,46 @@ func (c *Client) revalidate(res *SyncResult, now time.Time) {
 // grantValid checks a held grant against st at now (a future window at its
 // start), by the wall clock.
 func (c *Client) grantValid(st *teamlog.State, g Grant, now time.Time) error {
+	_, _, err := c.validGrant(st, g, now)
+	return err
+}
+
+// validGrant is grantValid, returning the verified version and the
+// complete grant items.ValidGrant accepted (with policy k on st now).
+func (c *Client) validGrant(st *teamlog.State, g Grant, now time.Time) (items.Version, items.Grant, error) {
 	if st == nil {
-		return ErrNoHead
+		return items.Version{}, items.Grant{}, ErrNoHead
 	}
 	if now.Unix() >= g.NotAfter {
-		return ErrExpired
+		return items.Version{}, items.Grant{}, ErrExpired
 	}
 	ver, err := c.verifyVersion(g.Version)
 	if err != nil {
-		return err
+		return items.Version{}, items.Grant{}, err
 	}
-	app, sa, err := decodeApproval(g.Approval)
-	if err != nil {
-		return err
+	if len(g.Approvals) == 0 || len(g.Approvals) > items.MaxShares {
+		return items.Version{}, items.Grant{}, ErrNoGrant
+	}
+	sas := make([]wire.Signed, len(g.Approvals))
+	for i, b := range g.Approvals {
+		app, sa, err := decodeApproval(b)
+		if err != nil {
+			return items.Version{}, items.Grant{}, err
+		}
+		if app.GrantID != g.GrantID {
+			return items.Version{}, items.Grant{}, ErrNoGrant
+		}
+		sas[i] = sa
 	}
 	at := now
-	if app.NotBefore > now.Unix() {
-		at = time.Unix(app.NotBefore, 0)
+	if nb := approvalNotBefore(g); nb > now.Unix() {
+		at = time.Unix(nb, 0)
 	}
-	_, err = items.ValidGrant(st, ver, []wire.Signed{sa}, at, nil)
-	return err
+	ig, err := items.ValidGrant(st, ver, sas, at)
+	if err != nil {
+		return items.Version{}, items.Grant{}, err
+	}
+	return ver, ig, nil
 }
 
 // ExpireGrants removes the grants past NotAfter by the wall clock and
@@ -1576,11 +1597,7 @@ func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
 		return nil, fmt.Errorf("%w: version %d is current, your grant covers version %d only; re-request access "+
 			"to the current version (`coffer team request`)", ErrNewVersion, cur.V, pick.V)
 	}
-	ver, err := c.verifyVersion(pick.Version)
-	if err != nil {
-		return nil, err
-	}
-	app, _, err := decodeApproval(pick.Approval)
+	ver, grant, err := c.validGrant(st, *pick, now)
 	if err != nil {
 		return nil, err
 	}
@@ -1631,7 +1648,7 @@ func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
 		var a []byte
 		err = c.cfg.Keys.With(func(id *identity.Identity) error {
 			var err error
-			if a, err = items.GrantKey(ver, app, id); err != nil {
+			if a, err = items.GrantKey(ver, grant, id); err != nil {
 				return err
 			}
 			w, err := id.Open(proto.InfoW, sealed)
@@ -1667,8 +1684,13 @@ func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
 	return out, nil
 }
 
+// approvalNotBefore is the grant's NotBefore (its approvals agree on it):
+// the first approval's; 0 if it does not decode.
 func approvalNotBefore(g Grant) int64 {
-	app, _, err := decodeApproval(g.Approval)
+	if len(g.Approvals) == 0 {
+		return 0
+	}
+	app, _, err := decodeApproval(g.Approvals[0])
 	if err != nil {
 		return 0
 	}
@@ -1725,19 +1747,40 @@ func (c *Client) openReason(rctx, reasonC []byte, envs []items.Envelope) (string
 	return items.OpenReason(c.cfg.Keys.Open, c.cfg.Keys.KeyID(), rctx, reasonC, envs)
 }
 
-// GrantReason is the approval reason of a held grant, opened with this
-// member's envelope; ReasonUnreadable if it does not open, "" for none.
+// GrantReason is the approval reasons of a held grant, each opened with
+// this member's envelope of it and joined with "; ": ReasonUnreadable for
+// one that does not open, nothing for an approval without a reason.
 func (c *Client) GrantReason(g Grant) string {
-	app, _, err := decodeApproval(g.Approval)
+	if len(g.Approvals) == 0 {
+		return ReasonUnreadable
+	}
+	var out []string
+	for i, b := range g.Approvals {
+		r := c.approvalReason(b, g.Envelopes, i)
+		if r != "" {
+			out = append(out, r)
+		}
+	}
+	return strings.Join(out, "; ")
+}
+
+// approvalReason opens the reason of approval b, the i-th of a grant, with
+// envs[i] (this member's envelope list for it).
+func (c *Client) approvalReason(b []byte, envs [][]byte, i int) string {
+	app, _, err := decodeApproval(b)
 	if err != nil {
 		return ReasonUnreadable
 	}
-	d := wire.NewDec(g.Envelopes, items.MaxEnvelopesSize)
-	envs := items.DecodeEnvelopes(d, 1)
-	if len(g.Envelopes) > 0 && d.Done() != nil {
+	var eb []byte
+	if i < len(envs) {
+		eb = envs[i]
+	}
+	d := wire.NewDec(eb, items.MaxEnvelopesSize)
+	list := items.DecodeEnvelopes(d, 1)
+	if len(eb) > 0 && d.Done() != nil {
 		return ReasonUnreadable
 	}
-	r, err := c.openReason(app.ReasonContext(), app.ReasonC, envs)
+	r, err := c.openReason(app.ReasonContext(), app.ReasonC, list)
 	if err != nil {
 		return ReasonUnreadable
 	}
@@ -1903,8 +1946,9 @@ func (c *Client) BuildApproval(pr PendingRequest, dur time.Duration, uses uint32
 		return items.Approval{}, BuiltApproval{}, ErrSelfApproval
 	}
 	now := c.Now()
-	app := items.Approval{NotBefore: now.Unix(), NotAfter: now.Add(dur).Unix(), Uses: uses, Rights: rights}
-	rand.Read(app.GrantID[:])
+	// The grant id is GrantIDFor the request (P2-10): every approver of
+	// it computes the same.
+	app := items.Approval{RequestID: pr.Request.RequestID, NotBefore: now.Unix(), NotAfter: now.Add(dur).Unix(), Uses: uses, Rights: rights}
 	// The reason is encrypted to the grantee and the scope's admins (R40a).
 	envs, err := items.SealApprovalReason(c.State(), pr.Version, c.cfg.Keys.KeyID(), pr.Requester, &app, reason)
 	if err != nil {
@@ -1932,11 +1976,11 @@ func (c *Client) BuildApproval(pr PendingRequest, dur time.Duration, uses uint32
 	if err != nil {
 		return app, ba, err
 	}
-	got, err := items.ValidGrant(c.State(), pr.Version, []wire.Signed{sa}, now, nil)
+	got, err := items.ValidGrant(c.State(), pr.Version, []wire.Signed{sa}, now)
 	if err != nil {
 		return app, ba, err
 	}
-	return got, ba, nil
+	return got.Approvals[0], ba, nil
 }
 
 // PostApproval sends a built approval and its reason envelopes to the

@@ -390,8 +390,14 @@ func TestTeamReasonsShown(t *testing.T) {
 		t.Fatalf("grants: %+v", gs)
 	}
 	for _, it := range w.internal("carol", vault.TypeTeamGrant) {
-		if f, ok := it.Field("approval"); ok && strings.Contains(string(f.Value), "4711") {
-			t.Fatal("the stored grant holds the plaintext reason")
+		for _, name := range []string{"approval", "envelopes"} {
+			f, ok := it.Field(name)
+			if !ok {
+				t.Fatalf("the stored grant has no %s", name)
+			}
+			if b, _ := client.B64.DecodeString(string(f.Value)); strings.Contains(string(f.Value), "4711") || strings.Contains(string(b), "4711") {
+				t.Fatal("the stored grant holds the plaintext reason")
+			}
 		}
 	}
 }

@@ -102,7 +102,7 @@ func TestReasonsOpaqueToServer(t *testing.T) {
 	}
 
 	// The approval: the grantee's notice and the stored grant.
-	app := items.Approval{GrantID: [16]byte{2}, NotBefore: f.clk.Now().Add(-time.Minute).Unix(), NotAfter: f.clk.Now().Add(time.Hour).Unix(), Uses: 1, Rights: items.RightsUse}
+	app := items.Approval{RequestID: [16]byte{2}, NotBefore: f.clk.Now().Add(-time.Minute).Unix(), NotAfter: f.clk.Now().Add(time.Hour).Unix(), Uses: 1, Rights: items.RightsUse}
 	aenv, err := items.SealApprovalReason(f.s.cur, ver.Version, kid(f.f2), f.m1.Public(), &app, appReason)
 	if err != nil {
 		t.Fatal(err)

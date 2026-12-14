@@ -61,7 +61,7 @@ func FuzzSignedObjects(f *testing.F) {
 			}
 		case 4:
 			if s, err := wire.UnmarshalSigned(b); err == nil {
-				_, _ = ValidGrant(w.st, ver, []wire.Signed{s}, now, nil)
+				_, _ = ValidGrant(w.st, ver, []wire.Signed{s}, now)
 			}
 		case 5:
 			if s, err := wire.UnmarshalSigned(b); err == nil {

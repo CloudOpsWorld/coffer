@@ -89,7 +89,7 @@ func TestAcceptVersionChain(t *testing.T) {
 		t.Fatal(err)
 	}
 	nb, na := window(time.Hour)
-	editApp := Approval{GrantID: [16]byte{1}, NotBefore: nb, NotAfter: na, Uses: 1, Rights: RightsEdit}
+	editApp := Approval{RequestID: [16]byte{1}, NotBefore: nb, NotAfter: na, Uses: 1, Rights: RightsEdit}
 	edit := []wire.Signed{approve(t, v1, w.sa, w.m1.Public(), editApp)}
 
 	// An editor with a signed use+edit grant for v1 writes v2.

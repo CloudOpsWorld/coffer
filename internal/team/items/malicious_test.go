@@ -3,9 +3,12 @@ package items
 import (
 	"bytes"
 	"crypto/rand"
+	"errors"
 	"testing"
 	"time"
 
+	"coffer/internal/team/identity"
+	"coffer/internal/team/shamir"
 	"coffer/internal/team/wire"
 )
 
@@ -50,7 +53,7 @@ func TestMaliciousClientCannotOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	app, err := ValidGrant(w.st, ver, []wire.Signed{s}, now, nil)
+	app, err := ValidGrant(w.st, ver, []wire.Signed{s}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,12 +94,89 @@ func TestMaliciousClientCannotOpen(t *testing.T) {
 		t.Fatalf("honest open: %v", err)
 	}
 	// A grant for v does not validate against v+1.
-	if _, err := ValidGrant(w.st, next, []wire.Signed{s}, now, nil); err == nil {
+	if _, err := ValidGrant(w.st, next, []wire.Signed{s}, now); err == nil {
 		t.Fatal("grant for v valid for v+1")
 	}
 	// A replayed grant past its window.
-	if _, err := ValidGrant(w.st, ver, []wire.Signed{s}, now.Add(2*time.Hour), nil); err == nil {
+	if _, err := ValidGrant(w.st, ver, []wire.Signed{s}, now.Add(2*time.Hour)); err == nil {
 		t.Fatal("expired grant accepted")
+	}
+}
+
+// TestMaliciousClientCannotOpenK2: with k = 2, neither an admin with its
+// own share and W, nor a grantee holding one of two approvals' shares and
+// W, can open; both shares and W can.
+func TestMaliciousClientCannotOpenK2(t *testing.T) {
+	w := newWorld(t)
+	content := []byte("two keys turn")
+	vb := w.versionK(t, 1, TierStandard, content, 2)
+	ver := vb.Version
+
+	// An admin with its own share and W.
+	for _, admin := range []*identity.Identity{w.ta1, w.ta2, w.sa} {
+		if _, err := OpenVersion(ver, keyOf(t, vb, admin), ver.W); err == nil {
+			t.Fatal("admin opened with its share alone and W")
+		}
+	}
+	nb, na := now.Unix()-60, now.Unix()+3600
+	app := Approval{RequestID: [16]byte{1}, NotBefore: nb, NotAfter: na, Rights: RightsUse}
+	s1 := approve(t, vb, w.ta1, w.m1.Public(), app)
+	s2 := approve(t, vb, w.sa, w.m1.Public(), app)
+
+	// One approval is a pending grant: ValidGrant refuses it, GrantKey
+	// refuses to combine it, and the grantee combining its one share
+	// itself (a modified client) gets a wrong key.
+	if _, err := ValidGrant(w.st, ver, []wire.Signed{s1}, now); !errors.Is(err, ErrPending) {
+		t.Fatalf("one of two: %v", err)
+	}
+	g1, err := ValidPending(w.st, ver, []wire.Signed{s1}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := GrantKey(ver, g1, w.m1); err == nil {
+		t.Fatal("GrantKey combined one of two shares")
+	}
+	for _, s := range []wire.Signed{s1, s2} {
+		g, err := ValidPending(w.st, ver, []wire.Signed{s}, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		share, err := GranteeShare(ver, g.Approvals[0], w.m1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, err := shamir.Combine([][]byte{share})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenVersion(ver, a, ver.W); err == nil {
+			t.Fatal("grantee opened with one of two shares and W")
+		}
+		// A grant edited to claim K 1 combines, but does not open.
+		forced := g
+		forced.K, forced.Need = 1, 1
+		if a, err = GrantKey(ver, forced, w.m1); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := OpenVersion(ver, a, ver.W); err == nil {
+			t.Fatal("grantee opened with a grant claiming K 1")
+		}
+	}
+	// Both shares and W open.
+	g, err := ValidGrant(w.st, ver, []wire.Signed{s1, s2}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := GrantKey(ver, g, w.m1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenVersion(ver, a, nil); err == nil {
+		t.Fatal("opened with both shares and no W")
+	}
+	got, err := OpenVersion(ver, a, ver.W)
+	if err != nil || !bytes.Equal(got, content) {
+		t.Fatalf("honest open: %v", err)
 	}
 }
 

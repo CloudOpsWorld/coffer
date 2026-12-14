@@ -62,7 +62,7 @@ func TestReasonSealedToRecipients(t *testing.T) {
 		t.Fatal(err)
 	}
 	ver := b.Version
-	app := Approval{GrantID: [16]byte{2}, NotBefore: 0, NotAfter: 1 << 40, Uses: 1, Rights: RightsUse}
+	app := Approval{RequestID: [16]byte{2}, NotBefore: 0, NotAfter: 1 << 40, Uses: 1, Rights: RightsUse}
 	aenv, err := SealApprovalReason(w.st, ver, kid(w.sa), w.m1.Public(), &app, "incident 42")
 	if err != nil {
 		t.Fatal(err)
@@ -71,6 +71,11 @@ func TestReasonSealedToRecipients(t *testing.T) {
 	a, err := UnmarshalApproval(sa.Body)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// The reason was sealed under the grant id Approve derives from the
+	// request id.
+	if a.GrantID != app.GrantID || a.GrantID != GrantIDFor(testTeam, [16]byte{2}, testItem, kid(w.m1), 1) {
+		t.Fatalf("sealed under grant id %x, signed %x", app.GrantID, a.GrantID)
 	}
 	for _, id := range []*identity.Identity{w.m1, w.sa, w.ta1, w.ta2} {
 		if r, err := OpenReason(id.Open, kid(id), a.ReasonContext(), a.ReasonC, aenv); err != nil || r != "incident 42" {
@@ -276,7 +281,7 @@ func TestReasonContextBindsSignerAndItem(t *testing.T) {
 		t.Fatal(err)
 	}
 	ver := b.Version
-	app := Approval{GrantID: [16]byte{2}, NotBefore: 0, NotAfter: 1 << 40, Uses: 1, Rights: RightsUse}
+	app := Approval{RequestID: [16]byte{2}, NotBefore: 0, NotAfter: 1 << 40, Uses: 1, Rights: RightsUse}
 	aenv, err := SealApprovalReason(w.st, ver, kid(w.sa), w.m1.Public(), &app, "a1")
 	if err != nil {
 		t.Fatal(err)

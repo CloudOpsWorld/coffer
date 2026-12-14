@@ -1215,7 +1215,7 @@ func TestClientReasonsEncrypted(t *testing.T) {
 		t.Fatalf("carol got %d grants", len(g.Granted))
 	}
 	gs := tm.cl["carol"].Cache().List()
-	if len(gs) != 1 || bytes.Contains(gs[0].Approval, []byte("4711")) {
+	if len(gs) != 1 || len(gs[0].Approvals) != 1 || bytes.Contains(gs[0].Approvals[0], []byte("4711")) {
 		t.Fatal("the grant holds the plaintext reason")
 	}
 	if r := tm.cl["carol"].GrantReason(gs[0]); r != "ok for 4711" {

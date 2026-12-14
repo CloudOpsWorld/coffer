@@ -477,10 +477,10 @@ func (f *fx) mkApproval(ver items.Built, approver, grantee *identity.Identity, u
 // grantee and the scope's admins, with its envelopes.
 func (f *fx) mkApprovalEnv(ver items.Built, approver, grantee *identity.Identity, uses uint32, rights uint8, d time.Duration) (wire.Signed, []items.Envelope, [16]byte) {
 	f.t.Helper()
-	var id [16]byte
-	rand.Read(id[:])
+	var rid [16]byte
+	rand.Read(rid[:])
 	now := f.clk.Now()
-	app := items.Approval{GrantID: id, NotBefore: now.Add(-time.Minute).Unix(), NotAfter: now.Add(d).Unix(), Uses: uses, Rights: rights}
+	app := items.Approval{RequestID: rid, NotBefore: now.Add(-time.Minute).Unix(), NotAfter: now.Add(d).Unix(), Uses: uses, Rights: rights}
 	envs, err := items.SealApprovalReason(f.s.cur, ver.Version, kid(approver), grantee.Public(), &app, "on call")
 	if err != nil {
 		f.t.Fatal(err)
@@ -489,7 +489,7 @@ func (f *fx) mkApprovalEnv(ver items.Built, approver, grantee *identity.Identity
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	return s, envs, id
+	return s, envs, app.GrantID
 }
 
 func (f *fx) fetchW(id *identity.Identity, grant [16]byte) ([]byte, *proto.Error) {
@@ -817,12 +817,13 @@ func TestFetchWRules(t *testing.T) {
 // mkApprovalBy forges an approval by a non-admin (who holds no share): it
 // signs the body directly.
 func (f *fx) mkApprovalBy(ver items.Version, signer, grantee *identity.Identity) (wire.Signed, [16]byte) {
-	var id [16]byte
-	rand.Read(id[:])
+	var rid [16]byte
+	rand.Read(rid[:])
+	id := items.GrantIDFor(ver.TeamID, rid, ver.ItemID, kid(grantee), ver.V)
 	share, _ := identity.SealTo(grantee.Public().Enc, "x", make([]byte, 33))
 	now := f.clk.Now()
-	app := items.Approval{GrantID: id, TeamID: ver.TeamID, ItemID: ver.ItemID, V: ver.V, Tier: ver.Tier, Scope: ver.Scope,
-		Grantee: kid(grantee), NotBefore: now.Add(-time.Minute).Unix(), NotAfter: now.Add(time.Hour).Unix(),
+	app := items.Approval{GrantID: id, RequestID: rid, TeamID: ver.TeamID, ItemID: ver.ItemID, V: ver.V, Tier: ver.Tier, Scope: ver.Scope,
+		Grantee: kid(grantee), K: 1, NotBefore: now.Add(-time.Minute).Unix(), NotAfter: now.Add(time.Hour).Unix(),
 		Uses: 1, Rights: items.RightsUse, ReasonC: make([]byte, 61), Approver: kid(signer), ShareToGrantee: share}
 	return wire.Sign(signer.Sign, items.DomainApproval, app.Marshal()), id
 }

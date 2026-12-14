@@ -517,8 +517,7 @@ func VerifyStored(teamID [16]byte, s wire.Signed, authorPub ed25519.PublicKey) (
 // share set, strict against st, the team state now. prev is the current
 // accepted version of the item (nil only when creating it). editApps is
 // the grant of a non-admin editor, checked with ValidGrant(st, *prev,
-// editApps, now, DefaultCeilings) until the policy ceilings replace the
-// defaults. It returns the version with W nil; the server then checks W
+// editApps, now) (complete, under the policy on st). It returns the version with W nil; the server then checks W
 // with CheckW before storing it. It refuses:
 //
 //   - a wrong domain, a malformed body, a zero WSum, an unknown or top tier,
@@ -581,11 +580,11 @@ func AcceptVersion(st *teamlog.State, s wire.Signed, def ShareDef, shares []wire
 			return Version{}, fmt.Errorf("%w: only an admin of the scope raises a tier", ErrNotAdmin)
 		}
 		if !admin {
-			app, err := ValidGrant(st, *prev, editApps, now, nil)
+			g, err := ValidGrant(st, *prev, editApps, now)
 			if err != nil {
 				return Version{}, err
 			}
-			if app.Rights != RightsEdit || app.Grantee != ver.Author {
+			if g.Rights != RightsEdit || g.Grantee != ver.Author {
 				return Version{}, fmt.Errorf("%w: no use+edit grant for the author", ErrNotAdmin)
 			}
 		}

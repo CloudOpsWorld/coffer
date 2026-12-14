@@ -264,29 +264,80 @@ func (s *Server) loadTeamLocked() (*teamSession, error) {
 	return ts, nil
 }
 
-// loadGrant reads one grant item.
+// encodeGrantList is a grant item's list field (its approvals or their
+// envelope lists): U8 count ‖ (U32 len ‖ bytes) per element.
+func encodeGrantList(l [][]byte) []byte {
+	var e wire.Enc
+	e.U8(uint8(len(l)))
+	for _, b := range l {
+		e.Bytes(b)
+	}
+	return e.Out()
+}
+
+// decodeGrantList strictly decodes encodeGrantList output: 1 to
+// items.MaxShares elements of at most max bytes each, no trailing bytes.
+func decodeGrantList(b []byte, max int) ([][]byte, bool) {
+	d := wire.NewDec(b, 1+items.MaxShares*(4+max))
+	n := int(d.U8())
+	if n == 0 || n > items.MaxShares {
+		return nil, false
+	}
+	out := make([][]byte, 0, n)
+	for range n {
+		out = append(out, d.Bytes(max))
+	}
+	if d.Done() != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+// loadGrant reads one grant item: its "approval" field holds the
+// encodeGrantList of the signed approvals, and its "envelopes" field the
+// parallel list of envelope lists. An item it cannot decode (a plan-1
+// item with one signed approval in "approval", say) is dropped (P2-1).
 func loadGrant(v *vault.Vault, gi vault.Item) (*client.Grant, bool) {
 	ab := unb64(reveal(v, gi, "approval"))
+	eb := unb64(reveal(v, gi, "envelopes"))
 	vb := reveal(v, gi, "version")
+	defer secmem.Wipe(ab)
+	defer secmem.Wipe(eb)
 	drop := func() (*client.Grant, bool) {
-		secmem.Wipe(ab)
 		secmem.Wipe(vb)
 		return nil, false
 	}
-	if ab == nil || vb == nil {
+	if ab == nil || eb == nil || vb == nil {
 		return drop()
 	}
-	sa, err := wire.UnmarshalSigned(ab)
-	if err != nil {
+	apps, ok := decodeGrantList(ab, items.MaxSignedApproval)
+	if !ok {
 		return drop()
 	}
-	app, err := items.UnmarshalApproval(sa.Body)
-	if err != nil {
+	envs, ok := decodeGrantList(eb, items.MaxEnvelopesSize)
+	if !ok || len(envs) != len(apps) {
 		return drop()
 	}
-	g := &client.Grant{GrantID: app.GrantID, ItemID: app.ItemID, V: app.V, Scope: app.Scope, Tier: uint8(app.Tier),
-		Rights: app.Rights, Uses: app.Uses, NotAfter: app.NotAfter, Approval: ab, Version: vb,
-		Envelopes: unb64(reveal(v, gi, "envelopes"))}
+	var g *client.Grant
+	for _, b := range apps {
+		sa, err := wire.UnmarshalSigned(b)
+		if err != nil || sa.Domain != items.DomainApproval {
+			return drop()
+		}
+		app, err := items.UnmarshalApproval(sa.Body)
+		if err != nil {
+			return drop()
+		}
+		if g == nil {
+			g = &client.Grant{GrantID: app.GrantID, ItemID: app.ItemID, V: app.V, Scope: app.Scope, Tier: uint8(app.Tier),
+				Rights: app.Rights, Uses: app.Uses, NotAfter: app.NotAfter, Approvals: apps, Envelopes: envs, Version: vb}
+			continue
+		}
+		if app.GrantID != g.GrantID {
+			return drop()
+		}
+		g.NotAfter = min(g.NotAfter, app.NotAfter)
+	}
 	a := unb64(reveal(v, gi, "a"))
 	w := unb64(reveal(v, gi, "sealed-w"))
 	if a != nil && w != nil {
@@ -633,11 +684,9 @@ func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 			"grant-id":  []byte(hex.EncodeToString(g.GrantID[:])),
 			"item-id":   []byte(hex.EncodeToString(g.ItemID[:])),
 			"not-after": []byte(time.Unix(g.NotAfter, 0).UTC().Format(time.RFC3339)),
-			"approval":  b64(g.Approval),
+			"approval":  b64(encodeGrantList(g.Approvals)),
+			"envelopes": b64(encodeGrantList(parallel(g.Envelopes, len(g.Approvals)))),
 			"version":   g.Version,
-		}
-		if len(g.Envelopes) > 0 {
-			gv["envelopes"] = b64(g.Envelopes)
 		}
 		var clr []string
 		if cached {
@@ -659,6 +708,7 @@ func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 		secmem.Wipe(gv["a"])
 		secmem.Wipe(gv["sealed-w"])
 		secmem.Wipe(gv["approval"])
+		secmem.Wipe(gv["envelopes"])
 		if err != nil {
 			return err
 		}
@@ -2944,4 +2994,12 @@ func (s *Server) handleTeam(ctx context.Context, r policy.Requester, q *Request)
 		return Response{}, false
 	}
 	return op(ctx, r, q), true
+}
+
+// parallel is envs with n elements: cut, or padded with nil (no
+// envelope), so it stays parallel to a grant's n approvals.
+func parallel(envs [][]byte, n int) [][]byte {
+	out := make([][]byte, n)
+	copy(out, envs)
+	return out
 }
