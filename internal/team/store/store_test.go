@@ -482,3 +482,181 @@ func TestKnockKeysHostileCount(t *testing.T) {
 		t.Fatalf("%.0f allocations", a)
 	}
 }
+
+// TestRotateDueAndKnockLogSize: the rotation due time and each knock key's
+// log size survive a reopen; SetRotateDue keeps the earliest time.
+func TestRotateDueAndKnockLogSize(t *testing.T) {
+	dir, k := t.TempDir(), key32(t)
+	s := open(t, dir, k)
+	if _, ok := s.RotateDue(); ok {
+		t.Fatal("rotate due set on a new store")
+	}
+	t1, t2 := time.Unix(2000, 0), time.Unix(1000, 0)
+	if err := s.SetRotateDue(t1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetRotateDue(t2); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetRotateDue(t1); err != nil { // later: kept t2
+		t.Fatal(err)
+	}
+	if err := s.PutKnockKeys([]KnockKey{{Key: bytes.Repeat([]byte("K"), 32), Created: 5, LogSize: 7}}); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s = open(t, dir, k)
+	if due, ok := s.RotateDue(); !ok || !due.Equal(t2) {
+		t.Fatalf("rotate due after reopen = %v %v, want %v", due, ok, t2)
+	}
+	ks, err := s.KnockKeys()
+	if err != nil || len(ks) != 1 || ks[0].LogSize != 7 || ks[0].Created != 5 {
+		t.Fatalf("knock keys after reopen = %+v %v", ks, err)
+	}
+	if err := s.ClearRotateDue(); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s = open(t, dir, k)
+	defer s.Close()
+	if _, ok := s.RotateDue(); ok {
+		t.Fatal("rotate due survives a clear")
+	}
+}
+
+// TestOutbox: queued notices survive a reopen; one per (member, kind,
+// tag), a new one replacing the old; dropped ones are gone; a member's
+// queue is capped.
+func TestOutbox(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir, nil)
+	m1, m2 := [32]byte{1}, [32]byte{2}
+	tag := [16]byte{7}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(s.QueueOut(m1, 3, [16]byte{}, []byte("old knock")))
+	must(s.QueueOut(m1, 3, [16]byte{}, []byte("new knock")))
+	must(s.QueueOut(m1, 5, tag, []byte("revoked")))
+	must(s.QueueOut(m2, 5, tag, []byte("revoked 2")))
+	s.Close()
+	s = open(t, dir, nil)
+	out, err := s.Outbox()
+	must(err)
+	got := map[string]bool{}
+	for _, o := range out {
+		got[string(o.Member[:1])+string(rune(o.Kind))+string(o.Body)] = true
+	}
+	want := map[string]bool{"\x01\x03new knock": true, "\x01\x05revoked": true, "\x02\x05revoked 2": true}
+	if len(out) != 3 || len(got) != 3 {
+		t.Fatalf("outbox = %+v", out)
+	}
+	for k := range want {
+		if !got[k] {
+			t.Fatalf("outbox lacks %q: %+v", k, out)
+		}
+	}
+	must(s.DropOut(m1, 3, [16]byte{}))
+	must(s.DropOut(m1, 3, [16]byte{})) // dropping twice is fine
+	if out, _ := s.Outbox(); len(out) != 2 {
+		t.Fatalf("outbox after drop = %+v", out)
+	}
+	for i := 0; i < MaxOutbox-1; i++ {
+		must(s.QueueOut(m2, 6, [16]byte{byte(i), byte(i >> 8), 1}, []byte("x")))
+	}
+	if err := s.QueueOut(m2, 6, [16]byte{9, 9, 9}, []byte("x")); !errors.Is(err, ErrFull) {
+		t.Fatalf("queue past the cap: %v", err)
+	}
+	must(s.QueueOut(m2, 5, tag, []byte("replace is fine at the cap")))
+	s.Close()
+}
+
+// TestMailFromCounted: the held mail from each sender is counted, across
+// a reopen, and the count drops on ack and on eviction.
+func TestMailFromCounted(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir, nil)
+	m, a, b := [32]byte{1}, [32]byte{0xa}, [32]byte{0xb}
+	for i := 0; i < 3; i++ {
+		if _, err := s.DeliverFrom(m, a, 1, []byte{byte(i)}, 4, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.DeliverFrom(m, b, 1, []byte("b"), 4, false); err != nil {
+		t.Fatal(err)
+	}
+	if s.HeldFrom(m, a) != 3 || s.HeldFrom(m, b) != 1 {
+		t.Fatalf("held = %d %d", s.HeldFrom(m, a), s.HeldFrom(m, b))
+	}
+	s.Close()
+	s = open(t, dir, nil)
+	defer s.Close()
+	if s.HeldFrom(m, a) != 3 {
+		t.Fatalf("held after reopen = %d", s.HeldFrom(m, a))
+	}
+	ms, err := s.Mailbox(m, 0, 10, 1<<20)
+	if err != nil || len(ms) != 4 || string(ms[3].Body) != "b" {
+		t.Fatalf("mailbox = %+v %v", ms, err)
+	}
+	if _, err := s.Deliver(m, 9, []byte("crit"), 4, true); err != nil { // evicts a's oldest
+		t.Fatal(err)
+	}
+	if s.HeldFrom(m, a) != 2 {
+		t.Fatalf("held after eviction = %d", s.HeldFrom(m, a))
+	}
+	if err := s.Ack(m, 2); err != nil { // a's item 1
+		t.Fatal(err)
+	}
+	if s.HeldFrom(m, a) != 1 {
+		t.Fatalf("held after ack = %d", s.HeldFrom(m, a))
+	}
+}
+
+// TestAuditBytesCapped: the audit quota counts bytes, across a reopen.
+func TestAuditBytesCapped(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir, nil)
+	m := [32]byte{1}
+	ev := bytes.Repeat([]byte("e"), 100)
+	for i := 0; i < 3; i++ {
+		if err := s.AppendAudit(m, ev, 350); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.AppendAudit(m, ev, 350); !errors.Is(err, ErrFull) {
+		t.Fatalf("past the byte cap: %v", err)
+	}
+	s.Close()
+	s = open(t, dir, nil)
+	defer s.Close()
+	if err := s.AppendAudit(m, ev, 350); !errors.Is(err, ErrFull) {
+		t.Fatalf("past the byte cap after reopen: %v", err)
+	}
+	if err := s.AppendAudit(m, ev[:50], 350); err != nil {
+		t.Fatalf("within the cap: %v", err)
+	}
+}
+
+// TestLogRangeBudget stops at the byte budget, but returns at least one
+// entry.
+func TestLogRangeBudget(t *testing.T) {
+	s := open(t, t.TempDir(), nil)
+	defer s.Close()
+	for i := 0; i < 5; i++ {
+		if _, err := s.AppendLog(entry(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sz := len(entry(0).Marshal()) + 4
+	es, err := s.LogRangeBudget(0, 5, 2*sz+sz/2)
+	if err != nil || len(es) != 2 {
+		t.Fatalf("budgeted range = %d entries, %v", len(es), err)
+	}
+	es, err = s.LogRangeBudget(1, 5, 1)
+	if err != nil || len(es) != 1 || !bytes.Equal(es[0].Body, entry(1).Body) {
+		t.Fatalf("tiny budget = %d entries, %v", len(es), err)
+	}
+}

@@ -26,6 +26,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -89,8 +90,14 @@ const (
 	// item is critical (they are bounded by their triggers: rotations,
 	// one notice per grant, one per invite and admin).
 	MaxMailbox = 1 << 16
-	// MaxAuditPerMember caps one member's stored audit events.
-	MaxAuditPerMember = 1 << 20
+	// MaxAuditBytes caps one member's stored audit events, in bytes:
+	// 16 MiB is about 4096 events of the largest size (proto.MaxAuditEvent)
+	// and tens of thousands of typical ones; a team of 1000 members holds
+	// at most 16 GiB.
+	MaxAuditBytes = 16 << 20
+	// MaxHeldRequests caps the access requests one member has waiting in
+	// one admin's mailbox, so a member cannot fill an admin's mailbox.
+	MaxHeldRequests = 16
 	// MaxOpenInvites caps unused invites; MaxInviteLife their lifetime.
 	// An invite lives at most as long as a replaced knock key stays
 	// valid, so the knock key the invite code carries (current when it was
@@ -154,10 +161,9 @@ type Server struct {
 	// post holds work queued under s.mu to run after it is released
 	// (the per-member seals of a knock rotation, R28).
 	post []func()
-	// knockRetry holds knock key mail whose delivery failed, retried by
-	// tick.
-	knockRetry map[[32]byte][]byte
-
+	// job is the current request's response work, to run after s.mu is
+	// released (GetProofs); taken by handle.
+	job              func() ([]byte, *proto.Error)
 	sessMu           sync.Mutex
 	sessions         map[*transport.Conn]*sessInfo
 	strangerQ        []*transport.Conn // stranger sessions, oldest first
@@ -167,6 +173,8 @@ type Server struct {
 	maxStrangers     int           // MaxStrangerSessions (tests lower it)
 	strangerLifetime time.Duration // StrangerLifetime (tests lower it)
 	maxMailbox       uint64        // MaxMailbox (tests lower it)
+	maxHeldRequests  int           // MaxHeldRequests (tests lower it)
+	maxAuditBytes    uint64        // MaxAuditBytes (tests lower it)
 	closing          bool
 }
 
@@ -214,12 +222,13 @@ func New(cfg Config) (*Server, error) {
 		nodeID:     wire.KeyID(cfg.NodeKey.Public().(ed25519.PublicKey)),
 		everMember: make(map[[32]byte]bool),
 		sessions:   make(map[*transport.Conn]*sessInfo),
-		knockRetry: make(map[[32]byte][]byte),
 		perPeer:    make(map[[32]byte]int),
 
 		maxStrangers:     MaxStrangerSessions,
 		strangerLifetime: StrangerLifetime,
 		maxMailbox:       MaxMailbox,
+		maxHeldRequests:  MaxHeldRequests,
+		maxAuditBytes:    MaxAuditBytes,
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -264,24 +273,31 @@ func (s *Server) load() error {
 	if pubSize > n {
 		return fmt.Errorf("%w: published head is past the log", store.ErrCorrupt)
 	}
-	if n > 0 {
-		if pubSize > 0 {
-			if s.pub, err = teamlog.Replay(entries[:pubSize]); err != nil {
-				return fmt.Errorf("server: replay: %w", err)
-			}
-			s.cur = s.pub
+	// The knock key in force must be replaced if a removal happened after
+	// it was made (or it predates genesis) and no rotation is recorded as
+	// due: the record is written after the log entry, so a crash between
+	// the two loses only the record (I1).
+	keySize := ks[len(ks)-1].LogSize
+	shrank := false
+	for i, e := range entries {
+		ns, err := teamlog.Apply(s.cur, e)
+		if err != nil {
+			return fmt.Errorf("server: replay: entry %d: %w", i, err)
 		}
-		for _, e := range entries[pubSize:] {
-			if s.cur, err = teamlog.Apply(s.cur, e); err != nil {
-				return fmt.Errorf("server: replay: %w", err)
-			}
+		if uint64(i) >= keySize && s.cur != nil && lostMember(s.cur, ns) {
+			shrank = true
 		}
-		for _, e := range entries {
-			s.leaves = append(s.leaves, merkle.LeafHash(e.Marshal()))
-			for _, k := range addedKeys(e) {
-				s.everMember[k] = true
-			}
+		s.cur = ns
+		s.noteMembers(ns)
+		if uint64(i)+1 == pubSize {
+			s.pub = ns
 		}
+		s.leaves = append(s.leaves, merkle.LeafHash(e.Marshal()))
+	}
+	if due, ok := s.st.RotateDue(); ok {
+		s.rotateDue = due
+	} else if s.cur != nil && (shrank || keySize == 0) {
+		s.rotateDue = s.now()
 	}
 	if s.handovers, err = s.st.HandoverHeads(); err != nil {
 		return err
@@ -291,26 +307,51 @@ func (s *Server) load() error {
 	return nil
 }
 
-// addedKeys returns the member keys an entry adds (genesis founders and
-// member adds), for the removed-member set.
-func addedKeys(e teamlog.Entry) [][32]byte {
-	switch e.Kind {
-	case teamlog.KindGenesis:
-		var g teamlog.Genesis
-		if g.Unmarshal(e.Body) == nil {
-			return [][32]byte{wire.KeyID(g.Founders[0].Public.Sign), wire.KeyID(g.Founders[1].Public.Sign)}
-		}
-	case teamlog.KindMemberAdd:
-		var m teamlog.MemberAdd
-		if m.Unmarshal(e.Body) == nil {
-			return [][32]byte{wire.KeyID(m.Member.Sign)}
-		}
+// noteMembers adds every member of st to everMember (the removed set is
+// everMember minus the current members), whatever entry kind added them.
+func (s *Server) noteMembers(st *teamlog.State) {
+	for id := range st.Members {
+		s.everMember[id] = true
 	}
-	return nil
 }
 
-// Close closes the store. Call it after Serve has returned.
-func (s *Server) Close() error { return s.st.Close() }
+// lostMember reports whether a member of old is not a member of ns.
+func lostMember(old, ns *teamlog.State) bool {
+	for id := range old.Members {
+		if _, ok := ns.Members[id]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
+// scheduleRotation records that the knock key must rotate at t (on disk
+// first, so a restart keeps it), keeping an earlier due time. Call with
+// s.mu held.
+func (s *Server) scheduleRotation(t time.Time) {
+	if !s.rotateDue.IsZero() && !t.Before(s.rotateDue) {
+		return
+	}
+	s.st.SetRotateDue(t) // on failure, load's check still catches a removal
+	s.rotateDue = t
+}
+
+// Close wipes the knock keys and closes the store. Call it after Serve
+// has returned (nothing reads the keys any more).
+func (s *Server) Close() error {
+	s.mu.Lock()
+	for _, k := range s.knock {
+		wipe(k.Key)
+	}
+	s.knock = nil
+	if ks := s.keys.Load(); ks != nil {
+		for _, k := range *ks {
+			wipe(k)
+		}
+	}
+	s.mu.Unlock()
+	return s.st.Close()
+}
 
 // TLSConfig is the listener's TLS configuration: the node key, and
 // PeerCheck for clients.
@@ -389,44 +430,70 @@ func (s *Server) refreshView() {
 }
 
 // publishKeys sets the listener's knock keys from s.knock, current first.
+// The listener gets copies: the knock checker reads them without s.mu, so
+// s.knock's keys can be wiped when dropped. A dropped key's published copy
+// is left to the garbage collector (a reader may still hold it).
 func (s *Server) publishKeys() {
 	ks := make([][]byte, 0, len(s.knock))
 	for i := len(s.knock) - 1; i >= 0; i-- {
-		ks = append(ks, s.knock[i].Key)
+		ks = append(ks, slices.Clone(s.knock[i].Key))
 	}
 	s.keys.Store(&ks)
 }
 
-// pruneKnock drops keys replaced more than KnockGrace ago. It reports
-// whether anything was dropped.
-func (s *Server) pruneKnock(now time.Time) bool {
-	keep := s.knock[:0:0]
-	for i, k := range s.knock {
-		if i == len(s.knock)-1 || now.Before(time.Unix(s.knock[i+1].Created, 0).Add(KnockGrace)) {
+// pruned is ks without the keys replaced more than KnockGrace ago, and the
+// dropped ones.
+func pruned(ks []store.KnockKey, now time.Time) (keep, dropped []store.KnockKey) {
+	for i, k := range ks {
+		if i == len(ks)-1 || now.Before(time.Unix(ks[i+1].Created, 0).Add(KnockGrace)) {
 			keep = append(keep, k)
+		} else {
+			dropped = append(dropped, k)
 		}
 	}
-	dropped := len(keep) != len(s.knock)
-	s.knock = keep
-	return dropped
+	return keep, dropped
+}
+
+// setKnock stores ks as the knock keys, then makes them current and wipes
+// the dropped ones (only once stored: a failed write keeps the old set
+// whole). Call with s.mu held.
+func (s *Server) setKnock(ks, dropped []store.KnockKey) error {
+	if err := s.st.PutKnockKeys(ks); err != nil {
+		return err
+	}
+	s.knock = ks
+	s.publishKeys()
+	for _, k := range dropped {
+		wipe(k.Key)
+	}
+	return nil
+}
+
+// pruneKnock drops keys replaced more than KnockGrace ago. Call with s.mu
+// held.
+func (s *Server) pruneKnock(now time.Time) {
+	if keep, dropped := pruned(s.knock, now); len(dropped) > 0 {
+		s.setKnock(keep, dropped) // on failure, retried at the next tick
+	}
 }
 
 // rotateKnock makes a new knock key, stores it, and seals it to every
 // member's mailbox (spec §10.2). Call with s.mu held.
 func (s *Server) rotateKnock(now time.Time) error {
+	if rotateFail != nil && rotateFail() {
+		return errors.New("rotation failed (test)")
+	}
 	k := make([]byte, 32)
 	if _, err := rand.Read(k); err != nil {
 		return err
 	}
-	old := s.knock
-	s.knock = append(append([]store.KnockKey(nil), old...), store.KnockKey{Key: k, Created: now.Unix()})
-	s.pruneKnock(now)
-	if err := s.st.PutKnockKeys(s.knock); err != nil {
-		s.knock = old
+	all := append(slices.Clone(s.knock), store.KnockKey{Key: k, Created: now.Unix(), LogSize: s.cur.Seq})
+	if err := s.setKnock(pruned(all, now)); err != nil {
+		wipe(k)
 		return err
 	}
-	s.publishKeys()
 	s.rotateDue = time.Time{}
+	s.st.ClearRotateDue() // on failure, one extra rotation after a restart
 	recips := make(map[[32]byte][]byte, len(s.cur.Members))
 	for id, m := range s.cur.Members {
 		recips[id] = m.Public.Enc
@@ -442,6 +509,12 @@ var sealHook func()
 // deliverFail, when set, makes deliveries to the members it returns true
 // for fail (tests).
 var deliverFail func(member [32]byte) bool
+
+// rotateFail, when set and true, makes a knock rotation fail (tests).
+var rotateFail func() bool
+
+// proofHook, when set, runs before each proof computation (tests).
+var proofHook func()
 
 // deliver puts mail in member's mailbox under MaxMailbox; critical per
 // proto.CriticalMail. Call with s.mu held.
@@ -476,8 +549,39 @@ func (s *Server) deliverKnock(k []byte, created int64, recips map[[32]byte][]byt
 		if s.cur == nil || !s.isMember(id) {
 			continue
 		}
-		if s.deliver(id, proto.MailKnockKey, body) != nil {
-			s.knockRetry[id] = body
+		s.notify(id, proto.MailKnockKey, [16]byte{}, body)
+	}
+}
+
+// notify delivers a notice the server owes member, or queues it on disk
+// for tick to retry (one per member, kind and tag: a newer knock key
+// replaces an older one). A delivered notice drops any queued one with the
+// same kind and tag. Call with s.mu held.
+func (s *Server) notify(member [32]byte, kind uint8, tag [16]byte, body []byte) error {
+	if s.deliver(member, kind, body) == nil {
+		return s.st.DropOut(member, kind, tag)
+	}
+	return s.st.QueueOut(member, kind, tag, body)
+}
+
+// retryOutbox redelivers queued notices that still apply: to members only,
+// a revoked notice only for a revoked grant, an approval notice only for
+// the stored grant it announces. Call with s.mu held.
+func (s *Server) retryOutbox() {
+	out, err := s.st.Outbox()
+	if err != nil {
+		return
+	}
+	for _, o := range out {
+		valid := s.isMember(o.Member)
+		if valid && (o.Kind == proto.MailRevoked || o.Kind == proto.MailApproval) {
+			g, err := s.st.Grant(o.Tag)
+			valid = err == nil && g.Grantee == o.Member &&
+				(o.Kind != proto.MailRevoked || g.Revoked) &&
+				(o.Kind != proto.MailApproval || bytes.Equal(g.Approval, o.Body))
+		}
+		if !valid || s.deliver(o.Member, o.Kind, o.Body) == nil {
+			s.st.DropOut(o.Member, o.Kind, o.Tag)
 		}
 	}
 }
@@ -545,18 +649,12 @@ func (s *Server) tickLocked(now time.Time) {
 	if s.cur == nil {
 		return
 	}
-	for id, body := range s.knockRetry {
-		if !s.isMember(id) || s.deliver(id, proto.MailKnockKey, body) == nil {
-			delete(s.knockRetry, id)
-		}
-	}
+	s.retryOutbox()
 	cur := s.knock[len(s.knock)-1]
 	if !now.Before(time.Unix(cur.Created, 0).Add(KnockRotation)) || (!s.rotateDue.IsZero() && !now.Before(s.rotateDue)) {
 		s.rotateKnock(now) // on failure, retried at the next tick
-	} else if s.pruneKnock(now) {
-		if s.st.PutKnockKeys(s.knock) == nil {
-			s.publishKeys()
-		}
+	} else {
+		s.pruneKnock(now)
 	}
 	stale := func(t int64) bool { return !now.Before(time.Unix(t, 0).Add(RepublishAfter)) }
 	if s.published == nil || s.published.Head.Size != s.cur.Seq || stale(s.published.Head.Time) {
@@ -638,10 +736,17 @@ func (s *Server) handle(ss *session, typ uint16, body []byte) (uint16, []byte, b
 	}
 	s.mu.Lock()
 	rt, rb, keep := s.handleLocked(ss, typ, body)
-	post := s.post
-	s.post = nil
+	post, job := s.post, s.job
+	s.post, s.job = nil, nil
 	s.mu.Unlock()
 	runPost(post)
+	if job != nil { // a response computed without s.mu (GetProofs)
+		resp, perr := job()
+		if perr != nil {
+			return proto.TypeError, perr.Marshal(), keep
+		}
+		return proto.Resp(typ), resp, keep
+	}
 	return rt, rb, keep
 }
 
@@ -666,7 +771,7 @@ func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []b
 	case proto.TypeGetHead:
 		resp = proto.Heads{Published: s.published, Candidate: s.candidateHead()}.Marshal()
 	case proto.TypeGetProofs:
-		resp, perr = s.getProofs(body)
+		s.job, perr = s.getProofs(body)
 	case proto.TypeSync:
 		resp, perr = s.sync(ss, body)
 	case proto.TypePutVersion:

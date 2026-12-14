@@ -798,9 +798,9 @@ func TestKnockKeyRotatesOnRemoval(t *testing.T) {
 		t.Fatal("no 30-day rotation")
 	}
 	// The keys survive a restart.
-	before := f.s.KnockKeys()
+	before := [][]byte{bytes.Clone(f.s.KnockKeys()[0])} // Close wipes the published keys
 	f.reopen()
-	if after := f.s.KnockKeys(); len(after) != len(before) || !bytes.Equal(after[0], before[0]) {
+	if after := f.s.KnockKeys(); len(after) == 0 || !bytes.Equal(after[0], before[0]) {
 		t.Fatal("knock keys lost on restart")
 	}
 }

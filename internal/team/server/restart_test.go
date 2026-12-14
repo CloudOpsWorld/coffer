@@ -1,0 +1,287 @@
+package server
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"coffer/internal/team/identity"
+	"coffer/internal/team/items"
+	"coffer/internal/team/merkle"
+	"coffer/internal/team/proto"
+	"coffer/internal/team/wire"
+)
+
+// mailOf returns the bodies of kind in id's mailbox.
+func (f *fx) mailOf(id *identity.Identity, kind uint8) [][]byte {
+	f.t.Helper()
+	var out [][]byte
+	for _, m := range f.sync(id, 0, 0).Mail {
+		if m.Kind == kind {
+			out = append(out, m.Body)
+		}
+	}
+	return out
+}
+
+// TestRemovalRotationSurvivesRestart (I1): a removal's pending rotation is
+// on disk, so a restart inside the batch window still rotates at its end;
+// the removed member stays refused after the restart (M2).
+func TestRemovalRotationSurvivesRestart(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	k1 := bytes.Clone(f.s.KnockKeys()[0]) // Close wipes the published keys
+	f.removeMember(f.m2, "ops")
+	f.reopen()
+	if f.s.PeerCheck(f.m2.Public().Sign) == nil {
+		t.Fatal("removed member admitted after a restart")
+	}
+	f.s.tick(f.clk.Add(time.Minute))
+	if ks := f.s.KnockKeys(); !bytes.Equal(ks[0], k1) {
+		t.Fatal("rotated before the batch window ended")
+	}
+	f.s.tick(f.clk.Add(RemovalBatch))
+	if ks := f.s.KnockKeys(); bytes.Equal(ks[0], k1) {
+		t.Fatal("the removal's rotation was lost on restart")
+	}
+	if _, ok := f.s.st.RotateDue(); ok {
+		t.Fatal("rotate-due kept after the rotation")
+	}
+	f.reopen()
+	k2 := bytes.Clone(f.s.KnockKeys()[0])
+	f.s.tick(f.clk.Add(time.Minute))
+	if !bytes.Equal(f.s.KnockKeys()[0], k2) {
+		t.Fatal("rotated again after a restart with nothing due")
+	}
+}
+
+// TestRemovalRotationSafetyNet (I1): with the due record lost (a crash
+// between the log append and its write), load sees a removal after the
+// current key was made and rotates at the first tick.
+func TestRemovalRotationSafetyNet(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	k1 := bytes.Clone(f.s.KnockKeys()[0]) // Close wipes the published keys
+	f.removeMember(f.m2, "ops")
+	f.s.Close()
+	if err := os.Remove(filepath.Join(f.dir, "rotate-due")); err != nil {
+		t.Fatal(err)
+	}
+	f.open()
+	f.s.tick(f.clk.Add(time.Second))
+	if bytes.Equal(f.s.KnockKeys()[0], k1) {
+		t.Fatal("no rotation for a removal after the current key")
+	}
+}
+
+// TestGenesisRotationSurvivesRestart (I1): if the team key cannot be made
+// at genesis, the founders are not left on the bootstrap key past a
+// restart, with or without the due record.
+func TestGenesisRotationSurvivesRestart(t *testing.T) {
+	for _, lose := range []bool{false, true} {
+		f := newFx(t)
+		rotateFail = func() bool { return true }
+		f.boot()
+		rotateFail = nil
+		if ks := f.s.KnockKeys(); len(ks) != 1 || !bytes.Equal(ks[0], f.bootK) {
+			t.Fatalf("lose=%v: rotation did not fail", lose)
+		}
+		f.s.Close()
+		if lose {
+			if err := os.Remove(filepath.Join(f.dir, "rotate-due")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.open()
+		f.s.tick(f.clk.Add(time.Second))
+		ks := f.s.KnockKeys()
+		if bytes.Equal(ks[0], f.bootK) {
+			t.Fatalf("lose=%v: still on the bootstrap key after a restart", lose)
+		}
+		if got := f.knockKeysIn(f.f1); len(got) != 1 || !bytes.Equal(got[0], ks[0]) {
+			t.Fatalf("lose=%v: founder did not get the team key", lose)
+		}
+	}
+}
+
+// TestKnockMailRetrySurvivesRestart (I1): knock key mail that could not be
+// delivered is queued on disk and delivered after a restart.
+func TestKnockMailRetrySurvivesRestart(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	f.removeMember(f.m2, "ops")
+	m1 := kid(f.m1)
+	deliverFail = func(id [32]byte) bool { return id == m1 }
+	f.s.tick(f.clk.Add(RemovalBatch))
+	deliverFail = nil
+	k2 := bytes.Clone(f.s.KnockKeys()[0])
+	for _, k := range f.knockKeysIn(f.m1) {
+		if bytes.Equal(k, k2) {
+			t.Fatal("delivery did not fail")
+		}
+	}
+	f.reopen()
+	f.s.tick(f.clk.Add(time.Second))
+	got := f.knockKeysIn(f.m1)
+	if len(got) == 0 || !bytes.Equal(got[len(got)-1], k2) {
+		t.Fatal("queued knock mail lost on restart")
+	}
+	if out, _ := f.s.st.Outbox(); len(out) != 0 {
+		t.Fatalf("outbox not emptied: %d", len(out))
+	}
+}
+
+// TestRevokeNoticeQueued (M5): a revoke whose notice cannot be delivered
+// succeeds, and the notice is delivered later, across a restart.
+func TestRevokeNoticeQueued(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	ver := f.putItem([16]byte{4}, "ops", items.TierStandard)
+	_, g := f.approve(ver, f.f2, f.m1, 5, items.RightsUse, time.Hour)
+	m1 := kid(f.m1)
+	deliverFail = func(id [32]byte) bool { return id == m1 }
+	f.ok(f.sess(f.f1), proto.TypeRevoke, proto.GrantID{ID: g}.Marshal())
+	deliverFail = nil
+	if n := len(f.mailOf(f.m1, proto.MailRevoked)); n != 0 {
+		t.Fatal("delivery did not fail")
+	}
+	f.reopen()
+	f.s.tick(f.clk.Add(time.Second))
+	rs := f.mailOf(f.m1, proto.MailRevoked)
+	if len(rs) != 1 || !bytes.Equal(rs[0], g[:]) {
+		t.Fatalf("revoke notices after retry: %d", len(rs))
+	}
+}
+
+// TestApprovalRetryIdempotent (M5): an approval whose notice cannot be
+// delivered is stored and its notice queued; posting the same bytes again
+// succeeds (even with the grantee's mailbox full); the notice arrives
+// once.
+func TestApprovalRetryIdempotent(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	ver := f.putItem([16]byte{4}, "ops", items.TierStandard)
+	sa, g := f.mkApproval(ver, f.f2, f.m1, 5, items.RightsUse, time.Hour)
+	body := proto.Blob{Data: sa.Marshal()}.Marshal()
+	m1 := kid(f.m1)
+	deliverFail = func(id [32]byte) bool { return id == m1 }
+	f.ok(f.sess(f.f2), proto.TypePostApproval, body)
+	deliverFail = nil
+	f.s.maxMailbox = f.s.st.MailCount(m1) // full
+	f.ok(f.sess(f.f2), proto.TypePostApproval, body)
+	f.s.maxMailbox = MaxMailbox
+	f.s.tick(f.clk.Add(time.Second))
+	f.ok(f.sess(f.f2), proto.TypePostApproval, body)
+	as := f.mailOf(f.m1, proto.MailApproval)
+	if len(as) != 1 || !bytes.Equal(as[0], sa.Marshal()) {
+		t.Fatalf("approval notices: %d", len(as))
+	}
+	if _, err := f.s.st.Grant(g); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestKnockKeysWiped (M7): a pruned knock key and, on Close, the kept ones
+// are wiped in memory.
+func TestKnockKeysWiped(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	boot := f.s.knock[0].Key
+	if !bytes.Equal(boot, f.bootK) {
+		t.Fatal("first key is not the bootstrap key")
+	}
+	f.s.tick(f.clk.Add(25 * time.Hour))
+	if len(f.s.knock) != 1 || !bytes.Equal(boot, make([]byte, len(boot))) {
+		t.Fatal("pruned bootstrap key not wiped")
+	}
+	cur, pub := f.s.knock[0].Key, f.s.KnockKeys()[0]
+	f.s.Close()
+	if !bytes.Equal(cur, make([]byte, 32)) || !bytes.Equal(pub, make([]byte, 32)) {
+		t.Fatal("knock keys not wiped on Close")
+	}
+}
+
+// TestProofsOutsideTheLock (M3): proofs are computed without the server
+// mutex, on a snapshot of the leaves that later appends do not touch.
+func TestProofsOutsideTheLock(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	size := f.st.Seq
+	root := merkle.Root(f.s.leaves[:size])
+	leaf := f.s.leaves[2]
+	calls, free := 0, 0
+	proofHook = func() {
+		calls++
+		if f.s.mu.TryLock() {
+			free++
+			f.s.mu.Unlock()
+			if calls == 1 {
+				f.addMember(f.m3, "m3", "eng") // appends while proving
+			}
+		}
+	}
+	defer func() { proofHook = nil }()
+	resp := f.ok(f.sess(f.m1), proto.TypeGetProofs, proto.GetProofs{Size: size, Indices: []uint64{2}}.Marshal())
+	if calls != 1 || free != 1 {
+		t.Fatalf("%d proof runs, %d with the mutex free", calls, free)
+	}
+	pr, err := proto.UnmarshalProofs(resp)
+	if err != nil || len(pr.Inclusion) != 1 {
+		t.Fatal(err)
+	}
+	if err := merkle.VerifyInclusion(2, size, leaf, pr.Inclusion[0], root); err != nil {
+		t.Fatal(err)
+	}
+	if f.st.Seq != size+1 {
+		t.Fatal("the append did not happen")
+	}
+}
+
+// TestRequestsCappedPerSender (M4): one member cannot fill an admin's
+// mailbox with requests; others still get through; an ack frees room.
+func TestRequestsCappedPerSender(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	item := [16]byte{0x26}
+	f.putItem(item, "ops", items.TierStandard)
+	f.s.maxHeldRequests = 2
+	post := func(id *identity.Identity, n byte) (*proto.Error, bool) {
+		req, err := items.NewRequest(id, items.Request{RequestID: [16]byte{n}, ItemID: item, Want: time.Hour, Reason: "deploy"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, perr, keep := call(t, f.s, f.sess(id), proto.TypePostRequest, proto.Blob{Data: req.Marshal()}.Marshal())
+		return perr, keep
+	}
+	for i := byte(1); i <= 2; i++ {
+		if perr, _ := post(f.m1, i); perr != nil {
+			t.Fatal(perr)
+		}
+	}
+	if perr, _ := post(f.m1, 3); perr == nil || perr.Code != proto.CodeFull {
+		t.Fatalf("third held request: %v", perr)
+	}
+	if perr, _ := post(f.m2, 4); perr != nil {
+		t.Fatalf("another member's request: %v", perr)
+	}
+	for _, adm := range []*identity.Identity{f.f1, f.f2} {
+		f.ok(f.sess(adm), proto.TypeMailAck, proto.MailAck{UpTo: f.s.st.MailNext(kid(adm))}.Marshal())
+	}
+	if perr, _ := post(f.m1, 5); perr != nil {
+		t.Fatalf("after the admins' ack: %v", perr)
+	}
+}
+
+// TestAuditCappedByBytes (M4): the audit quota is in bytes.
+func TestAuditCappedByBytes(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	ev := wire.Sign(f.m1.Sign, proto.DomainAudit, []byte("grant used")).Marshal()
+	f.s.maxAuditBytes = uint64(2*len(ev) + len(ev)/2)
+	for i := 0; i < 2; i++ {
+		f.ok(f.sess(f.m1), proto.TypePostAudit, proto.Blob{Data: ev}.Marshal())
+	}
+	f.refused(f.sess(f.m1), proto.TypePostAudit, proto.Blob{Data: ev}.Marshal(), proto.CodeFull)
+}

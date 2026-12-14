@@ -1836,3 +1836,20 @@ and the store writes it makes (fsyncs included), which is what makes the
 version compare-and-swap and the release record exact. The per-member
 X-Wing seals of a knock rotation run outside it; their mailbox writes do
 not. A large team or a slow disk makes requests wait on each other.
+Inclusion and consistency proofs are computed outside it, on a snapshot of
+the leaf hashes.
+
+**Per-member quotas.** At most 16 of one member's access requests wait in
+one admin's mailbox (`MaxHeldRequests`); further ones are refused until the
+admin acknowledges. A member stores at most 16 MiB of audit events
+(`MaxAuditBytes`, about 4096 events of the largest size); a team of 1000
+members can therefore make the server hold 16 GiB of audit data. Notices
+the server owes a member (knock keys, revocation and approval notices) that
+cannot be delivered are queued on disk and retried every tick, at most
+1024 per member (`store.MaxOutbox`); a revocation is never refused for a
+full queue, but its notice is then lost (the grant is still revoked).
+
+**Knock keys in memory.** A dropped knock key is wiped in the server's own
+list once the new list is stored, and every key is wiped on `Close`. The
+copy handed to the knock checker for a dropped key is left to the garbage
+collector, because a handshake in progress may still read it.

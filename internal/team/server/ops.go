@@ -130,23 +130,16 @@ func (s *Server) appendLog(body []byte, now time.Time) ([]byte, *proto.Error) {
 	old := s.cur
 	s.cur = ns
 	s.leaves = append(s.leaves, merkle.LeafHash(r.Entry))
-	for _, k := range addedKeys(e) {
-		s.everMember[k] = true
-	}
+	s.noteMembers(ns)
 	if old == nil {
 		// Genesis: the team knock key replaces the bootstrap key (which
 		// stays valid KnockGrace), sealed to the founders.
 		if s.rotateKnock(now) != nil { // seals run after s.mu is released
-			s.rotateDue = now // retried at the next tick
+			s.scheduleRotation(now) // retried at the next tick
 		}
 		s.st.ClearBootstrap()
-	} else if s.rotateDue.IsZero() {
-		for id := range old.Members {
-			if _, ok := ns.Members[id]; !ok {
-				s.rotateDue = now.Add(RemovalBatch)
-				break
-			}
-		}
+	} else if lostMember(old, ns) {
+		s.scheduleRotation(now.Add(RemovalBatch)) // keeps an earlier time
 	}
 	s.newCandidate(now)
 	s.refreshView()
@@ -161,25 +154,24 @@ func (s *Server) getLog(body []byte) ([]byte, *proto.Error) {
 	if r.From >= r.To || r.To > s.cur.Seq {
 		return nil, proto.Errf(proto.CodeNotFound, "get log: range outside the log")
 	}
+	// The store reads no entry past the frame budget (M3).
 	to := min(r.To, r.From+proto.MaxLogBatch)
-	es, err := s.st.LogRange(r.From, to)
+	es, err := s.st.LogRangeBudget(r.From, to, proto.MaxFrame-64)
 	if err != nil {
 		return nil, internal("get log", err)
 	}
 	var out proto.LogEntries
-	budget := proto.MaxFrame - 64
 	for _, e := range es {
-		b := e.Marshal()
-		if len(out.Entries) > 0 && budget < len(b)+4 {
-			break
-		}
-		budget -= len(b) + 4
-		out.Entries = append(out.Entries, b)
+		out.Entries = append(out.Entries, e.Marshal())
 	}
 	return out.Marshal(), nil
 }
 
-func (s *Server) getProofs(body []byte) ([]byte, *proto.Error) {
+// getProofs checks the request under s.mu and returns the proof work, to
+// run after s.mu is released (M3). The work reads a snapshot of the
+// leaves: they are append-only, and the snapshot's capacity ends at its
+// length, so a later append never writes where it reads.
+func (s *Server) getProofs(body []byte) (func() ([]byte, *proto.Error), *proto.Error) {
 	r, err := proto.UnmarshalGetProofs(body)
 	if err != nil {
 		return nil, malformed("get proofs", err)
@@ -187,7 +179,15 @@ func (s *Server) getProofs(body []byte) ([]byte, *proto.Error) {
 	if r.Size == 0 || r.Size > s.cur.Seq || r.OldSize > r.Size {
 		return nil, proto.Errf(proto.CodeNotFound, "get proofs: size outside the log")
 	}
-	leaves := s.leaves[:r.Size]
+	leaves := s.leaves[:r.Size:r.Size]
+	return func() ([]byte, *proto.Error) { return proofs(r, leaves) }, nil
+}
+
+func proofs(r proto.GetProofs, leaves [][32]byte) ([]byte, *proto.Error) {
+	if proofHook != nil {
+		proofHook()
+	}
+	var err error
 	var out proto.Proofs
 	for _, i := range r.Indices {
 		p, err := merkle.InclusionProof(i, leaves)
@@ -462,14 +462,21 @@ func (s *Server) postRequest(ss *session, body []byte) *proto.Error {
 	if !ok || !s.inScope(ss.id, ver.Scope) {
 		return proto.Errf(proto.CodeNotFound, "request: no such item")
 	}
+	// At most maxHeldRequests of one member's requests wait in one
+	// admin's mailbox (M4).
 	delivered := 0
 	for id := range s.scopeAdmins(ver.Scope) {
-		if s.deliver(id, proto.MailRequest, b.Data) == nil {
-			delivered++
+		if s.st.HeldFrom(id, ss.id) >= s.maxHeldRequests {
+			continue
+		}
+		if deliverFail == nil || !deliverFail(id) {
+			if _, err := s.st.DeliverFrom(id, ss.id, proto.MailRequest, b.Data, s.maxMailbox, false); err == nil {
+				delivered++
+			}
 		}
 	}
 	if delivered == 0 {
-		return proto.Errf(proto.CodeFull, "request: no admin mailbox accepted it (full)")
+		return proto.Errf(proto.CodeFull, "request: no admin mailbox accepted it (full, or too many of yours waiting)")
 	}
 	return nil
 }
@@ -489,6 +496,14 @@ func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Er
 	}
 	if app.Approver != ss.id {
 		return proto.Errf(proto.CodeRefused, "approval: not the approver")
+	}
+	// A retry of a stored approval (same bytes) succeeds: its notice is
+	// delivered or queued already (M5).
+	if g, err := s.st.Grant(app.GrantID); err == nil {
+		if bytes.Equal(g.Approval, b.Data) {
+			return nil
+		}
+		return proto.Errf(proto.CodeConflict, "approval: grant id in use")
 	}
 	ver, ok := s.currentVersion(app.ItemID)
 	if !ok {
@@ -512,16 +527,25 @@ func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Er
 	if s.st.MailCount(app.Grantee) >= s.maxMailbox {
 		return proto.Errf(proto.CodeFull, "approval: the grantee's mailbox is full")
 	}
-	err = s.st.PutApproval(store.Grant{ID: app.GrantID, ItemID: app.ItemID, Grantee: app.Grantee, Approval: b.Data})
-	if errors.Is(err, store.ErrExists) {
-		return proto.Errf(proto.CodeConflict, "approval: grant id in use")
-	}
-	if err != nil {
+	// The notice is queued before the grant is stored, so a crash cannot
+	// leave a grant without one; tick drops a queued notice whose grant
+	// was never stored.
+	if err := s.st.QueueOut(app.Grantee, proto.MailApproval, app.GrantID, b.Data); err != nil {
+		if errors.Is(err, store.ErrFull) {
+			return proto.Errf(proto.CodeFull, "approval: the grantee's notice queue is full")
+		}
 		return internal("approval", err)
 	}
-	if err := s.deliver(app.Grantee, proto.MailApproval, b.Data); err != nil {
-		// The grant is stored and usable; only the notice is missing.
-		return proto.Errf(proto.CodeUnavailable, "approval: stored, but the grantee's notice was not delivered")
+	err = s.st.PutApproval(store.Grant{ID: app.GrantID, ItemID: app.ItemID, Grantee: app.Grantee, Approval: b.Data})
+	if err != nil {
+		s.st.DropOut(app.Grantee, proto.MailApproval, app.GrantID)
+		if errors.Is(err, store.ErrExists) {
+			return proto.Errf(proto.CodeConflict, "approval: grant id in use")
+		}
+		return internal("approval", err)
+	}
+	if s.deliver(app.Grantee, proto.MailApproval, b.Data) == nil {
+		s.st.DropOut(app.Grantee, proto.MailApproval, app.GrantID) // else tick retries
 	}
 	return nil
 }
@@ -546,14 +570,20 @@ func (s *Server) revoke(ss *session, body []byte) *proto.Error {
 	if ss.id != app.Grantee && !s.isAdminOf(ss.id, app.Scope) {
 		return proto.Errf(proto.CodeNotAdmin, "revoke: only the scope's admins or the grantee")
 	}
+	// One notice per grant, however often it is revoked. It is queued
+	// before the revocation is stored, so a crash cannot lose it; tick
+	// drops a queued notice whose grant is not revoked.
+	if !g.Revoked {
+		if err := s.st.QueueOut(app.Grantee, proto.MailRevoked, r.ID, r.ID[:]); err != nil && !errors.Is(err, store.ErrFull) {
+			return internal("revoke", err)
+		}
+	}
 	changed, err := s.st.Revoke(r.ID)
 	if err != nil {
 		return internal("revoke", err)
 	}
-	if changed { // one notice per grant, however often it is revoked
-		if err := s.deliver(app.Grantee, proto.MailRevoked, r.ID[:]); err != nil {
-			return internal("revoke: revoked, but the notice was not delivered", err)
-		}
+	if changed && s.deliver(app.Grantee, proto.MailRevoked, r.ID[:]) == nil {
+		s.st.DropOut(app.Grantee, proto.MailRevoked, r.ID) // else tick retries
 	}
 	return nil
 }
@@ -629,7 +659,7 @@ func (s *Server) postAudit(ss *session, body []byte) *proto.Error {
 	if ev.Domain != proto.DomainAudit || ev.Signer != ss.id || ev.Verify(ss.pub) != nil {
 		return proto.Errf(proto.CodeRefused, "audit: not an audit event signed by this member")
 	}
-	if err := s.st.AppendAudit(ss.id, b.Data, MaxAuditPerMember); err != nil {
+	if err := s.st.AppendAudit(ss.id, b.Data, s.maxAuditBytes); err != nil {
 		if errors.Is(err, store.ErrFull) {
 			return proto.Errf(proto.CodeFull, "audit: quota reached")
 		}

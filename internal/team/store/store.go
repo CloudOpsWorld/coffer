@@ -1,6 +1,7 @@
 // Package store is the team server's on-disk storage: the team log, tree
 // heads, item versions (W encrypted under the storage key), grants and
-// their releases, mailboxes, invites, audit events and the knock keys.
+// their releases, mailboxes, invites, audit events, the knock keys, the
+// knock rotation due time and the outbox of undelivered notices.
 //
 // Every write is atomic and durable: the data goes to a new user-only temp
 // file in the target's directory, is fsynced, renamed over the target, and
@@ -109,10 +110,31 @@ type Mail struct {
 	Body []byte
 }
 
-// KnockKey is one knock key and its creation time (Unix seconds).
+// KnockKey is one knock key, its creation time (Unix seconds) and the log
+// size when it was made (0: before genesis), so a restart can tell whether
+// a removal happened after it.
 type KnockKey struct {
 	Key     []byte
 	Created int64
+	LogSize uint64
+}
+
+// Out is one queued notice: mail the server owes a member and retries
+// until it is delivered (or the member is gone).
+type Out struct {
+	Member [32]byte
+	Kind   uint8
+	Tag    [16]byte
+	Body   []byte
+}
+
+// MaxOutbox caps a member's queued notices.
+const MaxOutbox = 1024
+
+type outKey struct {
+	member [32]byte
+	kind   uint8
+	tag    [16]byte
 }
 
 type grantMeta struct {
@@ -121,10 +143,11 @@ type grantMeta struct {
 	editUsed bool
 }
 
-// mailEntry is one held mailbox item.
+// mailEntry is one held mailbox item and its sender (zero: the server).
 type mailEntry struct {
 	seq  uint64
 	crit bool
+	from [32]byte
 }
 
 // mailbox is a member's held items (ascending seq) and the next sequence
@@ -132,6 +155,25 @@ type mailEntry struct {
 type mailbox struct {
 	next    uint64
 	entries []mailEntry
+	from    map[[32]byte]int // held items per non-zero sender
+}
+
+func (mb *mailbox) add(e mailEntry) {
+	mb.entries = append(mb.entries, e)
+	if e.from != ([32]byte{}) {
+		if mb.from == nil {
+			mb.from = make(map[[32]byte]int)
+		}
+		mb.from[e.from]++
+	}
+}
+
+func (mb *mailbox) forget(e mailEntry) {
+	if e.from != ([32]byte{}) {
+		if mb.from[e.from]--; mb.from[e.from] <= 0 {
+			delete(mb.from, e.from)
+		}
+	}
 }
 
 type invite struct {
@@ -152,8 +194,11 @@ type Store struct {
 	items  map[[16]byte]uint64
 	grants map[[16]byte]*grantMeta
 	mail   map[[32]byte]*mailbox
-	audit  map[[32]byte]uint64
+	audit  map[[32]byte]uint64 // next audit sequence number
+	auditB map[[32]byte]uint64 // audit bytes held
 	inv    map[[32]byte]invite
+	out    map[outKey]bool
+	outN   map[[32]byte]int
 }
 
 // Open opens (creating if needed) the store in dir, takes its lock,
@@ -173,6 +218,9 @@ func Open(dir string) (*Store, error) {
 		grants: make(map[[16]byte]*grantMeta),
 		mail:   make(map[[32]byte]*mailbox),
 		audit:  make(map[[32]byte]uint64),
+		auditB: make(map[[32]byte]uint64),
+		out:    make(map[outKey]bool),
+		outN:   make(map[[32]byte]int),
 		inv:    make(map[[32]byte]invite),
 	}
 	if err := s.index(); err != nil {
@@ -445,12 +493,42 @@ func (s *Store) index() error {
 	}
 	if err := s.eachHexDir("audit", 32, func(id []byte, dir string) error {
 		n, err := countSeq(dir, "")
+		if err != nil {
+			return err
+		}
+		var total uint64
+		for i := uint64(0); i < n; i++ {
+			fi, err := os.Lstat(filepath.Join(dir, num(i)))
+			if err != nil {
+				return err
+			}
+			total += uint64(fi.Size())
+		}
 		s.audit[[32]byte(id)] = n
-		return err
+		s.auditB[[32]byte(id)] = total
+		return nil
 	}); err != nil {
 		return err
 	}
 	if err := s.eachHexDir("mail", 32, s.indexMailbox); err != nil {
+		return err
+	}
+	if err := s.eachHexDir("outbox", 32, func(id []byte, dir string) error {
+		ns, err := names(dir)
+		if err != nil {
+			return err
+		}
+		for _, n := range ns {
+			k, ok := parseOutName(n)
+			if !ok {
+				return fmt.Errorf("%w: unexpected outbox file %s", ErrCorrupt, n)
+			}
+			k.member = [32]byte(id)
+			s.out[k] = true
+			s.outN[k.member]++
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 	ns, err := names(filepath.Join(s.dir, "invites"))
@@ -554,15 +632,33 @@ func (s *Store) LogLen() uint64 {
 
 // LogRange returns entries [from, to).
 func (s *Store) LogRange(from, to uint64) ([]teamlog.Entry, error) {
+	return s.LogRangeBudget(from, to, -1)
+}
+
+// LogRangeBudget returns entries [from, to), stopping before the first
+// entry past the first that would take the total of (marshalled size + 4)
+// over budget (budget < 0: no limit). It reads no entry it does not return.
+func (s *Store) LogRangeBudget(from, to uint64, budget int) ([]teamlog.Entry, error) {
 	s.mu.Lock()
 	n := s.logN
 	s.mu.Unlock()
 	if from > to || to > n {
 		return nil, ErrNotFound
 	}
-	out := make([]teamlog.Entry, 0, to-from)
+	limited := budget >= 0
+	var out []teamlog.Entry
 	for i := from; i < to; i++ {
-		b, err := readFile(s.logPath(i), proto.MaxFrame)
+		p := s.logPath(i)
+		if limited && len(out) > 0 {
+			fi, err := os.Lstat(p)
+			if err != nil {
+				return nil, fmt.Errorf("%w: log entry %d: %v", ErrCorrupt, i, err)
+			}
+			if fi.Size()+4 > int64(budget) {
+				break
+			}
+		}
+		b, err := readFile(p, proto.MaxFrame)
 		if err != nil {
 			return nil, fmt.Errorf("%w: log entry %d: %v", ErrCorrupt, i, err)
 		}
@@ -570,6 +666,7 @@ func (s *Store) LogRange(from, to uint64) ([]teamlog.Entry, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%w: log entry %d: %v", ErrCorrupt, i, err)
 		}
+		budget -= len(b) + 4
 		out = append(out, e)
 	}
 	return out, nil
@@ -848,8 +945,13 @@ func (s *Store) mailDir(m [32]byte) string {
 	return filepath.Join(s.dir, "mail", hex.EncodeToString(m[:]))
 }
 
+// A mail file is U8 critical ‖ U8 kind ‖ Fixed(32) sender (zero: the
+// server) ‖ Bytes(body).
+const mailHeader = 2 + 32
+
 // indexMailbox loads one member's mailbox: the held sequence numbers, each
-// item's critical flag (its first byte) and the next sequence number.
+// item's critical flag and sender (its header) and the next sequence
+// number.
 func (s *Store) indexMailbox(id []byte, dir string) error {
 	ns, err := names(dir)
 	if err != nil {
@@ -869,11 +971,11 @@ func (s *Store) indexMailbox(id []byte, dir string) error {
 		if !ok {
 			return fmt.Errorf("%w: unexpected mail file %s", ErrCorrupt, n)
 		}
-		flag, err := firstByte(filepath.Join(dir, n))
+		h, err := mailHead(filepath.Join(dir, n))
 		if err != nil {
 			return err
 		}
-		mb.entries = append(mb.entries, mailEntry{seq: seq, crit: flag == 1})
+		mb.add(mailEntry{seq: seq, crit: h[0] == 1, from: [32]byte(h[2:])})
 		mb.next = max(mb.next, seq+1)
 	}
 	slices.SortFunc(mb.entries, func(a, b mailEntry) int {
@@ -889,17 +991,17 @@ func (s *Store) indexMailbox(id []byte, dir string) error {
 	return nil
 }
 
-func firstByte(p string) (byte, error) {
+func mailHead(p string) ([]byte, error) {
 	f, err := fsx.OpenRegular(p)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer f.Close()
-	var b [1]byte
-	if _, err := io.ReadFull(f, b[:]); err != nil || b[0] > 1 {
-		return 0, fmt.Errorf("%w: mail file %s", ErrCorrupt, p)
+	b := make([]byte, mailHeader)
+	if _, err := io.ReadFull(f, b); err != nil || b[0] > 1 {
+		return nil, fmt.Errorf("%w: mail file %s", ErrCorrupt, p)
 	}
-	return b[0], nil
+	return b, nil
 }
 
 func (s *Store) box(m [32]byte) *mailbox {
@@ -911,9 +1013,25 @@ func (s *Store) box(m [32]byte) *mailbox {
 	return mb
 }
 
-// Deliver adds an item to member's mailbox and returns its sequence
-// number, under the rule above (limit 0: no cap).
+// Deliver adds an item from the server to member's mailbox and returns
+// its sequence number, under the rule above (limit 0: no cap).
 func (s *Store) Deliver(member [32]byte, kind uint8, body []byte, limit uint64, critical bool) (uint64, error) {
+	return s.DeliverFrom(member, [32]byte{}, kind, body, limit, critical)
+}
+
+// HeldFrom is the number of items member's mailbox holds from sender.
+func (s *Store) HeldFrom(member, sender [32]byte) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if mb := s.mail[member]; mb != nil {
+		return mb.from[sender]
+	}
+	return 0
+}
+
+// DeliverFrom is Deliver for an item sent by a member (counted by
+// HeldFrom).
+func (s *Store) DeliverFrom(member, sender [32]byte, kind uint8, body []byte, limit uint64, critical bool) (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	mb := s.box(member)
@@ -925,6 +1043,7 @@ func (s *Store) Deliver(member [32]byte, kind uint8, body []byte, limit uint64, 
 			if err := s.removeMail(member, mb.entries[i].seq); err != nil {
 				return 0, err
 			}
+			mb.forget(mb.entries[i])
 			mb.entries = slices.Delete(mb.entries, i, i+1)
 		}
 	}
@@ -935,13 +1054,14 @@ func (s *Store) Deliver(member [32]byte, kind uint8, body []byte, limit uint64, 
 		e.U8(0)
 	}
 	e.U8(kind)
+	e.Fixed(sender[:])
 	e.Bytes(body)
 	seq := mb.next
 	if err := writeAtomic(s.mailPath(member, seq), e.Out()); err != nil {
 		return 0, err
 	}
 	mb.next++
-	mb.entries = append(mb.entries, mailEntry{seq: seq, crit: critical})
+	mb.add(mailEntry{seq: seq, crit: critical, from: sender})
 	return seq, nil
 }
 
@@ -974,6 +1094,7 @@ func (s *Store) Ack(member [32]byte, upTo uint64) error {
 			mb.entries = mb.entries[n:]
 			return err
 		}
+		mb.forget(mb.entries[n])
 		n++
 	}
 	mb.entries = mb.entries[n:]
@@ -1024,7 +1145,9 @@ func (s *Store) Mailbox(member [32]byte, cursor uint64, max int, maxBytes int) (
 		}
 		d := wire.NewDec(b, maxSmallFile)
 		d.U8() // critical flag
-		m := Mail{Seq: ent.seq, Kind: d.U8(), Body: d.Bytes(maxSmallFile)}
+		kind := d.U8()
+		d.Fixed(32) // sender
+		m := Mail{Seq: ent.seq, Kind: kind, Body: d.Bytes(maxSmallFile)}
 		if err := d.Done(); err != nil {
 			return nil, fmt.Errorf("%w: mail %d: %v", ErrCorrupt, ent.seq, err)
 		}
@@ -1129,13 +1252,14 @@ func (s *Store) InvitesUntil() time.Time {
 
 // ---- audit ----
 
-// AppendAudit stores a member's signed audit event; with limit > 0 a member
-// holding limit events gets ErrFull.
-func (s *Store) AppendAudit(member [32]byte, event []byte, limit uint64) error {
+// AppendAudit stores a member's signed audit event; with limitBytes > 0 an
+// event that would take the member's stored audit bytes past limitBytes
+// gets ErrFull.
+func (s *Store) AppendAudit(member [32]byte, event []byte, limitBytes uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	seq := s.audit[member]
-	if limit > 0 && seq >= limit {
+	if limitBytes > 0 && s.auditB[member]+uint64(len(event)) > limitBytes {
 		return ErrFull
 	}
 	p := filepath.Join(s.dir, "audit", hex.EncodeToString(member[:]), num(seq))
@@ -1143,6 +1267,7 @@ func (s *Store) AppendAudit(member [32]byte, event []byte, limit uint64) error {
 		return err
 	}
 	s.audit[member] = seq + 1
+	s.auditB[member] += uint64(len(event))
 	return nil
 }
 
@@ -1156,6 +1281,7 @@ func (s *Store) PutKnockKeys(keys []KnockKey) error {
 	for _, k := range keys {
 		e.Bytes(k.Key)
 		e.U64(uint64(k.Created))
+		e.U64(k.LogSize)
 	}
 	plain := e.Out()
 	defer secmem.Wipe(plain)
@@ -1188,12 +1314,132 @@ func (s *Store) KnockKeys() ([]KnockKey, error) {
 	}
 	var out []KnockKey
 	for i := uint32(0); i < n && d.Err() == nil; i++ {
-		out = append(out, KnockKey{Key: d.Bytes(64), Created: int64(d.U64())})
+		out = append(out, KnockKey{Key: d.Bytes(64), Created: int64(d.U64()), LogSize: d.U64()})
 	}
 	if err := d.Done(); err != nil {
 		return nil, fmt.Errorf("%w: knock keys: %v", ErrCorrupt, err)
 	}
 	return out, nil
+}
+
+// SetRotateDue records that the knock key must rotate at t, keeping an
+// earlier recorded time. It survives a restart until ClearRotateDue.
+func (s *Store) SetRotateDue(t time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cur, ok := s.rotateDue(); ok && !t.Before(cur) {
+		return nil
+	}
+	var e wire.Enc
+	e.U64(uint64(t.Unix()))
+	return writeAtomic(filepath.Join(s.dir, "rotate-due"), e.Out())
+}
+
+// RotateDue is the recorded rotation time, if any.
+func (s *Store) RotateDue() (time.Time, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rotateDue()
+}
+
+func (s *Store) rotateDue() (time.Time, bool) {
+	b, err := readFile(filepath.Join(s.dir, "rotate-due"), 8)
+	if err != nil || len(b) != 8 {
+		// Unreadable counts as due now: an extra rotation is harmless.
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrNotFound) {
+			return time.Time{}, false
+		}
+		return time.Unix(0, 0), true
+	}
+	return time.Unix(int64(wire.NewDec(b, 8).U64()), 0), true
+}
+
+// ClearRotateDue removes the recorded rotation time (after a rotation).
+func (s *Store) ClearRotateDue() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err := os.Remove(filepath.Join(s.dir, "rotate-due"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return fsx.SyncDir(s.dir)
+}
+
+// ---- outbox ----
+//
+// The outbox holds notices the server owes members (knock keys, revoked
+// and approval notices) whose delivery failed, so a restart does not lose
+// them. One file per (member, kind, tag): queueing the same triple again
+// replaces the body. A member holds at most MaxOutbox.
+
+func (s *Store) outPath(k outKey) string {
+	return filepath.Join(s.dir, "outbox", hex.EncodeToString(k.member[:]),
+		fmt.Sprintf("%02x-%s", k.kind, hex.EncodeToString(k.tag[:])))
+}
+
+func parseOutName(n string) (outKey, bool) {
+	var k outKey
+	if len(n) != 2+1+32 || n[2] != '-' {
+		return k, false
+	}
+	kb, err1 := hex.DecodeString(n[:2])
+	tb, err2 := hex.DecodeString(n[3:])
+	if err1 != nil || err2 != nil {
+		return k, false
+	}
+	k.kind, k.tag = kb[0], [16]byte(tb)
+	return k, true
+}
+
+// QueueOut queues a notice (ErrFull past MaxOutbox for a new one).
+func (s *Store) QueueOut(member [32]byte, kind uint8, tag [16]byte, body []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := outKey{member, kind, tag}
+	if !s.out[k] && s.outN[member] >= MaxOutbox {
+		return ErrFull
+	}
+	if err := writeAtomic(s.outPath(k), body); err != nil {
+		return err
+	}
+	if !s.out[k] {
+		s.out[k] = true
+		s.outN[member]++
+	}
+	return nil
+}
+
+// Outbox returns the queued notices.
+func (s *Store) Outbox() ([]Out, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Out, 0, len(s.out))
+	for k := range s.out {
+		b, err := readFile(s.outPath(k), maxSmallFile)
+		if err != nil {
+			return nil, fmt.Errorf("%w: outbox: %v", ErrCorrupt, err)
+		}
+		out = append(out, Out{Member: k.member, Kind: k.kind, Tag: k.tag, Body: b})
+	}
+	return out, nil
+}
+
+// DropOut removes a queued notice (none: no error).
+func (s *Store) DropOut(member [32]byte, kind uint8, tag [16]byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := outKey{member, kind, tag}
+	if !s.out[k] {
+		return nil
+	}
+	if err := os.Remove(s.outPath(k)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	delete(s.out, k)
+	if s.outN[member]--; s.outN[member] <= 0 {
+		delete(s.outN, member)
+	}
+	return nil
 }
 
 // PutBootstrap stores the SHA-256 of the bootstrap token.
