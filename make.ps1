@@ -167,12 +167,15 @@ switch ($Target) {
     'vet' { Invoke-Vet }
     'test' {
         Invoke-Vet
-        Invoke-Go test ./...
-        Invoke-Go test -count=3 @ConcurrentPkgs
+        # go test's default -timeout (10m) is per package binary:
+        # internal/agent alone takes ~5-7 min a pass on the CI runners, so
+        # -count=3 and -race need more (as in the Makefile).
+        Invoke-Go test -timeout 20m ./...
+        Invoke-Go test -timeout 45m -count=3 @ConcurrentPkgs
         $cgo = (& go env CGO_ENABLED).Trim()
         $cc = (& go env CC).Trim()
         if ($cgo -eq '1' -and $cc -and (Get-Command $cc -ErrorAction SilentlyContinue)) {
-            Invoke-Go test -race ./...
+            Invoke-Go test -timeout 60m -race ./...
         } else {
             Write-Host "skipping -race: it needs cgo and a C compiler (CGO_ENABLED=$cgo, CC=$cc)"
         }

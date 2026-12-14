@@ -17,6 +17,12 @@
 GO        ?= go
 PLATFORMS := windows/amd64 windows/arm64 darwin/arm64 darwin/amd64 linux/amd64 linux/arm64
 CONCURRENT_PKGS := ./internal/agent ./internal/sshagent ./internal/policy ./internal/ipc
+# go test's default -timeout (10m) is per package binary: internal/agent
+# alone takes ~5-7 min a pass on the CI runners, so -count=3 and -race
+# need more. Explicit limits, so a real hang still fails.
+TEST_TIMEOUT  := 20m
+COUNT_TIMEOUT := 45m
+RACE_TIMEOUT  := 60m
 # Packages with tests tagged swtpm (grep -rl '^//go:build.*swtpm').
 SWTPM_PKGS := ./internal/tpm2 ./internal/hw/tpmhw ./internal/hw/linuxhw
 # Release builds: the version from git, modules only from vendor/, never the
@@ -51,10 +57,10 @@ vet:
 	$(GO) vet -tags e2e,testhooks ./...
 
 test: vet
-	$(GO) test ./...
-	$(GO) test -count=3 $(CONCURRENT_PKGS)
+	$(GO) test -timeout $(TEST_TIMEOUT) ./...
+	$(GO) test -timeout $(COUNT_TIMEOUT) -count=3 $(CONCURRENT_PKGS)
 	@if [ "$$($(GO) env CGO_ENABLED)" = "1" ] && command -v "$$($(GO) env CC)" >/dev/null 2>&1; then \
-		echo "$(GO) test -race ./..."; $(GO) test -race ./...; \
+		echo "$(GO) test -timeout $(RACE_TIMEOUT) -race ./..."; $(GO) test -timeout $(RACE_TIMEOUT) -race ./...; \
 	else \
 		echo "skipping -race: it needs cgo and a C compiler (CGO_ENABLED=$$($(GO) env CGO_ENABLED), CC=$$($(GO) env CC))"; \
 	fi
