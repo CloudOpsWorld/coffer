@@ -2556,8 +2556,8 @@ func (s *Server) opTeamGrants(ctx context.Context, r policy.Requester, q *Reques
 	names := ts.c.Names()
 	out := []GrantInfo{}
 	for _, g := range ts.c.Cache().List() {
-		out = append(out, GrantInfo{ID: hex.EncodeToString(g.GrantID[:]), Item: hex.EncodeToString(g.ItemID[:]), Name: names[g.ItemID],
-			Scope: g.Scope, V: g.V, Uses: g.Uses, Edit: g.Rights == items.RightsEdit, NotAfter: time.Unix(g.NotAfter, 0).UTC(),
+		out = append(out, GrantInfo{ID: hex.EncodeToString(g.GrantID[:]), Item: hex.EncodeToString(g.ItemID[:]), Name: hw.CleanText(names[g.ItemID]),
+			Scope: hw.CleanText(g.Scope), V: g.V, Uses: g.Uses, Edit: g.Rights == items.RightsEdit, NotAfter: time.Unix(g.NotAfter, 0).UTC(),
 			Cached: ts.c.Cache().Cached(g.GrantID)})
 	}
 	return okData(out)
@@ -2601,6 +2601,15 @@ func (s *Server) opTeamPut(ctx context.Context, r policy.Requester, q *Request) 
 	name := q.Args["name"]
 	if q.box == nil {
 		return fail(badRequest("the content travels in the request secret"))
+	}
+	// Content a reader could not open would cost its grant use for
+	// nothing: refused before the prompt (items.DecodeContent).
+	err = q.withSecret(func() error {
+		_, err := items.DecodeContent(q.Secret)
+		return err
+	})
+	if err != nil {
+		return fail(badRequest("content: %v", err))
 	}
 	label := fmt.Sprintf("%s [team item, scope %s]", name, scope)
 	what := "write a new team item"
@@ -2732,6 +2741,20 @@ type TeamItemInfo struct {
 	Author string `json:"author"`
 }
 
+// tierName is a tier as team-list reports it: its real name, or
+// "unknown-N" (the CLI then applies the strictest ceiling).
+func tierName(t items.Tier) string {
+	switch t {
+	case items.TierStandard:
+		return "standard"
+	case items.TierSensitive:
+		return "sensitive"
+	case items.TierTop:
+		return "top"
+	}
+	return fmt.Sprintf("unknown-%d", t)
+}
+
 func (s *Server) opTeamList(ctx context.Context, r policy.Requester, q *Request) Response {
 	ts, _, _, err := s.teamBegin(r, q)
 	if err != nil {
@@ -2744,12 +2767,8 @@ func (s *Server) opTeamList(ctx context.Context, r policy.Requester, q *Request)
 	names := ts.c.Names()
 	out := []TeamItemInfo{}
 	for _, it := range l {
-		tier := "standard"
-		if items.Tier(it.Tier) == items.TierSensitive {
-			tier = "sensitive"
-		}
-		out = append(out, TeamItemInfo{ID: hex.EncodeToString(it.ItemID[:]), Name: names[it.ItemID], Scope: it.Scope, V: it.V,
-			Tier: tier, Author: ts.c.MemberName(it.Author)})
+		out = append(out, TeamItemInfo{ID: hex.EncodeToString(it.ItemID[:]), Name: hw.CleanText(names[it.ItemID]), Scope: hw.CleanText(it.Scope), V: it.V,
+			Tier: tierName(items.Tier(it.Tier)), Author: hw.CleanText(ts.c.MemberName(it.Author))})
 	}
 	return okData(out)
 }

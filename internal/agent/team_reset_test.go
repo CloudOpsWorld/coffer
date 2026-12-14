@@ -40,7 +40,7 @@ func TestTeamApproveDefaultOneUse(t *testing.T) {
 	if !strings.Contains(p, "one use, fetched from the server; a revoke takes effect at once") {
 		t.Fatalf("approve prompt: %q", p)
 	}
-	if s := w.do("carol", "team-get", map[string]string{"item": item}, nil, nil); string(s) != "x" {
+	if s := w.do("carol", "team-get", map[string]string{"item": item}, nil, nil); string(s) != string(tcontent("x")) {
 		t.Fatalf("get %q", s)
 	}
 	for _, it := range w.internal("carol", vault.TypeTeamGrant) {
@@ -68,7 +68,7 @@ func TestTeamApproveUnlimitedExplicit(t *testing.T) {
 		t.Fatalf("approve prompt: %q (want the end %s)", p, end)
 	}
 	for range 3 {
-		if s := w.do("carol", "team-get", map[string]string{"item": item}, nil, nil); string(s) != "x" {
+		if s := w.do("carol", "team-get", map[string]string{"item": item}, nil, nil); string(s) != string(tcontent("x")) {
 			t.Fatalf("get %q", s)
 		}
 	}

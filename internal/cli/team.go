@@ -13,9 +13,9 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"math"
@@ -25,10 +25,12 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
+	"unicode/utf8"
 
 	"coffer/internal/agent"
 	"coffer/internal/secmem"
 	"coffer/internal/store"
+	"coffer/internal/team/items"
 	"coffer/internal/team/wire"
 	"coffer/internal/vault"
 )
@@ -150,6 +152,21 @@ func cmdTeam(e *Env, args []string) error {
 	return teamSubs[best].run(e, args[words:])
 }
 
+// teamFlags is the FlagSet of sub-command name; its --help shows the
+// sub-command's line of the table, then the flags.
+func teamFlags(e *Env, name string) *flag.FlagSet {
+	fs := flags(e, "team "+name)
+	fs.Usage = func() {
+		for _, s := range teamSubs {
+			if s.name == name {
+				fmt.Fprintf(e.Stderr, "usage: coffer team %s %s\n    %s\n", s.name, s.args, s.help)
+			}
+		}
+		fs.PrintDefaults()
+	}
+	return fs
+}
+
 // teamUsage is the usage error of sub-command name.
 func teamUsage(name string) error {
 	for _, s := range teamSubs {
@@ -173,7 +190,7 @@ func teamDo(e *Env, op string, args map[string]string, secret []byte, out any) (
 func teamSimple(op string, print func(e *Env, c teamAgent) error) func(*Env, []string) error {
 	return func(e *Env, args []string) error {
 		name := strings.TrimPrefix(op, "team-")
-		pos, err := parse(flags(e, "team "+name), args)
+		pos, err := parse(teamFlags(e, name), args)
 		if err != nil {
 			return err
 		}
@@ -192,7 +209,7 @@ func teamSimple(op string, print func(e *Env, c teamAgent) error) func(*Env, []s
 func teamOneArg(op, arg, done string) func(*Env, []string) error {
 	return func(e *Env, args []string) error {
 		name := strings.TrimPrefix(op, "team-")
-		pos, err := parse(flags(e, "team "+name), args)
+		pos, err := parse(teamFlags(e, name), args)
 		if err != nil {
 			return err
 		}
@@ -232,14 +249,17 @@ func teamCeiling(tier string) time.Duration {
 	switch tier {
 	case "standard":
 		return 0
-	case "top":
-		return 24 * time.Hour
-	default: // sensitive, and anything this build does not know
+	case "sensitive":
 		return 7 * 24 * time.Hour
+	default: // top, and any tier this build does not know: the strictest
+		return 24 * time.Hour
 	}
 }
 
 func ceilingText(d time.Duration) string {
+	if d == 24*time.Hour {
+		return "1 day"
+	}
 	if d%(24*time.Hour) == 0 {
 		return fmt.Sprintf("%d days", d/(24*time.Hour))
 	}
@@ -307,85 +327,7 @@ func resolveItem(c teamAgent, ref string) (agent.TeamItemInfo, bool, error) {
 	return agent.TeamItemInfo{}, false, fmt.Errorf("%d team items are called %s: use the id from `coffer team list`", len(found), clean(ref))
 }
 
-// ---- team item content ----
-
-// teamField is one field of a team item's content.
-type teamField struct {
-	Name   string
-	Secret bool // not a plain field in the personal item it came from
-	Value  []byte
-}
-
-// teamContentMagic starts the content of a team item the CLI writes:
-// "coffer-ti" and a format byte, then u16 count and count × (u8 nameLen |
-// name | u8 flags (1: secret) | u32 len | value), big endian. The main
-// field is the first.
-const teamContentMagic = "coffer-ti\x01"
-
-// maxTeamFields bounds a team item's fields.
-const maxTeamFields = 300
-
-// encodeTeamContent frames fs; the caller wipes the result.
-func encodeTeamContent(fs []teamField) []byte {
-	n := len(teamContentMagic) + 2
-	for _, f := range fs {
-		n += 1 + len(f.Name) + 1 + 4 + len(f.Value)
-	}
-	b := make([]byte, 0, n)
-	b = append(b, teamContentMagic...)
-	b = binary.BigEndian.AppendUint16(b, uint16(len(fs)))
-	for _, f := range fs {
-		b = append(b, byte(len(f.Name)))
-		b = append(b, f.Name...)
-		flag := byte(0)
-		if f.Secret {
-			flag = 1
-		}
-		b = append(b, flag)
-		b = binary.BigEndian.AppendUint32(b, uint32(len(f.Value)))
-		b = append(b, f.Value...)
-	}
-	return b
-}
-
-var errTeamContent = errors.New("the team item's content is not in a format this coffer reads")
-
-// decodeTeamContent parses an encodeTeamContent encoding strictly: names
-// of 1 to 255 bytes and unique, every length within the input, nothing
-// left over. The values alias b (wiping b wipes them).
-func decodeTeamContent(b []byte) ([]teamField, error) {
-	rest, ok := bytes.CutPrefix(b, []byte(teamContentMagic))
-	if !ok || len(rest) < 2 {
-		return nil, errTeamContent
-	}
-	count := int(binary.BigEndian.Uint16(rest))
-	rest = rest[2:]
-	if count > maxTeamFields {
-		return nil, errTeamContent
-	}
-	seen := map[string]bool{}
-	out := make([]teamField, 0, count)
-	for range count {
-		if len(rest) < 1 || rest[0] == 0 || len(rest) < 1+int(rest[0])+5 {
-			return nil, errTeamContent
-		}
-		nl := int(rest[0])
-		name := string(rest[1 : 1+nl])
-		flag := rest[1+nl]
-		vl := binary.BigEndian.Uint32(rest[2+nl:])
-		rest = rest[6+nl:]
-		if flag > 1 || seen[name] || uint64(vl) > uint64(len(rest)) {
-			return nil, errTeamContent
-		}
-		seen[name] = true
-		out = append(out, teamField{Name: name, Secret: flag == 1, Value: rest[:vl:vl]})
-		rest = rest[vl:]
-	}
-	if len(rest) != 0 {
-		return nil, errTeamContent
-	}
-	return out, nil
-}
+// ---- team item content (items.EncodeContent) ----
 
 // contentFromPersonal reads every field of the personal item name: plain
 // non-file values from its metadata, the others released one by one
@@ -408,7 +350,7 @@ func contentFromPersonal(e *Env, c teamAgent, name string) ([]byte, error) {
 	if len(order) == 0 {
 		return nil, fmt.Errorf("personal item %q has no fields", clean(name))
 	}
-	var fs []teamField
+	var fs []items.Field
 	defer func() {
 		for _, f := range fs {
 			secmem.Wipe(f.Value)
@@ -417,7 +359,7 @@ func contentFromPersonal(e *Env, c teamAgent, name string) ([]byte, error) {
 	for _, f := range order {
 		plain := f.Level == string(vault.LevelPlain)
 		if plain && f.Kind != string(vault.KindFile) {
-			fs = append(fs, teamField{Name: f.Name, Value: []byte(f.Value)})
+			fs = append(fs, items.Field{Name: f.Name, Value: []byte(f.Value)})
 			continue
 		}
 		lock, err := lockFor(e, m, f, true)
@@ -429,15 +371,19 @@ func contentFromPersonal(e *Env, c teamAgent, name string) ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("personal item %q, field %q: %w", clean(name), clean(f.Name), err)
 		}
-		fs = append(fs, teamField{Name: f.Name, Secret: !plain, Value: v})
+		fs = append(fs, items.Field{Name: f.Name, Secret: !plain, Value: v})
 	}
-	return encodeTeamContent(fs), nil
+	b, err := items.EncodeContent(fs)
+	if err != nil {
+		return nil, fmt.Errorf("personal item %q cannot be shared as a team item: %w", clean(name), err)
+	}
+	return b, nil
 }
 
 // pickField returns field name of fs ("": the first, the main one).
-func pickField(fs []teamField, name string) (teamField, error) {
+func pickField(fs []items.Field, name string) (items.Field, error) {
 	if len(fs) == 0 {
-		return teamField{}, errTeamContent
+		return items.Field{}, items.ErrContent
 	}
 	if name == "" {
 		return fs[0], nil
@@ -447,7 +393,11 @@ func pickField(fs []teamField, name string) (teamField, error) {
 			return f, nil
 		}
 	}
-	return teamField{}, fmt.Errorf("the team item has no field %q", clean(name))
+	names := make([]string, len(fs))
+	for i, f := range fs {
+		names[i] = f.Name
+	}
+	return items.Field{}, fmt.Errorf("the team item has no field %q (its fields: %s)", clean(name), clean(strings.Join(names, ", ")))
 }
 
 // ---- secret codes ----
@@ -465,6 +415,9 @@ func readTeamCode(e *Env, path string) ([]byte, error) {
 			return nil, err
 		}
 		defer f.Close()
+		if err := store.CheckPrivate(f); err != nil {
+			fmt.Fprintf(e.Stderr, "warning: the code file should be readable only by you: %v\n", err)
+		}
 		r = f
 	}
 	b, err := io.ReadAll(io.LimitReader(r, maxTeamCode+1))
@@ -520,7 +473,7 @@ func (o *codeOut) abort() {
 
 // write writes code (and wipes it): to the file, or indented on the
 // terminal. The bytes go straight to the writer, not through fmt.
-func (o *codeOut) write(e *Env, code []byte, what string) error {
+func (o *codeOut) write(e *Env, code []byte, what, undo string) error {
 	defer secmem.Wipe(code)
 	if o.f == nil {
 		io.WriteString(e.Stdout, "\n")
@@ -540,11 +493,16 @@ func (o *codeOut) write(e *Env, code []byte, what string) error {
 	}
 	if err != nil {
 		os.Remove(o.path)
-		return fmt.Errorf("cannot write the %s to %s: %w", what, o.path, err)
+		return fmt.Errorf("cannot write the %s to %s: %w (%s)", what, o.path, err, undo)
 	}
 	fmt.Fprintf(e.Stdout, "The %s is in %s (readable only by you). It is a secret: hand it over privately, then delete the file.\n", what, o.path)
 	return nil
 }
+
+// argvCodeWarning is printed when a secret code is given on the command
+// line.
+const argvCodeWarning = "warning: a code on the command line can be seen by other processes and is kept in your shell " +
+	"history; prefer %s FILE (- for standard input)\n"
 
 // ---- founding ----
 
@@ -598,7 +556,7 @@ func witnessKey(s string) (string, error) {
 }
 
 func teamFoundStart(e *Env, args []string) error {
-	fs := flags(e, "team found start")
+	fs := teamFlags(e, "found start")
 	boot := fs.String("bootstrap", "", "the bootstrap `code` coffer-server init printed")
 	bootFile := fs.String("bootstrap-file", "", "read the bootstrap code from this `file` (- for stdin)")
 	team := fs.String("name", "", "the team's `name`")
@@ -628,13 +586,16 @@ func teamFoundStart(e *Env, args []string) error {
 	if *quorum < 1 || *quorum > len(keys) {
 		return usagef("--quorum is required: 1 to the number of witnesses (%d)", len(keys))
 	}
-	code := []byte(*boot)
+	var code []byte
 	if *bootFile != "" {
 		if code, err = readTeamCode(e, *bootFile); err != nil {
 			return err
 		}
-		defer secmem.Wipe(code)
+	} else {
+		fmt.Fprintf(e.Stderr, argvCodeWarning, "--bootstrap-file")
+		code = []byte(*boot)
 	}
+	defer secmem.Wipe(code)
 	addr, node, knock, token, err := parseBootstrapCode(code)
 	if err != nil {
 		return err
@@ -652,7 +613,7 @@ func teamFoundStart(e *Env, args []string) error {
 		o.abort()
 		return err
 	}
-	if err := o.write(e, fc, "founding code"); err != nil {
+	if err := o.write(e, fc, "founding code", "this vault now holds an unfinished team identity: remove it with `coffer team reset`"); err != nil {
 		return err
 	}
 	fmt.Fprintln(e.Stdout, "Give the founding code to the second founder privately. They run `coffer team found join FILE --as NAME`,")
@@ -661,7 +622,7 @@ func teamFoundStart(e *Env, args []string) error {
 }
 
 func teamFoundJoin(e *Env, args []string) error {
-	fs := flags(e, "team found join")
+	fs := teamFlags(e, "found join")
 	as := fs.String("as", "", "your `name` in the team")
 	out := fs.String("out", "", "write the answer to this new `file` instead of the terminal")
 	pos, err := parse(fs, args)
@@ -685,7 +646,7 @@ func teamFoundJoin(e *Env, args []string) error {
 		o.abort()
 		return err
 	}
-	if err := o.write(e, ans, "founder's answer"); err != nil {
+	if err := o.write(e, ans, "founder's answer", "this vault now holds an unfinished team identity: remove it with `coffer team reset`"); err != nil {
 		return err
 	}
 	fmt.Fprintln(e.Stdout, "Give the answer to the first founder privately; they run `coffer team found finish FILE`.")
@@ -693,7 +654,7 @@ func teamFoundJoin(e *Env, args []string) error {
 }
 
 func teamFoundFinish(e *Env, args []string) error {
-	fs := flags(e, "team found finish")
+	fs := teamFlags(e, "found finish")
 	resume := fs.Bool("resume", false, "finish a founding interrupted after this vault pinned the genesis")
 	pos, err := parse(fs, args)
 	if err != nil {
@@ -789,7 +750,7 @@ func teamPrintSync(e *Env, c teamAgent) error {
 // ---- invites and joining ----
 
 func teamInvite(e *Env, args []string) error {
-	fs := flags(e, "team invite")
+	fs := teamFlags(e, "invite")
 	scope := fs.String("scope", "", "invite to this `scope`")
 	out := fs.String("out", "", "write the invite code to this new `file` (readable only by you) instead of the terminal")
 	pos, err := parse(fs, args)
@@ -822,7 +783,7 @@ func teamInvite(e *Env, args []string) error {
 		where = fmt.Sprintf(" to scope %q", clean(info.Scope))
 	}
 	fmt.Fprintf(e.Stdout, "Invite %s%s, valid until %s (one use).\n", clean(info.ID), where, info.Expires.Local().Format(time.RFC3339))
-	if err := o.write(e, code, "invite code"); err != nil {
+	if err := o.write(e, code, "invite code", "the invite was made: cancel it with `coffer team invite cancel "+clean(info.ID)+"`"); err != nil {
 		return err
 	}
 	fmt.Fprintln(e.Stdout, "The newcomer runs `coffer team join --code-file FILE --name NAME`. Cancel it with `coffer team invite cancel ID`.")
@@ -830,7 +791,7 @@ func teamInvite(e *Env, args []string) error {
 }
 
 func teamInviteCancel(e *Env, args []string) error {
-	fs := flags(e, "team invite cancel")
+	fs := teamFlags(e, "invite cancel")
 	codeFile := fs.String("code-file", "", "cancel the invite whose code is in this `file` (- for stdin)")
 	pos, err := parse(fs, args)
 	if err != nil {
@@ -863,7 +824,7 @@ func teamInviteCancel(e *Env, args []string) error {
 const maxJoinWaitCall = 600 * time.Second
 
 func teamJoin(e *Env, args []string) error {
-	fs := flags(e, "team join")
+	fs := teamFlags(e, "join")
 	codeFile := fs.String("code-file", "", "read the invite code from this `file` (- for stdin)")
 	name := fs.String("name", "", "your `name` in the team")
 	resume := fs.Bool("resume", false, "only wait for the admission of an earlier join")
@@ -879,6 +840,7 @@ func teamJoin(e *Env, args []string) error {
 	switch {
 	case *resume && len(pos) == 0 && *codeFile == "" && *name == "":
 	case !*resume && len(pos) == 1 && *codeFile == "" && *name != "":
+		fmt.Fprintf(e.Stderr, argvCodeWarning, "--code-file")
 		code = []byte(pos[0])
 	case !*resume && len(pos) == 0 && *codeFile != "" && *name != "":
 		if code, err = readTeamCode(e, *codeFile); err != nil {
@@ -941,7 +903,7 @@ func teamJoin(e *Env, args []string) error {
 }
 
 func teamAdmit(e *Env, args []string) error {
-	fs := flags(e, "team admit")
+	fs := teamFlags(e, "admit")
 	fp := fs.String("fingerprint", "", "the `fingerprint` the newcomer reads out to you")
 	scope := fs.String("scope", "", "admit to this `scope` (the invite's, when it names one)")
 	pos, err := parse(fs, args)
@@ -1005,7 +967,7 @@ func teamPropose(change string, nargs int) func(*Env, []string) error {
 		"scope-admin-remove": "scope admin remove", "member-remove": "remove", "team-admin-add": "admin add",
 		"team-admin-remove": "admin remove"}[change]
 	return func(e *Env, args []string) error {
-		fs := flags(e, "team "+sub)
+		fs := teamFlags(e, sub)
 		var scope *string
 		if change == "member-remove" {
 			scope = fs.String("scope", "", "remove from this `scope` only")
@@ -1058,7 +1020,7 @@ func teamPrintPending(e *Env, c teamAgent) error {
 }
 
 func teamCosign(e *Env, args []string) error {
-	pos, err := parse(flags(e, "team cosign"), args)
+	pos, err := parse(teamFlags(e, "cosign"), args)
 	if err != nil {
 		return err
 	}
@@ -1078,7 +1040,7 @@ func teamCosign(e *Env, args []string) error {
 // ---- items ----
 
 func teamAdd(e *Env, args []string) error {
-	fs := flags(e, "team add")
+	fs := teamFlags(e, "add")
 	tier := fs.String("tier", "", "standard or sensitive")
 	from := fs.String("from", "", "the personal `item` whose fields the team item gets")
 	pos, err := parse(fs, args)
@@ -1114,7 +1076,7 @@ func teamAdd(e *Env, args []string) error {
 }
 
 func teamEdit(e *Env, args []string) error {
-	fs := flags(e, "team edit")
+	fs := teamFlags(e, "edit")
 	from := fs.String("from", "", "the personal `item` whose fields the new version gets")
 	pos, err := parse(fs, args)
 	if err != nil {
@@ -1153,7 +1115,7 @@ func teamEdit(e *Env, args []string) error {
 }
 
 func teamList(e *Env, args []string) error {
-	pos, err := parse(flags(e, "team list"), args)
+	pos, err := parse(teamFlags(e, "list"), args)
 	if err != nil {
 		return err
 	}
@@ -1182,7 +1144,7 @@ func teamList(e *Env, args []string) error {
 // ---- access ----
 
 func teamRequest(e *Env, args []string) error {
-	fs := flags(e, "team request")
+	fs := teamFlags(e, "request")
 	forS := fs.String("for", "", "how long (`DUR`: 8h, 90m, 2d)")
 	reason := fs.String("reason", "", "why (shown to the admins)")
 	pos, err := parse(fs, args)
@@ -1244,7 +1206,7 @@ func teamPrintRequests(e *Env, c teamAgent) error {
 }
 
 func teamApprove(e *Env, args []string) error {
-	fs := flags(e, "team approve")
+	fs := teamFlags(e, "approve")
 	forS := fs.String("for", "", "how long (`DUR`: 8h, 90m, 2d)")
 	reason := fs.String("reason", "", "a note recorded with the grant")
 	edit := fs.Bool("edit", false, "also allow writing new versions")
@@ -1333,32 +1295,38 @@ func teamPrintGrants(e *Env, c teamAgent) error {
 	return tw.Flush()
 }
 
+// usedNote follows every failure after team-get or team-copy released an
+// item: the grant use is spent even though nothing was delivered.
+const usedNote = "this use of your grant was spent (the item was released and audited)"
+
 // teamOpen fetches the team item ref through op (team-get, team-copy):
-// its content (the caller wipes it) and the field asked for.
-func teamOpen(c teamAgent, op, ref, field string) ([]byte, teamField, error) {
+// its content (the caller wipes it) and the field asked for. The agent
+// only stores content that decodes (items.DecodeContent), so a failure
+// here is an item from a newer coffer or a mistyped field.
+func teamOpen(c teamAgent, op, ref, field string) ([]byte, items.Field, error) {
 	it, _, err := resolveItem(c, ref)
 	if err != nil {
-		return nil, teamField{}, err
+		return nil, items.Field{}, err
 	}
 	content, err := c.Team(op, map[string]string{"item": it.ID}, nil, nil)
 	if err != nil {
-		return nil, teamField{}, err
+		return nil, items.Field{}, err
 	}
-	fs, err := decodeTeamContent(content)
+	fs, err := items.DecodeContent(content)
 	if err != nil {
 		secmem.Wipe(content)
-		return nil, teamField{}, err
+		return nil, items.Field{}, fmt.Errorf("%w; %s", err, usedNote)
 	}
 	f, err := pickField(fs, field)
 	if err != nil {
 		secmem.Wipe(content)
-		return nil, teamField{}, err
+		return nil, items.Field{}, fmt.Errorf("%w; %s", err, usedNote)
 	}
 	return content, f, nil
 }
 
 func teamGet(e *Env, args []string) error {
-	fs := flags(e, "team get")
+	fs := teamFlags(e, "get")
 	force := fs.Bool("force", false, "allow writing the value to a stdout that is not a terminal (a pipe or file)")
 	reveal := fs.Bool("reveal", false, "allow printing the value to a terminal")
 	pos, err := parse(fs, args)
@@ -1395,9 +1363,13 @@ func teamGet(e *Env, args []string) error {
 		_, err := e.Stdout.Write(f.Value)
 		return err
 	}
-	// Another member wrote it: no terminal control sequences.
+	// Another member wrote it: no terminal control sequences. Such a value
+	// is shown escaped (Go quoted) rather than refused, as the use is spent.
 	if clean(string(f.Value)) != string(f.Value) {
-		return errors.New("the value holds control characters and is not printed to a terminal: use --force with a pipe, or `coffer team copy`")
+		fmt.Fprintln(e.Stdout, strconv.Quote(string(f.Value)))
+		fmt.Fprintln(e.Stderr, "note: the value holds control characters, shown escaped above (Go quoted); "+
+			"use --force with a pipe for the raw bytes")
+		return nil
 	}
 	if _, err := e.Stdout.Write(f.Value); err != nil {
 		return err
@@ -1407,7 +1379,7 @@ func teamGet(e *Env, args []string) error {
 }
 
 func teamCopy(e *Env, args []string) error {
-	fs := flags(e, "team copy")
+	fs := teamFlags(e, "copy")
 	noClear := fs.Bool("no-clear", false, "do not clear the clipboard after 30 s")
 	pos, err := parse(fs, args)
 	if err != nil {
@@ -1435,13 +1407,18 @@ func teamCopy(e *Env, args []string) error {
 		return err
 	}
 	defer secmem.Wipe(content)
+	if bytes.IndexByte(f.Value, 0) >= 0 || !utf8.Valid(f.Value) {
+		// The clipboard carries text (audit C-14).
+		return fmt.Errorf("the value was NOT copied: it contains a NUL or is not valid UTF-8 text, which the clipboard "+
+			"cannot carry unchanged; %s. Use `coffer team get --force` with a pipe next time", usedNote)
+	}
 	return copyToClipboard(e, bytes.Clone(f.Value), *noClear)
 }
 
 // ---- reset ----
 
 func teamReset(e *Env, args []string) error {
-	fs := flags(e, "team reset")
+	fs := teamFlags(e, "reset")
 	abandon := fs.Bool("abandon", false, "also delete an active member identity (cannot be undone)")
 	pos, err := parse(fs, args)
 	if err != nil {

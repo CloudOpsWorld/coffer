@@ -47,7 +47,7 @@ var lockCases = []lockCase{
 	{"put", "alice", func(w *teamWorld, st *stalling) (string, map[string]string, []byte) {
 		w.dials["alice"] = st.dial
 		w.found()
-		return "team-put", map[string]string{"scope": "ops", "name": "n"}, []byte("v")
+		return "team-put", map[string]string{"scope": "ops", "name": "n"}, tcontent("v")
 	}},
 	{"approve", "alice", func(w *teamWorld, st *stalling) (string, map[string]string, []byte) {
 		w.dials["alice"] = st.dial
@@ -311,7 +311,7 @@ func TestTeamRefusedPromptsNoSideEffects(t *testing.T) {
 	if _, err := w.cl["alice"].Team("team-approve", map[string]string{"request": rq["request"], "duration": "1h"}, nil, nil); !errors.Is(err, ErrDenied) {
 		t.Fatalf("approve: %v", err)
 	}
-	if _, err := w.cl["alice"].Team("team-put", map[string]string{"scope": "ops", "name": "n2"}, []byte("v"), nil); !errors.Is(err, ErrDenied) {
+	if _, err := w.cl["alice"].Team("team-put", map[string]string{"scope": "ops", "name": "n2"}, tcontent("v"), nil); !errors.Is(err, ErrDenied) {
 		t.Fatalf("put: %v", err)
 	}
 	w.gates["alice"].set(0)

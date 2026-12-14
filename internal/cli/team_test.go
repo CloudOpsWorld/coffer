@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -16,6 +17,8 @@ import (
 	"time"
 
 	"coffer/internal/agent"
+	"coffer/internal/store"
+	"coffer/internal/team/items"
 	"coffer/internal/team/wire"
 )
 
@@ -116,6 +119,15 @@ func teamRun(t *testing.T, f *fakeTeam, tty bool, args ...string) (int, string, 
 	return code, out.String(), errb.String()
 }
 
+// mustContent is team item content (items.EncodeContent).
+func mustContent(fs []items.Field) string {
+	b, err := items.EncodeContent(fs)
+	if err != nil {
+		panic(err)
+	}
+	return string(b)
+}
+
 // teamItems is a team-list answer: ops/k standard, ops/s sensitive.
 var teamItems = []agent.TeamItemInfo{
 	{ID: strings.Repeat("11", 16), Name: "k", Scope: "ops", V: 3, Tier: "standard", Author: "alice"},
@@ -201,7 +213,7 @@ func TestTeamParse(t *testing.T) {
 			f.reveal["p1/password"] = "pw"
 			f.data["team-join-wait"] = map[string]any{"admitted": true, "fingerprint": "FP"}
 			f.data["team-join"] = map[string]any{"fingerprint": "FP", "team": "t"}
-			f.secrets["team-get"] = string(encodeTeamContent([]teamField{{Name: "password", Secret: true, Value: []byte("pw")}}))
+			f.secrets["team-get"] = mustContent([]items.Field{{Name: "password", Secret: true, Value: []byte("pw")}})
 			f.secrets["team-copy"] = f.secrets["team-get"]
 			code, _, errOut := teamRun(t, f, false, c.args...)
 			if code != ExitOK {
@@ -425,10 +437,10 @@ func TestTeamResetAbandon(t *testing.T) {
 // --force and to a terminal only with --reveal, refused before the agent
 // is asked (a one-use grant is not spent).
 func TestTeamGetForce(t *testing.T) {
-	content := string(encodeTeamContent([]teamField{
+	content := mustContent([]items.Field{
 		{Name: "password", Secret: true, Value: []byte("s3cret")},
 		{Name: "username", Value: []byte("bob")},
-	}))
+	})
 	for _, c := range []struct {
 		tty  bool
 		args []string
@@ -463,7 +475,7 @@ func TestTeamGetForce(t *testing.T) {
 // TestTeamCopy: copy puts the field on the clipboard, never stdout.
 func TestTeamCopy(t *testing.T) {
 	f := withItems(newFakeTeam())
-	f.secrets["team-copy"] = string(encodeTeamContent([]teamField{{Name: "password", Secret: true, Value: []byte("s3cret")}}))
+	f.secrets["team-copy"] = mustContent([]items.Field{{Name: "password", Secret: true, Value: []byte("s3cret")}})
 	code, out, errOut := teamRun(t, f, false, "copy", "ops/k", "--no-clear")
 	if code != ExitOK || strings.Contains(out+errOut, "s3cret") {
 		t.Fatalf("exit %d out %q err %q", code, out, errOut)
@@ -485,33 +497,17 @@ func TestTeamFromPersonal(t *testing.T) {
 		t.Fatalf("exit %d: %s", code, errOut)
 	}
 	got, _ := f.last("team-put")
-	fs, err := decodeTeamContent([]byte(got.secret))
+	fs, err := items.DecodeContent([]byte(got.secret))
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []teamField{{Name: "password", Secret: true, Value: []byte("pw")}, {Name: "username", Value: []byte("bob")},
+	want := []items.Field{{Name: "password", Secret: true, Value: []byte("pw")}, {Name: "username", Value: []byte("bob")},
 		{Name: "url", Value: []byte("https://x")}}
 	if !reflect.DeepEqual(fs, want) {
 		t.Fatalf("content %+v", fs)
 	}
 	if !reflect.DeepEqual(f.reveals, []string{"p1/password"}) {
 		t.Fatalf("releases %v", f.reveals)
-	}
-}
-
-// TestTeamContentCodec: round trip; malformed encodings refused.
-func TestTeamContentCodec(t *testing.T) {
-	in := []teamField{{Name: "a", Secret: true, Value: []byte("1")}, {Name: "b", Value: []byte{}}}
-	out, err := decodeTeamContent(encodeTeamContent(in))
-	if err != nil || !reflect.DeepEqual(out, in) {
-		t.Fatalf("%+v %v", out, err)
-	}
-	good := encodeTeamContent(in)
-	for _, b := range [][]byte{nil, []byte("x"), good[:len(good)-1], append(bytes.Clone(good), 0),
-		encodeTeamContent([]teamField{{Name: "a"}, {Name: "a"}}), encodeTeamContent([]teamField{{Name: ""}})} {
-		if _, err := decodeTeamContent(b); err == nil {
-			t.Errorf("accepted %x", b)
-		}
 	}
 }
 
@@ -642,17 +638,132 @@ func TestTeamItemRef(t *testing.T) {
 }
 
 // TestTeamGetControlChars: a value another member wrote with terminal
-// control sequences is not printed to a terminal (a pipe gets it as is).
+// control sequences is shown escaped on a terminal, with a note (the use
+// is spent, so it is not refused); a pipe gets it as is.
 func TestTeamGetControlChars(t *testing.T) {
-	content := string(encodeTeamContent([]teamField{{Name: "password", Secret: true, Value: []byte("pw\x1b]52;c;x\x07")}}))
+	content := mustContent([]items.Field{{Name: "password", Secret: true, Value: []byte("pw\x1b]52;c;x\x07")}})
 	f := withItems(newFakeTeam())
 	f.secrets["team-get"] = content
-	if code, out, _ := teamRun(t, f, true, "get", "ops/k", "--reveal"); code == ExitOK || strings.ContainsRune(out, 0x1b) {
-		t.Fatalf("terminal: exit %d out %q", code, out)
+	code, out, errOut := teamRun(t, f, true, "get", "ops/k", "--reveal")
+	if code != ExitOK || strings.ContainsRune(out, 0x1b) || strings.ContainsRune(out, 0x07) ||
+		!strings.Contains(out, `"pw\x1b]52;c;x\a"`) || !strings.Contains(errOut, "escaped") {
+		t.Fatalf("terminal: exit %d out %q err %q", code, out, errOut)
 	}
 	f = withItems(newFakeTeam())
 	f.secrets["team-get"] = content
 	if code, out, _ := teamRun(t, f, false, "get", "ops/k", "--force"); code != ExitOK || out != "pw\x1b]52;c;x\x07" {
 		t.Fatalf("pipe: exit %d out %q", code, out)
+	}
+}
+
+// TestTeamAfterRelease: a failure after the item was released says the
+// grant use was spent; a mistyped field lists the item's fields; a value
+// the clipboard cannot carry is not copied.
+func TestTeamAfterRelease(t *testing.T) {
+	content := mustContent([]items.Field{{Name: "password", Secret: true, Value: []byte("pw")}, {Name: "username", Value: []byte("bob")}})
+	f := withItems(newFakeTeam())
+	f.secrets["team-get"] = content
+	code, out, errOut := teamRun(t, f, false, "get", "ops/k", "passwd", "--force")
+	if code == ExitOK || out != "" || !strings.Contains(errOut, "spent") || !strings.Contains(errOut, "password, username") {
+		t.Errorf("missing field: exit %d out %q err %q", code, out, errOut)
+	}
+	f = withItems(newFakeTeam())
+	f.secrets["team-get"] = "coffer-ti\x02 from the future"
+	if code, _, errOut := teamRun(t, f, false, "get", "ops/k", "--force"); code == ExitOK || !strings.Contains(errOut, "spent") ||
+		!strings.Contains(errOut, "upgrade") {
+		t.Errorf("newer format: exit %d err %q", code, errOut)
+	}
+	f = withItems(newFakeTeam())
+	f.secrets["team-copy"] = mustContent([]items.Field{{Name: "key", Secret: true, Value: []byte("a\x00b")}})
+	if code, out, errOut := teamRun(t, f, false, "copy", "ops/k", "--no-clear"); code == ExitOK ||
+		!strings.Contains(errOut, "spent") || strings.Contains(errOut, "coffer get") || strings.Contains(out+errOut, "a\x00b") {
+		t.Errorf("NUL copy: exit %d err %q", code, errOut)
+	}
+}
+
+// TestTeamFromTooManyFields: a personal item that cannot be encoded (more
+// than items.MaxContentFields fields) is refused before team-put, never
+// truncated.
+func TestTeamFromTooManyFields(t *testing.T) {
+	f := withItems(newFakeTeam())
+	m := agent.ItemMeta{ID: "p1", Name: "big", Type: "custom"}
+	for i := range items.MaxContentFields + 1 {
+		m.Fields = append(m.Fields, agent.FieldMeta{Name: fmt.Sprint("f", i), Kind: "text", Level: "plain", Value: "v"})
+	}
+	f.meta["big"] = m
+	code, _, errOut := teamRun(t, f, false, "add", "ops/big", "--tier", "standard", "--from", "big")
+	if code == ExitOK || !strings.Contains(errOut, "301 fields") {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	if _, sent := f.last("team-put"); sent {
+		t.Fatal("team-put sent")
+	}
+}
+
+// TestTeamSubHelp: `coffer team <sub> --help` shows the sub-command's
+// table line and its flags.
+func TestTeamSubHelp(t *testing.T) {
+	for _, sub := range [][]string{{"approve"}, {"invite", "cancel"}, {"scope", "admin", "add"}, {"status"}, {"deny"}} {
+		code, _, errOut := teamRun(t, newFakeTeam(), false, append(sub, "--help")...)
+		want := "usage: coffer team " + strings.Join(sub, " ")
+		if code != ExitUsage || !strings.Contains(errOut, want) {
+			t.Errorf("%v: exit %d %q", sub, code, errOut)
+		}
+	}
+	_, _, errOut := teamRun(t, newFakeTeam(), false, "approve", "--help")
+	if !strings.Contains(errOut, "--unlimited") && !strings.Contains(errOut, "-unlimited") {
+		t.Errorf("approve flags: %q", errOut)
+	}
+}
+
+// TestTeamCodeWarnings: a code on the command line, or in a file others
+// can read, draws a warning.
+func TestTeamCodeWarnings(t *testing.T) {
+	f := newFakeTeam()
+	f.data["team-join-wait"] = map[string]any{"admitted": true}
+	if _, _, errOut := teamRun(t, f, false, "join", "CODE", "--name", "d"); !strings.Contains(errOut, "--code-file") {
+		t.Errorf("argv join: %q", errOut)
+	}
+	if _, _, errOut := teamRun(t, newFakeTeam(), true, "found", "start", "--bootstrap", "x", "--name", "A", "--as", "a",
+		"--witness", strings.Repeat("09", 32), "--quorum", "1"); !strings.Contains(errOut, "--bootstrap-file") {
+		t.Errorf("argv bootstrap: %q", errOut)
+	}
+	dir := t.TempDir()
+	priv := filepath.Join(dir, "priv.txt")
+	pf, err := store.CreatePrivate(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pf.WriteString("CODE")
+	pf.Close()
+	f = newFakeTeam()
+	f.data["team-join-wait"] = map[string]any{"admitted": true}
+	if _, _, errOut := teamRun(t, f, false, "join", "--code-file", priv, "--name", "d"); strings.Contains(errOut, "warning") {
+		t.Errorf("private file: %q", errOut)
+	}
+	if runtime.GOOS != "windows" {
+		open := filepath.Join(dir, "open.txt")
+		os.WriteFile(open, []byte("CODE"), 0o644)
+		f = newFakeTeam()
+		f.data["team-join-wait"] = map[string]any{"admitted": true}
+		if _, _, errOut := teamRun(t, f, false, "join", "--code-file", open, "--name", "d"); !strings.Contains(errOut, "readable only by you") {
+			t.Errorf("open file: %q", errOut)
+		}
+	}
+}
+
+// TestTeamUnknownTierCeiling: a tier this build does not know gets the
+// strictest ceiling (1 day).
+func TestTeamUnknownTierCeiling(t *testing.T) {
+	f := newFakeTeam()
+	f.data["team-list"] = []agent.TeamItemInfo{{ID: strings.Repeat("33", 16), Name: "u", Scope: "ops", V: 1, Tier: "unknown-9"}}
+	code, _, errOut := teamRun(t, f, false, "request", "ops/u", "--for", "2d")
+	if _, sent := f.last("team-request"); code == ExitOK || sent || !strings.Contains(errOut, "1 day") {
+		t.Fatalf("exit %d sent %v: %s", code, sent, errOut)
+	}
+	f = newFakeTeam()
+	f.data["team-list"] = []agent.TeamItemInfo{{ID: strings.Repeat("33", 16), Name: "u", Scope: "ops", V: 1, Tier: "unknown-9"}}
+	if code, _, errOut := teamRun(t, f, false, "request", "ops/u", "--for", "12h"); code != ExitOK {
+		t.Fatalf("12h: exit %d: %s", code, errOut)
 	}
 }

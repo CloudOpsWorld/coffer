@@ -17,6 +17,7 @@ import (
 	"coffer/internal/hw"
 	"coffer/internal/hw/soft"
 	"coffer/internal/team/client"
+	"coffer/internal/team/items"
 	"coffer/internal/team/proto"
 	"coffer/internal/team/server/servertest"
 	"coffer/internal/team/teamlog"
@@ -187,7 +188,7 @@ func (w *teamWorld) admitJoin(j JoinInfo, scope string) {
 func (w *teamWorld) put(name, content string) string {
 	w.t.Helper()
 	var out map[string]string
-	w.do("alice", "team-put", map[string]string{"scope": "ops", "name": name}, []byte(content), &out)
+	w.do("alice", "team-put", map[string]string{"scope": "ops", "name": name}, tcontent(content), &out)
 	return out["item"]
 }
 
@@ -243,7 +244,7 @@ func TestTeamUseFlow(t *testing.T) {
 	}
 	w.grant("carol", item, "1h", "")
 	sec := w.do("carol", "team-get", map[string]string{"item": item}, nil, nil)
-	if string(sec) != "hunter2" {
+	if string(sec) != string(tcontent("hunter2")) {
 		t.Fatalf("team-get: %q", sec)
 	}
 	if gs := w.internal("carol", vault.TypeTeamGrant); len(gs) != 1 {
@@ -296,7 +297,7 @@ func TestTeamExpiryWallClock(t *testing.T) {
 	w.admit("carol", nil)
 	item := w.put("k", "x")
 	w.grant("carol", item, "2s", "")
-	if s := w.do("carol", "team-get", map[string]string{"item": item}, nil, nil); string(s) != "x" {
+	if s := w.do("carol", "team-get", map[string]string{"item": item}, nil, nil); string(s) != string(tcontent("x")) {
 		t.Fatalf("get %q", s)
 	}
 	if len(w.internal("carol", vault.TypeTeamGrant)) != 1 {
@@ -339,7 +340,7 @@ func TestTeamOneUseFetchesEachTime(t *testing.T) {
 	w.admit("carol", nil)
 	item := w.put("k", "x")
 	w.grant("carol", item, "1h", "1")
-	if s := w.do("carol", "team-get", map[string]string{"item": item}, nil, nil); string(s) != "x" {
+	if s := w.do("carol", "team-get", map[string]string{"item": item}, nil, nil); string(s) != string(tcontent("x")) {
 		t.Fatalf("get %q", s)
 	}
 	for _, it := range w.internal("carol", vault.TypeTeamGrant) {
@@ -501,7 +502,7 @@ func TestTeamEditConflict(t *testing.T) {
 	for i := range 2 {
 		go func() {
 			c := w.env["alice"].client(t)
-			_, err := c.Team("team-put", map[string]string{"item": item, "base": "1", "name": "k"}, []byte{'a' + byte(i)}, nil)
+			_, err := c.Team("team-put", map[string]string{"item": item, "base": "1", "name": "k"}, tcontent(string(rune('a'+i))), nil)
 			errs <- err
 		}()
 	}
@@ -840,5 +841,32 @@ func TestTeamRequestsList(t *testing.T) {
 	w.do("alice", "team-requests", nil, nil, &l)
 	if len(l) != 0 {
 		t.Fatalf("after deny: %+v", l)
+	}
+}
+
+// tcontent is team item content (items.EncodeContent) with one secret
+// field "value".
+func tcontent(v string) []byte {
+	b, err := items.EncodeContent([]items.Field{{Name: "value", Secret: true, Value: []byte(v)}})
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+// TestTeamPutRefusesUndecodableContent: content a reader could not open
+// (raw bytes, an unknown format version) is refused before the prompt,
+// so no grant use is ever spent on it.
+func TestTeamPutRefusesUndecodableContent(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	newer := tcontent("x")
+	newer[len("coffer-ti")]++
+	for name, c := range map[string][]byte{"raw": []byte("hunter2"), "newer version": newer} {
+		before := len(w.gates["alice"].prompted())
+		_, err := w.cl["alice"].Team("team-put", map[string]string{"scope": "ops", "name": "k"}, c, nil)
+		if !errors.Is(err, ErrBadRequest) || len(w.gates["alice"].prompted()) != before {
+			t.Errorf("%s: %v (want bad request before the prompt)", name, err)
+		}
 	}
 }
