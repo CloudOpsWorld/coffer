@@ -2,10 +2,13 @@ package agent
 
 import (
 	"bytes"
+	"encoding/hex"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"coffer/internal/hw/soft"
+	"coffer/internal/team/client"
 	"coffer/internal/team/identity"
 	"coffer/internal/team/items"
 	"coffer/internal/team/wire"
@@ -110,4 +113,123 @@ func mustApprovalShare(t *testing.T) []byte {
 		t.Fatal(err)
 	}
 	return s
+}
+
+// maxApproval is a signed approval of grant (rid, item 2, V 1, grantee)
+// by by, of exactly items.MaxSignedApproval bytes: the longest scope and
+// reason ciphertext.
+func maxApproval(t *testing.T, team [16]byte, by *identity.Identity, grantee [32]byte, rid [16]byte, share int) []byte {
+	t.Helper()
+	app := items.Approval{RequestID: rid, TeamID: team, ItemID: [16]byte{2}, V: 1, Tier: items.TierStandard,
+		Scope: strings.Repeat("s", 256), Grantee: grantee, K: 2, NotBefore: 1, NotAfter: 1 << 40, Rights: items.RightsUse,
+		Approver: wire.KeyID(by.Public().Sign), ShareToGrantee: make([]byte, share)}
+	app.GrantID = items.GrantIDFor(team, rid, app.ItemID, app.Grantee, app.V)
+	base := len(wire.Sign(by.Sign, items.DomainApproval, app.Marshal()).Marshal())
+	app.ReasonC = bytes.Repeat([]byte{0xc1}, items.MaxSignedApproval-base)
+	b := wire.Sign(by.Sign, items.DomainApproval, app.Marshal()).Marshal()
+	if len(b) != items.MaxSignedApproval {
+		t.Fatalf("approval %d bytes, want %d", len(b), items.MaxSignedApproval)
+	}
+	if _, err := items.UnmarshalApproval(app.Marshal()); err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// TestTeamPersistGrants (review I-1): a grant of items.MaxShares maximal
+// approvals, each with this member's maximal envelope list, persists and
+// reloads; a grant item that cannot be written does not stop the others,
+// and its failure is returned.
+func TestTeamPersistGrants(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	e := w.env["alice"]
+	share := len(mustApprovalShare(t))
+	team := [16]byte{7}
+	grantee := [32]byte{8}
+	rid := [16]byte{9}
+	big := client.Grant{ItemID: [16]byte{2}, V: 1, Scope: "s", Tier: uint8(items.TierStandard), Rights: items.RightsUse,
+		Uses: 1, NotAfter: 1 << 40, Version: []byte("version")}
+	for range items.MaxShares {
+		id, err := identity.New(team)
+		if err != nil {
+			t.Fatal(err)
+		}
+		big.Approvals = append(big.Approvals, maxApproval(t, team, id, grantee, rid, share))
+		big.Envelopes = append(big.Envelopes, bytes.Repeat([]byte{0xe5}, myEnvelopesSize))
+		id.Wipe()
+	}
+	big.GrantID = items.GrantIDFor(team, rid, big.ItemID, grantee, big.V)
+	small := client.Grant{GrantID: [16]byte{0xaa}, ItemID: [16]byte{3}, V: 1, Uses: 1, NotAfter: 1 << 40,
+		Approvals: [][]byte{big.Approvals[0]}, Envelopes: [][]byte{nil}, Version: []byte("v")}
+	// A version over the vault's 1 MiB file cap: this grant's item cannot
+	// be written.
+	bad := client.Grant{GrantID: [16]byte{0xbb}, ItemID: [16]byte{4}, V: 1, Uses: 1, NotAfter: 1 << 40,
+		Approvals: [][]byte{big.Approvals[0]}, Envelopes: [][]byte{nil}, Version: make([]byte, vault.MaxFileValue+1)}
+
+	e.srv.mu.Lock()
+	defer e.srv.mu.Unlock()
+	ts := e.srv.team
+	for _, g := range []client.Grant{big, small, bad} {
+		ts.c.Cache().Put(g)
+	}
+	err := e.srv.teamPersistLocked(e.srv.v, ts)
+	if err == nil || !strings.Contains(err.Error(), "team grant bb") {
+		t.Fatalf("persist with an unwritable grant: %v", err)
+	}
+	for _, g := range []client.Grant{big, small} {
+		it, gerr := e.srv.v.Get(teamGrantPrefix + hex.EncodeToString(g.GrantID[:]))
+		if gerr != nil {
+			t.Fatalf("grant %x not persisted beside the failing one: %v", g.GrantID[:1], gerr)
+		}
+		got, _ := loadGrant(e.srv.v, it)
+		if got == nil || len(got.Approvals) != len(g.Approvals) || len(got.Envelopes) != len(g.Approvals) {
+			t.Fatalf("grant %x does not reload", g.GrantID[:1])
+		}
+		for i := range g.Approvals {
+			if !bytes.Equal(got.Approvals[i], g.Approvals[i]) || !bytes.Equal(got.Envelopes[i], g.Envelopes[i]) {
+				t.Fatalf("grant %x approval %d differs after reload", g.GrantID[:1], i)
+			}
+		}
+	}
+	if _, gerr := e.srv.v.Get(teamGrantPrefix + hex.EncodeToString(bad.GrantID[:])); gerr == nil {
+		t.Fatal("the unwritable grant was stored")
+	}
+	// The failure is retried, and once the grant is gone persisting is
+	// clean.
+	if err := e.srv.teamPersistLocked(e.srv.v, ts); err == nil {
+		t.Fatal("the failing grant was not retried")
+	}
+	ts.c.Cache().Remove(bad.GrantID)
+	if err := e.srv.teamPersistLocked(e.srv.v, ts); err != nil {
+		t.Fatalf("persist after the bad grant went: %v", err)
+	}
+}
+
+// TestLoadGrantTextFields: a grant item written before the approval and
+// envelopes fields became files (text fields, a plan-1 value) is dropped,
+// and the rest of the vault loads.
+func TestLoadGrantTextFields(t *testing.T) {
+	dir := t.TempDir()
+	v, rk, err := vault.Create(filepath.Join(dir, "v.coffer"), pass, soft.NewNone(), soft.NewCounter(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rk.Wipe()
+	defer v.Close()
+	text := func(n string) vault.Field {
+		return vault.Field{Name: n, Kind: vault.KindText, Level: vault.LevelSecret}
+	}
+	old := vault.Item{Name: teamGrantPrefix + "00", Type: vault.TypeTeamGrant,
+		Fields: []vault.Field{text("approval"), text("envelopes"), {Name: "version", Kind: vault.KindFile, Level: vault.LevelSecret, FileName: "version.bin"}}}
+	if err := v.Put(old, map[string][]byte{"approval": b64([]byte("one signed approval")), "envelopes": b64([]byte{0, 0, 0, 0}), "version": []byte("v")}); err != nil {
+		t.Fatal(err)
+	}
+	it, err := v.Get(old.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g, _ := loadGrant(v, it); g != nil {
+		t.Fatal("a text-field grant item loaded")
+	}
 }

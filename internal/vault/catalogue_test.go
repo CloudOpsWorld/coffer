@@ -155,6 +155,12 @@ func TestTeamIdentityHidden(t *testing.T) {
 		if secret != (f.Level == LevelSecret) {
 			t.Errorf("grant field %+v level", f)
 		}
+		// The approval list and the envelope lists grow with k (up to
+		// MaxShares approvals): files, not 64 KiB text (review I-1).
+		file := f.Name == "approval" || f.Name == "envelopes" || f.Name == "version"
+		if file != (f.Kind == KindFile) {
+			t.Errorf("grant field %+v kind", f)
+		}
 	}
 	if _, ok := LegacyType(string(TypeTeamGrant)); ok {
 		t.Fatal("LegacyType resolves team-grant")

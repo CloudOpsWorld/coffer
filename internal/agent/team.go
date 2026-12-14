@@ -293,6 +293,11 @@ func decodeGrantList(b []byte, max int) ([][]byte, bool) {
 	return out, true
 }
 
+// myEnvelopesSize caps one element of a grant item's envelope list: this
+// member's own envelope of one approval's reason (items.EnvelopeFor), an
+// items.EncodeEnvelopes list of at most one envelope.
+const myEnvelopesSize = 4 + 32 + 4 + items.EnvelopeBoxSize
+
 // loadGrant reads one grant item: its "approval" field holds the
 // encodeGrantList of the signed approvals, and its "envelopes" field the
 // parallel list of envelope lists. An item it cannot decode (a plan-1
@@ -314,7 +319,7 @@ func loadGrant(v *vault.Vault, gi vault.Item) (*client.Grant, bool) {
 	if !ok {
 		return drop()
 	}
-	envs, ok := decodeGrantList(eb, items.MaxEnvelopesSize)
+	envs, ok := decodeGrantList(eb, myEnvelopesSize)
 	if !ok || len(envs) != len(apps) {
 		return drop()
 	}
@@ -604,7 +609,10 @@ func putInternal(v *vault.Vault, cur *vault.Item, name string, typ vault.ItemTyp
 // teamPersistLocked writes what the session changed: the identity item's
 // anchor, inbox, names and knock key, and the grant items (new, with or
 // without cached parts, and removed). s.mu held; no file I/O (the caller
-// saves, or appendKeyed does).
+// saves, or appendKeyed does). A write that fails does not stop the
+// others: every grant and every removal is still attempted, a failed one
+// is retried at the next persist, and the failures are returned together.
+// Only a missing or changed identity item stops it before any write.
 func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 	cur, ok := teamItem(v)
 	if !ok {
@@ -661,16 +669,15 @@ func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 			clear, joined = append(clear, "joining"), true
 		}
 	}
+	var errs []error
 	if digest != ts.persisted || joined {
-		err = putInternal(v, &cur, teamIdentityName, vault.TypeTeamIdentity, vals, clear...)
-		if err == nil {
+		if err := putInternal(v, &cur, teamIdentityName, vault.TypeTeamIdentity, vals, clear...); err != nil {
+			errs = append(errs, fmt.Errorf("team identity: %w", err))
+		} else {
 			ts.persisted, ts.changed = digest, true
 		}
 	}
 	secmem.Wipe(vals["knock-key"])
-	if err != nil {
-		return err
-	}
 	held := map[[16]byte]bool{}
 	for _, g := range c.Cache().List() {
 		held[g.GrantID] = true
@@ -710,11 +717,13 @@ func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 		secmem.Wipe(gv["approval"])
 		secmem.Wipe(gv["envelopes"])
 		if err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("team grant %x: %w", g.GrantID, err))
+			continue
 		}
 		gi, err := v.Get(name)
 		if err != nil {
-			return err
+			errs = append(errs, fmt.Errorf("team grant %x: %w", g.GrantID, err))
+			continue
 		}
 		ts.grantItems[g.GrantID], ts.grantParts[g.GrantID] = gi.ID, cached
 	}
@@ -724,12 +733,13 @@ func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 		}
 		ts.changed = true
 		if err := v.Delete(itemID); err != nil && !errors.Is(err, vault.ErrNotFound) {
-			return err
+			errs = append(errs, fmt.Errorf("team grant %x: %w", gid, err))
+			continue
 		}
 		delete(ts.grantItems, gid)
 		delete(ts.grantParts, gid)
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // teamSyncNow syncs, persists and acknowledges the mail (R27: only after
