@@ -394,8 +394,11 @@ func (s *Server) putVersion(ss *session, body []byte, now time.Time) *proto.Erro
 	var editGrant *store.Grant
 	if r.EditGrant != ([16]byte{}) {
 		g, err := s.st.Grant(r.EditGrant)
-		if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
 			return proto.Errf(proto.CodeNoGrant, "put version: no such grant")
+		}
+		if err != nil {
+			return internal("put version", err)
 		}
 		switch {
 		case g.Revoked:

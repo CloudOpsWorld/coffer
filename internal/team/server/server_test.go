@@ -6,7 +6,11 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -1145,6 +1149,33 @@ func TestEditApprovalSingleUse(t *testing.T) {
 	// Another member's edit grant does not carry this member's upload.
 	_, g3 := f.approve(v2, f.f2, f.m2, 1, items.RightsEdit, time.Hour)
 	f.refused(f.sess(f.m1), proto.TypePutVersion, f.putReq(v3, &g3), proto.CodeNotAdmin)
+}
+
+// TestPutVersionEditGrantCorrupt: an edit grant the store cannot read is
+// an internal error, not "no such grant".
+func TestPutVersionEditGrantCorrupt(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	item := [16]byte{0x25}
+	v1 := f.putItem(item, "ops", items.TierStandard)
+	_, g := f.approve(v1, f.f2, f.m1, 1, items.RightsEdit, time.Hour)
+	var path string
+	filepath.WalkDir(f.dir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && d.Name() == "approval" && filepath.Base(filepath.Dir(p)) == hex.EncodeToString(g[:]) {
+			path = p
+		}
+		return nil
+	})
+	if path == "" {
+		t.Fatal("grant file not found")
+	}
+	if err := os.WriteFile(path, []byte{1, 2, 3}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v2 := f.newVersion(item, "ops", 2, items.TierStandard, []byte("edited"), f.m1)
+	f.refused(f.sess(f.m1), proto.TypePutVersion, f.putReq(v2, &g), proto.CodeInternal)
+	unknown := [16]byte{0x78}
+	f.refused(f.sess(f.m1), proto.TypePutVersion, f.putReq(v2, &unknown), proto.CodeNoGrant)
 }
 
 // TestPutVersionAdminSetChanged (N10): a version built for the old admin

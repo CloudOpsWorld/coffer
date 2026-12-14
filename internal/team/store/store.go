@@ -867,8 +867,12 @@ func (s *Store) readVersionLocked(item [16]byte, v uint64) (ver Version, sw []by
 	for i := uint32(0); i < n && d.Err() == nil; i++ {
 		h := d.Fixed(32)
 		rec := d.Bytes(items.MaxSignedShare)
-		if d.Err() == nil && prev != nil && bytes.Compare(prev, h) >= 0 {
+		if d.Err() != nil { // a failed decoder returns nil: no [32]byte(nil)
+			break
+		}
+		if prev != nil && bytes.Compare(prev, h) >= 0 {
 			d.Fail(ErrCorrupt)
+			break
 		}
 		prev = h
 		ver.Shares[[32]byte(h)] = rec

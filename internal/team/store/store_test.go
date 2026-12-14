@@ -275,6 +275,49 @@ func TestWEncryptedAtRest(t *testing.T) {
 	}
 }
 
+// TestVersionFileTruncated: every truncation of a version file (with
+// records) and a file whose records are out of order read back as
+// ErrCorrupt, never a panic.
+func TestVersionFileTruncated(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir, key32(t))
+	defer s.Close()
+	if err := s.PutVersion(version(1, []byte("w1")), 0); err != nil {
+		t.Fatal(err)
+	}
+	p := s.versionPath(testItem, 1)
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < len(b); i++ {
+		if err := os.WriteFile(p, b[:i], 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.GetVersion(testItem, 1); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("truncated to %d: %v", i, err)
+		}
+		if _, _, err := s.ShareRecord(testItem, 1, 0, [32]byte{1}); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("record of a file truncated to %d: %v", i, err)
+		}
+	}
+	// Holder ids out of order: the file ends with the two records, each
+	// id ‖ U32 len ‖ 5 bytes ("rec-a", "rec-b"); swap the ids.
+	swapped := bytes.Clone(b)
+	const recLen = 32 + 4 + 5
+	i1, i2 := len(b)-2*recLen, len(b)-recLen
+	if swapped[i1] != 1 || swapped[i2] != 2 {
+		t.Fatal("holder ids not where expected")
+	}
+	swapped[i1], swapped[i2] = 2, 1
+	if err := os.WriteFile(p, swapped, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetVersion(testItem, 1); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("records out of order: %v", err)
+	}
+}
+
 // TestWBoundToItemAndVersion: a W file moved to another version's place
 // does not decrypt.
 func TestWBoundToItemAndVersion(t *testing.T) {
