@@ -452,6 +452,14 @@ func TestOutgoingWitnessReadsCapped(t *testing.T) {
 		t.Fatalf("outgoing GetLog returned %d entries, cap %d (%v)", len(le.Entries), hand, err)
 	}
 	f.refused(out, proto.TypeGetLog, proto.GetLog{From: hand, To: f.st.Seq}.Marshal(), proto.CodeNotFound)
+	// Any To past the cap gets the same answer, so the real log size
+	// can't be probed.
+	for _, to := range []uint64{hand + 1, f.st.Seq, f.st.Seq + 1, 1 << 40} {
+		le, err := proto.UnmarshalLogEntries(f.ok(out, proto.TypeGetLog, proto.GetLog{From: 0, To: to}.Marshal()))
+		if err != nil || uint64(len(le.Entries)) != hand {
+			t.Fatalf("outgoing GetLog to %d: %v", to, err)
+		}
+	}
 	f.refused(out, proto.TypeGetProofs, proto.GetProofs{Size: f.st.Seq, OldSize: 1}.Marshal(), proto.CodeNotFound)
 	// The new witness reads everything.
 	if le, err := proto.UnmarshalLogEntries(f.ok(newSession(w2.pub), proto.TypeGetLog, proto.GetLog{From: hand, To: f.st.Seq}.Marshal())); err != nil || len(le.Entries) != 1 {
@@ -511,8 +519,9 @@ func TestHandoverRotationNotPersisted(t *testing.T) {
 		t.Fatal("handover head published without its rotation on disk")
 	}
 	rotateDueHook = nil
-	if !f.cosign(f.wit) {
-		t.Fatal("handover head not published once the record can be written")
+	f.s.tick(f.clk.Add(time.Second)) // retries the publication
+	if h, _ := f.s.st.HandoverHeads(); len(h) != 1 {
+		t.Fatal("tick did not publish the handover head once the record can be written")
 	}
 	if _, ok := f.s.st.RotateDue(); !ok {
 		t.Fatal("no rotation recorded")

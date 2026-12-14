@@ -777,6 +777,9 @@ func (s *Server) tickLocked(now time.Time) {
 	} else {
 		s.pruneKnock(now)
 	}
+	if s.cand != nil && len(s.cand.ch.Witnesses) > 0 {
+		s.tryPublish(now) // a quorum whose publication failed (a rotate-due write); retried here
+	}
 	stale := func(t int64) bool { return !now.Before(time.Unix(t, 0).Add(RepublishAfter)) }
 	if s.published == nil || s.published.Head.Size != s.cur.Seq || stale(s.published.Head.Time) {
 		if s.cand == nil || s.cand.state != s.target() || stale(s.cand.ch.Head.Time) {

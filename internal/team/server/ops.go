@@ -157,11 +157,14 @@ func (s *Server) getLog(ss *session, body []byte) ([]byte, *proto.Error) {
 		return nil, malformed("get log", err)
 	}
 	lim := s.readCap(ss) // R31
-	if r.From >= r.To || r.To > s.cur.Seq || r.From >= lim {
+	if lim < s.cur.Seq {
+		r.To = min(r.To, lim) // any To past the cap answers the same: the log size stays hidden
+	}
+	if r.From >= r.To || r.To > lim {
 		return nil, proto.Errf(proto.CodeNotFound, "get log: range outside the log")
 	}
 	// The store reads no entry past the frame budget (M3).
-	to := min(r.To, lim, r.From+proto.MaxLogBatch)
+	to := min(r.To, r.From+proto.MaxLogBatch)
 	es, err := s.st.LogRangeBudget(r.From, to, proto.MaxFrame-64)
 	if err != nil {
 		return nil, internal("get log", err)
