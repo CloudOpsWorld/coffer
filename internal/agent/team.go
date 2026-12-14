@@ -1051,8 +1051,8 @@ func (s *Server) opTeamFoundStart(ctx context.Context, r policy.Requester, q *Re
 		}
 		p.Witnesses = append(p.Witnesses, k)
 	}
-	qn, err := strconv.Atoi(a["quorum"])
-	if err != nil || qn < 1 || qn > len(p.Witnesses) {
+	qn, err := strconv.ParseUint(a["quorum"], 10, 8)
+	if err != nil || qn < 1 || qn > uint64(len(p.Witnesses)) {
 		return fail(badRequest("quorum: 1 to the number of witnesses"))
 	}
 	p.Quorum = uint8(qn)
@@ -1666,7 +1666,7 @@ func (s *Server) opTeamJoinWait(ctx context.Context, r policy.Requester, q *Requ
 	wait := 30 * time.Second
 	if a := q.Args["timeout"]; a != "" {
 		n, err := strconv.Atoi(a)
-		if err != nil || n < 0 || time.Duration(n)*time.Second > MaxJoinWait {
+		if err != nil || n < 0 || n > int(MaxJoinWait/time.Second) {
 			return fail(badRequest("timeout: seconds, at most %d", int(MaxJoinWait/time.Second)))
 		}
 		wait = time.Duration(n) * time.Second
