@@ -32,11 +32,15 @@ on every `go test ./...` run:
   `internal/team/server` and `cmd/coffer-server` (TLS, TCP dial and
   listen), `internal/team/client` (TLS and TCP dial only, no listen) and
   `internal/team/witness` (TCP dial through the transport package only).
-  Everywhere else a source scan finds no `crypto/tls` import, no
-  `net.Dial*` / `net.Listen*` / `net.Dialer` / `net.ListenConfig` outside
-  the local IPC packages (`internal/ipc`, `internal/dbus`: Unix sockets
-  only), and no name resolution anywhere (`net.Lookup*`,
-  `net.Resolver`).
+  Everywhere else a source scan (`nonet_test.go`, every non-test `.go`
+  file, all build tags) finds no `crypto/tls` import, no `net.Dial*` /
+  `net.Listen*` / `net.Dialer` / `net.ListenConfig` / `net.File*` (wrapping
+  an existing socket descriptor is banned too) outside the local IPC
+  packages (`internal/ipc`, `internal/dbus`: Unix sockets only), no raw
+  socket system calls, and no name resolution anywhere (`net.Lookup*`,
+  `net.Resolver`). One test-only exception: the `internal/tpm2` files built
+  only with the `swtpm` tag (the software-TPM simulator harness, never in a
+  release build) may dial the simulator's Unix socket.
 - **What the personal binary links.** An import-graph check (for Windows,
   Linux and macOS, with and without test hooks) allows exactly one edge
   from the personal binary into network code: `internal/agent` importing
@@ -51,7 +55,7 @@ What the network code uses:
 
 | Component | Used for | How coffer reaches it | Notes |
 |---|---|---|---|
-| TCP sockets (kernel) | The team client and the witness dial the team server; `coffer-server serve` listens on one port | Go standard library `net` (TCP only). Addresses are literal `IP:port` (ruling R22): host names are refused and no DNS query is ever made | The server's port is set at `coffer-server init` (`--listen`; a wildcard address also needs `--public`). Before TLS the client sends a 96-byte knock; a wrong or missing knock gets no byte back and the connection is closed within 3 s (spec §10.2; tested end to end, `TestTeamSilenceE2E`) |
+| TCP sockets (kernel) | The team client and the witness dial the team server; `coffer-server serve` listens on one port | Go standard library `net` (TCP only). Addresses are literal `IP:port` (ruling R22): host names are refused and no DNS query is ever made | The server's port is set at `coffer-server init` (`--listen`; a wildcard address also needs `--public`). Before TLS the client sends a 96-byte knock; a wrong or missing knock gets no byte back and the connection is closed within 4 s (measured 3.0 s; spec §10.2; tested end to end, `TestTeamSilenceE2E`) |
 | TLS 1.3, Go standard library `crypto/tls` | Every team connection | `MinVersion` = `MaxVersion` = TLS 1.3; `CurvePreferences` = `X25519MLKEM768` only (post-quantum hybrid key exchange); ALPN `coffer/1`; session tickets disabled (a resumed session would skip the peer check); both sides present a self-issued Ed25519 certificate | **No certificate authority and no system roots.** The client sets `InsecureSkipVerify` to turn off CA-chain and host-name checks only, and checks the server's key itself in `VerifyConnection` on every handshake: it must be the node key pinned for the team. The server requires a client certificate and checks its key against the verified team state: before the genesis anyone who passed the knock is admitted, for the bootstrap token and the genesis entry only; after it, members and witnesses; removed members are always refused; any other key only into a restricted session that may send one join request, while an invite is open. After the handshake both sides exchange a value bound to the knock and the TLS session (RFC 5705 exporter). The settings are checked by the transport package before any listener or dial uses them |
 
 Signatures in certificates are Ed25519 (classical); the key exchange is

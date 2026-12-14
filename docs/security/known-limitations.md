@@ -88,7 +88,7 @@ numbers (code comments cite them); Plan 2 items start at §14.
 | 50 | Connection limits per source address | new in team sharing |
 | 51 | Clocks | new in team sharing |
 | 52 | Team secrets in the agent, and what a lock wipes | new in team sharing (extends §41) |
-| 53 | Smaller team-sharing limits | new in team sharing |
+| 53 | Smaller team-sharing limits | new in team sharing; reasons in the clear: **defect against spec §10.1 (R40), to be fixed before release** |
 
 ## 1. Presence prompts need an open terminal
 
@@ -1951,7 +1951,7 @@ has not been built; it is not a claim that the risk is covered.
 | A removed admin keeps an old share | With `k` = 1 each admin's share of a version is `a_v` itself. A removed admin keeps `a_v` of every version written while they were an admin; with a `W_v` (which the server releases only against a grant, sealed to the grantee) that opens the version. An edit makes a new version whose `a` is split to the current admins only. | Background re-share and bulk rotation (spec §6.5): until an item is edited, its current version stays openable by a removed admin who obtains its `W_v` (for example from a colluding grantee or the server host) |
 | Someone is coerced into unlocking | Per-use audit; short grants. | The emergency stop (spec §11.3; ruling R12) |
 | A recipient copies a team item with a modified coffer | A member gets only what was granted to them, and every grant is audited. | Must-lock and no-reshare (spec §8) are not in this release |
-| Metadata seen by the server | Item names, field names and contents are encrypted end to end. The server sees who connects and when, item, version and grant ids, sizes, grant windows and use counts, tiers, and the team log in the clear: team, scope and member names and roles. | **Request and approval reasons are signed but not encrypted** in this release: the server (and anyone who reads its disk) can read them (§53). |
+| Metadata seen by the server | Item names, field names and contents are encrypted end to end. The server sees who connects and when, item, version and grant ids, sizes, grant windows and use counts, tiers, and the team log in the clear: team, scope and member names and roles. | — (Request and approval reasons are not in this set: the server can read them in this release, which is a defect against spec §10.1, not a design limit; §53.) |
 | A flaw in our own code | Standard primitives only (Ed25519, X-Wing, HKDF-SHA-256, AES-256-GCM, HMAC-SHA-384, SHA-256 Merkle trees per RFC 9162, TLS 1.3 from the Go standard library). The server and every client check each rule (grant validity, log rules, heads). Fuzz tests cover every decoder reachable before authentication. | **The independent cryptographic review and penetration test** required before release (spec §16) has not been done. |
 
 Server and storage keys that are files, not TPM-sealed: §42. Witnesses:
@@ -1983,6 +1983,7 @@ against a valid grant). With one approver the server is the second party
 | A member without a grant cannot open | cryptographic (no `a_v`, no `W_v`) | cryptographic (the server never has `a_v`) | **not held** |
 | An admin cannot open without another admin | **server-enforced only** (the admin holds `a_v`; the server refuses `W_v` without another admin's approval: an admin may not approve their own request) | cryptographic | **not held** |
 | Expiry and revocation | server-enforced for anything not yet delivered; a delivered version: §49 | — | **not held** |
+| A grant covers one version | server-enforced for `W_v` fetched from the server (refused once a newer version is current, ruling R41); cached parts of an unlimited grant: client-side only (§49) | — (the server could release an old `W_v`, but the grantee then holds only that old version's parts) | **not held** |
 | One admin cannot create a member to grant to | cryptographic (an admission needs two admins' signatures in the team log, checked by every client and witness) | cryptographic (the server cannot sign log entries) | cryptographic |
 
 Raising `k` (spec §6.5) is the real control and is not built yet.
@@ -2093,12 +2094,19 @@ is treated the same way (§43).
   computer whose clock is set back can keep using cached parts longer
   (§10, the same limit as for local items); the server's check is not
   affected.
-- **A grant covers one version.** After an edit, the member's grant for
-  the old version is refused for use once the client has seen the newer
-  version in the item list (which `coffer team get` and `copy` fetch
-  first): the error says to request access again. A client that cannot
-  reach the server, and so has not seen the newer version, still opens the
-  old version from cached parts; it then serves that older content.
+- **A grant covers one version.** After an edit, a grant for the old
+  version no longer opens the item:
+  - **One-use and counted grants** fetch `W_v` from the server, which
+    refuses it once a newer version is current (ruling R41; error code
+    `CodeSuperseded`, reported as "the item has a newer version", with a
+    hint to request access again). The refusal does not spend a use.
+  - **Cached parts of an unlimited grant** are checked by the client only:
+    `coffer team get` and `copy` list the items first (best effort) and
+    refuse a grant older than the listed version, with the same hint. A
+    client that cannot reach the server, and so has not seen the newer
+    version, still opens the old version from cached parts and serves
+    that older content. A modified coffer can skip the check (§44, "keeps
+    `D_v`").
 - **Admins hold `a_v`.** An admin of a scope can open any version of its
   items that they can get `W_v` for, which needs another admin's
   approval (an admin cannot approve their own request; §45).
@@ -2120,8 +2128,11 @@ Consequences:
   anew), and each witness one per poll. Many members working at the same
   moment from one office address can have connections dropped; the
   client then reports "the server did not answer (wrong address, wrong
-  knock key, or the clock is off …)", which does not name the rate limit.
-  Retrying after a few seconds works. The end-to-end test paces its
+  knock key, the clock is off by more than 90 seconds: check the system
+  time, or too many connections from this address (rate limited): retry
+  in a few seconds)" (ruling R42: the drop stays silent on the wire, the
+  client's message names the possibility). Retrying after a few seconds
+  works. The end-to-end test paces its
   commands for this reason (all its processes share 127.0.0.1).
 - **The rate limiter's table fails open** at 4096 tracked sources
   (`maxRateSources`): a new source is then not rate-limited, and only the
@@ -2193,10 +2204,17 @@ Limits, beyond those of §41 and §6:
 
 **Status: new in team sharing.**
 
-- **Reasons are not encrypted.** Request and approval reasons are signed
-  by their author but sent and stored in the clear: the server operator
-  can read them. Spec §10.1 says they stay encrypted; that is not built in
-  this release. Do not put secrets in a reason.
+- **Reasons are not encrypted: defect against spec §10.1 (R40), to be
+  fixed before release.** Request and approval reasons are signed by their
+  author but sent and stored in the clear: the server operator, and anyone
+  who reads the server's disk, can read them. Spec §10.1 requires them to
+  be encrypted to their recipients (a request reason to the admins who may
+  approve it, an approval reason to the grantee and the scope's admins);
+  ruling R40 confirms the spec binds. It is not fixed in this build
+  because the sealed form does not fit the current size caps (one X-Wing
+  envelope is about 1.2 KB per recipient, up to 64 admins, against a
+  4 KiB request body and a 16 KiB mailbox item). Until it is fixed, do
+  not put secrets or personal data in a reason.
 - **Governance changes not available yet.** Lowering the witness quorum
   (and other changes that the spec puts behind security keys) is refused
   (ruling R11). Tier lowering and moving an item to another scope are
