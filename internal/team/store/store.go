@@ -50,6 +50,10 @@ var (
 	ErrNoKey    = errors.New("store: no storage key set")
 	ErrFull     = errors.New("store: quota reached")
 	ErrExpired  = errors.New("store: expired")
+	// ErrNotWritten marks a write that failed before anything reached its
+	// place (PutVersion): the old state is intact. Any other write error
+	// may have left the new data in place (after the rename).
+	ErrNotWritten = errors.New("store: nothing was written")
 )
 
 // Kill points of an atomic write (tests).
@@ -311,18 +315,25 @@ func (s *Store) mailPath(m [32]byte, seq uint64) string {
 // writeAtomic writes data to path atomically and durably (see the package
 // comment). The file is readable by the current user only.
 func writeAtomic(path string, data []byte) (err error) {
+	_, err = writeAtomicR(path, data)
+	return err
+}
+
+// writeAtomicR is writeAtomic that also reports whether the rename over
+// path happened: on an error with renamed false, path is unchanged.
+func writeAtomicR(path string, data []byte) (renamed bool, err error) {
 	dir := filepath.Dir(path)
 	if err := ensureDir(dir); err != nil {
-		return err
+		return false, err
 	}
 	var rnd [12]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
-		return err
+		return false, err
 	}
 	tmp := filepath.Join(dir, tempPrefix+hex.EncodeToString(rnd[:]))
 	f, err := fsx.CreatePrivate(tmp)
 	if err != nil {
-		return err
+		return false, err
 	}
 	crashed := false
 	defer func() {
@@ -342,28 +353,28 @@ func writeAtomic(path string, data []byte) (err error) {
 		return nil
 	}
 	if _, err = f.Write(data); err != nil {
-		return err
+		return false, err
 	}
 	if err = hook(pointTemp, f); err != nil {
 		f.Close()
-		return err
+		return false, err
 	}
 	if err = f.Sync(); err != nil {
-		return err
+		return false, err
 	}
 	if err = f.Close(); err != nil {
-		return err
+		return false, err
 	}
 	if err = hook(pointSync, nil); err != nil {
-		return err
+		return false, err
 	}
 	if err = fsx.Rename(tmp, path); err != nil {
-		return err
+		return false, err
 	}
 	if err = hook(pointRename, nil); err != nil {
-		return err
+		return true, err
 	}
-	return fsx.SyncDir(dir)
+	return true, fsx.SyncDir(dir)
 }
 
 // WriteAtomic is writeAtomic for other team processes that keep their own
@@ -757,11 +768,11 @@ func (s *Store) PutVersion(ver Version, expectPrev uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.items[ver.ItemID] != expectPrev || ver.V != expectPrev+1 {
-		return ErrConflict
+		return fmt.Errorf("%w (%w)", ErrConflict, ErrNotWritten)
 	}
 	sw, err := s.seal(ver.W, wAAD(ver.TeamID, ver.ItemID, ver.V))
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrNotWritten, err)
 	}
 	var e wire.Enc
 	e.Fixed(ver.TeamID[:])
@@ -769,8 +780,11 @@ func (s *Store) PutVersion(ver Version, expectPrev uint64) error {
 	e.U64(ver.V)
 	e.Bytes(ver.Signed)
 	e.Bytes(sw)
-	if err := writeAtomic(s.versionPath(ver.ItemID, ver.V), e.Out()); err != nil {
-		return err
+	if renamed, err := writeAtomicR(s.versionPath(ver.ItemID, ver.V), e.Out()); err != nil {
+		if !renamed {
+			return fmt.Errorf("%w: %w", ErrNotWritten, err)
+		}
+		return err // the version file may be in place (load reads it)
 	}
 	s.items[ver.ItemID] = ver.V
 	return nil

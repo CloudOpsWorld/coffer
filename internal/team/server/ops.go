@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"maps"
 	"time"
 
@@ -414,12 +415,19 @@ func (s *Server) putVersion(ss *session, body []byte, now time.Time) *proto.Erro
 		marked = true
 	}
 	if storeFail != nil && storeFail("put-version") {
-		err = errors.New("injected")
+		err = fmt.Errorf("%w: injected", store.ErrNotWritten)
 	} else {
 		err = s.st.PutVersion(store.Version{TeamID: acc.TeamID, ItemID: acc.ItemID, V: acc.V, Signed: r.Version, W: r.W}, curV)
+		if err == nil && storeFail != nil && storeFail("put-version-written") {
+			err = errors.New("injected after the version reached its place")
+		}
 	}
-	if err != nil && marked {
-		_ = s.st.UnmarkEditUsed(editGrant.ID) // on failure the edit stays spent: safe side
+	// The edit is given back only when the store guarantees the version
+	// was not written (ErrNotWritten: a conflict, or a failure before the
+	// rename). After the rename the version may persist, so the edit
+	// stays spent (fail closed); so does a failed give-back.
+	if err != nil && marked && errors.Is(err, store.ErrNotWritten) {
+		_ = s.st.UnmarkEditUsed(editGrant.ID)
 	}
 	if errors.Is(err, store.ErrConflict) {
 		return proto.Errf(proto.CodeConflict, "put version: the current version moved")
@@ -430,8 +438,10 @@ func (s *Server) putVersion(ss *session, body []byte, now time.Time) *proto.Erro
 	return nil
 }
 
-// storeFail, when set and true for op ("mark-edit", "put-version"), makes
-// that store write of putVersion fail (tests).
+// storeFail, when set and true for op, makes a store write of putVersion
+// fail (tests): "mark-edit" the edit mark, "put-version" the version write
+// before anything is written, "put-version-written" after the version is
+// in place.
 var storeFail func(op string) bool
 
 func (s *Server) isAdminOf(id [32]byte, scope string) bool { return s.scopeAdmins(scope)[id] }

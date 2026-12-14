@@ -87,6 +87,12 @@ func TestAtomicWrites(t *testing.T) {
 			if !errors.Is(errLog, errCrash) || !errors.Is(errVer, errCrash) {
 				t.Fatalf("hook not reached: %v / %v", errLog, errVer)
 			}
+			// ErrNotWritten exactly when the version did not reach its
+			// place (final review m-3: a caller gives back a one-time
+			// edit grant only then).
+			if errors.Is(errVer, ErrNotWritten) != (point != pointRename) {
+				t.Fatalf("PutVersion failing at %s: ErrNotWritten %v", point, errors.Is(errVer, ErrNotWritten))
+			}
 			s.Close()
 
 			s = open(t, dir, k)

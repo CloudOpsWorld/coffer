@@ -2015,7 +2015,40 @@ func TestEditGrantMarkedBeforeVersion(t *testing.T) {
 	if gr, _ := f.s.st.Grant(g); gr.EditUsed || f.s.st.CurrentV(item) != 1 {
 		t.Fatalf("after a failed version write: edit used %v, version %d", gr.EditUsed, f.s.st.CurrentV(item))
 	}
-	// Then it works once.
+	// The write fails after the version reached its place: the edit stays
+	// spent (fail closed), whatever the error.
+	v3, err := items.NewVersion(testTeam, item, "ops", 2, items.TierStandard, []byte("edited too"), f.admins(), f.m1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app3, g3 := f.approve(v1, f.f2, f.m1, 1, items.RightsEdit, time.Hour)
+	storeFail = func(op string) bool { return op == "put-version-written" }
+	f.refused(f.sess(f.m1), proto.TypePutVersion, f.putReq(v3, f.m1, app3.Marshal()), proto.CodeInternal)
+	if gr, _ := f.s.st.Grant(g3); !gr.EditUsed {
+		t.Fatal("the edit was given back although the version may be stored")
+	}
+	storeFail = nil
+	if f.s.st.CurrentV(item) != 2 {
+		t.Fatalf("version %d", f.s.st.CurrentV(item))
+	}
+	_, _ = v2, app
+}
+
+// TestEditGrantMarkedBeforeVersionRetry: after a not-written failure the
+// edit can be used once.
+func TestEditGrantMarkedBeforeVersionRetry(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	item := [16]byte{0x24}
+	v1 := f.putItem(item, "ops", items.TierStandard)
+	app, g := f.approve(v1, f.f2, f.m1, 1, items.RightsEdit, time.Hour)
+	v2, err := items.NewVersion(testTeam, item, "ops", 2, items.TierStandard, []byte("edited"), f.admins(), f.m1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { storeFail = nil }()
+	storeFail = func(op string) bool { return op == "put-version" }
+	f.refused(f.sess(f.m1), proto.TypePutVersion, f.putReq(v2, f.m1, app.Marshal()), proto.CodeInternal)
 	storeFail = nil
 	f.ok(f.sess(f.m1), proto.TypePutVersion, f.putReq(v2, f.m1, app.Marshal()))
 	if gr, _ := f.s.st.Grant(g); !gr.EditUsed || f.s.st.CurrentV(item) != 2 {
