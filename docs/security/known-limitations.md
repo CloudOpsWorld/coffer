@@ -1929,6 +1929,25 @@ only after replaying and checking the whole team log itself. Its limits:
   to a later plan.
 - **A witness offline for more than 24 hours after a knock rotation** (30
   days, or a removal) needs a fresh witness code.
+- **What a witness operator sees (final review m-2).** A witness replays
+  the whole team log, so it reads everything the log holds in the clear:
+  the team, scope and member names, roles, public keys, the node and
+  witness sets, and when each change was made. It also holds the current
+  knock key in the clear (above), so it can pass the knock and, like any
+  key holder, fill the knock nonce cache (§50). It has no item
+  operations and no encryption key in the log, so it never sees an
+  item, a version, a grant, a reason or a mailbox.
+- **Log consistency rests on the witness quorum.** Clients accept a head
+  only with the witnesses' quorum of signatures, and each witness checks
+  that every head extends the last one it signed. But clients do not
+  compare heads with each other (no client gossip in this release), so a
+  server that colludes with a quorum of witnesses (one witness, at
+  quorum 1) can show different clients different, internally consistent
+  logs: for example hide a member removal from some clients. Each
+  client's anchor still refuses a log that does not extend the one it
+  accepted before, so a split view is caught as soon as one client sees
+  both branches. Operators: run witnesses on hosts the server operator
+  does not control, and use a quorum above 1.
 
 ## 44. Team sharing: what the design cannot prevent (spec §13)
 
@@ -1951,6 +1970,7 @@ has not been built; it is not a claim that the risk is covered.
 | A removed admin keeps an old share | With `k` = 1 each admin's share of a version is `a_v` itself. A removed admin keeps `a_v` of every version written while they were an admin; with a `W_v` (which the server releases only against a grant, sealed to the grantee) that opens the version. An edit makes a new version whose `a` is split to the current admins only. | Background re-share and bulk rotation (spec §6.5): until an item is edited, its current version stays openable by a removed admin who obtains its `W_v` (for example from a colluding grantee or the server host) |
 | Someone is coerced into unlocking | Per-use audit; short grants. | The emergency stop (spec §11.3; ruling R12) |
 | A recipient copies a team item with a modified coffer | A member gets only what was granted to them, and every grant is audited. | Must-lock and no-reshare (spec §8) are not in this release |
+| A witness operator, or the server colluding with witnesses | A witness sees the team log in the clear (names, roles, public keys) and the current knock key, never item data (§43). A split view needs the server and a quorum of witnesses together; each client's anchor refuses a log that does not extend the one it accepted. | Client gossip of heads (so split views are detected without one client seeing both branches) |
 | Metadata seen by the server | Item names, field names and contents, and request and approval reasons (§53), are encrypted end to end. The server sees who connects and when, item, version and grant ids, sizes (including a reason's length and how many recipients it has), grant windows and use counts, tiers, and the team log in the clear: team, scope and member names and roles. | — |
 | A flaw in our own code | Standard primitives only (Ed25519, X-Wing, HKDF-SHA-256, AES-256-GCM, HMAC-SHA-384, SHA-256 Merkle trees per RFC 9162, TLS 1.3 from the Go standard library). The server and every client check each rule (grant validity, log rules, heads). Fuzz tests cover every decoder reachable before authentication. | **The independent cryptographic review and penetration test** required before release (spec §16) has not been done. |
 
@@ -2133,9 +2153,14 @@ source between accept and the end of the handshake
 connections are closed at once without a byte, like a failed knock.
 Consequences:
 
-- **A team behind one NAT address shares one budget.** Each `coffer team`
-  command opens one to three connections (every team operation dials
-  anew), and each witness one per poll. Many members working at the same
+- **A team behind one NAT address shares one budget.** Every team
+  operation dials anew, so each `coffer team` command opens one to four
+  connections. `coffer team get` and `coffer team copy` open up to four:
+  the item list (to find the item by name), the item list again inside
+  the use (to check the version is still current), the `W_v` fetch (when
+  the grant's parts are not cached) and the signed audit event sent to
+  the server. The agent's background sync adds one per sync, and each
+  witness one per poll. Many members working at the same
   moment from one office address can have connections dropped; the
   client then reports "the server did not answer (wrong address, wrong
   knock key, the clock is off by more than 90 seconds: check the system
@@ -2154,7 +2179,8 @@ Consequences:
   current knock key can add entries (the tag is checked first), and the
   rate limit above keeps one source to about 920 entries in 180 s, so
   filling the global cache takes a key holder (a member, a removed member
-  within §48's window, or a holder of an open invite code) with roughly 70
+  within §48's window, a holder of an open invite code, or a witness
+  operator: witnesses get the current key in the clear, §43) with roughly 70
   or more source addresses. Such a holder can then deny the port to
   everyone, for as long as they keep it full (carry-forward N8).
 - The server needs `Accept` called promptly and every connection given a
@@ -2209,6 +2235,20 @@ Limits, beyond those of §41 and §6:
 - The identity private keys are stored in the vault as hidden internal
   items, protected like any vault secret (device key and passphrase); they
   are not separately TPM-sealed.
+- **Backups and transfers carry the team identity (final review m-5).**
+  A vault backup and a device transfer (`vault/backup.go`,
+  `ExportForTransfer`) re-seal the whole vault body, internal items
+  included: the team identity keys, the knock key, held grants, and the
+  fork-detection anchor. Restoring an old backup therefore clones the
+  identity (the same member keys on the restored device) and rolls the
+  anchor back to the backup's log position, so the client accepts any
+  log that extends that older head, not the newer one it had seen. A
+  transfer leaves two devices holding the same team identity until the
+  old vault is destroyed. Both copies are one member to the server: the
+  old one cannot be removed without the new one. Treat backups and
+  transfer files like the identity itself; if a copy may be out of your
+  control, have the member removed and admitted again with a new
+  identity (a new invite).
 
 ## 53. Smaller team-sharing limits
 
@@ -2239,8 +2279,16 @@ Limits, beyond those of §41 and §6:
     reason. Their cap is separate from the body caps.
   - The server stores the approval's envelopes with the grant. Each
     recipient's mail (and so their inbox entry) carries the signed body
-    and only that recipient's envelope, so the 16 KiB mail and 64 KiB
-    inbox limits hold.
+    and only that recipient's envelope, so one entry stays far below the
+    16 KiB mail limit (`proto.MaxMailBody`). The inbox is capped by count
+    (256 requests, 64 join requests, 32 alarms; the oldest drop first)
+    and saved in one vault file field of at most 1 MiB
+    (`vault.MaxFileValue`). With every list full of the largest entries
+    the client accepts (a verified request with one envelope is at most
+    2505 bytes, a join request 2496, a witness alarm 2772) the inbox is
+    at most 891 149 bytes, inside the field (tested:
+    `TestTeamInboxFitsItsField`), so a flood of requests cannot make the
+    team state unsavable.
   - Admins see request reasons in `coffer team requests` and in the
     approve prompt. The grantee sees the approval reason in
     `coffer team grants`. Both are cleaned for display.
