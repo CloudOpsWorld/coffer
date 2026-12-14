@@ -586,6 +586,13 @@ func TestResponseSecretWiped(t *testing.T) {
 			t.Fatalf("%s: %q %v", f, v, err)
 		}
 	}
+	// afterResponse runs after the response is written, so the client can
+	// have the last answer before the hook has seen it. serveConn answers
+	// one request at a time per connection: once the next request on this
+	// connection is answered, the hook has run for every earlier one.
+	if _, err := c.Status(); err != nil {
+		t.Fatal(err)
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	n := 0

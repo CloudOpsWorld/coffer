@@ -925,6 +925,11 @@ func TestNoSecretsInAuditOrErrors(t *testing.T) {
 	c.Put(PutArgs{Name: "y", Type: "custom", Fields: []FieldSpec{fs("k", vault.KindPassword, vault.LevelLocked)}},
 		map[string][]byte{"k": lockVal}, nil, shortPW)
 
+	// The hook runs after each response is written: one more round trip on
+	// this connection makes sure it saw the last answer above.
+	if _, err := c.Status(); err != nil {
+		t.Fatal(err)
+	}
 	log, err := os.ReadFile(le.logPath)
 	if err != nil {
 		t.Fatal(err)
