@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"coffer/internal/ipc/ipctest"
 )
 
 func checkOnlyCurrentUser(t *testing.T, _ net.Listener, name string) {
@@ -32,7 +34,7 @@ func checkOnlyCurrentUser(t *testing.T, _ net.Listener, name string) {
 }
 
 func TestLooseExistingDirTightened(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "loose")
+	dir := filepath.Join(ipctest.Dir(t), "loose")
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +51,7 @@ func TestLooseExistingDirTightened(t *testing.T) {
 }
 
 func TestStaleSocketReplaced(t *testing.T) {
-	name := filepath.Join(t.TempDir(), "s", "a.sock")
+	name := filepath.Join(ipctest.Dir(t), "s", "a.sock")
 	l, err := Listen(name)
 	if err != nil {
 		t.Fatal(err)
@@ -73,7 +75,7 @@ func TestStaleSocketReplaced(t *testing.T) {
 // even if the first does not answer (its lock is held), never replacing
 // the live socket; a closed listener removes only its own socket file.
 func TestListenLockedByLiveListener(t *testing.T) {
-	name := filepath.Join(t.TempDir(), "s", "a.sock")
+	name := filepath.Join(ipctest.Dir(t), "s", "a.sock")
 	l, err := Listen(name)
 	if err != nil {
 		t.Fatal(err)

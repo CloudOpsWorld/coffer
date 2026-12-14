@@ -12,10 +12,13 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"coffer/internal/ipc/ipctest"
 )
 
 // testName returns a fresh endpoint name: a pipe name on Windows, a socket
-// path inside a not-yet-existing directory elsewhere (Listen creates it).
+// path inside a not-yet-existing directory elsewhere (Listen creates it),
+// under a short directory (t.TempDir can exceed sun_path on macOS).
 func testName(t *testing.T) string {
 	t.Helper()
 	b := make([]byte, 6)
@@ -23,7 +26,7 @@ func testName(t *testing.T) string {
 	if runtime.GOOS == "windows" {
 		return "coffer-test-" + hex.EncodeToString(b)
 	}
-	return filepath.Join(t.TempDir(), "s", "a.sock")
+	return filepath.Join(ipctest.Dir(t), "s", "a.sock")
 }
 
 func listen(t *testing.T) (net.Listener, string) {

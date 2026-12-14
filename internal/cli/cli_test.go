@@ -22,6 +22,7 @@ import (
 	"coffer/internal/hw"
 	"coffer/internal/hw/soft"
 	"coffer/internal/ipc"
+	"coffer/internal/ipc/ipctest"
 	"coffer/internal/store"
 )
 
@@ -83,15 +84,21 @@ type harness struct {
 	noPipedKey bool
 	keyFile    string
 	stdinTTY   bool // Env.StdinTTY
+
+	served chan struct{} // closed when the current agent's Serve has returned and its listener is closed
 }
 
-func testEndpoint(dir string) string {
+// testEndpoint returns a fresh agent endpoint: a pipe name on Windows,
+// else a socket in a short directory (t.TempDir can exceed sun_path on
+// macOS).
+func testEndpoint(t *testing.T) string {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		b := make([]byte, 6)
 		rand.Read(b)
 		return "coffer-cli-test-" + hex.EncodeToString(b)
 	}
-	return filepath.Join(dir, "s", "agent.sock")
+	return filepath.Join(ipctest.Dir(t), "s", "agent.sock")
 }
 
 func newHarness(t *testing.T) *harness {
@@ -110,9 +117,21 @@ func newHarnessOpt(t *testing.T, serverOpt func(*agent.Server)) *harness {
 	return h
 }
 
+// startAgent starts an in-process agent on a fresh endpoint. A restart
+// (after `agent stop` or a restore stopped the previous one) first waits
+// for the previous agent to finish: `agent stop` returns once the endpoint
+// refuses connections, which is before Serve has returned, written its
+// last audit entries and released the endpoint lock.
 func (h *harness) startAgent() {
 	t := h.t
-	h.sock = testEndpoint(h.home)
+	if h.served != nil {
+		select {
+		case <-h.served:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the previous agent did not stop")
+		}
+	}
+	h.sock = testEndpoint(t)
 	l, err := ipc.Listen(h.sock)
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
@@ -124,12 +143,19 @@ func (h *harness) startAgent() {
 		h.serverOpt(srv)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- srv.Serve(ctx) }()
+	served := make(chan struct{})
+	h.served = served
+	var serveErr error
+	go func() {
+		serveErr = srv.Serve(ctx)
+		l.Close() // waits for Serve's own Close to release the endpoint lock
+		close(served)
+	}()
 	t.Cleanup(func() {
 		cancel()
-		if err := <-done; err != nil {
-			t.Errorf("Serve: %v", err)
+		<-served
+		if serveErr != nil {
+			t.Errorf("Serve: %v", serveErr)
 		}
 	})
 }

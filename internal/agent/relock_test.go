@@ -15,6 +15,7 @@ import (
 	"coffer/internal/hw"
 	"coffer/internal/hw/soft"
 	"coffer/internal/ipc"
+	"coffer/internal/ipc/ipctest"
 	"coffer/internal/store"
 	"coffer/internal/vault"
 )
@@ -121,7 +122,7 @@ func TestAutoSpawnWithOSPresence(t *testing.T) {
 	if hw.NeedsTerminal(fakeOSPresence{}) {
 		t.Fatal("an OS presence must not need a terminal")
 	}
-	t.Setenv("COFFER_HOME", t.TempDir())
+	t.Setenv("COFFER_HOME", ipctest.Dir(t)) // the socket goes in it: short (sun_path)
 	sock, err := store.SocketPath()
 	if err != nil {
 		t.Fatal(err)
@@ -216,7 +217,7 @@ func TestUnlockAuditMigrated(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	sock := endpoint(t, dir)
+	sock := endpoint(t)
 	l, err := ipc.Listen(sock)
 	if err != nil {
 		t.Fatal(err)
@@ -290,7 +291,7 @@ func TestDeviceUpgrade(t *testing.T) {
 	fake := soft.NewFakeHardware()
 	hc := &kindCounter{Counter: soft.NewCounter(filepath.Join(dir, "hw")), prev: softCtr}
 	p := &switchPresence{}
-	sock := endpoint(t, dir)
+	sock := endpoint(t)
 	l, err := ipc.Listen(sock)
 	if err != nil {
 		t.Fatal(err)

@@ -512,7 +512,7 @@ func TestServeStopWhileSaveStuck(t *testing.T) {
 	if err := os.WriteFile(vp, b, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	sock := endpoint(t, dir)
+	sock := endpoint(t)
 	l, err := ipc.Listen(sock)
 	if err != nil {
 		t.Fatal(err)
@@ -666,7 +666,7 @@ func TestServeStopBoundedWhenLogHung(t *testing.T) {
 	if err := os.WriteFile(vp, b, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	sock := endpoint(t, dir)
+	sock := endpoint(t)
 	l, err := ipc.Listen(sock)
 	if err != nil {
 		t.Fatal(err)

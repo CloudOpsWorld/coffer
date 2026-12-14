@@ -23,6 +23,7 @@ import (
 	"coffer/internal/hw"
 	"coffer/internal/hw/soft"
 	"coffer/internal/ipc"
+	"coffer/internal/ipc/ipctest"
 	"coffer/internal/policy"
 	"coffer/internal/vault"
 )
@@ -36,13 +37,16 @@ type env struct {
 	srv                           *Server
 }
 
-func endpoint(t *testing.T, dir string) string {
+// endpoint returns a fresh agent endpoint: a pipe name on Windows, else a
+// socket in a short directory (t.TempDir can exceed sun_path on macOS).
+func endpoint(t *testing.T) string {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		b := make([]byte, 6)
 		rand.Read(b)
 		return "coffer-agent-test-" + hex.EncodeToString(b)
 	}
-	return filepath.Join(dir, "s", "agent.sock")
+	return filepath.Join(ipctest.Dir(t), "s", "agent.sock")
 }
 
 // newEnv creates a vault with one password item ("github" = "hunter2") and
@@ -64,7 +68,7 @@ func newEnv(t *testing.T, p hw.Presence, idle time.Duration, opts ...func(*Serve
 		t.Fatal(err)
 	}
 	v.Close()
-	e.sock = endpoint(t, dir)
+	e.sock = endpoint(t)
 	l, err := ipc.Listen(e.sock)
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
@@ -504,8 +508,7 @@ func TestTamperedLogQuarantinedOnUnlock(t *testing.T) {
 }
 
 func TestEnsureRunningSpawnsOnce(t *testing.T) {
-	dir := t.TempDir()
-	name := endpoint(t, dir)
+	name := endpoint(t)
 	spawned := 0
 	var e *env
 	spawn := func() error {
@@ -535,8 +538,7 @@ func TestEnsureRunningSpawnsOnce(t *testing.T) {
 // detached agent: no spawn, and the error is ErrPresenceUnavailable. A
 // running agent is still used.
 func TestEnsureRunningNoSpawnForTerminalPresence(t *testing.T) {
-	dir := t.TempDir()
-	name := endpoint(t, dir)
+	name := endpoint(t)
 	spawn := func() error { t.Fatal("spawned an agent for a terminal-only presence"); return nil }
 	if _, err := ensureRunning(name, spawn, false, time.Second); !errors.Is(err, ErrPresenceUnavailable) {
 		t.Fatalf("ensureRunning without spawning = %v, want ErrPresenceUnavailable", err)
