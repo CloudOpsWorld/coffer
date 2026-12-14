@@ -133,7 +133,7 @@ func TestValidGrantRules(t *testing.T) {
 		{"expired", std, []wire.Signed{approve(t, std, w.sa, w.m1.Public(), expired)}, now, DefaultCeilings, ErrExpired},
 		{"not yet valid", std, []wire.Signed{approve(t, std, w.sa, w.m1.Public(), notYet)}, now, DefaultCeilings, ErrExpired},
 		{"inverted window", std, []wire.Signed{approve(t, std, w.sa, w.m1.Public(), inverted)}, now, DefaultCeilings, ErrExpired},
-		{"zero uses", std, []wire.Signed{approve(t, std, w.sa, w.m1.Public(), noUses)}, now, DefaultCeilings, ErrExpired},
+		{"zero uses is unlimited (R33)", std, []wire.Signed{approve(t, std, w.sa, w.m1.Public(), noUses)}, now, DefaultCeilings, nil},
 		{"self approval", std, []wire.Signed{approve(t, std, w.ta1, w.ta1.Public(), base)}, now, DefaultCeilings, ErrSelfApproval},
 		{"member approver", std, []wire.Signed{forge(w.m2, std, w.m1, base)}, now, DefaultCeilings, ErrNotAdmin},
 		{"other-scope approver", std, []wire.Signed{forge(w.eng, std, w.m1, base)}, now, DefaultCeilings, ErrNotAdmin},

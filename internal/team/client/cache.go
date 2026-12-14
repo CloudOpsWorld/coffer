@@ -27,9 +27,11 @@ type Grant struct {
 	SealedW  []byte // nil until cached
 }
 
-// Cacheable reports whether the grant's parts may be kept between uses:
-// a grant of more than one use (top items are not implemented; spec §6.4).
-func (g *Grant) Cacheable() bool { return g.Uses > 1 }
+// Cacheable reports whether the grant's parts may be kept between uses
+// (R33): only a grant without a use count (Uses 0, unlimited until
+// NotAfter). A counted grant fetches W at every use, so the server
+// enforces the count.
+func (g *Grant) Cacheable() bool { return g.Uses == 0 }
 
 // public returns g without its secret parts.
 func (g Grant) public() Grant {

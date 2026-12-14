@@ -467,7 +467,7 @@ type verified struct {
 // Sync are capped. Handover heads are checked at their sizes; when the
 // server's handovers run out before a second witness change (it pages
 // them, MaxHandovers), the walk stops at the last handover accepted and
-// the caller commits that much and asks again (A3).
+// the caller asks again from there, still in memory (A3).
 type walker struct {
 	c         *Client
 	v         *verified
@@ -666,17 +666,6 @@ func (v *verified) noteKeys(e teamlog.Entry) {
 	}
 }
 
-// commitPartialLocked installs a log verified up to a handover head:
-// the state, leaves and anchor move on, the head and lastSync do not (a
-// handover head is not fresh). c.mu held.
-func (c *Client) commitPartialLocked(v *verified) {
-	c.st, c.leaves, c.hashes = v.st, v.leaves, v.hashes
-	maps.Copy(c.keyHist, v.keys)
-	maps.Copy(c.nameHist, v.names)
-	maps.Copy(c.witHist, v.wits)
-	c.anchor = Anchor{Size: v.head.Head.Size, Root: v.head.Head.Root}
-}
-
 // commit installs a verified log. Call with c.mu held.
 func (c *Client) commitLocked(v *verified, now time.Time) {
 	c.st, c.head, c.leaves, c.hashes = v.st, &v.head, v.leaves, v.hashes
@@ -720,9 +709,10 @@ const maxHandoverPages = 1 << 10
 
 // fetchVerified asks for the newest head (and, with mail, the mailbox from
 // cursor) and verifies the log up to it on b. When the server pages its
-// handover heads, the log up to the last handover accepted is committed
-// (state, leaves, anchor; not the head, which is not fresh) and the walk
-// goes on from there. Every refusal is audited.
+// handover heads, the walk goes on from the last handover accepted, in
+// memory: nothing is committed until the newest head verifies, and the
+// anchor checked is the original one throughout. Every refusal is
+// audited.
 func (c *Client) fetchVerified(s *session, b snapshot, cursor uint64) (*verified, proto.SyncResp, error) {
 	v, r, err := c.fetchPages(s, b, cursor)
 	if err != nil && !errors.Is(err, ErrLocked) && c.life.Err() == nil && (errors.Is(err, ErrHead) || errors.Is(err, ErrNoHead)) {
@@ -732,6 +722,8 @@ func (c *Client) fetchVerified(s *session, b snapshot, cursor uint64) (*verified
 }
 
 func (c *Client) fetchPages(s *session, b snapshot, cursor uint64) (*verified, proto.SyncResp, error) {
+	// Key, name and witness history proved by earlier pages.
+	keys, names, wits := map[[32]byte]identity.Public{}, map[[32]byte]string{}, map[[32]byte]ed25519.PublicKey{}
 	for range maxHandoverPages {
 		rb, err := s.call(proto.TypeSync, proto.Sync{SinceSize: uint64(len(b.leaves)), Cursor: cursor}.Marshal())
 		if err != nil {
@@ -754,17 +746,33 @@ func (c *Client) fetchPages(s *session, b snapshot, cursor uint64) (*verified, p
 		}
 		if !stop {
 			v, err := w.finish(*r.Head)
+			if v != nil {
+				for k, x := range keys {
+					if _, ok := v.keys[k]; !ok {
+						v.keys[k] = x
+					}
+				}
+				for k, x := range names {
+					if _, ok := v.names[k]; !ok {
+						v.names[k] = x
+					}
+				}
+				maps.Copy(v.wits, wits)
+			}
 			return v, r, err
 		}
-		// Paged: keep what the handovers proved, and ask again from there.
-		c.mu.Lock()
+		// Paged: go on from the last handover accepted, in memory only.
+		// Nothing is committed until the newest head verifies, and the
+		// original anchor stays the one checked on every page and at the
+		// end, so paging can never lower it.
+		h := w.handed
+		maps.Copy(keys, h.keys)
+		maps.Copy(names, h.names)
+		maps.Copy(wits, h.wits)
+		b = snapshot{st: h.st, leaves: h.leaves, hashes: h.hashes, anchor: b.anchor, cursor: b.cursor}
 		if c.life.Err() != nil {
-			c.mu.Unlock()
 			return nil, r, ErrLocked
 		}
-		c.commitPartialLocked(w.handed)
-		c.mu.Unlock()
-		b = c.snap()
 	}
 	return nil, proto.SyncResp{}, fmt.Errorf("%w: handover pages do not end", ErrHead)
 }

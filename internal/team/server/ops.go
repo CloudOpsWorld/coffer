@@ -653,7 +653,7 @@ func (s *Server) fetchW(ss *session, body []byte, now time.Time) ([]byte, *proto
 	if _, err := items.ValidGrant(s.cur, ver, []wire.Signed{sa}, now, nil); err != nil {
 		return nil, itemErr(err)
 	}
-	if g.Uses >= app.Uses {
+	if app.Uses != 0 && g.Uses >= app.Uses { // 0: unlimited within the window (R33)
 		return nil, proto.Errf(proto.CodeExhausted, "fetch: no uses left")
 	}
 	m := s.cur.Members[ss.id] // a member: ValidGrant checked the grantee

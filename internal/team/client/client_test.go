@@ -264,7 +264,7 @@ func TestClientFlow(t *testing.T) {
 	if _, err := tm.cl["carol"].Use(ctx(t), id); !errors.Is(err, ErrNoGrant) {
 		t.Fatalf("use without grant: %v", err)
 	}
-	tm.grant("carol", "alice", id, time.Hour, 10)
+	tm.grant("carol", "alice", id, time.Hour, 0) // unlimited: cached (R33)
 	o, err := tm.cl["carol"].Use(ctx(t), id)
 	if err != nil || string(o.Secret) != "hunter2" || o.Name != "db password" || !o.Fetched || !o.Cached {
 		t.Fatalf("use: %+v %v", o, err)
@@ -272,6 +272,22 @@ func TestClientFlow(t *testing.T) {
 	o, err = tm.cl["carol"].Use(ctx(t), id)
 	if err != nil || string(o.Secret) != "hunter2" || o.Fetched {
 		t.Fatalf("cached use: %+v %v", o, err)
+	}
+	// A counted grant is never cached: every use fetches W, so the server
+	// counts them (R33).
+	id2, _, err := tm.cl["alice"].PutVersion(ctx(t), "ops", "api key", items.TierStandard, content("k2"), nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tm.grant("carol", "alice", id2, time.Hour, 2)
+	for i := range 2 {
+		o, err := tm.cl["carol"].Use(ctx(t), id2)
+		if err != nil || string(o.Secret) != "k2" || !o.Fetched || o.Cached {
+			t.Fatalf("counted use %d: %+v %v", i, o, err)
+		}
+	}
+	if _, err := tm.cl["carol"].Use(ctx(t), id2); err == nil {
+		t.Fatal("a third use of a two-use grant")
 	}
 }
 
@@ -750,5 +766,78 @@ func TestClientSyncBytesCapped(t *testing.T) {
 	}
 	if c.State() != nil {
 		t.Fatal("state changed")
+	}
+}
+
+// TestClientDescribeKeySets (R32): a witness-set or node-set change is
+// described against the verified state with every key that enters and
+// leaves (fingerprint; role and address for nodes) and the new quorum.
+func TestClientDescribeKeySets(t *testing.T) {
+	tm := newTeam(t)
+	c := tm.cl["alice"]
+	st := c.State()
+	oldW := tm.f.WitnessKeys()[0]
+	nw, _, _ := ed25519.GenerateKey(rand.Reader)
+	d := c.Describe(st, teamlog.Entry{Kind: teamlog.KindWitnessSet,
+		Body: teamlog.WitnessSet{Witnesses: []ed25519.PublicKey{oldW, nw}, Quorum: 2}.Marshal()})
+	for _, want := range []string{"quorum 2 of 2 (was 1 of 1)", "ADD witness " + KeyFingerprint(nw)} {
+		if !strings.Contains(d, want) {
+			t.Errorf("witness change %q lacks %q", d, want)
+		}
+	}
+	if strings.Contains(d, "REMOVE") {
+		t.Errorf("witness change %q removes nothing", d)
+	}
+	d = c.Describe(st, teamlog.Entry{Kind: teamlog.KindWitnessSet,
+		Body: teamlog.WitnessSet{Witnesses: []ed25519.PublicKey{nw}, Quorum: 1}.Marshal()})
+	if !strings.Contains(d, "REMOVE witness "+KeyFingerprint(oldW)) || !strings.Contains(d, "ADD witness "+KeyFingerprint(nw)) {
+		t.Errorf("witness swap %q", d)
+	}
+	nn, _, _ := ed25519.GenerateKey(rand.Reader)
+	d = c.Describe(st, teamlog.Entry{Kind: teamlog.KindNodeSet, Body: teamlog.NodeSet{Nodes: []teamlog.Node{
+		{Key: tm.f.Node, Role: teamlog.RoleLog, Addr: "127.0.0.1:9"}, {Key: nn, Role: teamlog.RoleFront, Addr: "10.0.0.2:443"}}}.Marshal()})
+	for _, want := range []string{"ADD node " + KeyFingerprint(nn) + " (front at 10.0.0.2:443)",
+		"CHANGE node " + KeyFingerprint(tm.f.Node) + " (log at " + tm.f.Addr + ") to log at 127.0.0.1:9"} {
+		if !strings.Contains(d, want) {
+			t.Errorf("node change %q lacks %q", d, want)
+		}
+	}
+	if d := c.Describe(nil, teamlog.Entry{Kind: teamlog.KindWitnessSet,
+		Body: teamlog.WitnessSet{Witnesses: []ed25519.PublicKey{nw}, Quorum: 1}.Marshal()}); !strings.Contains(d, "NOT CHECKED") {
+		t.Errorf("unverified state: %q", d)
+	}
+}
+
+// TestClientPagingKeepsAnchor: paging through handover heads never lowers
+// the anchor: a client anchored at the newest size is refused a log whose
+// prefix differs (a fork) even when the server pages its handovers, and
+// its anchor is unchanged.
+func TestClientPagingKeepsAnchor(t *testing.T) {
+	tm := newTeam(t)
+	var edit func(r *proto.SyncResp)
+	tm.dial = func(ctx context.Context, addr string, s crypto.Signer, node ed25519.PublicKey, knock []byte) (Conn, error) {
+		c, err := Dial(ctx, addr, s, node, knock)
+		if err != nil {
+			return nil, err
+		}
+		return &forging{Conn: c, edit: edit}, nil
+	}
+	for range 3 {
+		tm.swapWitness()
+	}
+	a := tm.cl["alice"].Anchor()
+	fork := a
+	fork.Root[0] ^= 1
+	edit = func(r *proto.SyncResp) {
+		if len(r.Handovers) > 1 {
+			r.Handovers = r.Handovers[:1]
+		}
+	}
+	c := tm.extra("bob", fork)
+	if _, err := c.Sync(ctx(t)); !errors.Is(err, ErrHead) || !strings.Contains(err.Error(), "fork") {
+		t.Fatalf("forked log under paging: %v", err)
+	}
+	if c.Anchor() != fork || c.State() != nil {
+		t.Fatalf("anchor or state changed: %+v", c.Anchor())
 	}
 }

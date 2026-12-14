@@ -55,8 +55,8 @@ type Approval struct {
 	Scope               string
 	Grantee             [32]byte
 	NotBefore, NotAfter int64
-	Uses                uint32
-	Rights              uint8 /*1 use, 2 use+edit*/
+	Uses                uint32 // 0: unlimited until NotAfter (R33); else the server counts them
+	Rights              uint8  /*1 use, 2 use+edit*/
 	Reason              string
 	Approver            [32]byte
 	ShareToGrantee      []byte
@@ -265,8 +265,9 @@ func ceilingFor(tier Tier, ceiling map[Tier]time.Duration) (time.Duration, error
 //   - the approver is an admin of ver.Scope: a scope admin or a team admin
 //     (ErrNotAdmin);
 //   - the grantee is a member of ver.Scope or an admin of it (ErrNotMember);
-//   - NotBefore < NotAfter, NotBefore ≤ now < NotAfter, Uses > 0
-//     (ErrExpired);
+//   - NotBefore < NotAfter, NotBefore ≤ now < NotAfter (ErrExpired);
+//     Uses 0 is unlimited within the window (R33), else the server counts
+//     the releases;
 //   - for sensitive, a reason that is not blank (ErrReasonRequired);
 //   - NotAfter − NotBefore ≤ the tier ceiling (ErrCeiling).
 //
@@ -320,9 +321,6 @@ func ValidGrant(st *teamlog.State, ver Version, apps []wire.Signed, now time.Tim
 	t := now.Unix()
 	if app.NotBefore >= app.NotAfter || t < app.NotBefore || t >= app.NotAfter {
 		return Approval{}, fmt.Errorf("%w: window", ErrExpired)
-	}
-	if app.Uses == 0 {
-		return Approval{}, fmt.Errorf("%w: no uses", ErrExpired)
 	}
 	if ver.Tier == TierSensitive && strings.TrimSpace(app.Reason) == "" {
 		return Approval{}, ErrReasonRequired

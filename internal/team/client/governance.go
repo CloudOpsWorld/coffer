@@ -5,9 +5,11 @@ import (
 	"context"
 	"crypto"
 	"crypto/ed25519"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"coffer/internal/team/identity"
@@ -249,15 +251,100 @@ func (c *Client) Describe(st *teamlog.State, e teamlog.Entry) string {
 	case teamlog.KindNodeSet:
 		var b teamlog.NodeSet
 		if b.Unmarshal(e.Body) == nil {
-			return fmt.Sprintf("replace the server node set (%d nodes)", len(b.Nodes))
+			return describeNodes(st, b.Nodes)
 		}
 	case teamlog.KindWitnessSet:
 		var b teamlog.WitnessSet
 		if b.Unmarshal(e.Body) == nil {
-			return fmt.Sprintf("replace the witness set (%d witnesses, quorum %d)", len(b.Witnesses), b.Quorum)
+			return describeWitnesses(st, b.Witnesses, b.Quorum)
 		}
 	}
 	return fmt.Sprintf("a %s entry that does not decode", e.Kind)
+}
+
+// KeyFingerprint names a server or witness key in prompts: its key id's
+// first 16 bytes in groups of four hex digits.
+func KeyFingerprint(k ed25519.PublicKey) string {
+	id := wire.KeyID(k)
+	h := hex.EncodeToString(id[:16])
+	var parts []string
+	for i := 0; i < len(h); i += 4 {
+		parts = append(parts, h[i:i+4])
+	}
+	return strings.Join(parts, " ")
+}
+
+func roleName(r uint8) string {
+	switch r {
+	case teamlog.RoleFront:
+		return "front"
+	case teamlog.RoleShard:
+		return "shard"
+	case teamlog.RoleLog:
+		return "log"
+	}
+	return fmt.Sprintf("role %d", r)
+}
+
+// describeWitnesses lists, against the verified state, every witness key
+// that enters and leaves and the new quorum (R32).
+func describeWitnesses(st *teamlog.State, next []ed25519.PublicKey, quorum uint8) string {
+	if st == nil {
+		return "replace the witness set (NOT CHECKED: no verified state to compare with; sync first)"
+	}
+	old := map[[32]byte]bool{}
+	for _, k := range st.Witnesses {
+		old[wire.KeyID(k)] = true
+	}
+	nw := map[[32]byte]bool{}
+	var b strings.Builder
+	fmt.Fprintf(&b, "replace the witness set: quorum %d of %d (was %d of %d)", quorum, len(next), st.Quorum, len(st.Witnesses))
+	for _, k := range next {
+		nw[wire.KeyID(k)] = true
+		if !old[wire.KeyID(k)] {
+			fmt.Fprintf(&b, "; ADD witness %s", KeyFingerprint(k))
+		}
+	}
+	for _, k := range st.Witnesses {
+		if !nw[wire.KeyID(k)] {
+			fmt.Fprintf(&b, "; REMOVE witness %s", KeyFingerprint(k))
+		}
+	}
+	return b.String()
+}
+
+// describeNodes lists, against the verified state, every server node that
+// enters, leaves or changes role or address (R32).
+func describeNodes(st *teamlog.State, next []teamlog.Node) string {
+	if st == nil {
+		return "replace the server node set (NOT CHECKED: no verified state to compare with; sync first)"
+	}
+	node := func(n teamlog.Node) string {
+		return fmt.Sprintf("%s (%s at %s)", KeyFingerprint(n.Key), roleName(n.Role), n.Addr)
+	}
+	old := map[[32]byte]teamlog.Node{}
+	for _, n := range st.Nodes {
+		old[wire.KeyID(n.Key)] = n
+	}
+	nw := map[[32]byte]bool{}
+	var b strings.Builder
+	fmt.Fprintf(&b, "replace the server node set: %d nodes (was %d)", len(next), len(st.Nodes))
+	for _, n := range next {
+		id := wire.KeyID(n.Key)
+		nw[id] = true
+		switch o, ok := old[id]; {
+		case !ok:
+			fmt.Fprintf(&b, "; ADD node %s", node(n))
+		case o.Role != n.Role || o.Addr != n.Addr:
+			fmt.Fprintf(&b, "; CHANGE node %s to %s at %s", node(o), roleName(n.Role), n.Addr)
+		}
+	}
+	for _, n := range st.Nodes {
+		if !nw[wire.KeyID(n.Key)] {
+			fmt.Fprintf(&b, "; REMOVE node %s", node(n))
+		}
+	}
+	return b.String()
 }
 
 // ---- founding and joining (no Client yet) ----
