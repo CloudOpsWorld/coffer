@@ -33,6 +33,7 @@ const (
 	KindScopeDelete
 	KindNodeSet
 	KindWitnessSet
+	KindPolicySet
 )
 
 var kindNames = map[Kind]string{
@@ -47,6 +48,7 @@ var kindNames = map[Kind]string{
 	KindScopeDelete:      "scope-delete",
 	KindNodeSet:          "node-set",
 	KindWitnessSet:       "witness-set",
+	KindPolicySet:        "policy-set",
 }
 
 // Known reports whether k is a kind this version understands.
@@ -90,6 +92,9 @@ var (
 	// ErrHeadTime marks a head refused for its time alone (too old, or
 	// in the future): often this computer's clock (N8). It wraps ErrHead.
 	ErrHeadTime = fmt.Errorf("%w: head time", ErrHead)
+	// ErrNotImplemented marks a valid request this version does not
+	// support (a policy for the top tier). It is not an ErrRule.
+	ErrNotImplemented = errors.New("teamlog: not implemented in this version")
 )
 
 // entryHashLabel prefixes EntryHash.
@@ -492,5 +497,63 @@ func (w *WitnessSet) Unmarshal(b []byte) error {
 		x.Header.dec(d)
 		x.Witnesses = decKeys(d, maxWitnesses)
 		x.Quorum = d.U8()
+	})
+}
+
+// Tiers, equal to the items.Tier values.
+const (
+	TierStandard  uint8 = 1
+	TierSensitive uint8 = 2
+	TierTop       uint8 = 3
+)
+
+// Policy ceiling bounds, in seconds (§6.5, P2-18).
+const (
+	MinCeiling          = 60
+	SensitiveMaxCeiling = 7 * 24 * 3600
+)
+
+// PolicySet sets the approval policy of one (scope, tier) (§6.5, P2-4).
+// Ceiling is in seconds; 0 means until revoked (standard only).
+type PolicySet struct {
+	Header
+	Scope          string
+	Tier           uint8
+	K              uint8
+	Ceiling        uint64
+	ReasonRequired bool
+}
+
+func (p PolicySet) Marshal() []byte {
+	return encode(p.Header, func(e *wire.Enc) {
+		e.String(p.Scope)
+		e.U8(p.Tier)
+		e.U8(p.K)
+		e.U64(p.Ceiling)
+		var r uint8
+		if p.ReasonRequired {
+			r = 1
+		}
+		e.U8(r)
+	})
+}
+
+// errBool is the decode error for a flag byte other than 0 or 1.
+var errBool = errors.New("teamlog: flag byte is not 0 or 1")
+
+func (p *PolicySet) Unmarshal(b []byte) error {
+	return decode(p, b, func(x *PolicySet, d *wire.Dec) {
+		x.Header.dec(d)
+		x.Scope = d.String(maxScope)
+		x.Tier = d.U8()
+		x.K = d.U8()
+		x.Ceiling = d.U64()
+		switch d.U8() {
+		case 0:
+		case 1:
+			x.ReasonRequired = true
+		default:
+			d.Fail(errBool)
+		}
 	})
 }
