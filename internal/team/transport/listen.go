@@ -104,15 +104,18 @@ type Listener struct {
 	perSource map[netip.Addr]int
 }
 
-// Listen starts a listener on TCP address addr. cfg should come from
-// ServerTLS; kc checks the knocks.
+// Listen starts a listener on TCP address addr. cfg must come from
+// ServerTLS (ErrConfig otherwise); kc checks the knocks.
 func Listen(addr string, cfg *tls.Config, kc *knock.Checker) (*Listener, error) {
 	return listen(addr, cfg, kc, defaultLimits())
 }
 
 func listen(addr string, cfg *tls.Config, kc *knock.Checker, lim limits) (*Listener, error) {
-	if cfg == nil || kc == nil {
-		return nil, errors.New("transport: Listen needs a TLS config and a knock checker")
+	if err := checkConfig(cfg, true); err != nil {
+		return nil, err
+	}
+	if kc == nil {
+		return nil, errors.New("transport: Listen needs a knock checker")
 	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {

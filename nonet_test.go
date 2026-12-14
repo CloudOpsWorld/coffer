@@ -61,6 +61,12 @@ package main_test
 //   - The personal binary links package net (internal/ipc uses it), so the
 //     net package's TCP dial code is in it; no source outside netDirs calls
 //     it (TestNoNetworkCalls).
+//   - Team addresses are literal IP:port only (ruling R22): transport.Dial
+//     parses them with netip.ParseAddrPort and refuses host names, so no
+//     resolver runs (tested in the transport package); explicit name
+//     resolution stays forbidden everywhere (above). The scan cannot see
+//     the address strings passed to Dialer methods, so this rule lives in
+//     transport.Dial and its tests.
 //   - Inside netDirs, the network argument of methods (net.Dialer.Dial*,
 //     net.ListenConfig.Listen) is not checked; only package-level net calls
 //     are. Code review covers those few call sites.

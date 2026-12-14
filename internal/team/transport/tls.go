@@ -111,12 +111,41 @@ func verifyPeer(raw [][]byte, check PeerCheck) error {
 	return nil
 }
 
+// ErrConfig is returned by Dial and Listen for a TLS configuration without
+// the settings of ClientTLS / ServerTLS.
+var ErrConfig = errors.New("transport: TLS config not built by ClientTLS / ServerTLS")
+
+// checkConfig refuses a configuration that lacks the settings ClientTLS
+// (server false) or ServerTLS (server true) put in it. It is a cheap
+// structural check against misuse (a hand-made or weakened config), not a
+// proof of origin: a caller can still replace a callback.
+func checkConfig(cfg *tls.Config, server bool) error {
+	switch {
+	case cfg == nil,
+		cfg.MinVersion != tls.VersionTLS13 || cfg.MaxVersion != tls.VersionTLS13,
+		len(cfg.CurvePreferences) != 1 || cfg.CurvePreferences[0] != tls.X25519MLKEM768,
+		len(cfg.NextProtos) != 1 || cfg.NextProtos[0] != ALPN,
+		!cfg.SessionTicketsDisabled, cfg.ClientSessionCache != nil,
+		cfg.RootCAs != nil, cfg.ClientCAs != nil,
+		cfg.VerifyConnection == nil,
+		len(cfg.Certificates) != 1 && (cfg.GetCertificate == nil || cfg.GetClientCertificate == nil):
+		return ErrConfig
+	case server && (cfg.ClientAuth != tls.RequireAnyClientCert || cfg.VerifyPeerCertificate == nil):
+		return ErrConfig
+	case !server && (!cfg.InsecureSkipVerify || cfg.ServerName != ""):
+		return ErrConfig
+	}
+	return nil
+}
+
 // verifyState checks the negotiated parameters: TLS 1.3, ALPN coffer/1, a
 // full handshake (not a resumption) and exactly one peer certificate.
 func verifyState(cs tls.ConnectionState) error {
 	switch {
 	case cs.Version != tls.VersionTLS13:
 		return fmt.Errorf("%w: TLS version %x", ErrPeer, cs.Version)
+	case cs.CurveID != tls.X25519MLKEM768:
+		return fmt.Errorf("%w: key exchange %v", ErrPeer, cs.CurveID)
 	case cs.NegotiatedProtocol != ALPN:
 		return fmt.Errorf("%w: ALPN %q", ErrPeer, cs.NegotiatedProtocol)
 	case cs.DidResume:

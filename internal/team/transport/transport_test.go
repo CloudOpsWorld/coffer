@@ -104,6 +104,15 @@ func (e *env) dial(t *testing.T, cfg *tls.Config) (*Conn, error) {
 	return Dial(ctx, e.addr(), cfg, e.knockKey)
 }
 
+// dialRaw dials without Dial's configuration check, to offer the server
+// parameters it must refuse.
+func (e *env) dialRaw(t *testing.T, cfg *tls.Config) (*Conn, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return dial(ctx, e.addr(), cfg, e.knockKey)
+}
+
 // expectAccept waits for the next accepted connection.
 func (e *env) expectAccept(t *testing.T) *Conn {
 	t.Helper()
@@ -206,7 +215,7 @@ func TestRefuseTLS12(t *testing.T) {
 	cfg := e.clientCfg()
 	cfg.MinVersion, cfg.MaxVersion = tls.VersionTLS12, tls.VersionTLS12
 	cfg.CurvePreferences = nil
-	if c, err := e.dial(t, cfg); err == nil {
+	if c, err := e.dialRaw(t, cfg); err == nil {
 		c.Close()
 		t.Fatal("TLS 1.2 client connected")
 	}
@@ -217,7 +226,7 @@ func TestRefuseClassicalKEX(t *testing.T) {
 	e := newEnv(t, nil)
 	cfg := e.clientCfg()
 	cfg.CurvePreferences = []tls.CurveID{tls.X25519}
-	if c, err := e.dial(t, cfg); err == nil {
+	if c, err := e.dialRaw(t, cfg); err == nil {
 		c.Close()
 		t.Fatal("X25519-only client connected")
 	}
@@ -230,7 +239,7 @@ func TestRefuseNoALPN(t *testing.T) {
 		cfg := e.clientCfg()
 		cfg.NextProtos = protos
 		cfg.VerifyConnection = nil // let the client side finish, to test the server's check
-		if c, err := e.dial(t, cfg); err == nil {
+		if c, err := e.dialRaw(t, cfg); err == nil {
 			c.Close()
 			t.Fatalf("client with ALPN %v connected", protos)
 		}
@@ -802,4 +811,134 @@ func TestListenArgs(t *testing.T) {
 		t.Fatal(err)
 	}
 	l.Close()
+}
+
+func TestDialAddrLiteralOnly(t *testing.T) {
+	var hooked int
+	dialHook = func(*net.Dialer, netip.AddrPort) { hooked++ }
+	t.Cleanup(func() { dialHook = nil })
+	cfg := ClientTLS(newKey(t), allow(nil, nil))
+	key := bytes.Repeat([]byte{1}, 32)
+	for _, addr := range []string{"localhost:443", "example.com:443", "team.invalid:1", "127.0.0.1",
+		":443", "0.0.0.0:1", "[::]:1", "127.0.0.1:0", "224.0.0.1:1", "[::1]", "127.0.0.1:443 ", "http://127.0.0.1:1"} {
+		start := time.Now()
+		_, err := Dial(context.Background(), addr, cfg, key)
+		if !errors.Is(err, ErrAddr) || !strings.Contains(err.Error(), "IP:port only") {
+			t.Errorf("Dial(%q): %v, want ErrAddr", addr, err)
+		}
+		if time.Since(start) > 100*time.Millisecond {
+			t.Errorf("Dial(%q) took %v: refused before any network activity?", addr, time.Since(start))
+		}
+	}
+	if hooked != 0 {
+		t.Fatalf("the dialer was reached %d times for refused addresses", hooked)
+	}
+}
+
+// TestDialerDeadline: the connect itself is bounded by DialTimeout even
+// when ctx has no deadline, and by ctx's deadline when earlier. (A test
+// against a blackhole address would be flaky; the dialer is inspected.)
+func TestDialerDeadline(t *testing.T) {
+	var got time.Time
+	var gotAddr netip.AddrPort
+	dialHook = func(d *net.Dialer, ap netip.AddrPort) { got, gotAddr = d.Deadline, ap }
+	t.Cleanup(func() { dialHook = nil })
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	cfg := ClientTLS(newKey(t), allow(nil, nil))
+	key := bytes.Repeat([]byte{1}, 32)
+	start := time.Now()
+	Dial(context.Background(), ln.Addr().String(), cfg, key)
+	if got.IsZero() || got.Before(start) || got.After(start.Add(DialTimeout+time.Second)) {
+		t.Fatalf("dialer deadline %v without a ctx deadline, want about now+%v", got, DialTimeout)
+	}
+	if gotAddr.String() != ln.Addr().String() {
+		t.Fatalf("dialed %v, want %v", gotAddr, ln.Addr())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	want, _ := ctx.Deadline()
+	Dial(ctx, ln.Addr().String(), cfg, key)
+	if !got.Equal(want) {
+		t.Fatalf("dialer deadline %v, want the ctx deadline %v", got, want)
+	}
+}
+
+func TestConfigChecked(t *testing.T) {
+	k := newKey(t)
+	kc := knock.NewChecker(func() [][]byte { return nil })
+	ctx := context.Background()
+	key := bytes.Repeat([]byte{1}, 32)
+	edits := map[string]func(*tls.Config){
+		"TLS 1.2":         func(c *tls.Config) { c.MinVersion = tls.VersionTLS12 },
+		"classical group": func(c *tls.Config) { c.CurvePreferences = []tls.CurveID{tls.X25519} },
+		"extra group":     func(c *tls.Config) { c.CurvePreferences = append(c.CurvePreferences, tls.X25519) },
+		"no ALPN":         func(c *tls.Config) { c.NextProtos = nil },
+		"session tickets": func(c *tls.Config) { c.SessionTicketsDisabled = false },
+		"no key check":    func(c *tls.Config) { c.VerifyConnection = nil },
+		"CA pool":         func(c *tls.Config) { c.RootCAs = x509.NewCertPool(); c.ClientCAs = x509.NewCertPool() },
+		"no certificate":  func(c *tls.Config) { c.Certificates = nil },
+	}
+	for name, edit := range edits {
+		cc := ClientTLS(k, allow(nil, nil))
+		edit(cc)
+		if _, err := Dial(ctx, "127.0.0.1:1", cc, key); !errors.Is(err, ErrConfig) {
+			t.Errorf("Dial with %s: %v, want ErrConfig", name, err)
+		}
+		sc := ServerTLS(k, allow(nil, nil))
+		edit(sc)
+		if l, err := Listen("127.0.0.1:0", sc, kc); !errors.Is(err, ErrConfig) {
+			if l != nil {
+				l.Close()
+			}
+			t.Errorf("Listen with %s: %v, want ErrConfig", name, err)
+		}
+	}
+	if _, err := Dial(ctx, "127.0.0.1:1", ServerTLS(k, allow(nil, nil)), key); !errors.Is(err, ErrConfig) {
+		t.Errorf("Dial with a server config: %v", err)
+	}
+	if _, err := Listen("127.0.0.1:0", ClientTLS(k, allow(nil, nil)), kc); !errors.Is(err, ErrConfig) {
+		t.Errorf("Listen with a client config: %v", err)
+	}
+	sc := ServerTLS(k, allow(nil, nil))
+	sc.ClientAuth = tls.RequestClientCert
+	if _, err := Listen("127.0.0.1:0", sc, kc); !errors.Is(err, ErrConfig) {
+		t.Errorf("Listen without required client certificates: %v", err)
+	}
+	cc := ClientTLS(k, allow(nil, nil))
+	cc.ServerName = "server.example"
+	if _, err := Dial(ctx, "127.0.0.1:1", cc, key); !errors.Is(err, ErrConfig) {
+		t.Errorf("Dial with SNI: %v", err)
+	}
+	if _, err := Dial(ctx, "127.0.0.1:1", ClientTLS(k, allow(nil, nil)).Clone(), key); errors.Is(err, ErrConfig) {
+		t.Errorf("a clone of ClientTLS refused: %v", err)
+	}
+}
+
+func TestVerifyStateCurve(t *testing.T) {
+	cert, err := x509.ParseCertificate(mustCert(t, newKey(t)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := tls.ConnectionState{Version: tls.VersionTLS13, CurveID: tls.X25519MLKEM768, NegotiatedProtocol: ALPN,
+		PeerCertificates: []*x509.Certificate{cert}}
+	if err := verifyState(cs); err != nil {
+		t.Fatalf("good state: %v", err)
+	}
+	cs.CurveID = tls.X25519
+	if err := verifyState(cs); !errors.Is(err, ErrPeer) {
+		t.Fatalf("X25519 key exchange: %v, want ErrPeer", err)
+	}
 }
