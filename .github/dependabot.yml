@@ -1,0 +1,12 @@
+# Keep the SHA-pinned GitHub actions current. Go modules are vendored and
+# reviewed by hand (deps_test.go allows only golang.org/x/{crypto,sys,term}),
+# so they are not managed here.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

@@ -1,0 +1,106 @@
+# Release: on a version tag (v1.2.3 or v1.2.3-rc.1), run the full CI, build
+# every platform from vendor/ with the pinned toolchain, package the
+# archives with their installers and setup guides, and publish a GitHub
+# release with SHA256SUMS. Tags with a "-" suffix become pre-releases.
+#
+# Only the publish job can write to the repository; every other job has a
+# read-only token. The tag name is validated before it is used anywhere and
+# is passed to scripts through the environment, never spliced into shell.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  # Dry run: build and package the current commit as version dev-<sha>,
+  # upload the archives as a workflow artifact, publish nothing.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GO_VERSION: "1.25.4"
+  GOFLAGS: -mod=vendor
+  GOPROXY: "off"
+  GOTOOLCHAIN: local
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+    steps:
+      - name: Validate the tag (or name a dry run)
+        id: tag
+        env:
+          TAG: ${{ github.ref_name }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/') }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ "$IS_TAG" != true ]; then
+            echo "version=dev-${SHA:0:12}" >> "$GITHUB_OUTPUT"; echo "prerelease=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          echo "version=$TAG" >> "$GITHUB_OUTPUT"
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+            echo "not a release tag: $TAG" >&2; exit 1
+          fi
+          case $TAG in *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;; *) echo "prerelease=false" >> "$GITHUB_OUTPUT" ;; esac
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: Cross-build (version stamped from the tag)
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: make cross VERSION="$VERSION"
+      - name: Package archives and checksums
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          sudo apt-get install -y -q zip
+          bash scripts/package.sh "$VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: release/
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - name: Verify checksums before publishing
+        working-directory: release
+        run: sha256sum -c SHA256SUMS
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+          REPO: ${{ github.repository }}
+        run: |
+          flags=(--verify-tag --generate-notes --title "coffer $TAG")
+          [ "$PRERELEASE" = true ] && flags+=(--prerelease)
+          gh release create "$TAG" --repo "$REPO" "${flags[@]}" release/*
