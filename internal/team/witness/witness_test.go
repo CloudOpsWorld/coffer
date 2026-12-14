@@ -1007,3 +1007,32 @@ func TestServerReceivesAlarm(t *testing.T) {
 		}
 	}
 }
+
+// TestWitnessAlarmsOnlyOnSignedHeads (N2): a published head with a wrong
+// root but no valid server signature proves nothing: it is ignored (no
+// alarm) and the candidate is still co-signed. A candidate with a wrong
+// root and a bad signature alarms on the signature, not as a fork.
+func TestWitnessAlarmsOnlyOnSignedHeads(t *testing.T) {
+	wk := newKey(t)
+	tm := newTeam(t, 1, pubOf(wk))
+	tm.scope("ops")
+	w := openWitness(t, t.TempDir(), wk)
+	f := newFake(t, tm)
+	f.publish = false
+	bad := f.head()
+	bad.Head.Root[0] ^= 1 // the server signature no longer matches
+	f.published = &bad
+	if err := step(t, w, f); err != nil {
+		t.Fatalf("unsigned published head: %v", err)
+	}
+	if len(f.cosigs) != 1 || len(f.alarms) != 0 || w.Alarmed() {
+		t.Fatalf("co-signed %d, alarms %d", len(f.cosigs), len(f.alarms))
+	}
+
+	f.published = nil
+	other := newKey(t)
+	f.tamper = func(h *teamlog.TreeHead) { h.Root[0] ^= 1 }
+	tm.node, other = other, tm.node // signed by a key that is not the log node
+	requireAlarm(t, step(t, w, f), f, w, 1, wk, "server signature")
+	tm.node = other
+}

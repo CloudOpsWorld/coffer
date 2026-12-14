@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"coffer/internal/team/items"
 	"coffer/internal/team/merkle"
 	"coffer/internal/team/proto"
+	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
 )
 
@@ -284,4 +286,48 @@ func TestAuditCappedByBytes(t *testing.T) {
 		f.ok(f.sess(f.m1), proto.TypePostAudit, proto.Blob{Data: ev}.Marshal())
 	}
 	f.refused(f.sess(f.m1), proto.TypePostAudit, proto.Blob{Data: ev}.Marshal(), proto.CodeFull)
+}
+
+// TestWitnessRemovalRotatesKnock: a key that leaves the witness set held
+// the knock key, so its removal rotates it like a member removal (within
+// RemovalBatch, surviving a restart, with the load safety net); only
+// current witnesses may fetch the key, so the outgoing one never gets the
+// new key.
+func TestWitnessRemovalRotatesKnock(t *testing.T) {
+	for _, lose := range []bool{false, true} {
+		f := newFx(t)
+		f.team()
+		if !f.cosign(f.wit) {
+			t.Fatal("first head")
+		}
+		k1 := bytes.Clone(f.s.KnockKeys()[0])
+		w2 := newEd(t)
+		f.apply(mkEntry(teamlog.KindWitnessSet, teamlog.WitnessSet{Header: f.header(), Witnesses: []ed25519.PublicKey{w2.pub}, Quorum: 1}.Marshal(), f.f1, f.f2))
+		// The outgoing witness is still admitted (handover) but gets no key.
+		f.refused(newSession(f.wit.pub), proto.TypeKnockKey, nil, proto.CodeRefused)
+		f.s.Close()
+		if lose { // the due record lost: the safety net in load
+			if err := os.Remove(filepath.Join(f.dir, "rotate-due")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.open()
+		if !lose {
+			f.s.tick(f.clk.Add(time.Minute))
+			if !bytes.Equal(f.s.KnockKeys()[0], k1) {
+				t.Fatal("rotated before the batch window ended")
+			}
+			f.clk.Add(RemovalBatch)
+		}
+		f.s.tick(f.clk.Add(time.Second))
+		k2 := f.s.KnockKeys()[0]
+		if bytes.Equal(k2, k1) {
+			t.Fatalf("no rotation after a witness removal (due record lost: %v)", lose)
+		}
+		got, err := proto.UnmarshalWitnessKnock(f.ok(newSession(w2.pub), proto.TypeKnockKey, nil))
+		if err != nil || !bytes.Equal(got.Key, k2) {
+			t.Fatalf("current witness did not get the new key: %v", err)
+		}
+		f.refused(newSession(f.wit.pub), proto.TypeKnockKey, nil, proto.CodeRefused)
+	}
 }

@@ -290,7 +290,7 @@ func (s *Server) load() error {
 		if err != nil {
 			return fmt.Errorf("server: replay: entry %d: %w", i, err)
 		}
-		if uint64(i) >= keySize && s.cur != nil && lostMember(s.cur, ns) {
+		if uint64(i) >= keySize && s.cur != nil && lostKey(s.cur, ns) {
 			shrank = true
 		}
 		s.cur = ns
@@ -321,10 +321,27 @@ func (s *Server) noteMembers(st *teamlog.State) {
 	}
 }
 
-// lostMember reports whether a member of old is not a member of ns.
-func lostMember(old, ns *teamlog.State) bool {
+// lostKey reports whether a key that held the knock key in old (a
+// member, or a witness: witnesses fetch it with KnockKey) no longer
+// does in ns. Either rotates the knock key, like a member removal.
+func lostKey(old, ns *teamlog.State) bool {
 	for id := range old.Members {
 		if _, ok := ns.Members[id]; !ok {
+			return true
+		}
+	}
+	for _, w := range old.Witnesses {
+		if !hasKey(ns.Witnesses, wire.KeyID(w)) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasKey reports whether keys holds the key with id.
+func hasKey(keys []ed25519.PublicKey, id [32]byte) bool {
+	for _, k := range keys {
+		if wire.KeyID(k) == id {
 			return true
 		}
 	}

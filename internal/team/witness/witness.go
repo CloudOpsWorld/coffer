@@ -329,6 +329,9 @@ func (w *Witness) load() error {
 		w.noteSet(e, uint64(i)+1)
 	}
 	w.st, w.leaves, w.signed = st, leaves, &ch
+	// The state at its last co-signed head leaves it out exactly when it
+	// signed that head as an outgoing witness (R17).
+	w.outgoing = !w.in(st.Witnesses)
 	return nil
 }
 
@@ -552,10 +555,18 @@ func (w *Witness) accept(raw []byte) error {
 }
 
 // checkPublished compares a published head (co-signed by others) with the
-// witness's own log: a different root at a size it verified is a fork.
+// witness's own log: a different root at a size it verified is a fork. A
+// head without a valid server signature by a log node of the witness's
+// state proves nothing (and an honest old head can fail after a node-set
+// change), so it is logged and skipped, never alarmed on (N2: alarms rest
+// on signed heads only).
 func (w *Witness) checkPublished(p *teamlog.CoSigned) error {
 	h := p.Head
 	if w.pubSeen == [2]uint64{h.Size, 1} && w.pubRoot == h.Root {
+		return nil
+	}
+	if err := w.checkServerSig(p); err != nil {
+		w.logf("witness: ignoring a published head (size %d) without a valid server signature: %v", h.Size, err)
 		return nil
 	}
 	seen := strip(p)
@@ -582,6 +593,11 @@ func (w *Witness) cosign(ctx context.Context, c Conn, cand *teamlog.CoSigned, pu
 	h := cand.Head
 	seen := strip(cand)
 	n := uint64(len(w.leaves))
+	// The server's signature first: every alarm below rests on a head the
+	// server signed (N2), so the evidence holds against it.
+	if err := w.checkServerSig(cand); err != nil {
+		return alarmf(seen, "the head's server signature is not valid for the log node: %v", err)
+	}
 	switch {
 	case h.TeamID != w.st.TeamID || h.GenesisHash != w.st.GenesisHash:
 		return alarmf(seen, "the head is for another team or log (team id or genesis hash differ)")
@@ -593,9 +609,6 @@ func (w *Witness) cosign(ctx context.Context, c Conn, cand *teamlog.CoSigned, pu
 		return fmt.Errorf("witness: head size %d, fetched %d entries", h.Size, n)
 	case merkle.Root(w.leaves) != h.Root:
 		return alarmf(seen, "fork: the head's root at size %d differs from the log this witness verified", h.Size)
-	}
-	if err := w.checkServerSig(cand); err != nil {
-		return alarmf(seen, "the head's server signature is not valid for the log node: %v", err)
 	}
 	if s := w.signed; s != nil {
 		m := s.Head.Size
@@ -972,6 +985,12 @@ func (w *Witness) round(ctx context.Context) error {
 	if err != nil {
 		w.mu.Lock()
 		defer w.mu.Unlock()
+		if w.alarm != nil {
+			// The alarm stays undelivered (it is sent again at the next
+			// start); the witness still stops with it.
+			w.logf("witness: the alarm could not be sent: %v", err)
+			return w.alarmErr()
+		}
 		if errors.Is(err, transport.ErrPeer) && w.outgoing {
 			// It co-signed a handover head as an outgoing witness, and the
 			// server no longer admits it: the handover head is published.
@@ -980,10 +999,17 @@ func (w *Witness) round(ctx context.Context) error {
 		return err
 	}
 	defer c.Close()
-	if err := w.Step(ctx, c); err != nil {
+	err = w.Step(ctx, c)
+	if errors.Is(err, ErrAlarm) || errors.Is(err, ErrRetired) || ctx.Err() != nil {
 		return err
 	}
-	return w.refreshKnock(ctx, c)
+	// The knock key is refreshed on every connected round, even when the
+	// step failed transiently (a long run of skewed heads must not cost
+	// the witness the port once the replaced key lapses).
+	if kerr := w.refreshKnock(ctx, c); kerr != nil && err == nil {
+		err = kerr
+	}
+	return err
 }
 
 // ---- the key ----

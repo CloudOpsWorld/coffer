@@ -138,7 +138,7 @@ func (s *Server) appendLog(body []byte, now time.Time) ([]byte, *proto.Error) {
 			s.scheduleRotation(now) // retried at the next tick
 		}
 		s.st.ClearBootstrap()
-	} else if lostMember(old, ns) {
+	} else if lostKey(old, ns) { // a member or a witness left
 		s.scheduleRotation(now.Add(RemovalBatch)) // keeps an earlier time
 	}
 	s.newCandidate(now)
@@ -736,7 +736,13 @@ func (s *Server) knockKey(ss *session) ([]byte, *proto.Error) {
 	k := s.knock[len(s.knock)-1]
 	if !s.isMember(ss.id) {
 		// A witness: it has no encryption key in the log, so the key goes
-		// in the clear inside this TLS session (never to a mailbox).
+		// in the clear inside this TLS session (never to a mailbox). Only
+		// a current witness gets it: an outgoing one (still admitted until
+		// the handover head is published) keeps only the key it had, which
+		// the removal's rotation replaces.
+		if !hasKey(s.cur.Witnesses, ss.id) {
+			return nil, proto.Errf(proto.CodeRefused, "knock key: not in the current witness set")
+		}
 		return proto.WitnessKnock{Created: k.Created, Key: k.Key}.Marshal(), nil
 	}
 	sealed, err := identity.SealTo(s.cur.Members[ss.id].Public.Enc, proto.InfoKnock, k.Key)
