@@ -1,0 +1,741 @@
+package agent
+
+import (
+	"context"
+	"crypto"
+	"crypto/ed25519"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"coffer/internal/audit"
+	"coffer/internal/hw/soft"
+	"coffer/internal/team/client"
+	"coffer/internal/team/proto"
+	"coffer/internal/team/server/servertest"
+	"coffer/internal/team/teamlog"
+	"coffer/internal/team/wire"
+	"coffer/internal/team/witness"
+	"coffer/internal/vault"
+)
+
+// teamWorld is a team server with one witness on loopback and the agents
+// of its members, all on one fake clock (the agents' team clocks; the
+// knock and TLS use the real one).
+type teamWorld struct {
+	t   *testing.T
+	f   *servertest.Fixture
+	env map[string]*env
+	cl  map[string]*Client
+}
+
+func newTeamWorld(t *testing.T) *teamWorld {
+	return &teamWorld{t: t, f: servertest.New(t, servertest.NewClock(), 1), env: map[string]*env{}, cl: map[string]*Client{}}
+}
+
+// agent starts and unlocks name's agent; dial (optional) wraps its team
+// connections.
+func (w *teamWorld) agent(name string, dial client.DialFunc) *Client {
+	w.t.Helper()
+	e := newEnv(w.t, soft.NewPresence(true), 0, func(s *Server) {
+		s.TeamSyncInterval = -1
+		s.teamNow = w.f.Clock.Now
+		s.teamDial = dial
+	})
+	c := e.client(w.t)
+	if _, err := c.Unlock(pass); err != nil {
+		w.t.Fatal(err)
+	}
+	w.env[name], w.cl[name] = e, c
+	return c
+}
+
+func (w *teamWorld) do(name, op string, args map[string]string, secret []byte, out any) []byte {
+	w.t.Helper()
+	b, err := w.cl[name].Team(op, args, secret, out)
+	if err != nil {
+		w.t.Fatalf("%s %s: %v", name, op, err)
+	}
+	return b
+}
+
+func (w *teamWorld) sync(names ...string) {
+	w.t.Helper()
+	for _, n := range names {
+		w.do(n, "team-sync", nil, nil, nil)
+	}
+}
+
+// found: alice and bob found the team, then create scope ops.
+func (w *teamWorld) found() {
+	w.t.Helper()
+	w.agent("alice", nil)
+	w.agent("bob", nil)
+	sec := encodeParts([]Part{{Name: "token", Value: w.f.Token[:]}, {Name: "knock", Value: w.f.BootKnock}})
+	code := w.do("alice", "team-found-start", map[string]string{"name": "alice", "team": "acme", "server": w.f.Addr,
+		"node": client.B64.EncodeToString(w.f.Node), "witnesses": client.B64.EncodeToString(w.f.WitnessKeys()[0]), "quorum": "1"}, sec, nil)
+	answer := w.do("bob", "team-found-join", map[string]string{"name": "bob"}, code, nil)
+	w.do("alice", "team-found-finish", nil, answer, nil)
+	w.f.CoSign()
+	w.sync("alice", "bob")
+	w.govern("alice", "bob", map[string]string{"change": "scope-create", "scope": "ops"})
+}
+
+// govern has a propose a change and b co-sign it.
+func (w *teamWorld) govern(a, b string, args map[string]string) {
+	w.t.Helper()
+	var p PendingInfo
+	w.do(a, "team-propose", args, nil, &p)
+	w.do(b, "team-cosign", map[string]string{"id": p.ID}, nil, nil)
+	w.f.CoSign()
+	for n := range w.cl {
+		_, _ = w.cl[n].Team("team-sync", nil, nil, nil) // a removed member's fails
+	}
+}
+
+// admit invites name (dial: its agent's team dialer) and admits it to
+// scope ops.
+func (w *teamWorld) admit(name string, dial client.DialFunc) {
+	w.t.Helper()
+	code := w.do("alice", "team-invite", nil, nil, nil)
+	w.agent(name, dial)
+	w.do(name, "team-join", map[string]string{"name": name}, code, nil)
+	w.sync("alice")
+	var joins []JoinInfo
+	w.do("alice", "team-admit-list", nil, nil, &joins)
+	if len(joins) != 1 || joins[0].Name != name {
+		w.t.Fatalf("joins %+v", joins)
+	}
+	var p PendingInfo
+	w.do("alice", "team-admit", map[string]string{"join": joins[0].ID, "scope": "ops"}, nil, &p)
+	w.do("bob", "team-cosign", map[string]string{"id": p.ID}, nil, nil)
+	w.f.CoSign()
+	w.sync("alice", "bob", name)
+}
+
+func (w *teamWorld) put(name, content string) string {
+	w.t.Helper()
+	var out map[string]string
+	w.do("alice", "team-put", map[string]string{"scope": "ops", "name": name}, []byte(content), &out)
+	return out["item"]
+}
+
+// grant: requester asks for item, alice approves.
+func (w *teamWorld) grant(requester, item, dur, uses string) string {
+	w.t.Helper()
+	var rq map[string]string
+	w.do(requester, "team-request", map[string]string{"item": item, "duration": dur, "reason": "deploy"}, nil, &rq)
+	w.sync("alice")
+	var g map[string]string
+	w.do("alice", "team-approve", map[string]string{"request": rq["request"], "duration": dur, "uses": uses}, nil, &g)
+	w.sync(requester)
+	return g["grant"]
+}
+
+// internal returns name's internal items of type typ.
+func (w *teamWorld) internal(name string, typ vault.ItemType) []vault.Item {
+	e := w.env[name]
+	e.srv.mu.Lock()
+	defer e.srv.mu.Unlock()
+	var out []vault.Item
+	if e.srv.v == nil {
+		return nil
+	}
+	for _, it := range e.srv.v.Items() {
+		if it.Type == typ {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func kinds(evs []audit.Event, prefix string) []string {
+	var out []string
+	for _, e := range evs {
+		if strings.HasPrefix(e.Kind, prefix) {
+			out = append(out, e.Kind)
+		}
+	}
+	return out
+}
+
+// TestTeamUseFlow: found, admit a member, put, request, approve, use.
+func TestTeamUseFlow(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	w.admit("carol", nil)
+	item := w.put("db password", "hunter2")
+	var list []TeamItemInfo
+	w.do("carol", "team-list", nil, nil, &list)
+	if len(list) != 1 || list[0].ID != item || list[0].Scope != "ops" {
+		t.Fatalf("list %+v", list)
+	}
+	w.grant("carol", item, "1h", "")
+	sec := w.do("carol", "team-get", map[string]string{"item": item}, nil, nil)
+	if string(sec) != "hunter2" {
+		t.Fatalf("team-get: %q", sec)
+	}
+	if gs := w.internal("carol", vault.TypeTeamGrant); len(gs) != 1 {
+		t.Fatalf("carol's grant items: %d", len(gs))
+	}
+	got := strings.Join(kinds(w.env["alice"].events(t), "team-"), ",")
+	if want := "team-found,team-found,team-log,team-admit,team-admit,team-version,team-approve"; got != want {
+		t.Errorf("alice's audit kinds %s, want %s", got, want)
+	}
+	got = strings.Join(kinds(w.env["carol"].events(t), "team-"), ",")
+	if want := "team-join,team-request,team-use"; got != want {
+		t.Errorf("carol's audit kinds %s, want %s", got, want)
+	}
+	got = strings.Join(kinds(w.env["bob"].events(t), "team-"), ",")
+	if want := "team-found,team-log,team-admit"; got != want {
+		t.Errorf("bob's audit kinds %s, want %s", got, want)
+	}
+	var st TeamStatus
+	w.do("alice", "team-status", nil, nil, &st)
+	if st.Team != "acme" || !st.TeamAdmin || st.Members != 3 || st.LogSize != 3 {
+		t.Fatalf("status %+v", st)
+	}
+	// The public ops do not see the team's items (N3).
+	if _, err := w.cl["carol"].Get(teamIdentityName); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("get identity: %v", err)
+	}
+}
+
+// TestTeamSelfApproveRefused: an admin's own request cannot be approved by
+// itself (the client refuses before any prompt; the server refuses too,
+// in package server).
+func TestTeamSelfApproveRefused(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	item := w.put("k", "x")
+	var rq map[string]string
+	w.do("alice", "team-request", map[string]string{"item": item, "duration": "1h"}, nil, &rq)
+	w.sync("alice")
+	_, err := w.cl["alice"].Team("team-approve", map[string]string{"request": rq["request"], "duration": "1h"}, nil, nil)
+	if !errors.Is(err, ErrSelfApproval) {
+		t.Fatalf("self approval: %v", err)
+	}
+}
+
+// TestTeamExpiryWallClock: a grant valid for 2 s works, is refused after a
+// 3 s jump of the wall clock, and its cache item is gone.
+func TestTeamExpiryWallClock(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	w.admit("carol", nil)
+	item := w.put("k", "x")
+	w.grant("carol", item, "2s", "")
+	if s := w.do("carol", "team-get", map[string]string{"item": item}, nil, nil); string(s) != "x" {
+		t.Fatalf("get %q", s)
+	}
+	if len(w.internal("carol", vault.TypeTeamGrant)) != 1 {
+		t.Fatal("no grant item")
+	}
+	w.f.Clock.Add(3 * time.Second)
+	_, err := w.cl["carol"].Team("team-get", map[string]string{"item": item}, nil, nil)
+	if !errors.Is(err, ErrExpired) && !errors.Is(err, ErrNoGrant) {
+		t.Fatalf("expired grant: %v", err)
+	}
+	if n := len(w.internal("carol", vault.TypeTeamGrant)); n != 0 {
+		t.Fatalf("%d grant items after expiry", n)
+	}
+}
+
+// TestTeamRevokeDropsCache: a revoked grant's cache item goes at the next
+// sync, and the item no longer opens.
+func TestTeamRevokeDropsCache(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	w.admit("carol", nil)
+	item := w.put("k", "x")
+	grant := w.grant("carol", item, "1h", "")
+	w.do("carol", "team-get", map[string]string{"item": item}, nil, nil)
+	w.do("alice", "team-revoke", map[string]string{"grant": grant}, nil, nil)
+	w.sync("carol")
+	if n := len(w.internal("carol", vault.TypeTeamGrant)); n != 0 {
+		t.Fatalf("%d grant items after revocation", n)
+	}
+	if _, err := w.cl["carol"].Team("team-get", map[string]string{"item": item}, nil, nil); !errors.Is(err, ErrNoGrant) {
+		t.Fatalf("revoked: %v", err)
+	}
+}
+
+// TestTeamOneUseFetchesEachTime: a one-use grant keeps nothing; its second
+// use is refused.
+func TestTeamOneUseFetchesEachTime(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	w.admit("carol", nil)
+	item := w.put("k", "x")
+	w.grant("carol", item, "1h", "1")
+	if s := w.do("carol", "team-get", map[string]string{"item": item}, nil, nil); string(s) != "x" {
+		t.Fatalf("get %q", s)
+	}
+	for _, it := range w.internal("carol", vault.TypeTeamGrant) {
+		if _, ok := it.Field("a"); ok {
+			t.Fatal("a one-use grant cached its parts")
+		}
+	}
+	if _, err := w.cl["carol"].Team("team-get", map[string]string{"item": item}, nil, nil); !errors.Is(err, ErrNoGrant) {
+		t.Fatalf("second use: %v", err)
+	}
+}
+
+// stalling wraps team connections: once armed, a request of type typ is
+// never answered (the read blocks until the connection is closed).
+type stalling struct {
+	mu      sync.Mutex
+	armed   bool
+	typ     uint16
+	stalled chan struct{}
+}
+
+func (s *stalling) dial(ctx context.Context, addr string, sg crypto.Signer, node ed25519.PublicKey, knock []byte) (client.Conn, error) {
+	c, err := client.Dial(ctx, addr, sg, node, knock)
+	if err != nil {
+		return nil, err
+	}
+	return &stallConn{Conn: c, s: s, closed: make(chan struct{})}, nil
+}
+
+type stallConn struct {
+	client.Conn
+	s      *stalling
+	stall  bool
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (c *stallConn) WriteFrame(typ uint16, b []byte) error {
+	c.s.mu.Lock()
+	c.stall = c.s.armed && (c.s.typ == 0 || typ == c.s.typ)
+	c.s.mu.Unlock()
+	return c.Conn.WriteFrame(typ, b)
+}
+
+func (c *stallConn) ReadFrame() (uint16, []byte, error) {
+	if c.stall {
+		select {
+		case c.s.stalled <- struct{}{}:
+		default:
+		}
+		<-c.closed
+		return 0, nil, errors.New("closed")
+	}
+	return c.Conn.ReadFrame()
+}
+
+func (c *stallConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// TestTeamLockDuringNetworkCall: the server stalls on FetchW; a lock
+// returns within a second, the identity and cache bytes are zero, and the
+// operation returns ErrLocked.
+func TestTeamLockDuringNetworkCall(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	st := &stalling{typ: proto.TypeFetchW, stalled: make(chan struct{}, 1)}
+	w.admit("carol", st.dial)
+	item := w.put("k", "x")
+	w.grant("carol", item, "1h", "")
+	e := w.env["carol"]
+	e.srv.mu.Lock()
+	ts := e.srv.team
+	e.srv.mu.Unlock()
+	st.mu.Lock()
+	st.armed = true
+	st.mu.Unlock()
+	done := make(chan error, 1)
+	go func() {
+		c := e.client(t)
+		_, err := c.Team("team-get", map[string]string{"item": item}, nil, nil)
+		done <- err
+	}()
+	select {
+	case <-st.stalled:
+	case <-time.After(10 * time.Second):
+		t.Fatal("FetchW never sent")
+	}
+	start := time.Now()
+	if err := w.cl["carol"].Lock(); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("lock took %v", d)
+	}
+	if !ts.c.Keys().Zero() || !ts.c.Cache().Zero() {
+		t.Fatal("team secrets not zero after the lock")
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrLocked) {
+			t.Fatalf("interrupted team-get: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("team-get did not return")
+	}
+}
+
+// TestTeamNoIOUnderMu: a server that never answers blocks neither status,
+// list nor lock.
+func TestTeamNoIOUnderMu(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	st := &stalling{stalled: make(chan struct{}, 1)}
+	w.admit("carol", st.dial)
+	st.mu.Lock()
+	st.armed = true
+	st.mu.Unlock()
+	e := w.env["carol"]
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.client(t).Team("team-sync", nil, nil, nil)
+		done <- err
+	}()
+	<-st.stalled
+	quick := func(what string, fn func() error) {
+		t.Helper()
+		start := time.Now()
+		if err := fn(); err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		if d := time.Since(start); d > time.Second {
+			t.Fatalf("%s took %v", what, d)
+		}
+	}
+	c := w.cl["carol"]
+	quick("status", func() error { _, err := c.Status(); return err })
+	quick("list", func() error { _, err := c.List(ListFilter{}); return err })
+	quick("team-status", func() error { _, err := c.Team("team-status", nil, nil, nil); return err })
+	quick("lock", c.Lock)
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrLocked) {
+			t.Fatalf("stalled sync: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("stalled sync did not return")
+	}
+}
+
+// TestTeamEditConflict: two concurrent writes of the next version of one
+// item: one wins, the other is a conflict.
+func TestTeamEditConflict(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	item := w.put("k", "v1")
+	errs := make(chan error, 2)
+	for i := range 2 {
+		go func() {
+			c := w.env["alice"].client(t)
+			_, err := c.Team("team-put", map[string]string{"item": item, "base": "1", "name": "k"}, []byte{'a' + byte(i)}, nil)
+			errs <- err
+		}()
+	}
+	var ok, conflict int
+	for range 2 {
+		switch err := <-errs; {
+		case err == nil:
+			ok++
+		case errors.Is(err, ErrConflict):
+			conflict++
+		default:
+			t.Fatalf("put: %v", err)
+		}
+	}
+	if ok != 1 || conflict != 1 {
+		t.Fatalf("%d ok, %d conflicts", ok, conflict)
+	}
+}
+
+// forgingDial strips the witness signatures from every head once armed.
+type forgingDial struct {
+	mu    sync.Mutex
+	armed bool
+}
+
+type forgingConn struct {
+	client.Conn
+	f *forgingDial
+}
+
+func (c *forgingConn) ReadFrame() (uint16, []byte, error) {
+	typ, b, err := c.Conn.ReadFrame()
+	c.f.mu.Lock()
+	armed := c.f.armed
+	c.f.mu.Unlock()
+	if err == nil && armed && typ == proto.Resp(proto.TypeSync) {
+		if r, derr := proto.UnmarshalSyncResp(b); derr == nil && r.Head != nil {
+			r.Head.Witnesses = nil
+			b = r.Marshal()
+		}
+	}
+	return typ, b, err
+}
+
+func (f *forgingDial) dial(ctx context.Context, addr string, sg crypto.Signer, node ed25519.PublicKey, knock []byte) (client.Conn, error) {
+	c, err := client.Dial(ctx, addr, sg, node, knock)
+	if err != nil {
+		return nil, err
+	}
+	return &forgingConn{Conn: c, f: f}, nil
+}
+
+// TestClientRejectsForgedHead (agent): a head without witness quorum fails
+// the sync and is audited. (Inconsistent heads, rollbacks and forks: the
+// client package's test of the same name.)
+func TestTeamRejectsForgedHead(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	fd := &forgingDial{}
+	w.admit("carol", fd.dial)
+	fd.mu.Lock()
+	fd.armed = true
+	fd.mu.Unlock()
+	w.f.Advance(time.Minute)
+	if _, err := w.cl["carol"].Team("team-sync", nil, nil, nil); !errors.Is(err, ErrTeam) {
+		t.Fatalf("forged head: %v", err)
+	}
+	var found bool
+	for _, e := range w.env["carol"].events(t) {
+		if e.Kind == audit.KindTeamSync && e.Decision == "refused" && strings.Contains(e.Method, "quorum") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("forged head not audited")
+	}
+}
+
+// TestProposeCosign: a scope needs a second team admin's co-signature; the
+// proposer's own co-signature is refused; an expired proposal cannot be
+// co-signed.
+func TestProposeCosign(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	var p PendingInfo
+	w.do("alice", "team-propose", map[string]string{"change": "scope-create", "scope": "eng"}, nil, &p)
+	if _, err := w.cl["alice"].Team("team-cosign", map[string]string{"id": p.ID}, nil, nil); !errors.Is(err, ErrSameAdmin) {
+		t.Fatalf("same admin: %v", err)
+	}
+	var ps []PendingInfo
+	w.do("bob", "team-pending", nil, nil, &ps)
+	if len(ps) != 1 || !strings.Contains(ps[0].Change, `create scope "eng"`) || ps[0].Proposer != "alice" {
+		t.Fatalf("pending %+v", ps)
+	}
+	w.do("bob", "team-cosign", map[string]string{"id": p.ID}, nil, nil)
+	w.f.CoSign()
+	w.sync("alice")
+	var st TeamStatus
+	w.do("alice", "team-status", nil, nil, &st)
+	if st.LogSize != 3 { // genesis, scope ops, scope eng
+		t.Fatalf("status after co-sign %+v", st)
+	}
+	w.do("alice", "team-propose", map[string]string{"change": "scope-create", "scope": "web"}, nil, &p)
+	w.f.Advance(7*24*time.Hour + time.Minute)
+	if _, err := w.cl["bob"].Team("team-cosign", map[string]string{"id": p.ID}, nil, nil); !errors.Is(err, ErrExpired) {
+		t.Fatalf("expired proposal: %v", err)
+	}
+}
+
+// TestRemoveMemberEndsAccess: once removed, a member's sync is refused at
+// TLS and its cached grant parts are dropped (the item no longer opens);
+// the knock key rotates for the others.
+func TestRemoveMemberEndsAccess(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	w.admit("carol", nil)
+	item := w.put("k", "x")
+	w.grant("carol", item, "1h", "")
+	w.do("carol", "team-get", map[string]string{"item": item}, nil, nil)
+	knockOf := func(name string) string {
+		for _, it := range w.internal(name, vault.TypeTeamIdentity) {
+			return it.Plain("knock-created")
+		}
+		return ""
+	}
+	before := knockOf("alice")
+	w.govern("alice", "bob", map[string]string{"change": "member-remove", "member": "carol", "scope": "ops"})
+	if _, err := w.cl["carol"].Team("team-sync", nil, nil, nil); !errors.Is(err, ErrTeam) || !strings.Contains(err.Error(), "TLS") {
+		t.Fatalf("removed member's sync: %v", err)
+	}
+	for _, it := range w.internal("carol", vault.TypeTeamGrant) {
+		if _, ok := it.Field("a"); ok {
+			t.Fatal("cached parts kept after the TLS refusal")
+		}
+	}
+	if _, err := w.cl["carol"].Team("team-get", map[string]string{"item": item}, nil, nil); err == nil {
+		t.Fatal("removed member still opens the item")
+	}
+	w.f.Advance(51 * time.Minute)
+	deadline := time.Now().Add(10 * time.Second)
+	for knockOf("alice") == before {
+		if time.Now().After(deadline) {
+			t.Fatal("knock key not rotated")
+		}
+		w.sync("alice")
+		time.Sleep(50 * time.Millisecond)
+	}
+	w.sync("bob") // the new key works
+}
+
+// TestTeamAlarm (N15): a witness alarm reaches the admins verified: it is
+// audited at the sync and shown by team-status with its evidence.
+func TestTeamAlarm(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	e := w.env["alice"]
+	e.srv.mu.Lock()
+	h, _ := e.srv.team.c.Head()
+	teamID := e.srv.team.c.TeamID()
+	e.srv.mu.Unlock()
+	wk := w.f.Witnesses[0]
+	forged := *h
+	forged.Head.Root[0] ^= 1
+	forged.Witnesses = []wire.Signed{wire.Sign(wk, teamlog.HeadDomain, forged.Head.Marshal())}
+	a := proto.Alarm{TeamID: teamID, Size: h.Head.Size, Time: w.f.Clock.Now().Unix(), Reason: "inconsistent heads",
+		Signed: proto.MarshalCoSigned(forged)}
+	body := wire.Sign(wk, proto.DomainAlarm, a.Marshal())
+	c, err := witness.DialServer(context.Background(), witness.ServerInfo{Addr: w.f.Addr, Node: w.f.Node, Knock: w.f.Server.KnockKeys()[0]}, wk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.WriteFrame(proto.TypeAlarm, proto.Blob{Data: body.Marshal()}.Marshal()); err != nil {
+		t.Fatal(err)
+	}
+	if typ, b, err := c.ReadFrame(); err != nil || typ != proto.Resp(proto.TypeAlarm) {
+		t.Fatalf("post alarm: %d %x %v", typ, b, err)
+	}
+	c.Close()
+	w.sync("alice")
+	var found bool
+	for _, ev := range e.events(t) {
+		if ev.Kind == audit.KindTeamAlarm && ev.Decision == "alarm-conflict" && strings.Contains(ev.Method, "inconsistent heads") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("alarm not audited")
+	}
+	var st TeamStatus
+	w.do("alice", "team-status", nil, nil, &st)
+	if len(st.Alarms) != 1 || !strings.Contains(st.Alarms[0], "CONFLICTS") || !strings.Contains(st.Alarms[0], "inconsistent heads") {
+		t.Fatalf("status alarms %q", st.Alarms)
+	}
+}
+
+// TestTeamInviteNeedsPresence: the invite code carries the team's knock
+// key, so a refused prompt registers no invite and releases no code.
+func TestTeamInviteNeedsPresence(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	e := w.env["alice"]
+	invites := func() int {
+		ents, _ := os.ReadDir(filepath.Join(w.f.Dir, "invites"))
+		return len(ents)
+	}
+	before := invites()
+	e.srv.mu.Lock()
+	allow := e.srv.Presence
+	e.srv.Presence = soft.NewDenyingPresence()
+	e.srv.mu.Unlock()
+	code, err := w.cl["alice"].Team("team-invite", nil, nil, nil)
+	if !errors.Is(err, ErrDenied) || code != nil {
+		t.Fatalf("denied invite: %q %v", code, err)
+	}
+	if n := invites(); n != before {
+		t.Fatalf("a denied prompt registered an invite (%d -> %d)", before, n)
+	}
+	var denied bool
+	for _, ev := range e.events(t) {
+		if ev.Kind == audit.KindDenied && strings.HasPrefix(ev.Method, "team-invite") {
+			denied = true
+		}
+	}
+	if !denied {
+		t.Fatal("refused invite not audited")
+	}
+	e.srv.mu.Lock()
+	e.srv.Presence = allow
+	e.srv.mu.Unlock()
+	if code := w.do("alice", "team-invite", nil, nil, nil); len(code) == 0 || invites() != before+1 {
+		t.Fatalf("allowed invite: %d bytes, %d invites", len(code), invites())
+	}
+}
+
+// reInvite decodes an invite code, lets fn change it, and encodes it.
+func reInvite(t *testing.T, code []byte, fn func(*inviteCode)) []byte {
+	t.Helper()
+	raw, err := client.B64.DecodeString(string(code))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ic, err := unmarshalInviteCode(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fn(&ic)
+	return []byte(client.B64.EncodeToString(ic.marshal()))
+}
+
+// TestTeamInvitePinsGenesis: an invite code without a genesis is refused
+// before anything is stored; a code whose genesis is not the server's
+// lets the newcomer ask to join, but its first sync refuses the server's
+// log (audited), so it never trusts another team's log.
+func TestTeamInvitePinsGenesis(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	code := w.do("alice", "team-invite", nil, nil, nil)
+	w.agent("carol", nil)
+	zero := reInvite(t, code, func(ic *inviteCode) { ic.Genesis = [32]byte{} })
+	if _, err := w.cl["carol"].Team("team-join", map[string]string{"name": "carol"}, zero, nil); !errors.Is(err, ErrBadRequest) {
+		t.Fatalf("join with an unpinned code: %v", err)
+	}
+	if len(w.internal("carol", vault.TypeTeamIdentity)) != 0 {
+		t.Fatal("an unpinned code stored an identity")
+	}
+	other := reInvite(t, code, func(ic *inviteCode) { ic.Genesis[0] ^= 1 })
+	w.do("carol", "team-join", map[string]string{"name": "carol"}, other, nil)
+	w.sync("alice")
+	var joins []JoinInfo
+	w.do("alice", "team-admit-list", nil, nil, &joins)
+	var p PendingInfo
+	w.do("alice", "team-admit", map[string]string{"join": joins[0].ID, "scope": "ops"}, nil, &p)
+	w.do("bob", "team-cosign", map[string]string{"id": p.ID}, nil, nil)
+	w.f.CoSign()
+	if _, err := w.cl["carol"].Team("team-sync", nil, nil, nil); !errors.Is(err, ErrTeam) || !strings.Contains(err.Error(), "genesis") {
+		t.Fatalf("sync against another genesis: %v", err)
+	}
+	var audited bool
+	for _, ev := range w.env["carol"].events(t) {
+		if ev.Kind == audit.KindTeamSync && ev.Decision == "refused" && strings.Contains(ev.Method, "genesis") {
+			audited = true
+		}
+	}
+	if !audited {
+		t.Fatal("genesis mismatch not audited")
+	}
+}
+
+// TestTeamJoinFailureUndone: a join the server refuses leaves no identity
+// behind, so the newcomer can retry with a good code.
+func TestTeamJoinFailureUndone(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	code := w.do("alice", "team-invite", nil, nil, nil)
+	w.agent("carol", nil)
+	bad := reInvite(t, code, func(ic *inviteCode) { ic.Token[0] ^= 1 })
+	if _, err := w.cl["carol"].Team("team-join", map[string]string{"name": "carol"}, bad, nil); err == nil {
+		t.Fatal("join with a wrong token succeeded")
+	}
+	if n := len(w.internal("carol", vault.TypeTeamIdentity)); n != 0 {
+		t.Fatalf("%d identity items after a refused join", n)
+	}
+	w.do("carol", "team-join", map[string]string{"name": "carol"}, code, nil)
+}

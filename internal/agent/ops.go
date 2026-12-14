@@ -105,6 +105,9 @@ func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Res
 		opLockSet, opLockChange, opLockRemove:
 		return s.mutate(ctx, r, q)
 	}
+	if resp, ok := s.handleTeam(ctx, r, q); ok {
+		return resp
+	}
 	return fail(ErrBadRequest)
 }
 
@@ -386,6 +389,7 @@ func (s *Server) opUnlock(r policy.Requester, q *Request) Response {
 		s.carryQuarantine(quarantined) // N2b: the move stays reported
 		return fail(err)
 	}
+	s.teamAtUnlockLocked() // the team session, and a sync in the background
 	// Earlier, refused unlocks' moves are reported too, never replaced.
 	earlier := s.missedQuarantine
 	s.missedQuarantine = nil

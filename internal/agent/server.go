@@ -20,6 +20,7 @@ import (
 	"coffer/internal/policy"
 	"coffer/internal/secmem"
 	"coffer/internal/store"
+	"coffer/internal/team/client"
 	"coffer/internal/vault"
 )
 
@@ -206,6 +207,19 @@ type Server struct {
 	// changePrepared (tests) sees an item change mutateLocked prepared,
 	// once it is registered for a lock to wipe.
 	changePrepared func(*vault.Vault, *vault.Change)
+
+	// TeamSyncInterval is how often an unlocked agent syncs its team (0:
+	// DefaultTeamSyncInterval; negative: never in the background, nor at
+	// unlock).
+	TeamSyncInterval time.Duration
+	// team is the team session of the unlocked vault (team.go); s.mu.
+	team *teamSession
+	// teamDial and teamNow (tests) replace the team client's dialer and
+	// wall clock; teamCallHook (tests) runs before team-get's network
+	// call, without s.mu.
+	teamDial     client.DialFunc
+	teamNow      func() time.Time
+	teamCallHook func(op string)
 
 	stop        context.CancelFunc // ends Serve (shutdown op); set before the first Accept
 	sshEndpoint string             // address of the SSH agent listener; "" when SSH is off
@@ -712,6 +726,7 @@ func (s *Server) closeVaultKeeping(keep *parked) {
 	} else {
 		s.wipe.all(nil)
 	}
+	s.dropTeamLocked() // its secrets were wiped above
 	s.installed.Store(nil)
 	s.v = nil
 	s.vaultID = nil

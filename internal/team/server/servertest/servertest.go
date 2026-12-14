@@ -50,6 +50,7 @@ type Fixture struct {
 	Token     [32]byte // the bootstrap token
 	BootKnock []byte   // the bootstrap knock key
 	Witnesses []ed25519.PrivateKey
+	Dir       string // the server's store directory
 
 	nodeKey ed25519.PrivateKey
 	wits    map[string]*witness.Witness
@@ -72,6 +73,7 @@ func New(t testing.TB, clk *Clock, n int) *Fixture {
 		f.Witnesses = append(f.Witnesses, wk)
 	}
 	dir := t.TempDir()
+	f.Dir = dir
 	skey := make([]byte, 32)
 	rand.Read(skey)
 	if f.Token, f.BootKnock, err = server.Init(dir, skey, clk.Now()); err != nil {

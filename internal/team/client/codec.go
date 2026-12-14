@@ -3,6 +3,7 @@ package client
 import (
 	"encoding/base64"
 	"errors"
+	"slices"
 	"unicode/utf8"
 
 	"coffer/internal/team/items"
@@ -170,4 +171,40 @@ func UnmarshalAuditEvent(b []byte) (AuditEvent, error) {
 	a.Time = int64(d.U64())
 	a.Detail = d.String(1024)
 	return a, d.Done()
+}
+
+// EncodeNames encodes the item names this member learnt (kept in the
+// identity item: names stay encrypted on the server, spec §13).
+func EncodeNames(m map[[16]byte]string) []byte {
+	ids := make([][16]byte, 0, len(m))
+	for id := range m {
+		ids = append(ids, id)
+	}
+	slices.SortFunc(ids, compare16)
+	var e wire.Enc
+	e.U32(uint32(len(ids)))
+	for _, id := range ids {
+		e.Fixed(id[:])
+		e.String(m[id])
+	}
+	return e.Out()
+}
+
+// UnmarshalNames decodes EncodeNames.
+func UnmarshalNames(b []byte) (map[[16]byte]string, error) {
+	d := wire.NewDec(b, 4<<20)
+	n := d.U32()
+	if n > 1<<16 {
+		return nil, wire.ErrTooLong
+	}
+	out := make(map[[16]byte]string, n)
+	for range n {
+		var id [16]byte
+		copy(id[:], d.Fixed(16))
+		out[id] = d.String(MaxItemName)
+		if d.Err() != nil {
+			break
+		}
+	}
+	return out, d.Done()
 }

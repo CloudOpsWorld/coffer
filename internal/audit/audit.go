@@ -102,7 +102,21 @@ const (
 	KindLogRecovered   = "log-recovered"   // torn tail dropped by Open
 	KindLogQuarantined = "log-quarantined" // first entry of a fresh log after Quarantine
 	KindLogRebased     = "log-rebased"     // keyed second entry written by Rebase
-	KindItemLock       = "item-lock"       // item lock set, changed or removed (Action says which); a wrong lock password is KindDenied with Action lock-failed
+	// Team sharing (the agent's team module). Each team use is also sent,
+	// signed, to the team server.
+	KindTeamRequest = "team-request" // asked a scope's admins for access to a team item
+	KindTeamApprove = "team-approve" // granted a member access (Method: grant, grantee, window)
+	KindTeamDeny    = "team-deny"    // declined an access request
+	KindTeamRevoke  = "team-revoke"  // revoked a grant
+	KindTeamUse     = "team-use"     // opened a team item through a grant (Action: use or copy)
+	KindTeamVersion = "team-version" // wrote a team item version
+	KindTeamAdmit   = "team-admit"   // invited, proposed or co-signed a newcomer's admission
+	KindTeamJoin    = "team-join"    // asked to join a team with an invite
+	KindTeamFound   = "team-found"   // a step of founding a team
+	KindTeamLog     = "team-log"     // proposed or co-signed another governance change
+	KindTeamSync    = "team-sync"    // the server's log or head was refused (forged, forked, stale)
+	KindTeamAlarm   = "team-alarm"   // a witness alarm arrived (verified), or one was refused
+	KindItemLock    = "item-lock"    // item lock set, changed or removed (Action says which); a wrong lock password is KindDenied with Action lock-failed
 )
 
 // Event actions (Event.Action). A TOTP code use is Kind reveal with Action

@@ -29,9 +29,8 @@ package main_test
 //     cmd/coffer and cmd/cofferprobe, and every library package), following
 //     imports, no path reaches crypto/tls(/...) or a netDirs package, with
 //     one exception: an edge into internal/team/client from a package
-//     listed in clientImporters (empty until the agent links the team
-//     client, Task 10). That edge is the only sanctioned way for the
-//     personal binary to link network code; the walk does not continue
+//     listed in clientImporters (the agent, since Task 10). That edge is
+//     the only sanctioned way for the personal binary to link network code; the walk does not continue
 //     past it, because internal/team/client is itself scanned by
 //     TestNoNetworkCalls. Instead, the import closure of
 //     internal/team/client is walked on its own: it may reach crypto/tls
@@ -137,9 +136,12 @@ var netDirs = map[string]netRights{
 const teamClientPkg = "coffer/internal/team/client"
 
 // clientImporters lists the module packages outside netDirs allowed to
-// import teamClientPkg. It is empty until the agent links the team client
-// (Task 10); adding an entry is a reviewed change to this guard.
-var clientImporters = map[string]bool{}
+// import teamClientPkg: the agent's team module (Task 10), which keeps no
+// network code of its own (TestNoNetworkCalls scans it like any other
+// package). Adding an entry is a reviewed change to this guard.
+var clientImporters = map[string]bool{
+	"coffer/internal/agent": true,
+}
 
 // fileRights returns the rights of the netDirs directory holding file rel
 // (slash-separated, relative to the module root).
