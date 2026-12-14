@@ -868,7 +868,7 @@ func TestPasswdKEKWipedByLock(t *testing.T) {
 	}()
 	res := make(chan error, 1)
 	go func() { res <- c.Passwd(pass, []byte("another long passphrase 42")) }()
-	g.wait(t)
+	g.waitOr(t, res) // after two KDFs: slow under -race
 	<-vs
 	if err := promptlyG(t, g, "lock", e.client(t).Lock); err != nil {
 		t.Fatal(err)

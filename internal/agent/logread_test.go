@@ -14,6 +14,12 @@ import (
 // prompt is how long a request that must not wait on a log read may take.
 const prompt = 5 * time.Second
 
+// reach bounds the wait for an operation to get to a test hook. It is no
+// promptness contract: the way there may run the passphrase KDF (twice for
+// passwd), many seconds under -race on a loaded runner. It only turns a
+// hang into a failure.
+const reach = 2 * time.Minute
+
 // gate blocks a test hook until released, telling the test once entered.
 type gate struct {
 	entered chan struct{}
@@ -29,9 +35,19 @@ func (g *gate) hook() {
 
 func (g *gate) wait(t *testing.T) {
 	t.Helper()
+	g.waitOr(t, nil)
+}
+
+// waitOr is wait that also fails at once, with the operation's error, if
+// the operation ends (on res) without reaching the hook.
+func (g *gate) waitOr(t *testing.T, res <-chan error) {
+	t.Helper()
 	select {
 	case <-g.entered:
-	case <-time.After(prompt):
+	case err := <-res:
+		close(g.release)
+		t.Fatalf("the operation ended without reaching the hook: %v", err)
+	case <-time.After(reach):
 		close(g.release)
 		t.Fatal("hook not reached")
 	}
