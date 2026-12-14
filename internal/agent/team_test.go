@@ -168,11 +168,20 @@ func (w *teamWorld) admit(name string, dial client.DialFunc) {
 	if len(joins) != 1 || joins[0].Name != name {
 		w.t.Fatalf("joins %+v", joins)
 	}
-	var p PendingInfo
-	w.do("alice", "team-admit", map[string]string{"join": joins[0].ID, "scope": "ops"}, nil, &p)
-	w.do("bob", "team-cosign", map[string]string{"id": p.ID}, nil, nil)
+	w.admitJoin(joins[0], "ops")
 	w.f.CoSign()
 	w.sync("alice", "bob", name)
+}
+
+// admitJoin has alice, then bob, admit the join request j to scope, each
+// typing the fingerprint (the one alice's list shows: the newcomer reads
+// it out to both).
+func (w *teamWorld) admitJoin(j JoinInfo, scope string) {
+	w.t.Helper()
+	args := map[string]string{"join": j.ID, "fingerprint": j.Fingerprint, "scope": scope}
+	w.do("alice", "team-admit", args, nil, nil)
+	w.sync("bob")
+	w.do("bob", "team-admit", args, nil, nil)
 }
 
 func (w *teamWorld) put(name, content string) string {
@@ -730,7 +739,7 @@ func TestTeamInviteNeedsPresence(t *testing.T) {
 // reInvite decodes an invite code, lets fn change it, and encodes it.
 func reInvite(t *testing.T, code []byte, fn func(*inviteCode)) []byte {
 	t.Helper()
-	raw, err := client.B64.DecodeString(string(code))
+	raw, err := inviteFromText(code)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -739,11 +748,12 @@ func reInvite(t *testing.T, code []byte, fn func(*inviteCode)) []byte {
 		t.Fatal(err)
 	}
 	fn(&ic)
-	return []byte(client.B64.EncodeToString(ic.marshal()))
+	return inviteText(ic.marshal())
 }
 
-// TestTeamInvitePinsGenesis: an invite code without a genesis is refused
-// before anything is stored; a code whose genesis is not the server's
+// TestTeamInvitePinsGenesis: an invite code without a genesis, or whose
+// head names another genesis, is refused before anything is stored; a
+// code whose genesis is not the server's
 // lets the newcomer ask to join, but its first sync refuses the server's
 // log (audited), so it never trusts another team's log.
 func TestTeamInvitePinsGenesis(t *testing.T) {
@@ -762,14 +772,20 @@ func TestTeamInvitePinsGenesis(t *testing.T) {
 	if _, err := w.cl["carol"].Team("team-join", map[string]string{"name": "carol"}, spoof, nil); !errors.Is(err, ErrBadRequest) {
 		t.Fatalf("join with a non-literal address: %v", err)
 	}
-	other := reInvite(t, code, func(ic *inviteCode) { ic.Genesis[0] ^= 1 })
+	// A genesis the code's own head does not name is refused at once.
+	mixed := reInvite(t, code, func(ic *inviteCode) { ic.Genesis[0] ^= 1 })
+	if _, err := w.cl["carol"].Team("team-join", map[string]string{"name": "carol"}, mixed, nil); !errors.Is(err, ErrBadRequest) {
+		t.Fatalf("join with a genesis its head does not name: %v", err)
+	}
+	other := reInvite(t, code, func(ic *inviteCode) {
+		ic.Genesis[0] ^= 1
+		ic.Head = headWithGenesis(t, ic.Head, ic.Genesis)
+	})
 	w.do("carol", "team-join", map[string]string{"name": "carol"}, other, nil)
 	w.sync("alice")
 	var joins []JoinInfo
 	w.do("alice", "team-admit-list", nil, nil, &joins)
-	var p PendingInfo
-	w.do("alice", "team-admit", map[string]string{"join": joins[0].ID, "scope": "ops"}, nil, &p)
-	w.do("bob", "team-cosign", map[string]string{"id": p.ID}, nil, nil)
+	w.admitJoin(joins[0], "ops")
 	w.f.CoSign()
 	if _, err := w.cl["carol"].Team("team-sync", nil, nil, nil); !errors.Is(err, ErrTeam) || !strings.Contains(err.Error(), "genesis") {
 		t.Fatalf("sync against another genesis: %v", err)

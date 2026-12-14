@@ -402,8 +402,15 @@ func TestInvites(t *testing.T) {
 	defer s.Close()
 	now := time.Unix(1_800_000_000, 0)
 	h := [32]byte{3}
-	if err := s.PutInvite(h, now.Add(time.Hour).Unix()); err != nil {
+	knock := bytes.Repeat([]byte{7}, 32)
+	if err := s.PutInvite(h, now.Add(time.Hour).Unix(), []byte("approval"), knock); err != nil {
 		t.Fatal(err)
+	}
+	if a, err := s.InviteApproval(h); err != nil || string(a) != "approval" {
+		t.Fatalf("approval %q %v", a, err)
+	}
+	if ks, err := s.InviteKnockKeys(now, time.Hour); err != nil || len(ks) != 1 || !bytes.Equal(ks[0], knock) {
+		t.Fatalf("invite knock keys %v %v", ks, err)
 	}
 	if !s.HasInvites(now) || s.HasInvites(now.Add(2*time.Hour)) {
 		t.Fatal("HasInvites")
@@ -431,6 +438,47 @@ func TestInvites(t *testing.T) {
 	}
 	if s.HasInvites(now) {
 		t.Fatal("used invite still counted")
+	}
+	// A used invite's knock key stays live for afterUse, then the invite
+	// is pruned (the sealed key with it), across a reopen.
+	if ks, _ := s.InviteKnockKeys(now.Add(30*time.Minute), time.Hour); len(ks) != 1 {
+		t.Fatal("used invite's knock key not live")
+	}
+	if ks, _ := s.InviteKnockKeys(now.Add(2*time.Hour), time.Hour); len(ks) != 0 {
+		t.Fatal("used invite's knock key live after afterUse")
+	}
+	if err := s.PruneInvites(now.Add(30*time.Minute), time.Hour); err != nil || s.LiveInviteKnocks(now.Add(30*time.Minute), time.Hour) != 1 {
+		t.Fatalf("pruned a live invite: %v", err)
+	}
+	if err := s.PruneInvites(now.Add(2*time.Hour), time.Hour); err != nil || s.LiveInviteKnocks(now, time.Hour) != 0 {
+		t.Fatalf("prune: %v", err)
+	}
+	if err := s.UseInvite(h, now); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("pruned token: %v", err)
+	}
+}
+
+// TestInviteReload: an invite (approval, sealed knock key, used state)
+// survives a reopen.
+func TestInviteReload(t *testing.T) {
+	dir, key := t.TempDir(), key32(t)
+	s := open(t, dir, key)
+	now := time.Unix(1_800_000_000, 0)
+	knock := bytes.Repeat([]byte{9}, 32)
+	if err := s.PutInvite([32]byte{5}, now.Add(time.Hour).Unix(), []byte("ap"), knock); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UseInvite([32]byte{5}, now); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s = open(t, dir, key)
+	defer s.Close()
+	if err := s.InviteValid([32]byte{5}, now); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("used invite after reload: %v", err)
+	}
+	if ks, err := s.InviteKnockKeys(now, time.Hour); err != nil || len(ks) != 1 || !bytes.Equal(ks[0], knock) {
+		t.Fatalf("knock key after reload %v %v", ks, err)
 	}
 }
 

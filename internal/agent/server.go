@@ -219,6 +219,7 @@ type Server struct {
 	// call, without s.mu.
 	teamDial     client.DialFunc
 	teamNow      func() time.Time
+	teamJoinPoll time.Duration // team-join-wait's poll interval (0: DefaultJoinPoll)
 	teamCallHook func(op string)
 
 	stop        context.CancelFunc // ends Serve (shutdown op); set before the first Accept

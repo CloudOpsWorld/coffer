@@ -60,20 +60,31 @@ func parseAddr(addr string) (netip.AddrPort, error) {
 // addr must be a literal IP:port (ErrAddr otherwise): Dial never resolves
 // names. cfg must have ClientTLS's settings (checkConfig).
 func Dial(ctx context.Context, addr string, cfg *tls.Config, knockKey []byte) (*Conn, error) {
+	return DialAt(ctx, addr, cfg, knockKey, time.Now())
+}
+
+// DialAt is Dial with the knock's timestamp at (Dial uses the system
+// clock). A server refuses, silently, a knock more than 90 s from its own
+// clock: ErrNotCoffer, whose message names the clock.
+func DialAt(ctx context.Context, addr string, cfg *tls.Config, knockKey []byte, at time.Time) (*Conn, error) {
 	if err := checkConfig(cfg, false); err != nil {
 		return nil, err
 	}
-	return dial(ctx, addr, cfg, knockKey)
+	return dialAt(ctx, addr, cfg, knockKey, at)
 }
 
 // dial is Dial without the configuration check (tests use it to offer
 // the server parameters it must refuse).
 func dial(ctx context.Context, addr string, cfg *tls.Config, knockKey []byte) (*Conn, error) {
+	return dialAt(ctx, addr, cfg, knockKey, time.Now())
+}
+
+func dialAt(ctx context.Context, addr string, cfg *tls.Config, knockKey []byte, at time.Time) (*Conn, error) {
 	ap, err := parseAddr(addr)
 	if err != nil {
 		return nil, err
 	}
-	pkt, nonce, err := knock.Make(knockKey, time.Now())
+	pkt, nonce, err := knock.Make(knockKey, at)
 	if err != nil {
 		return nil, fmt.Errorf("transport: knock: %w", err)
 	}

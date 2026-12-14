@@ -556,3 +556,23 @@ func TestHandoverRotationSafetyNet(t *testing.T) {
 		t.Fatal("rotated again after the handover was covered")
 	}
 }
+
+// TestInviteKnockSurvivesRestart (N13): an open invite's knock key is on
+// the listener again after a restart (it is kept sealed under the storage
+// key).
+func TestInviteKnockSurvivesRestart(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	body := f.inviteReq(f.f1, [32]byte{0x42}, f.clk.Now().Add(time.Hour).Unix(), "")
+	inv, _ := proto.UnmarshalInvite(body)
+	k := bytes.Clone(inv.Knock)
+	f.ok(f.sess(f.f1), proto.TypeInvite, body)
+	f.reopen()
+	found := false
+	for _, x := range f.s.KnockKeys() {
+		found = found || bytes.Equal(x, k)
+	}
+	if !found {
+		t.Fatal("the invite's knock key was lost on restart")
+	}
+}

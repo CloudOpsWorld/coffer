@@ -693,26 +693,47 @@ func (s *Server) postAudit(ss *session, body []byte) *proto.Error {
 	return nil
 }
 
+// invite registers a one-time invite token under the inviting admin's
+// signed approval (spec §9.2): a team admin, or an admin of the scope it
+// names; for at most MaxInviteLife.
 func (s *Server) invite(ss *session, body []byte, now time.Time) *proto.Error {
 	r, err := proto.UnmarshalInvite(body)
 	if err != nil {
 		return malformed("invite", err)
 	}
-	if !s.cur.TeamAdmins[ss.id] {
-		return proto.Errf(proto.CodeNotAdmin, "invite: team admins only")
+	defer wipe(r.Knock)
+	sa, err := wire.UnmarshalSigned(r.Approval)
+	if err != nil {
+		return malformed("invite", err)
 	}
-	if r.NotAfter <= now.Unix() || r.NotAfter > now.Add(MaxInviteLife).Unix() {
+	// N1: our own domain, signed by this session's key.
+	if sa.Domain != proto.DomainInvite || sa.Signer != ss.id || sa.Verify(ss.pub) != nil {
+		return proto.Errf(proto.CodeRefused, "invite: not an invite approval signed by this admin")
+	}
+	a, err := proto.UnmarshalInviteApproval(sa.Body)
+	if err != nil {
+		return malformed("invite", err)
+	}
+	switch {
+	case a.TeamID != s.cur.TeamID:
+		return proto.Errf(proto.CodeRefused, "invite: for another team")
+	case a.Scope != "" && s.cur.Scopes[a.Scope] == nil:
+		return proto.Errf(proto.CodeRefused, "invite: no such scope")
+	case !s.cur.TeamAdmins[ss.id] && (a.Scope == "" || !s.cur.Scopes[a.Scope][ss.id]):
+		return proto.Errf(proto.CodeNotAdmin, "invite: team admins, or admins of the scope invited to, only")
+	case a.NotAfter <= now.Unix() || a.NotAfter > now.Add(MaxInviteLife).Unix():
 		return proto.Errf(proto.CodeRefused, "invite: expiry must be within %v", MaxInviteLife)
 	}
-	if s.st.OpenInvites(now) >= MaxOpenInvites {
+	if s.st.OpenInvites(now) >= MaxOpenInvites || s.st.LiveInviteKnocks(now, InviteKnockAfterUse) >= MaxInviteKnocks {
 		return proto.Errf(proto.CodeFull, "invite: too many open invites")
 	}
-	if err := s.st.PutInvite(r.TokenHash, r.NotAfter); err != nil {
+	if err := s.st.PutInvite(a.TokenHash, a.NotAfter, r.Approval, r.Knock); err != nil {
 		if errors.Is(err, store.ErrExists) {
 			return proto.Errf(proto.CodeConflict, "invite: token in use")
 		}
 		return internal("invite", err)
 	}
+	s.publishKeys()
 	s.refreshView()
 	return nil
 }
@@ -738,17 +759,29 @@ func (s *Server) joinRequest(ss *session, body []byte, now time.Time) *proto.Err
 	case err != nil:
 		return internal("join", err)
 	}
-	// The invite is used only once at least one team admin holds the
-	// request (critical mail: never refused at the cap).
-	j := proto.Join{Public: r.Public, Name: r.Name, Time: now.Unix()}.Marshal()
+	approval, err := s.st.InviteApproval(h)
+	if err != nil {
+		return internal("join", err)
+	}
+	// The admins who can admit get it: the team admins and, for an invite
+	// naming a scope, that scope's admins. The invite is used only once at
+	// least one of them holds the request (critical mail: never refused at
+	// the cap).
+	to := maps.Clone(s.cur.TeamAdmins)
+	if sa, err := wire.UnmarshalSigned(approval); err == nil {
+		if a, err := proto.UnmarshalInviteApproval(sa.Body); err == nil && a.Scope != "" {
+			maps.Copy(to, s.cur.Scopes[a.Scope])
+		}
+	}
+	j := proto.Join{Public: r.Public, Name: r.Name, Time: now.Unix(), Invite: approval}.Marshal()
 	delivered := 0
-	for id := range s.cur.TeamAdmins {
-		if s.deliver(id, proto.MailJoin, j) == nil {
+	for id, ok := range to {
+		if ok && s.deliver(id, proto.MailJoin, j) == nil {
 			delivered++
 		}
 	}
 	if delivered == 0 {
-		return proto.Errf(proto.CodeUnavailable, "join: no team admin received it; the invite is still valid, retry")
+		return proto.Errf(proto.CodeUnavailable, "join: no admin received it; the invite is still valid, retry")
 	}
 	if err := s.st.UseInvite(h, now); err != nil {
 		return internal("join", err)

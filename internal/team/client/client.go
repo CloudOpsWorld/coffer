@@ -31,7 +31,6 @@ import (
 	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
@@ -147,17 +146,25 @@ type DialFunc func(ctx context.Context, addr string, signer crypto.Signer, node 
 
 // Dial is the default DialFunc: transport.Dial with the server's key pinned.
 func Dial(ctx context.Context, addr string, signer crypto.Signer, node ed25519.PublicKey, knock []byte) (Conn, error) {
-	cfg := transport.ClientTLS(signer, func(pub ed25519.PublicKey) error {
-		if !pub.Equal(node) {
-			return errors.New("not the team's server key")
+	return DialAt(time.Now)(ctx, addr, signer, node, knock)
+}
+
+// DialAt is Dial with the knock's timestamp from now (a clock off by more
+// than 90 s cannot knock; tests use it to stand for such a clock).
+func DialAt(now func() time.Time) DialFunc {
+	return func(ctx context.Context, addr string, signer crypto.Signer, node ed25519.PublicKey, knock []byte) (Conn, error) {
+		cfg := transport.ClientTLS(signer, func(pub ed25519.PublicKey) error {
+			if !pub.Equal(node) {
+				return errors.New("not the team's server key")
+			}
+			return nil
+		})
+		c, err := transport.DialAt(ctx, addr, cfg, knock, now())
+		if err != nil {
+			return nil, err
 		}
-		return nil
-	})
-	c, err := transport.Dial(ctx, addr, cfg, knock)
-	if err != nil {
-		return nil, err
+		return c, nil
 	}
-	return c, nil
 }
 
 // Event is a client-side refusal worth auditing (a forged or inconsistent
@@ -206,6 +213,9 @@ type Client struct {
 	items    map[[16]byte]proto.ItemInfo
 	names    map[[16]byte]string
 	lastSync time.Time
+	// seenHead/seenAt: the newest head the server served and this
+	// computer's clock when it arrived (ClockOffset), accepted or not.
+	seenHead, seenAt time.Time
 }
 
 // New returns a client. It takes ownership of cfg.Keys and cfg.Cache
@@ -764,6 +774,7 @@ func (c *Client) fetchPages(s *session, b snapshot, cursor uint64) (*verified, p
 		if r.Head == nil {
 			return nil, r, ErrNoHead
 		}
+		c.noteHeadTime(r.Head.Head.Time)
 		if err := checkNewest(b, *r.Head); err != nil {
 			return nil, r, err
 		}
@@ -842,6 +853,13 @@ func (c *Client) Sync(ctx context.Context) (*SyncResult, error) {
 		if v, r, err = c.fetchVerified(s, b, b.cursor); err != nil {
 			return err
 		}
+		// N13: a member still on its invite's knock key (created 0) takes
+		// the team's current key over this, its first member session.
+		if _, created, kerr := c.cfg.Keys.Knock(); kerr == nil && created == 0 && isMember(v.st, c.cfg.Keys.KeyID()) {
+			if err := c.fetchKnock(s, res); err != nil {
+				return err
+			}
+		}
 		// The versions the new approvals cover, to check them.
 		me := c.cfg.Keys.KeyID()
 		for i, m := range r.Mail {
@@ -891,6 +909,7 @@ func (c *Client) Sync(ctx context.Context) (*SyncResult, error) {
 	res.Head = v.head.Head
 	res.Next, res.More = r.Next, r.More
 	c.processMail(r.Mail, versions, res, now)
+	c.pruneJoins(res)
 	c.revalidate(res, now)
 	if c.life.Err() != nil {
 		return res, ErrLocked
@@ -1771,14 +1790,6 @@ func (c *Client) PostAudit(ctx context.Context, ev AuditEvent) error {
 	}
 	return c.do(ctx, func(ss *session) error {
 		_, err := ss.call(proto.TypePostAudit, proto.Blob{Data: s.Marshal()}.Marshal())
-		return err
-	})
-}
-
-// Invite registers a one-time invite token until notAfter (team admins).
-func (c *Client) Invite(ctx context.Context, token [32]byte, notAfter time.Time) error {
-	return c.do(ctx, func(s *session) error {
-		_, err := s.call(proto.TypeInvite, proto.Invite{TokenHash: sha256.Sum256(token[:]), NotAfter: notAfter.Unix()}.Marshal())
 		return err
 	})
 }

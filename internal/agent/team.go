@@ -27,6 +27,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base32"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -43,6 +44,7 @@ import (
 	"coffer/internal/team/client"
 	"coffer/internal/team/identity"
 	"coffer/internal/team/items"
+	"coffer/internal/team/proto"
 	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
 	"coffer/internal/vault"
@@ -860,45 +862,59 @@ func unmarshalJoinCode(b []byte) (joinCode, error) {
 	return j, nil
 }
 
-// inviteCode is what an admin hands a newcomer (a secret: token and knock
-// key; carry-forward N13: the knock key travels out of band).
+// inviteCode is what an admin hands a newcomer (spec §9.2), a secret (the
+// token and the invite's knock key). It carries the server's literal
+// address and key, the team-id, the genesis hash and a co-signed head the
+// newcomer pins (the log it accepts must start at that genesis and extend
+// that head), the scope invited to, the invite's own knock key (never the
+// team's: carry-forward N13) and the one-time token, valid until Expires.
 type inviteCode struct {
 	TeamID   [16]byte
 	Genesis  [32]byte
 	TeamName string
 	Addr     string
 	Node     []byte
+	Head     []byte // proto.MarshalCoSigned of the admin's newest head
+	Scope    string
 	Knock    []byte
-	Created  int64
 	Token    [32]byte
+	Expires  int64
 }
+
+// maxInviteCode caps a decoded invite code (a head with a few witness
+// co-signatures fits many times over).
+const maxInviteCode = 32 << 10
 
 func (c inviteCode) marshal() []byte {
 	var e wire.Enc
-	e.U8(1)
+	e.U8(2)
 	e.Fixed(c.TeamID[:])
 	e.Fixed(c.Genesis[:])
 	e.String(c.TeamName)
 	e.String(c.Addr)
 	e.Bytes(c.Node)
+	e.Bytes(c.Head)
+	e.String(c.Scope)
 	e.Bytes(c.Knock)
-	e.U64(uint64(c.Created))
 	e.Fixed(c.Token[:])
+	e.U64(uint64(c.Expires))
 	return e.Out()
 }
 
 func unmarshalInviteCode(b []byte) (inviteCode, error) {
-	d := wire.NewDec(b, 4<<10)
+	d := wire.NewDec(b, maxInviteCode)
 	var c inviteCode
-	if d.U8() != 1 {
+	if d.U8() != 2 {
 		return c, fmt.Errorf("%w: not an invite code", ErrBadRequest)
 	}
 	copy(c.TeamID[:], d.Fixed(16))
 	copy(c.Genesis[:], d.Fixed(32))
 	c.TeamName, c.Addr = d.String(256), d.String(64)
-	c.Node, c.Knock = d.Bytes(64), d.Bytes(64)
-	c.Created = int64(d.U64())
+	c.Node, c.Head = d.Bytes(64), d.Bytes(maxInviteCode)
+	c.Scope = d.String(proto.MaxName)
+	c.Knock = d.Bytes(64)
 	copy(c.Token[:], d.Fixed(32))
+	c.Expires = int64(d.U64())
 	if err := d.Done(); err != nil {
 		return c, fmt.Errorf("%w: invite code: %v", ErrBadRequest, err)
 	}
@@ -906,6 +922,54 @@ func unmarshalInviteCode(b []byte) (inviteCode, error) {
 		return c, fmt.Errorf("%w: invite code: the server address is not a literal IP:port", ErrBadRequest)
 	}
 	return c, nil
+}
+
+// inviteB32 is the invite code's text form: base32 (RFC 4648, no
+// padding), which survives being read out, typed and line-wrapped.
+var inviteB32 = base32.StdEncoding.WithPadding(base32.NoPadding)
+
+// inviteText is an invite code as printed (and written to a file by the
+// CLI): base32 in groups of 8, 8 groups a line. It wipes raw.
+func inviteText(raw []byte) []byte {
+	defer secmem.Wipe(raw)
+	enc := make([]byte, inviteB32.EncodedLen(len(raw)))
+	inviteB32.Encode(enc, raw)
+	defer secmem.Wipe(enc)
+	out := make([]byte, 0, len(enc)+len(enc)/8+1)
+	for i := 0; i < len(enc); i += 8 {
+		if i > 0 {
+			if i%64 == 0 {
+				out = append(out, '\n')
+			} else {
+				out = append(out, '-')
+			}
+		}
+		out = append(out, enc[i:min(i+8, len(enc))]...)
+	}
+	return out
+}
+
+// inviteFromText decodes an invite code's text: case, whitespace and
+// dashes do not matter. The result is a private copy (the caller wipes).
+func inviteFromText(t []byte) ([]byte, error) {
+	clean := make([]byte, 0, len(t))
+	for _, c := range t {
+		switch {
+		case c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '-':
+		case c >= 'a' && c <= 'z':
+			clean = append(clean, c-'a'+'A')
+		default:
+			clean = append(clean, c)
+		}
+	}
+	defer secmem.Wipe(clean)
+	out := make([]byte, inviteB32.DecodedLen(len(clean)))
+	n, err := inviteB32.Decode(out, clean)
+	if err != nil {
+		secmem.Wipe(out)
+		return nil, fmt.Errorf("%w: the invite code is not base32", ErrBadRequest)
+	}
+	return out[:n], nil
 }
 
 // codeText is a code as the user copies it: base64 (N4).
@@ -1283,9 +1347,17 @@ func (s *Server) teamCtx(ctx context.Context, closes uint64) (context.Context, c
 
 // ---- invite and join ----
 
-// opTeamInvite (team admins): registers a one-time invite for 24 hours
-// (the server's limit) and
-// answers the invite code (Secret) to hand the newcomer out of band.
+// InviteLife is how long an invite code is valid (spec §9.2; the server
+// refuses longer).
+const InviteLife = 7 * 24 * time.Hour
+
+// opTeamInvite (team admins, or an admin of the scope named): Arg scope
+// (optional: the scope the newcomer is invited to). After a presence
+// prompt it registers a one-time token for 7 days under this admin's
+// signed approval, with the invite's own knock key, and answers the
+// invite code (Secret: base32 text, to print or write to a file and hand
+// the newcomer out of band). The code pins the team-id, the genesis and
+// the newest co-signed head this agent verified.
 func (s *Server) opTeamInvite(ctx context.Context, r policy.Requester, q *Request) Response {
 	ts, v, closes, err := s.teamBegin(r, q)
 	if err != nil {
@@ -1297,43 +1369,53 @@ func (s *Server) opTeamInvite(ctx context.Context, r policy.Requester, q *Reques
 		}
 	}
 	st := ts.c.State()
-	if st == nil || st.GenesisHash == ([32]byte{}) {
-		return s.teamRefuse(ts, closes, r, "team-invite", "", "",
-			fmt.Errorf("%w: no verified log yet; an invite must pin the genesis", client.ErrNoHead))
+	head, _ := ts.c.Head()
+	if st == nil || head == nil || st.GenesisHash == ([32]byte{}) {
+		return s.teamRefuse(ts, closes, r, "team-invite", "", "", fmt.Errorf("%w: no verified log yet; an invite must pin the genesis", client.ErrNoHead))
+	}
+	scope := q.Args["scope"]
+	me := ts.c.Keys().KeyID()
+	switch {
+	case scope != "" && st.Scopes[scope] == nil:
+		return fail(badRequest("no scope %q in the team", scope))
+	case !st.TeamAdmins[me] && (scope == "" || !st.Scopes[scope][me]):
+		return teamFail(fmt.Errorf("%w: invites are made by team admins, or by an admin of the scope invited to", client.ErrNotAdmin))
 	}
 	teamName := st.Name
-	// The code carries the team's knock key: presence first, nothing is
-	// registered or released on a refusal.
-	if err := s.teamConfirm(ctx, v, r, "team "+teamName, "create an invite code (holds the team's knock key), valid 24 h"); err != nil {
+	where := ""
+	if scope != "" {
+		where = fmt.Sprintf(" to scope %q", scope)
+	}
+	// The code opens the server's port and asks to join: presence first,
+	// nothing is registered or released on a refusal.
+	if err := s.teamConfirm(ctx, v, r, "team "+teamName,
+		fmt.Sprintf("create a one-time invite code%s, valid 7 days (whoever holds it can reach the team server and ask to join)", where)); err != nil {
 		return s.teamRefuse(ts, closes, r, "team-invite", "team "+teamName, "", err)
 	}
 	var token [32]byte
 	rand.Read(token[:])
-	pt := s.wipe.park(token[:])
-	defer func() { s.wipe.unpark(pt); secmem.Wipe(token[:]) }()
-	notAfter := ts.c.Now().Add(24*time.Hour - time.Minute)
-	if err := ts.c.Invite(ctx, token, notAfter); err != nil {
-		return s.teamRefuse(ts, closes, r, "team-invite", "", "", err)
+	knock := make([]byte, proto.InviteKnockSize)
+	rand.Read(knock)
+	pt := s.wipe.park(token[:], knock) // B1: owned until returned
+	defer func() { s.wipe.unpark(pt); secmem.Wipe(token[:]); secmem.Wipe(knock) }()
+	notAfter := ts.c.Now().Add(InviteLife - time.Minute)
+	if err := ts.c.Invite(ctx, token, knock, notAfter, scope); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-invite", "team "+teamName, "", err)
 	}
-	knock, created, err := ts.c.Keys().Knock()
-	if err != nil {
-		return teamFail(err)
-	}
-	ic := inviteCode{TeamID: ts.c.TeamID(), Genesis: st.GenesisHash, TeamName: st.Name, Addr: ts.c.Addr(), Node: ts.c.Node(),
-		Knock: knock, Created: created, Token: token}
-	pk := s.wipe.park(knock, ic.Token[:]) // B1: owned until returned
-	defer func() { s.wipe.unpark(pk); secmem.Wipe(knock); secmem.Wipe(ic.Token[:]) }()
+	ic := inviteCode{TeamID: ts.c.TeamID(), Genesis: st.GenesisHash, TeamName: teamName, Addr: ts.c.Addr(), Node: ts.c.Node(),
+		Head: proto.MarshalCoSigned(*head), Scope: scope, Knock: knock, Token: token, Expires: notAfter.Unix()}
 	var out []byte
 	err = s.teamCommit(ts, closes, func(*vault.Vault) error {
-		if s.wipe.isWiped(pk) || s.wipe.isWiped(pt) {
+		if s.wipe.isWiped(pt) {
 			return ErrLocked
 		}
 		e := event(audit.KindTeamAdmit, &r)
-		e.Item, e.Decision, e.Method, e.Action = "team "+ic.TeamName, "allow", "team-invite", "invite"
+		e.Item, e.Decision, e.Action = "team "+teamName, "allow", "invite"
+		e.Method = fmt.Sprintf("team-invite: scope %q, until %s", scope, notAfter.UTC().Format(time.RFC3339))
 		if err := s.appendKeyed(e); err != nil {
 			return err
 		}
-		out = codeText(ic.marshal())
+		out = inviteText(ic.marshal())
 		return nil
 	})
 	if err != nil {
@@ -1342,11 +1424,19 @@ func (s *Server) opTeamInvite(ctx context.Context, r policy.Requester, q *Reques
 	return Response{OK: true, Secret: out}
 }
 
-// opTeamJoin (newcomer): Arg name; Secret: the invite code. It stores a
-// new identity pinned to the invite's team and genesis and sends the join
-// request; the team admins then admit it.
+// opTeamJoin (newcomer): Arg name; Secret: the invite code (text). It
+// stores a new identity pinned to the invite's team, genesis and head (as
+// the anchor: the log it accepts must extend that head), with the
+// invite's knock key, and sends the join request. It answers the
+// fingerprint to read out to the two admins; team-join-wait then waits
+// for the admission.
 func (s *Server) opTeamJoin(ctx context.Context, r policy.Requester, q *Request) Response {
-	raw, err := secretCode(q)
+	var raw []byte
+	err := q.withSecret(func() error {
+		var err error
+		raw, err = inviteFromText(q.Secret)
+		return err
+	})
 	if err != nil {
 		return fail(err)
 	}
@@ -1360,6 +1450,14 @@ func (s *Server) opTeamJoin(ctx context.Context, r policy.Requester, q *Request)
 	}
 	if ic.Genesis == ([32]byte{}) || ic.TeamID == ([16]byte{}) {
 		return fail(fmt.Errorf("%w: the invite code pins no team (no genesis)", ErrBadRequest))
+	}
+	head, err := proto.UnmarshalCoSigned(ic.Head)
+	if err != nil || head.Head.TeamID != ic.TeamID || head.Head.GenesisHash != ic.Genesis || head.Head.Size == 0 {
+		return fail(fmt.Errorf("%w: the invite code's head is not of its team", ErrBadRequest))
+	}
+	if !s.teamClock()().Before(time.Unix(ic.Expires, 0)) {
+		return fail(fmt.Errorf("%w: the invite code expired at %s; ask for a new one", ErrExpired,
+			time.Unix(ic.Expires, 0).UTC().Format(time.RFC3339)))
 	}
 	name := q.Args["name"]
 	if name == "" {
@@ -1378,7 +1476,11 @@ func (s *Server) opTeamJoin(ctx context.Context, r policy.Requester, q *Request)
 	v, closes := s.v, s.closes.Load()
 	s.touchLocked()
 	s.mu.Unlock()
-	if err := s.teamConfirm(ctx, v, r, "team "+ic.TeamName, fmt.Sprintf("join team %q on %q as %q", ic.TeamName, ic.Addr, name)); err != nil {
+	where := ""
+	if ic.Scope != "" {
+		where = fmt.Sprintf(", invited to scope %q", ic.Scope)
+	}
+	if err := s.teamConfirm(ctx, v, r, "team "+ic.TeamName, fmt.Sprintf("join team %q on %q as %q%s", ic.TeamName, ic.Addr, name, where)); err != nil {
 		return s.preRefuse(r, "team-join", "team "+ic.TeamName, err)
 	}
 	id, err := identity.New(ic.TeamID)
@@ -1388,19 +1490,24 @@ func (s *Server) opTeamJoin(ctx context.Context, r policy.Requester, q *Request)
 	defer id.Wipe()
 	pid := s.wipe.parkFuncs(id.Wipe)
 	defer s.wipe.unpark(pid)
+	fp := identity.Fingerprint(ic.TeamID, id.Public())
 	// Stored and saved first: the join request names this key, and the
-	// invite token is spent once it is sent (B2).
+	// invite token is spent once it is sent (B2). The invite's knock key
+	// is stored as created 0, so the team's key replaces it at the first
+	// member sync (N13).
 	err = s.joinCommit(closes, nil, func(v *vault.Vault) error {
 		if s.wipe.isWiped(pid) || s.wipe.isWiped(pc) {
 			return ErrLocked
 		}
-		if err := newIdentityLocked(v, id, ic.TeamName, ic.Addr, ic.Node, ic.Knock, ic.Created, &ic.Genesis, nil); err != nil {
+		if err := newIdentityLocked(v, id, ic.TeamName, ic.Addr, ic.Node, ic.Knock, 0, &ic.Genesis, nil); err != nil {
 			return err
 		}
 		// The joining marker stays until the server took the request: a
 		// lock in between leaves an identity team-reset may remove (R35).
 		cur, _ := teamItem(v)
-		if err := putInternal(v, &cur, teamIdentityName, vault.TypeTeamIdentity, map[string][]byte{"joining": []byte("1")}); err != nil {
+		anchor := client.Anchor{Size: head.Head.Size, Root: head.Head.Root}
+		if err := putInternal(v, &cur, teamIdentityName, vault.TypeTeamIdentity,
+			map[string][]byte{"joining": []byte("1"), "anchor": b64(anchor.Marshal())}); err != nil {
 			return err
 		}
 		return saveVault(v)
@@ -1426,7 +1533,7 @@ func (s *Server) opTeamJoin(ctx context.Context, r policy.Requester, q *Request)
 	pub := id.Public()
 	err = s.joinCommit(closes, &pub, func(v *vault.Vault) error {
 		e := event(audit.KindTeamJoin, &r)
-		e.Item, e.Decision, e.Method = "team "+ic.TeamName, "allow", "team-join: fingerprint "+identity.Fingerprint(ic.TeamID, id.Public())
+		e.Item, e.Decision, e.Method = "team "+ic.TeamName, "allow", "team-join: fingerprint "+fp
 		if err := s.appendKeyed(e); err != nil {
 			return err
 		}
@@ -1436,7 +1543,91 @@ func (s *Server) opTeamJoin(ctx context.Context, r policy.Requester, q *Request)
 		}
 		return saveVault(v)
 	})
-	return teamFail(err)
+	if err != nil {
+		return teamFail(err)
+	}
+	return okData(map[string]string{"fingerprint": fp, "team": hw.CleanText(ic.TeamName), "scope": hw.CleanText(ic.Scope)})
+}
+
+func stMembers(st *teamlog.State) map[[32]byte]teamlog.Member {
+	if st == nil {
+		return nil
+	}
+	return st.Members
+}
+
+// DefaultJoinPoll is how often team-join-wait asks the server.
+const DefaultJoinPoll = 3 * time.Second
+
+// MaxJoinWait bounds one team-join-wait.
+const MaxJoinWait = 10 * time.Minute
+
+// opTeamJoinWait (newcomer): Arg timeout (seconds; default 30, at most
+// 600). It syncs every DefaultJoinPoll until the verified log (replayed
+// from the pinned genesis, extending the invite's head, under the witness
+// quorum) lists this identity as a member, or the timeout ends; it answers
+// whether it was admitted. Before the admission the server refuses the
+// sync (the key is no member yet), which is not an error here; a log the
+// client refuses (another genesis, a fork) is. Each round is a teamSyncNow
+// (no s.mu across I/O); a lock ends the wait at once with "locked". The
+// first member sync also takes the team's current knock key (N13).
+func (s *Server) opTeamJoinWait(ctx context.Context, r policy.Requester, q *Request) Response {
+	wait := 30 * time.Second
+	if a := q.Args["timeout"]; a != "" {
+		n, err := strconv.Atoi(a)
+		if err != nil || n < 0 || time.Duration(n)*time.Second > MaxJoinWait {
+			return fail(badRequest("timeout: seconds, at most %d", int(MaxJoinWait/time.Second)))
+		}
+		wait = time.Duration(n) * time.Second
+	}
+	ts, _, closes, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	me := ts.c.Keys().KeyID()
+	fp := identity.Fingerprint(ts.c.TeamID(), ts.c.Keys().Public())
+	cctx, cancel := s.teamCtx(ctx, closes)
+	defer cancel()
+	cctx, stop := context.WithTimeout(cctx, wait)
+	defer stop()
+	poll := s.teamJoinPoll
+	if poll <= 0 {
+		poll = DefaultJoinPoll
+	}
+	for {
+		_, err := s.teamSyncNow(cctx, ts, &r)
+		if s.closes.Load() != closes || errors.Is(err, ErrLocked) || errors.Is(err, client.ErrLocked) {
+			return fail(ErrLocked)
+		}
+		if errors.Is(err, client.ErrHead) || errors.Is(err, client.ErrNoHead) {
+			return teamFail(err) // the log itself is refused: not a wait
+		}
+		st := ts.c.State()
+		if _, member := stMembers(st)[me]; err == nil && member {
+			var size uint64
+			if h, _ := ts.c.Head(); h != nil {
+				size = h.Head.Size
+			}
+			cerr := s.teamCommit(ts, closes, func(*vault.Vault) error {
+				e := event(audit.KindTeamJoin, &r)
+				e.Item, e.Decision, e.Action = "team "+hw.CleanText(st.Name), "allow", "admitted"
+				e.Method = fmt.Sprintf("team-join-wait: admitted, fingerprint %s, log verified from the pinned genesis to size %d", fp, size)
+				return s.appendKeyed(e)
+			})
+			if cerr != nil {
+				return teamFail(cerr)
+			}
+			return okData(map[string]any{"admitted": true, "fingerprint": fp, "log_size": size})
+		}
+		select {
+		case <-cctx.Done():
+			if s.closes.Load() != closes {
+				return fail(ErrLocked)
+			}
+			return okData(map[string]any{"admitted": false, "fingerprint": fp})
+		case <-time.After(poll):
+		}
+	}
 }
 
 // joinCommit re-takes s.mu for team-join: no lock since closes and, with
@@ -1641,38 +1832,81 @@ func (s *Server) opTeamReset(ctx context.Context, r policy.Requester, q *Request
 // JoinInfo describes a join request waiting in the inbox.
 type JoinInfo struct {
 	ID          string    `json:"id"`
-	Name        string    `json:"name"`
+	Name        string    `json:"name"` // self-asserted
 	Fingerprint string    `json:"fingerprint"`
 	Time        time.Time `json:"time"`
+	Scope       string    `json:"scope,omitempty"`      // the scope the invite names
+	InvitedBy   string    `json:"invited_by,omitempty"` // the admin who signed the invite
 }
 
 func joinID(b []byte) string { h := wire.KeyID(b); return hex.EncodeToString(h[:8]) }
 
-// opTeamAdmitList lists the join requests in the inbox.
+// opTeamAdmitList lists the join requests in the inbox, with the scope
+// and the inviting admin from the signed invite approval each carries.
 func (s *Server) opTeamAdmitList(ctx context.Context, r policy.Requester, q *Request) Response {
 	ts, _, _, err := s.teamBegin(r, q)
 	if err != nil {
 		return teamFail(err)
 	}
-	var out []JoinInfo
+	out := []JoinInfo{}
 	for _, b := range ts.c.Inbox().Joins {
-		pub, name, at, err := client.DescribeJoin(ts.c.TeamID(), b)
-		if err != nil {
-			continue
+		ji, err := ts.c.DescribeJoin(b)
+		if ji.Name == "" {
+			continue // undecodable
 		}
-		out = append(out, JoinInfo{ID: joinID(b), Name: name, Fingerprint: identity.Fingerprint(ts.c.TeamID(), pub), Time: at})
+		info := JoinInfo{ID: joinID(b), Name: hw.CleanText(ji.Name), Fingerprint: identity.Fingerprint(ts.c.TeamID(), ji.Public),
+			Time: ji.Time, Scope: hw.CleanText(ji.Scope), InvitedBy: hw.CleanText(ji.InviterName)}
+		if err != nil {
+			info.InvitedBy = "(invite NOT verified: team-admit refuses it)"
+		}
+		out = append(out, info)
 	}
 	return okData(out)
 }
 
-// opTeamAdmit (an admin of the scope): Args join (an id from
-// team-admit-list), scope. After a presence prompt naming the newcomer,
-// its fingerprint and the scope, it proposes adding it; a second admin
-// co-signs (team-cosign).
+// normFingerprint is a fingerprint as typed: letters and digits only,
+// upper case (the newcomer reads it out; dashes, spaces and case do not
+// matter).
+func normFingerprint(f string) string {
+	var b strings.Builder
+	for _, c := range strings.ToUpper(f) {
+		if c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' {
+			b.WriteRune(c)
+		}
+	}
+	return b.String()
+}
+
+// opTeamAdmit (an admin of the newcomer's scope): Args join (an id from
+// team-admit-list), fingerprint (typed by this admin as the newcomer reads
+// it out, in person or on a video call where they see each other), scope
+// (default and only allowed value when the invite names one: the
+// invite's).
+//
+// Spec §9.2, builder check Q2: each of the two admins compares the
+// fingerprint themselves. The fingerprint typed must equal the one
+// computed from the request's key, or the op refuses before any prompt
+// and signs nothing. The match is this admin's comparison, recorded as
+// "compared by this admin at T" twice before any signature is sent (B3):
+// in the keyed local audit and as a signed audit event on the server
+// (PostAudit, beside the entry). Then, after a presence prompt, the first
+// admin proposes the MemberAdd (its signature alone, pending 7 days); the
+// second admin, by this same op, adds its signature, and the server
+// appends the entry with the two. The proposer cannot be the second
+// signer, and team-cosign does not co-sign admissions.
 func (s *Server) opTeamAdmit(ctx context.Context, r policy.Requester, q *Request) Response {
+	typed := normFingerprint(q.Args["fingerprint"])
+	if typed == "" {
+		return fail(badRequest("fingerprint is required: type the one the newcomer reads out to you"))
+	}
 	ts, v, closes, err := s.teamBegin(r, q)
 	if err != nil {
 		return teamFail(err)
+	}
+	// The current log and inbox: a co-signer signs on the head the
+	// proposal was built on.
+	if _, err := s.teamSyncNow(ctx, ts, &r); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-admit", "", "", err)
 	}
 	var jb []byte
 	for _, b := range ts.c.Inbox().Joins {
@@ -1683,37 +1917,99 @@ func (s *Server) opTeamAdmit(ctx context.Context, r policy.Requester, q *Request
 	if jb == nil {
 		return fail(fmt.Errorf("%w: no such join request", ErrNotFound))
 	}
-	pub, name, _, err := client.DescribeJoin(ts.c.TeamID(), jb)
+	ji, err := ts.c.DescribeJoin(jb)
 	if err != nil {
-		return fail(err)
+		return s.teamRefuse(ts, closes, r, "team-admit", hw.CleanText(ji.Name), "", fmt.Errorf("%w: %v", client.ErrRefused, err))
 	}
-	scope := q.Args["scope"]
-	fp := identity.Fingerprint(ts.c.TeamID(), pub)
-	// The name is self-asserted: the fingerprint, checked with the
-	// newcomer out of band, is what identifies them.
-	if err := s.teamConfirm(ctx, v, r, "team member, fingerprint "+fp,
-		fmt.Sprintf("admit FINGERPRINT %s, who claims to be %q, to scope %q (check the fingerprint with them)", fp, name, scope)); err != nil {
-		return s.teamRefuse(ts, closes, r, "team-admit", name, "", err)
+	name := hw.CleanText(ji.Name)
+	teamID := ts.c.TeamID()
+	fp := identity.Fingerprint(teamID, ji.Public)
+	if typed != normFingerprint(fp) {
+		return s.teamRefuse(ts, closes, r, "team-admit", name, "", fmt.Errorf("%w: the fingerprint typed does not match the newcomer's; "+
+			"nothing was signed (compare it again with them, in person or on a video call)", ErrBadRequest))
 	}
-	pc, err := ts.c.Propose(ctx, teamlog.KindMemberAdd, func(h teamlog.Header) []byte {
-		return teamlog.MemberAdd{Header: h, Member: pub, Name: name, Scope: scope}.Marshal()
-	})
-	if err != nil {
-		return s.teamRefuse(ts, closes, r, "team-admit", name, "", err)
-	}
-	ts.c.DropJoin(jb)
-	err = s.teamCommit(ts, closes, func(v *vault.Vault) error {
-		if err := s.teamPersistLocked(v, ts); err != nil {
-			return err
+	scope := ji.Scope
+	if a := q.Args["scope"]; a != "" {
+		if ji.Scope != "" && a != ji.Scope {
+			return fail(badRequest("the invite names scope %q", ji.Scope))
 		}
+		scope = a
+	}
+	if scope == "" {
+		return fail(badRequest("scope is required (the invite names none)"))
+	}
+	st := ts.c.State()
+	me := ts.c.Keys().KeyID()
+	kid := wire.KeyID(ji.Public.Sign)
+	if _, ok := st.Members[kid]; ok {
+		return fail(fmt.Errorf("%w: %q (fingerprint %s) is already a member", ErrExists, name, fp))
+	}
+	ps, err := ts.c.Pending(ctx)
+	if err != nil {
+		return s.teamRefuse(ts, closes, r, "team-admit", name, "", err)
+	}
+	var pc *client.PendingChange
+	var ma teamlog.MemberAdd
+	for i := range ps {
+		var m teamlog.MemberAdd
+		if ps[i].Entry.Kind == teamlog.KindMemberAdd && m.Unmarshal(ps[i].Entry.Body) == nil && m.Member.Sign.Equal(ji.Public.Sign) {
+			pc, ma = &ps[i], m
+		}
+	}
+	step := "propose"
+	if pc != nil {
+		step = "co-sign"
+		switch {
+		case pc.Proposer == me:
+			return s.teamRefuse(ts, closes, r, "team-admit", name, "", fmt.Errorf("%w: you already signed this admission; "+
+				"a second admin must compare the fingerprint and admit", client.ErrSameAdmin))
+		case !bytes.Equal(ma.Member.Marshal(), ji.Public.Marshal()) || ma.Name != ji.Name || ma.Scope != scope:
+			return s.teamRefuse(ts, closes, r, "team-admit", name, "", fmt.Errorf("%w: the pending admission (%s) is not this join request "+
+				"to scope %q", client.ErrRefused, hw.CleanText(pc.Desc), scope))
+		}
+		if err := ts.c.CheckCoSign(*pc); err != nil {
+			return s.teamRefuse(ts, closes, r, "team-admit", name, "", err)
+		}
+	}
+	reason := fmt.Sprintf("%s admitting FINGERPRINT %s (which you compared with them), who claims to be %q, to scope %q; invited by %q",
+		step, fp, name, scope, hw.CleanText(ji.InviterName))
+	if pc != nil {
+		reason += fmt.Sprintf("; proposed by %q", hw.CleanText(ts.c.MemberName(pc.Proposer)))
+	}
+	if err := s.teamConfirm(ctx, v, r, "team member, fingerprint "+fp, reason); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-admit", name, "", err)
+	}
+	at := ts.c.Now().UTC()
+	record := fmt.Sprintf("compared fingerprint %s of key %x (claims %q, scope %q) at %s; %s", fp, kid[:8], name, scope,
+		at.Format(time.RFC3339), step)
+	// B3: the comparison is on record, here and on the server, before the
+	// signature is sent.
+	err = s.teamCommit(ts, closes, func(*vault.Vault) error {
 		e := event(audit.KindTeamAdmit, &r)
-		e.Item, e.Decision, e.Method, e.Action = name, "allow", "team-admit: "+fp+"; proposal "+hex.EncodeToString(pc.ID[:8]), "admit"
+		e.Item, e.Decision, e.Action, e.Method = name, "allow", "admit", "team-admit: "+record
 		return s.appendKeyed(e)
 	})
 	if err != nil {
 		return teamFail(err)
 	}
-	return okData(PendingInfo{ID: hex.EncodeToString(pc.ID[:]), Change: pc.Desc})
+	if err := ts.c.PostAudit(ctx, client.AuditEvent{Kind: audit.KindTeamAdmit, Time: at.Unix(), Detail: record}); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-admit", name, "", fmt.Errorf("the comparison could not be recorded on the server; nothing was signed: %w", err))
+	}
+	if pc != nil {
+		idx, err := ts.c.CoSign(ctx, *pc)
+		if err != nil {
+			return s.teamRefuse(ts, closes, r, "team-admit", name, "", fmt.Errorf("co-signature not appended: %w", err))
+		}
+		return okData(map[string]any{"step": "admitted", "log_entry": idx, "fingerprint": fp})
+	}
+	pub := ji.Public
+	nc, err := ts.c.Propose(ctx, teamlog.KindMemberAdd, func(h teamlog.Header) []byte {
+		return teamlog.MemberAdd{Header: h, Member: pub, Name: ji.Name, Scope: scope}.Marshal()
+	})
+	if err != nil {
+		return s.teamRefuse(ts, closes, r, "team-admit", name, "", err)
+	}
+	return okData(map[string]any{"step": "proposed", "id": hex.EncodeToString(nc.ID[:]), "change": hw.CleanText(nc.Desc), "fingerprint": fp})
 }
 
 // ---- governance ----
@@ -1854,6 +2150,11 @@ func (s *Server) opTeamCosign(ctx context.Context, r policy.Requester, q *Reques
 		return s.teamRefuse(ts, closes, r, "team-cosign", q.Args["id"], "",
 			fmt.Errorf("%w: no such pending change (expired, or the log moved)", client.ErrExpired))
 	}
+	if pc.Entry.Kind == teamlog.KindMemberAdd {
+		// Builder check Q2: no signing on someone else's comparison.
+		return s.teamRefuse(ts, closes, r, "team-cosign", pc.Desc, "", badRequest("an admission is co-signed with team-admit, "+
+			"typing the fingerprint the newcomer reads out to you"))
+	}
 	if err := ts.c.CheckCoSign(*pc); err != nil {
 		return s.teamRefuse(ts, closes, r, "team-cosign", pc.Desc, "", err)
 	}
@@ -1863,11 +2164,7 @@ func (s *Server) opTeamCosign(ctx context.Context, r policy.Requester, q *Reques
 	}
 	// B3: the co-signature is on record before the server sees it.
 	err = s.teamCommit(ts, closes, func(*vault.Vault) error {
-		kind := audit.KindTeamLog
-		if pc.Entry.Kind == teamlog.KindMemberAdd {
-			kind = audit.KindTeamAdmit
-		}
-		e := event(kind, &r)
+		e := event(audit.KindTeamLog, &r)
 		e.Item, e.Decision, e.Method, e.Action = hw.CleanText(pc.Desc), "allow", fmt.Sprintf("team-cosign %x", pc.ID[:8]), "cosign"
 		return s.appendKeyed(e)
 	})
@@ -2324,6 +2621,9 @@ type TeamStatus struct {
 	Joins       int       `json:"joins"`
 	Grants      int       `json:"grants"`
 	Alarms      []string  `json:"alarms,omitempty"` // verified witness alarms (N15)
+	// Clock is "clock off by N s (...)" when the newest head the server
+	// served shows this computer's clock off (Review Focus 1).
+	Clock string `json:"clock,omitempty"`
 }
 
 // opTeamStatus answers from memory (no network I/O).
@@ -2350,6 +2650,14 @@ func (s *Server) opTeamStatus(ctx context.Context, r policy.Requester, q *Reques
 	}
 	if h, at := c.Head(); h != nil {
 		out.LogSize, out.HeadTime, out.LastSync = h.Head.Size, time.Unix(h.Head.Time, 0).UTC(), at
+	}
+	if off, ok := c.ClockOffset(); ok {
+		dir := "ahead of"
+		if off < 0 {
+			dir, off = "behind", -off
+		}
+		out.Clock = fmt.Sprintf("clock off by %d s (at least: this computer's clock is %s the team server's, from the newest head's time)",
+			int64(off/time.Second), dir)
 	}
 	in := c.Inbox()
 	out.Requests, out.Joins = len(in.Requests), len(in.Joins)
@@ -2397,7 +2705,7 @@ func mustJSON(v any) []byte {
 func (s *Server) handleTeam(ctx context.Context, r policy.Requester, q *Request) (Response, bool) {
 	ops := map[string]func(context.Context, policy.Requester, *Request) Response{
 		"team-found-start": s.opTeamFoundStart, "team-found-join": s.opTeamFoundJoin, "team-found-finish": s.opTeamFoundFinish,
-		"team-status": s.opTeamStatus, "team-sync": s.opTeamSync, "team-invite": s.opTeamInvite, "team-join": s.opTeamJoin,
+		"team-status": s.opTeamStatus, "team-sync": s.opTeamSync, "team-invite": s.opTeamInvite, "team-join": s.opTeamJoin, "team-join-wait": s.opTeamJoinWait,
 		"team-admit-list": s.opTeamAdmitList, "team-admit": s.opTeamAdmit, "team-propose": s.opTeamPropose,
 		"team-pending": s.opTeamPending, "team-cosign": s.opTeamCosign, "team-request": s.opTeamRequest,
 		"team-approve": s.opTeamApprove, "team-deny": s.opTeamDeny, "team-revoke": s.opTeamRevoke,

@@ -1,0 +1,166 @@
+package client
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"time"
+
+	"coffer/internal/team/identity"
+	"coffer/internal/team/proto"
+	"coffer/internal/team/teamlog"
+	"coffer/internal/team/wire"
+)
+
+// Invites, join requests, the knock key of a newcomer, and the clock
+// (spec §9.2, §10.2).
+
+// Invite registers a one-time invite token until notAfter under this
+// admin's signed approval naming scope ("" for none), with the invite's
+// own knock key (the code carries it instead of the team's; the server
+// accepts it at the knock for the invite and the admission that follows).
+func (c *Client) Invite(ctx context.Context, token [32]byte, knock []byte, notAfter time.Time, scope string) error {
+	a := proto.InviteApproval{TeamID: c.cfg.TeamID, TokenHash: sha256.Sum256(token[:]), NotAfter: notAfter.Unix(), Scope: scope}
+	sa, err := c.cfg.Keys.Sign(proto.DomainInvite, a.Marshal())
+	if err != nil {
+		return err
+	}
+	return c.do(ctx, func(s *session) error {
+		_, err := s.call(proto.TypeInvite, proto.Invite{Approval: sa.Marshal(), Knock: knock}.Marshal())
+		return err
+	})
+}
+
+// JoinRequestInfo is a join request from the inbox, decoded and checked.
+type JoinRequestInfo struct {
+	Public identity.Public
+	Name   string // self-asserted: the fingerprint identifies the newcomer
+	Time   time.Time
+	// The invite it used, from the inviting admin's signed approval.
+	Inviter     [32]byte
+	InviterName string
+	Scope       string
+	InviteEnds  time.Time
+}
+
+// ErrInvite: a join request whose invite approval does not verify.
+var ErrInvite = errors.New("team: the join request's invite is not signed by an admin of this team")
+
+// DescribeJoin decodes a join request from the inbox and verifies the
+// invite approval it carries: our domain (N1), this team, and a signature
+// by a key the verified log names as a member (now or before). The
+// approval is the server's to attach, so a refusal here means the server
+// or the request is not to be trusted.
+func (c *Client) DescribeJoin(b []byte) (JoinRequestInfo, error) {
+	j, err := proto.UnmarshalJoin(b)
+	if err != nil {
+		return JoinRequestInfo{}, err
+	}
+	p, err := identity.UnmarshalPublic(j.Public)
+	if err != nil {
+		return JoinRequestInfo{}, err
+	}
+	out := JoinRequestInfo{Public: p, Name: j.Name, Time: time.Unix(j.Time, 0)}
+	sa, err := wire.UnmarshalSigned(j.Invite)
+	if err != nil || sa.Domain != proto.DomainInvite {
+		return out, ErrInvite
+	}
+	inviter, name, ok := c.Member(sa.Signer)
+	if !ok || sa.Verify(inviter.Sign) != nil {
+		return out, ErrInvite
+	}
+	a, err := proto.UnmarshalInviteApproval(sa.Body)
+	if err != nil || a.TeamID != c.cfg.TeamID {
+		return out, ErrInvite
+	}
+	out.Inviter, out.InviterName, out.Scope, out.InviteEnds = sa.Signer, name, a.Scope, time.Unix(a.NotAfter, 0)
+	return out, nil
+}
+
+// pruneJoins drops the join requests whose newcomer the verified log
+// already lists as a member (both admins signed).
+func (c *Client) pruneJoins(res *SyncResult) {
+	st := c.State()
+	if st == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var keep [][]byte
+	for _, b := range c.inbox.Joins {
+		if j, err := proto.UnmarshalJoin(b); err == nil {
+			if p, err := identity.UnmarshalPublic(j.Public); err == nil && isMember(st, wire.KeyID(p.Sign)) {
+				res.InboxDirty = true
+				continue
+			}
+		}
+		keep = append(keep, b)
+	}
+	c.inbox.Joins = keep
+}
+
+func isMember(st *teamlog.State, id [32]byte) bool {
+	if st == nil {
+		return false
+	}
+	_, ok := st.Members[id]
+	return ok
+}
+
+// fetchKnock asks for the team's current knock key (sealed to this
+// member) on s and installs it if newer (res.Knock).
+func (c *Client) fetchKnock(s *session, res *SyncResult) error {
+	b, err := s.call(proto.TypeKnockKey, nil)
+	if err != nil {
+		return err
+	}
+	sl, err := proto.UnmarshalSealed(b)
+	if err != nil {
+		return fmt.Errorf("%w: malformed knock key", ErrRefused)
+	}
+	k, err := c.cfg.Keys.Open(proto.InfoKnock, sl.Sealed)
+	if err != nil {
+		return fmt.Errorf("%w: the knock key does not open", ErrRefused)
+	}
+	if c.cfg.Keys.SetKnock(k, int64(sl.N)) {
+		res.Knock = true
+	}
+	return nil
+}
+
+// headSlack is how old a head the server serves may honestly be: it
+// makes a new one RepublishAfter (4 min) after the last, plus co-signing.
+const headSlack = teamlog.MaxHeadSkew
+
+// noteHeadTime records the newest head's time as served, with this
+// computer's clock at its arrival.
+func (c *Client) noteHeadTime(t int64) {
+	now := c.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.seenHead, c.seenAt = time.Unix(t, 0), now
+}
+
+// ClockOffset compares this computer's clock with the newest head the
+// server served (at the moment it arrived), accepted or not. It reports
+// the least the clock is off by (positive: this computer is ahead), and
+// ok only when the head tells: a head from the future means this clock
+// is behind by at least that much; a head older than a server serves
+// (headSlack) means it is ahead by at least the excess. A head a few
+// minutes old is normal and tells nothing.
+func (c *Client) ClockOffset() (time.Duration, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.seenAt.IsZero() {
+		return 0, false
+	}
+	d := c.seenAt.Sub(c.seenHead).Truncate(time.Second)
+	switch {
+	case d <= -2*time.Second: // a second of rounding (head times are whole seconds)
+		return d, true
+	case d > headSlack:
+		return d - headSlack, true
+	}
+	return 0, false
+}

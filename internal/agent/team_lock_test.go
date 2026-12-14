@@ -77,6 +77,27 @@ var lockCases = []lockCase{
 		w.agent("carol", st.dial)
 		return "team-join", map[string]string{"name": "carol"}, code
 	}},
+	{"join-wait", "carol", func(w *teamWorld, st *stalling) (string, map[string]string, []byte) {
+		w.found()
+		w.dials["carol"] = st.dial
+		w.inviteJoin("carol", "ops")
+		w.do("alice", "team-invite", nil, nil, nil) // an open invite: carol's polls reach a session
+		return "team-join-wait", map[string]string{"timeout": "30"}, nil
+	}},
+	{"admit", "alice", func(w *teamWorld, st *stalling) (string, map[string]string, []byte) {
+		w.dials["alice"] = st.dial
+		w.found()
+		_, fp := w.inviteJoin("carol", "ops")
+		return "team-admit", map[string]string{"join": w.joinOf("alice", "carol").ID, "fingerprint": fp}, nil
+	}},
+	{"admit-cosign", "bob", func(w *teamWorld, st *stalling) (string, map[string]string, []byte) {
+		st.typ = proto.TypeCoSignEntry
+		w.dials["bob"] = st.dial
+		w.found()
+		_, fp := w.inviteJoin("carol", "ops")
+		w.do("alice", "team-admit", map[string]string{"join": w.joinOf("alice", "carol").ID, "fingerprint": fp}, nil, nil)
+		return "team-admit", map[string]string{"join": w.joinOf("bob", "carol").ID, "fingerprint": fp}, nil
+	}},
 	{"found-finish", "alice", func(w *teamWorld, st *stalling) (string, map[string]string, []byte) {
 		w.dials["alice"] = st.dial
 		w.stopBeforeFinish = true
@@ -294,7 +315,7 @@ func TestTeamRefusedPromptsNoSideEffects(t *testing.T) {
 	var joins []JoinInfo
 	w.do("alice", "team-admit-list", nil, nil, &joins)
 	w.gates["alice"].set(1)
-	if _, err := w.cl["alice"].Team("team-admit", map[string]string{"join": joins[0].ID, "scope": "ops"}, nil, nil); !errors.Is(err, ErrDenied) {
+	if _, err := w.cl["alice"].Team("team-admit", map[string]string{"join": joins[0].ID, "scope": "ops", "fingerprint": joins[0].Fingerprint}, nil, nil); !errors.Is(err, ErrDenied) {
 		t.Fatalf("admit: %v", err)
 	}
 	w.gates["alice"].set(0)

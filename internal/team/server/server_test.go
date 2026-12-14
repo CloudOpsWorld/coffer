@@ -180,6 +180,15 @@ func (f *fx) closed(ss *session, typ uint16, body []byte) {
 
 func (f *fx) sess(id *identity.Identity) *session { return newSession(id.Public().Sign) }
 
+// inviteReq is an Invite request: the approval of token hash h until
+// notAfter (Unix seconds) for scope, signed by id, and a fresh knock key.
+func (f *fx) inviteReq(id *identity.Identity, h [32]byte, notAfter int64, scope string) []byte {
+	a := proto.InviteApproval{TeamID: testTeam, TokenHash: h, NotAfter: notAfter, Scope: scope}.Marshal()
+	k := make([]byte, proto.InviteKnockSize)
+	rand.Read(k)
+	return proto.Invite{Approval: wire.Sign(id.Sign, proto.DomainInvite, a).Marshal(), Knock: k}.Marshal()
+}
+
 func mkEntry(kind teamlog.Kind, body []byte, signers ...*identity.Identity) teamlog.Entry {
 	e := teamlog.Entry{Kind: kind, Body: body}
 	for _, s := range signers {
@@ -888,7 +897,7 @@ func TestRemovedMemberRefusedAtTLS(t *testing.T) {
 
 	// With an open invite, a stranger reaches a restricted session, but a
 	// removed member is still refused at TLS.
-	f.ok(f.sess(f.f1), proto.TypeInvite, proto.Invite{TokenHash: [32]byte{9}, NotAfter: f.clk.Now().Add(time.Hour).Unix()}.Marshal())
+	f.ok(f.sess(f.f1), proto.TypeInvite, f.inviteReq(f.f1, [32]byte{9}, f.clk.Now().Add(time.Hour).Unix(), ""))
 	if c, err := f.dial(n, f.m2.Sign, k); err == nil {
 		c.Close()
 		t.Fatal("removed member completed TLS while an invite is open")
@@ -916,8 +925,9 @@ func TestRestrictedSession(t *testing.T) {
 	var token [32]byte
 	rand.Read(token[:])
 	h := sha256.Sum256(token[:])
-	inv := proto.Invite{TokenHash: h, NotAfter: f.clk.Now().Add(time.Hour).Unix()}.Marshal()
-	f.refused(f.sess(f.m1), proto.TypeInvite, inv, proto.CodeNotAdmin)
+	f.refused(f.sess(f.m1), proto.TypeInvite, f.inviteReq(f.m1, h, f.clk.Now().Add(time.Hour).Unix(), ""), proto.CodeNotAdmin)
+	f.refused(f.sess(f.m1), proto.TypeInvite, f.inviteReq(f.f1, h, f.clk.Now().Add(time.Hour).Unix(), ""), proto.CodeRefused)
+	inv := f.inviteReq(f.f1, h, f.clk.Now().Add(time.Hour).Unix(), "")
 	f.ok(f.sess(f.f1), proto.TypeInvite, inv)
 
 	join := func(id *identity.Identity, tok [32]byte) ([]byte, *proto.Error, bool) {
@@ -1282,7 +1292,7 @@ func TestStrangerSessionsCapped(t *testing.T) {
 	f := newFx(t)
 	f.team()
 	f.s.maxStrangers = 2
-	f.ok(f.sess(f.f1), proto.TypeInvite, proto.Invite{TokenHash: [32]byte{7}, NotAfter: f.clk.Now().Add(time.Hour).Unix()}.Marshal())
+	f.ok(f.sess(f.f1), proto.TypeInvite, f.inviteReq(f.f1, [32]byte{7}, f.clk.Now().Add(time.Hour).Unix(), ""))
 	n := f.serve()
 	k := f.s.KnockKeys()[0]
 	waitStrangers := func(want int) {
@@ -1372,7 +1382,7 @@ func TestJoinKeepsInviteIfUndelivered(t *testing.T) {
 	f.team()
 	var token [32]byte
 	rand.Read(token[:])
-	f.ok(f.sess(f.f1), proto.TypeInvite, proto.Invite{TokenHash: sha256.Sum256(token[:]), NotAfter: f.clk.Now().Add(time.Hour).Unix()}.Marshal())
+	f.ok(f.sess(f.f1), proto.TypeInvite, f.inviteReq(f.f1, sha256.Sum256(token[:]), f.clk.Now().Add(time.Hour).Unix(), ""))
 	join := proto.JoinRequest{Token: token, Public: f.m3.Public().Marshal(), Name: "dana"}.Marshal()
 	deliverFail = func([32]byte) bool { return true }
 	_, perr, keep := call(t, f.s, f.sess(f.m3), proto.TypeJoinRequest, join)
@@ -1416,14 +1426,13 @@ func TestKnockSealsOutsideTheLock(t *testing.T) {
 	}
 }
 
-// TestInviteLifeBounded: an invite may not outlive the knock key its code
-// carries (KnockGrace).
+// TestInviteLifeBounded: an invite lives at most MaxInviteLife (7 days).
 func TestInviteLifeBounded(t *testing.T) {
 	f := newFx(t)
 	f.team()
-	inv := proto.Invite{TokenHash: [32]byte{8}, NotAfter: f.clk.Now().Add(48 * time.Hour).Unix()}.Marshal()
+	inv := f.inviteReq(f.f1, [32]byte{8}, f.clk.Now().Add(MaxInviteLife+time.Hour).Unix(), "")
 	f.refused(f.sess(f.f1), proto.TypeInvite, inv, proto.CodeRefused)
-	inv = proto.Invite{TokenHash: [32]byte{8}, NotAfter: f.clk.Now().Add(23 * time.Hour).Unix()}.Marshal()
+	inv = f.inviteReq(f.f1, [32]byte{8}, f.clk.Now().Add(MaxInviteLife-time.Hour).Unix(), "")
 	f.ok(f.sess(f.f1), proto.TypeInvite, inv)
 }
 
@@ -1478,7 +1487,7 @@ func TestMailboxBounded(t *testing.T) {
 	// A join request (critical) also gets in.
 	var token [32]byte
 	rand.Read(token[:])
-	f.ok(f.sess(f.f1), proto.TypeInvite, proto.Invite{TokenHash: sha256.Sum256(token[:]), NotAfter: f.clk.Now().Add(time.Hour).Unix()}.Marshal())
+	f.ok(f.sess(f.f1), proto.TypeInvite, f.inviteReq(f.f1, sha256.Sum256(token[:]), f.clk.Now().Add(time.Hour).Unix(), ""))
 	if _, perr, _ := call(t, f.s, f.sess(f.m3), proto.TypeJoinRequest,
 		proto.JoinRequest{Token: token, Public: f.m3.Public().Marshal(), Name: "dana"}.Marshal()); perr != nil {
 		t.Fatalf("join into full mailboxes: %v", perr)
@@ -1548,5 +1557,84 @@ func TestWitnessOps(t *testing.T) {
 		if m.Kind == proto.MailAlarm {
 			t.Fatal("alarm delivered to a non-admin member")
 		}
+	}
+}
+
+// TestInviteApprovalAndKnock (spec §9.2, N13): an invite is registered
+// only under an approval signed by the session's admin for this team; a
+// scope admin may invite to its own scope only; the join mail carries the
+// approval to the team admins and the scope's admins; the invite's own
+// knock key opens the port while the invite is open and for
+// InviteKnockAfterUse once used, then leaves the listener; an unused
+// invite past its time is refused as expired.
+func TestInviteApprovalAndKnock(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	f.apply(mkEntry(teamlog.KindScopeAdminAdd, teamlog.ScopeAdminChange{Header: f.header(), Scope: "ops", Key: kid(f.m1)}.Marshal(), f.f1, f.f2))
+	now := f.clk.Now()
+	exp := now.Add(time.Hour).Unix()
+	other := proto.InviteApproval{TeamID: [16]byte{9}, TokenHash: [32]byte{1}, NotAfter: exp}.Marshal()
+	k := make([]byte, proto.InviteKnockSize)
+	f.refused(f.sess(f.f1), proto.TypeInvite, proto.Invite{Approval: wire.Sign(f.f1.Sign, proto.DomainInvite, other).Marshal(), Knock: k}.Marshal(), proto.CodeRefused)
+	wrongDomain := proto.InviteApproval{TeamID: testTeam, TokenHash: [32]byte{1}, NotAfter: exp}.Marshal()
+	f.refused(f.sess(f.f1), proto.TypeInvite, proto.Invite{Approval: wire.Sign(f.f1.Sign, proto.DomainAudit, wrongDomain).Marshal(), Knock: k}.Marshal(), proto.CodeRefused)
+	f.refused(f.sess(f.m1), proto.TypeInvite, f.inviteReq(f.m1, [32]byte{1}, exp, "eng"), proto.CodeNotAdmin)
+	f.refused(f.sess(f.m1), proto.TypeInvite, f.inviteReq(f.m1, [32]byte{1}, exp, ""), proto.CodeNotAdmin)
+	f.refused(f.sess(f.f1), proto.TypeInvite, f.inviteReq(f.f1, [32]byte{1}, exp, "nosuch"), proto.CodeRefused)
+
+	var token [32]byte
+	rand.Read(token[:])
+	body := f.inviteReq(f.m1, sha256.Sum256(token[:]), exp, "ops")
+	inv, _ := proto.UnmarshalInvite(body)
+	f.ok(f.sess(f.m1), proto.TypeInvite, body)
+	has := func(keys [][]byte) bool {
+		for _, x := range keys {
+			if bytes.Equal(x, inv.Knock) {
+				return true
+			}
+		}
+		return false
+	}
+	if !has(f.s.KnockKeys()) || has(f.s.TeamKnockKeys()) {
+		t.Fatal("the invite's knock key is not (only) on the listener")
+	}
+	if _, perr, _ := call(t, f.s, f.sess(f.m3), proto.TypeJoinRequest,
+		proto.JoinRequest{Token: token, Public: f.m3.Public().Marshal(), Name: "dana"}.Marshal()); perr != nil {
+		t.Fatal(perr)
+	}
+	for _, adm := range []*identity.Identity{f.f1, f.f2, f.m1} {
+		var got []byte
+		for _, m := range f.sync(adm, 0, 0).Mail {
+			if j, err := proto.UnmarshalJoin(m.Body); m.Kind == proto.MailJoin && err == nil {
+				got = j.Invite
+			}
+		}
+		sa, err := wire.UnmarshalSigned(got)
+		if err != nil || sa.Signer != kid(f.m1) || sa.Verify(f.m1.Public().Sign) != nil {
+			t.Fatalf("admin %s: join mail without the signed approval (%v)", adm.Public().Sign, err)
+		}
+	}
+	// Used: the key stays for InviteKnockAfterUse, then goes.
+	f.s.tick(f.clk.Add(2 * time.Hour))
+	if !has(f.s.KnockKeys()) {
+		t.Fatal("a used invite's knock key left before the admission window")
+	}
+	f.s.tick(f.clk.Add(InviteKnockAfterUse))
+	if has(f.s.KnockKeys()) {
+		t.Fatal("a used invite's knock key outlived InviteKnockAfterUse")
+	}
+	// Unused past its time: refused as expired, and its key gone.
+	rand.Read(token[:])
+	body = f.inviteReq(f.f1, sha256.Sum256(token[:]), f.clk.Now().Add(MaxInviteLife-time.Minute).Unix(), "")
+	inv, _ = proto.UnmarshalInvite(body)
+	f.ok(f.sess(f.f1), proto.TypeInvite, body)
+	f.clk.Add(MaxInviteLife)
+	if _, perr, _ := call(t, f.s, f.sess(f.m3), proto.TypeJoinRequest,
+		proto.JoinRequest{Token: token, Public: f.m3.Public().Marshal(), Name: "dana"}.Marshal()); perr == nil || perr.Code != proto.CodeExpired {
+		t.Fatalf("expired invite: %v", perr)
+	}
+	f.s.tick(f.clk.Now())
+	if has(f.s.KnockKeys()) {
+		t.Fatal("an expired invite's knock key is still on the listener")
 	}
 }

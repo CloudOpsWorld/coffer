@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	"coffer/internal/team/identity"
 	"coffer/internal/team/proto"
@@ -402,17 +401,4 @@ func Join(ctx context.Context, ep Endpoint, signer crypto.Signer, token [32]byte
 	_, err := ep.call(ctx, signer,
 		[2]any{proto.TypeJoinRequest, proto.JoinRequest{Token: token, Public: pub.Marshal(), Name: name}.Marshal()})
 	return err
-}
-
-// DescribeJoin decodes a join request from the inbox for a prompt.
-func DescribeJoin(teamID [16]byte, b []byte) (identity.Public, string, time.Time, error) {
-	j, err := proto.UnmarshalJoin(b)
-	if err != nil {
-		return identity.Public{}, "", time.Time{}, err
-	}
-	p, err := identity.UnmarshalPublic(j.Public)
-	if err != nil {
-		return identity.Public{}, "", time.Time{}, err
-	}
-	return p, j.Name, time.Unix(j.Time, 0), nil
 }

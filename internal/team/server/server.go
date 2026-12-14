@@ -100,12 +100,23 @@ const (
 	// MaxHeldRequests caps the access requests one member has waiting in
 	// one admin's mailbox, so a member cannot fill an admin's mailbox.
 	MaxHeldRequests = 16
-	// MaxOpenInvites caps unused invites; MaxInviteLife their lifetime.
-	// An invite lives at most as long as a replaced knock key stays
-	// valid, so the knock key the invite code carries (current when it was
-	// made) still opens the port for the whole life of the invite.
-	MaxOpenInvites = 256
-	MaxInviteLife  = KnockGrace
+	// MaxOpenInvites caps unused invites; MaxInviteLife their lifetime
+	// (spec §9.2: 7 days).
+	//
+	// An invite code carries the invite's own knock key, never the
+	// team's (a rotation would end a team key 24 h later, inside the
+	// invite's life, and an invite code would otherwise leak the team
+	// key). The server accepts an invite's key at the knock while the
+	// invite is open and, once its token is used, for InviteKnockAfterUse:
+	// long enough for the two admins to admit the newcomer (a proposal
+	// lives PendingLife) and for the admitted member to fetch the current
+	// team key over its first member session (carry-forward N13).
+	// MaxInviteKnocks caps the live invite keys, used or not, so a knock
+	// costs at most a few dozen HMACs more.
+	MaxOpenInvites      = 32
+	MaxInviteLife       = 7 * 24 * time.Hour
+	InviteKnockAfterUse = PendingLife + KnockGrace
+	MaxInviteKnocks     = 64
 	// MaxHeldAlarms caps the alarms one witness has waiting in one team
 	// admin's mailbox. An alarm is critical mail (never evicted); a
 	// witness raises one and then stops, so a few are plenty.
@@ -548,7 +559,25 @@ func (s *Server) publishKeys() {
 	for i := len(s.knock) - 1; i >= 0; i-- {
 		ks = append(ks, slices.Clone(s.knock[i].Key))
 	}
+	// Then the live invites' own keys (N13; at most MaxInviteKnocks). On
+	// a read failure they are left out (the invites then wait for the
+	// next tick); the team keys are never held back.
+	if inv, err := s.st.InviteKnockKeys(s.now(), InviteKnockAfterUse); err == nil {
+		ks = append(ks, inv...)
+	}
 	s.keys.Store(&ks)
+}
+
+// TeamKnockKeys returns the team's knock keys only, current first,
+// without the invites' keys (tests).
+func (s *Server) TeamKnockKeys() [][]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ks := make([][]byte, 0, len(s.knock))
+	for i := len(s.knock) - 1; i >= 0; i-- {
+		ks = append(ks, slices.Clone(s.knock[i].Key))
+	}
+	return ks
 }
 
 // pruned is ks without the keys replaced more than KnockGrace ago, and the
@@ -790,7 +819,11 @@ func (s *Server) tickLocked(now time.Time) {
 			s.newCandidate(now)
 		}
 	}
-	s.refreshView() // invites expire
+	// Invites expire: their knock keys leave the listener, and their
+	// files (sealed keys included) go once nothing needs them.
+	_ = s.st.PruneInvites(now, InviteKnockAfterUse) // retried at the next tick
+	s.publishKeys()
+	s.refreshView()
 }
 
 // ---- sessions ----

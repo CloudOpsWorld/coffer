@@ -116,7 +116,7 @@ var maxBody = map[uint16]int{
 	TypeRevoke:       16,
 	TypeFetchW:       16,
 	TypePostAudit:    4 + MaxAuditEvent,
-	TypeInvite:       32 + 8,
+	TypeInvite:       4 + MaxInviteApproval + 4 + InviteKnockSize,
 	TypeJoinRequest:  32 + 4 + 2048 + 4 + MaxName,
 	TypeCoSign:       4 + maxSig,
 	TypeKnockKey:     0,
@@ -615,26 +615,81 @@ const (
 // DomainAudit is the signature domain of member audit events (PostAudit).
 const DomainAudit = "team/audit"
 
-// Invite registers a one-time invite token (its SHA-256) until NotAfter
-// (Unix seconds). Team admins only.
-type Invite struct {
+// DomainInvite is the signature domain of an InviteApproval.
+const DomainInvite = "team/invite"
+
+// MaxInviteApproval caps a signed InviteApproval.
+const MaxInviteApproval = 1 << 10
+
+// InviteApproval is the inviting admin's signed approval of one invite
+// token (spec §9.2): the team, the token's SHA-256, its expiry (Unix
+// seconds) and the scope the newcomer is invited to ("" for none named).
+// The server registers the token only under it and hands it, unchanged,
+// to the admins with the join request, so they see who invited the
+// newcomer, and to which scope, from a signed object.
+type InviteApproval struct {
+	TeamID    [16]byte
 	TokenHash [32]byte
 	NotAfter  int64
+	Scope     string
+}
+
+func (r InviteApproval) Marshal() []byte {
+	var e wire.Enc
+	e.U8(1)
+	e.Fixed(r.TeamID[:])
+	e.Fixed(r.TokenHash[:])
+	e.U64(uint64(r.NotAfter))
+	e.String(r.Scope)
+	return e.Out()
+}
+
+func UnmarshalInviteApproval(b []byte) (InviteApproval, error) {
+	var r InviteApproval
+	d := wire.NewDec(b, MaxInviteApproval)
+	if d.U8() != 1 {
+		d.Fail(wire.ErrTrailing)
+	}
+	copy(r.TeamID[:], d.Fixed(16))
+	copy(r.TokenHash[:], d.Fixed(32))
+	r.NotAfter = int64(d.U64())
+	r.Scope = d.String(MaxName)
+	return r, d.Done()
+}
+
+// InviteKnockSize is the size of an invite's own knock key.
+const InviteKnockSize = 32
+
+// Invite registers a one-time invite token (team admins): the signed
+// InviteApproval (a wire.Signed, DomainInvite, by the session's key) and
+// the invite's own knock key, which the server accepts at the knock for
+// the invite's life and, once the token is used, until the newcomer has
+// had time to be admitted (carry-forward N13). The invite code carries
+// this key, never the team's.
+type Invite struct {
+	Approval []byte
+	Knock    []byte
 }
 
 func (r Invite) Marshal() []byte {
 	var e wire.Enc
-	e.Fixed(r.TokenHash[:])
-	e.U64(uint64(r.NotAfter))
+	e.Bytes(r.Approval)
+	e.Bytes(r.Knock)
 	return e.Out()
 }
 
 func UnmarshalInvite(b []byte) (Invite, error) {
 	var r Invite
-	d := wire.NewDec(b, 40)
-	copy(r.TokenHash[:], d.Fixed(32))
-	r.NotAfter = int64(d.U64())
-	return r, d.Done()
+	d := wire.NewDec(b, maxBody[TypeInvite])
+	r.Approval = d.Bytes(MaxInviteApproval)
+	r.Knock = d.Bytes(InviteKnockSize)
+	if err := d.Done(); err != nil {
+		return Invite{}, err
+	}
+	if len(r.Knock) != InviteKnockSize {
+		return Invite{}, wire.ErrTruncated
+	}
+	return r, nil
 }
 
 // JoinRequest is a newcomer's request (restricted session): the invite
@@ -687,6 +742,7 @@ type Join struct {
 	Public []byte
 	Name   string
 	Time   int64
+	Invite []byte // the inviting admin's signed InviteApproval
 }
 
 func (r Join) Marshal() []byte {
@@ -694,12 +750,13 @@ func (r Join) Marshal() []byte {
 	e.Bytes(r.Public)
 	e.String(r.Name)
 	e.U64(uint64(r.Time))
+	e.Bytes(r.Invite)
 	return e.Out()
 }
 
 func UnmarshalJoin(b []byte) (Join, error) {
 	d := wire.NewDec(b, MaxMailBody)
-	r := Join{Public: d.Bytes(2048), Name: d.String(MaxName), Time: int64(d.U64())}
+	r := Join{Public: d.Bytes(2048), Name: d.String(MaxName), Time: int64(d.U64()), Invite: d.Bytes(MaxInviteApproval)}
 	return r, d.Done()
 }
 

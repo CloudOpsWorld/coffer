@@ -184,10 +184,11 @@ func (tm *team) admit(name, scope string) *Client {
 	id := tm.newID(name)
 	var token [32]byte
 	rand.Read(token[:])
-	if err := tm.cl["alice"].Invite(ctx(tm.t), token, tm.f.Clock.Now().Add(time.Hour)); err != nil {
+	knock := make([]byte, 32)
+	rand.Read(knock)
+	if err := tm.cl["alice"].Invite(ctx(tm.t), token, knock, tm.f.Clock.Now().Add(time.Hour), scope); err != nil {
 		tm.t.Fatal(err)
 	}
-	knock, _, _ := tm.cl["alice"].Keys().Knock()
 	if err := Join(ctx(tm.t), Endpoint{Addr: tm.f.Addr, Node: tm.f.Node, Knock: knock}, id.Sign, token, id.Public(), name); err != nil {
 		tm.t.Fatalf("join: %v", err)
 	}
@@ -195,9 +196,10 @@ func (tm *team) admit(name, scope string) *Client {
 		tm.t.Fatalf("alice saw %d join requests", r.Joins)
 	}
 	jb := tm.cl["alice"].Inbox().Joins[0]
-	pub, jn, _, err := DescribeJoin(tm.teamID, jb)
-	if err != nil || jn != name || !pub.Sign.Equal(id.Public().Sign) {
-		tm.t.Fatalf("join request %q %v", jn, err)
+	ji, err := tm.cl["alice"].DescribeJoin(jb)
+	pub, jn := ji.Public, ji.Name
+	if err != nil || jn != name || !pub.Sign.Equal(id.Public().Sign) || ji.Scope != scope || ji.InviterName != "alice" {
+		tm.t.Fatalf("join request %+v %v", ji, err)
 	}
 	tm.govern("alice", "bob", teamlog.KindMemberAdd, func(h teamlog.Header) []byte {
 		return teamlog.MemberAdd{Header: h, Member: pub, Name: jn, Scope: scope}.Marshal()

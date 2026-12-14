@@ -257,9 +257,7 @@ func TestTeamJoinMarkerClearedOnceAdmitted(t *testing.T) {
 	if len(joins) != 1 {
 		t.Fatalf("the server did not take the join: %+v", joins)
 	}
-	var p PendingInfo
-	w.do("alice", "team-admit", map[string]string{"join": joins[0].ID, "scope": "ops"}, nil, &p)
-	w.do("bob", "team-cosign", map[string]string{"id": p.ID}, nil, nil)
+	w.admitJoin(joins[0], "ops")
 	w.f.CoSign()
 	w.sync("carol")
 	for _, it := range w.internal("carol", vault.TypeTeamIdentity) {
@@ -506,9 +504,7 @@ func TestTeamResetAdmittedJoinNeedsAbandon(t *testing.T) {
 	w.sync("alice")
 	var joins []JoinInfo
 	w.do("alice", "team-admit-list", nil, nil, &joins)
-	var p PendingInfo
-	w.do("alice", "team-admit", map[string]string{"join": joins[0].ID, "scope": "ops"}, nil, &p)
-	w.do("bob", "team-cosign", map[string]string{"id": p.ID}, nil, nil)
+	w.admitJoin(joins[0], "ops")
 	w.f.CoSign()
 	// carol has not synced: her identity still carries the marker.
 	before := len(w.gates["carol"].prompted())
@@ -558,9 +554,7 @@ func TestTeamResetJoinServerUnreachable(t *testing.T) {
 	w.sync("alice")
 	var joins []JoinInfo
 	w.do("alice", "team-admit-list", nil, nil, &joins)
-	var p PendingInfo
-	w.do("alice", "team-admit", map[string]string{"join": joins[0].ID, "scope": "ops"}, nil, &p)
-	w.do("bob", "team-cosign", map[string]string{"id": p.ID}, nil, nil)
+	w.admitJoin(joins[0], "ops")
 	w.f.CoSign()
 	down.Store(true)
 	before := len(w.gates["carol"].prompted())
