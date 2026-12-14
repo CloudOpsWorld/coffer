@@ -259,8 +259,28 @@ func (f *fx) scope(name string) {
 	f.apply(mkEntry(teamlog.KindScopeCreate, teamlog.ScopeChange{Header: f.header(), Scope: name}.Marshal(), f.f1, f.f2))
 }
 
+// addMember admits id to scope. A new key comes through a used invite
+// (ruling R43): unless it holds one already, one is registered and used
+// for it directly in the store (no caps, no mail), and retired once the
+// admission is in (its knock key does not linger on the listener).
 func (f *fx) addMember(id *identity.Identity, name, scope string) {
+	f.t.Helper()
+	var made *[32]byte
+	if _, ok := f.s.cur.Members[kid(id)]; !ok {
+		if rec, err := f.s.st.InviteOf(kid(id)); err != nil || rec.AdmittedAt != 0 {
+			h := f.inviteUsed(id, scope)
+			made = &h
+		}
+	}
 	f.apply(mkEntry(teamlog.KindMemberAdd, teamlog.MemberAdd{Header: f.header(), Member: id.Public(), Name: name, Scope: scope}.Marshal(), f.f1, f.f2))
+	if made != nil {
+		if err := f.s.st.CancelInvite(*made); err != nil {
+			f.t.Fatal(err)
+		}
+		f.s.mu.Lock()
+		f.s.publishKeys(f.clk.Now())
+		f.s.mu.Unlock()
+	}
 }
 
 func (f *fx) removeMember(id *identity.Identity, scope string) {
@@ -655,6 +675,7 @@ func TestAppendLogEnforcesRules(t *testing.T) {
 	f := newFx(t)
 	f.boot()
 	f.scope("ops")
+	f.inviteUsed(f.m1, "ops") // R43: the refusals below are Apply's
 	n := f.s.st.LogLen()
 	ss := f.sess(f.f1)
 	// One signature where the rule needs two.
@@ -1719,6 +1740,22 @@ func (f *fx) m4() *identity.Identity {
 	return f.m4id
 }
 
+// inviteUsed registers an invite by f1 for scope directly in the store
+// and uses it for id (no caps, no mail, no knock-key publication).
+func (f *fx) inviteUsed(id *identity.Identity, scope string) [32]byte {
+	f.t.Helper()
+	var h [32]byte
+	rand.Read(h[:])
+	inv, _ := proto.UnmarshalInvite(f.inviteReq(f.f1, h, f.clk.Now().Add(time.Hour).Unix(), scope))
+	if err := f.s.st.PutInvite(h, f.clk.Now().Add(time.Hour).Unix(), kid(f.f1), inv.Approval, inv.Knock, knock.KeyID(inv.Knock)); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := f.s.st.UseInvite(h, f.clk.Now(), kid(id)); err != nil {
+		f.t.Fatal(err)
+	}
+	return h
+}
+
 // invited registers an invite by admin for scope and has id send its join
 // request; it returns the invite's knock key and token hash.
 func (f *fx) invited(admin, id *identity.Identity, scope string) ([]byte, [32]byte) {
@@ -1891,4 +1928,57 @@ func TestInvitesPerInviter(t *testing.T) {
 	// Once the used ones' keys lapse (no admission), it may invite again.
 	f.s.tick(f.clk.Add(InviteKeyLife.BeforeAdmit))
 	f.ok(f.sess(f.m1), proto.TypeInvite, f.inviteReq(f.m1, [32]byte{0x42}, f.clk.Now().Add(time.Hour).Unix(), "ops"))
+}
+
+// TestInviteCancelStopsAdmission (final review I-2, ruling R43): cancelling
+// a used invite before the admission stops it: the pending admission is
+// dropped, a co-signature finds nothing, a new proposal and a fully
+// signed AppendLog of it are refused. A new key needs a live, used,
+// uncancelled invite; an existing member joins another scope without one.
+func TestInviteCancelStopsAdmission(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	cancel := func(by *identity.Identity, h [32]byte) []byte {
+		return wire.Sign(by.Sign, proto.DomainInviteCancel, proto.InviteCancel{TeamID: testTeam, TokenHash: h}.Marshal()).Marshal()
+	}
+	_, h := f.invited(f.f1, f.m3, "ops")
+	hd := f.header()
+	hd.Proposer = kid(f.f1)
+	add := teamlog.MemberAdd{Header: hd, Member: f.m3.Public(), Name: "dana", Scope: "ops"}.Marshal()
+	resp := f.ok(f.sess(f.f1), proto.TypePropose, proto.Blob{Data: mkEntry(teamlog.KindMemberAdd, add, f.f1).Marshal()}.Marshal())
+	ph, _ := proto.UnmarshalHash(resp)
+	f.ok(f.sess(f.f2), proto.TypeInviteCancel, cancel(f.f2, h))
+	pl, _ := proto.UnmarshalPendingList(f.ok(f.sess(f.f2), proto.TypePending, nil))
+	if len(pl.Entries) != 0 {
+		t.Fatalf("%d pending entries after the cancel", len(pl.Entries))
+	}
+	full := mkEntry(teamlog.KindMemberAdd, add, f.f1, f.f2)
+	var sig []byte
+	for _, s := range full.Sigs {
+		if s.Signer == kid(f.f2) {
+			sig = s.Sig
+		}
+	}
+	f.refused(f.sess(f.f2), proto.TypeCoSignEntry, proto.CoSignEntry{ID: ph.H, Sig: sig}.Marshal(), proto.CodeNotFound)
+	f.refused(f.sess(f.f1), proto.TypePropose, proto.Blob{Data: mkEntry(teamlog.KindMemberAdd, add, f.f1).Marshal()}.Marshal(), proto.CodeRefused)
+	f.refused(f.sess(f.f1), proto.TypeAppendLog, proto.AppendLog{Entry: full.Marshal()}.Marshal(), proto.CodeRefused)
+	if f.s.cur.Members[kid(f.m3)].Name != "" {
+		t.Fatal("the cancelled newcomer was admitted")
+	}
+
+	// A key that never used an invite: refused, proposed or fully signed.
+	stranger := f.m4()
+	add = teamlog.MemberAdd{Header: hd, Member: stranger.Public(), Name: "erin", Scope: "ops"}.Marshal()
+	f.refused(f.sess(f.f1), proto.TypePropose, proto.Blob{Data: mkEntry(teamlog.KindMemberAdd, add, f.f1).Marshal()}.Marshal(), proto.CodeRefused)
+	f.refused(f.sess(f.f1), proto.TypeAppendLog, proto.AppendLog{Entry: mkEntry(teamlog.KindMemberAdd, add, f.f1, f.f2).Marshal()}.Marshal(), proto.CodeRefused)
+
+	// Past the used invite's key life (InviteKeyLife.BeforeAdmit, before
+	// a tick prunes the record): refused.
+	f.invited(f.f1, stranger, "ops")
+	f.clk.Add(InviteKeyLife.BeforeAdmit)
+	add = teamlog.MemberAdd{Header: f.header(), Member: stranger.Public(), Name: "erin", Scope: "ops"}.Marshal()
+	f.refused(f.sess(f.f1), proto.TypeAppendLog, proto.AppendLog{Entry: mkEntry(teamlog.KindMemberAdd, add, f.f1, f.f2).Marshal()}.Marshal(), proto.CodeExpired)
+
+	// An existing member enters another scope without an invite.
+	f.apply(mkEntry(teamlog.KindMemberAdd, teamlog.MemberAdd{Header: f.header(), Member: f.m1.Public(), Name: "m1", Scope: "eng"}.Marshal(), f.f1, f.f2))
 }

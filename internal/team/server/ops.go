@@ -113,6 +113,14 @@ func (s *Server) appendEntry(e teamlog.Entry, raw []byte, now time.Time) ([]byte
 	if p, err := s.st.PendingByID(teamlog.EntryHash(e.Kind, e.Body)); err == nil && !now.Before(pendingExpiry(p)) {
 		return nil, proto.Errf(proto.CodeExpired, "append: the proposal expired")
 	}
+	// R43: a new key is admitted only through a live, used, uncancelled
+	// invite, whoever gathered the signatures (propose and co-sign, or a
+	// fully signed AppendLog). The genesis's founders are not admissions.
+	if s.cur != nil && e.Kind == teamlog.KindMemberAdd {
+		if _, perr := s.admissionInvite("append", e, now); perr != nil {
+			return nil, perr
+		}
+	}
 	ns, err := teamlog.Apply(s.cur, e)
 	if err != nil {
 		return nil, proto.Errf(proto.CodeRefused, "append: %v", err)
@@ -792,7 +800,10 @@ func (s *Server) invite(ss *session, body []byte, now time.Time) *proto.Error {
 
 // inviteCancel deletes an invite and its knock key (R37), unused or used
 // but not yet admitted, under a signed InviteCancel: by the admin who made
-// it, a team admin, or an admin of the scope it names.
+// it, a team admin, or an admin of the scope it names. Cancelling a used
+// invite also stops its admission (final review I-2): pending admissions
+// of its newcomer are dropped, and appendEntry refuses any later one
+// unless the newcomer holds another live invite (R43).
 func (s *Server) inviteCancel(ss *session, body []byte, now time.Time) *proto.Error {
 	sc, err := wire.UnmarshalSigned(body)
 	if err != nil {
@@ -830,6 +841,15 @@ func (s *Server) inviteCancel(ss *session, body []byte, now time.Time) *proto.Er
 	}
 	if err := s.st.CancelInvite(c.TokenHash); err != nil {
 		return internal("invite cancel", err)
+	}
+	if rec.Used {
+		for _, p := range s.st.Pending() {
+			var m teamlog.MemberAdd
+			if e, err := teamlog.UnmarshalEntry(p.Entry); err == nil && e.Kind == teamlog.KindMemberAdd &&
+				m.Unmarshal(e.Body) == nil && wire.KeyID(m.Member.Sign) == rec.Joiner {
+				_ = s.st.DropPending(p.ID) // a leftover is refused by appendEntry anyway (R43)
+			}
+		}
 	}
 	s.publishKeys(now)
 	s.refreshView()

@@ -1291,6 +1291,7 @@ func (s *Store) InviteValid(h [32]byte, now time.Time) error {
 
 // InviteRecord describes a stored invite.
 type InviteRecord struct {
+	Hash       [32]byte // the token hash it is registered under
 	Inviter    [32]byte
 	Approval   []byte
 	Used       bool
@@ -1307,7 +1308,11 @@ func (s *Store) Invite(h [32]byte) (InviteRecord, error) {
 	if !ok {
 		return InviteRecord{}, ErrNotFound
 	}
-	return InviteRecord{Inviter: iv.inviter, Approval: bytes.Clone(iv.approval), Used: iv.used, UsedAt: iv.usedAt, Joiner: iv.joiner, AdmittedAt: iv.admittedAt}, nil
+	return iv.record(h), nil
+}
+
+func (iv invite) record(h [32]byte) InviteRecord {
+	return InviteRecord{Hash: h, Inviter: iv.inviter, Approval: bytes.Clone(iv.approval), Used: iv.used, UsedAt: iv.usedAt, Joiner: iv.joiner, AdmittedAt: iv.admittedAt}
 }
 
 // InviteApproval returns an invite's signed approval.
@@ -1317,15 +1322,31 @@ func (s *Store) InviteApproval(h [32]byte) ([]byte, error) {
 }
 
 // InviteOf returns the used invite whose newcomer is joiner (ErrNotFound).
+// If joiner used more than one, the choice is deterministic: one not yet
+// admitted first, then the newest use, then the lowest token hash.
 func (s *Store) InviteOf(joiner [32]byte) (InviteRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, iv := range s.inv {
-		if iv.used && iv.joiner == joiner {
-			return InviteRecord{Inviter: iv.inviter, Approval: bytes.Clone(iv.approval), Used: true, UsedAt: iv.usedAt, Joiner: iv.joiner, AdmittedAt: iv.admittedAt}, nil
+	var best [32]byte
+	found := false
+	better := func(h [32]byte, a, b invite) bool {
+		if (a.admittedAt == 0) != (b.admittedAt == 0) {
+			return a.admittedAt == 0
+		}
+		if a.usedAt != b.usedAt {
+			return a.usedAt > b.usedAt
+		}
+		return bytes.Compare(h[:], best[:]) < 0
+	}
+	for h, iv := range s.inv {
+		if iv.used && iv.joiner == joiner && (!found || better(h, iv, s.inv[best])) {
+			best, found = h, true
 		}
 	}
-	return InviteRecord{}, ErrNotFound
+	if !found {
+		return InviteRecord{}, ErrNotFound
+	}
+	return s.inv[best].record(best), nil
 }
 
 // UseInvite burns an unused, unexpired invite for the newcomer joiner

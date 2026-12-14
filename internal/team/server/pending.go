@@ -99,15 +99,16 @@ func (s *Server) propose(ss *session, body []byte, now time.Time) ([]byte, *prot
 	if sig.Verify(ss.pub) != nil {
 		return nil, proto.Errf(proto.CodeRefused, "propose: bad signature")
 	}
-	// An admission is proposed within PendingLife of the join request, so
-	// it completes while the newcomer's invite key is live (InviteKeyLife).
+	// An admission of a new key needs its live, used, uncancelled invite
+	// (R43), and is proposed within PendingLife of the join request, so it
+	// completes while the newcomer's invite key is live (InviteKeyLife).
 	if e.Kind == teamlog.KindMemberAdd {
-		var m teamlog.MemberAdd
-		if m.Unmarshal(e.Body) == nil {
-			if rec, err := s.st.InviteOf(wire.KeyID(m.Member.Sign)); err == nil && rec.AdmittedAt == 0 &&
-				!now.Before(time.Unix(rec.UsedAt, 0).Add(PendingLife)) {
-				return nil, proto.Errf(proto.CodeExpired, "propose: the newcomer's join request is older than %v; a new invite is needed", PendingLife)
-			}
+		rec, perr := s.admissionInvite("propose", e, now)
+		if perr != nil {
+			return nil, perr
+		}
+		if rec != nil && !now.Before(time.Unix(rec.UsedAt, 0).Add(PendingLife)) {
+			return nil, proto.Errf(proto.CodeExpired, "propose: the newcomer's join request is older than %v; a new invite is needed", PendingLife)
 		}
 	}
 	id := teamlog.EntryHash(e.Kind, e.Body)
@@ -129,6 +130,34 @@ func (s *Server) propose(ss *session, body []byte, now time.Time) ([]byte, *prot
 		return nil, internal("propose", err)
 	}
 	return proto.Hash{H: id}.Marshal(), nil
+}
+
+// admissionInvite checks a KindMemberAdd entry e against ruling R43:
+// every admission of a key that is not yet a member comes through a live,
+// used, uncancelled invite. It returns that invite's record (nil for an
+// existing member joining another scope, or an undecodable body, which
+// teamlog.Apply refuses). Call with s.mu held and s.cur set.
+func (s *Server) admissionInvite(what string, e teamlog.Entry, now time.Time) (*store.InviteRecord, *proto.Error) {
+	var m teamlog.MemberAdd
+	if m.Unmarshal(e.Body) != nil {
+		return nil, nil
+	}
+	id := wire.KeyID(m.Member.Sign)
+	if _, ok := s.cur.Members[id]; ok {
+		return nil, nil
+	}
+	rec, err := s.st.InviteOf(id)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return nil, proto.Errf(proto.CodeRefused, "%s: the newcomer has no used invite (never sent, or cancelled); a new invite is needed", what)
+	case err != nil:
+		return nil, internal(what, err)
+	case rec.AdmittedAt != 0:
+		return nil, proto.Errf(proto.CodeRefused, "%s: the newcomer's invite was used for an earlier admission; a new invite is needed", what)
+	case !now.Before(time.Unix(rec.UsedAt, 0).Add(InviteKeyLife.BeforeAdmit)):
+		return nil, proto.Errf(proto.CodeExpired, "%s: the newcomer's invite lapsed (join request older than %v); a new invite is needed", what, InviteKeyLife.BeforeAdmit)
+	}
+	return &rec, nil
 }
 
 // pending lists the entries still waiting, to admins only. Entries built

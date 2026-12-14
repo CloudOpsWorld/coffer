@@ -802,3 +802,40 @@ func TestLogRangeBudget(t *testing.T) {
 		t.Fatalf("tiny budget = %d entries, %v", len(es), err)
 	}
 }
+
+// TestInviteOfDeterministic (final review I-2): when one identity used
+// two invites, InviteOf picks one rule-wise, not by map order: one not
+// yet admitted first, then the newest use, then the lowest token hash.
+func TestInviteOfDeterministic(t *testing.T) {
+	for range 20 {
+		s := open(t, t.TempDir(), key32(t))
+		defer s.Close()
+		now := time.Unix(1_800_000_000, 0)
+		joiner := [32]byte{0xb}
+		k := bytes.Repeat([]byte{7}, 32)
+		for h := byte(1); h <= 4; h++ {
+			if err := s.PutInvite([32]byte{h}, now.Add(time.Hour).Unix(), [32]byte{1}, []byte{h}, k, [32]byte{h}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// 1 and 2 used at the same time, 3 later; 4 used by another.
+		for _, u := range []struct {
+			h  byte
+			at time.Time
+			j  [32]byte
+		}{{1, now, joiner}, {2, now, joiner}, {3, now.Add(time.Minute), joiner}, {4, now.Add(30 * time.Minute), [32]byte{0xe}}} {
+			if err := s.UseInvite([32]byte{u.h}, u.at, u.j); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if rec, err := s.InviteOf(joiner); err != nil || rec.Hash != [32]byte{3} {
+			t.Fatalf("newest use: %x %v", rec.Hash[:1], err)
+		}
+		if err := s.CancelInvite([32]byte{3}); err != nil {
+			t.Fatal(err)
+		}
+		if rec, err := s.InviteOf(joiner); err != nil || rec.Hash != [32]byte{1} {
+			t.Fatalf("same time, lowest hash: %x %v", rec.Hash[:1], err)
+		}
+	}
+}
