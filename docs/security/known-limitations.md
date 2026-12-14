@@ -88,7 +88,7 @@ numbers (code comments cite them); Plan 2 items start at §14.
 | 50 | Connection limits per source address | new in team sharing |
 | 51 | Clocks | new in team sharing |
 | 52 | Team secrets in the agent, and what a lock wipes | new in team sharing (extends §41) |
-| 53 | Smaller team-sharing limits | new in team sharing; reasons in the clear: **defect against spec §10.1 (R40), to be fixed before release** |
+| 53 | Smaller team-sharing limits | new in team sharing; request and approval reasons encrypted to their recipients: **fixed in this release** (rulings R40, R40a) |
 
 ## 1. Presence prompts need an open terminal
 
@@ -1943,7 +1943,7 @@ has not been built; it is not a claim that the risk is covered.
 
 | Risk | What limits it in this release | Not in this release |
 |---|---|---|
-| An approved person copies or photographs a secret during their grant | Grants are short: `sensitive` at most 7 days (refused above it by the CLI, the agent and the server); `approve` gives one use by default (ruling R34), and `--unlimited` needs an explicit flag and prints a warning. `sensitive` approvals must carry a reason (refused without one by the client and the server). Every use raises a presence prompt and is audited on the member's device and, best effort, on the server. `coffer team copy` puts the value on the clipboard and clears it after 30 s (§28 applies). | Use without display (SSH, git, TOTP from a team item), alerts (spec §11.2), the `top` tier and its rotation flag |
+| An approved person copies or photographs a secret during their grant | Grants are short: `sensitive` at most 7 days (refused above it by the CLI, the agent and the server); `approve` gives one use by default (ruling R34), and `--unlimited` needs an explicit flag and prints a warning. `sensitive` approvals must carry a reason (refused without one by the client and the server; the reason is encrypted, so the server checks only that one is present, §53). Every use raises a presence prompt and is audited on the member's device and, best effort, on the server. `coffer team copy` puts the value on the clipboard and clears it after 30 s (§28 applies). | Use without display (SSH, git, TOTP from a team item), alerts (spec §11.2), the `top` tier and its rotation flag |
 | Malware on an approved person's computer during use | Items are decrypted only for a use, after the presence prompt; a lock wipes the team secrets the agent holds (§52). | Screen-capture exclusion (project 3). Malware that can read the screen or the agent's memory sees the secret. |
 | A modified coffer keeps `D_v` past expiry | Every edit creates a new version with new `D` and `a` (spec §6.3), and the server releases `W_v` only against a valid grant for that version, so a kept `D_v` opens only the versions that were current during the grant. | — |
 | An admin plus the server host, `k` = 1 | See §45: not held in this release. | `k` ≥ 2 (spec §6.5) |
@@ -1951,7 +1951,7 @@ has not been built; it is not a claim that the risk is covered.
 | A removed admin keeps an old share | With `k` = 1 each admin's share of a version is `a_v` itself. A removed admin keeps `a_v` of every version written while they were an admin; with a `W_v` (which the server releases only against a grant, sealed to the grantee) that opens the version. An edit makes a new version whose `a` is split to the current admins only. | Background re-share and bulk rotation (spec §6.5): until an item is edited, its current version stays openable by a removed admin who obtains its `W_v` (for example from a colluding grantee or the server host) |
 | Someone is coerced into unlocking | Per-use audit; short grants. | The emergency stop (spec §11.3; ruling R12) |
 | A recipient copies a team item with a modified coffer | A member gets only what was granted to them, and every grant is audited. | Must-lock and no-reshare (spec §8) are not in this release |
-| Metadata seen by the server | Item names, field names and contents are encrypted end to end. The server sees who connects and when, item, version and grant ids, sizes, grant windows and use counts, tiers, and the team log in the clear: team, scope and member names and roles. | — (Request and approval reasons are not in this set: the server can read them in this release, which is a defect against spec §10.1, not a design limit; §53.) |
+| Metadata seen by the server | Item names, field names and contents, and request and approval reasons (§53), are encrypted end to end. The server sees who connects and when, item, version and grant ids, sizes (including a reason's length and how many recipients it has), grant windows and use counts, tiers, and the team log in the clear: team, scope and member names and roles. | — |
 | A flaw in our own code | Standard primitives only (Ed25519, X-Wing, HKDF-SHA-256, AES-256-GCM, HMAC-SHA-384, SHA-256 Merkle trees per RFC 9162, TLS 1.3 from the Go standard library). The server and every client check each rule (grant validity, log rules, heads). Fuzz tests cover every decoder reachable before authentication. | **The independent cryptographic review and penetration test** required before release (spec §16) has not been done. |
 
 Server and storage keys that are files, not TPM-sealed: §42. Witnesses:
@@ -2204,17 +2204,50 @@ Limits, beyond those of §41 and §6:
 
 **Status: new in team sharing.**
 
-- **Reasons are not encrypted: defect against spec §10.1 (R40), to be
-  fixed before release.** Request and approval reasons are signed by their
-  author but sent and stored in the clear: the server operator, and anyone
-  who reads the server's disk, can read them. Spec §10.1 requires them to
-  be encrypted to their recipients (a request reason to the admins who may
-  approve it, an approval reason to the grantee and the scope's admins);
-  ruling R40 confirms the spec binds. It is not fixed in this build
-  because the sealed form does not fit the current size caps (one X-Wing
-  envelope is about 1.2 KB per recipient, up to 64 admins, against a
-  4 KiB request body and a 16 KiB mailbox item). Until it is fixed, do
-  not put secrets or personal data in a reason.
+- **Reasons are encrypted to their recipients (spec §10.1; rulings R40,
+  R40a): fixed in this release.** The design (`internal/team/items/reason.go`):
+  - The signed request or approval carries only `C` = nonce ‖
+    AES-256-GCM(`k`, reason), under a fresh random 32-byte `k`. The GCM
+    associated data binds the domain (request or approval), the team id
+    and the request or grant id. `C` is the reason plus 28 bytes, so the
+    body caps are unchanged.
+  - `k` is sealed to each recipient with the same X-Wing recipient
+    encryption as item shares (`identity.SealTo`), in envelopes keyed by
+    the recipient's key id. `k` is wiped after use.
+  - Recipients, taken from the sender's verified team state: a request
+    reason goes to every admin who may approve (the scope's admins and the
+    team admins). An approval reason goes to the grantee and those admins.
+  - The server checks the envelopes but cannot open them. The checks: at
+    most 65 (64 admins plus the grantee), each of the exact size, unique
+    recipient ids, each recipient a current member, and none without a
+    reason. Their cap is separate from the body caps.
+  - The server stores the approval's envelopes with the grant. Each
+    recipient's mail (and so their inbox entry) carries the signed body
+    and only that recipient's envelope, so the 16 KiB mail and 64 KiB
+    inbox limits hold.
+  - Admins see request reasons in `coffer team requests` and in the
+    approve prompt. The grantee sees the approval reason in
+    `coffer team grants`. Both are cleaned for display.
+
+  Limits of this design:
+  - **The envelopes are not signed.** Changing one does not let anyone
+    substitute a reason. An envelope only carries `k`, and `C` is signed
+    and authenticated by GCM under `k`. A swapped, forged or replayed
+    envelope gives another key, `C` fails to open, and the reader sees
+    "(reason unreadable)". The request or approval itself still verifies.
+    So whoever carries the envelopes (the server) can deny a reader the
+    reason, as it can by not delivering the mail at all, but cannot change
+    it. This is a denial-of-service failure only.
+  - The server still sees that a reason exists, its length, and how many
+    recipients it has. For `sensitive` items it can therefore only check
+    that a reason is present: a blank reason is refused where it is sealed
+    (the client) and treated as unreadable where it is opened.
+  - Approval reasons are sealed to the scope's admins and stored with the
+    grant on the server, but this release has no admin view that fetches
+    them, and the approver's client does not keep the reason it sealed.
+  - Recipients are fixed when the reason is sealed. An admin added later
+    cannot read older reasons. An admin removed later keeps the ability to
+    open what was sealed to them while they were an admin.
 - **Governance changes not available yet.** Lowering the witness quorum
   (and other changes that the spec puts behind security keys) is refused
   (ruling R11). Tier lowering and moving an item to another scope are
