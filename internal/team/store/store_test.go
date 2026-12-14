@@ -839,3 +839,36 @@ func TestInviteOfDeterministic(t *testing.T) {
 		}
 	}
 }
+
+// TestOutboxSkipsUnreadable (final review I-3): one unreadable queued
+// notice (deleted from outside, or a directory where the file was) does
+// not hide the others: Outbox returns every readable one, and an error
+// that names the bad ones.
+func TestOutboxSkipsUnreadable(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir, nil)
+	defer s.Close()
+	m1, m2, m3 := [32]byte{1}, [32]byte{2}, [32]byte{3}
+	for _, m := range [][32]byte{m1, m2, m3} {
+		if err := s.QueueOut(m, 5, [16]byte{7}, []byte("revoked")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Remove(s.outPath(outKey{m2, 5, [16]byte{7}})); err != nil {
+		t.Fatal(err)
+	}
+	p := s.outPath(outKey{m3, 5, [16]byte{7}})
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(p, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out, err := s.Outbox()
+	if !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("unreadable entries not reported: %v", err)
+	}
+	if len(out) != 1 || out[0].Member != m1 || string(out[0].Body) != "revoked" {
+		t.Fatalf("readable entries: %+v", out)
+	}
+}

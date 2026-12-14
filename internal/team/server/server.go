@@ -37,6 +37,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"slices"
 	"sync"
@@ -145,6 +146,9 @@ type Config struct {
 	// Now is the clock (nil: time.Now). Grant windows, head times and
 	// rotations use it; network deadlines use the real clock.
 	Now func() time.Time
+	// Logf receives the server's operational warnings (nil: standard
+	// error).
+	Logf func(format string, a ...any)
 }
 
 // candidate is a head the server has signed and asks witnesses to
@@ -172,6 +176,7 @@ type Server struct {
 	nodeID [32]byte
 
 	mu         sync.Mutex
+	outboxErr  string         // the last unreadable-outbox error logged (retryOutbox)
 	cur        *teamlog.State // nil before genesis
 	leaves     [][32]byte
 	pub        *teamlog.State // state at the published head
@@ -734,10 +739,17 @@ func noticeOf(g store.Grant, body []byte) bool {
 // retryOutbox redelivers queued notices that still apply: to members only,
 // a revoked notice only for a revoked grant, an approval notice only for
 // the stored grant it announces. Call with s.mu held.
+//
+// An unreadable queued notice does not stop the others (final review
+// I-3): Outbox skips it, and it is logged here whenever the set of
+// unreadable entries changes (not on every tick).
 func (s *Server) retryOutbox() {
 	out, err := s.st.Outbox()
-	if err != nil {
-		return
+	if msg := fmt.Sprint(err); err != nil && msg != s.outboxErr {
+		s.logf("team server: queued notices could not be read and are not retried (the others are): %v", err)
+		s.outboxErr = msg
+	} else if err == nil {
+		s.outboxErr = ""
 	}
 	for _, o := range out {
 		valid := s.isMember(o.Member)
@@ -751,6 +763,14 @@ func (s *Server) retryOutbox() {
 			s.st.DropOut(o.Member, o.Kind, o.Tag)
 		}
 	}
+}
+
+func (s *Server) logf(format string, a ...any) {
+	if s.cfg.Logf != nil {
+		s.cfg.Logf(format, a...)
+		return
+	}
+	log.Printf(format, a...)
 }
 
 // runPost runs (outside s.mu) the work queued under it. Call right after

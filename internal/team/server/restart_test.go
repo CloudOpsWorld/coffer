@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -574,5 +578,53 @@ func TestInviteKnockSurvivesRestart(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("the invite's knock key was lost on restart")
+	}
+}
+
+// TestOutboxRetryPastBadFile (final review I-3): one unreadable queued
+// notice does not stop the retries: a queued revocation notice next to it
+// is still delivered, and the bad file is logged.
+func TestOutboxRetryPastBadFile(t *testing.T) {
+	f := newFx(t)
+	var mu sync.Mutex
+	var logs []string
+	f.logf = func(format string, a ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		logs = append(logs, fmt.Sprintf(format, a...))
+	}
+	f.reopen()
+	f.team()
+	ver := f.putItem([16]byte{4}, "ops", items.TierStandard)
+	_, g := f.approve(ver, f.f2, f.m1, 5, items.RightsUse, time.Hour)
+	m1 := kid(f.m1)
+	deliverFail = func(id [32]byte) bool { return id == m1 }
+	f.ok(f.sess(f.f1), proto.TypeRevoke, proto.GrantID{ID: g}.Marshal())
+	deliverFail = nil
+	// A second queued notice (for m2), whose file then goes missing (the
+	// store's layout: outbox/<member>/<kind>-<tag>).
+	m2, tag := kid(f.m2), [16]byte{9}
+	if err := f.s.st.QueueOut(m2, proto.MailKnockKey, tag, []byte("k")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(f.dir, "outbox", hex.EncodeToString(m2[:]), fmt.Sprintf("%02x-%s", proto.MailKnockKey, hex.EncodeToString(tag[:])))); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(f.mailOf(f.m1, proto.MailRevoked)); n != 0 {
+		t.Fatal("delivery did not fail")
+	}
+	f.s.tick(f.clk.Add(time.Second))
+	rs := f.mailOf(f.m1, proto.MailRevoked)
+	if len(rs) != 1 || !bytes.Equal(rs[0], g[:]) {
+		t.Fatalf("revoke notices after the retry: %d (an unreadable outbox file blocked it)", len(rs))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	found := false
+	for _, l := range logs {
+		found = found || strings.Contains(l, "outbox")
+	}
+	if !found {
+		t.Fatalf("the unreadable outbox file was not logged: %q", logs)
 	}
 }

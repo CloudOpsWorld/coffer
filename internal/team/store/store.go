@@ -1738,17 +1738,27 @@ func (s *Store) QueueOut(member [32]byte, kind uint8, tag [16]byte, body []byte)
 	return nil
 }
 
-// Outbox returns the queued notices.
+// Outbox returns the queued notices it can read. An entry whose file
+// cannot be read (deleted from outside, a permissions problem, a disk
+// error) is skipped, not fatal: the others are still returned, and err
+// (ErrCorrupt) names the skipped ones, so one bad file never holds back
+// the rest (final review I-3). A skipped entry stays queued: it is read
+// again next time.
 func (s *Store) Outbox() ([]Out, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]Out, 0, len(s.out))
+	var bad []error
 	for k := range s.out {
 		b, err := readFile(s.outPath(k), maxSmallFile)
 		if err != nil {
-			return nil, fmt.Errorf("%w: outbox: %v", ErrCorrupt, err)
+			bad = append(bad, fmt.Errorf("%x kind %d tag %x: %v", k.member[:8], k.kind, k.tag[:], err))
+			continue
 		}
 		out = append(out, Out{Member: k.member, Kind: k.kind, Tag: k.tag, Body: b})
+	}
+	if len(bad) > 0 {
+		return out, fmt.Errorf("%w: outbox: %d unreadable: %w", ErrCorrupt, len(bad), errors.Join(bad...))
 	}
 	return out, nil
 }

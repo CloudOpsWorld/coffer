@@ -95,6 +95,7 @@ type fx struct {
 	m3     *identity.Identity // never a member
 	m4id   *identity.Identity // made on first use (m4)
 	wits   map[[32]byte]*witness.Witness
+	logf   func(format string, a ...any) // the server's Logf (nil: discarded)
 }
 
 func newFx(t *testing.T) *fx {
@@ -115,7 +116,11 @@ func newFx(t *testing.T) *fx {
 
 func (f *fx) open() {
 	f.t.Helper()
-	s, err := New(Config{Dir: f.dir, NodeKey: f.node.priv, StorageKey: f.skey, Now: f.clk.Now})
+	logf := f.logf
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
+	s, err := New(Config{Dir: f.dir, NodeKey: f.node.priv, StorageKey: f.skey, Now: f.clk.Now, Logf: logf})
 	if err != nil {
 		f.t.Fatal(err)
 	}
