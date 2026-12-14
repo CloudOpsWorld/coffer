@@ -57,6 +57,14 @@ type teamGate struct {
 	entered chan struct{}
 	release chan struct{}
 	reasons []string // every prompt's reason, in order
+	items   []string // every prompt's item text, in order
+}
+
+// promptedItems returns the item texts of the prompts so far.
+func (g *teamGate) promptedItems() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.items)
 }
 
 // prompted returns the reasons of the prompts so far.
@@ -78,6 +86,7 @@ func (g *teamGate) set(mode int) {
 func (g *teamGate) Confirm(ctx context.Context, p hw.Prompt) error {
 	g.mu.Lock()
 	g.reasons = append(g.reasons, p.Reason)
+	g.items = append(g.items, p.Item)
 	mode, entered, release := g.mode, g.entered, g.release
 	g.mu.Unlock()
 	switch mode {
@@ -995,5 +1004,21 @@ func TestTeamPutNames(t *testing.T) {
 	w.do("carol", "team-list", nil, nil, &list)
 	if len(list) != 1 || list[0].Name != hw.CleanText(odd) || list[0].Name == odd {
 		t.Fatalf("list %+v", list)
+	}
+}
+
+// TestTeamEditPromptShowsScope: the edit prompt (the consent text) names
+// the item's real scope, from the cached item list, not the empty scope
+// argument an edit carries.
+func TestTeamEditPromptShowsScope(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	item := w.put("k", "v1")
+	w.do("alice", "team-list", nil, nil, nil)
+	w.do("alice", "team-put", map[string]string{"item": item, "base": "1"}, tcontent("v2"), nil)
+	ps := w.gates["alice"].promptedItems()
+	last := ps[len(ps)-1]
+	if !strings.Contains(last, "scope ops]") {
+		t.Fatalf("edit prompt %q does not name the scope", last)
 	}
 }

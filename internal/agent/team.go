@@ -2323,6 +2323,20 @@ func parseItemID(s string) ([16]byte, error) {
 }
 
 // itemLabel names a team item in prompts and the audit log.
+// knownScope is item's scope as this device knows it: from the last item
+// list, else from a held grant; "(not known here)" if neither has it.
+func knownScope(ts *teamSession, id [16]byte) string {
+	if it, ok := ts.c.Items()[id]; ok && it.Scope != "" {
+		return hw.CleanText(it.Scope)
+	}
+	for _, g := range ts.c.Cache().List() {
+		if g.ItemID == id && g.Scope != "" {
+			return hw.CleanText(g.Scope)
+		}
+	}
+	return "(not known here)"
+}
+
 func itemLabel(ts *teamSession, id [16]byte, scope string) string {
 	name := ts.c.Names()[id]
 	if name == "" {
@@ -2645,8 +2659,13 @@ func (s *Server) opTeamPut(ctx context.Context, r policy.Requester, q *Request) 
 	}
 	label := fmt.Sprintf("%s [team item, scope %s]", name, scope)
 	what := "write a new team item"
+	shown := scope // the scope in the prompt and the audit entry
 	if item != nil {
-		label = itemLabel(ts, *item, scope)
+		// An edit carries no scope: the prompt names the item's real one,
+		// from the cached item list (the server's) or a held grant. The
+		// client itself writes under the stored version's scope.
+		shown = knownScope(ts, *item)
+		label = itemLabel(ts, *item, shown)
 		what = "write a new version of a team item"
 	}
 	if err := s.teamConfirm(ctx, v, r, label, what); err != nil {
@@ -2664,7 +2683,7 @@ func (s *Server) opTeamPut(ctx context.Context, r policy.Requester, q *Request) 
 			return err
 		}
 		e := event(audit.KindTeamVersion, &r)
-		e.Item, e.ItemID, e.Decision = itemLabel(ts, id, scope), hex.EncodeToString(id[:]), "allow"
+		e.Item, e.ItemID, e.Decision = itemLabel(ts, id, shown), hex.EncodeToString(id[:]), "allow"
 		e.Method = fmt.Sprintf("team-put version %d", ver)
 		return s.appendKeyed(e)
 	})
