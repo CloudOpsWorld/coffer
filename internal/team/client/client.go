@@ -85,6 +85,10 @@ var (
 	// ErrUnreachable: the server sent nothing (N8: often a clock off by
 	// more than 90 seconds; transport.ErrNotCoffer says so).
 	ErrUnreachable = errors.New("team: the server did not answer")
+	// ErrNewVersion: the item has a newer version than every grant this
+	// member holds for it covers (a grant covers one version, spec §6.4).
+	// It wraps ErrNoGrant.
+	ErrNewVersion = fmt.Errorf("%w: the item has a newer version", ErrNoGrant)
 )
 
 // serverErr maps a server refusal to the client's errors.
@@ -1496,6 +1500,13 @@ type Opened struct {
 // fetched from the server (which counts the use), and for a grant of more
 // than one use the parts are then cached until NotAfter. A one-use grant
 // fetches W each time and keeps nothing, so its second use is refused.
+//
+// A grant covers one version. When the last ListItems showed a newer
+// current version than the grant's, the use is refused with ErrNewVersion
+// before anything is opened or fetched: the old version's content (a
+// password since changed, say) is never served as if it were current, and
+// the member is told to request access again. Without a ListItems (no
+// network, say) only the grant's own version is known, and it opens.
 func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
 	st := c.State()
 	if st == nil {
@@ -1528,6 +1539,13 @@ func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
 	}
 	if pick == nil {
 		return nil, lastErr
+	}
+	c.mu.Lock()
+	cur, listed := c.items[item]
+	c.mu.Unlock()
+	if listed && cur.V > pick.V {
+		return nil, fmt.Errorf("%w: version %d is current, your grant covers version %d only; re-request access "+
+			"to the current version (`coffer team request`)", ErrNewVersion, cur.V, pick.V)
 	}
 	ver, err := c.verifyVersion(pick.Version)
 	if err != nil {

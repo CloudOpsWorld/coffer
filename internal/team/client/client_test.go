@@ -294,6 +294,45 @@ func TestClientFlow(t *testing.T) {
 	}
 }
 
+// TestClientUseRefusesSupersededVersion (Task 13 e2e finding): a grant
+// covers one version. Once the item has a newer version, the old grant's
+// cached parts must not open the old version silently: the use is refused,
+// telling the member to request access again, and nothing is fetched.
+func TestClientUseRefusesSupersededVersion(t *testing.T) {
+	tm := newTeam(t)
+	tm.scope("ops")
+	tm.admit("carol", "ops")
+	id, _, err := tm.cl["alice"].PutVersion(ctx(t), "ops", "db", items.TierStandard, content("v1"), nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tm.grant("carol", "alice", id, time.Hour, 0) // unlimited: cached (R33)
+	if _, err := tm.cl["carol"].ListItems(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	if o, err := tm.cl["carol"].Use(ctx(t), id); err != nil || string(o.Secret) != "v1" {
+		t.Fatalf("use of version 1: %+v %v", o, err)
+	}
+	if _, v, err := tm.cl["alice"].PutVersion(ctx(t), "ops", "db", 0, content("v2"), &id, 1); err != nil || v != 2 {
+		t.Fatalf("edit: %d %v", v, err)
+	}
+	if _, err := tm.cl["carol"].ListItems(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	o, err := tm.cl["carol"].Use(ctx(t), id)
+	if !errors.Is(err, ErrNewVersion) || !errors.Is(err, ErrNoGrant) || o != nil {
+		t.Fatalf("use of the version-1 grant after version 2: %+v %v", o, err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, "re-request") || !strings.Contains(msg, "version 2") || !strings.Contains(msg, "version 1") {
+		t.Fatalf("refusal does not say what to do: %v", err)
+	}
+	// A grant for version 2 opens it.
+	tm.grant("carol", "alice", id, time.Hour, 0)
+	if o, err := tm.cl["carol"].Use(ctx(t), id); err != nil || string(o.Secret) != "v2" {
+		t.Fatalf("use of version 2: %+v %v", o, err)
+	}
+}
+
 // TestClientSelfApproveRefused: an admin cannot approve its own request
 // (client side; the server refuses too, in package server).
 func TestClientSelfApproveRefused(t *testing.T) {
