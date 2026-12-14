@@ -259,7 +259,10 @@ func (st *State) scopeAdminKeys(s string) map[[32]byte]ed25519.PublicKey {
 // UTF-8, not empty, no leading or trailing white space, and no control,
 // format (bidi controls, zero-width and other invisible characters), line or
 // paragraph separator characters (Unicode Cc, Cf, Zl, Zp), so that what an
-// admin is shown is what they sign.
+// admin is shown is what they sign. ValidText is the same check, for the
+// other places a name enters (a join request's name: proto.ValidName).
+func ValidText(s string) bool { return validText(s) }
+
 func validText(s string) bool {
 	if s == "" || !utf8.ValidString(s) || strings.TrimSpace(s) != s {
 		return false

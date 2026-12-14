@@ -15,7 +15,6 @@ package proto
 import (
 	"errors"
 	"fmt"
-	"unicode/utf8"
 
 	"coffer/internal/team/items"
 	"coffer/internal/team/teamlog"
@@ -823,17 +822,12 @@ func UnmarshalJoinRequest(b []byte) (JoinRequest, error) {
 	return r, nil
 }
 
-// ValidName: 1 to MaxName bytes of UTF-8 with no control characters.
+// ValidName: 1 to MaxName bytes that the team log accepts as a name
+// (teamlog.ValidText: valid UTF-8, no Cc, Cf, Zl or Zp characters, no
+// leading or trailing space; final review m-4), so a join name an
+// admission would refuse never reaches an admin's inbox.
 func ValidName(s string) bool {
-	if s == "" || len(s) > MaxName || !utf8.ValidString(s) {
-		return false
-	}
-	for _, r := range s {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
-			return false
-		}
-	}
-	return true
+	return len(s) <= MaxName && teamlog.ValidText(s)
 }
 
 // Join is the mailbox body of a join request delivered to team admins.

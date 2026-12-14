@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"coffer/internal/team/items"
@@ -213,5 +214,22 @@ func TestAlarmCaps(t *testing.T) {
 	}
 	if !CriticalMail(MailAlarm) {
 		t.Fatal("alarms are not critical mail")
+	}
+}
+
+// TestValidNameMatchesLog (final review m-4): a join name is held to the
+// team log's name rules (teamlog.ValidText: no Cc, Cf, Zl or Zp, no
+// leading or trailing space), plus MaxName, so a name an admission would
+// refuse never reaches an admin's inbox.
+func TestValidNameMatchesLog(t *testing.T) {
+	for _, n := range []string{"dana", "Ana María", "李雷", strings.Repeat("a", MaxName)} {
+		if !ValidName(n) {
+			t.Fatalf("%q refused", n)
+		}
+	}
+	for _, n := range []string{"", "a\x00b", "a\x7fb", "a\u0085b", "da\u200bna", "\u202eanad", "a\u2028b", "a\u2029b", "\ufeffdana", " dana", "dana ", "\xff", strings.Repeat("a", MaxName+1)} {
+		if ValidName(n) {
+			t.Fatalf("%q accepted", n)
+		}
 	}
 }
