@@ -34,6 +34,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"coffer/internal/ipc/ipctest"
 )
 
 const (
@@ -112,10 +114,13 @@ type machine struct {
 }
 
 // newMachine creates a data directory and registers stopping its agent;
-// cleanups run LIFO, so the agent is stopped before t.TempDir is removed.
+// cleanups run LIFO, so the agent is stopped before the directory is
+// removed. The agent's sockets live in it, so it is short (ipctest.Dir:
+// t.TempDir can exceed sun_path on macOS) and under os.TempDir(), as
+// test-hook builds require.
 func newMachine(t *testing.T, name string) *machine {
 	t.Helper()
-	m := &machine{t: t, bin: coffer(t), home: filepath.Join(t.TempDir(), name)}
+	m := &machine{t: t, bin: coffer(t), home: filepath.Join(ipctest.Dir(t), name)}
 	t.Cleanup(func() { m.stopAgent() })
 	return m
 }

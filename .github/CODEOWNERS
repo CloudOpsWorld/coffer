@@ -1,0 +1,10 @@
+# Every change needs a review from a maintainer; workflows and build scripts
+# are listed separately so that rule stays explicit if the default changes.
+*                   @cow-lucian
+/.github/           @cow-lucian
+/scripts/           @cow-lucian
+/Makefile           @cow-lucian
+/make.ps1           @cow-lucian
+/go.mod             @cow-lucian
+/go.sum             @cow-lucian
+/vendor/            @cow-lucian

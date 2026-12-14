@@ -29,6 +29,7 @@ import (
 	"coffer/internal/hw"
 	"coffer/internal/hw/soft"
 	"coffer/internal/ipc"
+	"coffer/internal/ipc/ipctest"
 	"coffer/internal/policy"
 	"coffer/internal/sshagent"
 	"coffer/internal/vault"
@@ -93,13 +94,16 @@ type env struct {
 	p              *countingPresence
 }
 
-func endpoint(dir, name string) string {
+// endpoint returns a fresh endpoint: a pipe name on Windows, else a socket
+// in a short directory (t.TempDir can exceed sun_path on macOS).
+func endpoint(t *testing.T, name string) string {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		b := make([]byte, 6)
 		rand.Read(b)
 		return `\\.\pipe\coffer-sshtest-` + name + "-" + hex.EncodeToString(b)
 	}
-	return filepath.Join(dir, "s", name+".sock")
+	return filepath.Join(ipctest.Dir(t), "s", name+".sock")
 }
 
 func rsaPKCS1(t *testing.T) []byte {
@@ -152,7 +156,7 @@ func newEnv(t *testing.T, p *countingPresence, extra func(v *vault.Vault, edLine
 	e.rsaPub, err = sshagent.ParsePublic(rsaLine)
 	must(err)
 
-	e.ctrl, e.sshSock = endpoint(dir, "ctl"), endpoint(dir, "ssh")
+	e.ctrl, e.sshSock = endpoint(t, "ctl"), endpoint(t, "ssh")
 	l, err := ipc.Listen(e.ctrl)
 	must(err)
 	srv := &agent.Server{Vault: vp, Log: e.logPath, Listener: l, SSHSocket: e.sshSock,
@@ -167,6 +171,11 @@ func newEnv(t *testing.T, p *countingPresence, extra func(v *vault.Vault, edLine
 		cancel()
 		if err := <-done; err != nil {
 			t.Errorf("Serve: %v", err)
+		}
+		// Final audit writes past Serve's bounded wait end and close the
+		// audit log before the directory is removed (Windows).
+		if !srv.WaitStopped(30 * time.Second) {
+			t.Errorf("the stopped agent's final audit writes did not end: the audit log is still open")
 		}
 	})
 	// Wait until the SSH endpoint is up (it is opened inside Serve).
@@ -665,7 +674,7 @@ func TestGenerateKinds(t *testing.T) {
 
 func TestSSHEndpointInUseRefused(t *testing.T) {
 	dir := t.TempDir()
-	sock := endpoint(dir, "busy")
+	sock := endpoint(t, "busy")
 	held, err := ipc.Listen(sock)
 	if err != nil {
 		t.Fatal(err)
@@ -682,7 +691,7 @@ func TestSSHEndpointInUseRefused(t *testing.T) {
 			}
 		}()
 	}
-	ctl, err := ipc.Listen(endpoint(dir, "ctl"))
+	ctl, err := ipc.Listen(endpoint(t, "ctl"))
 	if err != nil {
 		t.Fatal(err)
 	}

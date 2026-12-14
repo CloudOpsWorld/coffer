@@ -1,0 +1,127 @@
+# CI: vet, unit, race, end-to-end and software-TPM tests on Linux, Windows
+# and macOS, plus the release cross-build. Also called by release.yml, so a
+# release is only built from a commit that passes all of this.
+#
+# Supply chain (NIS2 / ISO 27001): actions are named by major version here
+# and locked to exact commits in .github/workflows/actions.lock (generated
+# by `gh actions-lock --no-narrow`; Dependabot updates both together), the
+# token is read-only, modules come
+# only from vendor/ (GOPROXY=off) and the Go toolchain is fixed
+# (GOTOOLCHAIN=local, the exact version below).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GO_VERSION: "1.25.4"
+  GOFLAGS: -mod=vendor
+  GOPROXY: "off"
+  GOTOOLCHAIN: local
+
+jobs:
+  linux:
+    name: linux (unit, race, e2e, swtpm, cross)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: Install the software TPM (never a real one)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q swtpm swtpm-tools tpm2-tools
+      - name: vet + unit tests + race
+        run: make test
+      - name: end-to-end
+        run: make e2e
+      - name: TPM tests on swtpm
+        run: make swtpm-test
+      - name: release cross-build (all platforms)
+        run: make cross
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-ci
+          path: dist/
+          retention-days: 7
+
+  windows:
+    name: windows (unit, e2e)
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: vet + unit tests
+        shell: powershell
+        run: .\make.ps1 test
+      - name: end-to-end
+        shell: powershell
+        run: .\make.ps1 e2e
+
+  macos:
+    name: macos (unit, e2e)
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      # -race for every package but internal/agent, which alone takes over
+      # an hour under -race on macOS: job macos-race-agent races it.
+      - name: vet + unit tests + race (all but internal/agent)
+        run: make test RACE_EXCLUDE=coffer/internal/agent
+      - name: end-to-end
+        run: make e2e
+
+  # internal/agent under -race on macOS: only on pushes to main and manual
+  # runs of this workflow (not pull requests, and not when release.yml
+  # calls it: there github.workflow is "release"; macOS minutes are
+  # expensive). Linux races every package on every run.
+  macos-race-agent:
+    name: macos (race, internal/agent)
+    if: >-
+      github.workflow == 'ci' &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: race (internal/agent)
+        run: make race-agent

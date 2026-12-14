@@ -23,6 +23,7 @@ import (
 	"coffer/internal/hw"
 	"coffer/internal/hw/soft"
 	"coffer/internal/ipc"
+	"coffer/internal/ipc/ipctest"
 	"coffer/internal/policy"
 	"coffer/internal/vault"
 )
@@ -36,13 +37,16 @@ type env struct {
 	srv                           *Server
 }
 
-func endpoint(t *testing.T, dir string) string {
+// endpoint returns a fresh agent endpoint: a pipe name on Windows, else a
+// socket in a short directory (t.TempDir can exceed sun_path on macOS).
+func endpoint(t *testing.T) string {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		b := make([]byte, 6)
 		rand.Read(b)
 		return "coffer-agent-test-" + hex.EncodeToString(b)
 	}
-	return filepath.Join(dir, "s", "agent.sock")
+	return filepath.Join(ipctest.Dir(t), "s", "agent.sock")
 }
 
 // newEnv creates a vault with one password item ("github" = "hunter2") and
@@ -64,7 +68,7 @@ func newEnv(t *testing.T, p hw.Presence, idle time.Duration, opts ...func(*Serve
 		t.Fatal(err)
 	}
 	v.Close()
-	e.sock = endpoint(t, dir)
+	e.sock = endpoint(t)
 	l, err := ipc.Listen(e.sock)
 	if err != nil {
 		t.Fatalf("Listen: %v", err)
@@ -82,8 +86,20 @@ func newEnv(t *testing.T, p hw.Presence, idle time.Duration, opts ...func(*Serve
 		if err := <-done; err != nil {
 			t.Errorf("Serve: %v", err)
 		}
+		waitStopped(t, e.srv)
 	})
 	return e
+}
+
+// waitStopped waits for the work a stopped Serve leaves running (final
+// audit writes past their bounded wait, slow on a loaded CI runner) so
+// the audit log is closed before the test's directory is removed: on
+// Windows an open file cannot be deleted.
+func waitStopped(t *testing.T, srv *Server) {
+	t.Helper()
+	if !srv.WaitStopped(30 * time.Second) {
+		t.Errorf("the stopped agent's final audit writes did not end: the audit log is still open")
+	}
 }
 
 func (e *env) client(t *testing.T) *Client {
@@ -504,8 +520,7 @@ func TestTamperedLogQuarantinedOnUnlock(t *testing.T) {
 }
 
 func TestEnsureRunningSpawnsOnce(t *testing.T) {
-	dir := t.TempDir()
-	name := endpoint(t, dir)
+	name := endpoint(t)
 	spawned := 0
 	var e *env
 	spawn := func() error {
@@ -535,8 +550,7 @@ func TestEnsureRunningSpawnsOnce(t *testing.T) {
 // detached agent: no spawn, and the error is ErrPresenceUnavailable. A
 // running agent is still used.
 func TestEnsureRunningNoSpawnForTerminalPresence(t *testing.T) {
-	dir := t.TempDir()
-	name := endpoint(t, dir)
+	name := endpoint(t)
 	spawn := func() error { t.Fatal("spawned an agent for a terminal-only presence"); return nil }
 	if _, err := ensureRunning(name, spawn, false, time.Second); !errors.Is(err, ErrPresenceUnavailable) {
 		t.Fatalf("ensureRunning without spawning = %v, want ErrPresenceUnavailable", err)
@@ -555,6 +569,23 @@ func TestEnsureRunningNoSpawnForTerminalPresence(t *testing.T) {
 		t.Fatalf("ensureRunning with an agent running: %v", err)
 	}
 	c.Close()
+}
+
+// A socket path over the system's limit (a long COFFER_HOME; macOS allows
+// 103 bytes): the client says so and why, and starts no agent that could
+// never listen there.
+func TestEnsureRunningSocketPathTooLong(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("named pipes have no socket path limit")
+	}
+	name := filepath.Join(ipctest.Dir(t), strings.Repeat("d", 120), "agent.sock")
+	spawn := func() error { t.Fatal("spawned an agent for a socket path that cannot work"); return nil }
+	for _, allow := range []bool{true, false} {
+		_, err := ensureRunning(name, spawn, allow, time.Second)
+		if !errors.Is(err, ipc.ErrPathTooLong) || !strings.Contains(err.Error(), "COFFER_HOME") {
+			t.Fatalf("ensureRunning (spawn %v) = %v, want ErrPathTooLong naming COFFER_HOME", allow, err)
+		}
+	}
 }
 
 type unavailablePresence struct{}
@@ -656,7 +687,7 @@ func newEnvAt(t *testing.T, name string) *env {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- e.srv.Serve(ctx) }()
-	t.Cleanup(func() { cancel(); <-done })
+	t.Cleanup(func() { cancel(); <-done; waitStopped(t, e.srv) })
 	return e
 }
 

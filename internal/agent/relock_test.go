@@ -15,6 +15,7 @@ import (
 	"coffer/internal/hw"
 	"coffer/internal/hw/soft"
 	"coffer/internal/ipc"
+	"coffer/internal/ipc/ipctest"
 	"coffer/internal/store"
 	"coffer/internal/vault"
 )
@@ -35,6 +36,20 @@ func waitLocked(t *testing.T, c *Client) {
 	}
 }
 
+// waitClosed waits, without a request, until a lock event has closed the
+// vault. A request (Status) holds s.mu briefly: one that overlapped the
+// event made lockAll find s.mu busy and wipe at once with an unkeyed
+// entry (correct, but not the keyed one these tests check). Once the
+// vault is closed, the lock has taken s.mu, so waitLocked is safe.
+func waitClosed(t *testing.T, e *env) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); e.srv.installed.Load() != nil; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the vault was not closed")
+		}
+	}
+}
+
 // An OS lock event (screen lock, sleep) locks the vault with a keyed lock
 // event naming it; other strings are ignored. A source that closes while
 // the agent runs fails closed (final-review I1): the vault is locked with
@@ -50,6 +65,7 @@ func TestRelockOnEvent(t *testing.T) {
 		}
 		ev <- "something-else"
 		ev <- which
+		waitClosed(t, e)
 		waitLocked(t, c)
 		lk, ok := lastOfKind(e.events(t), audit.KindLock)
 		if !ok || lk.Method != which || !lk.Keyed {
@@ -60,6 +76,7 @@ func TestRelockOnEvent(t *testing.T) {
 		t.Fatal(err)
 	}
 	close(ev)
+	waitClosed(t, e)
 	waitLocked(t, c)
 	lk, ok := lastOfKind(e.events(t), audit.KindLock)
 	if !ok || lk.Method != "lock-events-lost" || !lk.Keyed {
@@ -121,7 +138,7 @@ func TestAutoSpawnWithOSPresence(t *testing.T) {
 	if hw.NeedsTerminal(fakeOSPresence{}) {
 		t.Fatal("an OS presence must not need a terminal")
 	}
-	t.Setenv("COFFER_HOME", t.TempDir())
+	t.Setenv("COFFER_HOME", ipctest.Dir(t)) // the socket goes in it: short (sun_path)
 	sock, err := store.SocketPath()
 	if err != nil {
 		t.Fatal(err)
@@ -216,7 +233,7 @@ func TestUnlockAuditMigrated(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	sock := endpoint(t, dir)
+	sock := endpoint(t)
 	l, err := ipc.Listen(sock)
 	if err != nil {
 		t.Fatal(err)
@@ -226,7 +243,7 @@ func TestUnlockAuditMigrated(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ctx) }()
-	t.Cleanup(func() { cancel(); <-done })
+	t.Cleanup(func() { cancel(); <-done; waitStopped(t, srv) })
 	c, err := Dial(sock)
 	if err != nil {
 		t.Fatal(err)
@@ -290,7 +307,7 @@ func TestDeviceUpgrade(t *testing.T) {
 	fake := soft.NewFakeHardware()
 	hc := &kindCounter{Counter: soft.NewCounter(filepath.Join(dir, "hw")), prev: softCtr}
 	p := &switchPresence{}
-	sock := endpoint(t, dir)
+	sock := endpoint(t)
 	l, err := ipc.Listen(sock)
 	if err != nil {
 		t.Fatal(err)
@@ -300,7 +317,7 @@ func TestDeviceUpgrade(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ctx) }()
-	t.Cleanup(func() { cancel(); <-done })
+	t.Cleanup(func() { cancel(); <-done; waitStopped(t, srv) })
 	c, err := Dial(sock)
 	if err != nil {
 		t.Fatal(err)

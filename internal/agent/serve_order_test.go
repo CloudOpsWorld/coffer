@@ -39,7 +39,7 @@ func (r *listenRecorder) take() []string {
 // client could connect to it and then see "pipe is being closed".
 func TestServeSSHInUseNeverOpensControl(t *testing.T) {
 	dir := t.TempDir()
-	sshName, ctrlName := endpoint(t, dir), endpoint(t, t.TempDir())
+	sshName, ctrlName := endpoint(t), endpoint(t)
 	held, err := ipc.Listen(sshName)
 	if err != nil {
 		t.Fatal(err)
@@ -61,10 +61,11 @@ func TestServeSSHInUseNeverOpensControl(t *testing.T) {
 	}
 
 	// With SSH available: SSH first, then the control endpoint.
-	sshFree := endpoint(t, t.TempDir())
+	sshFree := endpoint(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- newServer(sshFree).Serve(ctx) }()
+	newSrv := newServer(sshFree)
+	go func() { done <- newSrv.Serve(ctx) }()
 	var c *Client
 	for i := 0; i < 200; i++ {
 		if c, err = Dial(ctrlName); err == nil {
@@ -76,7 +77,9 @@ func TestServeSSHInUseNeverOpensControl(t *testing.T) {
 		c.Close()
 	}
 	cancel()
-	if serr := <-done; serr != nil {
+	serr := <-done
+	waitStopped(t, newSrv)
+	if serr != nil {
 		t.Fatalf("Serve: %v", serr)
 	}
 	if err != nil {

@@ -7,7 +7,12 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
 	"testing"
+
+	"coffer/internal/ipc/ipctest"
 )
 
 func checkOnlyCurrentUser(t *testing.T, _ net.Listener, name string) {
@@ -32,7 +37,7 @@ func checkOnlyCurrentUser(t *testing.T, _ net.Listener, name string) {
 }
 
 func TestLooseExistingDirTightened(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "loose")
+	dir := filepath.Join(ipctest.Dir(t), "loose")
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +54,7 @@ func TestLooseExistingDirTightened(t *testing.T) {
 }
 
 func TestStaleSocketReplaced(t *testing.T) {
-	name := filepath.Join(t.TempDir(), "s", "a.sock")
+	name := filepath.Join(ipctest.Dir(t), "s", "a.sock")
 	l, err := Listen(name)
 	if err != nil {
 		t.Fatal(err)
@@ -73,7 +78,7 @@ func TestStaleSocketReplaced(t *testing.T) {
 // even if the first does not answer (its lock is held), never replacing
 // the live socket; a closed listener removes only its own socket file.
 func TestListenLockedByLiveListener(t *testing.T) {
-	name := filepath.Join(t.TempDir(), "s", "a.sock")
+	name := filepath.Join(ipctest.Dir(t), "s", "a.sock")
 	l, err := Listen(name)
 	if err != nil {
 		t.Fatal(err)
@@ -98,5 +103,62 @@ func TestListenLockedByLiveListener(t *testing.T) {
 	// answers, so it is in use).
 	if _, err := Listen(name); !errors.Is(err, ErrInUse) {
 		t.Fatalf("Listen over a live socket: %v", err)
+	}
+}
+
+// A socket path over sun_path fails with ErrPathTooLong, naming the limit
+// and what to do, not the kernel's bare "invalid argument"; one at the
+// limit works. (macOS: 103 bytes, which a long COFFER_HOME or home
+// directory reaches.)
+func TestSocketPathLengthLimit(t *testing.T) {
+	want := map[string]int{"darwin": 103, "linux": 107}[runtime.GOOS]
+	if want != 0 && maxPathLen != want {
+		t.Fatalf("maxPathLen %d on %s, want %d", maxPathLen, runtime.GOOS, want)
+	}
+	base := ipctest.Dir(t)
+	dir := filepath.Join(base, "s")
+	fill := maxPathLen - len(dir) - 1 // "/" + name
+	if fill > 250 {                   // a file name (and its ".lock") stays under 255 bytes
+		dir = filepath.Join(dir, strings.Repeat("d", fill-250-1))
+		fill = 250
+	}
+	atLimit := filepath.Join(dir, strings.Repeat("x", fill))
+	if len(atLimit) != maxPathLen {
+		t.Fatalf("test path is %d bytes, want %d", len(atLimit), maxPathLen)
+	}
+	l, err := Listen(atLimit)
+	if err != nil {
+		t.Fatalf("Listen at the limit (%d bytes): %v", len(atLimit), err)
+	}
+	defer l.Close()
+	go func() {
+		if c, err := l.Accept(); err == nil {
+			c.Close()
+		}
+	}()
+	c, err := Dial(atLimit)
+	if err != nil {
+		t.Fatalf("Dial at the limit: %v", err)
+	}
+	c.Close()
+
+	over := filepath.Join(base, "o", strings.Repeat("y", maxPathLen-len(base)-2))
+	if len(over) != maxPathLen+1 {
+		t.Fatalf("test path is %d bytes, want %d", len(over), maxPathLen+1)
+	}
+	_, err = Listen(over)
+	if !errors.Is(err, ErrPathTooLong) {
+		t.Fatalf("Listen over the limit: %v, want ErrPathTooLong", err)
+	}
+	for _, s := range []string{strconv.Itoa(maxPathLen) + "-byte limit", "COFFER_HOME", over} {
+		if !strings.Contains(err.Error(), s) {
+			t.Errorf("Listen error %q does not say %q", err, s)
+		}
+	}
+	if _, err := os.Stat(filepath.Dir(over)); !os.IsNotExist(err) {
+		t.Errorf("Listen over the limit created its directory: %v", err)
+	}
+	if _, err := Dial(over); !errors.Is(err, ErrPathTooLong) {
+		t.Fatalf("Dial over the limit: %v, want ErrPathTooLong", err)
 	}
 }

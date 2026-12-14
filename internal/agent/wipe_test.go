@@ -512,7 +512,7 @@ func TestServeStopWhileSaveStuck(t *testing.T) {
 	if err := os.WriteFile(vp, b, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	sock := endpoint(t, dir)
+	sock := endpoint(t)
 	l, err := ipc.Listen(sock)
 	if err != nil {
 		t.Fatal(err)
@@ -533,18 +533,21 @@ func TestServeStopWhileSaveStuck(t *testing.T) {
 	vs := stuckSaves(t, g)
 	getDone := make(chan struct{})
 	go func() { _, _ = c.Get("github"); close(getDone) }()
-	// Serve returned with the stuck operation still holding the log (the
-	// process would exit): release it and close the log so the directory
-	// can be removed.
+	// Serve returned with the stuck operation still holding s.mu: once it
+	// ends, the stopped agent closes the log (WaitStopped), so the
+	// directory can be removed.
 	defer func() {
 		close(g.release)
 		<-getDone
-		srv.mu.Lock()
-		if srv.log != nil {
-			srv.log.Close()
-			srv.log = nil
+		if !srv.WaitStopped(10 * time.Second) {
+			t.Error("WaitStopped: the stuck operation ended but the stop did not finish")
 		}
+		srv.mu.Lock()
+		open := srv.log != nil
 		srv.mu.Unlock()
+		if open {
+			t.Error("the audit log is still open after the stuck operation ended")
+		}
 	}()
 	g.wait(t)
 	v := <-vs
@@ -666,7 +669,7 @@ func TestServeStopBoundedWhenLogHung(t *testing.T) {
 	if err := os.WriteFile(vp, b, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	sock := endpoint(t, dir)
+	sock := endpoint(t)
 	l, err := ipc.Listen(sock)
 	if err != nil {
 		t.Fatal(err)
@@ -689,14 +692,22 @@ func TestServeStopBoundedWhenLogHung(t *testing.T) {
 	default:
 		t.Fatal("the queued entry's write was not attempted")
 	}
-	release()
-	// Let the background write end and the log close before cleanup.
-	srv.mu.Lock()
-	if srv.log != nil {
-		srv.log.Close()
-		srv.log = nil
+	// The final writes go on in the background: WaitStopped says so
+	// until they end, then the log is closed (so the directory can be
+	// removed, on Windows too).
+	if srv.WaitStopped(50 * time.Millisecond) {
+		t.Fatal("WaitStopped returned with the final write still hung")
 	}
+	release()
+	if !srv.WaitStopped(10 * time.Second) {
+		t.Fatal("WaitStopped: the final writes did not end after the release")
+	}
+	srv.mu.Lock()
+	open := srv.log != nil
 	srv.mu.Unlock()
+	if open {
+		t.Fatal("the audit log is still open after WaitStopped")
+	}
 }
 
 // A planted "fresh quarantine" log naming a side file of the planter's
@@ -857,7 +868,7 @@ func TestPasswdKEKWipedByLock(t *testing.T) {
 	}()
 	res := make(chan error, 1)
 	go func() { res <- c.Passwd(pass, []byte("another long passphrase 42")) }()
-	g.wait(t)
+	g.waitOr(t, res) // after two KDFs: slow under -race
 	<-vs
 	if err := promptlyG(t, g, "lock", e.client(t).Lock); err != nil {
 		t.Fatal(err)
@@ -1047,6 +1058,11 @@ func TestPasswdCommittedNotReportedLocked(t *testing.T) {
 	if err := c.Passwd(pass, next); err != nil {
 		t.Fatalf("committed passwd answered %v; want success (with an audit error)", err)
 	}
+	// The lock found s.mu busy: the wiped vault is closed later, by the
+	// settler or by the next request's lockMu, and that close wipes every
+	// parked secret, an unlock's passphrase included (then "locked"). Let
+	// the close happen before unlocking.
+	waitClosed(t, e)
 	if _, err := c.Unlock(next); err != nil {
 		t.Fatalf("unlock with the new passphrase: %v", err)
 	}

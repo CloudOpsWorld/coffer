@@ -452,8 +452,12 @@ func EnsureRunning(pr hw.Presence) (*Client, error) {
 }
 
 func ensureRunning(n string, spawn func() error, allowSpawn bool, wait time.Duration) (*Client, error) {
-	if c, err := Dial(n); err == nil {
+	c, err := Dial(n)
+	if err == nil {
 		return c, nil
+	}
+	if errors.Is(err, ipc.ErrPathTooLong) {
+		return nil, err // no agent can listen there either: say why, start none
 	}
 	if !allowSpawn {
 		return nil, errNoSpawn
