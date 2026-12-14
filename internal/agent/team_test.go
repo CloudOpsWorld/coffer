@@ -614,6 +614,33 @@ func TestProposeCosign(t *testing.T) {
 	}
 }
 
+// TestTeamStatusWaitingForWitnesses (Task 13 e2e finding): an entry
+// appended while no witness co-signs is not in the verified state, and
+// team-sync and team-status say it waits for the witnesses.
+func TestTeamStatusWaitingForWitnesses(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	var p PendingInfo
+	w.do("alice", "team-propose", map[string]string{"change": "scope-create", "scope": "eng"}, nil, &p)
+	w.do("bob", "team-cosign", map[string]string{"id": p.ID}, nil, nil)
+	// No w.f.CoSign(): the witness signs nothing.
+	var sr map[string]any
+	w.do("alice", "team-sync", nil, nil, &sr)
+	var st TeamStatus
+	w.do("alice", "team-status", nil, nil, &st)
+	if sr["waiting"] != float64(1) || st.Waiting != 1 || st.LogSize != 2 {
+		t.Fatalf("with the witness silent: sync %v, status %+v", sr, st)
+	}
+	w.f.CoSign()
+	sr = nil
+	w.do("alice", "team-sync", nil, nil, &sr)
+	st = TeamStatus{}
+	w.do("alice", "team-status", nil, nil, &st)
+	if _, ok := sr["waiting"]; ok || st.Waiting != 0 || st.LogSize != 3 {
+		t.Fatalf("after the co-signed head: sync %v, status %+v", sr, st)
+	}
+}
+
 // TestRemoveMemberEndsAccess: once removed, a member's sync is refused at
 // TLS and its cached grant parts are dropped (the item no longer opens);
 // the knock key rotates for the others.

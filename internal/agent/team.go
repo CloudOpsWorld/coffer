@@ -2820,6 +2820,10 @@ type TeamStatus struct {
 	// Clock is "clock off by N s (...)" when the newest head the server
 	// served shows this computer's clock off (Review Focus 1).
 	Clock string `json:"clock,omitempty"`
+	// Waiting is how many entries the server holds beyond the newest
+	// published head at the last sync: not yet co-signed by the
+	// witnesses (client.SyncResult.Waiting; the server's claim).
+	Waiting uint64 `json:"waiting,omitempty"`
 }
 
 // opTeamStatus answers from memory (no network I/O).
@@ -2847,6 +2851,7 @@ func (s *Server) opTeamStatus(ctx context.Context, r policy.Requester, q *Reques
 	if h, at := c.Head(); h != nil {
 		out.LogSize, out.HeadTime, out.LastSync = h.Head.Size, time.Unix(h.Head.Time, 0).UTC(), at
 	}
+	out.Waiting = c.Waiting()
 	if off, ok := c.ClockOffset(); ok {
 		dir := "ahead of"
 		if off < 0 {
@@ -2889,6 +2894,9 @@ func (s *Server) opTeamSync(ctx context.Context, r policy.Requester, q *Request)
 	}
 	out := map[string]any{"log_size": res.Head.Size, "granted": len(res.Granted), "removed": len(res.Removed),
 		"requests": res.Requests, "joins": res.Joins, "alarms": len(res.Alarms)}
+	if res.Waiting > 0 {
+		out["waiting"] = res.Waiting
+	}
 	return okData(out)
 }
 

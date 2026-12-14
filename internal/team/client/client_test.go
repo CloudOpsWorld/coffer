@@ -333,6 +333,46 @@ func TestClientUseRefusesSupersededVersion(t *testing.T) {
 	}
 }
 
+// TestClientSyncReportsWaitingForWitnesses (Task 13 e2e finding): entries
+// appended to the server's log but not yet covered by a published
+// (witness co-signed) head are reported as waiting for the witnesses; the
+// verified state does not include them. Once the witness co-signs, the
+// count is back to 0.
+func TestClientSyncReportsWaitingForWitnesses(t *testing.T) {
+	tm := newTeam(t)
+	tm.sync("alice")
+	if r := tm.sync("alice"); r.Waiting != 0 || tm.cl["alice"].Waiting() != 0 {
+		t.Fatalf("waiting %d / %d with every entry co-signed", r.Waiting, tm.cl["alice"].Waiting())
+	}
+	before := tm.cl["alice"].State().Seq
+	pc, err := tm.cl["alice"].Propose(ctx(t), teamlog.KindScopeCreate, func(h teamlog.Header) []byte {
+		return teamlog.ScopeChange{Header: h, Scope: "ops"}.Marshal()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tm.sync("bob")
+	ps, err := tm.cl["bob"].Pending(ctx(t))
+	if err != nil || len(ps) != 1 || ps[0].ID != pc.ID {
+		t.Fatalf("pending: %v %v", ps, err)
+	}
+	if _, err := tm.cl["bob"].CoSign(ctx(t), ps[0]); err != nil {
+		t.Fatal(err)
+	}
+	// No tm.f.CoSign(): the witness has not signed a head covering it.
+	r := tm.sync("alice")
+	if r.Waiting != 1 || tm.cl["alice"].Waiting() != 1 || tm.cl["alice"].State().Seq != before {
+		t.Fatalf("after an unwitnessed append: waiting %d / %d, verified size %d (was %d)", r.Waiting,
+			tm.cl["alice"].Waiting(), tm.cl["alice"].State().Seq, before)
+	}
+	tm.f.CoSign()
+	r = tm.sync("alice")
+	if r.Waiting != 0 || tm.cl["alice"].Waiting() != 0 || tm.cl["alice"].State().Seq != before+1 {
+		t.Fatalf("after the co-signed head: waiting %d / %d, verified size %d", r.Waiting, tm.cl["alice"].Waiting(),
+			tm.cl["alice"].State().Seq)
+	}
+}
+
 // TestClientSelfApproveRefused: an admin cannot approve its own request
 // (client side; the server refuses too, in package server).
 func TestClientSelfApproveRefused(t *testing.T) {

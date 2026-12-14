@@ -710,6 +710,9 @@ func teamPrintStatus(e *Env, c teamAgent) error {
 	if !st.HeadTime.IsZero() {
 		log += ", newest head " + st.HeadTime.Local().Format(time.RFC3339)
 	}
+	if st.Waiting > 0 {
+		log += "; " + waitingText(st.Waiting)
+	}
 	row("log:", log)
 	if !st.LastSync.IsZero() {
 		row("last sync:", st.LastSync.Local().Format(time.RFC3339))
@@ -727,6 +730,14 @@ func teamPrintStatus(e *Env, c teamAgent) error {
 	return nil
 }
 
+// waitingText says that n log entries on the server are not yet in a
+// published head: they take effect once a quorum of the witnesses
+// co-signs one (spec §9.3).
+func waitingText(n uint64) string {
+	return fmt.Sprintf("%d log entries waiting for witnesses (appended on the server, not yet co-signed: "+
+		"they take effect when the witnesses sign a head)", n)
+}
+
 func teamPrintSync(e *Env, c teamAgent) error {
 	var r struct {
 		LogSize  uint64 `json:"log_size"`
@@ -735,12 +746,16 @@ func teamPrintSync(e *Env, c teamAgent) error {
 		Requests int    `json:"requests"`
 		Joins    int    `json:"joins"`
 		Alarms   int    `json:"alarms"`
+		Waiting  uint64 `json:"waiting"`
 	}
 	if _, err := c.Team("team-sync", nil, nil, &r); err != nil {
 		return err
 	}
 	fmt.Fprintf(e.Stdout, "synced: log size %d; %d new grants, %d removed; inbox: %d access requests, %d join requests\n",
 		r.LogSize, r.Granted, r.Removed, r.Requests, r.Joins)
+	if r.Waiting > 0 {
+		fmt.Fprintf(e.Stdout, "%s\n", waitingText(r.Waiting))
+	}
 	if r.Alarms > 0 {
 		fmt.Fprintf(e.Stdout, "ALARM: %d witness alarms: see `coffer team status`\n", r.Alarms)
 	}

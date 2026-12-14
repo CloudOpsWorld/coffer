@@ -200,6 +200,9 @@ type Client struct {
 	// lastLogBytes (tests) is the log bytes the last walk counted
 	// against maxSyncBytes, over all its pages.
 	lastLogBytes atomic.Int64
+	// waiting is the number of log entries the server reported beyond the
+	// newest published head at the last successful Sync (Waiting).
+	waiting atomic.Uint64
 
 	syncMu sync.Mutex // one log fetch at a time (held across its I/O; Wipe never takes it)
 
@@ -837,7 +840,15 @@ type SyncResult struct {
 	InboxDirty bool
 	Next       uint64 // acknowledge up to here once persisted
 	More       bool   // more mail waits: Sync again
+	// Waiting is how many log entries the server holds beyond the newest
+	// published head: appended, but not yet co-signed by a quorum of the
+	// witnesses, so not in the verified state. The count is the server's
+	// own claim (not verified); it is shown, never acted on.
+	Waiting uint64
 }
+
+// Waiting returns SyncResult.Waiting of the last successful Sync.
+func (c *Client) Waiting() uint64 { return c.waiting.Load() }
 
 // Sync fetches the log up to the server's newest co-signed head, verifies
 // it (see the package comment) and processes the mailbox from the cursor.
@@ -912,6 +923,10 @@ func (c *Client) Sync(ctx context.Context) (*SyncResult, error) {
 	c.mu.Unlock()
 	res.Head = v.head.Head
 	res.Next, res.More = r.Next, r.More
+	if r.LogSize > v.head.Head.Size {
+		res.Waiting = r.LogSize - v.head.Head.Size
+	}
+	c.waiting.Store(res.Waiting)
 	c.processMail(r.Mail, versions, res, now)
 	c.pruneJoins(res)
 	c.revalidate(res, now)

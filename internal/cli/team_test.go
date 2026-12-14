@@ -624,6 +624,28 @@ func TestTeamStatusSanitised(t *testing.T) {
 	}
 }
 
+// TestTeamWaitingForWitnesses: status and sync say when the server holds
+// log entries no published head covers yet (Task 13 e2e finding), and say
+// nothing when there are none.
+func TestTeamWaitingForWitnesses(t *testing.T) {
+	f := newFakeTeam()
+	f.data["team-status"] = agent.TeamStatus{Team: "acme", Fingerprint: "FP", LogSize: 4, Waiting: 2}
+	f.data["team-sync"] = map[string]any{"log_size": 4, "waiting": 2}
+	for _, sub := range []string{"status", "sync"} {
+		code, out, errOut := teamRun(t, f, true, sub)
+		if code != ExitOK || !strings.Contains(out, "2 log entries waiting for witnesses") {
+			t.Errorf("%s: exit %d %q %s", sub, code, out, errOut)
+		}
+	}
+	f.data["team-status"] = agent.TeamStatus{Team: "acme", Fingerprint: "FP", LogSize: 4}
+	f.data["team-sync"] = map[string]any{"log_size": 4}
+	for _, sub := range []string{"status", "sync"} {
+		if _, out, _ := teamRun(t, f, true, sub); strings.Contains(out, "waiting") {
+			t.Errorf("%s with nothing waiting: %q", sub, out)
+		}
+	}
+}
+
 // TestTeamItemRef: SCOPE/NAME resolves through team-list; unknown names
 // are an error before the op.
 func TestTeamItemRef(t *testing.T) {
