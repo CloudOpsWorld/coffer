@@ -1377,28 +1377,16 @@ func (c *Client) Version(ctx context.Context, item [16]byte) (items.Version, err
 	return ver, err
 }
 
-// scopeAdmins is the public identities of a scope's admins on st (its
-// scope admins and the team admins), the share holders of a new version.
+// scopeAdmins is the public identities of a scope's admins on st
+// (teamlog.State.ScopeAdmins: its scope admins and the team admins), the
+// share holders of a new version.
 func scopeAdmins(st *teamlog.State, scope string) ([]identity.Public, error) {
-	sa, ok := st.Scopes[scope]
-	if !ok {
+	if _, ok := st.Scopes[scope]; !ok {
 		return nil, fmt.Errorf("%w: no scope %q", ErrNotFound, scope)
 	}
-	ids := maps.Clone(sa)
-	if ids == nil {
-		ids = map[[32]byte]bool{}
-	}
-	for id := range st.TeamAdmins {
-		ids[id] = true
-	}
-	keys := slices.SortedFunc(maps.Keys(ids), func(a, b [32]byte) int { return bytes.Compare(a[:], b[:]) })
 	var out []identity.Public
-	for _, id := range keys {
-		m, ok := st.Members[id]
-		if !ok {
-			return nil, fmt.Errorf("%w: admin not in the directory", ErrRefused)
-		}
-		out = append(out, m.Public)
+	for _, id := range st.ScopeAdmins(scope) {
+		out = append(out, st.Members[id].Public)
 	}
 	return out, nil
 }
@@ -1477,37 +1465,42 @@ func (c *Client) putOnce(ctx context.Context, scope, name string, tier items.Tie
 		if err != nil {
 			return err
 		}
-		var edit []byte
+		// The share set is K-of-N with the scope's policy k on the verified
+		// state; a server whose state differs answers AdminSetChanged.
+		k := st.Policy(scope, uint8(tier)).K
+		var edit [16]byte
 		if prev != nil && !IsAdminOf(st, me, scope) {
+			found := false
 			for _, g := range c.cfg.Cache.List() {
 				if g.ItemID == id && g.V == prev.V && g.Rights == items.RightsEdit {
-					edit = g.Approval
+					edit, found = g.GrantID, true
 				}
 			}
-			if edit == nil {
+			if !found {
 				return fmt.Errorf("%w: editing needs a use+edit grant for version %d", ErrNoGrant, prev.V)
 			}
 		}
-		var sv wire.Signed
-		var w []byte
+		var req proto.PutVersion
 		err = content(func(secret []byte) error {
 			plain := EncodeContent(name, secret)
 			defer secmem.Wipe(plain)
 			return c.cfg.Keys.With(func(author *identity.Identity) error {
-				ver, err := items.NewVersion(c.cfg.TeamID, id, scope, v, tier, plain, admins, author)
+				b, err := items.NewVersion(c.cfg.TeamID, id, scope, v, tier, plain, k, admins, author)
 				if err != nil {
 					return err
 				}
-				w = ver.W
-				sv, err = ver.Sign(author)
-				return err
+				req = proto.PutVersion{Version: b.Signed.Marshal(), Def: b.Def.Marshal(), W: b.Version.W, EditGrant: edit}
+				for _, s := range b.Shares {
+					req.Shares = append(req.Shares, s.Marshal())
+				}
+				return nil
 			})
 		})
+		defer secmem.Wipe(req.W)
 		if err != nil {
 			return err
 		}
-		defer secmem.Wipe(w)
-		_, err = s.call(proto.TypePutVersion, proto.PutVersion{Version: sv.Marshal(), W: w, EditApproval: edit}.Marshal())
+		_, err = s.call(proto.TypePutVersion, req.Marshal())
 		return err
 	})
 	if err == nil {
@@ -1638,7 +1631,7 @@ func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
 		var a []byte
 		err = c.cfg.Keys.With(func(id *identity.Identity) error {
 			var err error
-			if a, err = items.GranteeShare(ver, app, id); err != nil {
+			if a, err = items.GrantKey(ver, app, id); err != nil {
 				return err
 			}
 			w, err := id.Open(proto.InfoW, sealed)
@@ -1760,6 +1753,9 @@ type PendingRequest struct {
 	Name        string // the requester's directory name
 	Fingerprint string
 	Version     items.Version
+	// Share is this admin's share record of Version, with its def, as
+	// GetShare served it and PrepareApprove verified it.
+	Share proto.MyShare
 	// Reason is the request's reason, opened with this admin's envelope
 	// (R40a): "" for none, ReasonUnreadable if it does not open.
 	Reason string
@@ -1795,8 +1791,9 @@ func (c *Client) DecodeRequest(b []byte) (PendingRequest, error) {
 }
 
 // PrepareApprove fetches and verifies the version a request would be
-// granted on and checks what this admin can check before its presence
-// prompt: it is an admin of the item's scope, and not the requester.
+// granted on and this admin's share record of it (GetShare), and checks
+// what this admin can check before its presence prompt: it is an admin of
+// the item's scope, and not the requester.
 func (c *Client) PrepareApprove(ctx context.Context, b []byte) (PendingRequest, error) {
 	pr, err := c.DecodeRequest(b)
 	if err != nil {
@@ -1806,14 +1803,78 @@ func (c *Client) PrepareApprove(ctx context.Context, b []byte) (PendingRequest, 
 	if pr.Request.Requester == me {
 		return pr, ErrSelfApproval
 	}
-	pr.Version, err = c.Version(ctx, pr.Request.ItemID)
+	err = c.do(ctx, func(s *session) error {
+		ver, signed, err := s.getVersion(pr.Request.ItemID, 0)
+		if err != nil {
+			return err
+		}
+		if !IsAdminOf(c.State(), me, ver.Scope) {
+			return fmt.Errorf("%w: not an admin of scope %q", ErrNotAdmin, ver.Scope)
+		}
+		share, err := s.getShare(ver, signed)
+		if err != nil {
+			return err
+		}
+		pr.Version, pr.Share = ver, share
+		return nil
+	})
+	return pr, err
+}
+
+// getShare fetches this member's share record of ver (whose signed bytes
+// are signed) and verifies it: a def of ver (team, item, V and its
+// VersionHash) and a record of that def for this member, signed by the
+// version's author for epoch 0 or by this member for a later epoch.
+func (s *session) getShare(ver items.Version, signed []byte) (proto.MyShare, error) {
+	b, err := s.call(proto.TypeGetShare, proto.GetVersion{ItemID: ver.ItemID, V: ver.V}.Marshal())
 	if err != nil {
-		return pr, err
+		return proto.MyShare{}, err
 	}
-	if !IsAdminOf(c.State(), me, pr.Version.Scope) {
-		return pr, fmt.Errorf("%w: not an admin of scope %q", ErrNotAdmin, pr.Version.Scope)
+	ms, err := proto.UnmarshalMyShare(b)
+	if err != nil {
+		return proto.MyShare{}, err
 	}
-	return pr, nil
+	if _, _, err := s.c.verifyShare(ver, signed, ms); err != nil {
+		return proto.MyShare{}, err
+	}
+	return ms, nil
+}
+
+// verifyShare checks a MyShare against ver, whose signed bytes are signed
+// (see getShare), and returns the decoded def and record.
+func (c *Client) verifyShare(ver items.Version, signed []byte, ms proto.MyShare) (items.ShareDef, items.ShareRecord, error) {
+	bad := func(what string) error { return fmt.Errorf("%w: the server's share record %s", ErrRefused, what) }
+	sv, err := wire.UnmarshalSigned(signed)
+	if err != nil {
+		return items.ShareDef{}, items.ShareRecord{}, err
+	}
+	def, err := items.UnmarshalShareDef(ms.Def)
+	if err != nil {
+		return items.ShareDef{}, items.ShareRecord{}, err
+	}
+	if def.TeamID != c.cfg.TeamID || def.ItemID != ver.ItemID || def.V != ver.V || def.VersionHash != items.VersionHash(sv) || def.Epoch != ms.Epoch {
+		return items.ShareDef{}, items.ShareRecord{}, bad("is for another version or epoch")
+	}
+	sr, err := wire.UnmarshalSigned(ms.Share)
+	if err != nil {
+		return items.ShareDef{}, items.ShareRecord{}, err
+	}
+	signer := ver.Author
+	if ms.Epoch != 0 {
+		signer = c.cfg.Keys.KeyID()
+	}
+	pub, _, ok := c.Member(signer)
+	if !ok {
+		return items.ShareDef{}, items.ShareRecord{}, bad("has a signer not in the log")
+	}
+	rec, err := items.VerifyShareRecord(c.cfg.TeamID, sr, def, pub.Sign, ver.Author)
+	if err != nil {
+		return items.ShareDef{}, items.ShareRecord{}, err
+	}
+	if rec.Holder != c.cfg.Keys.KeyID() {
+		return items.ShareDef{}, items.ShareRecord{}, bad("is another holder's")
+	}
+	return def, rec, nil
 }
 
 // Approve grants a prepared request: it opens this admin's share, seals it
@@ -1849,10 +1910,22 @@ func (c *Client) BuildApproval(pr PendingRequest, dur time.Duration, uses uint32
 	if err != nil {
 		return app, BuiltApproval{}, err
 	}
+	def, err := items.UnmarshalShareDef(pr.Share.Def)
+	if err != nil {
+		return app, BuiltApproval{}, err
+	}
+	sr, err := wire.UnmarshalSigned(pr.Share.Share)
+	if err != nil {
+		return app, BuiltApproval{}, err
+	}
+	rec, err := items.UnmarshalShareRecord(sr.Body)
+	if err != nil {
+		return app, BuiltApproval{}, err
+	}
 	var sa wire.Signed
 	err = c.cfg.Keys.With(func(id *identity.Identity) error {
 		var err error
-		sa, err = items.Approve(pr.Version, id, pr.Requester, app)
+		sa, err = items.Approve(pr.Version, def, rec, id, pr.Requester, app)
 		return err
 	})
 	ba := BuiltApproval{Signed: sa, Envelopes: envs}

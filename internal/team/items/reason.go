@@ -56,7 +56,7 @@ const (
 	maxReasonC = commitSize + nonceSize + maxReason + tagSize
 
 	// EnvelopeBoxSize is the exact size of one envelope's sealed k.
-	EnvelopeBoxSize = shareSize
+	EnvelopeBoxSize = keyBoxSize
 	// MaxEnvelopes caps the envelopes of one request or approval: every
 	// admin of a scope (MaxShares) plus the grantee.
 	MaxEnvelopes = MaxShares + 1

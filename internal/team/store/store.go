@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -36,6 +37,7 @@ import (
 
 	"coffer/internal/secmem"
 	fsx "coffer/internal/store"
+	"coffer/internal/team/items"
 	"coffer/internal/team/proto"
 	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
@@ -74,21 +76,28 @@ func isTemp(name string) bool { return strings.HasPrefix(name, tempPrefix) }
 
 // Caps on what the store reads back.
 const (
-	maxVersionFile = proto.MaxFrame + 1024
-	maxSmallFile   = 64 << 10
+	// maxVersionFile is the largest version file: ids and V, the signed
+	// version, sealed W, the def, and MaxShares holder ids with records.
+	maxVersionFile = 16 + 16 + 8 + 4 + items.MaxSignedVersion + 4 + proto.MaxW + 64 + 4 + items.MaxShareDef +
+		4 + items.MaxShares*(32+4+items.MaxSignedShare)
+	maxSmallFile = 64 << 10
 	// maxGrantFile caps a stored grant: ids, the signed approval and its
 	// reason envelopes (items.MaxEnvelopesSize, about 80 KiB).
 	maxGrantFile = 128 << 10
 )
 
 // Version is one stored item version: the author's signed version body as
-// accepted by the server, and W in the clear in memory only.
+// accepted by the server, its epoch-0 share def and share records, and W
+// in the clear in memory only. All of it is one version file, written in
+// one atomic step.
 type Version struct {
 	TeamID [16]byte
 	ItemID [16]byte
 	V      uint64
 	Signed []byte // wire.Signed of the version body
 	W      []byte
+	Def    []byte              // items.ShareDef of epoch 0
+	Shares map[[32]byte][]byte // holder key id → wire.Signed items.ShareRecord of epoch 0
 }
 
 // Grant is a stored approval and its state. Uses counts the recorded
@@ -780,6 +789,13 @@ func (s *Store) PutVersion(ver Version, expectPrev uint64) error {
 	e.U64(ver.V)
 	e.Bytes(ver.Signed)
 	e.Bytes(sw)
+	e.Bytes(ver.Def)
+	holders := slices.SortedFunc(maps.Keys(ver.Shares), func(a, b [32]byte) int { return bytes.Compare(a[:], b[:]) })
+	e.U32(uint32(len(holders)))
+	for _, h := range holders {
+		e.Fixed(h[:])
+		e.Bytes(ver.Shares[h])
+	}
 	if renamed, err := writeAtomicR(s.versionPath(ver.ItemID, ver.V), e.Out()); err != nil {
 		if !renamed {
 			return fmt.Errorf("%w: %w", ErrNotWritten, err)
@@ -813,22 +829,9 @@ func (s *Store) CurrentV(item [16]byte) uint64 {
 func (s *Store) GetVersion(item [16]byte, v uint64) (Version, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if v == 0 || v > s.items[item] {
-		return Version{}, ErrNotFound
-	}
-	b, err := readFile(s.versionPath(item, v), maxVersionFile)
+	ver, sw, err := s.readVersionLocked(item, v)
 	if err != nil {
 		return Version{}, err
-	}
-	d := wire.NewDec(b, maxVersionFile)
-	var ver Version
-	copy(ver.TeamID[:], d.Fixed(16))
-	copy(ver.ItemID[:], d.Fixed(16))
-	ver.V = d.U64()
-	ver.Signed = d.Bytes(proto.MaxFrame)
-	sw := d.Bytes(proto.MaxW + 64)
-	if err := d.Done(); err != nil || ver.ItemID != item || ver.V != v {
-		return Version{}, fmt.Errorf("%w: version file of %x v%d", ErrCorrupt, item, v)
 	}
 	// The AAD uses the requested item and version, so a file copied to
 	// another place does not open.
@@ -836,6 +839,74 @@ func (s *Store) GetVersion(item [16]byte, v uint64) (Version, error) {
 		return Version{}, err
 	}
 	return ver, nil
+}
+
+// readVersionLocked reads and decodes version v of item; W stays sealed
+// (sw). s.mu is held.
+func (s *Store) readVersionLocked(item [16]byte, v uint64) (ver Version, sw []byte, err error) {
+	if v == 0 || v > s.items[item] {
+		return Version{}, nil, ErrNotFound
+	}
+	b, err := readFile(s.versionPath(item, v), maxVersionFile)
+	if err != nil {
+		return Version{}, nil, err
+	}
+	d := wire.NewDec(b, maxVersionFile)
+	copy(ver.TeamID[:], d.Fixed(16))
+	copy(ver.ItemID[:], d.Fixed(16))
+	ver.V = d.U64()
+	ver.Signed = d.Bytes(items.MaxSignedVersion)
+	sw = d.Bytes(proto.MaxW + 64)
+	ver.Def = d.Bytes(items.MaxShareDef)
+	n := d.U32()
+	if n > items.MaxShares {
+		d.Fail(ErrCorrupt)
+	}
+	ver.Shares = make(map[[32]byte][]byte, n)
+	var prev []byte
+	for i := uint32(0); i < n && d.Err() == nil; i++ {
+		h := d.Fixed(32)
+		rec := d.Bytes(items.MaxSignedShare)
+		if d.Err() == nil && prev != nil && bytes.Compare(prev, h) >= 0 {
+			d.Fail(ErrCorrupt)
+		}
+		prev = h
+		ver.Shares[[32]byte(h)] = rec
+	}
+	if err := d.Done(); err != nil || ver.ItemID != item || ver.V != v {
+		return Version{}, nil, fmt.Errorf("%w: version file of %x v%d", ErrCorrupt, item, v)
+	}
+	return ver, sw, nil
+}
+
+// ShareEpoch returns the current complete share epoch of version v of
+// item. Only epoch 0 exists until redistribution is implemented.
+func (s *Store) ShareEpoch(item [16]byte, v uint64) (uint32, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if v == 0 || v > s.items[item] {
+		return 0, ErrNotFound
+	}
+	return 0, nil
+}
+
+// ShareRecord returns the def of epoch of version v of item and holder's
+// signed record in it (ErrNotFound if there is none).
+func (s *Store) ShareRecord(item [16]byte, v uint64, epoch uint32, holder [32]byte) (def, rec []byte, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if epoch != 0 {
+		return nil, nil, ErrNotFound
+	}
+	ver, _, err := s.readVersionLocked(item, v)
+	if err != nil {
+		return nil, nil, err
+	}
+	r, ok := ver.Shares[holder]
+	if !ok {
+		return nil, nil, ErrNotFound
+	}
+	return ver.Def, r, nil
 }
 
 // ---- grants ----

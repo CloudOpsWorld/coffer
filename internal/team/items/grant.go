@@ -7,6 +7,7 @@ import (
 
 	"coffer/internal/secmem"
 	"coffer/internal/team/identity"
+	"coffer/internal/team/shamir"
 	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
 )
@@ -49,7 +50,8 @@ const (
 
 // Approval is one admin's signed approval (spec §6.4 step 2), signed under
 // DomainApproval. NotBefore and NotAfter are Unix seconds; the window is
-// [NotBefore, NotAfter). ShareToGrantee is a_v sealed to the grantee.
+// [NotBefore, NotAfter). ShareToGrantee is the approver's 33-byte share
+// (x ‖ y) sealed to the grantee.
 // TeamID, Tier and Scope repeat the version's, so an approval cannot be
 // read against a version of another team, tier or scope. ReasonC is the
 // reason encrypted to the grantee and the scope's admins (reason.go).
@@ -212,35 +214,37 @@ func grantShareInfo(ver *Version, grantID [16]byte, grantee [32]byte) string {
 	return string(label(grantInfo, ver.context(), grantID[:], grantee[:]))
 }
 
-// Approve opens approver's own share of ver, seals a_v to grantee, and
-// signs the approval under DomainApproval. It sets app's TeamID, ItemID, V,
-// Tier, Scope, Grantee, Approver and ShareToGrantee; the caller sets GrantID, the
-// window, Uses, Rights and ReasonC (SealApprovalReason for this version,
-// approver and grantee: a reason sealed for others does not open). a_v is wiped before return. It does not
-// check the approval's validity: ValidGrant does, on every side.
-func Approve(ver Version, approver *identity.Identity, grantee identity.Public, app Approval) (wire.Signed, error) {
+// Approve opens approver's own share of ver from rec, a record of def
+// (ShareOf), seals that 33-byte share (x ‖ y) to grantee, and signs the
+// approval under DomainApproval. It sets app's TeamID, ItemID, V, Tier,
+// Scope, Grantee, Approver and ShareToGrantee; the caller sets GrantID,
+// the window, Uses, Rights and ReasonC (SealApprovalReason for this
+// version, approver and grantee: a reason sealed for others does not
+// open). The share is wiped before return. It does not check the
+// approval's validity: ValidGrant does, on every side.
+func Approve(ver Version, def ShareDef, rec ShareRecord, approver *identity.Identity, grantee identity.Public, app Approval) (wire.Signed, error) {
 	if err := checkTier(ver.Tier); err != nil {
 		return wire.Signed{}, err
 	}
 	if !grantee.Valid() || !validReasonC(app.ReasonC) {
 		return wire.Signed{}, fmt.Errorf("%w: bad grantee or reason", ErrMalformed)
 	}
-	a, err := ShareOf(ver, approver)
+	share, err := ShareOf(ver, def, rec, approver)
 	if err != nil {
 		return wire.Signed{}, err
 	}
-	defer secmem.Wipe(a)
+	defer secmem.Wipe(share)
 	app.TeamID, app.ItemID, app.V, app.Tier, app.Scope = ver.TeamID, ver.ItemID, ver.V, ver.Tier, ver.Scope
 	app.Grantee = wire.KeyID(grantee.Sign)
 	app.Approver = wire.KeyID(approver.Public().Sign)
-	if app.ShareToGrantee, err = identity.SealTo(grantee.Enc, grantShareInfo(&ver, app.GrantID, app.Grantee), a); err != nil {
+	if app.ShareToGrantee, err = identity.SealTo(grantee.Enc, grantShareInfo(&ver, app.GrantID, app.Grantee), share); err != nil {
 		return wire.Signed{}, err
 	}
 	return wire.Sign(approver.Sign, DomainApproval, app.Marshal()), nil
 }
 
-// GranteeShare opens the grantee's copy of a_v from a validated approval.
-// The caller wipes it.
+// GranteeShare opens the 33-byte share (x ‖ y) an approver sealed to the
+// grantee in a validated approval. The caller wipes it.
 func GranteeShare(ver Version, app Approval, id *identity.Identity) ([]byte, error) {
 	if err := checkTier(ver.Tier); err != nil {
 		return nil, err
@@ -249,12 +253,32 @@ func GranteeShare(ver Version, app Approval, id *identity.Identity) ([]byte, err
 		app.ItemID != ver.ItemID || app.V != ver.V {
 		return nil, ErrOpen
 	}
-	a, err := id.Open(grantShareInfo(&ver, app.GrantID, app.Grantee), app.ShareToGrantee)
+	share, err := id.Open(grantShareInfo(&ver, app.GrantID, app.Grantee), app.ShareToGrantee)
 	if err != nil {
 		return nil, ErrOpen
 	}
-	if len(a) != keySize {
-		secmem.Wipe(a)
+	if len(share) != shamir.ShareSize || share[0] == 0 {
+		secmem.Wipe(share)
+		return nil, ErrOpen
+	}
+	return share, nil
+}
+
+// GrantKey rebuilds a_v for the grantee id from the approvals of a
+// validated grant: it opens each approval's share (GranteeShare) and
+// combines them (shamir.Combine), wiping the shares. It is the only code
+// that combines shares into a_v. Until approvals carry k shares it takes
+// the grant's one approval, whose share is the degree-0 case (y = a_v).
+// The caller wipes the result; a wrong share shows as ErrSharesCorrupt in
+// OpenVersion.
+func GrantKey(ver Version, app Approval, id *identity.Identity) ([]byte, error) {
+	share, err := GranteeShare(ver, app, id)
+	if err != nil {
+		return nil, err
+	}
+	defer secmem.Wipe(share)
+	a, err := shamir.Combine([][]byte{share})
+	if err != nil {
 		return nil, ErrOpen
 	}
 	return a, nil

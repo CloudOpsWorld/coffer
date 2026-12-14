@@ -52,6 +52,9 @@ const (
 	TypeListItems uint16 = 23
 	// TypeInviteCancel deletes an invite and its knock key (R37).
 	TypeInviteCancel uint16 = 24
+	// TypeGetShare fetches the caller's own share record of a version
+	// (body: GetVersion; response: MyShare).
+	TypeGetShare uint16 = 25
 
 	// TypeError is the type of every refusal (body: Error).
 	TypeError uint16 = 0xffff
@@ -130,6 +133,7 @@ var maxBody = map[uint16]int{
 	TypeCoSignEntry:  32 + 4 + 64,
 	TypeListItems:    16,
 	TypeInviteCancel: MaxInviteApproval,
+	TypeGetShare:     16 + 8,
 }
 
 // MaxBody returns the size cap of request type t, and false for a type that
@@ -497,20 +501,29 @@ func UnmarshalSyncResp(b []byte) (SyncResp, error) {
 	return r, d.Done()
 }
 
-// PutVersion uploads a new version: the author's signed version body, W
-// (checked against the body's WSum), and for a non-admin editor the signed
-// use+edit approval of the grant it edits under.
+// PutVersion uploads a new version: the author's signed version body, its
+// epoch-0 share def (items.ShareDef) and author-signed share records (at
+// most items.MaxShares), W (checked against the body's WSum), and for a
+// non-admin editor the id of the use+edit grant it edits under (zero:
+// none; the server loads that grant's stored approvals).
 type PutVersion struct {
-	Version      []byte // wire.Signed
-	W            []byte
-	EditApproval []byte // wire.Signed, or empty
+	Version   []byte // wire.Signed
+	Def       []byte // items.ShareDef
+	Shares    [][]byte
+	W         []byte
+	EditGrant [16]byte
 }
 
 func (r PutVersion) Marshal() []byte {
 	var e wire.Enc
 	e.Bytes(r.Version)
+	e.Bytes(r.Def)
+	e.U32(uint32(len(r.Shares)))
+	for _, s := range r.Shares {
+		e.Bytes(s)
+	}
 	e.Bytes(r.W)
-	e.Bytes(r.EditApproval)
+	e.Fixed(r.EditGrant[:])
 	return e.Out()
 }
 
@@ -524,12 +537,48 @@ func UnmarshalPutVersion(b []byte) (PutVersion, error) {
 	if len(r.Version) > items.MaxSignedVersion {
 		return PutVersion{}, ErrItemTooLarge
 	}
-	r.W = d.Bytes(MaxW)
-	r.EditApproval = d.Bytes(MaxBodyPostApproval)
-	if len(r.EditApproval) == 0 {
-		r.EditApproval = nil
+	r.Def = d.Bytes(items.MaxShareDef)
+	n := d.U32()
+	if n > items.MaxShares {
+		return PutVersion{}, wire.ErrTooLong
 	}
+	for i := uint32(0); i < n && d.Err() == nil; i++ {
+		r.Shares = append(r.Shares, d.Bytes(items.MaxSignedShare))
+	}
+	r.W = d.Bytes(MaxW)
+	copy(r.EditGrant[:], d.Fixed(16))
 	return r, d.Done()
+}
+
+// MyShare is the response to GetShare: the caller's share record (a
+// wire.Signed items.ShareRecord) of the version's current complete epoch,
+// with that epoch's def (items.ShareDef).
+type MyShare struct {
+	Epoch uint32
+	Def   []byte
+	Share []byte
+}
+
+func (r MyShare) Marshal() []byte {
+	var e wire.Enc
+	e.U32(r.Epoch)
+	e.Bytes(r.Def)
+	e.Bytes(r.Share)
+	return e.Out()
+}
+
+// UnmarshalMyShare strictly decodes a MyShare: a non-empty def and record
+// within items.MaxShareDef and items.MaxSignedShare.
+func UnmarshalMyShare(b []byte) (MyShare, error) {
+	d := wire.NewDec(b, 4+4+items.MaxShareDef+4+items.MaxSignedShare)
+	r := MyShare{Epoch: d.U32(), Def: d.Bytes(items.MaxShareDef), Share: d.Bytes(items.MaxSignedShare)}
+	if err := d.Done(); err != nil {
+		return MyShare{}, err
+	}
+	if len(r.Def) == 0 || len(r.Share) == 0 {
+		return MyShare{}, wire.ErrTruncated
+	}
+	return r, nil
 }
 
 // MailAck deletes the caller's mailbox items below UpTo (R27).

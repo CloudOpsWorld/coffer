@@ -22,9 +22,9 @@ func window(d time.Duration) (int64, int64) {
 // one is present; reason_test.go covers sealing and opening).
 func rc(s string) []byte { return bytes.Repeat([]byte{0xc1}, commitSize+nonceSize+len(s)+tagSize) }
 
-func approve(t testing.TB, ver Version, approver *identity.Identity, grantee identity.Public, app Approval) wire.Signed {
+func approve(t testing.TB, b Built, approver *identity.Identity, grantee identity.Public, app Approval) wire.Signed {
 	t.Helper()
-	s, err := Approve(ver, approver, grantee, app)
+	s, err := Approve(b.Version, b.Def, recOf(b, approver), approver, grantee, app)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,8 +51,9 @@ func forge(signer *identity.Identity, ver Version, grantee *identity.Identity, a
 
 func TestValidGrantRules(t *testing.T) {
 	w := newWorld(t)
-	std := w.version(t, 3, TierStandard, []byte("std secret"))
-	sen := w.version(t, 3, TierSensitive, []byte("sensitive secret"))
+	stdB := w.version(t, 3, TierStandard, []byte("std secret"))
+	senB := w.version(t, 3, TierSensitive, []byte("sensitive secret"))
+	std, sen := stdB.Version, senB.Version
 
 	nb, na := window(4 * time.Hour)
 	base := Approval{GrantID: [16]byte{9}, NotBefore: nb, NotAfter: na, Uses: 5, Rights: RightsUse, ReasonC: rc("incident 42")}
@@ -61,7 +62,7 @@ func TestValidGrantRules(t *testing.T) {
 	forever.ReasonC = nil
 
 	// Valid: standard, until revoked, no reason; the grantee opens with W.
-	s := approve(t, std, w.sa, w.m1.Public(), forever)
+	s := approve(t, stdB, w.sa, w.m1.Public(), forever)
 	app, err := ValidGrant(w.st, std, []wire.Signed{s}, now, DefaultCeilings)
 	if err != nil {
 		t.Fatalf("valid standard: %v", err)
@@ -69,7 +70,11 @@ func TestValidGrantRules(t *testing.T) {
 	if app.Grantee != kid(w.m1) || app.Approver != kid(w.sa) || app.V != 3 || app.ItemID != testItem {
 		t.Fatalf("approval %+v", app)
 	}
-	a, err := GranteeShare(std, app, w.m1)
+	share, err := GranteeShare(std, app, w.m1)
+	if err != nil || len(share) != 33 || share[0] != recOf(stdB, w.sa).X {
+		t.Fatalf("grantee share: %d bytes, %v", len(share), err)
+	}
+	a, err := GrantKey(std, app, w.m1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,11 +83,11 @@ func TestValidGrantRules(t *testing.T) {
 		t.Fatalf("grantee open: %q %v", got, err)
 	}
 	// Valid: sensitive, with a reason, within 7 days; nil ceilings = defaults.
-	if _, err := ValidGrant(w.st, sen, []wire.Signed{approve(t, sen, w.ta1, w.m1.Public(), base)}, now, nil); err != nil {
+	if _, err := ValidGrant(w.st, sen, []wire.Signed{approve(t, senB, w.ta1, w.m1.Public(), base)}, now, nil); err != nil {
 		t.Fatalf("valid sensitive: %v", err)
 	}
 	// Valid: a team admin as grantee, approved by a different admin.
-	if _, err := ValidGrant(w.st, std, []wire.Signed{approve(t, std, w.ta2, w.ta1.Public(), base)}, now, DefaultCeilings); err != nil {
+	if _, err := ValidGrant(w.st, std, []wire.Signed{approve(t, stdB, w.ta2, w.ta1.Public(), base)}, now, DefaultCeilings); err != nil {
 		t.Fatalf("admin grantee: %v", err)
 	}
 
@@ -115,7 +120,7 @@ func TestValidGrantRules(t *testing.T) {
 	wrap := base
 	wrap.NotBefore, wrap.NotAfter = math.MinInt64+1, math.MaxInt64
 
-	good := approve(t, std, w.sa, w.m1.Public(), base)
+	good := approve(t, stdB, w.sa, w.m1.Public(), base)
 	otherItem := std
 	otherItem.ItemID[0] ^= 0xff
 	otherV := std
@@ -128,27 +133,27 @@ func TestValidGrantRules(t *testing.T) {
 
 	cases := []tc{
 		{"no approvals", std, nil, now, DefaultCeilings, ErrNoGrant},
-		{"two approvals", std, []wire.Signed{good, approve(t, std, w.ta1, w.m1.Public(), base)}, now, DefaultCeilings, ErrNoGrant},
+		{"two approvals", std, []wire.Signed{good, approve(t, stdB, w.ta1, w.m1.Public(), base)}, now, DefaultCeilings, ErrNoGrant},
 		{"wrong domain", std, []wire.Signed{wrongDomain}, now, DefaultCeilings, ErrNoGrant},
 		{"signer mismatch", std, []wire.Signed{forged}, now, DefaultCeilings, ErrNoGrant},
 		{"other item", otherItem, []wire.Signed{good}, now, DefaultCeilings, ErrNoGrant},
 		{"other version", otherV, []wire.Signed{good}, now, DefaultCeilings, ErrNoGrant},
-		{"bad rights", std, []wire.Signed{approve(t, std, w.sa, w.m1.Public(), badRights)}, now, DefaultCeilings, ErrNoGrant},
-		{"expired", std, []wire.Signed{approve(t, std, w.sa, w.m1.Public(), expired)}, now, DefaultCeilings, ErrExpired},
-		{"not yet valid", std, []wire.Signed{approve(t, std, w.sa, w.m1.Public(), notYet)}, now, DefaultCeilings, ErrExpired},
-		{"inverted window", std, []wire.Signed{approve(t, std, w.sa, w.m1.Public(), inverted)}, now, DefaultCeilings, ErrExpired},
-		{"zero uses is unlimited (R33)", std, []wire.Signed{approve(t, std, w.sa, w.m1.Public(), noUses)}, now, DefaultCeilings, nil},
-		{"self approval", std, []wire.Signed{approve(t, std, w.ta1, w.ta1.Public(), base)}, now, DefaultCeilings, ErrSelfApproval},
+		{"bad rights", std, []wire.Signed{approve(t, stdB, w.sa, w.m1.Public(), badRights)}, now, DefaultCeilings, ErrNoGrant},
+		{"expired", std, []wire.Signed{approve(t, stdB, w.sa, w.m1.Public(), expired)}, now, DefaultCeilings, ErrExpired},
+		{"not yet valid", std, []wire.Signed{approve(t, stdB, w.sa, w.m1.Public(), notYet)}, now, DefaultCeilings, ErrExpired},
+		{"inverted window", std, []wire.Signed{approve(t, stdB, w.sa, w.m1.Public(), inverted)}, now, DefaultCeilings, ErrExpired},
+		{"zero uses is unlimited (R33)", std, []wire.Signed{approve(t, stdB, w.sa, w.m1.Public(), noUses)}, now, DefaultCeilings, nil},
+		{"self approval", std, []wire.Signed{approve(t, stdB, w.ta1, w.ta1.Public(), base)}, now, DefaultCeilings, ErrSelfApproval},
 		{"member approver", std, []wire.Signed{forge(w.m2, std, w.m1, base)}, now, DefaultCeilings, ErrNotAdmin},
 		{"other-scope approver", std, []wire.Signed{forge(w.eng, std, w.m1, base)}, now, DefaultCeilings, ErrNotAdmin},
-		{"grantee outside scope", std, []wire.Signed{approve(t, std, w.sa, w.eng.Public(), base)}, now, DefaultCeilings, ErrNotMember},
-		{"sensitive over 7d", sen, []wire.Signed{approve(t, sen, w.sa, w.m1.Public(), long)}, now, DefaultCeilings, ErrCeiling},
-		{"sensitive until revoked", sen, []wire.Signed{approve(t, sen, w.sa, w.m1.Public(), func() Approval { a := forever; a.ReasonC = rc("r"); return a }())}, now, DefaultCeilings, ErrCeiling},
-		{"sensitive ceiling 0 is not unlimited", sen, []wire.Signed{approve(t, sen, w.sa, w.m1.Public(), long)}, now, map[Tier]time.Duration{TierSensitive: 0}, ErrCeiling},
-		{"sensitive ceiling over default clamped", sen, []wire.Signed{approve(t, sen, w.sa, w.m1.Public(), long)}, now, map[Tier]time.Duration{TierSensitive: 30 * 24 * time.Hour}, ErrCeiling},
-		{"standard shortened ceiling", std, []wire.Signed{approve(t, std, w.sa, w.m1.Public(), base)}, now, map[Tier]time.Duration{TierStandard: time.Hour}, ErrCeiling},
-		{"overflowing window", sen, []wire.Signed{approve(t, sen, w.sa, w.m1.Public(), wrap)}, now, DefaultCeilings, ErrCeiling},
-		{"sensitive no reason", sen, []wire.Signed{approve(t, sen, w.sa, w.m1.Public(), noReason)}, now, DefaultCeilings, ErrReasonRequired},
+		{"grantee outside scope", std, []wire.Signed{approve(t, stdB, w.sa, w.eng.Public(), base)}, now, DefaultCeilings, ErrNotMember},
+		{"sensitive over 7d", sen, []wire.Signed{approve(t, senB, w.sa, w.m1.Public(), long)}, now, DefaultCeilings, ErrCeiling},
+		{"sensitive until revoked", sen, []wire.Signed{approve(t, senB, w.sa, w.m1.Public(), func() Approval { a := forever; a.ReasonC = rc("r"); return a }())}, now, DefaultCeilings, ErrCeiling},
+		{"sensitive ceiling 0 is not unlimited", sen, []wire.Signed{approve(t, senB, w.sa, w.m1.Public(), long)}, now, map[Tier]time.Duration{TierSensitive: 0}, ErrCeiling},
+		{"sensitive ceiling over default clamped", sen, []wire.Signed{approve(t, senB, w.sa, w.m1.Public(), long)}, now, map[Tier]time.Duration{TierSensitive: 30 * 24 * time.Hour}, ErrCeiling},
+		{"standard shortened ceiling", std, []wire.Signed{approve(t, stdB, w.sa, w.m1.Public(), base)}, now, map[Tier]time.Duration{TierStandard: time.Hour}, ErrCeiling},
+		{"overflowing window", sen, []wire.Signed{approve(t, senB, w.sa, w.m1.Public(), wrap)}, now, DefaultCeilings, ErrCeiling},
+		{"sensitive no reason", sen, []wire.Signed{approve(t, senB, w.sa, w.m1.Public(), noReason)}, now, DefaultCeilings, ErrReasonRequired},
 		{"malformed reason ciphertext", sen, []wire.Signed{forge(w.sa, sen, w.m1, badReason)}, now, DefaultCeilings, ErrNoGrant},
 		{"approval names another team", std, []wire.Signed{forge(w.sa, std, w.m1, func() Approval { a := base; a.TeamID = [16]byte{0xff}; return a }())}, now, DefaultCeilings, ErrNoGrant},
 		{"approval names another tier", sen, []wire.Signed{forge(w.sa, sen, w.m1, func() Approval { a := base; a.Tier = TierStandard; return a }())}, now, DefaultCeilings, ErrNoGrant},
@@ -161,7 +166,7 @@ func TestValidGrantRules(t *testing.T) {
 		}
 	}
 	// Exactly 7 days is within the sensitive ceiling.
-	if _, err := ValidGrant(w.st, sen, []wire.Signed{approve(t, sen, w.sa, w.m1.Public(), exact7d)}, now, DefaultCeilings); err != nil {
+	if _, err := ValidGrant(w.st, sen, []wire.Signed{approve(t, senB, w.sa, w.m1.Public(), exact7d)}, now, DefaultCeilings); err != nil {
 		t.Errorf("7d sensitive: %v", err)
 	}
 	// An approver removed from the state since approving is refused: the
@@ -181,7 +186,7 @@ func TestValidGrantRules(t *testing.T) {
 	// A team admin's approval for a scope deleted since, or for a version
 	// of another team, is refused (team admins are admins of every scope
 	// that exists, not of any name).
-	ta := approve(t, std, w.ta1, w.m1.Public(), base)
+	ta := approve(t, stdB, w.ta1, w.m1.Public(), base)
 	st = w.st.Clone()
 	delete(st.Scopes, testScope)
 	if _, err := ValidGrant(st, std, []wire.Signed{ta}, now, DefaultCeilings); !errors.Is(err, ErrNoGrant) {
@@ -196,18 +201,24 @@ func TestValidGrantRules(t *testing.T) {
 
 func TestApproveRequiresShare(t *testing.T) {
 	w := newWorld(t)
-	ver := w.version(t, 1, TierStandard, []byte("x"))
+	b := w.version(t, 1, TierStandard, []byte("x"))
 	nb, na := window(time.Hour)
-	if _, err := Approve(ver, w.m2, w.m1.Public(), Approval{NotBefore: nb, NotAfter: na, Uses: 1, Rights: RightsUse}); err == nil {
+	app := Approval{NotBefore: nb, NotAfter: na, Uses: 1, Rights: RightsUse}
+	if _, err := Approve(b.Version, b.Def, recOf(b, w.m2), w.m2, w.m1.Public(), app); err == nil {
 		t.Fatal("approval without a share")
+	}
+	// Another admin's record does not open for the approver.
+	if _, err := Approve(b.Version, b.Def, recOf(b, w.ta1), w.sa, w.m1.Public(), app); !errors.Is(err, ErrOpen) {
+		t.Fatalf("approval with another admin's record: %v", err)
 	}
 }
 
 func TestGranteeShareBinding(t *testing.T) {
 	w := newWorld(t)
-	ver := w.version(t, 1, TierStandard, []byte("x"))
+	b := w.version(t, 1, TierStandard, []byte("x"))
+	ver := b.Version
 	nb, na := window(time.Hour)
-	s := approve(t, ver, w.sa, w.m1.Public(), Approval{GrantID: [16]byte{1}, NotBefore: nb, NotAfter: na, Uses: 1, Rights: RightsUse})
+	s := approve(t, b, w.sa, w.m1.Public(), Approval{GrantID: [16]byte{1}, NotBefore: nb, NotAfter: na, Uses: 1, Rights: RightsUse})
 	app, err := ValidGrant(w.st, ver, []wire.Signed{s}, now, nil)
 	if err != nil {
 		t.Fatal(err)

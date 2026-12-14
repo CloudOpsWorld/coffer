@@ -54,15 +54,15 @@ func itemErr(err error) *proto.Error {
 	return proto.Errf(code, "%v", err)
 }
 
-// scopeAdmins is the admin set of a scope: its scope admins plus the team
-// admins (nil if the scope does not exist).
+// scopeAdmins is the admin set of a scope, teamlog.State.ScopeAdmins as a
+// set: its scope admins plus the team admins, each a member (nil if the
+// scope does not exist).
 func (s *Server) scopeAdmins(scope string) map[[32]byte]bool {
-	sa, ok := s.cur.Scopes[scope]
-	if !ok {
+	if _, ok := s.cur.Scopes[scope]; !ok {
 		return nil
 	}
-	out := maps.Clone(sa)
-	for id := range s.cur.TeamAdmins {
+	out := make(map[[32]byte]bool)
+	for _, id := range s.cur.ScopeAdmins(scope) {
 		out[id] = true
 	}
 	return out
@@ -362,27 +362,40 @@ func (s *Server) putVersion(ss *session, body []byte, now time.Time) *proto.Erro
 		}
 		prev = &pv
 	}
-	// N10: shares built for another admin set get a distinct retryable
-	// error.
-	if admins := s.scopeAdmins(ver.Scope); admins != nil {
-		same := len(admins) == len(ver.Shares)
-		for id := range ver.Shares {
-			same = same && admins[id]
+	def, err := items.UnmarshalShareDef(r.Def)
+	if err != nil {
+		return malformed("put version", err)
+	}
+	shares := make([]wire.Signed, len(r.Shares))
+	holders := make(map[[32]byte][]byte, len(r.Shares))
+	for i, b := range r.Shares {
+		if shares[i], err = wire.UnmarshalSigned(b); err != nil {
+			return malformed("put version", err)
+		}
+		rec, err := items.UnmarshalShareRecord(shares[i].Body)
+		if err != nil {
+			return malformed("put version", err)
+		}
+		holders[rec.Holder] = b
+	}
+	// N10: shares built for another admin set or another policy k get a
+	// distinct retryable error, so a client whose state lags rebuilds.
+	if _, ok := s.cur.Scopes[ver.Scope]; ok {
+		admins := s.cur.ScopeAdmins(ver.Scope)
+		same := len(admins) == len(def.Holders) && def.K == s.cur.Policy(ver.Scope, uint8(ver.Tier)).K
+		for i := 0; same && i < len(admins); i++ {
+			same = def.Holders[i].Key == admins[i]
 		}
 		if !same {
-			return proto.Errf(proto.CodeAdminSetChanged, "put version: the scope's admin set changed; rebuild the shares")
+			return proto.Errf(proto.CodeAdminSetChanged, "put version: the scope's admin set or policy changed; rebuild the shares")
 		}
 	}
 	var editApps []wire.Signed
 	var editGrant *store.Grant
-	if r.EditApproval != nil {
-		app, perr := s.storedApproval(r.EditApproval)
-		if perr != nil {
-			return perr
-		}
-		g, err := s.st.Grant(app.GrantID)
+	if r.EditGrant != ([16]byte{}) {
+		g, err := s.st.Grant(r.EditGrant)
 		if err != nil {
-			return internal("put version", err)
+			return proto.Errf(proto.CodeNoGrant, "put version: no such grant")
 		}
 		switch {
 		case g.Revoked:
@@ -390,10 +403,13 @@ func (s *Server) putVersion(ss *session, body []byte, now time.Time) *proto.Erro
 		case g.EditUsed:
 			return proto.Errf(proto.CodeNoGrant, "put version: the edit grant was used")
 		}
-		sa, _ := wire.UnmarshalSigned(r.EditApproval)
+		sa, err := wire.UnmarshalSigned(g.Approval)
+		if err != nil {
+			return internal("put version", err)
+		}
 		editApps, editGrant = []wire.Signed{sa}, &g
 	}
-	acc, err := items.AcceptVersion(s.cur, sv, prev, editApps, now, nil)
+	acc, err := items.AcceptVersion(s.cur, sv, def, shares, prev, editApps, now)
 	if err != nil {
 		return itemErr(err)
 	}
@@ -417,7 +433,8 @@ func (s *Server) putVersion(ss *session, body []byte, now time.Time) *proto.Erro
 	if storeFail != nil && storeFail("put-version") {
 		err = fmt.Errorf("%w: injected", store.ErrNotWritten)
 	} else {
-		err = s.st.PutVersion(store.Version{TeamID: acc.TeamID, ItemID: acc.ItemID, V: acc.V, Signed: r.Version, W: r.W}, curV)
+		err = s.st.PutVersion(store.Version{TeamID: acc.TeamID, ItemID: acc.ItemID, V: acc.V, Signed: r.Version, W: r.W,
+			Def: r.Def, Shares: holders}, curV)
 		if err == nil && storeFail != nil && storeFail("put-version-written") {
 			err = errors.New("injected after the version reached its place")
 		}
@@ -446,24 +463,6 @@ var storeFail func(op string) bool
 
 func (s *Server) isAdminOf(id [32]byte, scope string) bool { return s.scopeAdmins(scope)[id] }
 
-// storedApproval decodes a signed approval and checks that it is,
-// byte for byte, the one stored under its grant id.
-func (s *Server) storedApproval(b []byte) (items.Approval, *proto.Error) {
-	sa, err := wire.UnmarshalSigned(b)
-	if err != nil {
-		return items.Approval{}, malformed("approval", err)
-	}
-	app, err := items.UnmarshalApproval(sa.Body)
-	if err != nil {
-		return items.Approval{}, malformed("approval", err)
-	}
-	g, err := s.st.Grant(app.GrantID)
-	if err != nil || !bytes.Equal(g.Approval, b) {
-		return items.Approval{}, proto.Errf(proto.CodeNoGrant, "no such grant")
-	}
-	return app, nil
-}
-
 func (s *Server) getVersion(ss *session, body []byte) ([]byte, *proto.Error) {
 	r, err := proto.UnmarshalGetVersion(body)
 	if err != nil {
@@ -491,6 +490,34 @@ func (s *Server) getVersion(ss *session, body []byte) ([]byte, *proto.Error) {
 		return nil, notFound
 	}
 	return proto.Blob{Data: ver.Signed}.Marshal(), nil
+}
+
+// getShare serves the caller's own share record of a version (V 0: the
+// current one) in its current complete epoch, with that epoch's def. Any
+// other caller, or a version the caller cannot see, gets CodeNotFound.
+func (s *Server) getShare(ss *session, body []byte) ([]byte, *proto.Error) {
+	r, err := proto.UnmarshalGetVersion(body)
+	if err != nil {
+		return nil, malformed("get share", err)
+	}
+	v := r.V
+	if v == 0 {
+		v = s.st.CurrentV(r.ItemID)
+	}
+	notFound := proto.Errf(proto.CodeNotFound, "get share: no share of yours for this version")
+	ver, ok := s.versionBody(r.ItemID, v)
+	if !ok || !s.inScope(ss.id, ver.Scope) {
+		return nil, notFound
+	}
+	epoch, err := s.st.ShareEpoch(r.ItemID, v)
+	if err != nil {
+		return nil, notFound
+	}
+	def, rec, err := s.st.ShareRecord(r.ItemID, v, epoch, ss.id)
+	if err != nil {
+		return nil, notFound
+	}
+	return proto.MyShare{Epoch: epoch, Def: def, Share: rec}.Marshal(), nil
 }
 
 // currentVersion is the decoded current version of item.

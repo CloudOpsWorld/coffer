@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -48,7 +49,50 @@ func entry(i int) teamlog.Entry {
 }
 
 func version(v uint64, w []byte) Version {
-	return Version{TeamID: testTeam, ItemID: testItem, V: v, Signed: []byte{byte(v), 1, 2, 3}, W: w}
+	return Version{TeamID: testTeam, ItemID: testItem, V: v, Signed: []byte{byte(v), 1, 2, 3}, W: w,
+		Def: []byte{byte(v), 'd'}, Shares: map[[32]byte][]byte{{2}: []byte("rec-b"), {1}: []byte("rec-a")}}
+}
+
+// TestVersionShareRecords: the def and the records are stored with the
+// version, read back whole, and served one holder at a time for epoch 0.
+func TestVersionShareRecords(t *testing.T) {
+	dir := t.TempDir()
+	k := key32(t)
+	s := open(t, dir, k)
+	want := version(1, []byte("w1"))
+	if err := s.PutVersion(want, 0); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s = open(t, dir, k)
+	defer s.Close()
+	got, err := s.GetVersion(testItem, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got.Def, want.Def) || !reflect.DeepEqual(got.Shares, want.Shares) || !bytes.Equal(got.Signed, want.Signed) {
+		t.Fatalf("read back %+v", got)
+	}
+	if e, err := s.ShareEpoch(testItem, 1); err != nil || e != 0 {
+		t.Fatalf("epoch %d %v", e, err)
+	}
+	if _, err := s.ShareEpoch(testItem, 2); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("epoch of a missing version: %v", err)
+	}
+	def, rec, err := s.ShareRecord(testItem, 1, 0, [32]byte{2})
+	if err != nil || !bytes.Equal(def, want.Def) || string(rec) != "rec-b" {
+		t.Fatalf("record: %q %q %v", def, rec, err)
+	}
+	for name, f := range map[string]func() error{
+		"another holder":  func() error { _, _, err := s.ShareRecord(testItem, 1, 0, [32]byte{3}); return err },
+		"another epoch":   func() error { _, _, err := s.ShareRecord(testItem, 1, 1, [32]byte{2}); return err },
+		"another version": func() error { _, _, err := s.ShareRecord(testItem, 2, 0, [32]byte{2}); return err },
+		"another item":    func() error { _, _, err := s.ShareRecord([16]byte{9}, 1, 0, [32]byte{2}); return err },
+	} {
+		if err := f(); !errors.Is(err, ErrNotFound) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
 }
 
 var errCrash = errors.New("simulated crash")

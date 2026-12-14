@@ -598,9 +598,28 @@ func TestClientAdminSetChangedRetry(t *testing.T) {
 	if old.Anchor().Size <= before.Size {
 		t.Fatal("the client did not refresh its state")
 	}
-	ver, err := tm.cl["bob"].Version(ctx(t), id)
-	if err != nil || len(ver.Shares) != 3 {
-		t.Fatalf("shares: %d %v", len(ver.Shares), err)
+	// carol, the new scope admin, holds a verified share of a 3-holder set.
+	carol := tm.cl["carol"]
+	if _, err := carol.Sync(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	err = carol.do(ctx(t), func(s *session) error {
+		ver, signed, err := s.getVersion(id, 0)
+		if err != nil {
+			return err
+		}
+		ms, err := s.getShare(ver, signed)
+		if err != nil {
+			return err
+		}
+		def, err := items.UnmarshalShareDef(ms.Def)
+		if err != nil || len(def.Holders) != 3 {
+			return fmt.Errorf("def of %d holders: %v", len(def.Holders), err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("carol's share: %v", err)
 	}
 }
 

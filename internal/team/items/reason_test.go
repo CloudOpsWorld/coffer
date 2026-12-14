@@ -57,16 +57,17 @@ func TestReasonSealedToRecipients(t *testing.T) {
 		}
 	}
 	// The approval side: grantee plus the scope's admins.
-	ver, err := NewVersion(testTeam, testItem, testScope, 1, TierSensitive, []byte("c"), w.admins(), w.sa)
+	b, err := NewVersion(testTeam, testItem, testScope, 1, TierSensitive, []byte("c"), 1, w.admins(), w.sa)
 	if err != nil {
 		t.Fatal(err)
 	}
+	ver := b.Version
 	app := Approval{GrantID: [16]byte{2}, NotBefore: 0, NotAfter: 1 << 40, Uses: 1, Rights: RightsUse}
 	aenv, err := SealApprovalReason(w.st, ver, kid(w.sa), w.m1.Public(), &app, "incident 42")
 	if err != nil {
 		t.Fatal(err)
 	}
-	sa := approve(t, ver, w.sa, w.m1.Public(), app)
+	sa := approve(t, b, w.sa, w.m1.Public(), app)
 	a, err := UnmarshalApproval(sa.Body)
 	if err != nil {
 		t.Fatal(err)
@@ -270,16 +271,17 @@ func TestReasonContextBindsSignerAndItem(t *testing.T) {
 		}
 	}
 
-	ver, err := NewVersion(testTeam, testItem, testScope, 1, TierSensitive, []byte("c"), w.admins(), w.sa)
+	b, err := NewVersion(testTeam, testItem, testScope, 1, TierSensitive, []byte("c"), 1, w.admins(), w.sa)
 	if err != nil {
 		t.Fatal(err)
 	}
+	ver := b.Version
 	app := Approval{GrantID: [16]byte{2}, NotBefore: 0, NotAfter: 1 << 40, Uses: 1, Rights: RightsUse}
 	aenv, err := SealApprovalReason(w.st, ver, kid(w.sa), w.m1.Public(), &app, "a1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := UnmarshalApproval(approve(t, ver, w.sa, w.m1.Public(), app).Body)
+	a, err := UnmarshalApproval(approve(t, b, w.sa, w.m1.Public(), app).Body)
 	if err != nil {
 		t.Fatal(err)
 	}

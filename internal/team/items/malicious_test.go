@@ -15,15 +15,20 @@ import (
 func TestMaliciousClientCannotOpen(t *testing.T) {
 	w := newWorld(t)
 	content := []byte("the database root password")
-	ver := w.version(t, 1, TierStandard, content)
-	next := w.version(t, 2, TierStandard, []byte("rotated password"))
+	vb := w.version(t, 1, TierStandard, content)
+	nextB := w.version(t, 2, TierStandard, []byte("rotated password"))
+	ver, next := vb.Version, nextB.Version
 
 	guess := make([]byte, 32)
 	rand.Read(guess)
 
 	// A member with no share and no W.
-	if _, err := ShareOf(ver, w.m1); err == nil {
+	if _, err := shareOf(vb, w.m1); err == nil {
 		t.Fatal("member has a share")
+	}
+	// Nor can it open an admin's record.
+	if _, err := ShareOf(ver, vb.Def, recOf(vb, w.ta1), w.m1); err == nil {
+		t.Fatal("member opened an admin's share")
 	}
 	if _, err := OpenVersion(ver, nil, nil); err == nil {
 		t.Fatal("opened with nothing")
@@ -41,7 +46,7 @@ func TestMaliciousClientCannotOpen(t *testing.T) {
 	// A share but no W: the version struct carries W here, but OpenVersion
 	// uses only the W it is given.
 	nb, na := now.Unix()-60, now.Unix()+3600
-	s, err := Approve(ver, w.sa, w.m1.Public(), Approval{NotBefore: nb, NotAfter: na, Uses: 1, Rights: RightsUse})
+	s, err := Approve(ver, vb.Def, recOf(vb, w.sa), w.sa, w.m1.Public(), Approval{NotBefore: nb, NotAfter: na, Uses: 1, Rights: RightsUse})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +54,7 @@ func TestMaliciousClientCannotOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := GranteeShare(ver, app, w.m1)
+	a, err := GrantKey(ver, app, w.m1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,10 +62,7 @@ func TestMaliciousClientCannotOpen(t *testing.T) {
 		t.Fatal("grantee opened with a share and no W")
 	}
 	// An admin with only its own share, and no W.
-	adminA, err := ShareOf(ver, w.ta1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	adminA := keyOf(t, vb, w.ta1)
 	if _, err := OpenVersion(ver, adminA, nil); err == nil {
 		t.Fatal("admin opened with its share alone")
 	}
@@ -74,7 +76,7 @@ func TestMaliciousClientCannotOpen(t *testing.T) {
 	if _, err := OpenVersion(next, a, next.W); err == nil {
 		t.Fatal("v grant share opened v+1")
 	}
-	if _, err := ShareOf(next, w.m1); err == nil {
+	if _, err := shareOf(nextB, w.m1); err == nil {
 		t.Fatal("member has a share of v+1")
 	}
 	// W of v with the share of v, against v+1's ciphertext.
@@ -98,14 +100,14 @@ func TestMaliciousClientCannotOpen(t *testing.T) {
 	}
 }
 
-// TestMaliciousVersionShareSwap: a share moved from one admin's slot to
+// TestMaliciousVersionShareSwap: a share moved from one admin's record to
 // another's does not open for the second admin.
 func TestMaliciousVersionShareSwap(t *testing.T) {
 	w := newWorld(t)
-	ver := w.version(t, 1, TierStandard, []byte("x"))
-	swapped := ver
-	swapped.Shares = map[[32]byte][]byte{kid(w.ta2): ver.Shares[kid(w.ta1)]}
-	if _, err := ShareOf(swapped, w.ta2); err == nil {
+	b := w.version(t, 1, TierStandard, []byte("x"))
+	swapped := recOf(b, w.ta2)
+	swapped.Sealed = recOf(b, w.ta1).Sealed
+	if _, err := ShareOf(b.Version, b.Def, swapped, w.ta2); err == nil {
 		t.Fatal("swapped share opened")
 	}
 }

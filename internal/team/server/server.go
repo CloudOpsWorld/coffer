@@ -932,7 +932,7 @@ var allowed = map[class]map[uint16]bool{
 		proto.TypePostApproval: true, proto.TypeRevoke: true, proto.TypeFetchW: true, proto.TypePostAudit: true,
 		proto.TypeInvite: true, proto.TypeKnockKey: true, proto.TypeMailAck: true,
 		proto.TypePropose: true, proto.TypePending: true, proto.TypeCoSignEntry: true, proto.TypeListItems: true,
-		proto.TypeInviteCancel: true,
+		proto.TypeInviteCancel: true, proto.TypeGetShare: true,
 	},
 	classWitness: {
 		proto.TypeGetLog: true, proto.TypeGetHead: true, proto.TypeGetProofs: true, proto.TypeCoSign: true,
@@ -998,6 +998,8 @@ func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []b
 		perr = s.putVersion(ss, body, now)
 	case proto.TypeGetVersion:
 		resp, perr = s.getVersion(ss, body)
+	case proto.TypeGetShare:
+		resp, perr = s.getShare(ss, body)
 	case proto.TypePostRequest:
 		perr = s.postRequest(ss, body)
 	case proto.TypePostApproval:

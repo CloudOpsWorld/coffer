@@ -62,7 +62,7 @@ func TestReasonsOpaqueToServer(t *testing.T) {
 	ver := f.putItem([16]byte{0x31}, "ops", items.TierSensitive)
 	const reqReason, appReason = "REQ-REASON incident 4711", "APP-REASON on call for 4711"
 
-	r := items.Request{RequestID: [16]byte{1}, ItemID: ver.ItemID, Want: time.Hour}
+	r := items.Request{RequestID: [16]byte{1}, ItemID: ver.Version.ItemID, Want: time.Hour}
 	envs, err := items.SealRequestReason(f.s.cur, testTeam, "ops", kid(f.m1), &r, reqReason)
 	if err != nil {
 		t.Fatal(err)
@@ -103,11 +103,11 @@ func TestReasonsOpaqueToServer(t *testing.T) {
 
 	// The approval: the grantee's notice and the stored grant.
 	app := items.Approval{GrantID: [16]byte{2}, NotBefore: f.clk.Now().Add(-time.Minute).Unix(), NotAfter: f.clk.Now().Add(time.Hour).Unix(), Uses: 1, Rights: items.RightsUse}
-	aenv, err := items.SealApprovalReason(f.s.cur, ver, kid(f.f2), f.m1.Public(), &app, appReason)
+	aenv, err := items.SealApprovalReason(f.s.cur, ver.Version, kid(f.f2), f.m1.Public(), &app, appReason)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sa, err := items.Approve(ver, f.f2, f.m1.Public(), app)
+	sa, err := items.Approve(ver.Version, ver.Def, recFor(ver, f.f2), f.f2, f.m1.Public(), app)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +166,7 @@ func TestReasonEnvelopeChecks(t *testing.T) {
 	n := byte(0)
 	mk := func(reason string) (wire.Signed, []items.Envelope) {
 		n++
-		r := items.Request{RequestID: [16]byte{n}, ItemID: ver.ItemID, Want: time.Hour}
+		r := items.Request{RequestID: [16]byte{n}, ItemID: ver.Version.ItemID, Want: time.Hour}
 		envs, err := items.SealRequestReason(f.s.cur, testTeam, "ops", kid(f.m1), &r, reason)
 		if err != nil {
 			t.Fatal(err)

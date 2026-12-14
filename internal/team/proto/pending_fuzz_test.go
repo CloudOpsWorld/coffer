@@ -37,3 +37,14 @@ func FuzzUnmarshalItemList(f *testing.F) {
 	fuzzRoundTrip(f, [][]byte{ItemList{Items: []ItemInfo{{ItemID: [16]byte{1}, Scope: "ops", V: 1, Tier: 1}}}.Marshal(), nil},
 		UnmarshalItemList)
 }
+
+func FuzzUnmarshalPutVersion(f *testing.F) {
+	fuzzRoundTrip(f, [][]byte{
+		PutVersion{Version: []byte("v"), Def: []byte("d"), Shares: [][]byte{[]byte("s")}, W: []byte("w"), EditGrant: [16]byte{1}}.Marshal(),
+		PutVersion{}.Marshal(), nil,
+	}, UnmarshalPutVersion)
+}
+
+func FuzzUnmarshalMyShare(f *testing.F) {
+	fuzzRoundTrip(f, [][]byte{MyShare{Epoch: 1, Def: []byte("d"), Share: []byte("s")}.Marshal(), nil}, UnmarshalMyShare)
+}
