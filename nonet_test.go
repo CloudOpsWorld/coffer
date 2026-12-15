@@ -93,6 +93,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -826,6 +827,118 @@ func TestNoNetworkImports(t *testing.T) {
 			// (b) Network code only through the team network packages.
 			for _, x := range graphViolations(graph, clientImporters) {
 				t.Errorf("GOOS=%s tags=%q cgo=%s: %s (R16/R6: network code outside the team network packages)", c.goos, c.tags, c.cgo, x)
+			}
+		})
+	}
+}
+
+// desktopRoots reports whether module package p is the desktop app's
+// (desktop spec §6: no network code at all).
+func desktopRoots(p string) bool {
+	return hasPathPrefix(p, "coffer/internal/desktop") || hasPathPrefix(p, "coffer/cmd/coffer-desktop")
+}
+
+// desktopAgent is how the desktop app reaches the agent. Packages in its
+// import closure (the personal binary's own, which TestNoNetworkImports
+// guards; e.g. golang.org/x/sys/windows, which imports net for socket
+// types) are not walked again from the desktop packages.
+const desktopAgent = "coffer/internal/agent"
+
+// desktopNetPkg reports whether p is a network package for the desktop
+// rule: net, any net/... (net/url included) and crypto/tls.
+func desktopNetPkg(p string) bool {
+	return hasPathPrefix(p, "net") || hasPathPrefix(p, "crypto/tls")
+}
+
+// desktopNetViolations walks the import graph from every desktop package
+// and reports each edge to a network package. It does not walk into the
+// agent's closure (desktopAgent), but an edge from a desktop package, or
+// from anything only it pulls in, to a network package is always reported.
+func desktopNetViolations(graph map[string][]string) []string {
+	agentClosure := map[string]bool{desktopAgent: true}
+	for queue := []string{desktopAgent}; len(queue) > 0; queue = queue[1:] {
+		for _, w := range graph[queue[0]] {
+			if !agentClosure[w] {
+				agentClosure[w] = true
+				queue = append(queue, w)
+			}
+		}
+	}
+	var v []string
+	reported := map[string]bool{}
+	seen := map[string]bool{}
+	var queue []string
+	for p := range graph {
+		if desktopRoots(p) {
+			seen[p] = true
+			queue = append(queue, p)
+		}
+	}
+	for len(queue) > 0 {
+		u := queue[0]
+		queue = queue[1:]
+		for _, w := range graph[u] {
+			switch {
+			case desktopNetPkg(w):
+				if msg := fmt.Sprintf("%s imports %s", u, w); !reported[msg] {
+					reported[msg] = true
+					v = append(v, msg)
+				}
+			case agentClosure[w] && !desktopRoots(w):
+			case !seen[w]:
+				seen[w] = true
+				queue = append(queue, w)
+			}
+		}
+	}
+	return v
+}
+
+func TestDesktopNetGraphCatches(t *testing.T) {
+	graph := map[string][]string{
+		"coffer/internal/desktop/bridge": {"coffer/internal/agent", "encoding/json", "coffer/internal/desktop/x"},
+		"coffer/internal/desktop/x":      {"net/url"},
+		"coffer/internal/agent":          {"coffer/internal/ipc", "golang.org/x/sys/windows"},
+		"coffer/internal/ipc":            {"golang.org/x/sys/windows"},
+		"golang.org/x/sys/windows":       {"net"},
+		"coffer/internal/desktop/wv":     {"golang.org/x/sys/windows", "coffer/internal/desktop/y", "net"},
+		"coffer/internal/desktop/y":      {"example.org/lib"},
+		"example.org/lib":                {"crypto/tls"},
+		"coffer/cmd/coffer-desktop":      {"crypto/tls"},
+		"encoding/json":                  {"reflect"},
+	}
+	got := desktopNetViolations(graph)
+	want := []string{"coffer/internal/desktop/x imports net/url", "coffer/cmd/coffer-desktop imports crypto/tls",
+		"coffer/internal/desktop/wv imports net", "example.org/lib imports crypto/tls"}
+	if len(got) != len(want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	for _, w := range want {
+		if !slices.Contains(got, w) {
+			t.Fatalf("missing %q in %q", w, got)
+		}
+	}
+}
+
+func TestDesktopNoNet(t *testing.T) {
+	for _, c := range []struct{ goos, tags string }{{"windows", ""}, {"windows", "webview2"}, {"linux", ""}, {"darwin", ""}} {
+		t.Run(c.goos+"/"+c.tags, func(t *testing.T) {
+			t.Parallel()
+			graph := map[string][]string{}
+			roots := 0
+			for _, line := range goList(t, c.goos, c.tags, "0", "-deps", "-f",
+				"{{.ImportPath}}{{range .Imports}} {{.}}{{end}}", "./...") {
+				f := strings.Fields(line)
+				graph[f[0]] = f[1:]
+				if desktopRoots(f[0]) {
+					roots++
+				}
+			}
+			if c.goos == "windows" && roots < 3 {
+				t.Fatalf("only %d desktop packages in the graph", roots)
+			}
+			for _, x := range desktopNetViolations(graph) {
+				t.Errorf("GOOS=%s tags=%q: %s (desktop spec §6: the app has no network code)", c.goos, c.tags, x)
 			}
 		})
 	}

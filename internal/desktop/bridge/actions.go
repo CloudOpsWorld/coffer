@@ -2,7 +2,7 @@ package bridge
 
 import (
 	"encoding/json"
-	"net/url"
+	"strings"
 	"time"
 
 	"coffer/internal/agent"
@@ -421,11 +421,10 @@ func (b *Bridge) openURL(args json.RawMessage) Reply {
 	if decode(args, &a) != nil {
 		return refuse("bad arguments")
 	}
-	u, err := url.Parse(a.URL)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil {
-		return refuse("only http and https links open")
+	if !webURL(a.URL) {
+		return refuse("only plain http and https links open")
 	}
-	return done(b.h.OpenURL(u.String()))
+	return done(b.h.OpenURL(a.URL))
 }
 
 // capture records the change in the audit log first (the agent), then
@@ -448,4 +447,45 @@ func done(err error) Reply {
 		return fail(err)
 	}
 	return ok(nil)
+}
+
+// webURL reports whether u is a plain http or https URL safe to hand to
+// the system browser: a host name or address of letters, digits, dots,
+// hyphens and an optional port; no user info; and a path, query and
+// fragment of printable ASCII without quotes, spaces, backslashes or angle
+// brackets. (No net/url: the app imports no net package; desktop spec §6.)
+func webURL(u string) bool {
+	rest, ok := strings.CutPrefix(u, "https://")
+	if !ok {
+		if rest, ok = strings.CutPrefix(u, "http://"); !ok {
+			return false
+		}
+	}
+	if len(u) > 2048 {
+		return false
+	}
+	host, tail := rest, ""
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		host, tail = rest[:i], rest[i:]
+	}
+	if name, port, hasPort := strings.Cut(host, ":"); hasPort {
+		if port == "" || len(port) > 5 || strings.Trim(port, "0123456789") != "" {
+			return false
+		}
+		host = name
+	}
+	if host == "" || host[0] == '.' || host[0] == '-' {
+		return false
+	}
+	for _, c := range host {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-') {
+			return false
+		}
+	}
+	for _, c := range tail {
+		if c <= ' ' || c >= 0x7f || strings.ContainsRune("\"'<>`\\^{|}", c) {
+			return false
+		}
+	}
+	return true
 }

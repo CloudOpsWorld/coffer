@@ -191,6 +191,12 @@ func TestBridgeRefuses(t *testing.T) {
 		"audit-show 1001":    {`{"id":1,"action":"audit-show","args":{"last":1001}}`, page, true},
 		"open-url js":        {`{"id":1,"action":"open-url","args":{"url":"javascript:alert(1)"}}`, page, true},
 		"open-url file":      {`{"id":1,"action":"open-url","args":{"url":"file:///C:/x"}}`, page, true},
+		"open-url userinfo":  {`{"id":1,"action":"open-url","args":{"url":"https://a@evil.example/"}}`, page, true},
+		"open-url quote":     {`{"id":1,"action":"open-url","args":{"url":"https://a.example/\" x"}}`, page, true},
+		"open-url space":     {`{"id":1,"action":"open-url","args":{"url":"https://a.example/a b"}}`, page, true},
+		"open-url no host":   {`{"id":1,"action":"open-url","args":{"url":"https:///x"}}`, page, true},
+		"open-url bad port":  {`{"id":1,"action":"open-url","args":{"url":"https://a.example:x/"}}`, page, true},
+		"open-url backslash": {`{"id":1,"action":"open-url","args":{"url":"https://a.example\\@evil/"}}`, page, true},
 		"unissued token":     {`{"id":1,"action":"put","args":{"name":"a","type":"file","files":{"file":"tok9"}}}`, page, true},
 		"args to status":     {`{"id":1,"action":"status","args":{"x":1}}`, page, true},
 	} {
@@ -381,7 +387,7 @@ func TestActionsReachAgentAndHost(t *testing.T) {
 	if len(h.capture) != 1 || h.capture[0] {
 		t.Fatalf("host capture %v", h.capture)
 	}
-	if r := do(t, b, `{"id":1,"action":"open-url","args":{"url":"https://example.com/help"}}`); !r.OK || len(h.opened) != 1 {
+	if r := do(t, b, `{"id":1,"action":"open-url","args":{"url":"https://example.com:8443/help?q=a&b=c#top"}}`); !r.OK || len(h.opened) != 1 {
 		t.Fatalf("%+v %v", r, h.opened)
 	}
 	r := do(t, b, `{"id":1,"action":"totp","args":{"item":"x"}}`)
