@@ -134,7 +134,7 @@ Each ruling gives what was decided — why — what it costs if wrong.
 
   **Decided (2026-12-15, the owner's standing rule: the most secure option):**
   members only. §10.6 does not say who makes the key, and §6.3 gets a group
-  row in Task 11.
+  row in Task 12.
 
   — Cost if wrong: a re-key waits until some remaining member's agent is
   online.
@@ -327,6 +327,101 @@ Each ruling gives what was decided — why — what it costs if wrong.
 
   **Decided (2026-12-15, the owner's standing rule: the most secure option):** as above.
 
+### Pre-flight rulings (2026-12-16, against main 35c90d0)
+
+The plan was written against f0543ce. PR #7 (team-preview and the
+`shown` digest, `DescribeFields`, `dropGrant` and the unready cache,
+`BornK`) and PR #8 (vault item types) merged since. These rulings
+reconcile the plan with them and with the pre-flight scan.
+
+- **Ruling PF3-1 (multi-signature co-signing):** a pending log entry
+  collects co-signatures until its signature rule passes, and only then
+  is it appended (new Task 2).
+  - `teamlog` reports a shortfall of signers as `*SigsError{Have, Need}`,
+    distinct from every other refusal. `teamlog.SigsNeeded` gives the
+    count an entry needs on a state.
+  - The server keeps the entry pending with the signatures so far. It
+    appends the entry when `Apply` accepts it. Witnesses, `CheckProposal`
+    and `Apply` check the full count, unchanged.
+  - Each co-sign raises its own presence prompt. Its preview, and so its
+    `shown` digest, names the signatures so far and the count needed.
+  - Kinds that need 2 signatures behave exactly as today: the first
+    co-signature appends them.
+  - The signature list is bounded by `teamlog.MaxSigs` (16) and the entry
+    by `proto.MaxPendingEntry`.
+
+  — Without it, `coSignEntry` appends at the first co-signature, so a
+  P3-20 add in a scope with `k` ≥ 3 can never apply. — Cost if wrong: one
+  more wire response type, and a pending entry rewritten once per
+  co-signature.
+- **Ruling PF3-2 (group id):** the CLI draws a new group's 16-byte id
+  once, with `crypto/rand`, and sends it as Arg `id` to both the
+  team-preview and the real run. The agent refuses a `group-create`
+  without a valid, non-zero `id`. — The two runs are separate calls. An
+  id drawn by the agent would differ between them, so every
+  `group create` would end in `ErrConflict`. — Cost: none.
+- **Ruling PF3-3 (what prompts show for groups):**
+  - `client.DescribeFields` covers the three group kinds. Each checked
+    value is on a line of its own, ahead of chosen text: the change, the
+    scope, the group id, the group name (quoted), "signatures needed: N",
+    "effect: re-keys the group" for a removal, and each added or removed
+    member's fingerprint followed by the quoted name.
+  - `client.Describe` is bounded: at most 8 names per list, then
+    "+N more".
+  - A group approval's prompt shows these lines in its details: group
+    id, member count now, `GroupRekey`, `GroupKeyHash`, and "uses shared
+    by every member".
+
+  — #7 binds the preview digest to these lines, and a 1024-member text
+  must not flood the prompt reason or the audit. — Cost: none.
+- **Ruling PF3-4 (requester outside the scope):** `checkApproval` does not
+  check `inScope(Grantee)` for a group approval. The requester was
+  checked at the first approval (`checkRequest`, `PrepareApprove`).
+  Releases check the releasing member instead: a member of the scope
+  and of the group, in the server's current state. — With the check, a
+  requester who leaves the scope would end the grant for the whole
+  group (P3-6: "need not stay one"). — Cost if wrong: a removed
+  requester's grant outlives them for the other members, as designed.
+- **Ruling PF3-5 (completion cache):**
+  - `completeReady`'s `unreadyMark` gains the group's latest complete
+    rekey (`NoRekey` when there is none; 0 for a personal grant). A group
+    key that completes without a log entry therefore clears the mark.
+  - `CodeGroupKeyPending` and `CodeGroupChanged` are never cached.
+  - Every pending-grant drop in this plan uses `s.dropGrant`.
+  `store.DropGroup` drops keys, wraps and re-wraps, never grants.
+
+  — #7's mark is keyed on the log size, which a key completion does not
+  change. — Cost: one more field in the mark.
+- **Ruling PF3-6 (approvability):**
+  `items.CheckGroupApprovable(st, scope, tier, group, need)` takes
+  Need = max(policy `k`, epoch `K`) (P3-15). `team groups` has no epoch,
+  so it counts against the policy `k` and says so. — Cost: none.
+- **Ruling PF3-7 (persistence with the field):** the agent's `loadGrant`
+  and `teamPersistLocked` carry `client.Grant.Group` in Task 9, the task
+  that adds the field. — This is the global constraint "every caller in
+  the same commit". — Cost: Task 9 touches `internal/agent`.
+- **Ruling PF3-8 (pins):**
+  - `ErrNotInGroup` → `CodeNotMember`, and Task 7's test expects that
+    code.
+  - Task 7 allows types 32–33, and Task 8 adds 34–37 with their
+    handlers.
+  - `team groups` prints "rekey N".
+  - The e2e passes `--from`.
+  - Server tests use the package's `fx` fixture.
+  - Task 5 creates `items.combine`.
+  - `Rerequest` gets new wording.
+  - CLI tests stub `teamDial`.
+  - Each package that needs a wipe-recording hook defines it in the
+    task that first uses it.
+  - `FuzzUnmarshalGroupKeyReq` exists.
+
+  — The pre-flight scan. — Cost: none.
+- **Ruling PF3-9 (requests raise no prompt):** `team request --group`
+  gets no preview. `team-request` has no presence prompt today, and it
+  is in neither `previewOps` (agent) nor `shownOps` (CLI). The approval
+  is the gate. Adding a prompt later means editing `opTeamRequest` and
+  both maps. — Cost: none.
+
 ## Global Constraints
 
 - Go 1.25.4, module `coffer`.
@@ -374,6 +469,11 @@ Each ruling gives what was decided — why — what it costs if wrong.
     group, key signer, `Rekey`) reads the client's verified state, never a
     server claim.
   - `top` is refused for groups (P3-1).
+  - Every new presence prompt (group proposals, co-signs and group
+    approvals) goes through #7's `teamConfirm` with `details`, one
+    checked value per line, ahead of quoted chosen text, and with no
+    clock-dependent text, so team-preview and the real run produce the
+    same digest.
 
 ## Review Focus
 
@@ -384,7 +484,7 @@ Each ruling gives what was decided — why — what it costs if wrong.
      mixed in.
    - `GroupGrantKey` refuses shares from two rekeys (`ErrOpen`).
    - After completion, the next use goes through the re-wraps.
-   - Tests: Task 6 `TestRekeyRacesUse` and Task 7 `TestUseDuringRekey`
+   - Tests: Task 7 `TestRekeyRacesUse` and Task 8 `TestUseDuringRekey`
      (under `-race`).
 2. **A member removed while a group grant is pending.**
    - The removal raises `Rekey`.
@@ -393,31 +493,31 @@ Each ruling gives what was decided — why — what it costs if wrong.
    - Once the new key completes, a fresh approval works.
    - The removed member's `FetchW` on any group grant gets `CodeNoGrant`
      at once, and its client drops cached parts at the next sync.
-   - Tests: Task 5 `TestGroupPendingDroppedOnRemoval`,
-     `TestRemovedMemberRefusedAtOnce`, and Task 7 `TestRemovedMemberDropsCache`.
+   - Tests: Task 6 `TestGroupPendingDroppedOnRemoval`,
+     `TestRemovedMemberRefusedAtOnce`, and Task 8 `TestRemovedMemberDropsCache`.
 3. **An approver who is in the grantee group.**
    - The approval is refused before the presence prompt (agent), by
      `ValidPending` (`ErrApproverInGroup`), and by the server.
    - An approver who joins the group after approving ends the grant for
      everyone (`Rerequest`).
-   - Tests: Task 3 `TestApproverInGroup`, Task 5
-     `TestGroupApprovalByMemberRefused`, Task 8 `TestAgentApproveInGroupNoPrompt`.
+   - Tests: Task 4 `TestApproverInGroup`, Task 6
+     `TestGroupApprovalByMemberRefused`, Task 9 `TestAgentApproveInGroupNoPrompt`.
 4. **A group in two scopes, and scope deletion.**
    - A group has one scope.
    - A request for an item of another scope is refused.
    - `scope delete` with a live group is refused.
    - A re-created scope has no groups.
    - A tombstoned id cannot be created again.
-   - Tests: Task 1 `TestGroupScopeRules`, Task 3 `TestGroupGrantOtherScope`,
-     and Task 5 `TestGroupRequestOtherScope`.
+   - Tests: Task 1 `TestGroupScopeRules`, Task 4 `TestGroupGrantOtherScope`,
+     and Task 6 `TestGroupRequestOtherScope`.
 5. **Very large groups.**
    - A 10 000-member group is built in 10 entries of 1024 keys.
    - `Apply` stays cheap (copy on write).
    - Every wrap and re-wrap list fits one frame.
    - The `GroupGrants` list is capped.
    - A full re-key of 10 000 members completes through about 40 frames.
-   - Tests: Task 1 `TestGroupBatchCap`, `BenchmarkApplyLargeGroup`; Task 4
-     `TestGroupListsFitFrame`; Task 10 `TestRekeyTenThousand` (skipped
+   - Tests: Task 1 `TestGroupBatchCap`, `BenchmarkApplyLargeGroup`; Task 5
+     `TestGroupListsFitFrame`; Task 11 `TestRekeyTenThousand` (skipped
      under `-short`).
 
 ---
@@ -487,11 +587,14 @@ Each ruling gives what was decided — why — what it costs if wrong.
     - a removal-only entry with 2 applies;
     - in a scope with default policies, 2 signatures suffice;
     - `CheckProposal` accepts the eligible proposer either way, and the
-      required count shows in the error text.
+      required count shows in the error text;
+    - a scope whose `K` is above `MaxSigs` (16) refuses every add
+      entry, with "needs N signatures, more than 16". This fails closed
+      and is listed in Task 12's §64.
   - `TestGroupBatchCap`:
     - an entry with 1024 keys applies;
     - the decoder refuses 1025;
-    - the encoded 1024-key entry with two signatures is under
+    - the encoded 1024-key entry with `MaxSigs` signatures is under
       `proto.MaxPendingEntry` (assert the literal 64<<10 here: teamlog
       does not import proto).
   - `TestMemberRemoveLeavesGroups`:
@@ -516,7 +619,12 @@ Each ruling gives what was decided — why — what it costs if wrong.
     bodies re-marshal to the same bytes.
   - `BenchmarkApplyLargeGroup`: a group of 10 000 members (10 entries),
     then `Apply` of an unrelated entry. Report ns/op. The benchmark is an
-    evidence row for Task 11.
+    evidence row for Task 12.
+  - `TestCloneSharesGroupMaps` (the guard for P3-17): after a clone, the
+    clone's group member map is the original's (the same map, compared
+    with `reflect.ValueOf(m).UnsafePointer()`). `testing.AllocsPerRun`
+    of `Clone` with one 10 000-member group is within 16 allocations of
+    its count with no group.
 - [ ] **Step 2: Run** `go test ./internal/team/teamlog/` and see the tests fail.
 - [ ] **Step 3: Implement.**
   - Each rule reads the state for all its checks before its first write
@@ -537,7 +645,142 @@ Each ruling gives what was decided — why — what it costs if wrong.
   git commit -m "feat(team): group entries, membership rules and re-key count in the team log" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   ```
 
-### Task 2: Group keys and wraps (`internal/team/groupkey`)
+### Task 2: Multi-signature co-signing (PF3-1)
+
+**Files:**
+- Modify:
+  - `internal/team/teamlog/state.go`: `checkSigs` returns `*SigsError`
+    for a shortfall alone, plus the new `SigsNeeded`.
+  - `internal/team/proto/pending.go`: `CoSignResult` and its bounded,
+    strict decoder (a fixed 10-byte body).
+  - `internal/team/store/pending.go`: `UpdatePending`.
+  - `internal/team/server/pending.go`: `coSignEntry`.
+  - `internal/team/client/governance.go`:
+    - `PendingChange` gains `Signers` and `Need`;
+    - `Pending` fills them;
+    - `CheckCoSign` accepts a shortfall;
+    - `CoSign` returns `CoSignResult`.
+  - `internal/agent/team.go`:
+    - `opTeamCosign` (the details, and Data `{"applied", "have", "need"}`);
+    - `opTeamPending` (`PendingInfo` gains `Signed []string`, `Have`,
+      `Need`).
+  - `internal/cli/team.go`: `teamCosign` and `teamPrintPending`.
+- Test:
+  - `internal/team/teamlog/proposal_test.go`;
+  - `internal/team/proto/pending_fuzz_test.go` (`FuzzUnmarshalCoSignResult`)
+    and `proto_test.go` (round trip);
+  - `internal/team/store/pending_test.go`;
+  - `internal/team/server/pending_test.go`;
+  - `internal/team/client/governance_test.go` (new);
+  - `internal/agent/team_preview_test.go`;
+  - `internal/cli/team_test.go`.
+
+**Interfaces:**
+- Consumes: from Task 1, the P3-20 count in `groupMembers` (through
+  `st.sigs`). The existing pending machinery: `proto.CoSignEntry`,
+  `store.PendingEntry`, `client.PendingChange` and `CheckCoSign`.
+- Produces:
+  - `type SigsError struct{ What string; Have, Need int }`. Its `Error`
+    reads "WHAT: needs N distinct signers, has H", and `Unwrap` gives
+    `ErrRule`, so existing `errors.Is(err, ErrRule)` callers are
+    unchanged.
+    - `checkSigs` returns it only when every present signature is in
+      order, eligible and valid, the proposer signed, and `Have` <
+      `Need`.
+    - Every other failure keeps its current error.
+  - `func SigsNeeded(st *State, kind Kind, body []byte) (int, error)`:
+    the distinct signers the entry needs on `st`, the count `apply` would
+    demand, read through the trial path that `CheckProposal` uses.
+  - `proto.CoSignResult{Index uint64; Have, Need uint8}`, the
+    `TypeCoSignEntry` response. It replaces `proto.Index` there only
+    (`AppendLog` keeps `Index`). The decoder refuses `Have` or `Need`
+    above `MaxSigs`, and `Index` 0 with `Have` ≥ `Need`:
+    - `Index` 0: still pending with `Have` of `Need` signatures;
+    - non-zero: the log index it was appended at.
+  - `func (s *Store) UpdatePending(id [32]byte, entry []byte) error`
+    rewrites the entry bytes atomically (`writeAtomic`), keeping
+    `Created` and `Proposer`. `ErrNotFound` if the entry is gone.
+  - `coSignEntry`:
+    - the signature is added and the signers are sorted;
+    - the same admin co-signing twice → `CodeSameSigner`;
+    - `MaxSigs` reached without passing → `CodeRefused`;
+    - then `appendEntry`.
+    - A refusal whose error is a `*SigsError` with `Have` < `Need`
+      stores the entry with the new signature (`UpdatePending`) and
+      answers `CoSignResult{0, Have, Need}`.
+    - Any other refusal is returned as today.
+  - `client.PendingChange` gains `Signers [][32]byte` (sorted, the
+    proposer included) and `Need int` (`SigsNeeded` on the verified
+    state, never the server's word).
+  - `CheckCoSign` refuses an admin who already signed (`ErrSameAdmin`).
+    It accepts an `Apply` refusal that is a `*SigsError` with `Have` + 1
+    ≤ `Need`, and refuses any other.
+  - `func (c *Client) CoSign(ctx, pc) (proto.CoSignResult, error)`.
+  - The agent's `opTeamCosign` details gain, ahead of the existing lines:
+    - "signatures: H of N with yours";
+    - "signed by: " plus each signer's fingerprint, then quoted names
+      at the end.
+    - These lines enter the `shown` digest, so a co-signature that lands
+      between the preview and the run gives `ErrConflict`.
+  - CLI:
+    - `team cosign` prints "Co-signed: H of N signatures; N−H more admins
+      must co-sign" or "Applied at log index I";
+    - `team pending` shows "signatures H/N" per change.
+
+- [ ] **Step 1: Write the failing tests**
+  - teamlog `TestSigsError`:
+    - a 2-signature kind with the proposer alone → `*SigsError{Have 1,
+      Need 2}`, and `errors.Is(err, ErrRule)`;
+    - a bad, unsorted or ineligible signature → not a `*SigsError`;
+    - `SigsNeeded` is 2 for a scope create, and 3 for a group add in a
+      scope whose sensitive `k` is 3.
+  - store `TestUpdatePending`: the rewrite survives `Open`; `Created` is
+    kept; a missing id → `ErrNotFound`.
+  - server `TestCoSignThree`, with a group add needing 3 of 4 admins
+    (`fx`):
+    - after the first co-sign: `CoSignResult{0, 2, 3}`, the log
+      unchanged, and `TypePending` shows 2 signatures;
+    - the same co-signer again → `CodeSameSigner`;
+    - the third admin → appended, and `Index` = the new log size;
+    - a witness replay accepts the head.
+  - server `TestCoSignTwoUnchanged`: every existing 2-signature kind is
+    appended at the first co-signature, and the existing
+    `TestProposeCoSign`, `TestPendingRules` and
+    `TestPendingIneligibleCoSigner` pass unchanged (apart from the
+    response type).
+  - server `TestCoSignThreeRefusedWithTwo`: with 2 signatures, a forged
+    `AppendLog` of the entry → `CodeRefused` ("needs 3 distinct
+    signers, has 2").
+  - client `TestCoSignPartial`:
+    - `Pending` reports `Signers` and `Need` from the verified state;
+    - a server that claims `Need` 2 for a `k` = 3 add changes nothing;
+    - a second admin's `CoSign` returns pending, and a third returns
+      applied.
+  - agent `TestCosignPreviewSignatures`:
+    - the team-preview Details hold "signatures: 2 of 3 with yours" and
+      the signer lines;
+    - a co-signature added between the preview and the run → the run
+      with `shown` gets `ErrConflict`, and nothing is signed.
+  - CLI `TestTeamCosignPartial`: stub `teamDial`; the fake answers
+    `team-preview` and then `{"applied":false,"have":2,"need":3}`; the
+    output contains "Co-signed: 2 of 3 signatures".
+  - `FuzzUnmarshalCoSignResult`.
+- [ ] **Step 2: Run** `go test ./internal/team/... ./internal/agent/ ./internal/cli/`
+  and see the new tests fail.
+- [ ] **Step 3: Implement.** The pending entry keeps its id
+  (`EntryHash(kind, body)` does not cover the signatures).
+  `PendingList` already carries the entry with its signatures, so it
+  does not change.
+- [ ] **Step 4: Run** `go build ./... && go vet ./... && go test ./...`,
+  `go test -race` (WSL) on the server and the client, and 30 s of
+  `FuzzUnmarshalCoSignResult`, and see them pass.
+- [ ] **Step 5: Commit**
+  ```bash
+  git add internal/team internal/agent internal/cli
+  git commit -m "feat(team): pending log entries collect co-signatures until their rule passes" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+  ```
+
+### Task 3: Group keys and wraps (`internal/team/groupkey`)
 
 **Files:**
 - Create: `internal/team/groupkey/groupkey.go`
@@ -587,6 +830,13 @@ Each ruling gives what was decided — why — what it costs if wrong.
     compares it with `k.Public` (`ErrKeyMismatch`), wiping on every error.
   - Errors: `ErrMalformed`, `ErrNotMember`, `ErrKeyMismatch`,
     `ErrNotImplemented` and `ErrStale` (a `Rekey` above the state's).
+  - The wipe hook (PF3-8): `var wipe = secmem.Wipe`, package-local. Every
+    wipe in groupkey goes through it, and tests swap it for a recorder.
+  - P3-4 as used here: `VerifyKey` accepts a `Rekey` at or below the
+    group's. Callers demand the current one for new approvals and jobs
+    (Task 8 `GroupKey`, Task 7 `putGroupKey`), and accept an older
+    complete one only to open grants made or re-wrapped at it (Task 8
+    `useGrant`).
 
 - [ ] **Step 1: Write the failing tests**
   - `TestOpenSeed`: `OpenSeed(id.EncSeed, …)` equals `id.Open`; a wrong
@@ -603,8 +853,9 @@ Each ruling gives what was decided — why — what it costs if wrong.
     - a 1215-byte public key;
     - a deleted group.
   - `TestWrapMismatch`: a member signs a wrap whose seed is not the key's
-    → `OpenWrap` returns `ErrKeyMismatch`, and the returned buffers are
-    wiped (a test hook records the slices passed to `secmem.Wipe`).
+    → `OpenWrap` returns `ErrKeyMismatch`, and the seed buffer is wiped
+    (the `wipe` hook records each slice passed to it, and the test checks
+    that the opened seed's slice is among them and is all zero).
   - `TestWrapForNonMember`: `VerifyWrap` with `Member` outside the group →
     `ErrNotMember`.
   - Fuzz: `FuzzUnmarshalKey` and `FuzzUnmarshalWrap`.
@@ -621,7 +872,7 @@ Each ruling gives what was decided — why — what it costs if wrong.
   git commit -m "feat(team): group key records and member wraps" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   ```
 
-### Task 3: Group grants in `items` (format change, all callers)
+### Task 4: Group grants in `items` (format change, all callers)
 
 **Files:**
 - Modify:
@@ -640,7 +891,7 @@ Each ruling gives what was decided — why — what it costs if wrong.
   - `internal/team/items/malicious_test.go` (group cases).
 
 **Interfaces:**
-- Consumes: from Task 2, `groupkey.Key`, `Private`, `VerifyKey`, `ClassMember`.
+- Consumes: from Task 3, `groupkey.Key`, `Private`, `VerifyKey`, `ClassMember`.
 - Produces:
   - `Request` gains `Group [16]byte`, where zero means a personal
     request. `VerifyRequest` additionally requires a non-zero group to be
@@ -654,8 +905,9 @@ Each ruling gives what was decided — why — what it costs if wrong.
     - `ShareToGrantee` = `SealTo(gk.Public, groupShareInfo, x‖y)`;
     - `groupShareInfo` = label("coffer team group share\x00", ctx,
       grantID, group, U32(epoch), U32(rekey), keyHash);
-    - `app.Grantee` must be set by the caller to the requester's key id,
-      and `Approve` computes `GrantID` with it as before.
+    - `app.Grantee` must be set by the caller to the requester's key id.
+      `ApproveGroup` computes `GrantID` = `GrantIDFor(TeamID, RequestID,
+      ItemID, app.Grantee, V)` itself, as `Approve` does.
   - `DomainRewrap = "item/rewrap"`.
   - `type Rewrap struct{ TeamID, GrantID, ItemID [16]byte; V uint64; Approver [32]byte; Group [16]byte; Rekey uint32; KeyHash [32]byte; Rewrapper [32]byte; Sealed []byte }`
     with `Marshal`, `UnmarshalRewrap` and `MaxSignedRewrap`.
@@ -674,19 +926,28 @@ Each ruling gives what was decided — why — what it costs if wrong.
       shares;
     - otherwise it needs exactly one re-wrap per approval, all at
       `gp`'s rekey and key hash (`ErrOpen` for a mix);
-    - then the same combine as `GrantKey` (shared unexported `combine`,
-      P2-20). The caller wipes the result.
-  - `func CheckGroupApprovable(st *teamlog.State, scope string, tier Tier, group [16]byte) error`:
+    - then the same combine as `GrantKey`. The caller wipes the result.
+  - `func combine(shares [][]byte) ([]byte, error)` (PF3-8), unexported
+    and created here. It is extracted from `GrantKey`, which now calls
+    it: `shamir.Combine` with the `ErrSharesCorrupt` wrap (P2-20). Its
+    comment, and `GrantKey`'s "the only code that combines", name
+    `GrantKey` and `GroupGrantKey` as its two callers.
+  - `func CheckGroupApprovable(st *teamlog.State, scope string, tier Tier, group [16]byte, need int) error`
+    (PF3-6):
     - `CheckApprovable` first;
     - then the group must be live and in `scope` (`ErrNoGrant`);
-    - then the scope's admins outside the group must number at least the
-      policy's `K` (`ErrGroupNoApprovers`, P3-15).
+    - then the scope's admins outside the group must number at least
+      `need` = max(policy `k`, the epoch's `K`) (`ErrGroupNoApprovers`,
+      P3-15).
   - `checkApproval` group branch (non-zero `Group`):
     - the group is live in st, and its scope is `ver.Scope` (`ErrNoGrant`);
     - `GroupKeyClass(ver.Tier)`;
     - rights `use` only (`ErrNoGrant`);
     - the approver is not in the group (`ErrApproverInGroup`);
-    - the grantee (requester) is not checked for membership (P3-6);
+    - `inScope(st, ver.Scope, app.Grantee)` is **not** checked (PF3-4):
+      the requester was checked at the first approval and need not stay
+      in the scope or the group (P3-6). The personal branch keeps the
+      check. Releases check the releasing member (Task 6 `fetchW`);
     - `GroupRekey` ≤ the group's `Rekey`.
 
     A personal approval (zero `Group`) must have a zero `GroupRekey` and
@@ -718,8 +979,19 @@ Each ruling gives what was decided — why — what it costs if wrong.
   - `TestCorruptRewrap`: a member's re-wrap carrying random bytes →
     `OpenVersion` returns `ErrSharesCorrupt` (P2-17 attribution: the
     re-wrapper's key id is in the `Rewrap`).
-  - `TestCheckGroupApprovable`: 3 admins, 2 of them in the group, `k` = 2
-    → `ErrGroupNoApprovers`; with 1 in the group → OK.
+  - `TestCheckGroupApprovable`:
+    - 3 admins, 2 of them in the group, need 2 → `ErrGroupNoApprovers`;
+    - with 1 in the group → OK;
+    - policy `k` 2 but epoch `K` 3 (need 3), with 1 in the group →
+      `ErrGroupNoApprovers`.
+  - `TestGroupGrantRequesterLeftScope` (PF3-4): the requester M1 is
+    removed from `ops` after the grant completes. `ValidGrant` still
+    accepts the group grant, and M2 still opens it. A personal grant to
+    M1 fails with `ErrNotMember`, as today.
+  - `TestGrantKeyUsesCombine`: the existing `GrantKey` tests pass
+    unchanged after the extraction (run, no new assertion needed), and
+    a duplicate-x share set → `ErrSharesCorrupt` from both `GrantKey`
+    and `GroupGrantKey`.
   - `TestPersonalApprovalGroupFieldsZero`: a personal approval with a
     non-zero `GroupRekey` → `ErrNoGrant`.
   - `TestMaliciousClientGroup` (`malicious_test.go`):
@@ -733,7 +1005,7 @@ Each ruling gives what was decided — why — what it costs if wrong.
 - [ ] **Step 2: Run** `go test ./internal/team/items/` and see them fail.
 - [ ] **Step 3: Implement**, then update every caller. `client.Request`
   becomes `Request(ctx, item, group [16]byte, want, reason)`. The agent
-  passes the zero group until Task 8.
+  passes the zero group until Task 9.
 - [ ] **Step 4: Run** `go build ./... && go vet ./... && go test ./...`
   and see it green.
 - [ ] **Step 5: Commit**
@@ -742,7 +1014,7 @@ Each ruling gives what was decided — why — what it costs if wrong.
   git commit -m "feat(team): group approvals, re-wraps and group grant keys" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   ```
 
-### Task 4: Protocol messages and storage for groups
+### Task 5: Protocol messages and storage for groups
 
 **Files:**
 - Create:
@@ -759,7 +1031,7 @@ Each ruling gives what was decided — why — what it costs if wrong.
   - `internal/team/store/groups_test.go`.
 
 **Interfaces:**
-- Consumes: Tasks 2–3 (the `Max…` sizes of the signed objects).
+- Consumes: Tasks 3–4 (the `Max…` sizes of the signed objects).
 - Produces:
   - proto types:
     - `TypeGroupGrants uint16 = 32`: body `GroupGrantsReq{After [16]byte}`
@@ -788,7 +1060,9 @@ Each ruling gives what was decided — why — what it costs if wrong.
       `encodeGrantMeta` / `decodeGrantMeta` carry them;
     - `type GroupKeyRec struct{ Rekey uint32; KeyHash [32]byte; Signed []byte; Generator [32]byte; Started int64; Complete bool }`;
     - `func (s *Store) PutGroupKey(group [16]byte, rec GroupKeyRec) error`
-      returns `ErrExists` if another attempt is live at that rekey;
+      returns `ErrExists` if an attempt is stored at that rekey and not
+      abandoned. The store keeps no clock: the server decides when an
+      attempt is too old and calls `AbandonGroupKey` (Task 7);
     - `func (s *Store) GroupKey(group [16]byte, rekey uint32) (GroupKeyRec, error)`;
     - `func (s *Store) LatestGroupKey(group [16]byte) (GroupKeyRec, error)`
       returns the latest complete key;
@@ -803,7 +1077,9 @@ Each ruling gives what was decided — why — what it costs if wrong.
     - `func (s *Store) CompleteGroupKey(group [16]byte, rekey uint32) error`
       drops the older rekeys' keys, wraps and re-wraps;
     - `func (s *Store) AbandonGroupKey(group [16]byte, rekey uint32) error`;
-    - `func (s *Store) DropGroup(group [16]byte) error`;
+    - `func (s *Store) DropGroup(group [16]byte) error` drops the group's
+      keys, wraps and re-wraps, never a grant (PF3-5: the server drops
+      grants itself, through `s.dropGrant`);
     - `func (s *Store) GroupKeys() []GroupKeyRef`, where `GroupKeyRef{Group [16]byte; Rec GroupKeyRec}`
       covers every stored attempt and is used by tick;
     - `func (s *Store) GroupGrants(group [16]byte) []Grant` returns
@@ -829,9 +1105,18 @@ Each ruling gives what was decided — why — what it costs if wrong.
   - `TestGroupWrapsCrash`: a kill point (`testHook`) during a wrap batch →
     after `Open`, the batch is either all present or absent.
   - `TestGrantMetaGroup`: a grant with a group round-trips through `Open`.
-  - Fuzz: `FuzzUnmarshalGroupGrantsReq`, `FuzzUnmarshalGroupGrantList`, `FuzzUnmarshalGroupKeyView`,
-    `FuzzUnmarshalGroupJobList`, `FuzzUnmarshalWrapList` and
-    `FuzzUnmarshalRewrapList`.
+  - Fuzz, one target per new decoder (PF3-8):
+    - `FuzzUnmarshalGroupGrantsReq`;
+    - `FuzzUnmarshalGroupGrantList`;
+    - `FuzzUnmarshalGroupKeyReq`;
+    - `FuzzUnmarshalGroupKeyView`;
+    - `FuzzUnmarshalGroupJobList`;
+    - `FuzzUnmarshalWrapList`;
+    - `FuzzUnmarshalRewrapList`.
+
+    `PutGroupKey`'s body reuses `Blob` and its existing fuzzer. Add
+    seeds with the new fields to the existing `GrantView` and
+    `PendingGrant` fuzzers and to `TestRoundTrips`.
 - [ ] **Step 2: Run** `go test ./internal/team/proto/ ./internal/team/store/`
   and see them fail.
 - [ ] **Step 3: Implement.** The layout is
@@ -852,7 +1137,7 @@ Each ruling gives what was decided — why — what it costs if wrong.
   git commit -m "feat(team): protocol messages and storage for group keys, wraps and re-wraps" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   ```
 
-### Task 5: Server: group requests, approvals and releases
+### Task 6: Server: group requests, approvals and releases
 
 **Files:**
 - Modify `internal/team/server/ops.go`:
@@ -862,18 +1147,24 @@ Each ruling gives what was decided — why — what it costs if wrong.
   - `postApproval` (group rekey and key checks);
   - `pendingStale` (a group rekey moved, or the group was deleted);
   - `completeGrant` (`MailGrant` to the requester only, as today);
+  - `completeReady` and `unreadyMark` (PF3-5);
   - `getGrant` (visibility for group members, plus re-wraps);
-  - `revoke` (the requester or the scope's admins);
+  - `revoke` (the requester or the scope's admins; its queue-and-deliver
+    block becomes `revokeGrant`);
   - `fetchW` (the group branch).
 - Modify `internal/team/server/server.go`: `allowed[classMember]` gains
-  types 32–37.
+  types 32 and 33 only (PF3-8; Task 7 adds 34–37 with their handlers).
 - Create `internal/team/server/groups.go`: `groupGrants`, `getGroupKey`
   and `currentGroupKey`.
-- Test `internal/team/server/groups_test.go` (`servertest` fixture with
-  the group entries built through the log).
+- Test:
+  - `internal/team/server/groups_test.go`, on the package's own `fx`
+    fixture (`newFx`, `f.team`, `f.apply(mkEntry(...))`, `f.setPolicy`,
+    `f.putItem`, `f.storeRequest`, `f.mkApprovalFor`; see `k2()` in
+    grants_test.go), with the group entries applied through the log;
+  - `internal/team/server/export_test.go` (`PutGroupKeyForTest`).
 
 **Interfaces:**
-- Consumes: Tasks 1–4.
+- Consumes: Tasks 1–5.
 - Produces:
   - `itemErr` mappings:
     - `ErrApproverInGroup` → `CodeSelfApproval`, with the message "an
@@ -883,14 +1174,35 @@ Each ruling gives what was decided — why — what it costs if wrong.
   - `func (s *Server) currentGroupKey(group [16]byte) (store.GroupKeyRec, groupkey.Key, *proto.Error)`:
     the complete key at the group's current `Rekey` in `s.cur`, or else
     `CodeGroupKeyPending`.
+  - `postRequest` for a group request: `VerifyRequest`'s `ErrNotInGroup`
+    → `CodeNotMember` (through `itemErr`). A group whose scope is not the
+    item's scope → `CodeRefused` ("the group is not of the item's
+    scope"), checked in `postRequest` against the item's current version.
   - `postApproval` for a group approval, after the existing steps:
-    1. `CheckGroupApprovable`;
+    1. `CheckGroupApprovable(..., need)` with need = max(policy `k`, the
+       stored epoch def's `K`) (PF3-6);
     2. `app.GroupRekey` must be the current rekey (`CodeGroupChanged`);
     3. `app.GroupKeyHash` must be the complete key's hash
        (`CodeGroupChanged`), or else `CodeGroupKeyPending`.
-  - `fetchW` for a group grant: the caller must be in the group in
-    `s.cur` (otherwise `CodeNoGrant`). `W` is sealed to the caller, and
-    the release records the caller.
+  - `completeGrant` for a group grant repeats steps 2 and 3 against
+    `s.cur` and the current complete key.
+  - `completeReady` (PF3-5):
+    - `unreadyMark` gains `gkey uint32`: the group's latest complete
+      rekey, `proto.NoRekey` when there is none, and 0 for a personal
+      grant;
+    - `CodeGroupKeyPending` and `CodeGroupChanged` are never cached, as
+      `CodeFull` and `CodeNotFound` are not;
+    - every pending-grant drop in this task (`pendingStale`, `revoke`)
+      goes through `s.dropGrant`.
+  - `func (s *Server) revokeGrant(g store.Grant) *proto.Error`: the
+    `store.Revoke`, `QueueOut(MailRevoked)`, `deliver` and `DropOut`
+    sequence that `revoke` runs today, moved into one helper.
+    `revoke` calls it, and Task 7's P3-19 revocation calls it.
+  - `fetchW` for a group grant (PF3-4): one body, with only the identity
+    check branching. A personal grant keeps `g.Grantee == ss.id`. A group
+    grant needs the caller to be a member of the grant's scope and of
+    its group in `s.cur`, otherwise `CodeNoGrant`. `W` is sealed to the
+    caller, and the release records the caller.
   - `pendingGrants` fills `PendingGrant.Group`.
   - `getGrant` returns a complete group grant to any current member of
     the group. With `RewrapRekey` = the latest complete rekey when that is
@@ -898,7 +1210,10 @@ Each ruling gives what was decided — why — what it costs if wrong.
     rekey.
   - `groupGrants`: the caller's live groups' complete, unrevoked,
     unexpired grant ids on the current version, ascending after the
-    request's `After`, at most `MaxGroupGrants`, with `More`.
+    request's `After`, at most `GroupGrantsPage`, with `More`.
+    `var GroupGrantsPage = proto.MaxGroupGrants` is exported, as
+    `InviteKeyLife` is, so that loopback client tests (Task 8) can lower
+    it. Values above `MaxGroupGrants` are treated as `MaxGroupGrants`.
   - `getGroupKey`:
     - the key record goes to group members and to the admins of the
       group's scope;
@@ -913,8 +1228,19 @@ Each ruling gives what was decided — why — what it costs if wrong.
     - the release records M2;
     - the requester got exactly one `MailGrant`, and M2 got none.
   - `TestGroupRequestNotMember`: a request for a group the requester is
-    not in → `CodeRefused`.
-  - `TestGroupRequestOtherScope` → `CodeRefused`.
+    not in → `CodeNotMember`.
+  - `TestGroupRequestOtherScope`: a `dev` group on an `ops` item →
+    `CodeRefused`.
+  - `TestGroupRequesterLeftScope` (PF3-4): after the grant completes, M1
+    (the requester) is removed from `ops`. M1's `FetchW` → `CodeNoGrant`,
+    and M2's `FetchW` still releases `W`.
+  - `TestGroupUnreadyClearedByKey` (PF3-5): the group's key is made
+    incomplete with `PutGroupKeyForTest`, and `completeReady` refuses a
+    pending group grant (`CodeGroupKeyPending`). It is not marked
+    (`completeReadHook` counts a read at every tick). After the key
+    completes, with no log entry, the next tick completes the grant.
+  - `TestUnreadyGrantNotRetried` and `TestUnreadyGrantRecreated` pass
+    unchanged (personal grants: `gkey` 0).
   - `TestGroupApprovalByMemberRefused` → `CodeSelfApproval`.
   - `TestGroupApprovalNoKey`: a group whose current rekey has no complete
     key → `CodeGroupKeyPending`.
@@ -937,9 +1263,10 @@ Each ruling gives what was decided — why — what it costs if wrong.
     - an admin gets the key with no wrap;
     - a member gets its own wrap only.
 - [ ] **Step 2: Run** `go test ./internal/team/server/` and see them fail.
-- [ ] **Step 3: Implement.** Use the `PutVersion` test helpers in
-  `servertest`, plus a test-only `PutGroupKeyForTest` in `export_test.go`
-  that installs a complete key until Task 6 exists.
+- [ ] **Step 3: Implement.** Tests use the `fx` helpers named under
+  Files, plus a test-only `PutGroupKeyForTest(t, s, group, rekey,
+  complete bool)` in `export_test.go`. It installs a key record and
+  stays for tests that do not need a real re-key.
 - [ ] **Step 4: Run** `go test ./internal/team/...` and `go test -race`
   (WSL) on `internal/team/server`, and see them pass.
 - [ ] **Step 5: Commit**
@@ -948,20 +1275,23 @@ Each ruling gives what was decided — why — what it costs if wrong.
   git commit -m "feat(team): server group requests, approvals and per-member releases" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   ```
 
-### Task 6: Server: re-key and wrap jobs
+### Task 7: Server: re-key and wrap jobs
 
 **Files:**
 - Modify:
   - `internal/team/server/groups.go`: `groupJobs`, `putGroupKey`,
     `putGroupWraps`, `putRewraps`, `checkGroupKeyDone` and `tickGroups`.
-  - `internal/team/server/server.go`: `tickLocked` calls `tickGroups`, and
-    `load` re-checks the complete flags.
+  - `internal/team/server/server.go`:
+    - `tickLocked` calls `tickGroups`;
+    - `load` re-checks the complete flags;
+    - `allowed[classMember]` gains types 34–37, with their dispatch
+      (PF3-8).
   - `internal/team/server/ops.go`: `appendEntry` calls `tickGroups` after
     a group-changing entry.
-- Test: `internal/team/server/rekey_test.go`
+- Test: `internal/team/server/rekey_test.go` (the `fx` fixture)
 
 **Interfaces:**
-- Consumes: Tasks 2–5.
+- Consumes: Tasks 3–6.
 - Produces:
   - `const GroupKeyLife = time.Hour`.
   - `putGroupKey`:
@@ -984,9 +1314,10 @@ Each ruling gives what was decided — why — what it costs if wrong.
     - abandons attempts older than `GroupKeyLife`;
     - applies P3-19: for a group at whose current rekey there is no
       complete key, and with no current member holding a wrap of the
-      latest complete key, it revokes the live grants (`store.Revoke` plus
-      a queued `MailRevoked`);
-    - runs `DropGroup` for groups deleted in `s.cur`;
+      latest complete key, it revokes the live grants through Task 6's
+      `revokeGrant` (no second copy of the queue-and-deliver code);
+    - for a group deleted in `s.cur`: drops its pending grants through
+      `s.dropGrant` (PF3-5), then runs `store.DropGroup`;
     - abandons an incomplete attempt whose rekey is no longer current;
     - re-runs `checkGroupKeyDone`.
   - `groupJobs` lists, for the caller and in group id order (at most
@@ -1031,6 +1362,12 @@ Each ruling gives what was decided — why — what it costs if wrong.
       with wraps alone.
   - `TestTwoRemovalsBeforeRekey`: two removal entries in a row (rekey
     0 → 2) → the key job is for rekey 2, and `From` = 0.
+  - `TestDeletedGroupDropsPending`: a pending group grant, then
+    `group delete` → tick drops it, and `s.unready` no longer holds its
+    id.
+  - `TestGroupJobTypesAllowed`: before this task a member's type-34 call
+    was refused as not allowed; now each of 34–37 reaches its handler
+    (a malformed body → `CodeMalformed`, not a closed session).
 - [ ] **Step 2: Run** and see them fail.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** `go test ./internal/team/server/` and `go test -race`
@@ -1041,7 +1378,7 @@ Each ruling gives what was decided — why — what it costs if wrong.
   git commit -m "feat(team): server group re-key and wrap jobs" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   ```
 
-### Task 7: Client: group grants at sync and use, approvals, background jobs
+### Task 8: Client: group grants at sync and use, approvals, background jobs
 
 **Files:**
 - Modify:
@@ -1049,18 +1386,30 @@ Each ruling gives what was decided — why — what it costs if wrong.
     - `Sync` (pulls `GroupGrants`);
     - `revalidate` (group rules);
     - `useGrant` (group branch);
-    - `Request` (group);
     - `PendingRequest`, `PrepareApprove` and `BuildApproval` (group key);
     - `serverErr` (new codes).
+
+    (`Request` already gained its `group` parameter in Task 4. This task
+    does not change its signature.)
   - `internal/team/client/cache.go`: `Grant` gains `Group [16]byte`.
-  - `internal/team/client/governance.go`: `Describe` for the group kinds.
-- Create: `internal/team/client/groups.go` (`GroupKey`, `GroupJobs`)
+  - `internal/team/client/governance.go`: `Describe` (bounded) and
+    `DescribeFields` for the group kinds (PF3-3).
+  - `internal/agent/team.go`: `loadGrant` and `teamPersistLocked` carry
+    `Grant.Group` (PF3-7: the same commit as the field). A cached grant
+    item that does not decode is dropped (P3-2).
+- Create: `internal/team/client/groups.go` (`GroupKey`, `GroupJobs`, and
+  the package-local wipe hook `var wipeSeed = secmem.Wipe` that every
+  group seed and share wipe goes through, PF3-8)
 - Test:
   - `internal/team/client/groups_test.go`;
-  - `internal/team/client/groupjobs_test.go`.
+  - `internal/team/client/groupjobs_test.go`;
+  - `internal/team/client/governance_test.go` (`TestDescribeGroups`);
+  - `internal/agent/team_threshold_test.go` (`TestLoadGrantOldFormatDropped`,
+    extended) and `internal/agent/team_groups_test.go` (new,
+    `TestLoadGrantGroupRoundTrip`).
 
 **Interfaces:**
-- Consumes: Tasks 1–6.
+- Consumes: Tasks 1–7.
 - Produces:
   - Errors: `ErrGroupKeyPending` (from `CodeGroupKeyPending`) and
     `ErrGroupChanged` (from `CodeGroupChanged`, retryable).
@@ -1072,8 +1421,12 @@ Each ruling gives what was decided — why — what it costs if wrong.
     `GroupKey *groupkey.Key`.
     - `PrepareApprove` fills them for a group request.
     - It refuses, before any prompt and in this order: an approver in
-      the group (`items.ErrApproverInGroup`), `CheckGroupApprovable`, and a
-      requester outside the group.
+      the group (`items.ErrApproverInGroup`), then
+      `CheckGroupApprovable(..., need)` with need = max(policy `k`, the
+      served def's `K`) (PF3-6), then a requester outside the group.
+    - The server's refusal of an approver in the group arrives as
+      `CodeSelfApproval`, so `ErrSelfApproval`. The specific
+      `ErrApproverInGroup` comes only from this client-side check.
   - `BuildApproval` calls `ApproveGroup` when `pr.GroupKey` is set.
   - `Sync`, when the member is in at least one group in the verified
     state:
@@ -1084,8 +1437,10 @@ Each ruling gives what was decided — why — what it costs if wrong.
        `Removed`. If paging stops early (an error or a lock), nothing is
        removed in that sync.
   - `revalidate` drops group grants whose group is gone or no longer
-    holds this member (`Removed`). It moves those with an approver now in
-    the group to `Rerequest`.
+    holds this member (`Removed`). A grant with an approver now in the
+    group goes into both `Removed` and `Rerequest` (`Rerequest` stays a
+    subset of `Removed`). The `SyncResult.Rerequest` comment gains "or
+    an approver joined the grantee group (P3-6)".
   - `useGrant` group branch:
     1. `GetGrant` for the re-wraps;
     2. `GetGroupKey` at the shares' rekey;
@@ -1108,9 +1463,27 @@ Each ruling gives what was decided — why — what it costs if wrong.
       as `Reshare` does;
     - `c.life` is checked between batches, and the call returns
       `ErrLocked` when locked.
-  - `Describe` texts, for example: "create group oncall in ops", "group
-    ops/oncall: add Ann, Bob; remove Carl (re-keys the group)", "delete
-    group ops/oncall (its grants stop)".
+  - `Describe` texts (PF3-3), pinned:
+    - create: `create group "oncall" in scope "ops"`;
+    - members: `group ops/oncall: add "Ann", "Bob"; remove "Carl"
+      (re-keys the group)`. Each list shows at most 8 names, then
+      "+N more" (e.g. 1024 adds: 8 names, then "+1016 more");
+    - delete: `delete group ops/oncall (its grants stop)`.
+  - `DescribeFields` for kinds 13–15 (PF3-3). Fixed labels, checked
+    values first, and chosen text quoted after them:
+    - create: "change: create a group", `scope: "ops"`,
+      "group id: <32 hex>", `group name: "oncall"`;
+    - delete: "change: delete a group", scope, group id, group name,
+      "effect: every grant of the group stops at once";
+    - members: "change: group membership", scope, group id, "signatures
+      needed: N" (`teamlog.SigsNeeded` on `st`; "(not checked: no
+      verified state)" without one), "effect: re-keys the group" when
+      anything is removed. Then, per added key: "add member
+      fingerprint: …"; per removed key: "remove member fingerprint: …".
+      Then the group name and every member name, quoted, in the same
+      order;
+    - an id that `st` does not know: "group id: <hex> (not a group known
+      here)".
 
 - [ ] **Step 1: Write the failing tests** (loopback fixture: admins A
   and B, members M1–M3):
@@ -1120,9 +1493,10 @@ Each ruling gives what was decided — why — what it costs if wrong.
     - M1 requests and A approves;
     - M2's `Sync` lists the grant and `Use` returns the secret, with no
       mail to M2.
-  - `TestGroupGrantsPaging`: with the page size lowered by a test hook to
-    2 and 5 grants, all 5 are cached; a revoked one is removed only after
-    a full pass.
+  - `TestGroupGrantsPaging`: `server.GroupGrantsPage` is set to 2,
+    and there are 5 grants. All 5 are cached. A revoked one is removed
+    only after a full pass, and a pass cut short by a lock removes
+    nothing.
   - `TestRemovedMemberDropsCache`: M2 used it (parts cached); M2 is
     removed; M2's next `Sync` puts the grant in `Removed` and wipes its
     parts.
@@ -1135,21 +1509,30 @@ Each ruling gives what was decided — why — what it costs if wrong.
   - `TestGroupJobsRefuseForeign`: a fake `Conn` lists a wrap job whose
     `Missing` holds a non-member → nothing is posted.
   - `TestGroupJobsLockMidJob`: a lock during the wrap batches →
-    `ErrLocked`, and the group seed buffers are wiped (wipe hook).
+    `ErrLocked`. Every seed slice that `wipeSeed` recorded is all zero,
+    and the count of recorded slices equals the count of seeds opened.
   - `TestRerequestApproverJoined`: the approver joins the group, and
-    `Sync` lists the grant in `Rerequest`.
-  - `TestDescribeGroups`.
+    `Sync` lists the grant in both `Removed` and `Rerequest`.
+  - `TestDescribeGroups`: the three pinned `Describe` texts above,
+    including the 1024-add "+1016 more" form. The `DescribeFields` lines
+    for each kind equal the expected slices exactly. Two runs over the
+    same entry and state give identical lines.
+  - `TestLoadGrantGroupRoundTrip` (agent): a cached group grant persists
+    through `teamPersistLocked` and comes back through `loadGrant` with
+    its `Group`. `TestLoadGrantOldFormatDropped` gains a pre-P3-2 grant
+    item, which is dropped.
 - [ ] **Step 2: Run** and see them fail.
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run** `go test ./internal/team/client/` and `go test -race`
-  (WSL), and see them pass.
+- [ ] **Step 4: Run** `go build ./... && go vet ./...`,
+  `go test ./internal/team/... ./internal/agent/` and `go test -race`
+  (WSL) on the client, and see them pass.
 - [ ] **Step 5: Commit**
   ```bash
-  git add internal/team/client
+  git add internal/team internal/agent
   git commit -m "feat(team): client group grants, group approvals and background group-key jobs" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   ```
 
-### Task 8: Agent: group proposals, requests, approvals, background jobs
+### Task 9: Agent: group proposals, requests, approvals, background jobs
 
 **Files:**
 - Modify:
@@ -1163,54 +1546,92 @@ Each ruling gives what was decided — why — what it costs if wrong.
     - `teamTick` (calls `teamGroupJobs` after `teamReshare`);
     - new `teamGroupJobs`;
     - `GrantInfo` and `RequestInfo` (`Group`);
-    - `loadGrant` and `teamPersistLocked` (`Grant.Group`; P3-2 drops
-      undecodable items);
-    - the `handleTeam` map.
+    - `TeamStatus.Rerequest`'s comment ("or an approver joined the
+      grantee group");
+    - `teamOps()` (#7's op map, which replaced the `handleTeam` map)
+      gains `team-groups`. `team-groups` has no prompt, so it is not in
+      `previewOps`.
+
+    (`loadGrant` and `teamPersistLocked` were done in Task 8, PF3-7.)
   - `internal/audit/audit.go`: `KindTeamGroupKey = "team-group-key"`.
-- Test: `internal/agent/team_groups_test.go`
+- Test: `internal/agent/team_groups_test.go` (created in Task 8; extended here)
 
 **Interfaces:**
-- Consumes: Task 7.
+- Consumes: Tasks 2 and 8 (`DescribeFields`, `SigsNeeded`, the
+  multi-signature `CoSign`).
 - Produces:
   - op `team-propose`:
-    - `group-create`: Args `scope` and `group` (the name). The agent draws
-      the 16-byte id with `crypto/rand`.
+    - `group-create`: Args `scope`, `group` (the name) and `id` (32 hex
+      digits, drawn by the CLI, PF3-2). A missing, malformed or zero `id`
+      → `badRequest`. A tombstoned id is refused by `CheckProposal`
+      before the prompt.
     - `group-delete`: Args `scope` and `group`.
     - `group-members`: Args `scope`, `group`, and `add` / `remove`
       (comma-separated member names or key-id hex, resolved with
       `memberKey`). More than `MaxGroupBatch` → `badRequest` ("split the
       list").
-    - `teamlog.CheckProposal` runs before the prompt, as for every change.
+    - Each `build` closes over values resolved once, before the first
+      `build` call. `teamlog.CheckProposal` runs before the prompt, as for
+      every change.
+    - The prompt is #7's `teamConfirm` with `DescribeFields` plus
+      "in words: " + `Describe` (unchanged code path).
   - op `team-request`: Arg `group` (a name in the item's scope; empty
-    means personal).
-  - op `team-approve`: for a group request, the prompt reads "grant group
-    ops/oncall (N members) …". `ErrApproverInGroup`,
-    `ErrGroupNoApprovers` and `ErrGroupKeyPending` are refused before the
-    prompt.
+    means personal). No presence prompt and no preview (PF3-9).
+  - op `team-approve` for a group request (PF3-3):
+    - reason: `approve: give group "oncall" (scope "ops", N members
+      now), requested by "M1" (fingerprint F), use access for D, …`;
+    - details, ahead of the existing lines: "group id: <hex>", "group
+      members now: N", "group key: rekey R, hash <64 hex>", "uses:
+      shared by every member of the group", "requester's fingerprint:
+      F". The existing chosen-text lines follow, with "group name: %q"
+      added. There is no clock-dependent text (#7).
+    - `ErrApproverInGroup`, `ErrGroupNoApprovers` and
+      `ErrGroupKeyPending` are refused before the prompt. In a
+      team-preview run that refusal is audited once, as every
+      pre-prompt refusal is (#7 `teamRefuse`).
   - op `team-groups`: Args `scope` (optional). It does no I/O except an
     optional `GroupKey` per group when `keys` = "1".
-    - Data: `[]GroupInfo{ID, Scope, Name string; Members []string; Rekey uint32; Member bool; Approvers int; KeyReady *bool}`.
+    - Data: `[]GroupInfo{ID, Scope, Name string; Members []string; Rekey uint32; Member bool; Approvers int; NeedK int; KeyReady *bool}`.
     - `Approvers` is the number of scope admins outside the group.
+      `NeedK` is the highest policy `k` of the scope's tiers: no epoch is
+      known here (PF3-6), and the CLI says so.
   - `GrantInfo.Group` and `RequestInfo.Group` hold "scope/name", or "".
-  - `func (s *Server) teamGroupJobs(ts *teamSession)`: the same shape as
-    `teamReshare`, auditing each job as `KindTeamGroupKey`, with Action
-    "key" or "wrap" and Method "group G rekey R: N wraps, M re-wraps".
+  - `func (s *Server) teamGroupJobs(ts *teamSession)`: runs through the
+    loop that `teamReshare` uses (lock check, `teamCommit`, audit),
+    factored into one shared helper that both call, so the loop is not
+    written twice. Each job is audited as `KindTeamGroupKey`, with
+    Action "key" or "wrap" and Method "group G rekey R: N wraps, M
+    re-wraps".
 
 - [ ] **Step 1: Write the failing tests**
-  - `TestAgentGroupPropose`: `group-create` and then `group-members`
-    return pending changes whose descriptions are `Describe`'s text; after
-    `team-cosign`, `team-groups` shows them.
+  - `TestAgentGroupPropose`: `group-create` (with `id`), then
+    `group-members`, return pending changes whose `Change` is
+    `Describe`'s pinned text. After `team-cosign`, `team-groups` shows
+    them.
+  - `TestAgentGroupCreatePreviewStable` (PF3-2): two `team-preview` runs
+    of `group-create` with the same args give the same digest, and their
+    Details contain "group id: <the Arg's hex>". The real run with that
+    `shown` proposes. Without `id` → `badRequest`, and nothing is
+    proposed.
+  - `TestAgentGroupMembersPreview`: the preview Details of a
+    `group-members` change equal `DescribeFields`' lines, plus "in
+    words: …".
+  - `TestAgentGroupAddThreeSigners` (PF3-1): in a `k` = 3 scope, A
+    proposes adding M3, B co-signs (pending, "2 of 3"), and C co-signs
+    (applied). `team-groups` then lists M3.
   - `TestAgentGroupRequestApprove`:
     - M1 runs `team-request` with `group`;
-    - A's `team-approve` prompt names the group;
+    - A's team-preview Details hold the group id, "group members now:
+      2", the rekey and key-hash lines, and "uses: shared by every member
+      of the group";
+    - the real run with that `shown` approves;
     - M2's `team-get` returns the secret after `team-sync`.
   - `TestAgentApproveInGroupNoPrompt`: A is in the group → refused, the
-    prompt counter is unchanged, and the audit records a refusal.
+    prompt counter is unchanged, and the audit records one refusal.
   - `TestAgentBackgroundGroupKey`: after group creation, the members'
     `teamLoop` ticks (short interval) make the key. The audit holds
     `team-group-key` events.
   - `TestAgentGroupMembersBatchCap`: 1025 names → `badRequest`.
-  - `TestLoadGrantOldFormatDropped` (extended for P3-2).
 - [ ] **Step 2: Run** and see them fail.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** `go test ./internal/agent/` and `go test -race`
@@ -1221,7 +1642,7 @@ Each ruling gives what was decided — why — what it costs if wrong.
   git commit -m "feat(agent): group proposals, group requests and approvals, background group keys" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   ```
 
-### Task 9: CLI: `team group …`, `team groups`, `request --group`
+### Task 10: CLI: `team group …`, `team groups`, `request --group`
 
 **Files:**
 - Modify `internal/cli/team.go`:
@@ -1229,35 +1650,62 @@ Each ruling gives what was decided — why — what it costs if wrong.
     `group remove`, `groups`;
   - new `teamGroupPropose` and `teamPrintGroups`;
   - `teamRequest` (`--group`);
-  - `teamPrintGrants` and `teamPrintRequests` (the group column).
+  - `teamPrintGrants` and `teamPrintRequests` (the group column);
+  - `printRerequest` (new wording, PF3-8).
 - Test: `internal/cli/team_test.go`
 
 **Interfaces:**
-- Consumes: the agent ops from Task 8.
+- Consumes: the agent ops from Task 9.
 - Produces:
-  - `coffer team group create SCOPE/NAME` and
+  - `coffer team group create SCOPE/NAME` draws the 16-byte id once with
+    `crypto/rand` and sends it as Arg `id` (PF3-2). `shownAgent` clones
+    the args, so the preview and the real run carry the same id.
     `group delete SCOPE/NAME` (the help says "its grants stop at once").
   - `coffer team group add SCOPE/NAME MEMBER...` and
     `group remove SCOPE/NAME MEMBER...` (the help says "removing re-keys
-    the group in the background; members must be in SCOPE"). Each prints
-    "Proposed: …" and the cosign hint, as `teamPropose` does.
+    the group in the background; members must be in SCOPE; adding needs
+    as many admins as the scope's highest k"). Each prints "Proposed: …"
+    and the cosign hint, as `teamPropose` does.
+  - All three go through `teamConnect` → `shownAgent` (`team-propose` is
+    in `shownOps`), so the preview is printed before the prompt with no
+    new code.
   - `coffer team groups [SCOPE] [--keys]` prints, per group:
-    - name, members (count and names), whether you are in it, and the
-      admins outside it;
+    - name, "rekey N", members (count and names), whether you are in
+      it, and the admins outside it;
     - "key ready" or "re-keying" with `--keys`;
-    - a warning line when there are fewer admins outside it than `k`.
+    - a warning line when there are fewer admins outside it than
+      `NeedK` ("counted against the policy k; an older version's k may
+      be higher").
   - `coffer team request SCOPE/NAME --for DUR --group NAME [--reason R]`.
+    No preview is printed, because requests raise no prompt (PF3-9).
   - `team grants` and `team requests` show "group ops/oncall" where
     there is one.
+  - `printRerequest`: "Grants that no longer hold (a stricter policy
+    needs more approvals, or an approver joined the grantee group);
+    request access again (`coffer team request`):".
   - All printed server text goes through `clean`.
 
-- [ ] **Step 1: Write the failing tests** (fake `teamAgent`):
-  - `TestTeamGroupArgs`: `SCOPE/NAME` parsing, a missing member list →
-    usage error, and the args map sent.
-  - `TestTeamGroupsOutput`.
-  - `TestTeamRequestGroup`.
-  - `TestTeamGrantsGroupColumn`.
-  - `TestTeamUsageListsGroups`.
+- [ ] **Step 1: Write the failing tests.** Every test swaps `teamDial`
+  (`teamConnect` is a function that wraps it) for a `fakeTeam`.
+  `f.data["team-preview"]` answers the preview of each `shownOps` op.
+  - `TestTeamGroupArgs`:
+    - `ops/oncall` parses to scope `ops`, group `oncall`;
+    - a missing member list → usage error;
+    - `group create` sends a 32-hex `id`, and the `team-preview` call and
+      the `team-propose` call carry the same `id` (`f.previews`,
+      `f.last`);
+    - `group add ops/oncall ann bob` sends `add` = "ann,bob".
+  - `TestTeamGroupsOutput`: a fake `[]GroupInfo` with two groups prints
+    each name, "rekey 1", "2 members: ann, bob", "you are in it", "1
+    admin outside it", "key ready", and for the second group the warning
+    line.
+  - `TestTeamRequestGroup`: `--group oncall` sends Arg `group` =
+    "oncall", and no `team-preview` call is made.
+  - `TestTeamGrantsGroupColumn`: a grant with `Group` "ops/oncall"
+    prints "group ops/oncall", and one without prints no group text.
+  - `TestTeamUsageListsGroups`: the usage lists `group create`, `group
+    delete`, `group add`, `group remove` and `groups`.
+  - `TestPrintRerequestWording`: the new line is printed exactly.
 - [ ] **Step 2: Run** and see them fail.
 - [ ] **Step 3: Implement** with the existing `teamFlags`, `parse`,
   `teamDo` and `clean` helpers.
@@ -1268,13 +1716,14 @@ Each ruling gives what was decided — why — what it costs if wrong.
   git commit -m "feat(cli): team groups, group membership proposals and group requests" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   ```
 
-### Task 10: Access-rule property, adversary harnesses and the large group
+### Task 11: Access-rule property, adversary harnesses and the large group
 
 **Files:**
 - Modify:
   - `internal/team/items/property_test.go` (groups);
   - `internal/team/items/collude_test.go` (groups).
-- Create: `internal/team/client/group_scale_test.go`
+- Create: `internal/team/client/group_scale_test.go` and
+  `internal/team/client/groupkey_swap_test.go`
 - Modify: `internal/team/server/servertest/servertest.go`
   (`FromEntries`, test-only)
 
@@ -1299,7 +1748,8 @@ Each ruling gives what was decided — why — what it costs if wrong.
     outside the group:
     - `k` = 1: it opens ("not held", as §6.3's `k` = 1 row);
     - `k` ≥ 2: it fails.
-  - `TestServerSwapsGroupKey`: the server serves a key record signed by
+  - `TestServerSwapsGroupKey` (`internal/team/client/groupkey_swap_test.go`,
+    with a fake `Conn`): the server serves a key record signed by
     itself, or by a removed member, to an approver → `client.GroupKey`
     refuses it, and `PrepareApprove` posts nothing.
   - `TestRekeyTenThousand` (`group_scale_test.go`, skipped under
@@ -1318,7 +1768,7 @@ Each ruling gives what was decided — why — what it costs if wrong.
     - the re-key job completes;
     - assert every frame sent is ≤ `MaxFrame`, the wrap frames are ≤ 40,
       and one sampled member opens a grant through the re-wraps;
-    - log the wall time as the evidence row for Task 11.
+    - log the wall time as the evidence row for Task 12.
 - [ ] **Step 2: Run** `go test ./internal/team/items/ ./internal/team/client/`
   and fix anything that fails in its owning package.
 - [ ] **Step 3: Run** `go test -run TestRekeyTenThousand -count=1 ./internal/team/client/`
@@ -1330,7 +1780,7 @@ Each ruling gives what was decided — why — what it costs if wrong.
   git commit -m "test(team): group access-rule property, server-plus-admin and 10 000-member re-key" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   ```
 
-### Task 11: End to end with a group, docs and the full gate
+### Task 12: End to end with a group, docs and the full gate
 
 **Files:**
 - Modify:
@@ -1345,7 +1795,10 @@ Each ruling gives what was decided — why — what it costs if wrong.
         against the server host, **not held** for the versions granted
         while the member was in the group (P3-16);
       - adding members needs `k` admins (P3-20): cryptographic, since
-        every client and witness checks the signatures;
+        every client and witness checks the signatures. Pending changes
+        collect co-signatures until the count is met (PF3-1);
+      - a requester who leaves the scope does not end a group grant
+        (PF3-4); each release checks the releasing member;
     - §61 "Group keys are made by members" (P3-4, P3-18): a member can
       leak the key (as they can leak the secret), and a re-key waits for
       a member's agent;
@@ -1357,17 +1810,18 @@ Each ruling gives what was decided — why — what it costs if wrong.
       (P3-16). A whole-group rotation revokes the live grants (P3-19);
     - §63 "Group grant terms" (P3-7);
     - §64 "Smaller group limits": batch sizes, `MaxGroupGrants`,
-      `GroupKeyLife`, and the measured 10 000-member re-key.
+      `GroupKeyLife`, the measured 10 000-member re-key, and `MaxSigs`
+      (16): a scope whose `k` is above 16 cannot add group members
+      (Task 1, fails closed).
   - `docs/security/verification-status.md`: rows for the group property
     test, harnesses, fuzz targets, the 10 000-member re-key, the
     benchmark, the e2e and the race run.
   - `docs/superpowers/specs/2026-12-13-team-sharing-design.md`:
     - a new §20 "Plan 3 resolutions: groups", a table of P3-1 to P3-20
-      in the §19 style;
+      and PF3-1 to PF3-9 in the §19 style;
     - §16 notes that groups shipped before item 6;
-    - §6.3 gains the group row proposed in P3-4, only if the human
-      decision in the report accepts it (else §20 records the
-      alternative chosen). The row: a member outside the group cannot
+    - §6.3 gains the group row of P3-4 (decided 2026-12-15, so it is
+      added unconditionally). The row: a member outside the group cannot
       open a group grant (cryptographic); an admin outside the group
       cannot (as the admin rows); a removed member plus the server host
       can open the versions granted while they were in (not held).
@@ -1376,20 +1830,24 @@ Each ruling gives what was decided — why — what it costs if wrong.
 - Test: `e2e/team_test.go`
 
 **Interfaces:**
-- Consumes: the CLI from Task 9 and the binaries.
+- Consumes: the CLI from Task 10 and the binaries.
 
 - [ ] **Step 1: Write the failing e2e test** `TestTeamGroupE2E`. It uses
   real `coffer` and `coffer-server` processes, a witness and loopback,
   dummy secrets only (§16), and presence by the test hook. Steps:
   1. found a team (A, B), create scope `ops`, and admit members M1, M2
      and M3 to `ops`;
-  2. `team group create ops/oncall` (A proposes, B co-signs), then
+  2. `team group create ops/oncall` (A proposes, B co-signs; the output
+     of each shows the printed preview with the group id), then
      `team group add ops/oncall M1 M2`;
   3. within 3 short sync intervals, `team groups --keys` on M1 shows
-     "key ready";
-  4. A runs `team add ops/db --tier sensitive`; M1 runs
-     `team request ops/db --for 1h --reason r --group oncall`; A runs
-     `team approve REQ --for 30m --unlimited --reason ok`;
+     "rekey 0" and "key ready";
+  4. A creates the personal item `db` and runs
+     `team add ops/db --tier sensitive --from db`, as
+     `TestTeamEndToEnd` does. M1 runs
+     `team request ops/db --for 1h --reason r --group oncall`. A runs
+     `team approve REQ --for 30m --unlimited --reason ok`, and the
+     printed preview names the group;
   5. M2 runs `team sync`, then `team get ops/db --force`, and gets the
      value. M2 never requested;
   6. `team group remove ops/oncall M2` (proposed and co-signed). M2's
@@ -1398,7 +1856,11 @@ Each ruling gives what was decided — why — what it costs if wrong.
   7. `team group add ops/oncall M3`. M3's `team get` returns the value,
      which proves the wrap catch-up and the re-wraps;
   8. B is a team admin outside the group. `team scope delete ops` is
-     refused while the group lives ("still has groups").
+     refused while the group lives ("still has groups");
+  9. (PF3-1) A third admin C joins. A sets `ops` sensitive `k` to 3 (B
+     co-signs). `team group add ops/oncall M2` proposed by A and
+     co-signed by B prints "Co-signed: 2 of 3 signatures", and M2 is not
+     yet a member. C's co-sign applies it.
 - [ ] **Step 2: Run** `go test -tags e2e,testhooks ./e2e/ -run TeamGroup`
   and see it fail.
 - [ ] **Step 3: Fix what it finds** (in the owning package, with a unit
@@ -1414,7 +1876,8 @@ Each ruling gives what was decided — why — what it costs if wrong.
     `go test -count=1 -tags e2e,testhooks ./...` on Windows;
   - `GOOS=linux` and `GOOS=darwin` builds with `CGO_ENABLED=0`;
   - WSL: `go test -race -count=1 ./...` and the e2e with `-race`;
-  - 60 s of every fuzz target added in Tasks 1–4.
+  - 60 s of every fuzz target added in Tasks 1–5 (Task 2's
+    `FuzzUnmarshalCoSignResult` included).
 
   All green.
 - [ ] **Step 5: Commit**
@@ -1431,30 +1894,34 @@ Each ruling gives what was decided — why — what it costs if wrong.
 
   | Spec | Where |
   |---|---|
-  | §6.2 group grants (every member, the same access) | T3, T5, T7 (P3-6, P3-7) |
-  | §6.3 approvers not in the grantee group | T3, T5, T7, T8 (P3-6) |
-  | §6.4 step 2 "for a group, the group key"; `top` | T3 (`ApproveGroup`); `top` refused, seam `GroupKeyClass` (P3-1) |
-  | §9.1 group rows (2 admins of the group's scope) | T1 |
+  | §6.2 group grants (every member, the same access) | T4, T6, T8 (P3-6, P3-7) |
+  | §6.3 approvers not in the grantee group | T4, T6, T8, T9 (P3-6) |
+  | §6.4 step 2 "for a group, the group key"; `top` | T4 (`ApproveGroup`); `top` refused, seam `GroupKeyClass` (P3-1) |
+  | §9.1 group rows (2 admins of the group's scope) | T1; `k` signers for adds collected by T2 (P3-20, PF3-1) |
   | §9.3 "the groups it is in" | T1 (`GroupsOf` on the verified state; clients replay in full) |
-  | §9.4 removal takes the member out of groups and re-keys them | T1 (implicit removal, `Rekey`), T6, T7 |
-  | §10.6 one key pair per group, wrapped to each member; one share per approver; re-key and re-wrap; background; cost bounded by the group | T2, T3, T6, T7, T8 (P3-4, P3-9, P3-14) |
-  | §2 goal 12, §14 10 000-member group | T1 benchmark, T4 frame caps, T10 `TestRekeyTenThousand` |
-  | §14 property, harnesses, e2e, race | T10, T11 |
-  | §19 epochs, `k`-of-N, re-share, policies | T3 (Need, epoch in `commonPart`), T5 (pending stale), P3-15, P3-20 |
-  | §13 and auditor docs | T11 |
+  | §9.4 removal takes the member out of groups and re-keys them | T1 (implicit removal, `Rekey`), T7, T8 |
+  | §10.6 one key pair per group, wrapped to each member; one share per approver; re-key and re-wrap; background; cost bounded by the group | T3, T4, T7, T8, T9 (P3-4, P3-9, P3-14) |
+  | §2 goal 12, §14 10 000-member group | T1 benchmark, T5 frame caps, T11 `TestRekeyTenThousand` |
+  | §14 property, harnesses, e2e, race | T11, T12 |
+  | §19 epochs, `k`-of-N, re-share, policies | T4 (Need, epoch in `commonPart`), T6 (pending stale), P3-15, P3-20 |
+  | §13 and auditor docs | T12 |
 
 - **Type consistency:** these names are each defined in one task and used
   unchanged in later ones:
   - `Group`, `Rekey`, `MaxGroupBatch` (T1);
-  - `groupkey.Key`, `Wrap`, `Private`, `ClassMember` / `ClassTop` (T2);
+  - `SigsError`, `SigsNeeded`, `CoSignResult`, `UpdatePending`,
+    `PendingChange.Signers` / `Need` (T2);
+  - `combine` and `revokeGrant` (T4, T6); `GroupGrantsPage` (T6);
+    the wipe hooks `groupkey.wipe` (T3) and `client.wipeSeed` (T8);
+  - `groupkey.Key`, `Wrap`, `Private`, `ClassMember` / `ClassTop` (T3);
   - `Rewrap`, `ApproveGroup`, `GroupGrantKey`, `GroupKeyClass`,
     `CheckGroupApprovable` and `ErrApproverInGroup` /
-    `ErrGroupNoApprovers` / `ErrNotInGroup` (T3);
+    `ErrGroupNoApprovers` / `ErrNotInGroup` (T4);
   - `GroupKeyRec`, `GroupJob`, `GroupKeyView`, `WrapList`, `RewrapList`,
     `GroupGrantsReq`, `GroupGrantList`, `MaxWrapBatch` / `MaxGroupGrants` / `MaxGroupJobs`,
-    and `CodeGroupKeyPending` (28) / `CodeGroupChanged` (29) (T4);
-  - `GroupJobs` and `GroupJobResult` (T7);
-  - `KindTeamGroupKey` (T8).
+    and `CodeGroupKeyPending` (28) / `CodeGroupChanged` (29) (T5);
+  - `GroupJobs` and `GroupJobResult` (T8);
+  - `KindTeamGroupKey` (T9).
 
   The proto types are 32–37, the log kinds 13–15 and the codes 28–29.
 - **Proportion:** the plan holds signatures, test names and pinned
