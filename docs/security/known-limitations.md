@@ -1684,7 +1684,10 @@ survives renames and works for a deleted item's ID). Its reach is limited:
   binary only fails to unlock and records an unlock failure. The same applies to backups and transfers
   that hold such an item. The message says "tampered", but nothing was
   tampered with. Upgrade the older coffer, or delete those items with the
-  newer one first. The check is `TestBodyRefusesUnknownTypeOrKind`.
+  newer one first. `TestBodyRefusesUnknownTypeOrKind` is a stand-in for
+  this: it feeds today's body check made-up type and kind ids and expects
+  that refusal. It does not run an older binary, so it shows how the check
+  treats ids it does not know, not what any released version does.
 
 ## 39. Size limits
 

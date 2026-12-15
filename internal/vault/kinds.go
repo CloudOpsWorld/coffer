@@ -180,11 +180,11 @@ func ValidateValue(k FieldKind, v []byte, fileName string) error {
 		}
 		secmem.Wipe(b.Bytes)
 	case KindPGPPrivateKey:
-		if !validArmor(v, "PGP PRIVATE KEY BLOCK") {
+		if !validArmor(v, "PGP PRIVATE KEY BLOCK", tagSecretKey) {
 			return errors.New("vault: not an ASCII-armored OpenPGP private key block")
 		}
 	case KindPGPPublicKey:
-		if !validArmor(v, "PGP PUBLIC KEY BLOCK") {
+		if !validArmor(v, "PGP PUBLIC KEY BLOCK", tagPublicKey) {
 			return errors.New("vault: not an ASCII-armored OpenPGP public key block")
 		}
 	case KindFile:
@@ -199,13 +199,15 @@ func ValidateValue(k FieldKind, v []byte, fileName string) error {
 // validArmor reports whether v is exactly one ASCII-armored OpenPGP block
 // labelled label (RFC 9580 §6.2): its BEGIN line, optional "Key: value"
 // armor headers ended by a blank line (the blank line may be missing when
-// there are no headers), base64 data whose first octet is a packet tag,
-// an optional CRC24 line "=XXXX" (well-formed, its value not checked: RFC
-// 9580 §6.1 says a decoder must not reject on it), and the matching END
-// line. Blank lines may surround the block; lines may end in CRLF and
-// trailing spaces. Packets are not parsed. v is read in place (never
-// copied to a string); the base64 copy and the decoded data are wiped.
-func validArmor(v []byte, label string) bool {
+// there are no headers), base64 data whose first packet has tag wantTag,
+// an optional checksum line starting with "=" (ignored whatever it holds:
+// RFC 9580 §6.1 says a decoder must not reject data because the CRC24 is
+// present, missing, malformed or wrong), and the matching END line. Blank
+// lines may surround the block; lines may end in CRLF and trailing
+// spaces. Only the first packet's header is read. v is read in place
+// (never copied to a string); the base64 copy and the decoded data are
+// wiped.
+func validArmor(v []byte, label string, wantTag byte) bool {
 	const (
 		stBegin = iota
 		stHeaders
@@ -268,10 +270,7 @@ func validArmor(v []byte, label string) bool {
 		case len(line) == 0:
 			return false
 		case line[0] == '=':
-			if len(line) != 5 || !base64Chars(line[1:]) {
-				return false
-			}
-			st = stCRC
+			st = stCRC // checksum line: ignored (RFC 9580 §6.1)
 		default:
 			b64 = append(b64, line...)
 		}
@@ -282,7 +281,28 @@ func validArmor(v []byte, label string) bool {
 	out := make([]byte, base64.StdEncoding.DecodedLen(len(b64)))
 	defer secmem.Wipe(out)
 	n, err := base64.StdEncoding.Decode(out, b64)
-	return err == nil && n > 0 && out[0]&0x80 != 0 // a packet tag has its top bit set
+	return err == nil && n > 0 && packetTag(out[0]) == int(wantTag)
+}
+
+// OpenPGP packet tags (RFC 9580 §5) of the key packets an armored key
+// block starts with.
+const (
+	tagSecretKey = 5
+	tagPublicKey = 6
+)
+
+// packetTag returns the packet tag in the packet header octet b (RFC 9580
+// §4.2), or -1 if b is not a header octet (top bit clear). New format
+// (bit 6 set): tag in bits 5-0. Legacy format: tag in bits 5-2.
+func packetTag(b byte) int {
+	switch {
+	case b&0x80 == 0:
+		return -1
+	case b&0x40 != 0:
+		return int(b & 0x3f)
+	default:
+		return int(b>>2) & 0x0f
+	}
 }
 
 // armorHeader reports whether line is an armor header "Key: value": a
@@ -294,17 +314,6 @@ func armorHeader(line []byte) bool {
 	}
 	for _, c := range line[:i] {
 		if c <= ' ' || c > '~' || c == ':' {
-			return false
-		}
-	}
-	return true
-}
-
-// base64Chars reports whether b holds only standard base64 characters
-// (no padding).
-func base64Chars(b []byte) bool {
-	for _, c := range b {
-		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '/') {
 			return false
 		}
 	}

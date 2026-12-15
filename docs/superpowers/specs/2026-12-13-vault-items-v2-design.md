@@ -109,7 +109,9 @@ Types and their default fields. The protection level follows each field:
 
 *Later additions (2026-12-15):* the seven types from `pgp-key` to `vpn` and
 the two `pgp-*` kinds. Their main fields are `private-key`, `secret-key`,
-`client-secret`, `key`, `recovery-key`, `recovery-phrase` and `password`.
+`client-secret`, `key`, `recovery-key`, `password` and `password`. The
+wallet's main field is its password, not the recovery phrase, so a plain
+`get` or copy never puts the seed phrase on the clipboard.
 Type and kind ids are stored in vaults and never change. The body format
 version was not bumped for them: a coffer that predates them refuses a
 vault holding one as malformed (known-limitations §38).

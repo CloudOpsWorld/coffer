@@ -90,8 +90,16 @@ func TestValidateValuePGP(t *testing.T) {
 		{"priv bad padding", KindPGPPrivateKey, "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nxYA=AAAA\n-----END PGP PRIVATE KEY BLOCK-----\n", false},
 		{"priv empty body", KindPGPPrivateKey, "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n-----END PGP PRIVATE KEY BLOCK-----\n", false},
 		{"priv not a packet", KindPGPPrivateKey, armorBlock(pgpPrivLabel, []byte("plain text, not packets"), false, false, "\n"), false},
-		{"priv malformed crc line", KindPGPPrivateKey, strings.Replace(privOK, "\n=", "\n=*", 1), false},
-		{"priv crc line too long", KindPGPPrivateKey, strings.Replace(privOK, "\n=", "\n=AAAA", 1), false},
+		// RFC 9580 §6.1: a decoder must not reject on the checksum.
+		{"priv malformed crc line", KindPGPPrivateKey, strings.Replace(privOK, "\n=", "\n=*", 1), true},
+		{"priv crc line too long", KindPGPPrivateKey, strings.Replace(privOK, "\n=", "\n=AAAA", 1), true},
+		{"priv wrong crc", KindPGPPrivateKey, strings.Replace(armorBlock(pgpPrivLabel, priv, false, false, "\n"), "\n-----END", "\n=AAAA\n-----END", 1), true},
+		// The first packet's tag must match the label (new and legacy headers).
+		{"priv legacy secret-key header", KindPGPPrivateKey, armorBlock(pgpPrivLabel, pgpPacketBytes(0x95), false, false, "\n"), true},
+		{"priv public packet under PRIVATE label", KindPGPPrivateKey, armorBlock(pgpPrivLabel, pub, false, false, "\n"), false},
+		{"priv legacy public packet under PRIVATE label", KindPGPPrivateKey, armorBlock(pgpPrivLabel, pgpPacketBytes(0x99), false, false, "\n"), false},
+		{"priv secret-subkey packet first", KindPGPPrivateKey, armorBlock(pgpPrivLabel, pgpPacketBytes(0xc7), false, false, "\n"), false},
+		{"priv signature packet first", KindPGPPrivateKey, armorBlock(pgpPrivLabel, pgpPacketBytes(0xc2), false, false, "\n"), false},
 		{"priv body after crc", KindPGPPrivateKey, strings.Replace(privOK, "-----END", "AAAA\n-----END", 1), false},
 		{"priv bad header", KindPGPPrivateKey, strings.Replace(privOK, "Comment: fixture", "Comment fixture", 1), false},
 		{"priv pem block", KindPGPPrivateKey, "-----BEGIN PRIVATE KEY-----\nxYA=\n-----END PRIVATE KEY-----\n", false},
@@ -100,6 +108,11 @@ func TestValidateValuePGP(t *testing.T) {
 		{"pub ok", KindPGPPublicKey, pubOK, true},
 		{"pub with headers and crc", KindPGPPublicKey, armorBlock(pgpPubLabel, pub, true, true, "\r\n"), true},
 		{"pub is a private block", KindPGPPublicKey, privOK, false},
+		{"pub legacy public-key header", KindPGPPublicKey, armorBlock(pgpPubLabel, pgpPacketBytes(0x99), false, false, "\n"), true},
+		{"pub legacy 1-octet-length header", KindPGPPublicKey, armorBlock(pgpPubLabel, pgpPacketBytes(0x98), false, false, "\n"), true},
+		{"pub secret packet under PUBLIC label", KindPGPPublicKey, armorBlock(pgpPubLabel, priv, true, true, "\n"), false},
+		{"pub legacy secret packet under PUBLIC label", KindPGPPublicKey, armorBlock(pgpPubLabel, pgpPacketBytes(0x95), false, false, "\n"), false},
+		{"pub not a packet", KindPGPPublicKey, armorBlock(pgpPubLabel, []byte("plain"), false, false, "\n"), false},
 		{"pub mismatched END", KindPGPPublicKey, strings.Replace(pubOK, "-----END PGP PUBLIC", "-----END PGP PRIVATE", 1), false},
 		{"pub bad base64", KindPGPPublicKey, strings.Replace(pubOK, "\n\n", "\n\nab$d\n", 1), false},
 		{"pub empty", KindPGPPublicKey, "", false},
@@ -163,10 +176,11 @@ func TestLaterTypeAndKindIDsStable(t *testing.T) {
 	}
 }
 
-// What a coffer that predates a type or kind does with a vault holding
-// one: the body check refuses the whole vault as malformed (ErrFormat,
-// "item record" / "field record"). This is the same check an older binary
-// runs on open (known-limitations §38).
+// A stand-in for what a coffer that predates a type or kind does with a
+// vault holding one: today's body check, given made-up type and kind ids
+// it does not know, refuses the whole body as malformed (ErrFormat, "item
+// record" / "field record"). It does not run an older binary
+// (known-limitations §38).
 func TestBodyRefusesUnknownTypeOrKind(t *testing.T) {
 	item := itemJSON{ID: "x", Name: "n", Type: TypeLogin, Version: 1, Policy: Policy{Mode: PolicyConfirm},
 		Fields: []fieldJSON{{Name: "username", Kind: KindText, Level: LevelPlain, Value: []byte("a")}}}
@@ -321,6 +335,11 @@ func FuzzValidateValuePGP(f *testing.F) {
 	f.Add(armorBlock(pgpPubLabel, pgpPacketBytes(0xc6), false, false, "\r\n"), false)
 	f.Add("-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nxYA=\n=AAAA\n-----END PGP PRIVATE KEY BLOCK-----", true)
 	f.Add("-----BEGIN PGP PUBLIC KEY BLOCK-----\nA: b\n", false)
+	f.Add(armorBlock(pgpPubLabel, pgpPacketBytes(0xc5), false, true, "\n"), false)    // secret under PUBLIC
+	f.Add(armorBlock(pgpPrivLabel, pgpPacketBytes(0xc6), false, true, "\n"), true)    // public under PRIVATE
+	f.Add(armorBlock(pgpPrivLabel, pgpPacketBytes(0x95), true, false, "\n"), true)    // legacy secret
+	f.Add(armorBlock(pgpPubLabel, pgpPacketBytes(0x99), false, false, "\r\n"), false) // legacy public
+	f.Add("-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nxg==\n=!!\n-----END PGP PUBLIC KEY BLOCK-----\n", false)
 	f.Fuzz(func(t *testing.T, s string, private bool) {
 		k, label := KindPGPPublicKey, pgpPubLabel
 		if private {
@@ -329,6 +348,9 @@ func FuzzValidateValuePGP(f *testing.F) {
 		if ValidateValue(k, []byte(s), "") == nil &&
 			!strings.HasPrefix(strings.TrimLeft(s, " \t\r\n"), "-----BEGIN "+label+"-----") {
 			t.Fatalf("accepted a value without the BEGIN line: %q", s)
+		}
+		if ValidateValue(k, []byte(s), "") == nil && !strings.Contains(s, "-----END "+label+"-----") {
+			t.Fatalf("accepted a value without the END line: %q", s)
 		}
 	})
 }

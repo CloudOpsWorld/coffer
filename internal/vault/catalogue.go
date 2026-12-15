@@ -75,7 +75,7 @@ var catalogue = []TypeInfo{
 	{TypeOAuthClient, "client-secret", []FieldTemplate{ft("issuer", KindURL, lp), ft("client-id", KindText, lp), ft("client-secret", KindPassword, ls), ft("redirect-uri", KindURL, lp), ft("scopes", KindText, lp)}},
 	{TypeEncryptionKey, "key", []FieldTemplate{ft("algorithm", KindText, lp), ft("key-id", KindText, lp), ft("key", KindMultiline, ls), ft("purpose", KindText, lp)}},
 	{TypeDiskRecoveryKey, "recovery-key", []FieldTemplate{ft("device", KindText, lp), ft("system", KindText, lp), ft("key-id", KindText, lp), ft("recovery-key", KindText, ls)}},
-	{TypeCryptoWallet, "recovery-phrase", []FieldTemplate{ft("wallet", KindText, lp), ft("address", KindText, lp), ft("recovery-phrase", KindMultiline, ll), ft("password", KindPassword, ls)}},
+	{TypeCryptoWallet, "password", []FieldTemplate{ft("wallet", KindText, lp), ft("address", KindText, lp), ft("recovery-phrase", KindMultiline, ll), ft("password", KindPassword, ls)}},
 	{TypeVPN, "password", []FieldTemplate{ft("server", KindText, lp), ft("username", KindText, lp), ft("password", KindPassword, ls), ft("pre-shared-key", KindPassword, ls), ft("config", KindFile, ls)}},
 	{TypeCustom, "", nil},
 }

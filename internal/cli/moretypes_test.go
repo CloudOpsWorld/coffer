@@ -43,7 +43,7 @@ func TestAddShowGetLaterTypes(t *testing.T) {
 	pub := testArmor("PGP PUBLIC KEY BLOCK", 0xc6)
 	cases := []struct {
 		typ, main string
-		stdin     bool     // main from --stdin (then nothing is asked); else from args or the prompt
+		stdin     bool // main from --stdin (then nothing is asked); else from args or the prompt
 		args      []string
 		secrets   []string          // prompted secret fields, in template order
 		plain     map[string]string // plain fields and their stored value
@@ -164,16 +164,18 @@ func TestAddPGPKeyRefusesBadArmor(t *testing.T) {
 
 // crypto-wallet's recovery phrase is locked by default, like card pin
 // (items-v2 Q4): add asks for a lock password with the I understand
-// confirmation, get (its main field) asks for the lock password, and
-// --no-lock stores it secret, below its template level.
+// confirmation, get --field recovery-phrase asks for the lock password,
+// and --no-lock stores it secret, below its template level. The main
+// field is the password: a plain get never gives the phrase.
 func TestCryptoWalletLockedDefault(t *testing.T) {
 	h := newHarnessOpt(t, cheapLocks)
 	h.initUnlocked()
 	phrase := "abandon ability able about above absent\nabsorb abstract absurd abuse access accident"
+	phraseFile := writeTemp(t, "phrase.txt", phrase)
 	// The phrase from a file; the password prompted; then the lock.
 	h.lines = []string{iUnderstand}
 	h.secrets = []string{"wallet-PASSWORD", lockPassA, lockPassA}
-	h.mustRun("add", "w", "--type", "crypto-wallet", "--file", "recovery-phrase="+writeTemp(t, "phrase.txt", phrase),
+	h.mustRun("add", "w", "--type", "crypto-wallet", "--file", "recovery-phrase="+phraseFile,
 		"--field", "wallet=hardware", "--field", "address=bc1qexample")
 	m := h.show("w")
 	if f := mustField(t, m, "recovery-phrase"); f.Level != "locked" || f.Kind != "multiline" || !m.Locked {
@@ -186,25 +188,30 @@ func TestCryptoWalletLockedDefault(t *testing.T) {
 	if out := h.out.String(); strings.Contains(out, "abandon") || !regexp.MustCompile(`recovery-phrase \(locked\): \(locked\)`).MatchString(out) {
 		t.Fatalf("show:\n%s", out)
 	}
-	h.prompts = nil
-	h.secrets = []string{lockPassA}
+	// get: the password (the main field), no lock password asked.
+	h.prompts, h.secrets = nil, nil
 	h.mustRun("get", "w")
+	if h.out.String() != "wallet-PASSWORD" || len(h.prompts) != 0 {
+		t.Fatalf("get = %q, prompts %q", h.out.String(), h.prompts)
+	}
+	h.secrets = []string{lockPassA}
+	h.mustRun("get", "w", "--field", "recovery-phrase")
 	if h.out.String() != phrase {
-		t.Fatalf("get = %q", h.out.String())
+		t.Fatalf("get --field recovery-phrase = %q", h.out.String())
 	}
 	if len(h.prompts) != 1 || h.prompts[0] != "Lock password for w: " {
 		t.Fatalf("prompts %q", h.prompts)
 	}
 	h.secrets = []string{lockPassB}
-	if code := h.run("get", "w"); code == 0 || strings.Contains(h.out.String(), "abandon") {
+	if code := h.run("get", "w", "--field", "recovery-phrase"); code == 0 || strings.Contains(h.out.String(), "abandon") {
 		t.Fatalf("wrong lock password: exit %d, out %q", code, h.out.String())
 	}
 
 	// Without the exact confirmation nothing is stored.
-	h.stdin = phrase + "\n"
+	h.stdin = "wallet-PASSWORD\n"
 	h.lines = []string{"i understand"}
 	h.secrets = []string{lockPassA, lockPassA} // --stdin: only the lock password is asked
-	if code := h.run("add", "w2", "--type", "crypto-wallet", "--stdin"); code == 0 {
+	if code := h.run("add", "w2", "--type", "crypto-wallet", "--stdin", "--file", "recovery-phrase="+phraseFile); code == 0 {
 		t.Fatal("add without the exact confirmation succeeded")
 	}
 	if _, err := h.client().Show("w2"); err == nil {
@@ -213,9 +220,9 @@ func TestCryptoWalletLockedDefault(t *testing.T) {
 
 	// --no-lock: stored secret, below its template level; get needs no
 	// lock password.
-	h.stdin = phrase + "\n"
+	h.stdin = "wallet-PASSWORD\n"
 	h.lines, h.secrets = nil, nil
-	h.mustRun("add", "w3", "--type", "crypto-wallet", "--stdin", "--no-lock")
+	h.mustRun("add", "w3", "--type", "crypto-wallet", "--stdin", "--file", "recovery-phrase="+phraseFile, "--no-lock")
 	m = h.show("w3")
 	if f := mustField(t, m, "recovery-phrase"); f.Level != "secret" || !f.BelowTemplate || m.Locked {
 		t.Fatalf("--no-lock recovery-phrase %+v, locked %v", f, m.Locked)
@@ -225,7 +232,7 @@ func TestCryptoWalletLockedDefault(t *testing.T) {
 		t.Fatalf("show:\n%s", h.out.String())
 	}
 	h.prompts = nil
-	h.mustRun("get", "w3")
+	h.mustRun("get", "w3", "--field", "recovery-phrase")
 	if h.out.String() != phrase || len(h.prompts) != 0 {
 		t.Fatalf("get = %q, prompts %q", h.out.String(), h.prompts)
 	}
@@ -238,7 +245,7 @@ func TestTypesListsLaterTypes(t *testing.T) {
 	out := h.out.String()
 	for _, want := range []string{"pgp-key (main field: private-key)", "cloud-credential (main field: secret-key)",
 		"oauth-client (main field: client-secret)", "encryption-key (main field: key)",
-		"disk-recovery-key (main field: recovery-key)", "crypto-wallet (main field: recovery-phrase)", "vpn (main field: password)"} {
+		"disk-recovery-key (main field: recovery-key)", "crypto-wallet (main field: password)", "vpn (main field: password)"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("types lacks %q:\n%s", want, out)
 		}

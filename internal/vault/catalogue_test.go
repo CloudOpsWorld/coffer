@@ -32,7 +32,7 @@ func TestCatalogueMatchesSpec(t *testing.T) {
 		{TypeOAuthClient, "client-secret", []FieldTemplate{f("issuer", KindURL, p), f("client-id", KindText, p), f("client-secret", KindPassword, s), f("redirect-uri", KindURL, p), f("scopes", KindText, p)}},
 		{TypeEncryptionKey, "key", []FieldTemplate{f("algorithm", KindText, p), f("key-id", KindText, p), f("key", KindMultiline, s), f("purpose", KindText, p)}},
 		{TypeDiskRecoveryKey, "recovery-key", []FieldTemplate{f("device", KindText, p), f("system", KindText, p), f("key-id", KindText, p), f("recovery-key", KindText, s)}},
-		{TypeCryptoWallet, "recovery-phrase", []FieldTemplate{f("wallet", KindText, p), f("address", KindText, p), f("recovery-phrase", KindMultiline, l), f("password", KindPassword, s)}},
+		{TypeCryptoWallet, "password", []FieldTemplate{f("wallet", KindText, p), f("address", KindText, p), f("recovery-phrase", KindMultiline, l), f("password", KindPassword, s)}},
 		{TypeVPN, "password", []FieldTemplate{f("server", KindText, p), f("username", KindText, p), f("password", KindPassword, s), f("pre-shared-key", KindPassword, s), f("config", KindFile, s)}},
 		{TypeCustom, "", nil},
 	}
