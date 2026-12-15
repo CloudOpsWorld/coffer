@@ -13,6 +13,7 @@
 package proto
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 
@@ -61,6 +62,16 @@ const (
 	// TypePendingGrants lists the pending grants of the scopes the caller
 	// administers (empty body; response: PendingGrantList).
 	TypePendingGrants uint16 = 27
+	// Re-share jobs (P2-6, P2-14). TypeReshareJobs lists the caller's jobs
+	// (empty body; response: JobList). TypePostSubShares posts the
+	// caller's signed sub-shares of one job (SubShareList). TypeGetSubShares
+	// fetches the frozen senders' sub-shares addressed to the caller
+	// (GetSubShares; response: SubShareList). TypePostShare posts the
+	// caller's derived share record (Blob of a signed items.ShareRecord).
+	TypeReshareJobs   uint16 = 28
+	TypePostSubShares uint16 = 29
+	TypeGetSubShares  uint16 = 30
+	TypePostShare     uint16 = 31
 
 	// TypeError is the type of every refusal (body: Error).
 	TypeError uint16 = 0xffff
@@ -142,6 +153,10 @@ var maxBody = map[uint16]int{
 	TypeGetShare:      16 + 8,
 	TypeGetGrant:      16,
 	TypePendingGrants: 0,
+	TypeReshareJobs:   0,
+	TypePostSubShares: maxSubShareList,
+	TypeGetSubShares:  getSubSharesSize,
+	TypePostShare:     4 + items.MaxSignedShare,
 }
 
 // MaxBody returns the size cap of request type t, and false for a type that
@@ -1277,6 +1292,159 @@ func UnmarshalPendingGrants(b []byte) (PendingGrantList, error) {
 		return PendingGrantList{}, err
 	}
 	return r, nil
+}
+
+// ---- re-share (P2-6, P2-14) ----
+
+// Caps of the re-share messages.
+const (
+	// MaxJobs is the most jobs one JobList carries. A job of two maximal
+	// defs and MaxShares senders is about 6.3 KiB, so a list of MaxJobs
+	// such jobs would not fit one frame: the server stops adding jobs
+	// before the frame is full, and the agent asks again after its next
+	// sync.
+	MaxJobs = 256
+	// maxJob is the largest encoded Job.
+	maxJob = 4 + items.MaxShareDef + 4 + items.MaxShareDef + 4 + items.MaxShares*32 + 1 + 1
+	// maxSubShareList is the largest encoded SubShareList: MaxShares
+	// signed sub-shares at their cap.
+	maxSubShareList  = 4 + items.MaxShares*(4+items.MaxSignedSubShare)
+	getSubSharesSize = 16 + 8 + 4
+)
+
+// errSendersOrder: a Job's senders are not in strictly ascending order.
+var errSendersOrder = errors.New("proto: senders not in strictly ascending order")
+
+// Job is one re-share job of the caller (JobList): the def of the
+// version's current complete epoch (From) and of the epoch being built
+// (To), both items.ShareDef; Senders, the frozen senders in ascending key
+// id order (empty until K_old senders have posted); MustSend when the
+// caller is still to send its sub-shares, MustDerive when it is to derive
+// and post its share.
+type Job struct {
+	From, To   []byte
+	Senders    [][32]byte
+	MustSend   bool
+	MustDerive bool
+}
+
+// JobList is the ReshareJobs response, at most MaxJobs jobs.
+type JobList struct{ Jobs []Job }
+
+func (r JobList) Marshal() []byte {
+	var e wire.Enc
+	e.U32(uint32(len(r.Jobs)))
+	for _, j := range r.Jobs {
+		e.Bytes(j.From)
+		e.Bytes(j.To)
+		e.U32(uint32(len(j.Senders)))
+		for _, s := range j.Senders {
+			e.Fixed(s[:])
+		}
+		putBool(&e, j.MustSend)
+		putBool(&e, j.MustDerive)
+	}
+	return e.Out()
+}
+
+// UnmarshalJobList strictly decodes a JobList: at most MaxJobs jobs within
+// one frame, each with non-empty defs within items.MaxShareDef and at most
+// items.MaxShares senders in strictly ascending order, no trailing bytes.
+func UnmarshalJobList(b []byte) (JobList, error) {
+	d := wire.NewDec(b, min(MaxFrame, 4+MaxJobs*maxJob))
+	n := d.U32()
+	if n > MaxJobs {
+		return JobList{}, wire.ErrTooLong
+	}
+	var r JobList
+	for i := uint32(0); i < n && d.Err() == nil; i++ {
+		j := Job{From: d.Bytes(items.MaxShareDef), To: d.Bytes(items.MaxShareDef)}
+		m := d.U32()
+		if m > items.MaxShares {
+			return JobList{}, wire.ErrTooLong
+		}
+		for k := uint32(0); k < m && d.Err() == nil; k++ {
+			var s [32]byte
+			copy(s[:], d.Fixed(32))
+			if k > 0 && bytes.Compare(j.Senders[k-1][:], s[:]) >= 0 {
+				d.Fail(errSendersOrder)
+				break
+			}
+			j.Senders = append(j.Senders, s)
+		}
+		j.MustSend = getBool(d)
+		j.MustDerive = getBool(d)
+		if d.Err() == nil && (len(j.From) == 0 || len(j.To) == 0) {
+			d.Fail(wire.ErrTruncated)
+		}
+		r.Jobs = append(r.Jobs, j)
+	}
+	if err := d.Done(); err != nil {
+		return JobList{}, err
+	}
+	return r, nil
+}
+
+// SubShareList is the body of PostSubShares and the GetSubShares
+// response: signed items.SubShare objects (wire.Signed), at most
+// items.MaxShares.
+type SubShareList struct{ Signed [][]byte }
+
+func (r SubShareList) Marshal() []byte {
+	var e wire.Enc
+	e.U32(uint32(len(r.Signed)))
+	for _, s := range r.Signed {
+		e.Bytes(s)
+	}
+	return e.Out()
+}
+
+// UnmarshalSubShareList strictly decodes a SubShareList: at most
+// items.MaxShares non-empty entries within items.MaxSignedSubShare, no
+// trailing bytes.
+func UnmarshalSubShareList(b []byte) (SubShareList, error) {
+	d := wire.NewDec(b, maxSubShareList)
+	n := d.U32()
+	if n > items.MaxShares {
+		return SubShareList{}, wire.ErrTooLong
+	}
+	var r SubShareList
+	for i := uint32(0); i < n && d.Err() == nil; i++ {
+		s := d.Bytes(items.MaxSignedSubShare)
+		if d.Err() == nil && len(s) == 0 {
+			d.Fail(wire.ErrTruncated)
+		}
+		r.Signed = append(r.Signed, s)
+	}
+	if err := d.Done(); err != nil {
+		return SubShareList{}, err
+	}
+	return r, nil
+}
+
+// GetSubShares asks for the sub-shares addressed to the caller in the job
+// building epoch Epoch of version V of an item.
+type GetSubShares struct {
+	ItemID [16]byte
+	V      uint64
+	Epoch  uint32
+}
+
+func (r GetSubShares) Marshal() []byte {
+	var e wire.Enc
+	e.Fixed(r.ItemID[:])
+	e.U64(r.V)
+	e.U32(r.Epoch)
+	return e.Out()
+}
+
+func UnmarshalGetSubShares(b []byte) (GetSubShares, error) {
+	d := wire.NewDec(b, getSubSharesSize)
+	var r GetSubShares
+	copy(r.ItemID[:], d.Fixed(16))
+	r.V = d.U64()
+	r.Epoch = d.U32()
+	return r, d.Done()
 }
 
 func putBool(e *wire.Enc, b bool) {

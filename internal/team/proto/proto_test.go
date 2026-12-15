@@ -59,6 +59,9 @@ func TestRoundTrips(t *testing.T) {
 		{ListItems{After: [16]byte{4}}, func(b []byte) (any, error) { return UnmarshalListItems(b) }},
 		{ItemList{Items: []ItemInfo{{ItemID: [16]byte{1}, Scope: "ops", V: 2, Tier: 1, Author: [32]byte{7}}}, More: true},
 			func(b []byte) (any, error) { return UnmarshalItemList(b) }},
+		{jobListSeed(), func(b []byte) (any, error) { return UnmarshalJobList(b) }},
+		{SubShareList{Signed: [][]byte{[]byte("s1"), []byte("s2")}}, func(b []byte) (any, error) { return UnmarshalSubShareList(b) }},
+		{GetSubShares{ItemID: [16]byte{1}, V: 2, Epoch: 3}, func(b []byte) (any, error) { return UnmarshalGetSubShares(b) }},
 	}
 	for _, c := range cases {
 		b := c.in.Marshal()
@@ -88,7 +91,7 @@ func TestCaps(t *testing.T) {
 	if _, ok := MaxBody(TypeError); ok {
 		t.Fatal("TypeError is a request")
 	}
-	for typ := TypeBootstrap; typ <= TypeGetShare; typ++ {
+	for typ := TypeBootstrap; typ <= TypePostShare; typ++ {
 		if n, ok := MaxBody(typ); !ok || n > MaxFrame {
 			t.Fatalf("type %d: cap %d %v", typ, n, ok)
 		}

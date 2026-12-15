@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"coffer/internal/team/identity"
 	"coffer/internal/team/wire"
 )
 
@@ -31,6 +32,16 @@ func FuzzSignedObjects(f *testing.F) {
 	f.Add(append([]byte{6}, bb.Def.Marshal()...))
 	f.Add(append([]byte{7}, bb.Shares[0].Body...))
 	f.Add(append([]byte{8}, bb.Shares[0].Marshal()...))
+	to, err := DefFor(w.st, ver, VersionHash(vs), 1)
+	if err != nil {
+		f.Fatal(err)
+	}
+	subs, err := NewSubShares(ver, bb.Def, recOf(bb, w.sa), to, w.sa, pubsOf(w.ta1, w.ta2, w.sa))
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(append([]byte{9}, subs[0].Body...))
+	f.Add(append([]byte{10}, subs[0].Marshal()...))
 	f.Add([]byte{})
 	f.Add([]byte{0, 0, 0, 0})
 
@@ -40,7 +51,7 @@ func FuzzSignedObjects(f *testing.F) {
 		}
 		b := in[1:]
 		def, shares := bb.Def, bb.Shares
-		switch in[0] % 9 {
+		switch in[0] % 11 {
 		case 0:
 			if v, err := UnmarshalVersion(b); err == nil && !bytes.Equal(v.Marshal(), b) {
 				t.Fatalf("version not canonical")
@@ -79,6 +90,20 @@ func FuzzSignedObjects(f *testing.F) {
 			if s, err := wire.UnmarshalSigned(b); err == nil {
 				_, _ = VerifyShareRecord(testTeam, s, def, w.sa.Public().Sign, kid(w.sa))
 				_, _ = AcceptVersion(w.st, vs, def, []wire.Signed{s, shares[1], shares[2]}, nil, nil, now)
+			}
+		case 9:
+			if ss, err := UnmarshalSubShare(b); err == nil && !bytes.Equal(ss.Marshal(), b) {
+				t.Fatalf("sub-share not canonical")
+			}
+		case 10:
+			if s, err := wire.UnmarshalSigned(b); err == nil {
+				if ss, err := VerifySubShare(testTeam, s, def, to, w.sa.Public().Sign); err == nil {
+					for _, id := range []*identity.Identity{w.ta1, w.ta2, w.sa} {
+						if kid(id) == ss.Recipient {
+							_, _ = DeriveShare(ver, def, to, []SubShare{ss}, id)
+						}
+					}
+				}
 			}
 		}
 	})
