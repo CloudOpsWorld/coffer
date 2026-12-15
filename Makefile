@@ -6,7 +6,8 @@
 #               separate job: there it alone takes over an hour under -race)
 #   make e2e    end-to-end tests against a testhooks build of the binary
 #   make cross  release builds for every platform (into dist/): CGO_ENABLED=0,
-#               modules from vendor/ only, version from git describe
+#               modules from vendor/ only, version from git describe; plus
+#               the desktop app for windows/amd64 (coffer-desktop-windows-amd64.exe)
 #   make build  release binaries for this machine (./coffer, ./coffer-server)
 #   make testhooks-cross  TEST-HOOK builds (NOT for release; into
 #               dist-testhooks/, named coffer-TESTHOOKS-<os>-<arch>)
@@ -50,6 +51,8 @@ $(warning VERSION has characters outside [A-Za-z0-9._+-] (or is not one word); u
 SAFE_VERSION := dev
 endif
 LDFLAGS   := -ldflags '-X main.Version=$(SAFE_VERSION)'
+# The desktop app is a GUI-subsystem program (no console window).
+DESKTOP_LDFLAGS := -ldflags '-H windowsgui -X main.Version=$(SAFE_VERSION)'
 RELEASE_ENV := CGO_ENABLED=0 GOFLAGS=-mod=vendor GOPROXY=off GOTOOLCHAIN=local
 
 .PHONY: all build test vet e2e swtpm-test cross testhooks-cross clean race-agent
@@ -98,6 +101,8 @@ cross:
 		$(RELEASE_ENV) GOOS=$$os GOARCH=$$arch $(GO) build -trimpath -o dist/coffer-server-$$os-$$arch$$ext ./cmd/coffer-server; \
 		$(RELEASE_ENV) GOOS=$$os GOARCH=$$arch $(GO) vet ./...; \
 	done
+	@# The desktop app: windows/amd64 only (only the x64 WebView2 loader is vendored).
+	$(RELEASE_ENV) GOOS=windows GOARCH=amd64 $(GO) build -trimpath $(DESKTOP_LDFLAGS) -o dist/coffer-desktop-windows-amd64.exe ./cmd/coffer-desktop
 
 # Test-hook binaries (piped passphrases, auto-approve presence, fake hardware):
 # for tests only, never shipped. Separate root and TESTHOOKS in the name
