@@ -85,17 +85,27 @@ func init() {
 		{"remove", "MEMBER [--scope S]", "propose removing a member (from the team, or from scope S; a second admin co-signs)", teamPropose("member-remove", 0)},
 		{"admin add", "MEMBER", "propose MEMBER as a team admin (a second team admin co-signs)", teamPropose("team-admin-add", 0)},
 		{"admin remove", "MEMBER", "propose removing MEMBER as a team admin (a second team admin co-signs)", teamPropose("team-admin-remove", 0)},
+		{"policy set", "SCOPE TIER [--k N] [--ceiling DUR|--until-revoked] [--reason-required]",
+			"propose a change of the approval policy of SCOPE's TIER (standard or sensitive): N admins must approve a grant, " +
+				"at most DUR long; only strengthening (raise k, shorten the ceiling, add a reason) is possible in this version; " +
+				"--until-revoked is for the standard tier only (a second admin co-signs)", teamPolicySet},
+		{"policy", "[SCOPE]",
+			"list the effective approval policies (approvals needed, grant ceiling, reason required, admins) of your scopes, " +
+				"and the tiers stuck for want of admins", teamPolicy},
 		{"pending", "", "list the proposed changes waiting for a second admin", teamSimple("team-pending", teamPrintPending)},
-		{"cosign", "ID", "co-sign a proposed change (shown in the confirmation prompt)", teamCosign},
+		{"cosign", "ID", "co-sign a proposed change (the change, a policy shown as current and proposed, is printed and shown in the confirmation prompt)", teamCosign},
 		{"add", "SCOPE/NAME --tier standard|sensitive --from PERSONAL-ITEM",
 			"share a copy of a personal item's fields as a new team item (each secret field of PERSONAL-ITEM is released once)", teamAdd},
 		{"edit", "SCOPE/NAME --from PERSONAL-ITEM", "write a new version of a team item from a personal item's fields", teamEdit},
 		{"list", "[SCOPE]", "list the team items in your scopes (no secrets)", teamList},
-		{"requests", "", "list the access requests waiting for an admin", teamSimple("team-requests", teamPrintRequests)},
+		{"requests", "", "list the access requests waiting for an admin, with the approvals a pending one has so far (\"approved 1/2 by NAME\")",
+			teamSimple("team-requests", teamPrintRequests)},
 		{"request", "SCOPE/NAME --for DUR [--reason R]",
 			"ask the scope's admins for access to an item (DUR like 8h or 2d; sensitive items: at most 7 days)", teamRequest},
 		{"approve", "REQID --for DUR [--once|--unlimited] [--edit] [--reason R]",
-			"grant a request: one use by default (--once); --unlimited allows any number of uses until it ends; --edit also allows new versions", teamApprove},
+			"grant a request: one use by default (--once); --unlimited allows any number of uses until it ends; --edit also allows new versions. " +
+				"Where the policy needs several admins, each runs it: give no --once, --unlimited or --edit to join a grant another admin " +
+				"started, on its terms (a flag that differs is refused); the grant is delivered once enough admins approved", teamApprove},
 		{"deny", "REQID", "deny a request (the requester is not told)", teamOneArg("team-deny", "request", "Request denied.")},
 		{"revoke", "GRANTID", "revoke a grant (yours, or one on an item of a scope you administer)", teamOneArg("team-revoke", "grant", "Grant revoked.")},
 		{"grants", "", "list the grants this vault holds", teamSimple("team-grants", teamPrintGrants)},
@@ -244,14 +254,18 @@ func teamDuration(s string) (time.Duration, error) {
 	return d, nil
 }
 
-// teamCeiling is a tier's grant ceiling (spec §6.5; 0: until revoked).
-func teamCeiling(tier string) time.Duration {
-	switch tier {
-	case "standard":
+// teamCeiling is the grant ceiling of an item's scope and tier (spec
+// §6.5; 0: until revoked). The agent reports the effective one
+// (CeilingS, from the team's policy); only a tier this build does not
+// know, which has none reported, gets the strictest (1 day).
+func teamCeiling(it agent.TeamItemInfo) time.Duration {
+	if it.CeilingS > 0 {
+		return time.Duration(it.CeilingS) * time.Second
+	}
+	switch it.Tier {
+	case "standard", "sensitive":
 		return 0
-	case "sensitive":
-		return 7 * 24 * time.Hour
-	default: // top, and any tier this build does not know: the strictest
+	default:
 		return 24 * time.Hour
 	}
 }
@@ -266,11 +280,13 @@ func ceilingText(d time.Duration) string {
 	return d.String()
 }
 
-// checkCeiling refuses d above tier's ceiling (the agent and the server
-// refuse it too; this says so before anything is sent).
-func checkCeiling(ref, tier string, d time.Duration) error {
-	if c := teamCeiling(tier); c > 0 && d > c {
-		return fmt.Errorf("--for %s is above the %s tier's ceiling of %s for %s", d, clean(tier), ceilingText(c), clean(ref))
+// checkCeiling refuses d above the ceiling of the item it's for (the
+// agent and the server refuse it too; this says so before anything is
+// sent).
+func checkCeiling(ref string, it agent.TeamItemInfo, d time.Duration) error {
+	if c := teamCeiling(it); c > 0 && d > c {
+		return fmt.Errorf("--for %s is above the ceiling of %s the team's policy sets for the %s tier, for %s",
+			d, ceilingText(c), clean(it.Tier), clean(ref))
 	}
 	return nil
 }
@@ -727,7 +743,26 @@ func teamPrintStatus(e *Env, c teamAgent) error {
 	for _, a := range st.Alarms {
 		fmt.Fprintf(e.Stdout, "ALARM: %s\n", clean(a))
 	}
+	if len(st.Stuck) > 0 {
+		fmt.Fprintln(e.Stdout, "Stuck (too few admins to approve new grants; grants already made keep working; add an admin to the scope):")
+		for _, s := range st.Stuck {
+			fmt.Fprintf(e.Stdout, "  %s\n", clean(s))
+		}
+	}
+	printRerequest(e, st.Rerequest)
 	return nil
+}
+
+// printRerequest says which grants a stricter policy dropped: the member
+// asks for access again.
+func printRerequest(e *Env, l []string) {
+	if len(l) == 0 {
+		return
+	}
+	fmt.Fprintln(e.Stdout, "Grants dropped because a stricter policy now needs more approvals; request access again (`coffer team request`):")
+	for _, s := range l {
+		fmt.Fprintf(e.Stdout, "  %s\n", clean(s))
+	}
 }
 
 // waitingText says that n log entries on the server are not yet in a
@@ -740,13 +775,15 @@ func waitingText(n uint64) string {
 
 func teamPrintSync(e *Env, c teamAgent) error {
 	var r struct {
-		LogSize  uint64 `json:"log_size"`
-		Granted  int    `json:"granted"`
-		Removed  int    `json:"removed"`
-		Requests int    `json:"requests"`
-		Joins    int    `json:"joins"`
-		Alarms   int    `json:"alarms"`
-		Waiting  uint64 `json:"waiting"`
+		LogSize   uint64   `json:"log_size"`
+		Granted   int      `json:"granted"`
+		Removed   int      `json:"removed"`
+		Requests  int      `json:"requests"`
+		Joins     int      `json:"joins"`
+		Alarms    int      `json:"alarms"`
+		Waiting   uint64   `json:"waiting"`
+		Stuck     []string `json:"stuck"`
+		Rerequest []string `json:"rerequest"`
 	}
 	if _, err := c.Team("team-sync", nil, nil, &r); err != nil {
 		return err
@@ -759,6 +796,10 @@ func teamPrintSync(e *Env, c teamAgent) error {
 	if r.Alarms > 0 {
 		fmt.Fprintf(e.Stdout, "ALARM: %d witness alarms: see `coffer team status`\n", r.Alarms)
 	}
+	if len(r.Stuck) > 0 {
+		fmt.Fprintf(e.Stdout, "%d tier(s) stuck: see `coffer team status`\n", len(r.Stuck))
+	}
+	printRerequest(e, r.Rerequest)
 	return nil
 }
 
@@ -1012,14 +1053,127 @@ func teamPropose(change string, nargs int) func(*Env, []string) error {
 				a["scope"] = *scope
 			}
 		}
-		var p agent.PendingInfo
-		if _, err := teamDo(e, "team-propose", a, nil, &p); err != nil {
-			return err
-		}
-		fmt.Fprintf(e.Stdout, "Proposed: %s\nid %s\n", clean(p.Change), clean(p.ID))
-		fmt.Fprintln(e.Stdout, "A second admin must run `coffer team cosign ID` within 7 days.")
-		return nil
+		return teamProposeSend(e, a)
 	}
+}
+
+// teamProposeSend sends a team-propose and prints what was proposed and
+// how the second admin co-signs.
+func teamProposeSend(e *Env, a map[string]string) error {
+	var p agent.PendingInfo
+	if _, err := teamDo(e, "team-propose", a, nil, &p); err != nil {
+		return err
+	}
+	fmt.Fprintf(e.Stdout, "Proposed: %s\nid %s\n", clean(p.Change), clean(p.ID))
+	fmt.Fprintln(e.Stdout, "A second admin must run `coffer team cosign ID` within 7 days.")
+	return nil
+}
+
+// ---- approval policy (§6.5) ----
+
+func teamPolicy(e *Env, args []string) error {
+	pos, err := parse(teamFlags(e, "policy"), args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 1 {
+		return teamUsage("policy")
+	}
+	a := map[string]string{}
+	if len(pos) == 1 && pos[0] != "" {
+		a["scope"] = pos[0]
+	}
+	var l []agent.PolicyInfo
+	if _, err := teamDo(e, "team-policy", a, nil, &l); err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(e.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "SCOPE\tTIER\tAPPROVALS\tCEILING\tREASON\tADMINS")
+	stuck := 0
+	for _, p := range l {
+		reason := "optional"
+		if p.ReasonRequired {
+			reason = "required"
+		}
+		admins := strconv.Itoa(p.Admins)
+		if p.Stuck {
+			admins += " (stuck: needs " + strconv.Itoa(p.K+1) + ")"
+			stuck++
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\t%s\n", clean(p.Scope), clean(p.Tier), p.K, policyCeilingText(p.Ceiling), reason, admins)
+	}
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	if stuck > 0 {
+		fmt.Fprintf(e.Stdout, "%s: no new grants can be approved there until the scope has more admins; grants already made keep working.\n",
+			stuckCount(stuck))
+	}
+	return nil
+}
+
+// policyCeilingText says a PolicyInfo ceiling ("until-revoked", or a Go
+// duration) in words.
+func policyCeilingText(s string) string {
+	if s == "until-revoked" {
+		return "until revoked"
+	}
+	if d, err := time.ParseDuration(s); err == nil && d > 0 {
+		return ceilingText(d)
+	}
+	return clean(s)
+}
+
+// stuckCount is "1 tier stuck" / "N tiers stuck".
+func stuckCount(n int) string {
+	if n == 1 {
+		return "1 tier stuck"
+	}
+	return fmt.Sprintf("%d tiers stuck", n)
+}
+
+func teamPolicySet(e *Env, args []string) error {
+	fs := teamFlags(e, "policy set")
+	k := fs.Int("k", 0, "approvals needed per grant (`N`, at most the scope's admins minus one)")
+	ceiling := fs.String("ceiling", "", "the longest a grant may last (`DUR`: 8h, 2d; whole seconds)")
+	untilRevoked := fs.Bool("until-revoked", false, "no ceiling (standard tier only)")
+	reasonReq := fs.Bool("reason-required", false, "an approval must give a reason")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 2 || pos[0] == "" || (pos[1] != "standard" && pos[1] != "sensitive") {
+		return teamUsage("policy set")
+	}
+	if *ceiling != "" && *untilRevoked {
+		return usagef("--ceiling and --until-revoked exclude each other")
+	}
+	a := map[string]string{"change": "policy-set", "scope": pos[0], "tier": pos[1]}
+	setK := false
+	fs.Visit(func(f *flag.Flag) { setK = setK || f.Name == "k" })
+	if setK {
+		if *k < 1 {
+			return usagef("--k wants a number of approvals of at least 1, got %d", *k)
+		}
+		a["k"] = strconv.Itoa(*k)
+	}
+	switch {
+	case *untilRevoked:
+		a["ceiling"] = "until-revoked"
+	case *ceiling != "":
+		d, err := teamDuration(*ceiling)
+		if err != nil {
+			return usagef("--ceiling wants a positive duration of whole seconds like 8h or 2d, got %q", *ceiling)
+		}
+		if d%time.Second != 0 {
+			return usagef("--ceiling wants whole seconds, got %q", *ceiling)
+		}
+		a["ceiling"] = d.String()
+	}
+	if *reasonReq {
+		a["reason-required"] = "1"
+	}
+	return teamProposeSend(e, a)
 }
 
 func teamPrintPending(e *Env, c teamAgent) error {
@@ -1042,10 +1196,27 @@ func teamCosign(e *Env, args []string) error {
 	if len(pos) != 1 || pos[0] == "" {
 		return teamUsage("cosign")
 	}
+	c, err := teamConnect(e)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	// What is being signed, as the agent describes it (a policy: the
+	// current one next to the proposed), is printed before the agent's own
+	// confirmation prompt. The CLI never answers that prompt.
+	var pending []agent.PendingInfo
+	if _, err := c.Team("team-pending", nil, nil, &pending); err == nil {
+		for _, p := range pending {
+			if p.ID == pos[0] {
+				fmt.Fprintf(e.Stdout, "Change to co-sign: %s\n    proposed by %s; confirm it in the prompt that follows.\n",
+					clean(p.Change), clean(p.Proposer))
+			}
+		}
+	}
 	var r struct {
 		LogEntry uint64 `json:"log_entry"`
 	}
-	if _, err := teamDo(e, "team-cosign", map[string]string{"id": pos[0]}, nil, &r); err != nil {
+	if _, err := c.Team("team-cosign", map[string]string{"id": pos[0]}, nil, &r); err != nil {
 		return err
 	}
 	fmt.Fprintf(e.Stdout, "Co-signed: appended as log entry %d.\n", r.LogEntry)
@@ -1185,7 +1356,7 @@ func teamRequest(e *Env, args []string) error {
 		return err
 	}
 	if found {
-		if err := checkCeiling(pos[0], it.Tier, d); err != nil {
+		if err := checkCeiling(pos[0], it, d); err != nil {
 			return err
 		}
 	}
@@ -1218,8 +1389,42 @@ func teamPrintRequests(e *Env, c teamAgent) error {
 		if q.Reason != "" {
 			fmt.Fprintf(e.Stdout, "    reason: %s\n", clean(q.Reason))
 		}
+		if line := approvalsLine(q); line != "" {
+			fmt.Fprintf(e.Stdout, "    %s\n", line)
+		}
 	}
 	return nil
+}
+
+// approvalsLine says how far a request's pending grant is (empty: no
+// approval yet). A request this admin approved already is waiting for
+// another admin and is not offered for approval again.
+func approvalsLine(q agent.RequestInfo) string {
+	if q.Approvals == 0 && !q.Mine {
+		return ""
+	}
+	line := fmt.Sprintf("approved %d", q.Approvals)
+	if q.Need > 0 {
+		line += fmt.Sprintf("/%d", q.Need)
+	}
+	if len(q.Approvers) > 0 {
+		names := make([]string, len(q.Approvers))
+		for i, a := range q.Approvers {
+			names[i] = clean(a)
+		}
+		line += " by " + strings.Join(names, ", ")
+	}
+	if q.Mine {
+		line += "; you approved it: waiting for"
+		if more := q.Need - q.Approvals; q.Need > 0 && more > 0 {
+			line += fmt.Sprintf(" %d more approval(s) from other admins", more)
+		} else {
+			line += " another admin"
+		}
+	} else if q.Need > q.Approvals {
+		line += fmt.Sprintf("; needs %d more: `coffer team approve %s` adds yours", q.Need-q.Approvals, clean(q.ID))
+	}
+	return line
 }
 
 func teamApprove(e *Env, args []string) error {
@@ -1259,31 +1464,67 @@ func teamApprove(e *Env, args []string) error {
 			return err
 		}
 		if found {
-			if err := checkCeiling("request "+pos[0], it.Tier, d); err != nil {
+			if err := checkCeiling("request "+pos[0], it, d); err != nil {
 				return err
 			}
 		}
+		if q.Mine {
+			return fmt.Errorf("you approved request %s already%s; another admin must run `coffer team approve %s`",
+				clean(pos[0]), approvedOfText(q), clean(pos[0]))
+		}
 	}
-	a := map[string]string{"request": pos[0], "duration": d.String(), "uses": "1"}
-	if *unlimited {
+	a := map[string]string{"request": pos[0], "duration": d.String()}
+	switch {
+	case *unlimited:
 		a["uses"] = "0"
-		fmt.Fprintf(e.Stderr, "WARNING: --unlimited: the member may use the item any number of times for %s, from a copy kept "+
-			"on their device; a revoke takes effect only at their next sync.\n", d)
+	case *once:
+		a["uses"] = "1"
+	case !*edit:
+		// No term flag: join the pending grant on its terms. The agent
+		// reads a missing join=1 as "default terms given" and would
+		// refuse against a pending grant with other terms.
+		a["join"] = "1"
 	}
 	if *edit {
 		a["edit"] = "1"
+		if _, ok := a["uses"]; !ok {
+			a["uses"] = "1" // as before: --edit alone is one use with edit rights
+		}
+	}
+	if *unlimited {
+		fmt.Fprintf(e.Stderr, "WARNING: --unlimited: the member may use the item any number of times for %s, from a copy kept "+
+			"on their device; a revoke takes effect only at their next sync.\n", d)
 	}
 	if *reason != "" {
 		a["reason"] = *reason
 	}
 	var r struct {
-		Grant string `json:"grant"`
+		Grant     string `json:"grant"`
+		Approvals int    `json:"approvals"`
+		Need      int    `json:"need"`
 	}
 	if _, err := c.Team("team-approve", a, nil, &r); err != nil {
 		return err
 	}
-	fmt.Fprintf(e.Stdout, "Grant %s delivered.\n", clean(r.Grant))
+	switch {
+	case r.Need > 1 && r.Approvals < r.Need:
+		fmt.Fprintf(e.Stdout, "Approval recorded (%d of %d); another admin must run `coffer team approve %s`.\n",
+			r.Approvals, r.Need, clean(pos[0]))
+	case r.Need > 1:
+		fmt.Fprintf(e.Stdout, "Grant %s complete (%d of %d) and delivered.\n", clean(r.Grant), r.Approvals, r.Need)
+	default:
+		fmt.Fprintf(e.Stdout, "Grant %s delivered.\n", clean(r.Grant))
+	}
 	return nil
+}
+
+// approvedOfText is " (approved 1 of 2)" for a request with a pending
+// grant.
+func approvedOfText(q agent.RequestInfo) string {
+	if q.Need > 0 {
+		return fmt.Sprintf(" (%d of %d)", q.Approvals, q.Need)
+	}
+	return ""
 }
 
 func teamPrintGrants(e *Env, c teamAgent) error {
@@ -1292,7 +1533,7 @@ func teamPrintGrants(e *Env, c teamAgent) error {
 		return err
 	}
 	tw := tabwriter.NewWriter(e.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "GRANT\tITEM\tVERSION\tUSES\tRIGHTS\tUNTIL")
+	fmt.Fprintln(tw, "GRANT\tITEM\tVERSION\tUSES\tRIGHTS\tUNTIL\tAPPROVED BY")
 	for _, g := range l {
 		name := g.Name
 		if name == "" {
@@ -1306,8 +1547,12 @@ func teamPrintGrants(e *Env, c teamAgent) error {
 		if g.Edit {
 			rights = "use+edit"
 		}
-		fmt.Fprintf(tw, "%s\t%s/%s\t%d\t%s\t%s\t%s\n", clean(g.ID), clean(g.Scope), clean(name), g.V, uses, rights,
-			g.NotAfter.Local().Format(time.RFC3339))
+		approvers := make([]string, len(g.Approvers))
+		for i, a := range g.Approvers {
+			approvers[i] = clean(a)
+		}
+		fmt.Fprintf(tw, "%s\t%s/%s\t%d\t%s\t%s\t%s\t%s\n", clean(g.ID), clean(g.Scope), clean(name), g.V, uses, rights,
+			g.NotAfter.Local().Format(time.RFC3339), strings.Join(approvers, ", "))
 	}
 	if err := tw.Flush(); err != nil {
 		return err
