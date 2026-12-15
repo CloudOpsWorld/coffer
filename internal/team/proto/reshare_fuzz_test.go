@@ -13,7 +13,7 @@ func jobListSeed() JobList {
 	return JobList{Jobs: []Job{
 		{From: []byte("from"), To: []byte("to"), Senders: [][32]byte{{1}, {2}}, MustDerive: true},
 		{From: []byte("f"), To: []byte("t"), MustSend: true},
-	}}
+	}, More: true}
 }
 
 func FuzzUnmarshalJobList(f *testing.F) {
@@ -98,10 +98,18 @@ func TestReshareBounds(t *testing.T) {
 			t.Errorf("%s accepted", name)
 		}
 	}
-	flag := jobListSeed().Marshal()
-	flag[len(flag)-1] = 2 // MustDerive of the last job
-	if _, err := UnmarshalJobList(flag); err == nil {
-		t.Error("bad flag accepted")
+	for _, at := range []int{1, 2} { // More, then MustDerive of the last job
+		flag := jobListSeed().Marshal()
+		flag[len(flag)-at] = 2
+		if _, err := UnmarshalJobList(flag); err == nil {
+			t.Errorf("bad flag %d from the end accepted", at)
+		}
+	}
+	if l, err := UnmarshalJobList(jobListSeed().Marshal()); err != nil || !l.More || len(l.Jobs) != 2 {
+		t.Errorf("More lost: %+v %v", l, err)
+	}
+	if n := big.Size(); n != maxJob || len(JobList{Jobs: []Job{big}}.Marshal()) != JobListOverhead+n {
+		t.Errorf("Job.Size %d, maxJob %d", n, maxJob)
 	}
 	var e wire.Enc
 	e.U32(MaxJobs + 1)

@@ -1150,7 +1150,8 @@ const (
 // GrantView is the GetGrant response: a grant as the server holds it, for
 // the caller. Complete means the grant has the approvals it needs; Need is
 // how many it needs now (max(policy k, the epoch's K)). Senders is the
-// epoch's frozen sender metadata (P2-17; empty for epoch 0). Request is
+// epoch's frozen sender metadata, ascending (P2-17; empty for epoch 0
+// and an epoch no longer kept). Request is
 // the member's signed request (Signed empty: the server no longer holds
 // it), and Approvals the signed approvals, each with only the caller's
 // envelope.
@@ -1186,7 +1187,7 @@ func (r GrantView) Marshal() []byte {
 }
 
 // UnmarshalGrantView strictly decodes a GrantView: at most MaxShares
-// senders and 1 to MaxShares approvals, each Reasoned with at most one
+// senders in strictly ascending order and 1 to MaxShares approvals, each Reasoned with at most one
 // envelope, no trailing bytes.
 func UnmarshalGrantView(b []byte) (GrantView, error) {
 	d := wire.NewDec(b, MaxGrantView)
@@ -1201,6 +1202,10 @@ func UnmarshalGrantView(b []byte) (GrantView, error) {
 	for i := uint32(0); i < n && d.Err() == nil; i++ {
 		var s [32]byte
 		copy(s[:], d.Fixed(32))
+		if i > 0 && bytes.Compare(r.Senders[i-1][:], s[:]) >= 0 {
+			d.Fail(errSendersOrder)
+			break
+		}
 		r.Senders = append(r.Senders, s)
 	}
 	switch d.U8() {
@@ -1301,9 +1306,12 @@ const (
 	// MaxJobs is the most jobs one JobList carries. A job of two maximal
 	// defs and MaxShares senders is about 6.3 KiB, so a list of MaxJobs
 	// such jobs would not fit one frame: the server stops adding jobs
-	// before the frame is full, and the agent asks again after its next
-	// sync.
+	// before the frame is full and sets More, and the agent asks again
+	// once it has done the jobs it got (a done job is no longer listed).
 	MaxJobs = 256
+	// JobListOverhead is the encoded size of a JobList without its jobs:
+	// the count and More.
+	JobListOverhead = 4 + 1
 	// maxJob is the largest encoded Job.
 	maxJob = 4 + items.MaxShareDef + 4 + items.MaxShareDef + 4 + items.MaxShares*32 + 1 + 1
 	// maxSubShareList is the largest encoded SubShareList: MaxShares
@@ -1328,8 +1336,15 @@ type Job struct {
 	MustDerive bool
 }
 
-// JobList is the ReshareJobs response, at most MaxJobs jobs.
-type JobList struct{ Jobs []Job }
+// Size is j's encoded size in a JobList.
+func (j Job) Size() int { return 4 + len(j.From) + 4 + len(j.To) + 4 + 32*len(j.Senders) + 1 + 1 }
+
+// JobList is the ReshareJobs response, at most MaxJobs jobs. More means
+// the server left jobs out to stay within one frame (or MaxJobs).
+type JobList struct {
+	Jobs []Job
+	More bool
+}
 
 func (r JobList) Marshal() []byte {
 	var e wire.Enc
@@ -1344,14 +1359,16 @@ func (r JobList) Marshal() []byte {
 		putBool(&e, j.MustSend)
 		putBool(&e, j.MustDerive)
 	}
+	putBool(&e, r.More)
 	return e.Out()
 }
 
 // UnmarshalJobList strictly decodes a JobList: at most MaxJobs jobs within
 // one frame, each with non-empty defs within items.MaxShareDef and at most
-// items.MaxShares senders in strictly ascending order, no trailing bytes.
+// items.MaxShares senders in strictly ascending order, a 0/1 More, no
+// trailing bytes.
 func UnmarshalJobList(b []byte) (JobList, error) {
-	d := wire.NewDec(b, min(MaxFrame, 4+MaxJobs*maxJob))
+	d := wire.NewDec(b, min(MaxFrame, JobListOverhead+MaxJobs*maxJob))
 	n := d.U32()
 	if n > MaxJobs {
 		return JobList{}, wire.ErrTooLong
@@ -1379,6 +1396,7 @@ func UnmarshalJobList(b []byte) (JobList, error) {
 		}
 		r.Jobs = append(r.Jobs, j)
 	}
+	r.More = getBool(d)
 	if err := d.Done(); err != nil {
 		return JobList{}, err
 	}

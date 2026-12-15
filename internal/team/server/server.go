@@ -187,6 +187,7 @@ type Server struct {
 	rotateDue  time.Time
 	dueSaved   bool // rotateDue is on disk
 	everMember map[[32]byte]bool
+	idx        map[[16]byte]*jobItem // the re-share job index: each item's current version (reshare.go)
 
 	view atomic.Pointer[peerView]
 	keys atomic.Pointer[[][]byte]
@@ -254,6 +255,7 @@ func New(cfg Config) (*Server, error) {
 		cfg: cfg, now: cfg.Now,
 		nodeID:     wire.KeyID(cfg.NodeKey.Public().(ed25519.PublicKey)),
 		everMember: make(map[[32]byte]bool),
+		idx:        make(map[[16]byte]*jobItem),
 		sessions:   make(map[*transport.Conn]*sessInfo),
 		perPeer:    make(map[[32]byte]int),
 
@@ -363,6 +365,7 @@ func (s *Server) load() error {
 		_ = s.scheduleRotation(later(s.now(), coverBy)) // on failure, load sees it again
 	}
 	s.handovers = hs
+	s.rebuildJobs(s.now())
 	// A crash between an admission's append and its invite's record:
 	// mark the invites of current members admitted now.
 	if s.cur != nil {
@@ -844,6 +847,7 @@ func (s *Server) tickLocked(now time.Time) {
 		return
 	}
 	s.retryOutbox()
+	s.planReshare(now) // retries a job change that failed
 	s.dropStaleGrants(now)
 	cur := s.knock[len(s.knock)-1]
 	if !now.Before(time.Unix(cur.Created, 0).Add(KnockRotation)) || (!s.rotateDue.IsZero() && !now.Before(s.rotateDue)) {
@@ -926,6 +930,7 @@ var allowed = map[class]map[uint16]bool{
 		proto.TypeInvite: true, proto.TypeKnockKey: true, proto.TypeMailAck: true,
 		proto.TypePropose: true, proto.TypePending: true, proto.TypeCoSignEntry: true, proto.TypeListItems: true,
 		proto.TypeInviteCancel: true, proto.TypeGetShare: true, proto.TypeGetGrant: true, proto.TypePendingGrants: true,
+		proto.TypeReshareJobs: true, proto.TypePostSubShares: true, proto.TypeGetSubShares: true, proto.TypePostShare: true,
 	},
 	classWitness: {
 		proto.TypeGetLog: true, proto.TypeGetHead: true, proto.TypeGetProofs: true, proto.TypeCoSign: true,
@@ -1029,6 +1034,14 @@ func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []b
 		resp, perr = s.getGrant(ss, body, now)
 	case proto.TypePendingGrants:
 		resp = s.pendingGrants(ss, now)
+	case proto.TypeReshareJobs:
+		resp = s.reshareJobs(ss)
+	case proto.TypePostSubShares:
+		perr = s.postSubShares(ss, body)
+	case proto.TypeGetSubShares:
+		resp, perr = s.getSubShares(ss, body)
+	case proto.TypePostShare:
+		perr = s.postShare(ss, body, now)
 	}
 	// A stranger session carries one attempt: a Bootstrap (which, if it
 	// succeeds, allows one AppendLog) or a JoinRequest; it ends after it

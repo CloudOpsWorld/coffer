@@ -63,8 +63,12 @@ func itemErr(err error, complete bool) *proto.Error {
 		code = proto.CodeNotAdmin
 	case errors.Is(err, items.ErrNotImplemented):
 		code = proto.CodeNotImplemented
-	case errors.Is(err, items.ErrMalformed):
+	case errors.Is(err, items.ErrMalformed): // before ErrBadVersion, which may wrap it
 		code = proto.CodeMalformed
+	case errors.Is(err, items.ErrBadVersion):
+		code = proto.CodeRefused // a version, share def, record or sub-share that does not check
+	case errors.Is(err, items.ErrOpen):
+		code = proto.CodeRefused
 	}
 	return proto.Errf(code, "%v", err)
 }
@@ -159,6 +163,11 @@ func (s *Server) appendEntry(e teamlog.Entry, raw []byte, now time.Time) ([]byte
 	if ns.WitnessEpoch > pubEpoch+1 || (s.pub == nil && ns.WitnessEpoch > 0) {
 		return nil, proto.Errf(proto.CodeHeadPending, "append: a witness change waits for the next co-signed head")
 	}
+	// P2-9: no current version may lose the holders its complete epoch
+	// needs before its re-share completes.
+	if perr := s.reshareGate(ns); perr != nil {
+		return nil, perr
+	}
 	idx, err := s.st.AppendLog(e)
 	if err != nil {
 		return nil, internal("append", err)
@@ -175,6 +184,7 @@ func (s *Server) appendEntry(e teamlog.Entry, raw []byte, now time.Time) ([]byte
 		_ = s.st.DropPending(p.ID) // a leftover is stale and refused by Apply
 	}
 	s.noteMembers(ns)
+	s.planReshare(now) // the admins or a policy may have changed (P2-13)
 	if old != nil {
 		admitted := false
 		for id := range ns.Members {
@@ -433,8 +443,8 @@ func (s *Server) putVersion(ss *session, body []byte, now time.Time) *proto.Erro
 	if err != nil {
 		return itemErr(err, editGrant != nil)
 	}
-	// A non-admin's edit grant is also bound to prev's stored share
-	// definition (items.CheckGrantDef).
+	// A non-admin's edit grant is also bound to the def of prev's current
+	// complete epoch (items.CheckGrantDef).
 	if editGrant != nil && prev != nil && !s.isAdminOf(ss.id, acc.Scope) {
 		if perr := s.validGrantOn(*prev, editApps, now, true); perr != nil {
 			return perr
@@ -479,6 +489,13 @@ func (s *Server) putVersion(ss *session, body []byte, now time.Time) *proto.Erro
 	if err != nil {
 		return internal("put version", err)
 	}
+	// The new version supersedes prev: prev's job ends and its pending
+	// grants can no longer complete.
+	if err := s.indexItem(acc.ItemID); err != nil {
+		s.logf("put version: job index: %v", err)
+	}
+	s.planReshare(now)
+	s.dropStalePending(acc.ItemID, now)
 	return nil
 }
 
@@ -520,8 +537,11 @@ func (s *Server) getVersion(ss *session, body []byte) ([]byte, *proto.Error) {
 }
 
 // getShare serves the caller's own share record of a version (V 0: the
-// current one) in its current complete epoch, with that epoch's def. Any
-// other caller, or a version the caller cannot see, gets CodeNotFound.
+// current one) in its current complete epoch, with that epoch's def; the
+// records of an epoch in progress or of a superseded one are never served
+// (the store serves only the current epoch's). A caller who is not an
+// admin of the scope now, or a version the caller cannot see, gets
+// CodeNotFound.
 func (s *Server) getShare(ss *session, body []byte) ([]byte, *proto.Error) {
 	r, err := proto.UnmarshalGetVersion(body)
 	if err != nil {
@@ -533,7 +553,7 @@ func (s *Server) getShare(ss *session, body []byte) ([]byte, *proto.Error) {
 	}
 	notFound := proto.Errf(proto.CodeNotFound, "get share: no share of yours for this version")
 	ver, ok := s.versionBody(r.ItemID, v)
-	if !ok || !s.inScope(ss.id, ver.Scope) {
+	if !ok || !s.isAdminOf(ss.id, ver.Scope) {
 		return nil, notFound
 	}
 	epoch, err := s.st.ShareEpoch(r.ItemID, v)
@@ -557,9 +577,10 @@ func (s *Server) currentVersion(item [16]byte) (items.Version, bool) {
 }
 
 // validGrantOn is items.ValidGrant of apps for ver on the current state at
-// t, bound with items.CheckGrantDef to the stored share definition of
-// ver's epoch: the K that sets the number of approvals needed is the
-// definition's, never the approvals' claim. complete is the stored
+// t, bound with items.CheckGrantDef to the def of ver's current complete
+// share epoch: the K that sets the number of approvals needed is the
+// definition's, never the approvals' claim, and a grant of an older epoch
+// is no grant (CodeNoGrant: the version was re-shared). complete is the stored
 // grant's Complete flag (itemErr).
 func (s *Server) validGrantOn(ver items.Version, apps []wire.Signed, t time.Time, complete bool) *proto.Error {
 	_, perr := s.grantOn(ver, apps, t, false, complete)
@@ -578,14 +599,19 @@ func (s *Server) grantOn(ver items.Version, apps []wire.Signed, t time.Time, pen
 	if err != nil {
 		return items.Grant{}, itemErr(err, complete)
 	}
-	sv, err := s.st.GetVersion(ver.ItemID, ver.V)
-	if err != nil {
+	epoch, defB, err := s.st.CurrentDef(ver.ItemID, ver.V)
+	if errors.Is(err, store.ErrNotFound) {
 		return items.Grant{}, proto.Errf(proto.CodeNoGrant, "grant: no such version")
 	}
-	wipe(sv.W)
-	def, err := items.UnmarshalShareDef(sv.Def)
 	if err != nil {
 		return items.Grant{}, internal("grant", err)
+	}
+	def, err := items.UnmarshalShareDef(defB)
+	if err != nil {
+		return items.Grant{}, internal("grant", err)
+	}
+	if g.Epoch != epoch {
+		return items.Grant{}, proto.Errf(proto.CodeNoGrant, "grant: the approvals are of share epoch %d; the version was re-shared to epoch %d (request again)", g.Epoch, epoch)
 	}
 	if err := items.CheckGrantDef(ver, def, g); err != nil {
 		return items.Grant{}, itemErr(err, complete)
@@ -609,13 +635,14 @@ func (s *Server) currentEpoch(item [16]byte, v uint64) (uint32, error) {
 
 // pendingStale reports whether g is a pending grant that can no longer
 // complete, and so counts as absent (P2-10, PF-10): older than
-// PendingLife, past its earliest NotAfter, or of an epoch that is no
-// longer its version's current one. A complete grant is never stale.
+// PendingLife, past its earliest NotAfter, of a version that is no longer
+// the item's current one, or of an epoch that is no longer its version's
+// current one. A complete grant is never stale.
 func (s *Server) pendingStale(g store.Grant, now time.Time) bool {
 	if g.Complete {
 		return false
 	}
-	if !now.Before(time.Unix(g.Created, 0).Add(PendingLife)) || now.Unix() >= g.NotAfter {
+	if !now.Before(time.Unix(g.Created, 0).Add(PendingLife)) || now.Unix() >= g.NotAfter || s.st.CurrentV(g.ItemID) != g.V {
 		return true
 	}
 	e, err := s.currentEpoch(g.ItemID, g.V)
@@ -974,7 +1001,17 @@ func (s *Server) getGrant(ss *session, body []byte, now time.Time) ([]byte, *pro
 	if err != nil {
 		return nil, internal("get grant", err)
 	}
-	v := proto.GrantView{ID: g.ID, Complete: g.Complete, Need: max(s.cur.Policy(g.Scope, uint8(first.Tier)).K, first.K)}
+	// Need is set by the current complete epoch's K (the approvals' K once
+	// it is gone); Senders is the frozen senders of the grant's epoch, kept
+	// while it is current (P2-17, PF-4).
+	k := first.K
+	if _, defB, err := s.st.CurrentDef(g.ItemID, g.V); err == nil {
+		if def, err := items.UnmarshalShareDef(defB); err == nil {
+			k = def.K
+		}
+	}
+	v := proto.GrantView{ID: g.ID, Complete: g.Complete, Need: max(s.cur.Policy(g.Scope, uint8(first.Tier)).K, k),
+		Senders: s.st.Senders(g.ItemID, g.V, g.Epoch)}
 	if signed, envs, err := s.st.Request(first.RequestID); err == nil {
 		v.Request = proto.Reasoned{Signed: signed, Envelopes: items.EnvelopeFor(decodeEnvelopes(envs), ss.id)}
 	}

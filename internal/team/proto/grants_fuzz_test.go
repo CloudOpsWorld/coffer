@@ -50,6 +50,13 @@ func TestGrantViewBounds(t *testing.T) {
 	if _, err := UnmarshalGrantView(b); err != nil {
 		t.Fatalf("largest view: %v", err)
 	}
+	for name, ss := range map[string][][32]byte{"unsorted": {{2}, {1}}, "duplicate": {{1}, {1}}} {
+		v := grantViewSeed()
+		v.Senders = ss
+		if _, err := UnmarshalGrantView(v.Marshal()); err == nil {
+			t.Errorf("%s senders accepted", name)
+		}
+	}
 	var pl PendingGrantList
 	for range MaxPendingGrants {
 		pl.Grants = append(pl.Grants, PendingGrant{Approvals: 1})
