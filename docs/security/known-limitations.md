@@ -2685,6 +2685,27 @@ again. The admins wait for the re-share, then remove.
 - **The gate fails closed.** If the server cannot read an item's current
   version or share definition, it refuses every log entry (a storage
   error, logged) until the item can be read again, rather than skip it.
+- **The gate skips the items of a deleted scope (ruling, follow-up to
+  plan 2).** A deleted scope's items stay on the server with their last
+  complete epoch, and its policies are kept (§57), so a scope re-created
+  under that name owns them again and they may need a re-share then. But
+  no re-share can run while the scope is deleted: it has no admins, so
+  the server plans no job for its items and abandons one in progress. If
+  the gate counted those items, any removal of a team admin that would
+  leave fewer than the epoch's `K` of its holders as team admins would be
+  refused until two team admins re-created the scope and its re-share
+  completed, including the removal of an admin
+  whose device or account may be compromised. Holding that removal back
+  is worse than the loss it would prevent, so the gate does not count
+  them. The cost is availability only: if team admins who hold shares of
+  such a version are removed while the scope is deleted, and the scope is
+  re-created with fewer than the epoch's `K` of its holders as admins,
+  that version cannot be re-shared or approved again (no sender set can
+  be frozen). Nobody gains access. An admin writes a new version from the
+  credential's source (`coffer team edit`), whose shares go to the
+  current admins. To avoid it, re-create the scope and let its re-share
+  complete before removing team admins, or edit its items after
+  re-creating it. (`TestReshareGateSkipsDeletedScope` pins this.)
 
 ## 59. Smaller threshold-approval limits
 

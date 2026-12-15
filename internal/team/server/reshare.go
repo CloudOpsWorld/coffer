@@ -218,8 +218,14 @@ func adminHolders(st *teamlog.State, scope string, def items.ShareDef) int {
 // reshareGate refuses (CodeReshareFirst, not retryable) a change to ns
 // that would leave a current version's complete epoch with fewer than its
 // K holders who are admins of the scope, where the change lowers that
-// count (P2-9). A version whose scope ns deletes is not checked: its items
-// are out of everyone's reach. teamlog.Apply cannot see epochs, so this
+// count (P2-9). A version of a scope that ns does not have (deleted) is
+// not checked (known limitations §58): no re-share runs for it while the
+// scope is deleted (DefFor finds no admins), so counting it would refuse
+// any removal that leaves fewer than K of its holders as team admins, a
+// compromised admin's included, until the scope is re-created and
+// re-shared. Skipping it costs availability only: if the
+// scope is re-created with fewer than K of the epoch's holders as admins,
+// that version needs a new one (team edit). teamlog.Apply cannot see epochs, so this
 // is the server's check; clients do not repeat it. It fails closed: an
 // item with a current version that the job index lacks (its indexItem
 // failed) is read again, and if that fails too the entry is refused
