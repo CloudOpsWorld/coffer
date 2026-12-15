@@ -334,7 +334,7 @@ func (s *Server) completeJob(m *jobItem, to items.ShareDef, now time.Time) error
 func (s *Server) dropStalePending(item [16]byte, now time.Time) {
 	for _, g := range s.st.PendingGrants() {
 		if g.ItemID == item && s.pendingStale(g, now) {
-			_ = s.st.DropGrant(g.ID) // tick retries
+			_ = s.dropGrant(g.ID) // tick retries
 		}
 	}
 }
