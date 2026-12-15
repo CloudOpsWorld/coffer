@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -519,35 +520,55 @@ func TestPendingGrantCap(t *testing.T) {
 	}
 }
 
+// signedAs is a signed object by priv (a request's signer is its
+// requester).
+func signedAs(priv ed25519.PrivateKey, body string) []byte {
+	return wire.Sign(priv, "test/request", []byte(body)).Marshal()
+}
+
+func newKey(t *testing.T) ed25519.PrivateKey {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return priv
+}
+
 // TestRequests: a stored request reads back after a reopen; the same one
 // again is a no-op, another under its id ErrExists; past the cap ErrFull;
-// pruning deletes the old ones.
+// pruning and DropRequest delete them.
 func TestRequests(t *testing.T) {
 	defer func(n int) { requestCap = n }(requestCap)
 	requestCap = 2
 	dir := t.TempDir()
 	s := open(t, dir, nil)
-	if err := s.PutRequest([16]byte{1}, []byte("req1"), []byte("env1"), 100); err != nil {
-		t.Fatal(err)
+	a, b := newKey(t), newKey(t)
+	req1 := signedAs(a, "req1")
+	if added, err := s.PutRequest([16]byte{1}, req1, []byte("env1"), 100); err != nil || !added {
+		t.Fatal(added, err)
 	}
-	if err := s.PutRequest([16]byte{1}, []byte("req1"), []byte("env1"), 100); err != nil {
-		t.Fatalf("same request again: %v", err)
+	if added, err := s.PutRequest([16]byte{1}, req1, []byte("env1"), 100); err != nil || added {
+		t.Fatalf("same request again: %v %v", added, err)
 	}
-	if err := s.PutRequest([16]byte{1}, []byte("other"), nil, 100); !errors.Is(err, ErrExists) {
+	if _, err := s.PutRequest([16]byte{1}, signedAs(a, "other"), nil, 100); !errors.Is(err, ErrExists) {
 		t.Fatalf("another request under the id: %v", err)
 	}
-	if err := s.PutRequest([16]byte{2}, []byte("req2"), nil, 200); err != nil {
+	if _, err := s.PutRequest([16]byte{2}, signedAs(b, "req2"), nil, 200); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.PutRequest([16]byte{3}, []byte("req3"), nil, 300); !errors.Is(err, ErrFull) {
+	if _, err := s.PutRequest([16]byte{3}, signedAs(b, "req3"), nil, 300); !errors.Is(err, ErrFull) {
 		t.Fatalf("past the cap: %v", err)
+	}
+	if _, err := s.PutRequest([16]byte{4}, []byte("not signed"), nil, 300); err == nil {
+		t.Fatal("an unsigned request was stored")
 	}
 	s.Close()
 	s = open(t, dir, nil)
 	defer s.Close()
 	sg, env, err := s.Request([16]byte{1})
-	if err != nil || string(sg) != "req1" || string(env) != "env1" {
-		t.Fatalf("request after reopen: %q %q %v", sg, env, err)
+	if err != nil || !bytes.Equal(sg, req1) || string(env) != "env1" {
+		t.Fatalf("request after reopen: %q %v", env, err)
 	}
 	if err := s.PruneRequests(150); err != nil {
 		t.Fatal(err)
@@ -558,8 +579,55 @@ func TestRequests(t *testing.T) {
 	if _, _, err := s.Request([16]byte{2}); err != nil {
 		t.Fatalf("kept request: %v", err)
 	}
-	if err := s.PutRequest([16]byte{3}, []byte("req3"), nil, 300); err != nil {
+	if _, err := s.PutRequest([16]byte{3}, signedAs(b, "req3"), nil, 300); err != nil {
 		t.Fatal(err)
+	}
+	if err := s.DropRequest([16]byte{3}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DropRequest([16]byte{3}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second drop: %v", err)
+	}
+}
+
+// TestRequestsPerMember: one requester stops at its share
+// (ErrMemberRequests, an ErrFull) while another still stores requests;
+// the share counts again after a reopen, and a dropped or pruned request
+// gives its place back.
+func TestRequestsPerMember(t *testing.T) {
+	defer func(n int) { memberReqCap = n }(memberReqCap)
+	memberReqCap = 2
+	dir := t.TempDir()
+	s := open(t, dir, nil)
+	a, b := newKey(t), newKey(t)
+	for i := range 2 {
+		if _, err := s.PutRequest([16]byte{byte(i)}, signedAs(a, fmt.Sprint(i)), nil, int64(100+i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.PutRequest([16]byte{9}, signedAs(a, "x"), nil, 200); !errors.Is(err, ErrMemberRequests) || !errors.Is(err, ErrFull) {
+		t.Fatalf("past the member's share: %v", err)
+	}
+	if _, err := s.PutRequest([16]byte{10}, signedAs(b, "y"), nil, 200); err != nil {
+		t.Fatalf("another member: %v", err)
+	}
+	s.Close()
+	s = open(t, dir, nil)
+	defer s.Close()
+	if _, err := s.PutRequest([16]byte{9}, signedAs(a, "x"), nil, 200); !errors.Is(err, ErrMemberRequests) {
+		t.Fatalf("past the share after a reopen: %v", err)
+	}
+	if err := s.DropRequest([16]byte{0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.PutRequest([16]byte{9}, signedAs(a, "x"), nil, 200); err != nil {
+		t.Fatalf("after a drop: %v", err)
+	}
+	if err := s.PruneRequests(150); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.PutRequest([16]byte{11}, signedAs(a, "z"), nil, 200); err != nil {
+		t.Fatalf("after pruning: %v", err)
 	}
 }
 

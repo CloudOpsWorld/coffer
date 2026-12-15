@@ -10,6 +10,7 @@ import (
 	"coffer/internal/team/identity"
 	"coffer/internal/team/items"
 	"coffer/internal/team/proto"
+	"coffer/internal/team/store"
 	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
 )
@@ -48,7 +49,7 @@ func (f *fx) storeRequest(requester *identity.Identity, item [16]byte) [16]byte 
 	}
 	var none wire.Enc
 	items.EncodeEnvelopes(&none, nil)
-	if err := f.s.st.PutRequest(rid, s.Marshal(), none.Out(), f.clk.Now().Unix()); err != nil {
+	if _, err := f.s.st.PutRequest(rid, s.Marshal(), none.Out(), f.clk.Now().Unix()); err != nil {
 		f.t.Fatal(err)
 	}
 	return rid
@@ -517,5 +518,64 @@ func TestRevokePendingGrant(t *testing.T) {
 	f.ok(f.sess(f.f1), proto.TypePostApproval, postBody(a, aenv))
 	if n := f.approvalCount(id); n != 1 {
 		t.Fatalf("%d approvals after re-approving", n)
+	}
+}
+
+// postRequest has id post a request for item, with request id rid.
+func (f *fx) postRequest(id *identity.Identity, item, rid [16]byte) *proto.Error {
+	f.t.Helper()
+	req, err := items.NewRequest(id, items.Request{RequestID: rid, ItemID: item, Want: time.Hour})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	_, perr, _ := call(f.t, f.s, f.sess(id), proto.TypePostRequest, proto.Reasoned{Signed: req.Marshal()}.Marshal())
+	return perr
+}
+
+// TestStoredRequestsPerMember: one member's stored requests stop at
+// store.MaxRequestsPerMember (CodeFull) while another member's request is
+// still stored; a request no admin mailbox took is not kept; a request
+// whose grant completed is handled and gives its place back.
+func TestStoredRequestsPerMember(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	ver := f.putItem(k2Item, "ops", items.TierStandard)
+	f.s.maxHeldRequests = store.MaxRequestsPerMember + 8 // the mailbox cap is not what is tested
+	for i := range store.MaxRequestsPerMember {
+		if perr := f.postRequest(f.m1, k2Item, [16]byte{1, byte(i)}); perr != nil {
+			t.Fatalf("request %d: %v", i, perr)
+		}
+	}
+	perr := f.postRequest(f.m1, k2Item, [16]byte{2})
+	f.wantCode(perr, proto.CodeFull, "a request past the member's share")
+	if _, _, err := f.s.st.Request([16]byte{2}); err == nil {
+		t.Fatal("the refused request was stored")
+	}
+	if perr := f.postRequest(f.m2, k2Item, [16]byte{3}); perr != nil {
+		t.Fatalf("another member's request: %v", perr)
+	}
+
+	// Answered: the grant completes and the request is dropped, so m1
+	// may request again.
+	a, aenv, _ := f.mkApprovalFor(ver, f.f2, f.m1, [16]byte{1, 0}, f.clk.Now().Add(-time.Minute).Unix(), 0, items.RightsUse, time.Hour)
+	f.ok(f.sess(f.f2), proto.TypePostApproval, postBody(a, aenv))
+	if _, _, err := f.s.st.Request([16]byte{1, 0}); err == nil {
+		t.Fatal("a handled request is still stored")
+	}
+	if perr := f.postRequest(f.m1, k2Item, [16]byte{2}); perr != nil {
+		t.Fatalf("after a request was handled: %v", perr)
+	}
+
+	// Undelivered: no admin mailbox takes it, so it is not kept.
+	f.s.maxHeldRequests = 0
+	perr = f.postRequest(f.m2, k2Item, [16]byte{4})
+	f.wantCode(perr, proto.CodeFull, "an undelivered request")
+	if _, _, err := f.s.st.Request([16]byte{4}); err == nil {
+		t.Fatal("an undelivered request was kept")
+	}
+	// A retry of a request stored before keeps it, even undelivered.
+	f.wantCode(f.postRequest(f.m2, k2Item, [16]byte{3}), proto.CodeFull, "an undelivered retry")
+	if _, _, err := f.s.st.Request([16]byte{3}); err != nil {
+		t.Fatalf("an earlier request was dropped by its retry: %v", err)
 	}
 }

@@ -94,17 +94,31 @@ const (
 )
 
 // MaxPendingGrants caps the pending (incomplete) grants the store holds;
-// MaxRequests caps the stored requests.
+// MaxRequests caps the stored requests, and MaxRequestsPerMember one
+// requester's share of them (1/64), so one member cannot fill the store
+// and block every other member's requests.
 const (
-	MaxPendingGrants = 4096
-	MaxRequests      = 4096
+	MaxPendingGrants     = 4096
+	MaxRequests          = 4096
+	MaxRequestsPerMember = 64
 )
 
-// pendingCap and requestCap are the caps in force (tests lower them).
+// The caps in force (tests lower them).
 var (
-	pendingCap = MaxPendingGrants
-	requestCap = MaxRequests
+	pendingCap   = MaxPendingGrants
+	requestCap   = MaxRequests
+	memberReqCap = MaxRequestsPerMember
 )
+
+// ErrMemberRequests: the requester holds MaxRequestsPerMember stored
+// requests already.
+var ErrMemberRequests = fmt.Errorf("%w: too many stored requests from this member", ErrFull)
+
+// storedRequest is a stored request's time and requester (its signer).
+type storedRequest struct {
+	created   int64
+	requester [32]byte
+}
 
 // Version is one stored item version: the author's signed version body as
 // accepted by the server, its epoch-0 share def and share records, and W
@@ -268,8 +282,9 @@ type Store struct {
 	logN   uint64
 	items  map[[16]byte]uint64
 	grants map[[16]byte]*grantMeta
-	pendN  int                // grants not complete
-	reqs   map[[16]byte]int64 // stored requests and their time
+	pendN  int // grants not complete
+	reqs   map[[16]byte]storedRequest
+	reqN   map[[32]byte]int // stored requests per requester
 	mail   map[[32]byte]*mailbox
 	audit  map[[32]byte]uint64 // next audit sequence number
 	auditB map[[32]byte]uint64 // audit bytes held
@@ -294,7 +309,8 @@ func Open(dir string) (*Store, error) {
 		dir: dir, unlock: unlock,
 		items:  make(map[[16]byte]uint64),
 		grants: make(map[[16]byte]*grantMeta),
-		reqs:   make(map[[16]byte]int64),
+		reqs:   make(map[[16]byte]storedRequest),
+		reqN:   make(map[[32]byte]int),
 		mail:   make(map[[32]byte]*mailbox),
 		audit:  make(map[[32]byte]uint64),
 		auditB: make(map[[32]byte]uint64),
@@ -1235,11 +1251,36 @@ func (s *Store) indexRequests() error {
 		if err != nil || len(id) != 16 {
 			return fmt.Errorf("%w: unexpected request file %s", ErrCorrupt, n)
 		}
-		created, _, _, err := s.readRequest([16]byte(id))
+		created, signed, _, err := s.readRequest([16]byte(id))
 		if err != nil {
 			return err
 		}
-		s.reqs[[16]byte(id)] = created
+		sr, err := wire.UnmarshalSigned(signed)
+		if err != nil {
+			return fmt.Errorf("%w: request %x: %v", ErrCorrupt, id, err)
+		}
+		s.addRequestLocked([16]byte(id), storedRequest{created: created, requester: sr.Signer})
+	}
+	return nil
+}
+
+func (s *Store) addRequestLocked(id [16]byte, r storedRequest) {
+	s.reqs[id] = r
+	s.reqN[r.requester]++
+}
+
+// dropRequestLocked deletes a stored request's file and forgets it.
+func (s *Store) dropRequestLocked(id [16]byte) error {
+	r, ok := s.reqs[id]
+	if !ok {
+		return ErrNotFound
+	}
+	if err := os.Remove(s.requestPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	delete(s.reqs, id)
+	if s.reqN[r.requester]--; s.reqN[r.requester] <= 0 {
+		delete(s.reqN, r.requester)
 	}
 	return nil
 }
@@ -1259,38 +1300,54 @@ func (s *Store) readRequest(id [16]byte) (created int64, signed, envelopes []byt
 	return created, signed, envelopes, nil
 }
 
-// PutRequest stores a signed request and its envelope list (an
-// items.EncodeEnvelopes list) under its request id, at created (Unix
-// seconds). The same signed request again is a no-op; another one under
-// a stored id is ErrExists. Past MaxRequests it is ErrFull.
-func (s *Store) PutRequest(id [16]byte, signed, envelopes []byte, created int64) error {
+// PutRequest stores a signed request (a wire.Signed; its signer is the
+// requester) and its envelope list (an items.EncodeEnvelopes list) under
+// its request id, at created (Unix seconds); added reports a new one. The
+// same signed request again is a no-op (added false); another one under a
+// stored id is ErrExists. Past MaxRequestsPerMember of its requester's it
+// is ErrMemberRequests, past MaxRequests ErrFull.
+func (s *Store) PutRequest(id [16]byte, signed, envelopes []byte, created int64) (added bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.reqs[id]; ok {
 		_, prev, _, err := s.readRequest(id)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if bytes.Equal(prev, signed) {
-			return nil
+			return false, nil
 		}
-		return ErrExists
+		return false, ErrExists
+	}
+	sr, err := wire.UnmarshalSigned(signed)
+	if err != nil {
+		return false, fmt.Errorf("store: request: %w", err)
+	}
+	if s.reqN[sr.Signer] >= memberReqCap {
+		return false, ErrMemberRequests
 	}
 	if len(s.reqs) >= requestCap {
-		return ErrFull
+		return false, ErrFull
 	}
 	var e wire.Enc
 	e.U64(uint64(created))
 	e.Bytes(signed)
 	e.Bytes(envelopes)
 	if len(e.Out()) > maxRequestFile {
-		return fmt.Errorf("store: request of %d bytes", len(e.Out()))
+		return false, fmt.Errorf("store: request of %d bytes", len(e.Out()))
 	}
 	if err := writeAtomic(s.requestPath(id), e.Out()); err != nil {
-		return err
+		return false, err
 	}
-	s.reqs[id] = created
-	return nil
+	s.addRequestLocked(id, storedRequest{created: created, requester: sr.Signer})
+	return true, nil
+}
+
+// DropRequest deletes a stored request (ErrNotFound if there is none).
+func (s *Store) DropRequest(id [16]byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dropRequestLocked(id)
 }
 
 // Request returns a stored request and its envelope list (ErrNotFound if
@@ -1310,15 +1367,13 @@ func (s *Store) PruneRequests(before int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var errs []error
-	for id, created := range s.reqs {
-		if created >= before {
+	for id, r := range s.reqs {
+		if r.created >= before {
 			continue
 		}
-		if err := os.Remove(s.requestPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := s.dropRequestLocked(id); err != nil {
 			errs = append(errs, err)
-			continue
 		}
-		delete(s.reqs, id)
 	}
 	return errors.Join(errs...)
 }

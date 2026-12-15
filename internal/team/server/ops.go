@@ -702,14 +702,18 @@ func (s *Server) postRequest(ss *session, body []byte, now time.Time) *proto.Err
 	if !ok || !s.inScope(ss.id, ver.Scope) {
 		return proto.Errf(proto.CodeNotFound, "request: no such item")
 	}
-	// The request is kept with every envelope (PendingLife): a grant's
-	// first approval must name it, and GetGrant shows it (P2-10).
+	// The request is kept with every envelope (PendingLife, or until its
+	// grant completes): a grant's first approval must name it, and
+	// GetGrant shows it (P2-10).
 	var envs wire.Enc
 	items.EncodeEnvelopes(&envs, b.Envelopes)
-	if err := s.st.PutRequest(req.RequestID, b.Signed, envs.Out(), now.Unix()); err != nil {
+	added, err := s.st.PutRequest(req.RequestID, b.Signed, envs.Out(), now.Unix())
+	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrExists):
 			return proto.Errf(proto.CodeConflict, "request: request id in use")
+		case errors.Is(err, store.ErrMemberRequests):
+			return proto.Errf(proto.CodeFull, "request: you have %d requests waiting already; wait for them to be handled or expire", store.MaxRequestsPerMember)
 		case errors.Is(err, store.ErrFull):
 			return proto.Errf(proto.CodeFull, "request: too many requests waiting")
 		}
@@ -731,6 +735,14 @@ func (s *Server) postRequest(ss *session, body []byte, now time.Time) *proto.Err
 		}
 	}
 	if delivered == 0 {
+		// No admin holds it: it is not kept (it would take one of the
+		// member's stored requests for nothing). A request stored by an
+		// earlier post of the same bytes stays.
+		if added {
+			if err := s.st.DropRequest(req.RequestID); err != nil {
+				return internal("request", err)
+			}
+		}
 		return proto.Errf(proto.CodeFull, "request: no admin mailbox accepted it (full, or too many of yours waiting)")
 	}
 	return nil
@@ -903,6 +915,9 @@ func (s *Server) completeGrant(g store.Grant, now time.Time) *proto.Error {
 	if s.deliver(g.Grantee, proto.MailGrant, g.ID[:]) == nil {
 		s.st.DropOut(g.Grantee, proto.MailGrant, g.ID) // else tick retries
 	}
+	// The request is handled: it no longer takes one of the member's
+	// stored requests (else it is pruned after PendingLife).
+	_ = s.st.DropRequest(first.RequestID)
 	return nil
 }
 
