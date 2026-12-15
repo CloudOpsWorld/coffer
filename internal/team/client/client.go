@@ -103,6 +103,9 @@ var (
 	// (P2-17). It is the items error; Use wraps it with the share epoch and
 	// the senders the server froze for it.
 	ErrSharesCorrupt = items.ErrSharesCorrupt
+	// ErrDuplicateApprover: this admin has approved the pending grant
+	// already. It is the items error.
+	ErrDuplicateApprover = items.ErrDuplicateApprover
 )
 
 // serverErr maps a server refusal to the client's errors.
@@ -1965,12 +1968,16 @@ func (s *session) pendingSummaries() ([]proto.PendingGrant, error) {
 // this admin's current share def of it (items.CheckGrantDef), and it still
 // needs approvals. A grant that fails, or is of an older share epoch
 // (dropped by the server, PF-10), is left out. Nothing from the server's
-// summaries is shown: only the verified approvals.
-func (c *Client) PendingGrants(ctx context.Context) ([]items.Grant, error) {
+// summaries is shown: only the verified approvals. A grant this admin
+// approved already is listed with Mine set (it waits for another admin;
+// PrepareApprove and PrepareJoin refuse it). A grant on a stuck tier is
+// listed too (PrepareApprove and PrepareJoin refuse it, ErrStuck).
+func (c *Client) PendingGrants(ctx context.Context) ([]PendingGrant, error) {
 	if c.State() == nil {
 		return nil, ErrNoHead
 	}
-	var out []items.Grant
+	me := c.cfg.Keys.KeyID()
+	var out []PendingGrant
 	err := c.do(ctx, func(s *session) error {
 		sums, err := s.pendingSummaries()
 		if err != nil {
@@ -1999,7 +2006,7 @@ func (c *Client) PendingGrants(ctx context.Context) ([]items.Grant, error) {
 			k := verKey(app.ItemID, app.V)
 			h, ok := vers[k]
 			if !ok {
-				h.err = s.prepareVersion(&h.pr, app.ItemID, app.V)
+				h.err = s.prepareVersion(&h.pr, app.ItemID, app.V, false)
 				if fatalIO(h.err) {
 					return h.err
 				}
@@ -2011,12 +2018,35 @@ func (c *Client) PendingGrants(ctx context.Context) ([]items.Grant, error) {
 			pr := h.pr
 			pr.Request = items.Request{RequestID: app.RequestID, ItemID: app.ItemID, Requester: app.Grantee}
 			if err := c.checkGrantPending(&pr, view); err == nil && pr.Pending != nil {
-				out = append(out, *pr.Pending)
+				out = append(out, PendingGrant{Grant: *pr.Pending, Mine: approvedBy(pr.Pending, me)})
 			}
 		}
 		return nil
 	})
 	return out, err
+}
+
+// PendingGrant is a verified pending grant (PendingGrants). Mine: this
+// admin is one of its approvers, so it cannot join it; another admin must.
+type PendingGrant struct {
+	items.Grant
+	Mine bool
+}
+
+// approvedBy reports whether id is an approver of g.
+func approvedBy(g *items.Grant, id [32]byte) bool {
+	return slices.ContainsFunc(g.Approvals, func(a items.Approval) bool { return a.Approver == id })
+}
+
+// refuseMine refuses, before any prompt, an approval of a pending grant
+// this admin has approved already (ValidPending would refuse it with
+// ErrDuplicateApprover after the prompt).
+func (c *Client) refuseMine(pr *PendingRequest) error {
+	if pr.Pending != nil && approvedBy(pr.Pending, c.cfg.Keys.KeyID()) {
+		return fmt.Errorf("%w: you have approved this grant already (%d of %d approvals); another admin must approve it",
+			ErrDuplicateApprover, len(pr.Pending.Approvals), pr.Pending.Need)
+	}
+	return nil
 }
 
 // fatalIO reports whether err ends a session: the connection failed or
@@ -2027,14 +2057,22 @@ func fatalIO(err error) bool {
 
 // prepareVersion fetches and verifies version v of item (0: the current
 // one) and this admin's share record of it into pr, after checking that
-// this member administers the item's scope.
-func (s *session) prepareVersion(pr *PendingRequest, item [16]byte, v uint64) error {
+// this member administers the item's scope and, when approving, that the
+// tier takes new approvals (items.CheckApprovable: ErrStuck before any
+// presence prompt).
+func (s *session) prepareVersion(pr *PendingRequest, item [16]byte, v uint64, approving bool) error {
 	ver, signed, err := s.getVersion(item, v)
 	if err != nil {
 		return err
 	}
-	if !IsAdminOf(s.c.State(), s.c.cfg.Keys.KeyID(), ver.Scope) {
+	st := s.c.State()
+	if !IsAdminOf(st, s.c.cfg.Keys.KeyID(), ver.Scope) {
 		return fmt.Errorf("%w: not an admin of scope %q", ErrNotAdmin, ver.Scope)
+	}
+	if approving {
+		if err := items.CheckApprovable(st, ver.Scope, ver.Tier); err != nil {
+			return err
+		}
 	}
 	share, err := s.getShare(ver, signed)
 	if err != nil {
@@ -2091,10 +2129,13 @@ func (c *Client) PrepareJoin(ctx context.Context, requestID [16]byte) (PendingRe
 			view.ID != items.GrantIDFor(c.cfg.TeamID, pr.Request.RequestID, pr.Request.ItemID, pr.Request.Requester, app.V) {
 			return fmt.Errorf("%w: the pending grant does not answer this request", ErrRefused)
 		}
-		if err := s.prepareVersion(&pr, pr.Request.ItemID, app.V); err != nil {
+		if err := s.prepareVersion(&pr, pr.Request.ItemID, app.V, true); err != nil {
 			return err
 		}
 		if err := c.checkGrantPending(&pr, view); err != nil {
+			return err
+		}
+		if err := c.refuseMine(&pr); err != nil {
 			return err
 		}
 		if pr.Pending == nil {
@@ -2230,10 +2271,13 @@ func (c *Client) PrepareApprove(ctx context.Context, b []byte) (PendingRequest, 
 		return pr, ErrSelfApproval
 	}
 	err = c.do(ctx, func(s *session) error {
-		if err := s.prepareVersion(&pr, pr.Request.ItemID, 0); err != nil {
+		if err := s.prepareVersion(&pr, pr.Request.ItemID, 0, true); err != nil {
 			return err
 		}
-		return s.pendingOf(&pr)
+		if err := s.pendingOf(&pr); err != nil {
+			return err
+		}
+		return c.refuseMine(&pr)
 	})
 	return pr, err
 }

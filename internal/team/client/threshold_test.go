@@ -300,6 +300,9 @@ func TestPrepareJoinWithoutInbox(t *testing.T) {
 		t.Fatalf("pending grants: %+v %v", gs, err)
 	}
 	g := gs[0]
+	if g.Mine {
+		t.Fatal("bob's listing marks alice's approval as his")
+	}
 	if g.ID != first.GrantID || g.RequestID != rid || g.Grantee != tm.kid("carol") || g.ItemID != id ||
 		len(g.Approvals) != 1 || g.Approvals[0].Approver != tm.kid("alice") || g.Need != 2 {
 		t.Fatalf("pending grant: %+v", g)
@@ -337,6 +340,7 @@ func TestStuckReported(t *testing.T) {
 	id := tm.put(items.TierSensitive, "x")
 	rid := tm.ask("carol", id, time.Hour)
 	pr := tm.prepare("alice", rid)
+	tm.approve("bob", tm.prepare("bob", rid), 1) // pending: 1 of 2
 	if r := tm.sync("alice"); len(r.Stuck) != 0 {
 		t.Fatalf("stuck with 3 admins: %+v", r.Stuck)
 	}
@@ -363,6 +367,47 @@ func TestStuckReported(t *testing.T) {
 	}
 	if tp.dialed() != 0 {
 		t.Fatalf("%d dials for a refused approval", tp.dialed())
+	}
+	// Prepare refuses too, so no presence prompt is shown for it.
+	if _, err := tm.cl["alice"].PrepareApprove(ctx(t), pr.Signed); !errors.Is(err, ErrStuck) {
+		t.Fatalf("prepare approve on a stuck tier: %v", err)
+	}
+	if _, err := tm.cl["alice"].PrepareJoin(ctx(t), rid); !errors.Is(err, ErrStuck) {
+		t.Fatalf("prepare join on a stuck tier: %v", err)
+	}
+	if tp.count(proto.TypeGetShare) != 0 {
+		t.Fatal("a stuck tier was refused only after fetching the share")
+	}
+	// The pending grant is still listed (for information).
+	if gs, err := tm.cl["alice"].PendingGrants(ctx(t)); err != nil || len(gs) != 1 {
+		t.Fatalf("pending grants on a stuck tier: %+v %v", gs, err)
+	}
+}
+
+// TestRejoinOwnApprovalRefused: alice's pending approval is listed as hers
+// (Mine) to her and not to bob, and her PrepareApprove or PrepareJoin of
+// it is refused (ErrDuplicateApprover) before any prompt; bob can join.
+func TestRejoinOwnApprovalRefused(t *testing.T) {
+	tm := newOps(t, teamlog.TierStandard, 2)
+	id := tm.put(items.TierStandard, "x")
+	rid := tm.ask("carol", id, time.Hour)
+	pa := tm.prepare("alice", rid)
+	tm.approve("alice", pa, 1)
+	for n, mine := range map[string]bool{"alice": true, "bob": false} {
+		gs, err := tm.cl[n].PendingGrants(ctx(t))
+		if err != nil || len(gs) != 1 || gs[0].Mine != mine {
+			t.Fatalf("%s pending grants: %+v %v", n, gs, err)
+		}
+	}
+	if _, err := tm.cl["alice"].PrepareApprove(ctx(t), pa.Signed); !errors.Is(err, ErrDuplicateApprover) {
+		t.Fatalf("alice re-prepares her own pending approval: %v", err)
+	}
+	if _, err := tm.cl["alice"].PrepareJoin(ctx(t), rid); !errors.Is(err, ErrDuplicateApprover) {
+		t.Fatalf("alice re-joins her own pending approval: %v", err)
+	}
+	tm.approve("bob", tm.prepare("bob", rid), 1)
+	if r := tm.sync("carol"); len(r.Granted) != 1 {
+		t.Fatal("no grant")
 	}
 }
 
