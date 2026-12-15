@@ -240,3 +240,27 @@ func (l *lazyAgent) UICapture(ex bool) error {
 	}
 	return l.check(err)
 }
+
+func (l *lazyAgent) SetAppUnlock(n string, on bool) error {
+	a, err := l.get()
+	if err == nil {
+		err = a.SetAppUnlock(n, on)
+	}
+	return l.check(err)
+}
+
+func (l *lazyAgent) UnlockOnce(req string, lockPass []byte) error {
+	a, err := l.get()
+	if err == nil {
+		err = a.UnlockOnce(req, lockPass)
+	}
+	return l.check(err)
+}
+
+func (l *lazyAgent) UnlockCancel(req string) error {
+	a, err := l.get()
+	if err == nil {
+		err = a.UnlockCancel(req)
+	}
+	return l.check(err)
+}
