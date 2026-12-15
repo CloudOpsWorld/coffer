@@ -1204,14 +1204,22 @@ func teamCosign(e *Env, args []string) error {
 	// What is being signed, as the agent describes it (a policy: the
 	// current one next to the proposed), is printed before the agent's own
 	// confirmation prompt. The CLI never answers that prompt.
+	// Fail closed: a change that was not shown is never co-signed.
 	var pending []agent.PendingInfo
-	if _, err := c.Team("team-pending", nil, nil, &pending); err == nil {
-		for _, p := range pending {
-			if p.ID == pos[0] {
-				fmt.Fprintf(e.Stdout, "Change to co-sign: %s\n    proposed by %s; confirm it in the prompt that follows.\n",
-					clean(p.Change), clean(p.Proposer))
-			}
+	if _, err := c.Team("team-pending", nil, nil, &pending); err != nil {
+		return fmt.Errorf("not co-signing: cannot list the proposed changes to show you this one: %w", err)
+	}
+	shown := false
+	for _, p := range pending {
+		if p.ID == pos[0] && strings.TrimSpace(clean(p.Change)) != "" {
+			fmt.Fprintf(e.Stdout, "Change to co-sign: %s\n    proposed by %s; confirm it in the prompt that follows.\n",
+				clean(p.Change), clean(p.Proposer))
+			shown = true
 		}
+	}
+	if !shown {
+		return fmt.Errorf("not co-signing: change %s is not in `coffer team pending` with a description to show you "+
+			"(expired, or the log moved)", clean(pos[0]))
 	}
 	var r struct {
 		LogEntry uint64 `json:"log_entry"`

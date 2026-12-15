@@ -213,6 +213,7 @@ func TestTeamParse(t *testing.T) {
 			f.meta["personal"] = agent.ItemMeta{ID: "p1", Name: "personal", Type: "password",
 				Fields: []agent.FieldMeta{{Name: "password", Kind: "text", Level: "secret"}}}
 			f.reveal["p1/password"] = "pw"
+			f.data["team-pending"] = []agent.PendingInfo{{ID: "abcd", Change: "add scope", Proposer: "alice"}}
 			f.data["team-join-wait"] = map[string]any{"admitted": true, "fingerprint": "FP"}
 			f.data["team-join"] = map[string]any{"fingerprint": "FP", "team": "t"}
 			f.secrets["team-get"] = mustContent([]items.Field{{Name: "password", Secret: true, Value: []byte("pw")}})
@@ -1122,5 +1123,23 @@ func TestTeamGrantsApprovers(t *testing.T) {
 	code, out, _ := teamRun(t, f, true, "grants")
 	if code != ExitOK || !strings.Contains(out, "alice, bo?b") || strings.ContainsRune(out, 0x1b) {
 		t.Fatalf("exit %d %q", code, out)
+	}
+}
+
+// TestTeamCosignFailsClosed: if the change cannot be shown (team-pending
+// fails, the id is not listed, or it has no description) no team-cosign is
+// sent.
+func TestTeamCosignFailsClosed(t *testing.T) {
+	for name, set := range map[string]func(f *fakeTeam){
+		"pending fails": func(f *fakeTeam) { f.errs["team-pending"] = errors.New("agent busy") },
+		"not listed":    func(f *fakeTeam) { f.data["team-pending"] = []agent.PendingInfo{{ID: "other", Change: "x"}} },
+		"no text":       func(f *fakeTeam) { f.data["team-pending"] = []agent.PendingInfo{{ID: "ab12", Change: " "}} },
+	} {
+		f := newFakeTeam()
+		set(f)
+		code, _, errOut := teamRun(t, f, false, "cosign", "ab12")
+		if _, sent := f.last("team-cosign"); sent || code == ExitOK || !strings.Contains(errOut, "not co-signing") {
+			t.Errorf("%s: exit %d sent %v: %s", name, code, sent, errOut)
+		}
 	}
 }
