@@ -195,16 +195,38 @@ func readCapped(path string, max int) ([]byte, error) {
 		return nil, fmt.Errorf("coffer-desktop: open %s: %w", filepath.Base(path), err)
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, int64(max)+1))
+	st, err := f.Stat()
 	if err != nil {
-		secmem.Wipe(data)
 		return nil, fmt.Errorf("coffer-desktop: read %s: %w", filepath.Base(path), err)
 	}
-	if len(data) > max {
-		secmem.Wipe(data)
+	if st.Size() > int64(max) {
 		return nil, fmt.Errorf("coffer-desktop: %s is larger than %d bytes", filepath.Base(path), max)
 	}
-	return data, nil
+	// One buffer of the file's size (and a byte to see it grow): no grown,
+	// unwipeable copies of its contents are left behind.
+	size := int(st.Size())
+	buf := make([]byte, size+1)
+	n, err := io.ReadFull(f, buf) // the file's end gives (UnexpectedEOF or EOF, size)
+	switch {
+	case err != nil && err != io.ErrUnexpectedEOF && err != io.EOF:
+		secmem.Wipe(buf)
+		return nil, fmt.Errorf("coffer-desktop: read %s: %w", filepath.Base(path), err)
+	case err == nil || n != size:
+		secmem.Wipe(buf)
+		return nil, fmt.Errorf("coffer-desktop: %s changed while it was read", filepath.Base(path))
+	}
+	return buf[:n:n], nil
+}
+
+// wipeAll wipes and forgets every attached file not yet saved (a lock or
+// quit: none may outlive the page that attached it).
+func (s *fileStore) wipeAll() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, b := range s.files {
+		secmem.Wipe(b)
+		delete(s.files, k)
+	}
 }
 
 // TakeFile implements bridge.Host: the bytes behind token, once.

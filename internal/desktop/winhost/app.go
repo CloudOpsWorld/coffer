@@ -89,6 +89,8 @@ type App struct {
 	pageUsed      bool         // the page served a request since it was last dropped
 	onQuickPaint  func()       // tests: called on the quick window's WM_PAINT
 	onPageMessage func([]byte) // tests: each message of the main page
+	onPost        func([]byte) // tests: each reply posted to a page
+	pageGen       uint64       // bumped by every drop (a.mu): replies to an older page are wiped, not posted
 	dropping      bool         // UI thread: dropPage is recreating the pages
 	dropAgain     bool         // UI thread: another drop was asked for meanwhile
 	done          chan struct{}
@@ -102,6 +104,7 @@ type job struct {
 	msg    []byte
 	source string
 	quick  bool // from the quick page: the reply goes there
+	gen    uint64 // the page generation that asked (pageGen)
 	fn     func()
 }
 
@@ -280,6 +283,7 @@ func (a *App) tearDown() {
 		if events != nil {
 			events.Close() // ends a poll under way
 		}
+		a.files.wipeAll()
 		for _, f := range queued {
 			f() // on this thread, before the view closes: waiting workers go on
 		}
@@ -322,8 +326,11 @@ func (a *App) onMessage(msg []byte, source string) {
 // callback returns) to the worker; past the queue it answers busy at once.
 func (a *App) enqueueMessage(msg []byte, source string, quick bool) {
 	cp := append([]byte(nil), msg...)
+	a.mu.Lock()
+	gen := a.pageGen
+	a.mu.Unlock()
 	select {
-	case a.work <- job{msg: cp, source: source, quick: quick}:
+	case a.work <- job{msg: cp, source: source, quick: quick, gen: gen}:
 	default:
 		var head struct {
 			ID uint32 `json:"id"`
@@ -335,6 +342,15 @@ func (a *App) enqueueMessage(msg []byte, source string, quick bool) {
 			v.Post(out)
 		}
 	}
+}
+
+// current: the page that asked (generation gen) is still the one shown. A
+// lock made a new page since, and a reply meant for the old one (it may
+// hold a revealed value) must not reach it.
+func (a *App) current(gen uint64) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.pageGen == gen
 }
 
 // viewFor is the page a reply goes to. UI thread.
@@ -429,7 +445,7 @@ func (a *App) runJob(j job) {
 			out, _ := json.Marshal(bridge.Reply{ID: id, Code: "error", Err: "That did not work. Try again."})
 			quick := j.quick
 			a.onUI(func() {
-				if v := a.viewFor(quick); v != nil {
+				if v := a.viewFor(quick); v != nil && a.current(j.gen) {
 					v.Post(out)
 				}
 			})
@@ -445,7 +461,10 @@ func (a *App) runJob(j job) {
 	reply := a.br.Handle(j.msg, j.source, true) // WebMessageReceived is the top-level page's
 	quick := j.quick
 	if !a.onUI(func() {
-		if v := a.viewFor(quick); v != nil {
+		if v := a.viewFor(quick); v != nil && a.current(j.gen) {
+			if a.onPost != nil {
+				a.onPost(reply)
+			}
 			v.Post(reply)
 		}
 		secmem.Wipe(reply)

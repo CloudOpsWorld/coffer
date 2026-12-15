@@ -4,6 +4,7 @@ package winhost
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -174,5 +175,95 @@ func TestWorkerPanicClearsClipboard(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the worker stopped after the panic")
+	}
+}
+
+// slowRevealAgent's reveal waits until released, so a lock can come
+// while it is under way.
+type slowRevealAgent struct {
+	fakeAgent
+	entered, release chan struct{}
+}
+
+func (s *slowRevealAgent) RevealField(n, field string, lp []byte) ([]byte, agent.FieldInfo, error) {
+	close(s.entered)
+	<-s.release
+	return []byte("late-s3cret"), agent.FieldInfo{}, nil
+}
+
+// TestLockDropsReplyInFlight: a reveal answered after a lock is never
+// posted to the page made by that lock (security review: the secret would
+// land in the new renderer's memory).
+func TestLockDropsReplyInFlight(t *testing.T) {
+	cfg := testConfig(t)
+	sa := &slowRevealAgent{fakeAgent: fakeAgent{unlocked: true}, entered: make(chan struct{}), release: make(chan struct{})}
+	cfg.Connect = func() (bridge.Agent, error) { return sa, nil }
+	a := start(t, cfg)
+	var mu sync.Mutex
+	var posted [][]byte
+	a.onUIWait(func() {
+		a.onPost = func(b []byte) {
+			mu.Lock()
+			posted = append(posted, append([]byte(nil), b...))
+			mu.Unlock()
+		}
+	})
+	req := []byte(`{"id":9,"action":"reveal","args":{"item":"github","field":"password"}}`)
+	a.onUIWait(func() { a.onMessage(req, "https://app.coffer.invalid/index.html") })
+	select {
+	case <-sa.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the reveal never reached the agent")
+	}
+	a.onUIWait(a.dropPage)
+	close(sa.release)
+	done := make(chan struct{})
+	a.enqueue(func() { close(done) })
+	<-done
+	a.onUIWait(func() {}) // the reply's post, if any, has run
+	mu.Lock()
+	defer mu.Unlock()
+	for _, p := range posted {
+		if strings.Contains(string(p), "late-s3cret") {
+			t.Fatalf("a reply from before the lock reached the new page: %s", p)
+		}
+	}
+}
+
+// TestLockWipesAttachedFiles: a file attached but not yet saved is wiped
+// by a lock, not kept host-side for a later page (security review).
+func TestLockWipesAttachedFiles(t *testing.T) {
+	cfg := testConfig(t)
+	a := start(t, cfg)
+	data := []byte("attached-s3cret")
+	a.files.mu.Lock()
+	a.files.files = map[string][]byte{"tok": data}
+	a.files.mu.Unlock()
+	a.onUIWait(a.dropPage)
+	if _, ok := a.TakeFile("tok"); ok {
+		t.Fatal("an attached file outlived the lock")
+	}
+	if strings.Contains(string(data), "s3cret") {
+		t.Fatalf("the attached file's bytes were not wiped: %q", data)
+	}
+}
+
+// TestReadCappedOneBuffer: a file is read into one buffer of its size, so
+// no grown copies of it are left in memory, and an oversize file is
+// refused before it is read.
+func TestReadCappedOneBuffer(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(p, []byte("0123456789"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b, err := readCapped(p, 100)
+	if err != nil || string(b) != "0123456789" {
+		t.Fatalf("readCapped = %q, %v", b, err)
+	}
+	if cap(b) > len(b)+1 {
+		t.Fatalf("buffer of cap %d for %d bytes: not sized to the file", cap(b), len(b))
+	}
+	if _, err := readCapped(p, 9); err == nil {
+		t.Fatal("an oversize file was accepted")
 	}
 }

@@ -54,8 +54,10 @@ func (a *App) dropPage() {
 
 func (a *App) dropOnce() {
 	a.mu.Lock()
-	a.pageUsed = false // a request queued before this is answered to the new page, which ignores it
+	a.pageUsed = false
+	a.pageGen++ // replies to requests of the old page are wiped, never posted to the new one
 	a.mu.Unlock()
+	a.files.wipeAll() // files attached on the old page
 	if err := a.view.Recreate(); err != nil {
 		logf("recreate the page: %v", err)
 	}
