@@ -466,6 +466,38 @@ func TestGrantCompletedByTick(t *testing.T) {
 			t.Fatal(perr)
 		}
 	})
+	t.Run("approver removed", func(t *testing.T) {
+		// Both approvals are stored, then one approver stops being an
+		// admin of the scope: the approvals are no longer valid, and tick
+		// must not complete the grant (completeGrant runs ValidGrant on
+		// the current state before anything is queued or marked).
+		f, ver := k2(t)
+		f.addMember(f.m3, "m3", "ops")
+		f.scopeAdmin(f.m3, "ops", true) // N = 4: removing m1 leaves the tier approvable
+		rid := f.storeRequest(f.m2, k2Item)
+		nb := f.clk.Now().Add(-time.Minute).Unix()
+		a, aenv, id := f.mkApprovalFor(ver, f.f1, f.m2, rid, nb, 0, items.RightsUse, time.Hour)
+		f.ok(f.sess(f.f1), proto.TypePostApproval, postBody(a, aenv))
+		b, benv, _ := f.mkApprovalFor(ver, f.m1, f.m2, rid, nb, 0, items.RightsUse, time.Hour)
+		storeFail = func(op string) bool { return op == "approval-stored" }
+		f.refused(f.sess(f.m1), proto.TypePostApproval, postBody(b, benv), proto.CodeInternal)
+		storeFail = nil
+		if g, err := f.s.st.Grant(id); err != nil || g.Complete || len(g.Approvals) != 2 {
+			t.Fatalf("after the crash: %v, complete %v", err, g.Complete)
+		}
+		f.scopeAdmin(f.m1, "ops", false)
+		f.s.tick(f.clk.Add(time.Second))
+		f.s.tick(f.clk.Add(time.Second))
+		if g, err := f.s.st.Grant(id); err == nil && g.Complete {
+			t.Fatal("tick completed a grant whose approver is no longer an admin")
+		}
+		if n := len(f.grantMails(f.m2)); n != 0 {
+			t.Fatalf("%d grant mails", n)
+		}
+		if _, perr := f.fetchW(f.m2, id); perr == nil {
+			t.Fatal("W released for the grant")
+		}
+	})
 	t.Run("full notice queue", func(t *testing.T) {
 		f, ver := k2(t)
 		rid := f.storeRequest(f.m2, k2Item)
