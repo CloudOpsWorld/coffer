@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"coffer/internal/agent"
+	"coffer/internal/desktop/webview2"
 )
 
 // EventSource is the agent connection the app long-polls for UI events.
@@ -93,8 +94,10 @@ func (a *App) onUIEvent(e agent.UIEvent) {
 		return
 	}
 	a.onUI(func() {
-		if a.view != nil {
-			a.view.Post(b)
+		for _, v := range []*webview2.View{a.view, a.quickView} {
+			if v != nil {
+				v.Post(b)
+			}
 		}
 	})
 }

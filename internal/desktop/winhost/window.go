@@ -76,8 +76,6 @@ func (a *App) createWindows() error {
 	const (
 		wsOverlappedWindow = 0x00CF0000
 		wsPopup            = 0x80000000
-		wsCaption          = 0x00C00000
-		wsSysMenu          = 0x00080000
 		wsExToolWindow     = 0x00000080
 		wsExTopmost        = 0x00000008
 		cwUseDefault       = 0x80000000
@@ -98,8 +96,9 @@ func (a *App) createWindows() error {
 	if a.main, err = create(0, wsOverlappedWindow, a.mainClass(), "coffer", 1100, 720); err != nil {
 		return err
 	}
-	// The quick-access window (Task 13 fills it): hidden until called.
-	if a.quick, err = create(wsExToolWindow|wsExTopmost, wsPopup|wsCaption|wsSysMenu, a.quickClass(), "coffer quick access", 640, 420); err != nil {
+	// The quick-access window: borderless, topmost, no taskbar button;
+	// hidden until the hotkey.
+	if a.quick, err = create(wsExToolWindow|wsExTopmost, wsPopup, a.quickClass(), "coffer quick access", quickW, quickH); err != nil {
 		return err
 	}
 	return nil
@@ -118,6 +117,20 @@ func (a *App) handle(h windows.HWND, m uint32, w, l uintptr) (uintptr, bool) {
 		if a.view != nil {
 			a.view.Resize(clientRect(h))
 		}
+	case m == wmSize && h == a.quick:
+		if a.quickView != nil {
+			a.quickView.Resize(clientRect(h))
+		}
+	case m == wmActivate && h == a.quick:
+		if w&0xFFFF == 0 { // WA_INACTIVE: the person went elsewhere
+			a.hideQuick()
+		}
+		return 0, false
+	case m == wmPaint && h == a.quick:
+		if a.onQuickPaint != nil {
+			a.onQuickPaint()
+		}
+		return 0, false // DefWindowProc validates
 	case m == wmHotkey:
 		a.quickAccess()
 	case m == wmAppTray:

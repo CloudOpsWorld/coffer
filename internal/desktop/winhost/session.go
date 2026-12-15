@@ -40,6 +40,12 @@ func (a *App) dropPage() {
 	if err := a.view.Recreate(); err != nil {
 		logf("recreate the page: %v", err)
 	}
+	if a.quickView != nil {
+		a.hideQuick()
+		if err := a.quickView.Recreate(); err != nil {
+			logf("recreate the quick page: %v", err)
+		}
+	}
 }
 
 func logf(format string, args ...any) { log.Printf("coffer-desktop: "+format, args...) }

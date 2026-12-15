@@ -41,6 +41,12 @@ var (
 	procDestroyMenu                   = user32.NewProc("DestroyMenu")
 	procGetCursorPos                  = user32.NewProc("GetCursorPos")
 	procSetProcessDpiAwarenessContext = user32.NewProc("SetProcessDpiAwarenessContext")
+	procIsWindowVisible               = user32.NewProc("IsWindowVisible")
+	procSetWindowPos                  = user32.NewProc("SetWindowPos")
+	procMonitorFromWindow             = user32.NewProc("MonitorFromWindow")
+	procGetMonitorInfoW               = user32.NewProc("GetMonitorInfoW")
+	procGetForegroundWindow           = user32.NewProc("GetForegroundWindow")
+	procGetDpiForWindow               = user32.NewProc("GetDpiForWindow")
 
 	procShellNotifyIconW = shell32.NewProc("Shell_NotifyIconW")
 	procShellExecuteW    = shell32.NewProc("ShellExecuteW")
@@ -56,6 +62,8 @@ var (
 const (
 	wmNull                = 0x0000
 	wmSize                = 0x0005
+	wmActivate            = 0x0006
+	wmPaint               = 0x000F
 	wmClose               = 0x0010
 	wmHotkey              = 0x0312
 	wmWTSSessionChange    = 0x02B1

@@ -62,6 +62,7 @@ type App struct {
 	main       windows.HWND
 	quick      windows.HWND
 	view       *webview2.View
+	quickView  *webview2.View // quick access's own page (#quick)
 	br         *bridge.Bridge
 	agent      *lazyAgent
 	mutex      windows.Handle
@@ -71,27 +72,29 @@ type App struct {
 	trayOK     bool
 	sessionOK  bool
 
-	mu        sync.Mutex
-	notes     map[string]string // kind → note shown in Status
-	shows     int
-	closed    bool
-	uiQueue   []func()
-	work      chan job
-	files     fileStore
-	clip      clipboard.Clipboard
-	clipStop  func()
-	events    EventSource // the live event connection, closed by tearDown
-	pageUsed  bool        // the page served a request since it was last dropped
-	done      chan struct{}
-	waitErr   error
-	quitOnce  sync.Once
-	closeOnce sync.Once
+	mu           sync.Mutex
+	notes        map[string]string // kind → note shown in Status
+	shows        int
+	closed       bool
+	uiQueue      []func()
+	work         chan job
+	files        fileStore
+	clip         clipboard.Clipboard
+	clipStop     func()
+	events       EventSource // the live event connection, closed by tearDown
+	pageUsed     bool        // the page served a request since it was last dropped
+	onQuickPaint func()      // tests: called on the quick window's WM_PAINT
+	done         chan struct{}
+	waitErr      error
+	quitOnce     sync.Once
+	closeOnce    sync.Once
 }
 
 // job is one unit of worker work: a page message or a host action.
 type job struct {
 	msg    []byte
 	source string
+	quick  bool // from the quick page: the reply goes there
 	fn     func()
 }
 
@@ -239,6 +242,20 @@ func (a *App) setUp() error {
 		return fmt.Errorf("coffer-desktop: browser engine: %w", err)
 	}
 	a.view = v
+	// Quick access's page, loaded now so the hotkey only shows it (§9).
+	qv, err := webview2.New(a.quick, webview2.Options{
+		LoaderPath:      a.cfg.LoaderPath,
+		UserDataDir:     a.cfg.UserDataDir + "-quick", // its own: each view wipes its folder at start
+		Content:         ui.FS,
+		StartPath:       "index.html#quick",
+		OnMessage:       a.onQuickMessage,
+		OnProcessFailed: a.onQuickProcessFailed,
+	})
+	if err != nil {
+		log.Printf("coffer-desktop: quick access page: %v; the hotkey opens the main window", err)
+	} else {
+		a.quickView = qv
+	}
 	if !a.cfg.StartHidden {
 		a.showMain()
 	}
@@ -258,6 +275,10 @@ func (a *App) tearDown() {
 		}
 		for _, f := range queued {
 			f() // on this thread, before the view closes: waiting workers go on
+		}
+		if a.quickView != nil {
+			a.quickView.Close()
+			a.quickView = nil
 		}
 		if a.view != nil {
 			a.view.Close()
@@ -283,10 +304,14 @@ func (a *App) tearDown() {
 
 // onMessage receives a page message on the UI thread. msg is wiped when
 // this returns, so it is copied for the worker.
-func (a *App) onMessage(msg []byte, source string) {
+func (a *App) onMessage(msg []byte, source string) { a.enqueueMessage(msg, source, false) }
+
+// enqueueMessage hands a page message (copied: msg is wiped when the
+// callback returns) to the worker; past the queue it answers busy at once.
+func (a *App) enqueueMessage(msg []byte, source string, quick bool) {
 	cp := append([]byte(nil), msg...)
 	select {
-	case a.work <- job{msg: cp, source: source}:
+	case a.work <- job{msg: cp, source: source, quick: quick}:
 	default:
 		var head struct {
 			ID uint32 `json:"id"`
@@ -294,7 +319,26 @@ func (a *App) onMessage(msg []byte, source string) {
 		json.Unmarshal(cp, &head)
 		secmem.Wipe(cp)
 		out, _ := json.Marshal(bridge.Reply{ID: head.ID, Code: "busy", Err: "too many requests at once"})
-		a.view.Post(out)
+		if v := a.viewFor(quick); v != nil {
+			v.Post(out)
+		}
+	}
+}
+
+// viewFor is the page a reply goes to. UI thread.
+func (a *App) viewFor(quick bool) *webview2.View {
+	if quick {
+		return a.quickView
+	}
+	return a.view
+}
+
+func (a *App) onQuickProcessFailed(kind string) {
+	log.Printf("coffer-desktop: quick access engine process failed: %s", kind)
+	if a.quickView != nil && (kind == "render-exited" || kind == "render-unresponsive" || kind == "browser-exited") {
+		if err := a.quickView.Recreate(); err != nil {
+			log.Printf("coffer-desktop: recreate the quick page: %v", err)
+		}
 	}
 }
 
@@ -318,9 +362,10 @@ func (a *App) worker() {
 		a.pageUsed = true
 		a.mu.Unlock()
 		reply := a.br.Handle(j.msg, j.source, true) // WebMessageReceived is the top-level page's
+		quick := j.quick
 		if !a.onUI(func() {
-			if a.view != nil {
-				a.view.Post(reply)
+			if v := a.viewFor(quick); v != nil {
+				v.Post(reply)
 			}
 			secmem.Wipe(reply)
 		}) {

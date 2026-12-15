@@ -114,3 +114,14 @@ button.danger, button.small.danger { color: var(--danger); }
 .status-list ul { margin: 0; padding-left: 18px; }
 .status-actions { display: flex; gap: 8px; margin-top: 18px; }
 .muted { color: var(--muted); }
+.app[data-route="quick"] { height: 100vh; }
+.quick { display: flex; flex-direction: column; height: 100vh; padding: 12px; gap: 8px; border: 1px solid var(--line); }
+.quick-search { font-size: 18px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); }
+.quick-results { flex: 1; overflow: hidden; }
+.qrow { display: flex; gap: 8px; align-items: baseline; padding: 8px 10px; border-radius: 6px; cursor: pointer; }
+.qrow[aria-selected="true"] { background: var(--sel); }
+.qfields { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 10px 6px 18px; }
+.qfield { font-size: 12px; color: var(--muted); border: 1px solid var(--line); border-radius: 10px; padding: 0 8px; }
+.qfield.chosen { color: var(--fg); border-color: var(--accent); }
+.qcode { padding: 4px 18px; font-family: "Cascadia Mono", Consolas, monospace; font-size: 18px; }
+.quick-note { color: var(--muted); margin: 0; }

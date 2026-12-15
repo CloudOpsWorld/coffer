@@ -8,6 +8,7 @@ import { renderEdit } from "./screens/edit.js";
 import { renderHistory } from "./screens/history.js";
 import { renderAudit } from "./screens/audit.js";
 import { renderStatus } from "./screens/status.js";
+import { renderQuick } from "./screens/quick.js";
 
 const routes = ["lock", "vault", "item", "edit", "history", "audit", "status", "quick"];
 const screens = new Map();
@@ -57,6 +58,7 @@ register("item", (root, id) => {
 register("history", (root, id) => renderHistory(root, id));
 register("audit", (root) => renderAudit(root));
 register("status", (root) => renderStatus(root));
+register("quick", (root) => renderQuick(root));
 register("edit", (root, id) => {
   const nav = { onDone: (m) => (m ? go("item", m.id) : go("vault")), onCancel: () => history.back() };
   if (id === "new" || id === "") return renderEdit(root, nav);
