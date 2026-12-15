@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"coffer/internal/agent"
-	"coffer/internal/desktop/webview2"
 )
 
 // EventSource is the agent connection the app long-polls for UI events.
@@ -95,17 +94,39 @@ func (a *App) onUIEvent(e agent.UIEvent) {
 		a.onLocked()
 		return
 	}
-	b, err := json.Marshal(map[string]any{"event": e.Kind, "items": e.Items})
-	if err != nil {
+	main, quick := eventPosts(e)
+	if main == nil {
 		return
 	}
 	a.onUI(func() {
-		for _, v := range []*webview2.View{a.view, a.quickView} {
-			if v != nil {
-				v.Post(b)
-			}
+		if e.Kind == "unlock-request" {
+			a.bringToFront() // the person must see who is asking (desktop spec §10)
+		}
+		if a.view != nil {
+			a.view.Post(main)
+		}
+		if a.quickView != nil && quick != nil {
+			a.quickView.Post(quick)
 		}
 	})
+}
+
+// eventPosts is what e posts to the main page and to the quick view (nil:
+// nothing). One-use unlock events go to the main page only: it alone shows
+// the request dialog (ruling P2-12).
+func eventPosts(e agent.UIEvent) (main, quick []byte) {
+	if e.Unlock != nil {
+		b, err := json.Marshal(map[string]any{"event": e.Kind, "unlock": e.Unlock})
+		if err != nil {
+			return nil, nil
+		}
+		return b, nil
+	}
+	b, err := json.Marshal(map[string]any{"event": e.Kind, "items": e.Items})
+	if err != nil {
+		return nil, nil
+	}
+	return b, b
 }
 
 // onLocked clears a copied value that is still the app's, and ends the

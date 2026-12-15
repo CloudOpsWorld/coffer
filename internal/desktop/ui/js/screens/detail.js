@@ -10,6 +10,17 @@ import { tile } from "../item.js";
 
 const mask = "••••••••";
 
+// appUnlockChannel names what may ask for a one-use unlock of item through
+// the app (desktop spec §10): "SSH" for an ssh-key whose private key is
+// locked, "git" for a login or api-token whose password or token is; ""
+// for any other item. The agent decides; this only offers the toggle.
+export function appUnlockChannel(item) {
+  const field = { "ssh-key": "private-key", login: "password", "api-token": "token" }[item.type];
+  const f = field && (item.fields || []).find((x) => x.name === field);
+  if (!f || f.level !== "locked") return "";
+  return item.type === "ssh-key" ? "SSH" : "git";
+}
+
 // fieldRequest runs action on item's field f, asking for the lock password
 // first when f is locked. It resolves null if the person cancels.
 export function fieldRequest(call, item, f, action) {
@@ -173,6 +184,30 @@ export function renderDetail(root, item, opts = {}) {
     return row(f, v, btn("Copy", () => copy(f)));
   }
 
+  function appUnlockToggle() {
+    const channel = appUnlockChannel(item);
+    if (!channel) return null;
+    const box = el("input", { type: "checkbox", checked: !!item.app_unlock });
+    box.addEventListener("change", () => {
+      const on = box.checked;
+      box.disabled = true;
+      call("app-unlock", { item: item.id, on }).then(
+        () => {
+          item.app_unlock = on;
+          notify(on ? `One-use unlock for ${channel} is on.` : `One-use unlock for ${channel} is off.`, "ok");
+        },
+        (e) => {
+          box.checked = !on;
+          failed(e);
+        },
+      ).finally(() => {
+        box.disabled = false;
+      });
+    });
+    return el("label", { class: "appunlock" }, box, `Allow one-use unlock for ${channel}`,
+      el("span", { class: "meta" }, ` (asks here for the lock password each time ${channel} needs it)`));
+  }
+
   clear(root);
   const tags = (item.tags || []).map((t) => el("span", { class: "tag" }, isolate(t)));
   root.append(el("section", { class: "detail" },
@@ -181,6 +216,7 @@ export function renderDetail(root, item, opts = {}) {
         opts.onEdit ? btn("Edit", () => opts.onEdit(item)) : null)),
     el("p", { class: "meta" }, typeLabel(item.type), item.locked ? " · 🔒 lock password" : "", tags.length ? " · " : "", tags),
     el("div", { class: "fields" }, (item.fields || []).map(fieldEl)),
+    appUnlockToggle(),
     toast));
 
   return {

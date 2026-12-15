@@ -213,3 +213,45 @@ func TestEventsResyncDropsUsedPage(t *testing.T) {
 		t.Fatal("no new page after the drop")
 	}
 }
+
+// TestUnlockEventShowsWindow: an unlock-request brings the hidden main
+// window to the front, and unlock events go to the main page only (the
+// quick view gets nothing); other events still go to both.
+func TestUnlockEventShowsWindow(t *testing.T) {
+	u := &agent.UnlockRequest{ID: "0123456789abcdef0123456789abcdef", Item: "i1", Field: "private-key", Channel: "ssh"}
+	for _, kind := range []string{"unlock-request", "unlock-ended"} {
+		main, quick := eventPosts(agent.UIEvent{Kind: kind, Unlock: u})
+		if quick != nil {
+			t.Fatalf("%s posted to the quick view: %s", kind, quick)
+		}
+		var m struct {
+			Event  string               `json:"event"`
+			Unlock *agent.UnlockRequest `json:"unlock"`
+		}
+		if err := json.Unmarshal(main, &m); err != nil || m.Event != kind || m.Unlock == nil || m.Unlock.ID != u.ID {
+			t.Fatalf("%s main post %s (%v)", kind, main, err)
+		}
+	}
+	if main, quick := eventPosts(agent.UIEvent{Kind: "items-changed", Items: []string{"i1"}}); main == nil || quick == nil {
+		t.Fatal("items-changed not posted to both views")
+	}
+
+	fa := &fakeAgent{unlocked: true}
+	ev := newFakeEvents()
+	cfg := testConfig(t) // starts hidden
+	cfg.Connect = func() (bridge.Agent, error) { return fa, nil }
+	cfg.Events = func() (EventSource, error) { return ev, nil }
+	a := start(t, cfg)
+	if isVisible(a.main) {
+		t.Fatal("the main window is visible before the request")
+	}
+	ev.ch <- agent.UIEvent{Kind: "unlock-ended", Unlock: u}
+	time.Sleep(300 * time.Millisecond)
+	if isVisible(a.main) {
+		t.Fatal("unlock-ended showed the window")
+	}
+	ev.ch <- agent.UIEvent{Kind: "unlock-request", Unlock: u}
+	if !eventually(func() bool { return isVisible(a.main) }) {
+		t.Fatal("an unlock-request did not show the main window")
+	}
+}

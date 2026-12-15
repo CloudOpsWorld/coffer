@@ -162,6 +162,9 @@ func TestUIDialogs(t *testing.T) { checkUI(t, "dialogs:") }
 // TestUIQuick: quick access keys (Enter, Tab, Ctrl+T, Esc).
 func TestUIQuick(t *testing.T) { checkUI(t, "quick:") }
 
+// TestUIUnlockRequest: the one-use unlock dialog (desktop spec §10).
+func TestUIUnlockRequest(t *testing.T) { checkUI(t, "unlockreq:") }
+
 // TestUnlockClearsPassField: the passphrase field is empty once unlock
 // answers, either way.
 func TestUnlockClearsPassField(t *testing.T) { checkUI(t, "lock:clear:") }

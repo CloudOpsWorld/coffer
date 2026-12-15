@@ -161,6 +161,45 @@ func (a *App) showMain() {
 	}
 }
 
+// bringToFront shows the main window for a one-use unlock request:
+// restored if minimised, raised and focused. Windows may refuse the focus
+// to a background process; the taskbar button then flashes until the
+// person comes to it (best effort, ruling P2-12).
+func (a *App) bringToFront() {
+	if isIconic(a.main) {
+		procShowWindow.Call(uintptr(a.main), swRestore)
+	} else {
+		procShowWindow.Call(uintptr(a.main), swShow)
+	}
+	if r, _, _ := procSetForegroundWindow.Call(uintptr(a.main)); r == 0 {
+		fi := flashWInfo{hwnd: a.main, flags: flashwAll | flashwTimerNoFG}
+		fi.size = uint32(unsafe.Sizeof(fi))
+		procFlashWindowEx.Call(uintptr(unsafe.Pointer(&fi)))
+	}
+	if a.view != nil {
+		a.view.Focus()
+	}
+}
+
+func isIconic(h windows.HWND) bool {
+	r, _, _ := procIsIconic.Call(uintptr(h))
+	return r != 0
+}
+
+// flashWInfo is FLASHWINFO.
+type flashWInfo struct {
+	size    uint32
+	hwnd    windows.HWND
+	flags   uint32
+	count   uint32
+	timeout uint32
+}
+
+const (
+	flashwAll       = 0x3 // FLASHW_ALL: caption and taskbar button
+	flashwTimerNoFG = 0xc // FLASHW_TIMERNOFG: until the window comes to the foreground
+)
+
 var dpiOnce sync.Once
 
 // setDPIAware makes the process per-monitor DPI aware (v2), once.

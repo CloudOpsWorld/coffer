@@ -180,3 +180,74 @@ test("detail: a locked field asks for its lock password and sends it", async () 
     document.querySelectorAll(".lockdlg").forEach((n) => n.remove());
   }
 });
+
+const lockedKey = {
+  id: "k1",
+  name: "deploy",
+  type: "ssh-key",
+  tags: [],
+  locked: true,
+  fields: [
+    { name: "private-key", kind: "ssh-private-key", level: "locked" },
+    { name: "public-key", kind: "ssh-public-key", level: "plain", value: "ssh-ed25519 AAAA" },
+  ],
+};
+
+function toggle(f) {
+  return f.querySelector("label.appunlock input[type=checkbox]");
+}
+
+test("detail: a locked ssh-key offers one-use unlock for SSH", async () => {
+  for (const on of [false, true]) {
+    const { f, fb, d } = mount({ ...lockedKey, app_unlock: on }, { "app-unlock": null });
+    try {
+      const box = toggle(f);
+      assert(box, "no toggle");
+      assert(f.querySelector("label.appunlock").textContent.includes("Allow one-use unlock for SSH"), "label");
+      eq(box.checked, on, "reflects app_unlock");
+      box.click();
+      await sleep(5);
+      eq(fb.count("app-unlock"), 1, "calls");
+      eq(JSON.stringify(fb.calls[0].args), JSON.stringify({ item: "k1", on: !on }), "args");
+      eq(box.checked, !on, "toggled");
+    } finally {
+      d.cleanup();
+    }
+  }
+});
+
+test("detail: a refused toggle goes back and says why", async () => {
+  const { f, d } = mount(lockedKey, { "app-unlock": () => Promise.reject({ code: "denied", err: "denied by the user" }) });
+  try {
+    const box = toggle(f);
+    box.click();
+    await sleep(5);
+    eq(box.checked, false, "not reverted");
+    assert(f.querySelector(".toast").textContent.includes("denied by the user"), "no error shown");
+  } finally {
+    d.cleanup();
+  }
+});
+
+test("detail: a locked login password offers one-use unlock for git", () => {
+  const login = { ...item, id: "g1", locked: true, fields: [{ name: "password", kind: "password", level: "locked" }] };
+  const { f, d } = mount(login, {});
+  try {
+    assert(toggle(f), "no toggle");
+    assert(f.querySelector("label.appunlock").textContent.includes("git"), "label");
+  } finally {
+    d.cleanup();
+  }
+});
+
+test("detail: no toggle without a locked SSH key or git field", () => {
+  const plainKey = { ...lockedKey, locked: false, fields: [{ name: "private-key", kind: "ssh-private-key", level: "secret" }] };
+  for (const it of [item, plainKey]) {
+    const { f, d } = mount(it, {});
+    try {
+      eq(toggle(f), null, `toggle on ${it.name}`);
+    } finally {
+      d.cleanup();
+    }
+  }
+});

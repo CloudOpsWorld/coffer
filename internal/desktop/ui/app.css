@@ -243,6 +243,22 @@ button.link:hover { text-decoration: underline; }
 .modal-box .actions, .lockdlg-box .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
 .checks { display: flex; flex-wrap: wrap; gap: 4px 14px; }
 .form-error, .modal-error { color: var(--danger); }
+/* One-use unlock requests: above any dialog, and not closed by a route change */
+.unlockreq {
+  position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; z-index: 20;
+  background: rgb(21 36 46 / 38%); animation: fade 100ms ease-out;
+}
+.unlockreq-box {
+  width: 460px; display: flex; flex-direction: column; gap: 8px;
+  background: var(--surface); color: var(--fg); border-radius: 14px; padding: 22px; box-shadow: var(--shadow);
+  animation: pop 130ms cubic-bezier(.2,.7,.2,1);
+}
+.unlockreq-box h2 { font-size: 17px; margin: 0 0 4px; }
+.unlockreq-box .warn { color: var(--danger); font-weight: 600; margin: 0; }
+.unlockreq-box .chain, .unlockreq-box .host { overflow-wrap: anywhere; margin: 0; }
+.unlockreq-box .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+.unlockreq-error { color: var(--danger); }
+.appunlock { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
 
 /* Edit */
 .edit { padding: 28px 36px; max-width: 980px; }
