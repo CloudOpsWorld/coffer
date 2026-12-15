@@ -524,7 +524,10 @@ app's control.
    `unlock-request` events, so one-use unlock is off there.
 
    Same-user malware cannot pass the check by copying or replacing the app.
-   It could still draw a look-alike dialog of its own and ask for a lock
+   The check is still best effort: it stops impostor binaries, not a
+   same-user process that injects code into the genuine running app or
+   borrows its pipe handle (known-limitations §7; local-vault §5's honest
+   limit on live compromise). Such malware could also draw a look-alike dialog of its own and ask for a lock
    password, as any program can. The agent's own OS prompt, which names the
    item and requester, stays the last word. To be recorded in
    known-limitations.
