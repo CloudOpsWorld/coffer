@@ -107,7 +107,7 @@ func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Res
 	case "item-history":
 		return s.withLogRead(r, q, s.opItemHistory)
 	case "put", "delete", "backup", "passwd", "rotate-recovery", "rekey", "enroll-approve", "device-upgrade", "device-pin",
-		opLockSet, opLockChange, opLockRemove:
+		opLockSet, opLockChange, opLockRemove, opAppUnlock:
 		return s.mutate(ctx, r, q)
 	}
 	if resp, ok := s.handleTeam(ctx, r, q); ok {

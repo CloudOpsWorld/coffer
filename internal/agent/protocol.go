@@ -37,6 +37,9 @@
 //	                              Secret: part new-lock; lock the named fields
 //	item-lock-change name         Secret: parts lock, new-lock
 //	item-lock-remove name         Secret: part lock; the locked fields become secret
+//	item-app-unlock name, on      "true"|"false": allow (or stop) one-use unlock of the
+//	                              item's locked SSH key or git field through the desktop
+//	                              app (desktop spec §10); presence; Data: ItemMeta
 //	delete          name
 //	backup          out           (Save, then signed backup to out)
 //	audit-verify                  Data: audit.Report
@@ -270,6 +273,9 @@ type ItemMeta struct {
 	Unavailable  []string    `json:"unavailable,omitempty"` // "ssh: private key is locked", "git: password is locked"
 	Policy       string      `json:"policy"`
 	GraceMinutes int         `json:"grace_minutes,omitempty"`
+	// AppUnlock: the item's locked SSH key or git field may be used once
+	// per approval through the desktop app (item-app-unlock).
+	AppUnlock bool `json:"app_unlock,omitempty"`
 	Version      uint64      `json:"version"`
 	Created      time.Time   `json:"created"`
 	Updated      time.Time   `json:"updated"`
@@ -312,7 +318,7 @@ func fieldMeta(it vault.Item, f vault.Field, value bool) FieldMeta {
 
 func metaOf(it vault.Item) ItemMeta {
 	m := ItemMeta{ID: it.ID, Name: it.Name, Type: string(it.Type), Tags: it.Tags,
-		Policy: it.Policy.Mode, GraceMinutes: it.Policy.GraceMinutes, Version: it.Version,
+		Policy: it.Policy.Mode, GraceMinutes: it.Policy.GraceMinutes, AppUnlock: it.AppUnlock, Version: it.Version,
 		Created: it.Created, Updated: it.Updated}
 	for _, f := range it.Fields {
 		m.Fields = append(m.Fields, fieldMeta(it, f, true))

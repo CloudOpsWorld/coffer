@@ -282,6 +282,13 @@ func checkParts(ps []Part) error {
 	return nil
 }
 
+// SetAppUnlock allows (or stops) one-use unlock of an item's locked SSH
+// key or git field through the desktop app; the agent prompts.
+func (c *Client) SetAppUnlock(nameOrID string, on bool) error {
+	_, err := c.do(opAppUnlock, map[string]string{"name": nameOrID, "on": strconv.FormatBool(on)}, nil, nil)
+	return err
+}
+
 // ItemLockSet locks the named fields of an item under a new item lock
 // password (the caller keeps and wipes newPass). There is no recovery: a
 // forgotten lock password loses the locked fields.

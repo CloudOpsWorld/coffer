@@ -205,6 +205,8 @@ func validOtherArgs(q *Request) bool {
 		return ok && len(pass) > 0 && len(pin) >= MinPINLen && len(pin) <= MaxPINLen
 	case "rekey":
 		return true
+	case opAppUnlock:
+		return a["name"] != "" && (a["on"] == "true" || a["on"] == "false") && len(q.Secret) == 0 && len(a) == 2
 	case "enroll-approve":
 		if _, _, err := transfer.DecodeCode(a["code"]); err != nil {
 			return false
@@ -301,6 +303,8 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 		return ch, nil
 	case opLockSet, opLockChange, opLockRemove:
 		return s.planLockOp(v, q)
+	case opAppUnlock:
+		return planAppUnlock(v, a)
 	case "delete":
 		cur, err := getUser(v, a["name"])
 		if err != nil {
@@ -780,6 +784,8 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) (re
 		return s.opDeviceUpgrade(s.v, &r, ch, dc)
 	case "device-pin":
 		return s.opDevicePIN(&r, q, ch, closes)
+	case opAppUnlock:
+		return s.opSetAppUnlock(s.v, &r, ch)
 	}
 	if s.beforeKeyOp != nil {
 		s.beforeKeyOp(ctx)
@@ -1230,6 +1236,8 @@ func opAction(op string) string {
 		return audit.ActionLockChange
 	case opLockRemove:
 		return audit.ActionLockRemove
+	case opAppUnlock:
+		return audit.ActionAppUnlockOn
 	}
 	return ""
 }

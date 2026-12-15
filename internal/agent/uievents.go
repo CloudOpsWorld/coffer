@@ -141,7 +141,7 @@ func (s *Server) opUICapture(r policy.Requester, q *Request) Response {
 // for a new item the ID in the answer.
 func (s *Server) itemsChanged(op, id string, resp Response) {
 	switch op {
-	case "put", "delete", opLockSet, opLockChange, opLockRemove:
+	case "put", "delete", opLockSet, opLockChange, opLockRemove, opAppUnlock:
 	default:
 		return
 	}
