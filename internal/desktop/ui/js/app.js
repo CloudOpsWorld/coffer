@@ -4,6 +4,7 @@ import { setScope } from "./keys.js";
 import { call, onEvent } from "./bridge.js";
 import { renderLock } from "./screens/lock.js";
 import { renderVault } from "./screens/vault.js";
+import { renderEdit } from "./screens/edit.js";
 
 const routes = ["lock", "vault", "item", "edit", "history", "audit", "status", "quick"];
 const screens = new Map();
@@ -44,10 +45,20 @@ function route() {
 }
 
 register("lock", (root) => renderLock(root, { onUnlocked: () => go("vault") }));
-register("vault", (root) => renderVault(root));
+const vaultNav = { onNew: () => go("edit", "new"), onEdit: (it) => go("edit", it.id) };
+register("vault", (root) => renderVault(root, vaultNav));
 register("item", (root, id) => {
   setScope("vault");
-  return renderVault(root, { select: id });
+  return renderVault(root, { ...vaultNav, select: id });
+});
+register("edit", (root, id) => {
+  const nav = { onDone: (m) => (m ? go("item", m.id) : go("vault")), onCancel: () => history.back() };
+  if (id === "new" || id === "") return renderEdit(root, nav);
+  let ed = null;
+  call("show", { item: id }).then((item) => {
+    if (parse(location.hash)[1] === id) ed = renderEdit(root, { ...nav, item });
+  }, () => go("vault"));
+  return { cleanup: () => ed && ed.cleanup() };
 });
 
 if (document.body && !document.getElementById("fixture")) {

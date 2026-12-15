@@ -26,7 +26,9 @@ export function renderVault(root, opts = {}) {
   const listBox = el("div", { class: "vlist", "aria-label": "Items" });
   const detailPane = el("div", { class: "detailpane" });
   const empty = el("p", { class: "empty", hidden: true }, "No items.");
-  root.append(el("div", { class: "vault" }, el("div", { class: "listpane" }, search, listBox, empty), detailPane));
+  const newBtn = el("button", { type: "button", class: "small new-item", title: "New item (Ctrl+N)" }, "New");
+  newBtn.addEventListener("click", () => opts.onNew && opts.onNew());
+  root.append(el("div", { class: "vault" }, el("div", { class: "listpane" }, el("div", { class: "list-head" }, search, newBtn), listBox, empty), detailPane));
   const list = new VirtualList(listBox, rowHeight, (it) => itemRow(it));
 
   const showSelected = () => {
@@ -34,7 +36,7 @@ export function renderVault(root, opts = {}) {
     detail = null;
     const it = list.selected();
     clear(detailPane);
-    if (it) detail = renderDetail(detailPane, it, { call, events });
+    if (it) detail = renderDetail(detailPane, it, { call, events, onEdit: opts.onEdit });
   };
   undo.push(() => detail && detail.cleanup());
 
@@ -91,6 +93,7 @@ export function renderVault(root, opts = {}) {
     bind("enter", () => copyMain(), "vault"),
     bind("ctrl+c", () => (selectionInField() ? false : copyMain()), "vault"),
     bind("ctrl+shift+c", () => copyField("password"), "vault"),
+    bind("ctrl+n", () => (opts.onNew ? opts.onNew() : false), "vault"),
     bind("escape", () => {
       if (search.value === "") return false;
       search.value = "";

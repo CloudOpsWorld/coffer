@@ -143,6 +143,9 @@ func TestUIVault(t *testing.T) { checkUI(t, "vault:") }
 // TestUIDetail: reveal hiding, TOTP fetching, copy, the lock dialog.
 func TestUIDetail(t *testing.T) { checkUI(t, "detail:") }
 
+// TestUIEdit: add and edit forms, item locks, delete, file fields.
+func TestUIEdit(t *testing.T) { checkUI(t, "edit:") }
+
 // TestUnlockClearsPassField: the passphrase field is empty once unlock
 // answers, either way.
 func TestUnlockClearsPassField(t *testing.T) { checkUI(t, "lock:clear:") }

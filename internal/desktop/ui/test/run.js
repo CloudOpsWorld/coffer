@@ -7,5 +7,6 @@ import "./inject_test.js";
 import "./lock_test.js";
 import "./vault_test.js";
 import "./detail_test.js";
+import "./edit_test.js";
 
 run();

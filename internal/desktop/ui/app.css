@@ -76,3 +76,26 @@ button.small:hover { border-color: var(--accent); }
 .lockdlg-box { background: var(--bg); color: var(--fg); border-radius: 10px; padding: 20px; width: 360px; box-shadow: 0 10px 40px rgb(0 0 0 / 30%); display: flex; flex-direction: column; gap: 10px; }
 .lockdlg-box input.pass { padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); font: inherit; }
 .lockdlg-box .actions { display: flex; justify-content: flex-end; gap: 8px; }
+.list-head { display: flex; align-items: center; gap: 6px; padding-right: 10px; }
+.list-head input.search { flex: 1; min-width: 0; }
+.detail-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.edit { padding: 20px 28px; max-width: 900px; }
+.edit-head { display: flex; gap: 8px; margin-bottom: 14px; }
+.edit input, .edit select, .edit textarea, .modal-box input { padding: 6px 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); color: var(--fg); font: inherit; }
+.edit-head .item-name { flex: 2; }
+.edit-head .item-tags { flex: 3; }
+.edit-field { display: grid; grid-template-columns: 150px 110px 90px 1fr auto; gap: 8px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--line); }
+.edit-field .fkind { color: var(--muted); font-size: 12px; }
+.edit-field .fvalue-input { width: 100%; }
+.edit-actions { display: flex; gap: 8px; margin-top: 12px; }
+.edit-actions .spacer { flex: 1; }
+.item-actions { display: flex; gap: 8px; margin-top: 24px; padding-top: 12px; border-top: 1px solid var(--line); }
+.form-error, .modal-error { color: var(--danger); }
+button.danger, button.small.danger { color: var(--danger); }
+.modal { position: fixed; inset: 0; background: rgb(0 0 0 / 35%); display: flex; align-items: center; justify-content: center; }
+.modal-box { background: var(--bg); color: var(--fg); border-radius: 10px; padding: 20px; width: 420px; box-shadow: 0 10px 40px rgb(0 0 0 / 30%); }
+.modal-box h2 { font-size: 17px; margin: 0 0 10px; }
+.modal-body { display: flex; flex-direction: column; gap: 8px; }
+.modal-box .warn { color: var(--danger); font-weight: 600; }
+.modal-box .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+.checks { display: flex; flex-wrap: wrap; gap: 4px 12px; }
