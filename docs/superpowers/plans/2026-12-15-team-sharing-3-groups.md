@@ -132,8 +132,9 @@ Each ruling gives what was decided — why — what it costs if wrong.
   of its own. It can only show different member-made keys to different
   approvers, which costs availability, never secrecy.
 
-  **Needs a human decision:** §10.6 does not say who makes the key, and
-  §6.3 has no group row (see the report).
+  **Decided (2026-12-15, the owner's standing rule: the most secure option):**
+  members only. §10.6 does not say who makes the key, and §6.3 gets a group
+  row in Task 11.
 
   — Cost if wrong: a re-key waits until some remaining member's agent is
   online.
@@ -311,7 +312,7 @@ Each ruling gives what was decided — why — what it costs if wrong.
   — Otherwise the group would stay at `CodeGroupKeyPending` for good. —
   Cost: a rotation of the whole group costs a re-request.
 
-  **Needs a human decision** (see the report).
+  **Decided (2026-12-15, the owner's standing rule: the most secure option):** as above.
 - **Ruling P3-20 (adding members needs `k`):** a `GroupMembers` entry
   with any addition needs max(2, the highest `K` of the scope's
   standard and sensitive policies in `State.Policies`) distinct admin
@@ -324,7 +325,7 @@ Each ruling gives what was decided — why — what it costs if wrong.
   That is a conflict between §9.1 (2 admins) and §6.5 (`k` approvers). —
   Cost: adding to a group in a `k` = 3 scope takes a third co-signer.
 
-  **Needs a human decision** (see the report).
+  **Decided (2026-12-15, the owner's standing rule: the most secure option):** as above.
 
 ## Global Constraints
 
