@@ -749,3 +749,26 @@ func TestReshareItemErr(t *testing.T) {
 		}
 	}
 }
+
+// TestReshareEndsEditGrant (obligation a, edit grants): a member's
+// complete edit grant of epoch 0 no longer carries an upload once epoch 1
+// is complete (CodeNoGrant), and the refusal does not spend the edit.
+func TestReshareEndsEditGrant(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	ver := f.putItem(rsItem, "ops", items.TierStandard)
+	_, g := f.approve(ver, f.f2, f.m2, 1, items.RightsEdit, time.Hour)
+	f.scopeAdmin(f.m1, "ops", true)
+	f.runJob(ver)
+	if e := f.mustNoJobEpoch(rsItem); e != 1 {
+		t.Fatalf("epoch %d", e)
+	}
+	v2 := f.newVersion(rsItem, "ops", 2, items.TierStandard, []byte("edited"), f.m2)
+	f.refused(f.sess(f.m2), proto.TypePutVersion, f.putReq(v2, &g), proto.CodeNoGrant)
+	if gr, err := f.s.st.Grant(g); err != nil || gr.EditUsed {
+		t.Fatalf("the refused upload spent the edit (%v)", err)
+	}
+	if cur := f.s.st.CurrentV(rsItem); cur != 1 {
+		t.Fatalf("current version %d", cur)
+	}
+}
