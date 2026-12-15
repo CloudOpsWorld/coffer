@@ -188,6 +188,10 @@ type Server struct {
 	dueSaved   bool // rotateDue is on disk
 	everMember map[[32]byte]bool
 	idx        map[[16]byte]*jobItem // the re-share job index: each item's current version (reshare.go)
+	// unready holds the pending grants completeReady found invalid on the
+	// current state (completeReady: skipped until the state or their
+	// approvals change).
+	unready map[[16]byte]unreadyMark
 
 	view atomic.Pointer[peerView]
 	keys atomic.Pointer[[][]byte]

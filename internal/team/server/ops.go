@@ -991,8 +991,23 @@ func (s *Server) readyToComplete(g store.Grant, now time.Time) *proto.Error {
 // approvals than max(policy k, the epoch's K) is skipped without reading
 // its approvals. Failures are left for the next tick; only internal
 // errors are logged.
+//
+// A grant whose approvals ValidGrant refuses on the current state (an
+// approver who is no longer an admin of the scope, the commonest) cannot
+// complete until the state changes: ValidGrant depends only on the state,
+// the version, the approvals and the time, and the time only through the
+// window (a future start is checked at its start; an end that passes
+// makes the grant stale, and dropStaleGrants drops it). Such a grant is
+// remembered with the log size and its approval count (s.unready) and not
+// read again until either changes: a re-admitted approver makes it valid
+// again, so it is never dropped for this. Internal errors, a full notice
+// queue (CodeFull) and a version that could not be read (CodeNotFound:
+// a store read, not ValidGrant) are retried at every tick.
 func (s *Server) completeReady(now time.Time) {
-	for _, g := range s.st.PendingGrants() {
+	pending := s.st.PendingGrants()
+	live := make(map[[16]byte]bool, len(pending))
+	for _, g := range pending {
+		live[g.ID] = true
 		m := s.idx[g.ItemID]
 		if m == nil || s.readyToComplete(g, now) != nil {
 			continue
@@ -1000,16 +1015,48 @@ func (s *Server) completeReady(now time.Time) {
 		if g.Count < max(int(s.cur.Policy(m.ver.Scope, uint8(m.ver.Tier)).K), int(m.def.K)) {
 			continue
 		}
+		mark := unreadyMark{seq: s.cur.Seq, count: g.Count}
+		if s.unready[g.ID] == mark {
+			continue
+		}
+		if completeReadHook != nil {
+			completeReadHook(g.ID)
+		}
 		full, err := s.st.Grant(g.ID)
 		if err != nil {
 			s.logf("grant %x: completion: %v", g.ID[:4], err)
 			continue
 		}
-		if perr := s.completeGrant(full, now); perr != nil && perr.Code == proto.CodeInternal {
+		perr := s.completeGrant(full, now)
+		switch {
+		case perr == nil:
+			delete(s.unready, g.ID)
+		case perr.Code == proto.CodeInternal:
 			s.logf("grant %x: completion: %v", g.ID[:4], perr)
+		case perr.Code != proto.CodeFull && perr.Code != proto.CodeNotFound:
+			if s.unready == nil {
+				s.unready = make(map[[16]byte]unreadyMark)
+			}
+			s.unready[g.ID] = mark
+		}
+	}
+	for id := range s.unready {
+		if !live[id] {
+			delete(s.unready, id)
 		}
 	}
 }
+
+// unreadyMark is when completeReady found a pending grant invalid: the
+// log size of the state and the grant's approval count then.
+type unreadyMark struct {
+	seq   uint64
+	count int
+}
+
+// completeReadHook, when set, is called each time completeReady reads a
+// pending grant's approvals (tests count the reads).
+var completeReadHook func(id [16]byte)
 
 // checkRequest checks the request a grant's first approval answers: stored
 // (PostRequest), still a valid request on the current state, by the
