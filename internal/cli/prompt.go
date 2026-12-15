@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"coffer/internal/clipboard"
 	"crypto/subtle"
 	"errors"
 	"fmt"
@@ -60,7 +61,7 @@ func DefaultEnv(version string, backends func(dir string) hw.Selection, pipedSec
 			}
 			return agent.Dial(n)
 		},
-		Clipboard:         systemClipboard{},
+		Clipboard:         clipboard.System(),
 		ClearAfter:        30 * time.Second,
 		RecoveryKeyToPipe: pipedSecrets,
 	}
