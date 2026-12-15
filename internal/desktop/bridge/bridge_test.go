@@ -407,3 +407,23 @@ func assertZero(t *testing.T, bs [][]byte) {
 		}
 	}
 }
+
+// TestCaptureBlockWithoutAudit: turning capture exclusion back on never
+// depends on the audit write; turning it off still does (final review,
+// Important 2).
+func TestCaptureBlockWithoutAudit(t *testing.T) {
+	a, h := &fakeAgent{err: errors.New("agent unreachable")}, &fakeHost{}
+	b := New(a, h)
+	if r := do(t, b, `{"id":1,"action":"capture","args":{"excluded":true}}`); !r.OK {
+		t.Fatalf("block refused: %+v", r)
+	}
+	if len(h.capture) != 1 || !h.capture[0] {
+		t.Fatalf("host capture %v, want [true]", h.capture)
+	}
+	if r := do(t, b, `{"id":2,"action":"capture","args":{"excluded":false}}`); r.OK {
+		t.Fatalf("allow went through without the audit entry: %+v", r)
+	}
+	if len(h.capture) != 1 {
+		t.Fatalf("host capture %v: allowed without the audit entry", h.capture)
+	}
+}

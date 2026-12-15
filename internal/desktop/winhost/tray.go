@@ -3,6 +3,7 @@
 package winhost
 
 import (
+	"io"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -113,14 +114,23 @@ func (a *App) trayMenu() {
 	}
 }
 
-// lockNow locks the agent (on the worker), then drops the page's data and
-// a copied value.
+// lockNow drops a copied value and the page's data at once (UI thread),
+// and locks the agent over a connection of its own.
 func (a *App) lockNow() {
 	a.clearClipboard()
-	a.enqueue(func() {
-		if err := a.agent.Lock(); err != nil {
+	a.dropPage()
+	// Its own connection: never queued behind a prompt on the worker, and
+	// never dropped from a full queue.
+	go func() {
+		ag, err := a.cfg.Connect()
+		if err == nil {
+			err = ag.Lock()
+			if c, ok := ag.(io.Closer); ok {
+				c.Close()
+			}
+		}
+		if err != nil {
 			logf("lock: %v", err)
 		}
-		a.onUI(a.dropPage)
-	})
+	}()
 }

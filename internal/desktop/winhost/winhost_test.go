@@ -35,6 +35,7 @@ func testConfig(t *testing.T) Config {
 		Events:      func() (EventSource, error) { return nil, errors.New("no agent in this test") },
 		LoaderPath:  loader,
 		UserDataDir: t.TempDir(),
+		ShowError:   func(text string) { t.Errorf("error shown: %s", text) },
 	}
 }
 

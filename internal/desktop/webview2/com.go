@@ -171,6 +171,7 @@ var (
 	iidEnvironment8          = mustGUID("d6eb91dd-c3d2-45e5-bd29-6dc2bc4de9cf")
 	webResourceContextAll    = uintptr(0)
 	permissionStateDeny      = uintptr(2)
+	processKindBrowser       = int32(0)
 	processKindRenderer      = int32(1)
 	moveFocusReasonProgramme = uintptr(0)
 )

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"time"
 	"unsafe"
 
@@ -38,13 +39,16 @@ type Options struct {
 
 // View is one WebView2 in a parent window.
 type View struct {
-	parent windows.HWND
-	o      Options
-	env    unsafe.Pointer
-	ctl    unsafe.Pointer
-	wv     unsafe.Pointer
-	keys   []uintptr // handlers to free at Close
-	closed bool
+	parent    windows.HWND
+	o         Options
+	env       unsafe.Pointer
+	ctl       unsafe.Pointer
+	wv        unsafe.Pointer
+	keys      []uintptr // handlers to free at Close
+	closed    bool
+	starting  bool          // start is running (it pumps messages)
+	restarts  int           // engine restarts after its browser process ended
+	createEnv *windows.Proc // the loader's CreateCoreWebView2EnvironmentWithOptions
 }
 
 // readyTimeout bounds environment and controller creation.
@@ -78,6 +82,11 @@ func New(parent windows.HWND, o Options) (*View, error) {
 	if err := os.RemoveAll(o.UserDataDir); err != nil {
 		return nil, fmt.Errorf("webview2: wipe user data folder: %w", err)
 	}
+	if old, _ := filepath.Glob(o.UserDataDir + ".r*"); len(old) > 0 { // folders of restarts in an earlier run
+		for _, d := range old {
+			os.RemoveAll(d)
+		}
+	}
 	if err := os.MkdirAll(o.UserDataDir, 0o700); err != nil {
 		return nil, err
 	}
@@ -85,35 +94,10 @@ func New(parent windows.HWND, o Options) (*View, error) {
 	if r, _, _ := procCoInitializeEx.Call(0, coinitApartmentThreaded); int32(r) < 0 {
 		return nil, hr("CoInitializeEx (the thread must be single-threaded apartment)", r)
 	}
-	v := &View{parent: parent, o: o}
-
-	var envErr error
-	done := false
-	h, key := newHandler(&iidEnvCompleted, func(result, env uintptr) uintptr {
-		done = true
-		if envErr = hr("create environment", result); envErr == nil {
-			v.env = ptr(env)
-			addRef(v.env)
-		}
-		return sOK
-	})
-	v.keys = append(v.keys, key)
-	udf, err := windows.UTF16PtrFromString(o.UserDataDir)
-	if err != nil {
-		return nil, err
-	}
-	r, _, _ := create.Call(0, uintptr(unsafe.Pointer(udf)), 0, uintptr(h))
-	if err := hr("CreateCoreWebView2EnvironmentWithOptions", r); err != nil {
+	v := &View{parent: parent, o: o, createEnv: create}
+	if err := v.newEnv(); err != nil {
 		v.Close()
 		return nil, err
-	}
-	if !pumpUntil(func() bool { return done }, readyTimeout) {
-		v.Close()
-		return nil, errors.New("webview2: the environment was not created in time")
-	}
-	if envErr != nil {
-		v.Close()
-		return nil, envErr
 	}
 	if err := v.start(); err != nil {
 		v.Close()
@@ -125,13 +109,21 @@ func New(parent windows.HWND, o Options) (*View, error) {
 // start creates a controller, locks it down, installs the handlers and
 // navigates to the start page.
 func (v *View) start() error {
+	// start pumps messages while it waits; a message must not start the
+	// view again inside it (two handler sets on one page).
+	if v.starting {
+		return errors.New("webview2: the page is already being started")
+	}
+	v.starting = true
+	defer func() { v.starting = false }()
 	var ctlErr error
 	done := false
+	var got uintptr // this start's own controller
 	h, key := newHandler(&iidControllerCompleted, func(result, ctl uintptr) uintptr {
 		done = true
 		if ctlErr = hr("create controller", result); ctlErr == nil {
-			v.ctl = ptr(ctl)
-			addRef(v.ctl)
+			got = ctl
+			addRef(ptr(ctl))
 		}
 		return sOK
 	})
@@ -145,6 +137,7 @@ func (v *View) start() error {
 	if ctlErr != nil {
 		return ctlErr
 	}
+	v.ctl = ptr(got)
 	if err := hr("get_CoreWebView2", call(v.ctl, ctlGetWebView, uintptr(unsafe.Pointer(&v.wv)))); err != nil {
 		return err
 	}
@@ -163,12 +156,98 @@ func (v *View) start() error {
 	return hr("Navigate", call(v.wv, wvNavigate, uintptr(unsafe.Pointer(start))))
 }
 
+// newEnv creates the engine environment (its browser process) on the
+// view's user data folder.
+func (v *View) newEnv() error {
+	var envErr error
+	done := false
+	h, key := newHandler(&iidEnvCompleted, func(result, env uintptr) uintptr {
+		done = true
+		if envErr = hr("create environment", result); envErr == nil {
+			v.env = ptr(env)
+			addRef(v.env)
+		}
+		return sOK
+	})
+	v.keys = append(v.keys, key)
+	udf, err := windows.UTF16PtrFromString(v.folder())
+	if err != nil {
+		return err
+	}
+	r, _, _ := v.createEnv.Call(0, uintptr(unsafe.Pointer(udf)), 0, uintptr(h))
+	if err := hr("CreateCoreWebView2EnvironmentWithOptions", r); err != nil {
+		return err
+	}
+	if !pumpUntil(func() bool { return done }, readyTimeout) {
+		return errors.New("webview2: the environment was not created in time")
+	}
+	return envErr
+}
+
+// Restart recovers from the engine's browser process ending: the old
+// controls are closed with it, so a new environment is created and the
+// start page opened in it.
+func (v *View) Restart() error {
+	if v.closed {
+		return errors.New("webview2: view closed")
+	}
+	if v.starting {
+		return errors.New("webview2: the page is already being started")
+	}
+	v.closeController()
+	release(v.env)
+	v.env = nil
+	// The dead browser's processes may still hold its folder; the new one
+	// gets a fresh folder (Microsoft: wait for BrowserProcessExited before
+	// reusing it). The old one is removed when it is free.
+	old := v.folder()
+	v.restarts++
+	if err := os.RemoveAll(v.folder()); err != nil {
+		return fmt.Errorf("webview2: wipe user data folder: %w", err)
+	}
+	if err := os.MkdirAll(v.folder(), 0o700); err != nil {
+		return err
+	}
+	if err := v.newEnv(); err != nil {
+		return err
+	}
+	if err := v.start(); err != nil {
+		return err
+	}
+	go removeWhenFree(old)
+	return nil
+}
+
+// folder is the engine's user data folder: o.UserDataDir, or after a
+// restart o.UserDataDir.rN.
+func (v *View) folder() string {
+	if v.restarts == 0 {
+		return v.o.UserDataDir
+	}
+	return fmt.Sprintf("%s.r%d", v.o.UserDataDir, v.restarts)
+}
+
+// removeWhenFree deletes a dead engine's folder once it is let go (at most
+// a minute; the engine's client library may map a file in it until the app
+// exits, and New wipes it at the next start).
+func removeWhenFree(dir string) {
+	for i := 0; i < 60; i++ {
+		if os.RemoveAll(dir) == nil {
+			return
+		}
+		time.Sleep(time.Second)
+	}
+}
+
 // Recreate closes the controller, which ends its renderer process and
 // everything the page held in memory (spike ruling W4), and opens the start
 // page in a new one (desktop spec §8.6).
 func (v *View) Recreate() error {
 	if v.closed {
 		return errors.New("webview2: view closed")
+	}
+	if v.starting {
+		return errors.New("webview2: the page is already being started")
 	}
 	v.closeController()
 	return v.start()
@@ -243,7 +322,21 @@ func (v *View) Source() string {
 
 // RendererPIDs lists the engine's renderer processes (tests, and checks
 // that a lock ended the page's).
-func (v *View) RendererPIDs() ([]uint32, error) {
+func (v *View) RendererPIDs() ([]uint32, error) { return v.pids(processKindRenderer) }
+
+// BrowserPID is the engine's main browser process (0 if none).
+func (v *View) BrowserPID() (uint32, error) {
+	p, err := v.pids(processKindBrowser)
+	if err != nil || len(p) == 0 {
+		return 0, err
+	}
+	return p[0], nil
+}
+
+func (v *View) pids(want int32) ([]uint32, error) {
+	if v.env == nil {
+		return nil, errors.New("webview2: no environment")
+	}
 	e8, err := queryInterface(v.env, &iidEnvironment8)
 	if err != nil {
 		return nil, err
@@ -267,7 +360,7 @@ func (v *View) RendererPIDs() ([]uint32, error) {
 		call(info, infoGetPID, uintptr(unsafe.Pointer(&pid)))
 		call(info, infoGetKind, uintptr(unsafe.Pointer(&kind)))
 		release(info)
-		if kind == processKindRenderer {
+		if kind == want {
 			pids = append(pids, pid)
 		}
 	}

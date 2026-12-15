@@ -2388,8 +2388,12 @@ process ends. The limits:
 - same-user malware can already read the screen and the process
   (team spec §13).
 
-The host's own copies (a bridge message, a reply with a revealed value)
-are Go byte slices and are wiped after use.
+The host's own copies are wiped where it holds them as byte slices: the
+page's message, a copied or saved value, and the reply bytes once posted.
+Two copies cannot be wiped: a revealed value and a TOTP code are turned
+into Go strings to build the JSON reply, and the JSON encoder keeps its
+own buffer. They stay in the host's memory until the garbage collector
+reuses it, as the page's do in the renderer.
 
 ## 55. Desktop app: the engine's own network traffic
 

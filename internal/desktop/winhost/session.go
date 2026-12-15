@@ -34,6 +34,25 @@ func (a *App) dropPage() {
 	if a.view == nil {
 		return
 	}
+	// A drop asked for while one is recreating (Win+L and the agent's own
+	// "locked" arrive together; the recreate pumps messages) runs once more
+	// afterwards instead of inside it.
+	if a.dropping {
+		a.dropAgain = true
+		return
+	}
+	a.dropping = true
+	defer func() { a.dropping = false }()
+	for {
+		a.dropAgain = false
+		a.dropOnce()
+		if !a.dropAgain || a.view == nil {
+			return
+		}
+	}
+}
+
+func (a *App) dropOnce() {
 	a.mu.Lock()
 	a.pageUsed = false // a request queued before this is answered to the new page, which ignores it
 	a.mu.Unlock()

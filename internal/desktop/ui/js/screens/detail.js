@@ -20,12 +20,13 @@ export function fieldRequest(call, item, f, action) {
 
 // renderDetail draws item into root. opts: call and events (tests pass
 // fakes), hideAfter (ms a reveal stays), second (ms per second, for
-// tests). It returns {cleanup, copy(field), notify(text)}.
+// tests), hasFocus (whether the window is in front; tests). It returns {cleanup, copy(field), notify(text)}.
 export function renderDetail(root, item, opts = {}) {
   const call = opts.call || bridgeCall;
   const events = opts.events || bridgeEvents;
   const hideAfter = opts.hideAfter ?? 30000;
   const second = opts.second ?? 1000;
+  const hasFocus = opts.hasFocus || (() => document.hasFocus());
   const undo = [];
   const hiders = new Set();
   const later = (fn, ms) => {
@@ -112,11 +113,16 @@ export function renderDetail(root, item, opts = {}) {
     return row(f, value, btn("Copy", () => copy(f)), revealBtn);
   }
 
+  const maxRenewals = 10;
   function totpRow(f) {
     const value = el("span", { class: "totp" });
     const auto = f.level === "plain";
-    const show = btn("Show code", () => fetch());
+    const show = btn("Show code", () => {
+      renewals = 0;
+      fetch();
+    });
     let tick = 0;
+    let renewals = 0; // a renewal is a use: it keeps the vault from idle-locking
     const stop = () => {
       clearTimeout(tick);
       clear(value);
@@ -135,8 +141,13 @@ export function renderDetail(root, item, opts = {}) {
           left.textContent = `${n} s`;
           if (n <= 0) {
             stop();
-            if (auto) fetch(); // a plain seed shows the next code by itself
-            else show.hidden = false; // a protected one is asked for again
+            // A plain seed shows the next code by itself, while the window
+            // is in front and for at most maxRenewals periods; otherwise,
+            // and for a protected seed, the code is asked for again.
+            if (auto && renewals < maxRenewals && hasFocus()) {
+              renewals++;
+              fetch();
+            } else show.hidden = false;
             return;
           }
           n--;

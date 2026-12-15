@@ -23,6 +23,15 @@ type fakeAgent struct {
 	bridge.Agent
 	mu       sync.Mutex
 	unlocked bool
+	locks    int
+}
+
+func (f *fakeAgent) Lock() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.locks++
+	f.unlocked = false
+	return nil
 }
 
 func (f *fakeAgent) Status() (agent.Status, error) {

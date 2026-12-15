@@ -107,7 +107,7 @@ test("detail: a secret TOTP seed is fetched once, never again by itself", async 
 
 test("detail: a plain TOTP seed refreshes once per period", async () => {
   const plain = { ...item, fields: [{ name: "otp", kind: "totp", level: "plain" }] };
-  const { f, fb, d } = mount(plain, { totp: { code: "654321", secondsLeft: 2, period: 2, digits: 6 } }, { second: 20 });
+  const { f, fb, d } = mount(plain, { totp: { code: "654321", secondsLeft: 2, period: 2, digits: 6 } }, { second: 20, hasFocus: () => true });
   try {
     await sleep(5);
     assert(field(f, "otp").textContent.includes("654321"), "code not shown");
@@ -120,6 +120,32 @@ test("detail: a plain TOTP seed refreshes once per period", async () => {
   const n = fb.count("totp");
   await sleep(60);
   eq(fb.count("totp"), n, "calls after cleanup");
+});
+
+test("detail: a plain TOTP seed does not renew while the window is in the background", async () => {
+  const plain = { ...item, fields: [{ name: "otp", kind: "totp", level: "plain" }] };
+  const { f, fb, d } = mount(plain, { totp: { code: "654321", secondsLeft: 1, period: 1, digits: 6 } }, { second: 10, hasFocus: () => false });
+  try {
+    await sleep(80);
+    eq(fb.count("totp"), 1, "totp calls without focus");
+    const show = [...field(f, "otp").querySelectorAll("button")].find((b) => b.textContent === "Show code");
+    assert(show && !show.hidden, "Show code not offered");
+  } finally {
+    d.cleanup();
+  }
+});
+
+test("detail: a plain TOTP seed stops renewing after 10 periods", async () => {
+  const plain = { ...item, fields: [{ name: "otp", kind: "totp", level: "plain" }] };
+  const { f, fb, d } = mount(plain, { totp: { code: "654321", secondsLeft: 1, period: 1, digits: 6 } }, { second: 4, hasFocus: () => true });
+  try {
+    await sleep(250);
+    eq(fb.count("totp"), 11, "totp calls (first + 10 renewals)");
+    const show = [...field(f, "otp").querySelectorAll("button")].find((b) => b.textContent === "Show code");
+    assert(show && !show.hidden, "Show code not offered after the renewals");
+  } finally {
+    d.cleanup();
+  }
 });
 
 test("detail: a locked field asks for its lock password and sends it", async () => {

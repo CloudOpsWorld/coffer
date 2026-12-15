@@ -28,6 +28,12 @@ const resync = ^uint64(0)
 // connection count as a lock: whatever was missed may have been one, and
 // a fresh page asks the agent where to start.
 func (a *App) watchEvents() {
+	defer func() {
+		if r := recover(); r != nil {
+			a.clearClipboard() // a crash must not leave a copied value behind
+			panic(r)
+		}
+	}()
 	after := resync
 	var src EventSource
 	defer func() {

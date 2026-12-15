@@ -42,6 +42,7 @@ var (
 	procGetCursorPos                  = user32.NewProc("GetCursorPos")
 	procSetProcessDpiAwarenessContext = user32.NewProc("SetProcessDpiAwarenessContext")
 	procIsWindowVisible               = user32.NewProc("IsWindowVisible")
+	procMessageBoxW                   = user32.NewProc("MessageBoxW")
 	procSetWindowPos                  = user32.NewProc("SetWindowPos")
 	procMonitorFromWindow             = user32.NewProc("MonitorFromWindow")
 	procGetMonitorInfoW               = user32.NewProc("GetMonitorInfoW")

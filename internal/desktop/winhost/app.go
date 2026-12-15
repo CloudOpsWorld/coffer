@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 
@@ -51,6 +52,9 @@ type Config struct {
 	// Events returns a second agent connection for the UI event long
 	// poll; nil = another connection to the same agent.
 	Events func() (EventSource, error)
+	// ShowError tells the person about a failure the app cannot recover
+	// from by itself; nil = a message box.
+	ShowError func(text string)
 	// LoaderPath and UserDataDir: "" = next to the executable, and
 	// %LOCALAPPDATA%\coffer\webview2.
 	LoaderPath, UserDataDir string
@@ -72,22 +76,25 @@ type App struct {
 	trayOK     bool
 	sessionOK  bool
 
-	mu           sync.Mutex
-	notes        map[string]string // kind → note shown in Status
-	shows        int
-	closed       bool
-	uiQueue      []func()
-	work         chan job
-	files        fileStore
-	clip         clipboard.Clipboard
-	clipStop     func()
-	events       EventSource // the live event connection, closed by tearDown
-	pageUsed     bool        // the page served a request since it was last dropped
-	onQuickPaint func()      // tests: called on the quick window's WM_PAINT
-	done         chan struct{}
-	waitErr      error
-	quitOnce     sync.Once
-	closeOnce    sync.Once
+	mu            sync.Mutex
+	notes         map[string]string // kind → note shown in Status
+	shows         int
+	closed        bool
+	uiQueue       []func()
+	work          chan job
+	files         fileStore
+	clip          clipboard.Clipboard
+	clipStop      func()
+	events        EventSource  // the live event connection, closed by tearDown
+	pageUsed      bool         // the page served a request since it was last dropped
+	onQuickPaint  func()       // tests: called on the quick window's WM_PAINT
+	onPageMessage func([]byte) // tests: each message of the main page
+	dropping      bool         // UI thread: dropPage is recreating the pages
+	dropAgain     bool         // UI thread: another drop was asked for meanwhile
+	done          chan struct{}
+	waitErr       error
+	quitOnce      sync.Once
+	closeOnce     sync.Once
 }
 
 // job is one unit of worker work: a page message or a host action.
@@ -304,7 +311,12 @@ func (a *App) tearDown() {
 
 // onMessage receives a page message on the UI thread. msg is wiped when
 // this returns, so it is copied for the worker.
-func (a *App) onMessage(msg []byte, source string) { a.enqueueMessage(msg, source, false) }
+func (a *App) onMessage(msg []byte, source string) {
+	if a.onPageMessage != nil {
+		a.onPageMessage(msg)
+	}
+	a.enqueueMessage(msg, source, false)
+}
 
 // enqueueMessage hands a page message (copied: msg is wiped when the
 // callback returns) to the worker; past the queue it answers busy at once.
@@ -335,42 +347,110 @@ func (a *App) viewFor(quick bool) *webview2.View {
 
 func (a *App) onQuickProcessFailed(kind string) {
 	log.Printf("coffer-desktop: quick access engine process failed: %s", kind)
-	if a.quickView != nil && (kind == "render-exited" || kind == "render-unresponsive" || kind == "browser-exited") {
-		if err := a.quickView.Recreate(); err != nil {
-			log.Printf("coffer-desktop: recreate the quick page: %v", err)
-		}
+	if a.quickView != nil {
+		a.hideQuick()
+		// After this engine callback returns: the engine does not complete
+		// a new controller while one of its callbacks is running.
+		a.onUI(func() { a.recoverPage(a.quickView, kind, "quick access") })
 	}
 }
 
 func (a *App) onProcessFailed(kind string) {
 	log.Printf("coffer-desktop: browser engine process failed: %s", kind)
-	if kind == "render-exited" || kind == "render-unresponsive" || kind == "browser-exited" {
-		if err := a.view.Recreate(); err != nil {
-			log.Printf("coffer-desktop: recreate the page: %v", err)
-		}
+	if a.view != nil {
+		a.onUI(func() { a.recoverPage(a.view, kind, "the window") }) // as above
 	}
+}
+
+// recoverPage brings a page back after an engine process failed: a renderer
+// gets a new controller; the browser process (which closes every control
+// with it) a new environment too. What cannot be brought back is said, not
+// left as a blank window. UI thread.
+func (a *App) recoverPage(v *webview2.View, kind, what string) {
+	if v == nil {
+		return
+	}
+	var err error
+	switch kind {
+	case "render-exited", "render-unresponsive":
+		err = v.Recreate()
+	case "browser-exited":
+		err = v.Restart()
+	default:
+		return
+	}
+	if err != nil {
+		logf("recover %s after %s: %v", what, kind, err)
+		a.showError("coffer could not restart " + what + " after its browser engine stopped (" + kind + "). Quit coffer from the tray and start it again.")
+	}
+}
+
+func (a *App) showError(text string) {
+	if a.cfg.ShowError != nil {
+		a.cfg.ShowError(text)
+		return
+	}
+	t, _ := windows.UTF16PtrFromString(text)
+	c, _ := windows.UTF16PtrFromString("coffer")
+	const mbIconError = 0x10
+	procMessageBoxW.Call(uintptr(a.main), uintptr(unsafe.Pointer(t)), uintptr(unsafe.Pointer(c)), mbIconError)
 }
 
 // worker runs page requests and host actions in order, off the UI thread.
 func (a *App) worker() {
 	for j := range a.work {
-		if j.fn != nil {
-			j.fn()
-			continue
+		a.runJob(j)
+	}
+}
+
+// runJob runs one job. A panic in it (a bug in an agent call, say) does
+// not end the app with a copied value on the clipboard: the clipboard is
+// cleared, the agent connection dropped, the request answered with an
+// error, and the worker goes on.
+func (a *App) runJob(j job) {
+	var id uint32
+	if j.fn == nil {
+		var head struct {
+			ID uint32 `json:"id"`
 		}
-		a.mu.Lock()
-		a.pageUsed = true
-		a.mu.Unlock()
-		reply := a.br.Handle(j.msg, j.source, true) // WebMessageReceived is the top-level page's
-		quick := j.quick
-		if !a.onUI(func() {
-			if v := a.viewFor(quick); v != nil {
-				v.Post(reply)
-			}
-			secmem.Wipe(reply)
-		}) {
-			secmem.Wipe(reply)
+		json.Unmarshal(j.msg, &head)
+		id = head.ID
+	}
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
 		}
+		logf("a request failed unexpectedly; the clipboard was cleared") // no value: it may hold a secret
+		secmem.Wipe(j.msg)
+		a.clearClipboard()
+		a.agent.close()
+		if j.fn == nil {
+			out, _ := json.Marshal(bridge.Reply{ID: id, Code: "error", Err: "That did not work. Try again."})
+			quick := j.quick
+			a.onUI(func() {
+				if v := a.viewFor(quick); v != nil {
+					v.Post(out)
+				}
+			})
+		}
+	}()
+	if j.fn != nil {
+		j.fn()
+		return
+	}
+	a.mu.Lock()
+	a.pageUsed = true
+	a.mu.Unlock()
+	reply := a.br.Handle(j.msg, j.source, true) // WebMessageReceived is the top-level page's
+	quick := j.quick
+	if !a.onUI(func() {
+		if v := a.viewFor(quick); v != nil {
+			v.Post(reply)
+		}
+		secmem.Wipe(reply)
+	}) {
+		secmem.Wipe(reply)
 	}
 }
 

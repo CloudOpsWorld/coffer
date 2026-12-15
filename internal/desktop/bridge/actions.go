@@ -427,8 +427,10 @@ func (b *Bridge) openURL(args json.RawMessage) Reply {
 	return done(b.h.OpenURL(a.URL))
 }
 
-// capture records the change in the audit log first (the agent), then
-// applies it to the window.
+// capture changes screen-capture exclusion. Allowing capture is recorded
+// in the audit log first (the agent) and refused if it cannot be; blocking
+// it again is applied to the windows first and recorded as well as can be:
+// the protection never waits on the log.
 func (b *Bridge) capture(args json.RawMessage) Reply {
 	var a struct {
 		Excluded *bool `json:"excluded"`
@@ -436,10 +438,15 @@ func (b *Bridge) capture(args json.RawMessage) Reply {
 	if decode(args, &a) != nil || a.Excluded == nil {
 		return refuse("bad arguments")
 	}
-	if err := b.a.UICapture(*a.Excluded); err != nil {
+	if *a.Excluded {
+		err := b.h.SetCaptureExcluded(true)
+		b.a.UICapture(true) // best effort: the windows are already protected
+		return done(err)
+	}
+	if err := b.a.UICapture(false); err != nil {
 		return fail(err)
 	}
-	return done(b.h.SetCaptureExcluded(*a.Excluded))
+	return done(b.h.SetCaptureExcluded(false))
 }
 
 func done(err error) Reply {
