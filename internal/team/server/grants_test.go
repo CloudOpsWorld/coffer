@@ -393,8 +393,10 @@ func TestGetGrantVisibility(t *testing.T) {
 }
 
 // TestGrantCrashHeals: a crash after the completing approval is stored,
-// before the grant is marked complete and the grantee told: after a
-// restart, posting the same approval again completes the grant, once.
+// before the grant is marked complete and the grantee told: the restart
+// (load) completes the grant by itself, once (final review I-2: no real
+// client can post the same approval again). A repeat post of the same
+// bytes afterwards changes nothing.
 func TestGrantCrashHeals(t *testing.T) {
 	f, ver := k2(t)
 	rid := f.storeRequest(f.m2, k2Item)
@@ -409,21 +411,89 @@ func TestGrantCrashHeals(t *testing.T) {
 		t.Fatalf("after the crash: %v, complete %v", err, g.Complete)
 	}
 	f.reopen()
-	f.s.tick(f.clk.Add(time.Second))
-	if n := len(f.grantMails(f.m2)); n != 0 {
-		t.Fatalf("%d grant mails before the retry", n)
-	}
-	f.ok(f.sess(f.f2), proto.TypePostApproval, postBody(b, benv))
-	f.ok(f.sess(f.f2), proto.TypePostApproval, postBody(b, benv))
 	if g, err := f.s.st.Grant(id); err != nil || !g.Complete || len(g.Approvals) != 2 {
-		t.Fatalf("after the retry: %v, complete %v", err, g.Complete)
+		t.Fatalf("after the restart: %v, complete %v", err, g.Complete)
 	}
+	if n := len(f.grantMails(f.m2)); n != 1 {
+		t.Fatalf("%d grant mails after the restart", n)
+	}
+	f.s.tick(f.clk.Add(time.Second))
+	f.ok(f.sess(f.f2), proto.TypePostApproval, postBody(b, benv))
 	if n := len(f.grantMails(f.m2)); n != 1 {
 		t.Fatalf("%d grant mails", n)
 	}
 	if _, perr := f.fetchW(f.m2, id); perr != nil {
 		t.Fatal(perr)
 	}
+}
+
+// TestGrantCompletedByTick (final review I-2): the completion of a grant
+// that holds its approvals is retried by tick, without a restart: after a
+// crash right after the last approval was stored, and after the grantee's
+// notice queue was full (CodeFull to the approver). A stuck tier's grant
+// waits; a grant still short of approvals stays pending.
+func TestGrantCompletedByTick(t *testing.T) {
+	t.Run("crash", func(t *testing.T) {
+		f, ver := k2(t)
+		rid := f.storeRequest(f.m2, k2Item)
+		nb := f.clk.Now().Add(-time.Minute).Unix()
+		a, aenv, id := f.mkApprovalFor(ver, f.f1, f.m2, rid, nb, 0, items.RightsUse, time.Hour)
+		f.ok(f.sess(f.f1), proto.TypePostApproval, postBody(a, aenv))
+		f.s.tick(f.clk.Add(time.Second))
+		if g, _ := f.s.st.Grant(id); g.Complete {
+			t.Fatal("tick completed a grant with 1 of 2 approvals")
+		}
+		b, benv, _ := f.mkApprovalFor(ver, f.f2, f.m2, rid, nb, 0, items.RightsUse, time.Hour)
+		storeFail = func(op string) bool { return op == "approval-stored" }
+		f.refused(f.sess(f.f2), proto.TypePostApproval, postBody(b, benv), proto.CodeInternal)
+		storeFail = nil
+		// The tier is stuck for a while: the grant waits.
+		f.apply(mkEntry(teamlog.KindScopeAdminRemove, teamlog.ScopeAdminChange{Header: f.header(), Scope: "ops", Key: kid(f.m1)}.Marshal(), f.f1, f.f2))
+		f.s.tick(f.clk.Add(time.Second))
+		if g, _ := f.s.st.Grant(id); g.Complete || len(f.grantMails(f.m2)) != 0 {
+			t.Fatal("tick completed a grant of a stuck tier")
+		}
+		f.apply(mkEntry(teamlog.KindScopeAdminAdd, teamlog.ScopeAdminChange{Header: f.header(), Scope: "ops", Key: kid(f.m1)}.Marshal(), f.f1, f.f2))
+		f.s.tick(f.clk.Add(time.Second))
+		if g, err := f.s.st.Grant(id); err != nil || !g.Complete {
+			t.Fatalf("tick did not complete the grant: %v", err)
+		}
+		f.s.tick(f.clk.Add(time.Second))
+		if n := len(f.grantMails(f.m2)); n != 1 {
+			t.Fatalf("%d grant mails", n)
+		}
+		if _, perr := f.fetchW(f.m2, id); perr != nil {
+			t.Fatal(perr)
+		}
+	})
+	t.Run("full notice queue", func(t *testing.T) {
+		f, ver := k2(t)
+		rid := f.storeRequest(f.m2, k2Item)
+		nb := f.clk.Now().Add(-time.Minute).Unix()
+		a, aenv, id := f.mkApprovalFor(ver, f.f1, f.m2, rid, nb, 0, items.RightsUse, time.Hour)
+		f.ok(f.sess(f.f1), proto.TypePostApproval, postBody(a, aenv))
+		// Fill the grantee's notice queue with notices that tick will find
+		// invalid (no such grant) and drop.
+		for i := range store.MaxOutbox {
+			var tag [16]byte
+			tag[0], tag[1], tag[15] = byte(i), byte(i>>8), 0xee
+			if err := f.s.st.QueueOut(kid(f.m2), proto.MailRevoked, tag, tag[:]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		b, benv, _ := f.mkApprovalFor(ver, f.f2, f.m2, rid, nb, 0, items.RightsUse, time.Hour)
+		f.refused(f.sess(f.f2), proto.TypePostApproval, postBody(b, benv), proto.CodeFull)
+		if g, err := f.s.st.Grant(id); err != nil || g.Complete || len(g.Approvals) != 2 {
+			t.Fatalf("after CodeFull: %v, complete %v", err, g.Complete)
+		}
+		f.s.tick(f.clk.Add(time.Second)) // drops the bad notices, then completes
+		if g, err := f.s.st.Grant(id); err != nil || !g.Complete {
+			t.Fatalf("tick did not complete the grant: %v", err)
+		}
+		if n := len(f.grantMails(f.m2)); n != 1 {
+			t.Fatalf("%d grant mails", n)
+		}
+	})
 }
 
 // TestApprovalWithoutRequest: the first approval of a grant must name a

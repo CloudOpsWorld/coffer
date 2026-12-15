@@ -366,6 +366,9 @@ func (s *Server) load() error {
 	}
 	s.handovers = hs
 	s.rebuildJobs(s.now())
+	if s.cur != nil {
+		s.completeReady(s.now()) // a crash between storing an approval and completing its grant
+	}
 	// A crash between an admission's append and its invite's record:
 	// mark the invites of current members admitted now.
 	if s.cur != nil {
@@ -849,6 +852,7 @@ func (s *Server) tickLocked(now time.Time) {
 	s.retryOutbox()
 	s.planReshare(now) // retries a job change that failed
 	s.dropStaleGrants(now)
+	s.completeReady(now) // a completion a crash or a full notice queue interrupted
 	cur := s.knock[len(s.knock)-1]
 	if !now.Before(time.Unix(cur.Created, 0).Add(KnockRotation)) || (!s.rotateDue.IsZero() && !now.Before(s.rotateDue)) {
 		s.rotateKnock(now) // on failure, retried at the next tick

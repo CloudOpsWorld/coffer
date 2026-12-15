@@ -950,6 +950,45 @@ func (s *Server) completeGrant(g store.Grant, now time.Time) *proto.Error {
 	return nil
 }
 
+// completeReady completes every pending grant that holds the approvals it
+// needs already (final review I-2). That happens when the approval that
+// completes a grant is stored but the completion does not finish: a crash
+// right after AddApproval, or a full notice queue for the grantee
+// (completeGrant's CodeFull). A real client cannot heal it by posting
+// again: its approver's client refuses its own grant, the other admins'
+// clients see it as granted already, and a fresh approval by the same
+// admin is a duplicate. So tick and load retry the completion, with the
+// checks postApproval applies to a new approval: the grant is not stale
+// (pendingStale: the item's current version and complete epoch, within
+// its life and NotAfter), the tier takes approvals (items.CheckApprovable:
+// a stuck tier's grant waits) and completeGrant checks items.ValidGrant
+// bound to the stored definition of the epoch. A grant with fewer
+// approvals than max(policy k, the epoch's K) is skipped without reading
+// its approvals. Failures are left for the next tick; only internal
+// errors are logged.
+func (s *Server) completeReady(now time.Time) {
+	for _, g := range s.st.PendingGrants() {
+		m := s.idx[g.ItemID]
+		if m == nil || m.ver.V != g.V || s.pendingStale(g, now) {
+			continue
+		}
+		if g.Count < max(int(s.cur.Policy(m.ver.Scope, uint8(m.ver.Tier)).K), int(m.def.K)) {
+			continue
+		}
+		if items.CheckApprovable(s.cur, m.ver.Scope, m.ver.Tier) != nil {
+			continue
+		}
+		full, err := s.st.Grant(g.ID)
+		if err != nil {
+			s.logf("grant %x: completion: %v", g.ID[:4], err)
+			continue
+		}
+		if perr := s.completeGrant(full, now); perr != nil && perr.Code == proto.CodeInternal {
+			s.logf("grant %x: completion: %v", g.ID[:4], perr)
+		}
+	}
+}
+
 // checkRequest checks the request a grant's first approval answers: stored
 // (PostRequest), still a valid request on the current state, by the
 // grantee, with the approval's request id and item (P2-10).
