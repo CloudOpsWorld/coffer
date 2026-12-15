@@ -97,6 +97,24 @@ func DefaultEnv(version string, backends func(dir string) hw.Selection, pipedSec
 		b, err := readLineBytes(in)
 		return string(b), err
 	}
+	e.ReadSecretLines = func(prompt string, next func([]byte) bool) ([]byte, error) {
+		if pipedSecrets && !e.StdinTTY() {
+			return collectLines(func() ([]byte, error) { return readLineBytes(os.Stdin) }, next)
+		}
+		in, closeIn, err := terminal()
+		if err != nil {
+			return nil, err
+		}
+		defer closeIn()
+		fmt.Fprint(os.Stderr, prompt)
+		b, err := readSecretRestoring(int(in.Fd()), func(fd int) ([]byte, error) { return readLinesNoEcho(fd, in, next) })
+		fmt.Fprintln(os.Stderr)
+		if err != nil {
+			secmem.Wipe(b)
+			return nil, fmt.Errorf("read from terminal: %w", err)
+		}
+		return b, nil
+	}
 	e.DiscardInput = func() bool {
 		if pipedSecrets && !e.StdinTTY() {
 			return false
@@ -195,6 +213,36 @@ func readLineBytes(r io.Reader) ([]byte, error) {
 	}
 	one[0] = 0
 	return bytes.TrimSuffix(buf, []byte("\r")), nil
+}
+
+// collectLines calls read for lines until next, called with each line,
+// reports that no more are needed, and returns them joined by "\n" (at
+// most maxSecret bytes). Each line is wiped once copied; so is a buffer
+// that is outgrown.
+func collectLines(read func() ([]byte, error), next func([]byte) bool) ([]byte, error) {
+	var v []byte
+	for first := true; ; first = false {
+		line, err := read()
+		if err != nil {
+			secmem.Wipe(v)
+			return nil, err
+		}
+		more := next(line)
+		if first {
+			v = line
+		} else {
+			if len(v)+1+len(line) > maxSecret {
+				secmem.Wipe(v)
+				secmem.Wipe(line)
+				return nil, errors.New("input too long")
+			}
+			v = appendLine(v, line)
+			secmem.Wipe(line)
+		}
+		if !more {
+			return v, nil
+		}
+	}
 }
 
 // appendWiping appends c, wiping the old backing array when it grows.

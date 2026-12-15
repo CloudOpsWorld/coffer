@@ -61,8 +61,14 @@ func TestPromptReadsPastedArmorWhole(t *testing.T) {
 	tty := &fakeTTY{bursts: [][]string{paste(priv), {"pgp-PASSPHRASE"}, append(paste(pub), "trailing junk"),
 		{"0123 4567"}, {"Ann <ann@example.test>"}, {""}}}
 	h.tty = tty
+	h.prompts = nil
 	h.mustRun("add", "k", "--type", "pgp-key")
 	tty.left(t)
+	// The secret key is one echo-off read: one prompt for all its lines.
+	if len(h.prompts) < 2 || !strings.HasPrefix(h.prompts[0], "private-key (pgp-private-key, secret)") ||
+		!strings.HasPrefix(h.prompts[1], "passphrase (") {
+		t.Fatalf("prompts %q", h.prompts)
+	}
 	if len(tty.dropped) != 1 || tty.dropped[0] != "trailing junk" {
 		t.Fatalf("dropped %q", tty.dropped)
 	}
@@ -104,8 +110,12 @@ func TestPromptReadsMultilineUpToDot(t *testing.T) {
 	// Template order: algorithm, key-id, key, purpose.
 	tty := &fakeTTY{bursts: [][]string{{"age"}, {""}, paste(age), {"."}, {"backups"}}}
 	h.tty = tty
+	h.prompts = nil
 	h.mustRun("add", "a", "--type", "encryption-key")
 	tty.left(t)
+	if len(h.prompts) != 4 { // algorithm, key-id, key (one read, up to "."), purpose
+		t.Fatalf("prompts %q", h.prompts)
+	}
 	if len(tty.dropped) != 0 || tty.discards == 0 {
 		t.Fatalf("dropped %q, discards %d", tty.dropped, tty.discards)
 	}
@@ -145,5 +155,30 @@ func TestPromptRefusesPasteIntoOneLineField(t *testing.T) {
 	h.tty = nil
 	if _, err := h.client().Show("l"); err == nil {
 		t.Fatal("an item was stored")
+	}
+}
+
+// A lone "." (or an empty line) at a multiline prompt skips the field; a
+// note typed line by line ends at its "." line.
+func TestPromptMultilineSkipAndTyped(t *testing.T) {
+	h := newHarness(t)
+	h.initUnlocked()
+	// Template order: username, password, url, totp, notes.
+	tty := &fakeTTY{bursts: [][]string{{"ann"}, {"hunter2"}, {""}, {""}, {"."}}}
+	h.tty = tty
+	h.mustRun("add", "l", "--type", "login")
+	tty.left(t)
+	h.tty = nil
+	if m := h.show("l"); len(m.Fields) != 2 {
+		t.Fatalf("fields %+v", m.Fields)
+	}
+	tty = &fakeTTY{bursts: [][]string{{"line one"}, {""}, {"line three"}, {"."}}}
+	h.tty = tty
+	h.mustRun("add", "n", "--type", "secure-note")
+	tty.left(t)
+	h.tty = nil
+	h.mustRun("get", "n")
+	if h.out.String() != "line one\n\nline three" {
+		t.Fatalf("body = %q", h.out.String())
 	}
 }

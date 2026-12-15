@@ -240,58 +240,88 @@ func lineMode(k vault.FieldKind) int {
 // refuses the value (where the OS can tell; it is dropped either way). An
 // armored kind whose first line is a BEGIN line is read up to the
 // matching END line; input after it is dropped. A multiline value is read
-// up to a line holding only "." (not part of the value). An empty first
-// line is an empty value (skip). The caller wipes the value.
+// up to a line holding only "." (not part of the value). A secret value
+// of several lines is read in one echo-off read (ReadSecretLines). An
+// empty first line is an empty value (skip). The caller wipes the value.
 func readValueLines(e *Env, prompt, name string, k vault.FieldKind, plain bool) ([]byte, error) {
-	read := e.ReadSecret
-	if plain {
-		read = func(p string) ([]byte, error) {
-			s, err := e.ReadLine(p)
-			return []byte(s), err
+	mode := lineMode(k)
+	if mode == modeOne {
+		var v []byte
+		if plain {
+			s, err := e.ReadLine(prompt)
+			if err != nil {
+				return nil, err
+			}
+			v = []byte(s)
+		} else {
+			var err error
+			if v, err = e.ReadSecret(prompt); err != nil {
+				return nil, err
+			}
 		}
+		return v, discardAfter(e, v, name, true)
 	}
-	first, err := read(prompt)
+	trim := func(l []byte) []byte { return bytes.TrimRight(l, " \t\r") }
+	n, block := 0, false
+	var end []byte // the line that ends the value
+	next := func(line []byte) bool {
+		n++
+		t := trim(line)
+		if n > 1 {
+			return !bytes.Equal(t, end)
+		}
+		switch {
+		case len(line) == 0:
+		case mode == modeArmor && bytes.HasPrefix(t, []byte("-----BEGIN ")):
+			end = append([]byte("-----END "), t[len("-----BEGIN "):]...)
+		case mode == modeDot && string(t) != ".":
+			end = []byte(".")
+		default:
+			return false
+		}
+		block = end != nil
+		return block
+	}
+	var v []byte
+	var err error
+	switch {
+	case plain:
+		p := prompt
+		v, err = collectLines(func() ([]byte, error) {
+			s, err := e.ReadLine(p)
+			p = ""
+			return []byte(s), err
+		}, next)
+	case e.ReadSecretLines != nil:
+		v, err = e.ReadSecretLines(prompt, next)
+	default:
+		p := prompt
+		v, err = collectLines(func() ([]byte, error) {
+			b, err := e.ReadSecret(p)
+			p = ""
+			return b, err
+		}, next)
+	}
 	if err != nil {
 		return nil, err
 	}
-	trim := func(l []byte) []byte { return bytes.TrimRight(l, " \t\r") }
-	mode := lineMode(k)
-	var end []byte // the line that ends the value (kept for armor)
-	switch {
-	case len(first) == 0:
-		return nil, discardAfter(e, nil, name, mode == modeOne)
-	case mode == modeArmor && bytes.HasPrefix(trim(first), []byte("-----BEGIN ")):
-		end = append([]byte("-----END "), trim(first)[len("-----BEGIN "):]...)
-	case mode == modeDot:
-		if string(trim(first)) == "." {
-			secmem.Wipe(first)
-			return nil, discardAfter(e, nil, name, false)
+	if mode == modeDot {
+		// Drop the "." line (or a lone "." answer: an empty value).
+		i := 0
+		if block {
+			i = bytes.LastIndexByte(v, '\n')
 		}
-		end = []byte(".")
-	default:
-		return first, discardAfter(e, first, name, true)
+		secmem.Wipe(v[i:])
+		v = v[:i]
 	}
-	v := first
-	for {
-		line, err := read("")
-		if err != nil {
-			secmem.Wipe(v)
-			return nil, err
-		}
-		done := string(trim(line)) == string(end)
-		if !(done && mode == modeDot) {
-			if len(v)+1+len(line) > vault.MaxFieldValue {
-				secmem.Wipe(v)
-				secmem.Wipe(line)
-				e.discard()
-				return nil, fmt.Errorf("the value of %q is longer than %d bytes, the most a field holds", clean(name), vault.MaxFieldValue)
-			}
-			v = appendLine(v, line)
-		}
-		secmem.Wipe(line)
-		if done {
-			break
-		}
+	if !block {
+		// One line: no block was started (empty, or not a BEGIN line).
+		return v, discardAfter(e, v, name, len(v) > 0)
+	}
+	if len(v) > vault.MaxFieldValue {
+		secmem.Wipe(v)
+		e.discard()
+		return nil, fmt.Errorf("the value of %q is longer than %d bytes, the most a field holds", clean(name), vault.MaxFieldValue)
 	}
 	if e.discard() {
 		fmt.Fprintf(e.Stderr, "coffer: ignored the input after the value of %s\n", clean(name))
