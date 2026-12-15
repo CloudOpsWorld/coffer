@@ -97,6 +97,17 @@ func DefaultEnv(version string, backends func(dir string) hw.Selection, pipedSec
 		b, err := readLineBytes(in)
 		return string(b), err
 	}
+	e.DiscardInput = func() bool {
+		if pipedSecrets && !e.StdinTTY() {
+			return false
+		}
+		in, closeIn, err := terminal()
+		if err != nil {
+			return false
+		}
+		defer closeIn()
+		return discardTerminalInput(int(in.Fd()))
+	}
 	return e
 }
 

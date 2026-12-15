@@ -84,6 +84,9 @@ type harness struct {
 	noPipedKey bool
 	keyFile    string
 	stdinTTY   bool // Env.StdinTTY
+	// tty, if set, is the terminal ReadSecret, ReadLine and DiscardInput
+	// use (instead of secrets and lines).
+	tty *fakeTTY
 
 	served chan struct{} // closed when the current agent's Serve has returned and its listener is closed
 }
@@ -167,6 +170,23 @@ func (h *harness) startAgent() {
 }
 
 func (h *harness) env() *Env {
+	e := h.baseEnv()
+	if tty := h.tty; tty != nil {
+		e.ReadSecret = func(p string) ([]byte, error) {
+			h.prompts = append(h.prompts, p)
+			l, err := tty.readLine()
+			return []byte(l), err
+		}
+		e.ReadLine = func(p string) (string, error) {
+			h.prompts = append(h.prompts, p)
+			return tty.readLine()
+		}
+		e.DiscardInput = tty.discard
+	}
+	return e
+}
+
+func (h *harness) baseEnv() *Env {
 	return &Env{
 		Version:   "test",
 		Stdin:     strings.NewReader(h.stdin),

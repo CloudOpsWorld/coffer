@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"errors"
 	"flag"
 	"fmt"
@@ -185,27 +186,25 @@ func templateSpec(tf vault.FieldTemplate) agent.FieldSpec {
 	return agent.FieldSpec{Name: tf.Name, Kind: string(tf.Kind), Level: string(tf.Level)}
 }
 
-// promptValue asks for the value of field f of item: a plain one with
-// ReadLine (echoed), any other with ReadSecret. With optional, an empty
+// promptValue asks for the value of field f of item: a plain one echoed
+// (ReadLine), any other without echo (ReadSecret). A value of a
+// multi-line kind is read whole (readValueLines). With optional, an empty
 // answer skips the field (nil); else it is an error. The caller wipes the
 // value.
 func promptValue(e *Env, item string, f agent.FieldSpec, optional bool) ([]byte, error) {
 	what := fmt.Sprintf("%s (%s, %s) of %s", f.Name, f.Kind, f.Level, clean(item))
+	switch lineMode(vault.FieldKind(f.Kind)) {
+	case modeArmor:
+		what += ", paste it whole: read up to its -----END line"
+	case modeDot:
+		what += `, end it with a line holding only "."`
+	}
 	if optional {
 		what += ", empty to skip"
 	}
-	var v []byte
-	if f.Level == string(vault.LevelPlain) {
-		s, err := e.ReadLine(what + ": ")
-		if err != nil {
-			return nil, err
-		}
-		v = []byte(s)
-	} else {
-		var err error
-		if v, err = e.ReadSecret(what + ": "); err != nil {
-			return nil, err
-		}
+	v, err := readValueLines(e, what+": ", f.Name, vault.FieldKind(f.Kind), f.Level == string(vault.LevelPlain))
+	if err != nil {
+		return nil, err
 	}
 	if len(v) == 0 {
 		if optional {
@@ -214,6 +213,117 @@ func promptValue(e *Env, item string, f agent.FieldSpec, optional bool) ([]byte,
 		return nil, fmt.Errorf("empty value for %q (use --rm-field to remove a field)", clean(f.Name))
 	}
 	return v, nil
+}
+
+// How a value of a kind is ended at an interactive prompt.
+const (
+	modeOne   = iota // one line
+	modeArmor        // a "-----BEGIN X-----" block: up to its "-----END X-----" line
+	modeDot          // any lines: up to a line holding only "."
+)
+
+// lineMode is how a value of kind k is read at an interactive prompt.
+func lineMode(k vault.FieldKind) int {
+	switch k {
+	case vault.KindPGPPrivateKey, vault.KindPGPPublicKey, vault.KindPEM, vault.KindSSHPrivateKey:
+		return modeArmor
+	case vault.KindMultiline:
+		return modeDot
+	}
+	return modeOne
+}
+
+// readValueLines reads the value of field name (kind k) at an interactive
+// prompt: echoed if plain, else without echo. A one-line prompt reads a
+// single line; a multi-line paste into it would leave its other lines to
+// the next prompts and the shell, so pending input after the line
+// refuses the value (where the OS can tell; it is dropped either way). An
+// armored kind whose first line is a BEGIN line is read up to the
+// matching END line; input after it is dropped. A multiline value is read
+// up to a line holding only "." (not part of the value). An empty first
+// line is an empty value (skip). The caller wipes the value.
+func readValueLines(e *Env, prompt, name string, k vault.FieldKind, plain bool) ([]byte, error) {
+	read := e.ReadSecret
+	if plain {
+		read = func(p string) ([]byte, error) {
+			s, err := e.ReadLine(p)
+			return []byte(s), err
+		}
+	}
+	first, err := read(prompt)
+	if err != nil {
+		return nil, err
+	}
+	trim := func(l []byte) []byte { return bytes.TrimRight(l, " \t\r") }
+	mode := lineMode(k)
+	var end []byte // the line that ends the value (kept for armor)
+	switch {
+	case len(first) == 0:
+		return nil, discardAfter(e, nil, name, mode == modeOne)
+	case mode == modeArmor && bytes.HasPrefix(trim(first), []byte("-----BEGIN ")):
+		end = append([]byte("-----END "), trim(first)[len("-----BEGIN "):]...)
+	case mode == modeDot:
+		if string(trim(first)) == "." {
+			secmem.Wipe(first)
+			return nil, discardAfter(e, nil, name, false)
+		}
+		end = []byte(".")
+	default:
+		return first, discardAfter(e, first, name, true)
+	}
+	v := first
+	for {
+		line, err := read("")
+		if err != nil {
+			secmem.Wipe(v)
+			return nil, err
+		}
+		done := string(trim(line)) == string(end)
+		if !(done && mode == modeDot) {
+			if len(v)+1+len(line) > vault.MaxFieldValue {
+				secmem.Wipe(v)
+				secmem.Wipe(line)
+				e.discard()
+				return nil, fmt.Errorf("the value of %q is longer than %d bytes, the most a field holds", clean(name), vault.MaxFieldValue)
+			}
+			v = appendLine(v, line)
+		}
+		secmem.Wipe(line)
+		if done {
+			break
+		}
+	}
+	if e.discard() {
+		fmt.Fprintf(e.Stderr, "coffer: ignored the input after the value of %s\n", clean(name))
+	}
+	return v, nil
+}
+
+// discardAfter drops unread terminal input after a one-line answer v. With
+// refuse, any such input (a multi-line paste into a one-line prompt)
+// refuses the answer: v is wiped and an error returned.
+func discardAfter(e *Env, v []byte, name string, refuse bool) error {
+	if !e.discard() || !refuse {
+		return nil
+	}
+	secmem.Wipe(v)
+	return fmt.Errorf("more lines followed the value of %q: nothing was stored. It is a one-line field; "+
+		"give a multi-line value with --file %s=PATH", clean(name), clean(name))
+}
+
+// discard runs e.DiscardInput if set.
+func (e *Env) discard() bool { return e.DiscardInput != nil && e.DiscardInput() }
+
+// appendLine returns v + "\n" + line. When v's buffer is too small it
+// is copied to a larger one and wiped.
+func appendLine(v, line []byte) []byte {
+	if need := len(v) + 1 + len(line); need > cap(v) {
+		out := make([]byte, len(v), max(2*cap(v), need, 256))
+		copy(out, v)
+		secmem.Wipe(v[:cap(v)])
+		v = out
+	}
+	return append(append(v, '\n'), line...)
 }
 
 // wipeValues wipes every value of vs.
