@@ -6,7 +6,9 @@ the vendored `golang.org/x/crypto`, `golang.org/x/sys` and `golang.org/x/term`
 **the operating system supplies**. They are part of the OS baseline that is
 assessed anyway: coffer never bundles, installs or updates them, and it
 links none of them into its binary except the macOS system frameworks
-(cgo). This page lists each one, what coffer uses it for, how it is
+(cgo). The one exception is the desktop app (`coffer-desktop`, Windows):
+it ships Microsoft's signed `WebView2Loader.dll` next to its executable,
+listed under [Windows](#windows). This page lists each one, what coffer uses it for, how it is
 reached, and what happens if it is missing.
 
 Every channel in the per-OS tables below is local: a Unix socket, a pipe
@@ -91,6 +93,10 @@ directory.
 | `user32.dll` | Hidden windows (prompt owner, event window); `RegisterSuspendResumeNotification` and `WM_POWERBROADCAST`/`PBT_APMSUSPEND` (re-lock on sleep); `SetForegroundWindow` on the prompt's owner window, which the coffer client allows for the agent's process only with `AllowSetForegroundWindow(<agent pid>)` (a detached agent's Windows Hello prompt comes to the front; no grant to every process, `ASFW_ANY`); clipboard (`coffer copy`: CF_UNICODETEXT plus the registered formats `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory`=0 and `CanUploadToCloudClipboard`=0, so the secret stays out of clipboard history and Cloud Clipboard) | DLL calls | No re-lock on sleep; prompts may open behind other windows |
 | `kernel32.dll` | Locked memory (`VirtualLock`), clipboard memory | `golang.org/x/sys/windows` and DLL calls | — (always present) |
 | OpenSSH for Windows agent pipe name `\\.\pipe\openssh-ssh-agent` | coffer's SSH agent serves this pipe so Windows OpenSSH clients use it | Named pipe (local only) | If the OpenSSH Authentication Agent service holds it, coffer's SSH agent is off and `coffer status` says why |
+| Microsoft Edge WebView2 Runtime (Evergreen) | The desktop app's page engine (`coffer-desktop` only; the CLI and agent never load it) | Found through the registry (`HKLM`/`HKCU` `...\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}`) and started by `WebView2Loader.dll` with a private user data folder per window (`%LOCALAPPDATA%\coffer\webview2` and `webview2-quick`, wiped at each start). The page is served from memory under `https://app.coffer.invalid/`; every other request is refused | The app does not start and says the runtime is missing. Windows 11 includes it; on Windows 10 it is a Microsoft download. Its own updates come from Microsoft's update service ([§55](known-limitations.md#55-desktop-app-the-engines-own-network-traffic)) |
+| `WebView2Loader.dll` (Microsoft, shipped with `coffer-desktop`, BSD-3-Clause; `third_party/webview2`) | Loads the WebView2 Runtime | Loaded by full path from the executable's directory, after its SHA-256 is checked against the value built into the app and its Authenticode signature is verified (`WinVerifyTrust`); the file is held open while it is checked and loaded | The app refuses to start: "the WebView2 loader is not the one this build ships" |
+| `user32.dll` (desktop app) | Main and quick-access windows (`SetWindowDisplayAffinity` capture exclusion), the tray icon menu, the global hotkey (`RegisterHotKey`, Ctrl+Shift+Space), single instance | DLL calls | A taken hotkey: quick access stays in the tray menu (note in Status). Capture exclusion that cannot be set is shown in Status |
+| `shell32.dll`, `ole32.dll` (desktop app) | The tray icon (`Shell_NotifyIconW`), opening a link in the default browser (`ShellExecuteW`, `http`/`https` only), the native file dialogs (`IFileOpenDialog`, `IFileSaveDialog`) | DLL and COM calls | No tray icon (note in Status); links do not open |
 
 ## macOS
 

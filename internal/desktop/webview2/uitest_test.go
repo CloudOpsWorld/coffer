@@ -39,6 +39,7 @@ var (
 	uiOnce     sync.Once
 	uiResults  []uiResult
 	uiOpenURLs []string
+	uiMetrics  []string
 	uiFailure  string
 )
 
@@ -82,6 +83,10 @@ func runUITests(t *testing.T) []uiResult {
 			}
 			if m.Test == "__done__" {
 				done = true
+				return
+			}
+			if m.Test == "__metric__" {
+				uiMetrics = append(uiMetrics, m.Msg)
 				return
 			}
 			if m.Test == "__load__" {
