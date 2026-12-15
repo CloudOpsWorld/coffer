@@ -10,12 +10,19 @@ import { call as bridgeCall, events as bridgeEvents, secret } from "../bridge.js
 // renderUnlockRequests listens for unlock-request and unlock-ended events
 // and shows one dialog per held request. opts: call and events (tests pass
 // fakes), second (ms per second; tests), errorFor (ms an agent error stays
-// before the dialog closes). It returns {cleanup}.
+// before the dialog closes), armAfter (ms before Unlock and Enter work).
+// It returns {cleanup}.
+//
+// The dialog comes up unasked, in front of whatever the person was typing:
+// it never takes the focus from a field being typed in, Unlock and Enter
+// do nothing until it is armed, and text typed before then is dropped, so
+// keystrokes meant for something else are never sent as a lock password.
 export function renderUnlockRequests(opts = {}) {
   const call = opts.call || bridgeCall;
   const events = opts.events || bridgeEvents;
   const second = opts.second ?? 1000;
   const errorFor = opts.errorFor ?? 3000;
+  const armAfter = opts.armAfter ?? 1000;
   const open = new Map(); // request id -> close()
 
   function show(u) {
@@ -49,9 +56,18 @@ export function renderUnlockRequests(opts = {}) {
     let tick = 0;
     let closeTimer = 0;
     let busy = false;
+    let armed = false;
+    let armTimer = 0;
+    ok.disabled = true;
+    const arm = () => {
+      armed = true;
+      input.value = ""; // typed before the person could see the dialog
+      if (!busy) ok.disabled = false;
+    };
     const close = () => {
       clearTimeout(tick);
       clearTimeout(closeTimer);
+      clearTimeout(armTimer);
       input.value = "";
       overlay.remove();
       open.delete(id);
@@ -66,7 +82,7 @@ export function renderUnlockRequests(opts = {}) {
       tick = setTimeout(count, second);
     };
     const submit = () => {
-      if (busy || input.value === "") return;
+      if (busy || !armed || input.value === "") return;
       const lock = secret(input.value);
       input.value = "";
       busy = true;
@@ -95,8 +111,11 @@ export function renderUnlockRequests(opts = {}) {
     });
     open.set(id, close);
     count();
+    const typing = document.activeElement && document.activeElement.matches("input, textarea, [contenteditable]");
     document.body.append(overlay);
-    input.focus();
+    if (!typing) input.focus();
+    if (armAfter > 0) armTimer = setTimeout(arm, armAfter);
+    else arm();
     if (u.item) {
       call("show", { item: u.item }).then((it) => {
         if (it && it.name && open.has(id)) {

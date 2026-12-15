@@ -21,7 +21,7 @@ const answers = { show: { id: "k1", name: "deploy", type: "ssh-key" }, "unlock-o
 async function open(r = req, ans = answers, opts = {}) {
   const fb = fakeBridge(ans);
   const ev = fakeEvents();
-  const u = renderUnlockRequests({ call: fb.call, events: ev, ...opts });
+  const u = renderUnlockRequests({ call: fb.call, events: ev, armAfter: 0, ...opts });
   ev.fire("unlock-request", { unlock: r });
   await sleep(5);
   await frames(1);
@@ -179,5 +179,42 @@ test("unlockreq: hostile chain, host and item name stay text", async () => {
     assert(dlg().querySelectorAll("bdi").length >= 3, "untrusted text not isolated");
   } finally {
     u.cleanup();
+  }
+});
+
+test("unlockreq: Unlock and Enter wait until the dialog is armed; text typed before is dropped", async () => {
+  const { fb, u } = await open(req, answers, { armAfter: 80 });
+  try {
+    const input = dlg().querySelector("input[type=password]");
+    eq(btn("Unlock").disabled, true, "Unlock enabled at once");
+    input.value = "typed-elsewhere";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    btn("Unlock").click();
+    await sleep(5);
+    eq(fb.count("unlock-once"), 0, "sent before armed");
+    await sleep(120);
+    eq(input.value, "", "text typed before arming kept");
+    eq(btn("Unlock").disabled, false, "Unlock not armed");
+    input.value = "orchid";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    await sleep(5);
+    eq(fb.count("unlock-once"), 1, "not sent once armed");
+  } finally {
+    u.cleanup();
+  }
+});
+
+test("unlockreq: it does not take the focus from a field being typed in", async () => {
+  const f = document.getElementById("fixture");
+  const other = document.createElement("input");
+  f.append(other);
+  other.focus();
+  const { u } = await open();
+  try {
+    assert(dlg(), "no dialog");
+    eq(document.activeElement, other, "focus moved");
+  } finally {
+    u.cleanup();
+    other.remove();
   }
 });
