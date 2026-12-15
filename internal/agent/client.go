@@ -118,6 +118,19 @@ func (c *Client) Unlock(pass []byte) (info UnlockInfo, err error) {
 	return
 }
 
+// UIEvents long-polls for the UI events after seq after (blocks up to 25 s).
+func (c *Client) UIEvents(after uint64) (r UIEvents, err error) {
+	_, err = c.do("ui-events", map[string]string{"after": strconv.FormatUint(after, 10)}, nil, &r)
+	return
+}
+
+// UICapture records the desktop app's capture-exclusion change in the
+// audit log.
+func (c *Client) UICapture(excluded bool) error {
+	_, err := c.do("ui-capture", map[string]string{"excluded": strconv.FormatBool(excluded)}, nil, nil)
+	return err
+}
+
 func (c *Client) Lock() error { _, err := c.do("lock", nil, nil, nil); return err }
 
 // Shutdown locks the vault and stops the agent.

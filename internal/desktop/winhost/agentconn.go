@@ -40,10 +40,6 @@ func defaultConnect() (bridge.Agent, error) {
 // clientAgent is an agent.Client as a bridge.Agent.
 type clientAgent struct{ *agent.Client }
 
-// UICapture records a capture-exclusion change in the audit log. The agent
-// op arrives with plan Task 8; until then the change is refused.
-func (clientAgent) UICapture(bool) error { return agent.ErrNotImplemented }
-
 // lazyAgent connects on first use and again after the connection broke.
 // Only the worker goroutine uses it.
 type lazyAgent struct {

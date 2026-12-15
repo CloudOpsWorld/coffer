@@ -118,12 +118,15 @@ const (
 	KindTeamAlarm   = "team-alarm"   // a witness alarm arrived (verified), or one was refused
 	KindTeamReset   = "team-reset"   // removed this vault's team identity (Action: reset, or abandon for an active one)
 	KindItemLock    = "item-lock"    // item lock set, changed or removed (Action says which); a wrong lock password is KindDenied with Action lock-failed
+	KindUICapture   = "ui-capture"   // the desktop app's screen-capture exclusion turned off or on (Action capture-off, capture-on)
 )
 
 // Event actions (Event.Action). A TOTP code use is Kind reveal with Action
 // "totp"; new kinds exist only where no existing kind fits.
 const (
 	ActionReveal                = "reveal"
+	ActionCaptureOff            = "capture-off" // KindUICapture
+	ActionCaptureOn             = "capture-on"  // KindUICapture
 	ActionCopy                  = "copy"
 	ActionTOTP                  = "totp"
 	ActionSSHSign               = "ssh-sign"
