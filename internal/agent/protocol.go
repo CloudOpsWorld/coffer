@@ -40,6 +40,11 @@
 //	item-app-unlock name, on      "true"|"false": allow (or stop) one-use unlock of the
 //	                              item's locked SSH key or git field through the desktop
 //	                              app (desktop spec §10); presence; Data: ItemMeta
+//	unlock-once     request       Secret: part lock; the verified desktop app answers a
+//	                              held unlock-request (UnlockRequest.ID) with the item's
+//	                              lock password: the held request uses it once. Refused
+//	                              (denied) for any other requester
+//	unlock-cancel   request       the verified desktop app ends a held request unanswered
 //	delete          name
 //	backup          out           (Save, then signed backup to out)
 //	audit-verify                  Data: audit.Report

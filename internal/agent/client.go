@@ -289,6 +289,23 @@ func (c *Client) SetAppUnlock(nameOrID string, on bool) error {
 	return err
 }
 
+// UnlockOnce answers a held request (an unlock-request event) with the
+// item lock password (the caller keeps and wipes it): the agent prompts,
+// checks it and releases the item once to the waiting SSH or git client.
+// Only the installed desktop app may answer.
+func (c *Client) UnlockOnce(request string, lockPass []byte) error {
+	sec := encodeParts([]Part{{Name: partLock, Value: lockPass}})
+	defer secmem.Wipe(sec)
+	_, err := c.do(opUnlockOnce, map[string]string{"request": request}, sec, nil)
+	return err
+}
+
+// UnlockCancel refuses a held request at once.
+func (c *Client) UnlockCancel(request string) error {
+	_, err := c.do(opUnlockCancel, map[string]string{"request": request}, nil, nil)
+	return err
+}
+
 // ItemLockSet locks the named fields of an item under a new item lock
 // password (the caller keeps and wipes newPass). There is no recovery: a
 // forgotten lock password loses the locked fields.

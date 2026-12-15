@@ -82,6 +82,8 @@ func (s *Server) handle(ctx context.Context, cs *connState, q *Request) Response
 		return s.opUIEvents(ctx, cs, q)
 	case "ui-capture":
 		return s.opUICapture(r, q)
+	case opUnlockOnce, opUnlockCancel:
+		return s.opUnlockOnce(cs, q)
 	case "unlock":
 		return s.opUnlock(r, q)
 	case "lock":

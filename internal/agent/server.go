@@ -68,6 +68,10 @@ type Server struct {
 	// identity check and made a ui-events call (ruling P2-5).
 	attachMu     sync.Mutex
 	attachedApps int
+	// holdMu guards holds: SSH and git requests held for the app, by
+	// request id (appunlock.go). Never taken before s.mu.
+	holdMu sync.Mutex
+	holds  map[string]*hold
 	// Events (optional) delivers OS lock events: on hw.EventScreenLock or
 	// hw.EventSleep the vault is locked (keyed lock event, Method = the
 	// event). Notes and PresenceName describe the hardware selection for
@@ -746,6 +750,7 @@ func (s *Server) lockLocked(reason string, r *policy.Requester) {
 	sums := s.takeRefusalSummaries()
 	run, err := s.sealLockRun(sums, e)
 	s.closeVault()
+	s.endHolds()
 	s.ui.emit("locked", nil)
 	if err != nil {
 		// Written by the settler once s.mu is free, not now: the lock

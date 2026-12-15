@@ -437,6 +437,7 @@ func (s *Server) wipeOutside(reason string, r *policy.Requester) bool {
 	// wipe sees the bump (and wipes it itself), or is reached by it.
 	s.closes.Add(1)
 	s.wipe.all(e)
+	s.endHolds()
 	if e != nil {
 		s.ui.emit("locked", nil)
 	}
