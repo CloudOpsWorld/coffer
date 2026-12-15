@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto/rand"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"coffer/internal/secmem"
@@ -325,8 +327,9 @@ func TestDeriveRefuses(t *testing.T) {
 	// A sub-share whose sealed y is not to me does not open.
 	swapped := subB
 	swapped.Sealed = other.Sealed
-	if _, err := DeriveShare(r.b.Version, r.from, r.to, []SubShare{subA, swapped}, me); !errors.Is(err, ErrOpen) {
-		t.Errorf("sealed to another holder: %v", err)
+	if _, err := DeriveShare(r.b.Version, r.from, r.to, []SubShare{subA, swapped}, me); !errors.Is(err, ErrOpen) ||
+		!strings.Contains(err.Error(), fmt.Sprintf("from sender %x", swapped.Sender[:8])) {
+		t.Errorf("sealed to another holder: %v (want ErrOpen naming the sender, final review T6 m-1)", err)
 	}
 	// A caller that is not a holder of to.
 	if _, err := DeriveShare(r.b.Version, r.from, r.to, []SubShare{subA, subB}, r.w.m1); !errors.Is(err, ErrBadVersion) {

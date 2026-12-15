@@ -1824,30 +1824,46 @@ func (c *Client) useGrant(ctx context.Context, item [16]byte) (*Opened, bool, er
 
 // corrupt maps an open failure of grant on ver: ErrSharesCorrupt (the
 // shares combine into a wrong a_v, P2-17) becomes an error naming the
-// share epoch and who made its shares: for epoch 0 the version's author,
-// for a later epoch every sender the server froze for it (GetGrant's
-// Senders, the server's own metadata, fetched outside any key or cache
-// lock). Signatures attribute the bytes, not the fault, so all of them are
-// named. Any other error is returned as it is.
+// share epoch and everyone whose bytes went into the combination, as
+// possible sources: who made the epoch's shares (for epoch 0 the
+// version's author, for a later epoch every sender the server froze for
+// it: GetGrant's Senders, the server's own metadata, fetched outside any
+// key or cache lock), and the grant's approvers, each of whom sealed a
+// share to the grantee (P2-20: one bad share gives the same failure).
+// Signatures attribute the bytes, not the fault, so all of them are named
+// and none is blamed (final review, T8 m-1). Any other error is returned
+// as it is.
 func (c *Client) corrupt(ctx context.Context, ver items.Version, grant items.Grant, err error) error {
 	if !errors.Is(err, ErrSharesCorrupt) || c.life.Err() != nil {
 		return err
 	}
-	quote := func(id [32]byte) string { return fmt.Sprintf("%q", c.MemberName(id)) }
-	var who string
-	if grant.Epoch == 0 {
-		who = "written by " + quote(ver.Author) + " with the version"
-	} else if view, verr := c.GetGrant(ctx, grant.ID); verr != nil || len(view.Senders) == 0 {
-		who = "re-shared by senders the server no longer names"
-	} else {
-		names := make([]string, len(view.Senders))
-		for i, id := range view.Senders {
-			names[i] = quote(id)
+	names := func(ids [][32]byte) string {
+		q := make([]string, len(ids))
+		for i, id := range ids {
+			q[i] = fmt.Sprintf("%q", c.MemberName(id))
 		}
-		who = "re-shared from the sub-shares of " + strings.Join(names, " and ") + " (as the server froze them; one of them sent bad data, and the signatures do not show which)"
+		slices.Sort(q)
+		if len(q) < 2 {
+			return strings.Join(q, "")
+		}
+		return strings.Join(q[:len(q)-1], ", ") + " and " + q[len(q)-1]
 	}
-	return fmt.Errorf("%w: share epoch %d of version %d, %s; an admin must write a fresh version from the credential's source "+
-		"(`coffer team edit`, rotating the credential if needed)", ErrSharesCorrupt, grant.Epoch, ver.V, who)
+	var made string
+	if grant.Epoch == 0 {
+		made = "written by " + names([][32]byte{ver.Author}) + " with the version"
+	} else if view, verr := c.GetGrant(ctx, grant.ID); verr != nil || len(view.Senders) == 0 {
+		made = "re-shared by senders the server no longer names"
+	} else {
+		made = "re-shared from the sub-shares of " + names(view.Senders) + " (the senders the server froze)"
+	}
+	approvers := make([][32]byte, len(grant.Approvals))
+	for i, a := range grant.Approvals {
+		approvers[i] = a.Approver
+	}
+	return fmt.Errorf("%w: share epoch %d of version %d; possible sources: its shares, %s, or a share sealed to you by one of "+
+		"the grant's approvers %s (the signatures show who sent which bytes, not which bytes were wrong); an admin must write a "+
+		"fresh version from the credential's source (`coffer team edit`, rotating the credential if needed)",
+		ErrSharesCorrupt, grant.Epoch, ver.V, made, names(approvers))
 }
 
 // approvalNotBefore is the grant's NotBefore (its approvals agree on it):

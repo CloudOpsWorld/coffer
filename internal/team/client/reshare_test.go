@@ -201,9 +201,12 @@ func TestReshareRefusesForeignHolder(t *testing.T) {
 // TestUseCorruptNamesSenders (P2-17): alice, a frozen sender of epoch 1,
 // sends sub-shares from a different split to each holder (each verifies
 // and is signed by alice). The derived epoch is corrupt: the member's
-// epoch-1 grant fails with ErrSharesCorrupt, naming the epoch and every
-// frozen sender (alice and bob; signatures do not show which one is bad),
-// and no one else.
+// epoch-1 grant fails with ErrSharesCorrupt, naming the epoch, every
+// frozen sender (alice and bob) and every approver of the grant (erin and
+// bob: an approver who seals a bad share to the grantee causes the same
+// failure, P2-20) as possible sources, without blaming any one of them
+// (signatures do not show which bytes were wrong), and no one else
+// (final review, T8 m-1).
 func TestUseCorruptNamesSenders(t *testing.T) {
 	tm := newOps(t, teamlog.TierStandard, 2)
 	id := tm.put(items.TierStandard, "x")
@@ -237,14 +240,14 @@ func TestUseCorruptNamesSenders(t *testing.T) {
 		t.Fatalf("use of a corrupt epoch: %v", err)
 	}
 	msg := err.Error()
-	for _, w := range []string{"epoch 1", `"alice"`, `"bob"`} {
+	for _, w := range []string{"epoch 1", `sub-shares of "alice" and "bob"`, `approvers "bob" and "erin"`} {
 		if !strings.Contains(msg, w) {
 			t.Fatalf("%q does not name %s", msg, w)
 		}
 	}
-	for _, w := range []string{"dave", "erin"} {
+	for _, w := range []string{"dave", "sent bad data"} {
 		if strings.Contains(msg, w) {
-			t.Fatalf("%q names %s, not a sender", msg, w)
+			t.Fatalf("%q says %s", msg, w)
 		}
 	}
 }

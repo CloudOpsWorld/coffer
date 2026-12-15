@@ -299,8 +299,8 @@ func VerifySubShare(teamID [16]byte, s wire.Signed, from, to ShareDef, senderPub
 // DeriveShare is me's new share of the job from → to of ver, from subs,
 // sub-shares that VerifySubShare accepted. It needs exactly from.K of
 // them, of distinct senders (holders of from), all addressed to me at its x
-// in to (ErrBadVersion otherwise). It opens each y (ErrOpen if one does
-// not open), combines them with the senders' Lagrange weights
+// in to (ErrBadVersion otherwise). It opens each y (ErrOpen, naming the
+// sender, if one does not open), combines them with the senders' Lagrange weights
 // (shamir.CombineSubShares), seals the new share to me and signs, as me,
 // the ShareRecord{Epoch: to.Epoch, DefHash: to.Hash(), Senders:
 // SendersHash(the subs' senders), Holder: me} under DomainShare. Every y
@@ -348,13 +348,14 @@ func DeriveShare(ver Version, from, to ShareDef, subs []SubShare, me *identity.I
 		}
 	}()
 	for _, s := range subs {
+		// A y that does not open names its sender (final review, T6 m-1).
 		y, err := me.Open(subShareSealInfo(ctx, from.Epoch, to.Epoch, s.Sender, myID), s.Sealed)
 		if err != nil {
-			return wire.Signed{}, ErrOpen
+			return wire.Signed{}, fmt.Errorf("%w: the sub-share from sender %x (x %d)", ErrOpen, s.Sender[:8], s.SenderX)
 		}
 		if len(y) != shamir.SecretSize {
 			secmem.Wipe(y)
-			return wire.Signed{}, ErrOpen
+			return wire.Signed{}, fmt.Errorf("%w: the sub-share from sender %x (x %d) has the wrong size", ErrOpen, s.Sender[:8], s.SenderX)
 		}
 		sub := make([]byte, shamir.ShareSize)
 		sub[0] = myX
