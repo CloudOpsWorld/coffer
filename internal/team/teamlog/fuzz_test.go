@@ -20,6 +20,7 @@ func FuzzUnmarshalEntry(f *testing.F) {
 		func(s *State) Entry { return scopeCreate(s, "eng", A, A, B) },
 		func(s *State) Entry { return memberAdd(s, ks[2], "c", "eng", A, A, B) },
 		func(s *State) Entry { return scopeAdminAdd(s, ks[2], "eng", A, A, B) },
+		func(s *State) Entry { return gCreate(s, gid(1), "eng", "oncall", A, A, B) },
 	} {
 		e := mk(st)
 		st = mustApply(f, st, e)
@@ -37,6 +38,9 @@ func FuzzUnmarshalEntry(f *testing.F) {
 		witnessSet(st, w.genesis.Witnesses, 2, A, A, B),
 		mkEntry(KindNodeSet, NodeSet{Header: header(st, A), Nodes: w.genesis.Nodes}.Marshal(), A.id.Sign, B.id.Sign),
 		policySet(st, "eng", TierSensitive, 2, 3600, true, A, A, B),
+		gCreate(st, gid(2), "eng", "dba", A, A, B),
+		gMembers(st, gid(1), kids(ks[2]), nil, A, A, B),
+		gDelete(st, gid(1), A, A, B),
 	} {
 		f.Add(e.Marshal())
 	}
@@ -121,6 +125,54 @@ func FuzzPolicySetBody(f *testing.F) {
 		}
 		if !bytes.Equal(p.Marshal(), b) {
 			t.Fatalf("not canonical: %x", b)
+		}
+	})
+}
+
+func FuzzGroupBodies(f *testing.F) {
+	h := Header{TeamID: testTeam, Seq: 3, Prev: [32]byte{9}, Proposer: [32]byte{7}}
+	f.Add(GroupCreate{Header: h, GroupID: gid(1), Scope: "ops", Name: "oncall"}.Marshal())
+	f.Add(GroupDelete{Header: h, GroupID: gid(1)}.Marshal())
+	f.Add(GroupMembers{Header: h, GroupID: gid(1), Add: [][32]byte{{1}, {2}}, Remove: [][32]byte{{3}}}.Marshal())
+	f.Add(GroupMembers{Header: h, GroupID: gid(1), Add: [][32]byte{{2}, {1}}}.Marshal())
+	f.Add([]byte{})
+	f.Add(make([]byte, headerLen+16+4))
+	f.Fuzz(func(t *testing.T, b []byte) {
+		var c GroupCreate
+		if err := c.Unmarshal(b); err != nil {
+			if c != (GroupCreate{}) {
+				t.Fatal("failed Unmarshal changed its target")
+			}
+		} else if !bytes.Equal(c.Marshal(), b) {
+			t.Fatalf("create not canonical: %x", b)
+		}
+		var d GroupDelete
+		if err := d.Unmarshal(b); err != nil {
+			if d != (GroupDelete{}) {
+				t.Fatal("failed Unmarshal changed its target")
+			}
+		} else if !bytes.Equal(d.Marshal(), b) {
+			t.Fatalf("delete not canonical: %x", b)
+		}
+		var m GroupMembers
+		if err := m.Unmarshal(b); err != nil {
+			if !reflect.DeepEqual(m, GroupMembers{}) {
+				t.Fatal("failed Unmarshal changed its target")
+			}
+			return
+		}
+		if !bytes.Equal(m.Marshal(), b) {
+			t.Fatalf("members not canonical: %x", b)
+		}
+		if len(m.Add)+len(m.Remove) > MaxGroupBatch {
+			t.Fatalf("decoder accepted %d keys", len(m.Add)+len(m.Remove))
+		}
+		for _, l := range [][][32]byte{m.Add, m.Remove} {
+			for i := 1; i < len(l); i++ {
+				if bytes.Compare(l[i-1][:], l[i][:]) >= 0 {
+					t.Fatal("decoder accepted a list that is not strictly ascending")
+				}
+			}
 		}
 	})
 }
