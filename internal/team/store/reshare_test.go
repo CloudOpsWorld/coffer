@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -382,4 +383,106 @@ func TestStartEpochCrash(t *testing.T) {
 	if _, err := os.Stat(s.epochDir(testItem, 1, 1)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the half-started epoch's directory is kept: %v", err)
 	}
+}
+
+// completeEpochs completes epochs 1 to last of version 1 in turn, each
+// with senders A and B and holders C and D.
+func completeEpochs(t *testing.T, s *Store, last uint32) {
+	t.Helper()
+	for e := uint32(1); e <= last; e++ {
+		if e > 1 {
+			if err := s.StartEpoch(testItem, 1, e, []byte(fmt.Sprintf("def-%d", e))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fillEpoch(t, s, e)
+		if err := s.CompleteEpoch(testItem, 1, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// checkOnlyCurrent: epoch cur's records are served and its sub-shares are
+// gone; every older epoch (0 included) serves no record and keeps only
+// its def and senders; the version file holds no epoch-0 record.
+func checkOnlyCurrent(t *testing.T, s *Store, cur uint32) {
+	t.Helper()
+	for _, sender := range [][32]byte{keyA, keyB} {
+		if _, err := os.Stat(s.subSharePath(testItem, 1, cur, sender)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("epoch %d sub-shares kept: %v", cur, err)
+		}
+	}
+	if _, r, err := s.ShareRecord(testItem, 1, cur, keyD); err != nil || string(r) != "rec-d" {
+		t.Fatalf("epoch %d record %q %v", cur, r, err)
+	}
+	for e := uint32(0); e < cur; e++ {
+		if _, _, err := s.ShareRecord(testItem, 1, e, keyC); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("epoch %d record served: %v", e, err)
+		}
+		if _, err := s.EpochDef(testItem, 1, e); err != nil {
+			t.Fatalf("epoch %d def: %v", e, err)
+		}
+		if e == 0 {
+			continue
+		}
+		fs, err := names(s.epochDir(testItem, 1, e))
+		if err != nil || !reflect.DeepEqual(fs, []string{"def", "senders"}) {
+			t.Fatalf("epoch %d keeps %v (%v)", e, fs, err)
+		}
+		if got := s.Senders(testItem, 1, e); !reflect.DeepEqual(got, [][32]byte{keyA, keyB}) {
+			t.Fatalf("epoch %d senders %x", e, got)
+		}
+	}
+	if ver, err := s.GetVersion(testItem, 1); err != nil || len(ver.Shares) != 0 || len(ver.Def) == 0 {
+		t.Fatalf("version: %d epoch-0 records, %v", len(ver.Shares), err)
+	}
+}
+
+// TestCleanupAcrossEpochs: after epochs 1, 2 and 3 complete in turn, only
+// epoch 3's records are served and every older epoch keeps only its def
+// and senders, also after a reopen. Keeping an older epoch's def must not
+// stop the cleanup of the others.
+func TestCleanupAcrossEpochs(t *testing.T) {
+	dir, k := t.TempDir(), key32(t)
+	s := startedEpoch(t, dir, k)
+	defer func() { s.Close() }() // the store open at the end
+	completeEpochs(t, s, 3)
+	checkOnlyCurrent(t, s, 3)
+	s.Close()
+	s = open(t, dir, k)
+	checkOnlyCurrent(t, s, 3)
+}
+
+// TestOpenHealsCleanup: a store left with old share material on disk (as
+// an interrupted or faulty cleanup leaves it: the current epoch's
+// sub-shares, older epochs' records and sub-shares, and the epoch-0
+// records in the version file) is cleaned by Open.
+func TestOpenHealsCleanup(t *testing.T) {
+	dir, k := t.TempDir(), key32(t)
+	s := startedEpoch(t, dir, k)
+	defer func() { s.Close() }()
+	completeEpochs(t, s, 3)
+	for e := uint32(1); e <= 3; e++ {
+		for _, f := range []string{s.subSharePath(testItem, 1, e, keyA), s.recordPath(testItem, 1, e, keyC)} {
+			if e == 3 && f == s.recordPath(testItem, 1, e, keyC) {
+				continue // the current epoch's records stay
+			}
+			if err := writeAtomic(f, []byte("stale")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	s.mu.Lock()
+	ver, sw, err := s.readVersionLocked(testItem, 1)
+	if err == nil {
+		ver.Shares = version(1, nil).Shares
+		err = writeAtomic(s.versionPath(testItem, 1), encodeVersionFile(ver, sw))
+	}
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s = open(t, dir, k)
+	checkOnlyCurrent(t, s, 3)
 }

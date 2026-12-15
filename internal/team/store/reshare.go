@@ -514,8 +514,12 @@ func (s *Store) cleanEpochsLocked(k epochKey, es *epochState) error {
 			continue
 		}
 		if ok && e < uint64(es.current) {
-			if kept, err := keepDefOnly(filepath.Join(dir, n)); err != nil || kept {
+			kept, err := keepDefOnly(filepath.Join(dir, n))
+			if err != nil {
 				return err
+			}
+			if kept {
+				continue // the other epochs still need their cleanup
 			}
 		}
 		if err := removeDir(filepath.Join(dir, n)); err != nil {
