@@ -1664,21 +1664,26 @@ type Opened struct {
 //
 // When the server refuses the picked grant for good (spent, revoked or
 // ended), that grant is dropped and the member's next grant for the item
-// is tried; with none left, the last refusal is returned.
+// is tried, but never one of an older version than the dropped grant's
+// (final review, T12 m-1): the member has just held a grant for that
+// version, so an older one would serve old content as if it were current.
+// With none left, the last refusal is returned.
 func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
 	var dropped error
+	var minV uint64
 	// Each round that goes on drops one grant from the cache: at most one
 	// round per grant held, and one more.
 	for n := len(c.cfg.Cache.List()); ; n-- {
-		out, gone, err := c.useGrant(ctx, item)
+		var v uint64
+		out, gone, err := c.useGrant(ctx, item, minV, &v)
 		switch {
 		case err == nil:
 			return out, nil
 		case gone && n > 0:
 			// The server refused that grant for good (spent, revoked or
 			// ended) and it left the cache: try this member's next grant
-			// for the item.
-			dropped = err
+			// for the item, of the same version or a newer one.
+			dropped, minV = err, max(minV, v)
 		case dropped != nil && errors.Is(err, ErrNoGrant):
 			return nil, dropped // no grant left: say why the last one went
 		default:
@@ -1687,10 +1692,11 @@ func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
 	}
 }
 
-// useGrant is one attempt of Use with the grant it picks. gone reports
-// that the server refused that grant for good and it was dropped from the
-// cache.
-func (c *Client) useGrant(ctx context.Context, item [16]byte) (*Opened, bool, error) {
+// useGrant is one attempt of Use with the grant it picks among those of
+// version minV or later; it sets *picked to the picked grant's version.
+// gone reports that the server refused that grant for good and it was
+// dropped from the cache.
+func (c *Client) useGrant(ctx context.Context, item [16]byte, minV uint64, picked *uint64) (*Opened, bool, error) {
 	st := c.State()
 	if st == nil {
 		return nil, false, ErrNoHead
@@ -1699,7 +1705,7 @@ func (c *Client) useGrant(ctx context.Context, item [16]byte) (*Opened, bool, er
 	var pick *Grant
 	var lastErr error = ErrNoGrant
 	for _, g := range c.cfg.Cache.List() {
-		if g.ItemID != item {
+		if g.ItemID != item || g.V < minV {
 			continue
 		}
 		if now.Unix() >= g.NotAfter {
@@ -1726,6 +1732,7 @@ func (c *Client) useGrant(ctx context.Context, item [16]byte) (*Opened, bool, er
 	if pick == nil {
 		return nil, false, lastErr
 	}
+	*picked = pick.V
 	c.mu.Lock()
 	cur, listed := c.items[item]
 	c.mu.Unlock()
