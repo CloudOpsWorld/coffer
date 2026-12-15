@@ -1,0 +1,39 @@
+//go:build windows
+
+package winhost
+
+import "log"
+
+// registerSession asks for session lock notifications.
+func (a *App) registerSession() {
+	const notifyForThisSession = 0
+	if r, _, _ := procWTSRegisterSessionNotification.Call(uintptr(a.main), notifyForThisSession); r == 0 {
+		a.setNote("session", "the app is not told when Windows locks; it still locks with the agent")
+		return
+	}
+	a.sessionOK = true
+}
+
+func (a *App) unregisterSession() {
+	if a.sessionOK {
+		procWTSUnRegisterSessionNotification.Call(uintptr(a.main))
+		a.sessionOK = false
+	}
+}
+
+// onSessionLock drops what the page holds when Windows locks. The agent
+// locks itself through its own session watcher.
+func (a *App) onSessionLock() { a.dropPage() }
+
+// dropPage ends the page's renderer and everything it held, and reloads
+// the page (desktop spec §8.6; spike ruling W4). UI thread only.
+func (a *App) dropPage() {
+	if a.view == nil {
+		return
+	}
+	if err := a.view.Recreate(); err != nil {
+		logf("recreate the page: %v", err)
+	}
+}
+
+func logf(format string, args ...any) { log.Printf("coffer-desktop: "+format, args...) }

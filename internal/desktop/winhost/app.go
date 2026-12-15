@@ -1,0 +1,366 @@
+//go:build windows
+
+// Package winhost is the desktop app's Windows host: the window around the
+// page, the tray, the hotkey, capture exclusion, session-lock handling,
+// native file dialogs, and the bridge.Host the page's requests reach
+// (desktop spec §6, §7.5, §8).
+//
+// Threading: one locked OS thread (a COM single-threaded apartment) owns
+// the windows and the WebView2 and pumps messages; it never blocks on the
+// agent. One worker goroutine runs every bridge request and agent call in
+// order; it reaches the UI thread through onUI/onUIWait.
+package winhost
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+
+	"golang.org/x/sys/windows"
+
+	"coffer/internal/desktop/bridge"
+	"coffer/internal/desktop/ui"
+	"coffer/internal/desktop/webview2"
+	"coffer/internal/secmem"
+)
+
+// ErrAlreadyRunning is returned by Start after it showed the first
+// instance's window.
+var ErrAlreadyRunning = errors.New("coffer-desktop is already running")
+
+// DefaultHotkey opens quick access (desktop spec §7.5).
+const DefaultHotkey = "ctrl+shift+space"
+
+// Config configures the app.
+type Config struct {
+	Hotkey      string // "" = DefaultHotkey
+	StartHidden bool   // start in the tray
+
+	// Instance, if set, suffixes the single-instance mutex, the window
+	// class and the show message, so tests never meet a real install.
+	Instance string
+	// Connect returns the agent; nil = the agent of the coffer.exe next to
+	// this executable (started if needed).
+	Connect func() (bridge.Agent, error)
+	// LoaderPath and UserDataDir: "" = next to the executable, and
+	// %LOCALAPPDATA%\coffer\webview2.
+	LoaderPath, UserDataDir string
+}
+
+// App is the running app.
+type App struct {
+	cfg        Config
+	main       windows.HWND
+	quick      windows.HWND
+	view       *webview2.View
+	br         *bridge.Bridge
+	agent      *lazyAgent
+	mutex      windows.Handle
+	showMsg    uint32
+	taskbarMsg uint32
+	hotkeyOK   bool
+	trayOK     bool
+	sessionOK  bool
+
+	mu        sync.Mutex
+	notes     map[string]string // kind → note shown in Status
+	shows     int
+	closed    bool
+	uiQueue   []func()
+	work      chan job
+	files     fileStore
+	clipStop  func()
+	done      chan struct{}
+	waitErr   error
+	quitOnce  sync.Once
+	closeOnce sync.Once
+}
+
+// job is one unit of worker work: a page message or a host action.
+type job struct {
+	msg    []byte
+	source string
+	fn     func()
+}
+
+// workQueue bounds the page's pending requests; past it, requests are
+// answered busy at once rather than block the UI thread.
+const workQueue = 64
+
+// Start starts the app: a second instance shows the first one's window and
+// returns ErrAlreadyRunning.
+func Start(cfg Config) (*App, error) {
+	if cfg.Hotkey == "" {
+		cfg.Hotkey = DefaultHotkey
+	}
+	if cfg.Connect == nil {
+		cfg.Connect = defaultConnect
+	}
+	if cfg.UserDataDir == "" {
+		base, err := os.UserCacheDir() // %LOCALAPPDATA%
+		if err != nil {
+			return nil, err
+		}
+		cfg.UserDataDir = filepath.Join(base, "coffer", "webview2")
+	}
+	a := &App{
+		cfg:   cfg,
+		notes: map[string]string{},
+		work:  make(chan job, workQueue),
+		done:  make(chan struct{}),
+		agent: &lazyAgent{connect: cfg.Connect},
+	}
+	a.br = bridge.New(a.agent, a)
+	started := make(chan error, 1)
+	go a.uiThread(started)
+	if err := <-started; err != nil {
+		return nil, err
+	}
+	go a.worker()
+	return a, nil
+}
+
+// Run starts the app and waits for the user to quit. A second instance
+// returns nil after showing the first.
+func Run(cfg Config) error {
+	a, err := Start(cfg)
+	if errors.Is(err, ErrAlreadyRunning) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return a.Wait()
+}
+
+// Wait returns when the app has quit.
+func (a *App) Wait() error {
+	<-a.done
+	return a.waitErr
+}
+
+// Quit ends the app (as the tray's Quit does).
+func (a *App) Quit() {
+	a.quitOnce.Do(func() { postMessage(a.main, wmAppQuit, 0, 0) })
+}
+
+// Notes implements bridge.Host: what Status shows about the host.
+func (a *App) Notes() []string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var out []string
+	for _, k := range []string{"capture", "hotkey", "tray", "session"} {
+		if n := a.notes[k]; n != "" {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func (a *App) setNote(kind, note string) {
+	a.mu.Lock()
+	a.notes[kind] = note
+	a.mu.Unlock()
+	if note != "" {
+		log.Printf("coffer-desktop: %s", note)
+	}
+}
+
+func (a *App) showCount() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.shows
+}
+
+// uiThread owns the windows and the engine for the app's whole life.
+func (a *App) uiThread(started chan<- error) {
+	runtime.LockOSThread() // never unlocked: the thread ends with the app
+	defer close(a.done)
+	if err := a.setUp(); err != nil {
+		a.tearDown()
+		started <- err
+		return
+	}
+	started <- nil
+	var m msg
+	for {
+		r, _, _ := procGetMessageW.Call(uintptr(unsafeMsg(&m)), 0, 0, 0)
+		if int32(r) <= 0 {
+			break
+		}
+		procTranslateMessage.Call(uintptr(unsafeMsg(&m)))
+		procDispatchMessageW.Call(uintptr(unsafeMsg(&m)))
+	}
+	a.tearDown()
+}
+
+func (a *App) setUp() error {
+	if err := a.claimInstance(); err != nil {
+		return err
+	}
+	setDPIAware()
+	const coinitApartmentThreaded = 0x2
+	procCoInitializeEx.Call(0, coinitApartmentThreaded)
+	a.showMsg = registerWindowMessage("coffer-desktop-show" + a.suffix())
+	a.taskbarMsg = registerWindowMessage("TaskbarCreated")
+	if err := a.createWindows(); err != nil {
+		return err
+	}
+	a.applyCapture(true)
+	a.registerHotkey()
+	a.addTray()
+	a.registerSession()
+	v, err := webview2.New(a.main, webview2.Options{
+		LoaderPath:      a.cfg.LoaderPath,
+		UserDataDir:     a.cfg.UserDataDir,
+		Content:         ui.FS,
+		StartPath:       "index.html",
+		OnMessage:       a.onMessage,
+		OnProcessFailed: a.onProcessFailed,
+	})
+	if err != nil {
+		return fmt.Errorf("coffer-desktop: browser engine: %w", err)
+	}
+	a.view = v
+	if !a.cfg.StartHidden {
+		a.showMain()
+	}
+	return nil
+}
+
+func (a *App) tearDown() {
+	a.closeOnce.Do(func() {
+		a.mu.Lock()
+		a.closed = true
+		queued := a.uiQueue
+		a.uiQueue = nil
+		a.mu.Unlock()
+		for _, f := range queued {
+			f() // on this thread, before the view closes: waiting workers go on
+		}
+		if a.view != nil {
+			a.view.Close()
+			a.view = nil
+		}
+		a.unregisterSession()
+		a.removeTray()
+		a.unregisterHotkey()
+		for _, h := range []windows.HWND{a.quick, a.main} {
+			if h != 0 {
+				forgetWindow(h)
+				procDestroyWindow.Call(uintptr(h))
+			}
+		}
+		if a.mutex != 0 {
+			windows.CloseHandle(a.mutex)
+		}
+		close(a.work)
+		a.agent.close()
+	})
+}
+
+// onMessage receives a page message on the UI thread. msg is wiped when
+// this returns, so it is copied for the worker.
+func (a *App) onMessage(msg []byte, source string) {
+	cp := append([]byte(nil), msg...)
+	select {
+	case a.work <- job{msg: cp, source: source}:
+	default:
+		var head struct {
+			ID uint32 `json:"id"`
+		}
+		json.Unmarshal(cp, &head)
+		secmem.Wipe(cp)
+		out, _ := json.Marshal(bridge.Reply{ID: head.ID, Code: "busy", Err: "too many requests at once"})
+		a.view.Post(out)
+	}
+}
+
+func (a *App) onProcessFailed(kind string) {
+	log.Printf("coffer-desktop: browser engine process failed: %s", kind)
+	if kind == "render-exited" || kind == "render-unresponsive" || kind == "browser-exited" {
+		if err := a.view.Recreate(); err != nil {
+			log.Printf("coffer-desktop: recreate the page: %v", err)
+		}
+	}
+}
+
+// worker runs page requests and host actions in order, off the UI thread.
+func (a *App) worker() {
+	for j := range a.work {
+		if j.fn != nil {
+			j.fn()
+			continue
+		}
+		reply := a.br.Handle(j.msg, j.source, true) // WebMessageReceived is the top-level page's
+		if !a.onUI(func() {
+			if a.view != nil {
+				a.view.Post(reply)
+			}
+			secmem.Wipe(reply)
+		}) {
+			secmem.Wipe(reply)
+		}
+	}
+}
+
+// enqueue runs fn on the worker.
+func (a *App) enqueue(fn func()) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed {
+		return
+	}
+	select {
+	case a.work <- job{fn: fn}:
+	default:
+		log.Printf("coffer-desktop: busy; action dropped")
+	}
+}
+
+// onUI runs f on the UI thread, later. After the app closed it runs
+// nothing and returns false.
+func (a *App) onUI(f func()) bool {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return false
+	}
+	a.uiQueue = append(a.uiQueue, f)
+	a.mu.Unlock()
+	postMessage(a.main, wmAppRun, 0, 0)
+	return true
+}
+
+// onUIWait runs f on the UI thread and waits for it; false: the app closed
+// and f did not run. Never call it from the UI thread.
+func (a *App) onUIWait(f func()) bool {
+	ch := make(chan struct{})
+	if !a.onUI(func() { defer close(ch); f() }) {
+		return false
+	}
+	<-ch
+	return true
+}
+
+func (a *App) runQueued() {
+	a.mu.Lock()
+	q := a.uiQueue
+	a.uiQueue = nil
+	a.mu.Unlock()
+	for _, f := range q {
+		f()
+	}
+}
+
+func (a *App) suffix() string {
+	if a.cfg.Instance == "" {
+		return ""
+	}
+	return "-" + a.cfg.Instance
+}
