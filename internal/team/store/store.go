@@ -87,7 +87,7 @@ const (
 	// 80 KiB).
 	maxGrantFile = 128 << 10
 	// maxGrantMeta caps a grant's metadata file.
-	maxGrantMeta = 16 + 32 + 8 + 4 + 4 + proto.MaxScope + 8 + 8
+	maxGrantMeta = 16 + 16 + 32 + 8 + 4 + 4 + proto.MaxScope + 8 + 8
 	// maxRequestFile caps a stored request: its time, the signed request
 	// and every reason envelope.
 	maxRequestFile = 8 + 4 + proto.MaxBodyPostRequest + 4 + items.MaxEnvelopesSize
@@ -128,7 +128,8 @@ type StoredApproval struct {
 	Envelopes []byte
 }
 
-// Grant is a stored grant: its metadata (written with the first approval),
+// Grant is a stored grant: its metadata (written with the first approval:
+// RequestID is the request it answers),
 // its approvals in arrival order, and its state. NotAfter is the earliest
 // NotAfter of its approvals as the caller reported it; Created is when
 // the first approval was stored (Unix seconds). Complete means the
@@ -137,6 +138,7 @@ type StoredApproval struct {
 // Uses counts the recorded releases of W.
 type Grant struct {
 	ID, ItemID [16]byte
+	RequestID  [16]byte
 	Grantee    [32]byte
 	V          uint64
 	Epoch      uint32
@@ -195,6 +197,7 @@ type outKey struct {
 
 type grantMeta struct {
 	item     [16]byte
+	request  [16]byte
 	grantee  [32]byte
 	v        uint64
 	epoch    uint32
@@ -961,6 +964,7 @@ func (s *Store) ShareRecord(item [16]byte, v uint64, epoch uint32, holder [32]by
 func encodeGrantMeta(g Grant) []byte {
 	var e wire.Enc
 	e.Fixed(g.ItemID[:])
+	e.Fixed(g.RequestID[:])
 	e.Fixed(g.Grantee[:])
 	e.U64(g.V)
 	e.U32(g.Epoch)
@@ -974,6 +978,7 @@ func decodeGrantMeta(b []byte) (*grantMeta, error) {
 	d := wire.NewDec(b, maxGrantMeta)
 	m := &grantMeta{}
 	copy(m.item[:], d.Fixed(16))
+	copy(m.request[:], d.Fixed(16))
 	copy(m.grantee[:], d.Fixed(32))
 	m.v = d.U64()
 	m.epoch = d.U32()
@@ -1053,7 +1058,8 @@ func removeDir(dir string) error {
 
 // AddApproval stores approval a of grant id and returns the grant's
 // approval count. The first approval also writes the grant's metadata
-// from g (ItemID, Grantee, V, Epoch, Scope, NotAfter, Created); a later
+// from g (ItemID, RequestID, Grantee, V, Epoch, Scope, NotAfter,
+// Created); a later
 // one lowers the stored NotAfter to g.NotAfter if that is earlier. It
 // returns ErrExists for an approval by a signer the grant already holds,
 // and ErrFull for a new grant past MaxPendingGrants pending ones. The
@@ -1080,7 +1086,7 @@ func (s *Store) AddApproval(id [16]byte, g Grant, a StoredApproval) (n int, err 
 		if err := writeAtomic(filepath.Join(s.grantDir(id), "meta"), encodeGrantMeta(g)); err != nil {
 			return 0, err
 		}
-		s.grants[id] = &grantMeta{item: g.ItemID, grantee: g.Grantee, v: g.V, epoch: g.Epoch, scope: g.Scope,
+		s.grants[id] = &grantMeta{item: g.ItemID, request: g.RequestID, grantee: g.Grantee, v: g.V, epoch: g.Epoch, scope: g.Scope,
 			notAfter: g.NotAfter, created: g.Created, n: 1}
 		s.pendN++
 		return 1, nil
@@ -1103,7 +1109,7 @@ func (s *Store) AddApproval(id [16]byte, g Grant, a StoredApproval) (n int, err 
 	}
 	m.n++
 	if g.NotAfter < m.notAfter {
-		cur := Grant{ItemID: m.item, Grantee: m.grantee, V: m.v, Epoch: m.epoch, Scope: m.scope, NotAfter: g.NotAfter, Created: m.created}
+		cur := Grant{ItemID: m.item, RequestID: m.request, Grantee: m.grantee, V: m.v, Epoch: m.epoch, Scope: m.scope, NotAfter: g.NotAfter, Created: m.created}
 		if err := writeAtomic(filepath.Join(s.grantDir(id), "meta"), encodeGrantMeta(cur)); err != nil {
 			return m.n, err
 		}
@@ -1164,7 +1170,7 @@ func (s *Store) DropGrant(id [16]byte) error {
 }
 
 func (m *grantMeta) grant(id [16]byte) Grant {
-	return Grant{ID: id, ItemID: m.item, Grantee: m.grantee, V: m.v, Epoch: m.epoch, Scope: m.scope, NotAfter: m.notAfter,
+	return Grant{ID: id, ItemID: m.item, RequestID: m.request, Grantee: m.grantee, V: m.v, Epoch: m.epoch, Scope: m.scope, NotAfter: m.notAfter,
 		Count: m.n, Complete: m.complete, Created: m.created, Uses: m.uses, Revoked: m.revoked, EditUsed: m.editUsed}
 }
 

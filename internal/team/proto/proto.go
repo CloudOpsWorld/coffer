@@ -1218,29 +1218,31 @@ func UnmarshalGrantView(b []byte) (GrantView, error) {
 }
 
 // PendingGrant is the summary of one pending grant in a PendingGrants
-// response (PF-5): its id, item version and epoch, grantee, how many
-// approvals it holds, and its earliest NotAfter (Unix seconds). The
-// approvals themselves, and the request, come with GetGrant.
+// response (PF-5): its id, the request it answers, item version and
+// epoch, grantee, how many approvals it holds, and its earliest NotAfter
+// (Unix seconds). The approvals themselves, and the request, come with
+// GetGrant.
 type PendingGrant struct {
-	ID, ItemID [16]byte
-	V          uint64
-	Epoch      uint32
-	Grantee    [32]byte
-	Approvals  uint8
-	NotAfter   int64
+	ID, RequestID, ItemID [16]byte
+	V                     uint64
+	Epoch                 uint32
+	Grantee               [32]byte
+	Approvals             uint8
+	NotAfter              int64
 }
 
 // PendingGrantList is the PendingGrants response, oldest first, at most
 // MaxPendingGrants.
 type PendingGrantList struct{ Grants []PendingGrant }
 
-const pendingGrantSize = 16 + 16 + 8 + 4 + 32 + 1 + 8
+const pendingGrantSize = 16 + 16 + 16 + 8 + 4 + 32 + 1 + 8
 
 func (r PendingGrantList) Marshal() []byte {
 	var e wire.Enc
 	e.U32(uint32(len(r.Grants)))
 	for _, g := range r.Grants {
 		e.Fixed(g.ID[:])
+		e.Fixed(g.RequestID[:])
 		e.Fixed(g.ItemID[:])
 		e.U64(g.V)
 		e.U32(g.Epoch)
@@ -1262,6 +1264,7 @@ func UnmarshalPendingGrants(b []byte) (PendingGrantList, error) {
 	for i := uint32(0); i < n && d.Err() == nil; i++ {
 		var g PendingGrant
 		copy(g.ID[:], d.Fixed(16))
+		copy(g.RequestID[:], d.Fixed(16))
 		copy(g.ItemID[:], d.Fixed(16))
 		g.V = d.U64()
 		g.Epoch = d.U32()

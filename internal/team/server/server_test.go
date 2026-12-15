@@ -1488,7 +1488,7 @@ func (f *fx) putGrant(s wire.Signed) {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	g := store.Grant{ItemID: app.ItemID, Grantee: app.Grantee, V: app.V, Epoch: app.Epoch, Scope: app.Scope, NotAfter: app.NotAfter, Created: f.clk.Now().Unix()}
+	g := store.Grant{ItemID: app.ItemID, RequestID: app.RequestID, Grantee: app.Grantee, V: app.V, Epoch: app.Epoch, Scope: app.Scope, NotAfter: app.NotAfter, Created: f.clk.Now().Unix()}
 	if _, err := f.s.st.AddApproval(app.GrantID, g, store.StoredApproval{Signed: s.Marshal()}); err != nil {
 		f.t.Fatal(err)
 	}

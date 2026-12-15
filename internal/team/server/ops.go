@@ -839,7 +839,7 @@ func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Er
 	// approval; each reader gets only its own (GetGrant).
 	var envs wire.Enc
 	items.EncodeEnvelopes(&envs, b.Envelopes)
-	meta := store.Grant{ItemID: app.ItemID, Grantee: app.Grantee, V: app.V, Epoch: app.Epoch, Scope: ver.Scope,
+	meta := store.Grant{ItemID: app.ItemID, RequestID: app.RequestID, Grantee: app.Grantee, V: app.V, Epoch: app.Epoch, Scope: ver.Scope,
 		NotAfter: pg.NotAfter, Created: now.Unix()}
 	if _, err := s.st.AddApproval(app.GrantID, meta, store.StoredApproval{Signed: b.Signed, Envelopes: envs.Out()}); err != nil {
 		switch {
@@ -980,7 +980,7 @@ func (s *Server) pendingGrants(ss *session, now time.Time) []byte {
 		if s.pendingStale(g, now) || !s.isAdminOf(ss.id, g.Scope) {
 			continue
 		}
-		out.Grants = append(out.Grants, proto.PendingGrant{ID: g.ID, ItemID: g.ItemID, V: g.V, Epoch: g.Epoch, Grantee: g.Grantee,
+		out.Grants = append(out.Grants, proto.PendingGrant{ID: g.ID, RequestID: g.RequestID, ItemID: g.ItemID, V: g.V, Epoch: g.Epoch, Grantee: g.Grantee,
 			Approvals: uint8(min(g.Count, 255)), NotAfter: g.NotAfter})
 	}
 	return out.Marshal()

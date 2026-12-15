@@ -358,7 +358,7 @@ func signedBy(t *testing.T, body string) []byte {
 
 // grantMeta0 is the metadata of a test grant.
 func grantMeta0(notAfter int64) Grant {
-	return Grant{ItemID: testItem, Grantee: [32]byte{5}, V: 1, Epoch: 3, Scope: "ops", NotAfter: notAfter, Created: 1_800_000_000}
+	return Grant{ItemID: testItem, RequestID: [16]byte{6}, Grantee: [32]byte{5}, V: 1, Epoch: 3, Scope: "ops", NotAfter: notAfter, Created: 1_800_000_000}
 }
 
 func TestGrantsAndReleases(t *testing.T) {
@@ -402,7 +402,7 @@ func TestGrantsAndReleases(t *testing.T) {
 	}
 	if got.Uses != 3 || !got.Revoked || !got.EditUsed || !got.Complete || len(got.Approvals) != 1 || got.Count != 1 ||
 		!bytes.Equal(got.Approvals[0].Signed, a.Signed) || !bytes.Equal(got.Approvals[0].Envelopes, a.Envelopes) ||
-		got.Grantee != [32]byte{5} || got.ItemID != testItem || got.V != 1 || got.Epoch != 3 || got.Scope != "ops" ||
+		got.Grantee != [32]byte{5} || got.ItemID != testItem || got.RequestID != [16]byte{6} || got.V != 1 || got.Epoch != 3 || got.Scope != "ops" ||
 		got.NotAfter != 1_800_003_600 || got.Created != 1_800_000_000 {
 		t.Fatalf("grant after reopen: %+v", got)
 	}

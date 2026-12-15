@@ -22,7 +22,7 @@ func FuzzUnmarshalGrantView(f *testing.F) {
 
 func FuzzUnmarshalPendingGrants(f *testing.F) {
 	fuzzRoundTrip(f, [][]byte{
-		PendingGrantList{Grants: []PendingGrant{{ID: [16]byte{1}, ItemID: [16]byte{2}, V: 3, Epoch: 4, Grantee: [32]byte{5}, Approvals: 1, NotAfter: 9}}}.Marshal(),
+		PendingGrantList{Grants: []PendingGrant{{ID: [16]byte{1}, RequestID: [16]byte{6}, ItemID: [16]byte{2}, V: 3, Epoch: 4, Grantee: [32]byte{5}, Approvals: 1, NotAfter: 9}}}.Marshal(),
 		PendingGrantList{}.Marshal(), nil,
 	}, UnmarshalPendingGrants)
 }

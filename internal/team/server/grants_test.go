@@ -136,7 +136,7 @@ func TestTwoApprovalsComplete(t *testing.T) {
 	if n := len(f.grantMails(f.m2)); n != 0 {
 		t.Fatalf("%d grant mails for a pending grant", n)
 	}
-	if ps := f.pendingGrants(f.f2); len(ps) != 1 || ps[0].ID != id || ps[0].Approvals != 1 || ps[0].Grantee != kid(f.m2) || ps[0].ItemID != k2Item {
+	if ps := f.pendingGrants(f.f2); len(ps) != 1 || ps[0].ID != id || ps[0].RequestID != rid || ps[0].Approvals != 1 || ps[0].Grantee != kid(f.m2) || ps[0].ItemID != k2Item {
 		t.Fatalf("pending list: %+v", ps)
 	}
 
@@ -489,5 +489,33 @@ func TestGrantViewCarriesRequest(t *testing.T) {
 	}
 	if len(v.Approvals[0].Envelopes) != 1 || v.Approvals[0].Envelopes[0].To != kid(f.f2) {
 		t.Fatal("the approval carries another envelope than the caller's")
+	}
+}
+
+// TestRevokePendingGrant: revoking a pending grant drops it, with no
+// revocation notice (it was never announced); a later approval of the
+// same request starts the grant anew.
+func TestRevokePendingGrant(t *testing.T) {
+	f, ver := k2(t)
+	f.addMember(f.m4(), "m4", "ops")
+	rid := f.storeRequest(f.m2, k2Item)
+	nb := f.clk.Now().Add(-time.Minute).Unix()
+	a, aenv, id := f.mkApprovalFor(ver, f.f1, f.m2, rid, nb, 0, items.RightsUse, time.Hour)
+	f.ok(f.sess(f.f1), proto.TypePostApproval, postBody(a, aenv))
+	f.refused(f.sess(f.m4()), proto.TypeRevoke, proto.GrantID{ID: id}.Marshal(), proto.CodeNotAdmin)
+	f.ok(f.sess(f.f2), proto.TypeRevoke, proto.GrantID{ID: id}.Marshal())
+	if _, err := f.s.st.Grant(id); err == nil {
+		t.Fatal("the revoked pending grant is still stored")
+	}
+	_, perr := f.getGrant(f.f1, id)
+	f.wantCode(perr, proto.CodeNotFound, "view of a revoked pending grant")
+	_, perr = f.getGrant(f.m2, id)
+	f.wantCode(perr, proto.CodeNotFound, "the grantee's view")
+	if n := len(f.mailOf(f.m2, proto.MailRevoked)); n != 0 {
+		t.Fatalf("%d revocation notices for a pending grant", n)
+	}
+	f.ok(f.sess(f.f1), proto.TypePostApproval, postBody(a, aenv))
+	if n := f.approvalCount(id); n != 1 {
+		t.Fatalf("%d approvals after re-approving", n)
 	}
 }
