@@ -101,8 +101,8 @@ func TestReasonsOpaqueToServer(t *testing.T) {
 		}
 	}
 
-	// The approval: the grantee's notice and the stored grant.
-	app := items.Approval{RequestID: [16]byte{2}, NotBefore: f.clk.Now().Add(-time.Minute).Unix(), NotAfter: f.clk.Now().Add(time.Hour).Unix(), Uses: 1, Rights: items.RightsUse}
+	// The approval: the grantee's view of its grant and the stored grant.
+	app := items.Approval{RequestID: r.RequestID, NotBefore: f.clk.Now().Add(-time.Minute).Unix(), NotAfter: f.clk.Now().Add(time.Hour).Unix(), Uses: 1, Rights: items.RightsUse}
 	aenv, err := items.SealApprovalReason(f.s.cur, ver.Version, kid(f.f2), f.m1.Public(), &app, appReason)
 	if err != nil {
 		t.Fatal(err)
@@ -119,21 +119,29 @@ func TestReasonsOpaqueToServer(t *testing.T) {
 		}
 		return a.ReasonContext(), a.ReasonC
 	}
-	notes := f.mailOf(f.m1, proto.MailApproval)
-	if len(notes) != 1 || bytes.Contains(notes[0], []byte(appReason)) {
-		t.Fatalf("%d approval notices, or the plaintext in one", len(notes))
+	notes := f.mailOf(f.m1, proto.MailGrant)
+	if len(notes) != 1 || !bytes.Equal(notes[0], app.GrantID[:]) {
+		t.Fatalf("%d grant notices, or not the grant id", len(notes))
 	}
-	if got, err := openReasoned(t, f.m1, notes[0], appCtx); err != nil || got != appReason {
+	view, perr := f.getGrant(f.m1, app.GrantID)
+	if perr != nil || len(view.Approvals) != 1 {
+		t.Fatalf("the grantee's view: %v", perr)
+	}
+	seen := view.Approvals[0].Marshal()
+	if bytes.Contains(seen, []byte(appReason)) {
+		t.Fatal("the plaintext reason in the grantee's view")
+	}
+	if got, err := openReasoned(t, f.m1, seen, appCtx); err != nil || got != appReason {
 		t.Fatalf("grantee reads %q, %v", got, err)
 	}
-	if _, err := openReasoned(t, f.m2, notes[0], appCtx); !errors.Is(err, items.ErrReasonUnreadable) {
+	if _, err := openReasoned(t, f.m2, seen, appCtx); !errors.Is(err, items.ErrReasonUnreadable) {
 		t.Fatalf("a non-recipient member read the approval reason: %v", err)
 	}
 	g, err := f.s.st.Grant(app.GrantID)
-	if err != nil {
+	if err != nil || len(g.Approvals) != 1 {
 		t.Fatal(err)
 	}
-	d := wire.NewDec(g.Envelopes, items.MaxEnvelopesSize)
+	d := wire.NewDec(g.Approvals[0].Envelopes, items.MaxEnvelopesSize)
 	stored := items.DecodeEnvelopes(d, items.MaxEnvelopes)
 	if err := d.Done(); err != nil || len(stored) != len(aenv) {
 		t.Fatalf("stored envelopes: %d, %v", len(stored), err)

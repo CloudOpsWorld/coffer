@@ -28,7 +28,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -729,16 +728,9 @@ func (s *Server) notify(member [32]byte, kind uint8, tag [16]byte, body []byte) 
 	return s.st.QueueOut(member, kind, tag, body)
 }
 
-// noticeOf reports whether body is the approval notice of g (a Reasoned
-// of g's signed approval).
-func noticeOf(g store.Grant, body []byte) bool {
-	r, err := proto.UnmarshalReasoned(body, proto.MaxBodyPostApproval, 1)
-	return err == nil && bytes.Equal(g.Approval, r.Signed)
-}
-
 // retryOutbox redelivers queued notices that still apply: to members only,
-// a revoked notice only for a revoked grant, an approval notice only for
-// the stored grant it announces. Call with s.mu held.
+// a revoked notice only for a revoked grant, a grant notice only for a
+// complete, unrevoked grant of that member. Call with s.mu held.
 //
 // An unreadable queued notice does not stop the others (final review
 // I-3): Outbox skips it, and it is logged here whenever the set of
@@ -753,11 +745,11 @@ func (s *Server) retryOutbox() {
 	}
 	for _, o := range out {
 		valid := s.isMember(o.Member)
-		if valid && (o.Kind == proto.MailRevoked || o.Kind == proto.MailApproval) {
+		if valid && (o.Kind == proto.MailRevoked || o.Kind == proto.MailGrant) {
 			g, err := s.st.Grant(o.Tag)
 			valid = err == nil && g.Grantee == o.Member &&
 				(o.Kind != proto.MailRevoked || g.Revoked) &&
-				(o.Kind != proto.MailApproval || noticeOf(g, o.Body))
+				(o.Kind != proto.MailGrant || (g.Complete && !g.Revoked))
 		}
 		if !valid || s.deliver(o.Member, o.Kind, o.Body) == nil {
 			s.st.DropOut(o.Member, o.Kind, o.Tag)
@@ -852,6 +844,7 @@ func (s *Server) tickLocked(now time.Time) {
 		return
 	}
 	s.retryOutbox()
+	s.dropStaleGrants(now)
 	cur := s.knock[len(s.knock)-1]
 	if !now.Before(time.Unix(cur.Created, 0).Add(KnockRotation)) || (!s.rotateDue.IsZero() && !now.Before(s.rotateDue)) {
 		s.rotateKnock(now) // on failure, retried at the next tick
@@ -932,7 +925,7 @@ var allowed = map[class]map[uint16]bool{
 		proto.TypePostApproval: true, proto.TypeRevoke: true, proto.TypeFetchW: true, proto.TypePostAudit: true,
 		proto.TypeInvite: true, proto.TypeKnockKey: true, proto.TypeMailAck: true,
 		proto.TypePropose: true, proto.TypePending: true, proto.TypeCoSignEntry: true, proto.TypeListItems: true,
-		proto.TypeInviteCancel: true, proto.TypeGetShare: true,
+		proto.TypeInviteCancel: true, proto.TypeGetShare: true, proto.TypeGetGrant: true, proto.TypePendingGrants: true,
 	},
 	classWitness: {
 		proto.TypeGetLog: true, proto.TypeGetHead: true, proto.TypeGetProofs: true, proto.TypeCoSign: true,
@@ -1001,7 +994,7 @@ func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []b
 	case proto.TypeGetShare:
 		resp, perr = s.getShare(ss, body)
 	case proto.TypePostRequest:
-		perr = s.postRequest(ss, body)
+		perr = s.postRequest(ss, body, now)
 	case proto.TypePostApproval:
 		perr = s.postApproval(ss, body, now)
 	case proto.TypeRevoke:
@@ -1032,6 +1025,10 @@ func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []b
 		resp, perr = s.coSignEntry(ss, body, now)
 	case proto.TypeListItems:
 		resp, perr = s.listItems(ss, body)
+	case proto.TypeGetGrant:
+		resp, perr = s.getGrant(ss, body, now)
+	case proto.TypePendingGrants:
+		resp = s.pendingGrants(ss, now)
 	}
 	// A stranger session carries one attempt: a Bootstrap (which, if it
 	// succeeds, allows one AppendLog) or a JoinRequest; it ends after it

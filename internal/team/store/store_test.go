@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
 	"io/fs"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"coffer/internal/team/teamlog"
+	"coffer/internal/team/wire"
 )
 
 var (
@@ -343,16 +345,35 @@ func TestWBoundToItemAndVersion(t *testing.T) {
 	}
 }
 
+// signedBy is a signed object by a fresh key (AddApproval reads the
+// signer of each approval).
+func signedBy(t *testing.T, body string) []byte {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return wire.Sign(priv, "test/approval", []byte(body)).Marshal()
+}
+
+// grantMeta0 is the metadata of a test grant.
+func grantMeta0(notAfter int64) Grant {
+	return Grant{ItemID: testItem, Grantee: [32]byte{5}, V: 1, Epoch: 3, Scope: "ops", NotAfter: notAfter, Created: 1_800_000_000}
+}
+
 func TestGrantsAndReleases(t *testing.T) {
 	dir := t.TempDir()
 	s := open(t, dir, key32(t))
 	id := [16]byte{4}
-	g := Grant{ID: id, ItemID: testItem, Grantee: [32]byte{5}, Approval: []byte("signed approval"), Envelopes: []byte("envelopes")}
-	if err := s.PutApproval(g); err != nil {
-		t.Fatal(err)
+	a := StoredApproval{Signed: signedBy(t, "signed approval"), Envelopes: []byte("envelopes")}
+	if n, err := s.AddApproval(id, grantMeta0(1_800_003_600), a); err != nil || n != 1 {
+		t.Fatal(n, err)
 	}
-	if err := s.PutApproval(g); !errors.Is(err, ErrExists) {
-		t.Fatalf("duplicate grant: %v", err)
+	if _, err := s.AddApproval(id, grantMeta0(1_800_003_600), a); !errors.Is(err, ErrExists) {
+		t.Fatalf("same approver again: %v", err)
+	}
+	if err := s.MarkComplete(id); err != nil {
+		t.Fatal(err)
 	}
 	now := time.Unix(1_800_000_000, 0)
 	for i := 0; i < 3; i++ {
@@ -379,7 +400,10 @@ func TestGrantsAndReleases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Uses != 3 || !got.Revoked || !got.EditUsed || !bytes.Equal(got.Approval, g.Approval) || !bytes.Equal(got.Envelopes, g.Envelopes) || got.Grantee != g.Grantee {
+	if got.Uses != 3 || !got.Revoked || !got.EditUsed || !got.Complete || len(got.Approvals) != 1 || got.Count != 1 ||
+		!bytes.Equal(got.Approvals[0].Signed, a.Signed) || !bytes.Equal(got.Approvals[0].Envelopes, a.Envelopes) ||
+		got.Grantee != [32]byte{5} || got.ItemID != testItem || got.V != 1 || got.Epoch != 3 || got.Scope != "ops" ||
+		got.NotAfter != 1_800_003_600 || got.Created != 1_800_000_000 {
 		t.Fatalf("grant after reopen: %+v", got)
 	}
 	rs, err := s.Releases(id)
@@ -388,6 +412,154 @@ func TestGrantsAndReleases(t *testing.T) {
 	}
 	if _, err := s.Grant([16]byte{8}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unknown grant: %v", err)
+	}
+	if len(s.PendingGrants()) != 0 {
+		t.Fatal("a complete grant is listed as pending")
+	}
+}
+
+// TestPendingGrantStore: approvals accumulate one file each, the earliest
+// NotAfter is kept, the pending list shows metadata only, and a pending
+// grant survives a reopen, completes, or is dropped.
+func TestPendingGrantStore(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir, nil)
+	id, other := [16]byte{1}, [16]byte{2}
+	a1 := StoredApproval{Signed: signedBy(t, "one"), Envelopes: []byte("e1")}
+	a2 := StoredApproval{Signed: signedBy(t, "two"), Envelopes: []byte("e2")}
+	if _, err := s.AddApproval(id, grantMeta0(2000), a1); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.AddApproval(id, grantMeta0(1500), a2); err != nil || n != 2 {
+		t.Fatal(n, err)
+	}
+	g2 := grantMeta0(3000)
+	g2.Created++
+	if _, err := s.AddApproval(other, g2, a1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddApproval(id, grantMeta0(1000), StoredApproval{Signed: []byte("not signed")}); err == nil {
+		t.Fatal("an unsigned approval was stored")
+	}
+	s.Close()
+	s = open(t, dir, nil)
+	defer s.Close()
+	ps := s.PendingGrants()
+	if len(ps) != 2 || ps[0].ID != id || ps[0].Count != 2 || ps[0].NotAfter != 1500 || ps[0].Approvals != nil || ps[1].ID != other {
+		t.Fatalf("pending after reopen: %+v", ps)
+	}
+	g, err := s.Grant(id)
+	if err != nil || len(g.Approvals) != 2 || !bytes.Equal(g.Approvals[1].Signed, a2.Signed) || g.Complete {
+		t.Fatalf("grant: %+v %v", g, err)
+	}
+	if err := s.MarkComplete(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DropGrant(other); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DropGrant(other); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second drop: %v", err)
+	}
+	if len(s.PendingGrants()) != 0 {
+		t.Fatal("still pending")
+	}
+	if _, err := os.Stat(s.grantDir(other)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dropped grant's directory: %v", err)
+	}
+	// Re-approving a dropped grant's id starts it anew.
+	if n, err := s.AddApproval(other, g2, a2); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+}
+
+// TestGrantFirstApprovalCrash: a first approval whose meta was never
+// written is no grant; Open removes its directory.
+func TestGrantFirstApprovalCrash(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir, nil)
+	id := [16]byte{7}
+	if err := writeAtomic(s.approvalPath(id, 0), encodeApproval(StoredApproval{Signed: signedBy(t, "x")})); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s = open(t, dir, nil)
+	defer s.Close()
+	if _, err := s.Grant(id); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("half-written grant: %v", err)
+	}
+	if _, err := os.Stat(s.grantDir(id)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("its directory: %v", err)
+	}
+}
+
+// TestPendingGrantCap: past the cap a new grant is ErrFull; an existing
+// pending grant still takes approvals, and a completed one frees a place.
+func TestPendingGrantCap(t *testing.T) {
+	defer func(n int) { pendingCap = n }(pendingCap)
+	pendingCap = 2
+	s := open(t, t.TempDir(), nil)
+	defer s.Close()
+	for i := range 2 {
+		if _, err := s.AddApproval([16]byte{byte(i)}, grantMeta0(2000), StoredApproval{Signed: signedBy(t, "a")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.AddApproval([16]byte{9}, grantMeta0(2000), StoredApproval{Signed: signedBy(t, "a")}); !errors.Is(err, ErrFull) {
+		t.Fatalf("past the cap: %v", err)
+	}
+	if _, err := s.AddApproval([16]byte{0}, grantMeta0(2000), StoredApproval{Signed: signedBy(t, "b")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkComplete([16]byte{0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddApproval([16]byte{9}, grantMeta0(2000), StoredApproval{Signed: signedBy(t, "a")}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestRequests: a stored request reads back after a reopen; the same one
+// again is a no-op, another under its id ErrExists; past the cap ErrFull;
+// pruning deletes the old ones.
+func TestRequests(t *testing.T) {
+	defer func(n int) { requestCap = n }(requestCap)
+	requestCap = 2
+	dir := t.TempDir()
+	s := open(t, dir, nil)
+	if err := s.PutRequest([16]byte{1}, []byte("req1"), []byte("env1"), 100); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutRequest([16]byte{1}, []byte("req1"), []byte("env1"), 100); err != nil {
+		t.Fatalf("same request again: %v", err)
+	}
+	if err := s.PutRequest([16]byte{1}, []byte("other"), nil, 100); !errors.Is(err, ErrExists) {
+		t.Fatalf("another request under the id: %v", err)
+	}
+	if err := s.PutRequest([16]byte{2}, []byte("req2"), nil, 200); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutRequest([16]byte{3}, []byte("req3"), nil, 300); !errors.Is(err, ErrFull) {
+		t.Fatalf("past the cap: %v", err)
+	}
+	s.Close()
+	s = open(t, dir, nil)
+	defer s.Close()
+	sg, env, err := s.Request([16]byte{1})
+	if err != nil || string(sg) != "req1" || string(env) != "env1" {
+		t.Fatalf("request after reopen: %q %q %v", sg, env, err)
+	}
+	if err := s.PruneRequests(150); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Request([16]byte{1}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("pruned request: %v", err)
+	}
+	if _, _, err := s.Request([16]byte{2}); err != nil {
+		t.Fatalf("kept request: %v", err)
+	}
+	if err := s.PutRequest([16]byte{3}, []byte("req3"), nil, 300); err != nil {
+		t.Fatal(err)
 	}
 }
 

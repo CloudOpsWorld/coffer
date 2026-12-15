@@ -28,10 +28,25 @@ func internal(what string, err error) *proto.Error {
 	return proto.Errf(proto.CodeInternal, "%s: storage error", what)
 }
 
-// itemErr maps an items error to a protocol error.
-func itemErr(err error) *proto.Error {
+// itemErr maps an items error to a protocol error. complete is the stored
+// grant's Complete flag (false when there is none): ErrPending on a grant
+// that was complete means the policy now needs more approvals than it has
+// (P2-15), which is no grant; on any other, a grant still pending.
+func itemErr(err error, complete bool) *proto.Error {
 	code := proto.CodeRefused
 	switch {
+	case errors.Is(err, items.ErrPending) && complete:
+		return proto.Errf(proto.CodeNoGrant, "the policy now needs more approvals than this grant has; re-request (%v)", err)
+	case errors.Is(err, items.ErrPending):
+		code = proto.CodePendingGrant
+	case errors.Is(err, items.ErrStuck):
+		code = proto.CodeStuck
+	case errors.Is(err, items.ErrDuplicateApprover):
+		code = proto.CodeConflict
+	case errors.Is(err, items.ErrMismatch):
+		code = proto.CodeRefused
+	case errors.Is(err, items.ErrEpochChanged):
+		code = proto.CodeEpochChanged
 	case errors.Is(err, items.ErrSelfApproval):
 		code = proto.CodeSelfApproval
 	case errors.Is(err, items.ErrExpired):
@@ -405,21 +420,23 @@ func (s *Server) putVersion(ss *session, body []byte, now time.Time) *proto.Erro
 			return proto.Errf(proto.CodeRevoked, "put version: the edit grant is revoked")
 		case g.EditUsed:
 			return proto.Errf(proto.CodeNoGrant, "put version: the edit grant was used")
+		case !g.Complete:
+			return proto.Errf(proto.CodePendingGrant, "put version: the edit grant has fewer approvals than it needs")
 		}
-		sa, err := wire.UnmarshalSigned(g.Approval)
+		apps, err := signedApprovals(g)
 		if err != nil {
 			return internal("put version", err)
 		}
-		editApps, editGrant = []wire.Signed{sa}, &g
+		editApps, editGrant = apps, &g
 	}
 	acc, err := items.AcceptVersion(s.cur, sv, def, shares, prev, editApps, now)
 	if err != nil {
-		return itemErr(err)
+		return itemErr(err, editGrant != nil)
 	}
 	// A non-admin's edit grant is also bound to prev's stored share
 	// definition (items.CheckGrantDef).
 	if editGrant != nil && prev != nil && !s.isAdminOf(ss.id, acc.Scope) {
-		if perr := s.validGrantOn(*prev, editApps, now); perr != nil {
+		if perr := s.validGrantOn(*prev, editApps, now, true); perr != nil {
 			return perr
 		}
 	}
@@ -542,25 +559,93 @@ func (s *Server) currentVersion(item [16]byte) (items.Version, bool) {
 // validGrantOn is items.ValidGrant of apps for ver on the current state at
 // t, bound with items.CheckGrantDef to the stored share definition of
 // ver's epoch: the K that sets the number of approvals needed is the
-// definition's, never the approvals' claim.
-func (s *Server) validGrantOn(ver items.Version, apps []wire.Signed, t time.Time) *proto.Error {
-	g, err := items.ValidGrant(s.cur, ver, apps, t)
+// definition's, never the approvals' claim. complete is the stored
+// grant's Complete flag (itemErr).
+func (s *Server) validGrantOn(ver items.Version, apps []wire.Signed, t time.Time, complete bool) *proto.Error {
+	_, perr := s.grantOn(ver, apps, t, false, complete)
+	return perr
+}
+
+// grantOn is validGrantOn returning the grant, and with pending
+// items.ValidPending instead of ValidGrant (a grant that may still lack
+// approvals), with the same binding to the stored definition.
+func (s *Server) grantOn(ver items.Version, apps []wire.Signed, t time.Time, pending, complete bool) (items.Grant, *proto.Error) {
+	check := items.ValidGrant
+	if pending {
+		check = items.ValidPending
+	}
+	g, err := check(s.cur, ver, apps, t)
 	if err != nil {
-		return itemErr(err)
+		return items.Grant{}, itemErr(err, complete)
 	}
 	sv, err := s.st.GetVersion(ver.ItemID, ver.V)
 	if err != nil {
-		return proto.Errf(proto.CodeNoGrant, "grant: no such version")
+		return items.Grant{}, proto.Errf(proto.CodeNoGrant, "grant: no such version")
 	}
 	wipe(sv.W)
 	def, err := items.UnmarshalShareDef(sv.Def)
 	if err != nil {
-		return internal("grant", err)
+		return items.Grant{}, internal("grant", err)
 	}
 	if err := items.CheckGrantDef(ver, def, g); err != nil {
-		return itemErr(err)
+		return items.Grant{}, itemErr(err, complete)
 	}
-	return nil
+	return g, nil
+}
+
+// epochHook, when set, overrides the current share epoch of a version
+// (tests: SetEpochForTest).
+var epochHook func(item [16]byte, v uint64) (uint32, bool)
+
+// currentEpoch is the current complete share epoch of version v of item.
+func (s *Server) currentEpoch(item [16]byte, v uint64) (uint32, error) {
+	if epochHook != nil {
+		if e, ok := epochHook(item, v); ok {
+			return e, nil
+		}
+	}
+	return s.st.ShareEpoch(item, v)
+}
+
+// pendingStale reports whether g is a pending grant that can no longer
+// complete, and so counts as absent (P2-10, PF-10): older than
+// PendingLife, past its earliest NotAfter, or of an epoch that is no
+// longer its version's current one. A complete grant is never stale.
+func (s *Server) pendingStale(g store.Grant, now time.Time) bool {
+	if g.Complete {
+		return false
+	}
+	if !now.Before(time.Unix(g.Created, 0).Add(PendingLife)) || now.Unix() >= g.NotAfter {
+		return true
+	}
+	e, err := s.currentEpoch(g.ItemID, g.V)
+	return err != nil || e != g.Epoch
+}
+
+// signedApprovals decodes a stored grant's approvals.
+func signedApprovals(g store.Grant) ([]wire.Signed, error) {
+	out := make([]wire.Signed, 0, len(g.Approvals))
+	for _, a := range g.Approvals {
+		sa, err := wire.UnmarshalSigned(a.Signed)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, sa)
+	}
+	if len(out) == 0 {
+		return nil, errors.New("a grant without approvals")
+	}
+	return out, nil
+}
+
+// decodeEnvelopes reads a stored envelope list (nil if it does not decode).
+func decodeEnvelopes(b []byte) []items.Envelope {
+	d := wire.NewDec(b, items.MaxEnvelopesSize)
+	envs := items.DecodeEnvelopes(d, items.MaxEnvelopes)
+	if d.Done() != nil {
+		return nil
+	}
+	return envs
 }
 
 func (s *Server) versionBody(item [16]byte, v uint64) (items.Version, bool) {
@@ -594,7 +679,7 @@ func (s *Server) checkEnvelopes(what string, reasonC []byte, envs []items.Envelo
 	return nil
 }
 
-func (s *Server) postRequest(ss *session, body []byte) *proto.Error {
+func (s *Server) postRequest(ss *session, body []byte, now time.Time) *proto.Error {
 	b, err := proto.UnmarshalReasoned(body, proto.MaxBodyPostRequest, items.MaxEnvelopes)
 	if err != nil {
 		return malformed("request", err)
@@ -617,6 +702,19 @@ func (s *Server) postRequest(ss *session, body []byte) *proto.Error {
 	if !ok || !s.inScope(ss.id, ver.Scope) {
 		return proto.Errf(proto.CodeNotFound, "request: no such item")
 	}
+	// The request is kept with every envelope (PendingLife): a grant's
+	// first approval must name it, and GetGrant shows it (P2-10).
+	var envs wire.Enc
+	items.EncodeEnvelopes(&envs, b.Envelopes)
+	if err := s.st.PutRequest(req.RequestID, b.Signed, envs.Out(), now.Unix()); err != nil {
+		switch {
+		case errors.Is(err, store.ErrExists):
+			return proto.Errf(proto.CodeConflict, "request: request id in use")
+		case errors.Is(err, store.ErrFull):
+			return proto.Errf(proto.CodeFull, "request: too many requests waiting")
+		}
+		return internal("request", err)
+	}
 	// At most maxHeldRequests of one member's requests wait in one
 	// admin's mailbox (M4).
 	delivered := 0
@@ -638,6 +736,23 @@ func (s *Server) postRequest(ss *session, body []byte) *proto.Error {
 	return nil
 }
 
+// postApproval stores one admin's approval of a grant (P2-5, P2-10). The
+// grant is pending until it holds the approvals it needs; the approval
+// that completes it marks it complete and sends the grantee one MailGrant.
+// The steps, after decoding:
+//
+//   - a repeat of a stored approval (same bytes) succeeds and re-runs the
+//     completion check, so a crash between storing an approval and
+//     completing the grant heals (M5); a different approval for a grant
+//     that is complete already is refused: no second grant;
+//   - a stale pending grant (pendingStale) counts as absent and is dropped;
+//   - the tier must take approvals (items.CheckApprovable: CodeStuck);
+//   - the approval's epoch must be the version's current complete one
+//     (CodeEpochChanged), and the version the item's current one;
+//   - a grant's first approval must name a stored request of the grantee
+//     for the same item (CodeRefused);
+//   - items.ValidPending over the stored approvals and the new one, bound
+//     to the stored share definition (items.CheckGrantDef).
 func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Error {
 	b, err := proto.UnmarshalReasoned(body, proto.MaxBodyPostApproval, items.MaxEnvelopes)
 	if err != nil {
@@ -657,17 +772,40 @@ func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Er
 	if perr := s.checkEnvelopes("approval", app.ReasonC, b.Envelopes); perr != nil {
 		return perr
 	}
-	// A retry of a stored approval (same bytes) succeeds: its notice is
-	// delivered or queued already (M5).
-	if g, err := s.st.Grant(app.GrantID); err == nil {
-		if bytes.Equal(g.Approval, b.Signed) {
-			return nil
+	g, err := s.st.Grant(app.GrantID)
+	have := err == nil
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return internal("approval", err)
+	}
+	if have && s.pendingStale(g, now) {
+		if err := s.st.DropGrant(g.ID); err != nil {
+			return internal("approval", err)
 		}
-		return proto.Errf(proto.CodeConflict, "approval: grant id in use")
+		have = false
+	}
+	if have {
+		for _, a := range g.Approvals {
+			if bytes.Equal(a.Signed, b.Signed) {
+				return s.completeGrant(g, now)
+			}
+		}
+		if g.Complete {
+			return proto.Errf(proto.CodeRefused, "approval: the request is granted already (a complete grant); another grant needs a new request")
+		}
 	}
 	ver, ok := s.currentVersion(app.ItemID)
 	if !ok {
 		return proto.Errf(proto.CodeNotFound, "approval: no such item")
+	}
+	if err := items.CheckApprovable(s.cur, ver.Scope, ver.Tier); err != nil {
+		return itemErr(err, false)
+	}
+	epoch, err := s.currentEpoch(ver.ItemID, ver.V)
+	if err != nil {
+		return internal("approval", err)
+	}
+	if app.Epoch != epoch {
+		return itemErr(fmt.Errorf("%w: the approval names epoch %d, the current one is %d", items.ErrEpochChanged, app.Epoch, epoch), false)
 	}
 	if ver.V != app.V {
 		return proto.Errf(proto.CodeConflict, "approval: the current version is %d", ver.V)
@@ -675,44 +813,189 @@ func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Er
 	if app.NotAfter <= now.Unix() {
 		return proto.Errf(proto.CodeExpired, "approval: already expired")
 	}
+	if !have {
+		if perr := s.checkRequest(app); perr != nil {
+			return perr
+		}
+	}
+	var apps []wire.Signed
+	if have {
+		if apps, err = signedApprovals(g); err != nil {
+			return internal("approval", err)
+		}
+	}
+	apps = append(apps, sa)
 	// Every rule but the window's start is independent of time, so a
 	// future window is checked at its start.
 	at := now
 	if app.NotBefore > now.Unix() {
 		at = time.Unix(app.NotBefore, 0)
 	}
-	if perr := s.validGrantOn(ver, []wire.Signed{sa}, at); perr != nil {
+	pg, perr := s.grantOn(ver, apps, at, true, false)
+	if perr != nil {
 		return perr
 	}
-	if s.st.MailCount(app.Grantee) >= s.maxMailbox {
-		return proto.Errf(proto.CodeFull, "approval: the grantee's mailbox is full")
-	}
-	// The notice is queued before the grant is stored, so a crash cannot
-	// leave a grant without one; tick drops a queued notice whose grant
-	// was never stored.
-	// The grantee's notice carries only the grantee's envelope; every
-	// envelope (the scope's admins' too) is stored with the grant.
-	notice := proto.Reasoned{Signed: b.Signed, Envelopes: items.EnvelopeFor(b.Envelopes, app.Grantee)}.Marshal()
+	// Every envelope (the scope's admins' too) is stored with the
+	// approval; each reader gets only its own (GetGrant).
 	var envs wire.Enc
 	items.EncodeEnvelopes(&envs, b.Envelopes)
-	if err := s.st.QueueOut(app.Grantee, proto.MailApproval, app.GrantID, notice); err != nil {
+	meta := store.Grant{ItemID: app.ItemID, Grantee: app.Grantee, V: app.V, Epoch: app.Epoch, Scope: ver.Scope,
+		NotAfter: pg.NotAfter, Created: now.Unix()}
+	if _, err := s.st.AddApproval(app.GrantID, meta, store.StoredApproval{Signed: b.Signed, Envelopes: envs.Out()}); err != nil {
+		switch {
+		case errors.Is(err, store.ErrExists):
+			return proto.Errf(proto.CodeConflict, "approval: this admin approved the grant already")
+		case errors.Is(err, store.ErrFull):
+			return proto.Errf(proto.CodeFull, "approval: too many pending grants")
+		}
+		return internal("approval", err)
+	}
+	if storeFail != nil && storeFail("approval-stored") {
+		return internal("approval", errors.New("injected after the approval was stored"))
+	}
+	if g, err = s.st.Grant(app.GrantID); err != nil {
+		return internal("approval", err)
+	}
+	return s.completeGrant(g, now)
+}
+
+// completeGrant marks a stored pending grant complete if items.ValidGrant
+// (bound to the stored definition) accepts its approvals, and tells the
+// grantee with one MailGrant. A grant that still lacks approvals is left
+// pending (nil). The notice is queued before the grant is marked, so a
+// crash cannot leave a complete grant without one; tick drops a queued
+// notice whose grant is not complete.
+func (s *Server) completeGrant(g store.Grant, now time.Time) *proto.Error {
+	if g.Complete {
+		return nil
+	}
+	ver, ok := s.versionBody(g.ItemID, g.V)
+	if !ok {
+		return proto.Errf(proto.CodeNotFound, "approval: no such version")
+	}
+	apps, err := signedApprovals(g)
+	if err != nil {
+		return internal("approval", err)
+	}
+	first, err := items.UnmarshalApproval(apps[0].Body)
+	if err != nil {
+		return internal("approval", err)
+	}
+	at := now
+	if first.NotBefore > now.Unix() {
+		at = time.Unix(first.NotBefore, 0)
+	}
+	if perr := s.validGrantOn(ver, apps, at, false); perr != nil {
+		if perr.Code == proto.CodePendingGrant {
+			return nil // stored; waits for more approvals
+		}
+		return perr
+	}
+	if err := s.st.QueueOut(g.Grantee, proto.MailGrant, g.ID, g.ID[:]); err != nil {
 		if errors.Is(err, store.ErrFull) {
 			return proto.Errf(proto.CodeFull, "approval: the grantee's notice queue is full")
 		}
 		return internal("approval", err)
 	}
-	err = s.st.PutApproval(store.Grant{ID: app.GrantID, ItemID: app.ItemID, Grantee: app.Grantee, Approval: b.Signed, Envelopes: envs.Out()})
-	if err != nil {
-		s.st.DropOut(app.Grantee, proto.MailApproval, app.GrantID)
-		if errors.Is(err, store.ErrExists) {
-			return proto.Errf(proto.CodeConflict, "approval: grant id in use")
-		}
-		return internal("approval", err)
+	if err := s.st.MarkComplete(g.ID); err != nil {
+		return internal("approval", err) // the queued notice waits for a retry to complete the grant
 	}
-	if s.deliver(app.Grantee, proto.MailApproval, notice) == nil {
-		s.st.DropOut(app.Grantee, proto.MailApproval, app.GrantID) // else tick retries
+	if s.deliver(g.Grantee, proto.MailGrant, g.ID[:]) == nil {
+		s.st.DropOut(g.Grantee, proto.MailGrant, g.ID) // else tick retries
 	}
 	return nil
+}
+
+// checkRequest checks the request a grant's first approval answers: stored
+// (PostRequest), still a valid request on the current state, by the
+// grantee, with the approval's request id and item (P2-10).
+func (s *Server) checkRequest(app items.Approval) *proto.Error {
+	signed, _, err := s.st.Request(app.RequestID)
+	if errors.Is(err, store.ErrNotFound) {
+		return proto.Errf(proto.CodeRefused, "approval: no such request (the member must request again)")
+	}
+	if err != nil {
+		return internal("approval", err)
+	}
+	sr, err := wire.UnmarshalSigned(signed)
+	if err != nil {
+		return internal("approval", err)
+	}
+	req, err := items.VerifyRequest(s.cur, sr)
+	if err != nil {
+		return proto.Errf(proto.CodeRefused, "approval: the request: %v", err)
+	}
+	if req.Requester != app.Grantee || req.RequestID != app.RequestID || req.ItemID != app.ItemID {
+		return proto.Errf(proto.CodeRefused, "approval: the request is not the grantee's request for this item")
+	}
+	return nil
+}
+
+// getGrant serves a grant: a complete one to its grantee, and a pending or
+// complete one to the admins of its scope. Its request and approvals carry
+// only the caller's envelope. Anyone else, and a stale pending grant, get
+// CodeNotFound.
+func (s *Server) getGrant(ss *session, body []byte, now time.Time) ([]byte, *proto.Error) {
+	r, err := proto.UnmarshalGrantID(body)
+	if err != nil {
+		return nil, malformed("get grant", err)
+	}
+	notFound := proto.Errf(proto.CodeNotFound, "get grant: no such grant")
+	g, err := s.st.Grant(r.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, notFound
+	}
+	if err != nil {
+		return nil, internal("get grant", err)
+	}
+	if s.pendingStale(g, now) || !(s.isAdminOf(ss.id, g.Scope) || (g.Complete && g.Grantee == ss.id)) {
+		return nil, notFound
+	}
+	apps, err := signedApprovals(g)
+	if err != nil {
+		return nil, internal("get grant", err)
+	}
+	first, err := items.UnmarshalApproval(apps[0].Body)
+	if err != nil {
+		return nil, internal("get grant", err)
+	}
+	v := proto.GrantView{ID: g.ID, Complete: g.Complete, Need: max(s.cur.Policy(g.Scope, uint8(first.Tier)).K, first.K)}
+	if signed, envs, err := s.st.Request(first.RequestID); err == nil {
+		v.Request = proto.Reasoned{Signed: signed, Envelopes: items.EnvelopeFor(decodeEnvelopes(envs), ss.id)}
+	}
+	for _, a := range g.Approvals {
+		v.Approvals = append(v.Approvals, proto.Reasoned{Signed: a.Signed, Envelopes: items.EnvelopeFor(decodeEnvelopes(a.Envelopes), ss.id)})
+	}
+	return v.Marshal(), nil
+}
+
+// pendingGrants lists the pending grants (summaries, PF-5) of the scopes
+// the caller administers, oldest first, at most proto.MaxPendingGrants.
+func (s *Server) pendingGrants(ss *session, now time.Time) []byte {
+	var out proto.PendingGrantList
+	for _, g := range s.st.PendingGrants() {
+		if len(out.Grants) == proto.MaxPendingGrants {
+			break
+		}
+		if s.pendingStale(g, now) || !s.isAdminOf(ss.id, g.Scope) {
+			continue
+		}
+		out.Grants = append(out.Grants, proto.PendingGrant{ID: g.ID, ItemID: g.ItemID, V: g.V, Epoch: g.Epoch, Grantee: g.Grantee,
+			Approvals: uint8(min(g.Count, 255)), NotAfter: g.NotAfter})
+	}
+	return out.Marshal()
+}
+
+// dropStaleGrants drops the pending grants that can no longer complete
+// (pendingStale) and the requests older than PendingLife. Call with s.mu
+// held (tick).
+func (s *Server) dropStaleGrants(now time.Time) {
+	for _, g := range s.st.PendingGrants() {
+		if s.pendingStale(g, now) {
+			_ = s.st.DropGrant(g.ID) // retried at the next tick
+		}
+	}
+	_ = s.st.PruneRequests(now.Add(-PendingLife).Unix()) // retried at the next tick
 }
 
 func (s *Server) revoke(ss *session, body []byte) *proto.Error {
@@ -724,22 +1007,21 @@ func (s *Server) revoke(ss *session, body []byte) *proto.Error {
 	if err != nil {
 		return proto.Errf(proto.CodeNotFound, "revoke: no such grant")
 	}
-	sa, err := wire.UnmarshalSigned(g.Approval)
-	if err != nil {
-		return internal("revoke", err)
-	}
-	app, err := items.UnmarshalApproval(sa.Body)
-	if err != nil {
-		return internal("revoke", err)
-	}
-	if ss.id != app.Grantee && !s.isAdminOf(ss.id, app.Scope) {
+	if ss.id != g.Grantee && !s.isAdminOf(ss.id, g.Scope) {
 		return proto.Errf(proto.CodeNotAdmin, "revoke: only the scope's admins or the grantee")
+	}
+	// A pending grant was never announced: revoking it drops it.
+	if !g.Complete {
+		if err := s.st.DropGrant(r.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return internal("revoke", err)
+		}
+		return nil
 	}
 	// One notice per grant, however often it is revoked. It is queued
 	// before the revocation is stored, so a crash cannot lose it; tick
 	// drops a queued notice whose grant is not revoked.
 	if !g.Revoked {
-		if err := s.st.QueueOut(app.Grantee, proto.MailRevoked, r.ID, r.ID[:]); err != nil && !errors.Is(err, store.ErrFull) {
+		if err := s.st.QueueOut(g.Grantee, proto.MailRevoked, r.ID, r.ID[:]); err != nil && !errors.Is(err, store.ErrFull) {
 			return internal("revoke", err)
 		}
 	}
@@ -747,8 +1029,8 @@ func (s *Server) revoke(ss *session, body []byte) *proto.Error {
 	if err != nil {
 		return internal("revoke", err)
 	}
-	if changed && s.deliver(app.Grantee, proto.MailRevoked, r.ID[:]) == nil {
-		s.st.DropOut(app.Grantee, proto.MailRevoked, r.ID) // else tick retries
+	if changed && s.deliver(g.Grantee, proto.MailRevoked, r.ID[:]) == nil {
+		s.st.DropOut(g.Grantee, proto.MailRevoked, r.ID) // else tick retries
 	}
 	return nil
 }
@@ -769,11 +1051,14 @@ func (s *Server) fetchW(ss *session, body []byte, now time.Time) ([]byte, *proto
 	if g.Revoked {
 		return nil, proto.Errf(proto.CodeRevoked, "fetch: grant revoked")
 	}
-	sa, err := wire.UnmarshalSigned(g.Approval)
+	if !g.Complete {
+		return nil, proto.Errf(proto.CodePendingGrant, "fetch: the grant has fewer approvals than it needs")
+	}
+	apps, err := signedApprovals(g)
 	if err != nil {
 		return nil, internal("fetch", err)
 	}
-	app, err := items.UnmarshalApproval(sa.Body)
+	app, err := items.UnmarshalApproval(apps[0].Body)
 	if err != nil || app.Grantee != ss.id || app.GrantID != r.ID {
 		return nil, noGrant
 	}
@@ -796,7 +1081,7 @@ func (s *Server) fetchW(ss *session, body []byte, now time.Time) ([]byte, *proto
 	if err != nil {
 		return nil, internal("fetch", err)
 	}
-	if perr := s.validGrantOn(ver, []wire.Signed{sa}, now); perr != nil {
+	if perr := s.validGrantOn(ver, apps, now, g.Complete); perr != nil {
 		return nil, perr
 	}
 	if app.Uses != 0 && g.Uses >= app.Uses { // 0: unlimited within the window (R33)

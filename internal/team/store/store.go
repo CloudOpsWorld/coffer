@@ -1,7 +1,8 @@
 // Package store is the team server's on-disk storage: the team log, tree
-// heads, item versions (W encrypted under the storage key), grants and
-// their releases, mailboxes, invites, audit events, the knock keys, the
-// knock rotation due time and the outbox of undelivered notices.
+// heads, item versions (W encrypted under the storage key), access
+// requests, grants (pending and complete) and their releases, mailboxes,
+// invites, audit events, the knock keys, the knock rotation due time and
+// the outbox of undelivered notices.
 //
 // Every write is atomic and durable: the data goes to a new user-only temp
 // file in the target's directory, is fsynced, renamed over the target, and
@@ -12,8 +13,8 @@
 //
 // The store checks no rules: the server does, before writing. Its own
 // guarantees are crash consistency, compare-and-swap on an item's current
-// version (PutVersion), at most one grant per id, no release recorded for a
-// revoked grant, and W and the knock keys encrypted at rest with AES-256-GCM
+// version (PutVersion), one approval per approver in a grant, no release
+// recorded for a revoked grant, and W and the knock keys encrypted at rest with AES-256-GCM
 // under the storage key, bound to their place (team, item, version).
 package store
 
@@ -81,9 +82,28 @@ const (
 	maxVersionFile = 16 + 16 + 8 + 4 + items.MaxSignedVersion + 4 + proto.MaxW + 64 + 4 + items.MaxShareDef +
 		4 + items.MaxShares*(32+4+items.MaxSignedShare)
 	maxSmallFile = 64 << 10
-	// maxGrantFile caps a stored grant: ids, the signed approval and its
-	// reason envelopes (items.MaxEnvelopesSize, about 80 KiB).
+	// maxGrantFile caps one stored approval of a grant: the signed
+	// approval and its reason envelopes (items.MaxEnvelopesSize, about
+	// 80 KiB).
 	maxGrantFile = 128 << 10
+	// maxGrantMeta caps a grant's metadata file.
+	maxGrantMeta = 16 + 32 + 8 + 4 + 4 + proto.MaxScope + 8 + 8
+	// maxRequestFile caps a stored request: its time, the signed request
+	// and every reason envelope.
+	maxRequestFile = 8 + 4 + proto.MaxBodyPostRequest + 4 + items.MaxEnvelopesSize
+)
+
+// MaxPendingGrants caps the pending (incomplete) grants the store holds;
+// MaxRequests caps the stored requests.
+const (
+	MaxPendingGrants = 4096
+	MaxRequests      = 4096
+)
+
+// pendingCap and requestCap are the caps in force (tests lower them).
+var (
+	pendingCap = MaxPendingGrants
+	requestCap = MaxRequests
 )
 
 // Version is one stored item version: the author's signed version body as
@@ -100,19 +120,35 @@ type Version struct {
 	Shares map[[32]byte][]byte // holder key id → wire.Signed items.ShareRecord of epoch 0
 }
 
-// Grant is a stored approval and its state. Uses counts the recorded
-// releases of W.
-type Grant struct {
-	ID       [16]byte
-	ItemID   [16]byte
-	Grantee  [32]byte
-	Approval []byte // wire.Signed of the approval body
-	// Envelopes is the approval reason's key sealed to each recipient
-	// (items.EncodeEnvelopes list; R40a), opaque to the store.
+// StoredApproval is one approval of a grant: the signed approval and its
+// reason key sealed to each recipient (items.EncodeEnvelopes list; R40a),
+// opaque to the store.
+type StoredApproval struct {
+	Signed    []byte
 	Envelopes []byte
-	Uses      uint32
-	Revoked   bool
-	EditUsed  bool
+}
+
+// Grant is a stored grant: its metadata (written with the first approval),
+// its approvals in arrival order, and its state. NotAfter is the earliest
+// NotAfter of its approvals as the caller reported it; Created is when
+// the first approval was stored (Unix seconds). Complete means the
+// server found it had the approvals it needs (MarkComplete). Count is the
+// number of approvals (PendingGrants fills it and leaves Approvals nil).
+// Uses counts the recorded releases of W.
+type Grant struct {
+	ID, ItemID [16]byte
+	Grantee    [32]byte
+	V          uint64
+	Epoch      uint32
+	Scope      string
+	NotAfter   int64
+	Approvals  []StoredApproval
+	Count      int
+	Complete   bool
+	Created    int64
+	Uses       uint32
+	Revoked    bool
+	EditUsed   bool
 }
 
 // Release is one recorded release of W (spec §9.4: the server records each
@@ -158,6 +194,15 @@ type outKey struct {
 }
 
 type grantMeta struct {
+	item     [16]byte
+	grantee  [32]byte
+	v        uint64
+	epoch    uint32
+	scope    string
+	notAfter int64
+	created  int64
+	n        int // approvals
+	complete bool
 	uses     uint32
 	revoked  bool
 	editUsed bool
@@ -220,6 +265,8 @@ type Store struct {
 	logN   uint64
 	items  map[[16]byte]uint64
 	grants map[[16]byte]*grantMeta
+	pendN  int                // grants not complete
+	reqs   map[[16]byte]int64 // stored requests and their time
 	mail   map[[32]byte]*mailbox
 	audit  map[[32]byte]uint64 // next audit sequence number
 	auditB map[[32]byte]uint64 // audit bytes held
@@ -244,6 +291,7 @@ func Open(dir string) (*Store, error) {
 		dir: dir, unlock: unlock,
 		items:  make(map[[16]byte]uint64),
 		grants: make(map[[16]byte]*grantMeta),
+		reqs:   make(map[[16]byte]int64),
 		mail:   make(map[[32]byte]*mailbox),
 		audit:  make(map[[32]byte]uint64),
 		auditB: make(map[[32]byte]uint64),
@@ -514,22 +562,10 @@ func (s *Store) index() error {
 	}); err != nil {
 		return err
 	}
-	if err := s.eachHexDir("grants", 16, func(id []byte, dir string) error {
-		if _, err := os.Stat(filepath.Join(dir, "approval")); err != nil {
-			return nil // the first write never completed: no grant
-		}
-		uses, err := countSeq(dir, "r-")
-		if err != nil {
-			return err
-		}
-		g := &grantMeta{uses: uint32(uses)}
-		_, err = os.Stat(filepath.Join(dir, "revoked"))
-		g.revoked = err == nil
-		_, err = os.Stat(filepath.Join(dir, "edit-used"))
-		g.editUsed = err == nil
-		s.grants[[16]byte(id)] = g
-		return nil
-	}); err != nil {
+	if err := s.eachHexDir("grants", 16, s.indexGrant); err != nil {
+		return err
+	}
+	if err := s.indexRequests(); err != nil {
 		return err
 	}
 	if err := s.eachHexDir("audit", 32, func(id []byte, dir string) error {
@@ -914,27 +950,245 @@ func (s *Store) ShareRecord(item [16]byte, v uint64, epoch uint32, holder [32]by
 }
 
 // ---- grants ----
+//
+// A grant is the directory grants/<id>: "meta" (its metadata, written
+// with the first approval), one file per approval ("a-" and its number,
+// from 0), "complete" once it has the approvals it needs, and the
+// release records and flags of a complete grant. The first approval's
+// file is written before the meta, so a crash between them leaves a
+// directory without meta, which Open removes: no grant.
 
-// PutApproval stores a new grant (ErrExists if its id is taken).
-func (s *Store) PutApproval(g Grant) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.grants[g.ID]; ok {
-		return ErrExists
-	}
+func encodeGrantMeta(g Grant) []byte {
 	var e wire.Enc
 	e.Fixed(g.ItemID[:])
 	e.Fixed(g.Grantee[:])
-	e.Bytes(g.Approval)
-	e.Bytes(g.Envelopes)
-	if err := writeAtomic(filepath.Join(s.grantDir(g.ID), "approval"), e.Out()); err != nil {
+	e.U64(g.V)
+	e.U32(g.Epoch)
+	e.String(g.Scope)
+	e.U64(uint64(g.NotAfter))
+	e.U64(uint64(g.Created))
+	return e.Out()
+}
+
+func decodeGrantMeta(b []byte) (*grantMeta, error) {
+	d := wire.NewDec(b, maxGrantMeta)
+	m := &grantMeta{}
+	copy(m.item[:], d.Fixed(16))
+	copy(m.grantee[:], d.Fixed(32))
+	m.v = d.U64()
+	m.epoch = d.U32()
+	m.scope = d.String(proto.MaxScope)
+	m.notAfter = int64(d.U64())
+	m.created = int64(d.U64())
+	return m, d.Done()
+}
+
+func encodeApproval(a StoredApproval) []byte {
+	var e wire.Enc
+	e.Bytes(a.Signed)
+	e.Bytes(a.Envelopes)
+	return e.Out()
+}
+
+// approvalPath is the file of a grant's i-th approval.
+func (s *Store) approvalPath(id [16]byte, i int) string {
+	return filepath.Join(s.grantDir(id), "a-"+num(uint64(i)))
+}
+
+// indexGrant indexes one grant directory (Open). A directory without its
+// meta or without an approval holds no grant and is removed.
+func (s *Store) indexGrant(id []byte, dir string) error {
+	n, err := countSeq(dir, "a-")
+	if err != nil {
 		return err
 	}
-	s.grants[g.ID] = &grantMeta{}
+	b, err := readFile(filepath.Join(dir, "meta"), maxGrantMeta)
+	if errors.Is(err, ErrNotFound) || (err == nil && n == 0) {
+		return removeDir(dir) // the first approval never completed
+	}
+	if err != nil {
+		return fmt.Errorf("%w: grant %x: %v", ErrCorrupt, id, err)
+	}
+	m, err := decodeGrantMeta(b)
+	if err != nil {
+		return fmt.Errorf("%w: grant %x meta: %v", ErrCorrupt, id, err)
+	}
+	m.n = int(n)
+	uses, err := countSeq(dir, "r-")
+	if err != nil {
+		return err
+	}
+	m.uses = uint32(uses)
+	_, err = os.Stat(filepath.Join(dir, "complete"))
+	m.complete = err == nil
+	_, err = os.Stat(filepath.Join(dir, "revoked"))
+	m.revoked = err == nil
+	_, err = os.Stat(filepath.Join(dir, "edit-used"))
+	m.editUsed = err == nil
+	s.grants[[16]byte(id)] = m
+	if !m.complete {
+		s.pendN++
+	}
 	return nil
 }
 
-// Grant returns a stored grant and its state.
+// removeDir deletes dir as one step: it is renamed to a temp name first
+// (Open removes leftover temp entries), so a crash never leaves it half
+// deleted.
+func removeDir(dir string) error {
+	var rnd [12]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return err
+	}
+	parent := filepath.Dir(dir)
+	tmp := filepath.Join(parent, tempPrefix+hex.EncodeToString(rnd[:]))
+	if err := fsx.Rename(dir, tmp); err != nil {
+		return err
+	}
+	if err := fsx.SyncDir(parent); err != nil {
+		return err
+	}
+	return os.RemoveAll(tmp)
+}
+
+// AddApproval stores approval a of grant id and returns the grant's
+// approval count. The first approval also writes the grant's metadata
+// from g (ItemID, Grantee, V, Epoch, Scope, NotAfter, Created); a later
+// one lowers the stored NotAfter to g.NotAfter if that is earlier. It
+// returns ErrExists for an approval by a signer the grant already holds,
+// and ErrFull for a new grant past MaxPendingGrants pending ones. The
+// store checks no other rule.
+func (s *Store) AddApproval(id [16]byte, g Grant, a StoredApproval) (n int, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sa, err := wire.UnmarshalSigned(a.Signed)
+	if err != nil {
+		return 0, fmt.Errorf("store: approval: %w", err)
+	}
+	b := encodeApproval(a)
+	if len(b) > maxGrantFile {
+		return 0, fmt.Errorf("store: approval of %d bytes", len(b))
+	}
+	m, ok := s.grants[id]
+	if !ok {
+		if s.pendN >= pendingCap {
+			return 0, ErrFull
+		}
+		if err := writeAtomic(s.approvalPath(id, 0), b); err != nil {
+			return 0, err
+		}
+		if err := writeAtomic(filepath.Join(s.grantDir(id), "meta"), encodeGrantMeta(g)); err != nil {
+			return 0, err
+		}
+		s.grants[id] = &grantMeta{item: g.ItemID, grantee: g.Grantee, v: g.V, epoch: g.Epoch, scope: g.Scope,
+			notAfter: g.NotAfter, created: g.Created, n: 1}
+		s.pendN++
+		return 1, nil
+	}
+	for i := 0; i < m.n; i++ {
+		prev, err := s.readApprovalLocked(id, i)
+		if err != nil {
+			return 0, err
+		}
+		ps, err := wire.UnmarshalSigned(prev.Signed)
+		if err != nil {
+			return 0, fmt.Errorf("%w: grant %x approval %d: %v", ErrCorrupt, id, i, err)
+		}
+		if ps.Signer == sa.Signer {
+			return 0, ErrExists
+		}
+	}
+	if err := writeAtomic(s.approvalPath(id, m.n), b); err != nil {
+		return 0, err
+	}
+	m.n++
+	if g.NotAfter < m.notAfter {
+		cur := Grant{ItemID: m.item, Grantee: m.grantee, V: m.v, Epoch: m.epoch, Scope: m.scope, NotAfter: g.NotAfter, Created: m.created}
+		if err := writeAtomic(filepath.Join(s.grantDir(id), "meta"), encodeGrantMeta(cur)); err != nil {
+			return m.n, err
+		}
+		m.notAfter = g.NotAfter
+	}
+	return m.n, nil
+}
+
+func (s *Store) readApprovalLocked(id [16]byte, i int) (StoredApproval, error) {
+	b, err := readFile(s.approvalPath(id, i), maxGrantFile)
+	if err != nil {
+		return StoredApproval{}, fmt.Errorf("%w: grant %x approval %d: %v", ErrCorrupt, id, i, err)
+	}
+	d := wire.NewDec(b, maxGrantFile)
+	a := StoredApproval{Signed: d.Bytes(maxSmallFile), Envelopes: d.Bytes(maxGrantFile)}
+	if err := d.Done(); err != nil {
+		return StoredApproval{}, fmt.Errorf("%w: grant %x approval %d: %v", ErrCorrupt, id, i, err)
+	}
+	return a, nil
+}
+
+// MarkComplete records that grant id has the approvals it needs. It is
+// written after the approval that completed it.
+func (s *Store) MarkComplete(id [16]byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.grants[id]
+	if !ok {
+		return ErrNotFound
+	}
+	if m.complete {
+		return nil
+	}
+	if err := writeAtomic(filepath.Join(s.grantDir(id), "complete"), []byte{1}); err != nil {
+		return err
+	}
+	m.complete = true
+	s.pendN--
+	return nil
+}
+
+// DropGrant deletes grant id and everything stored with it.
+func (s *Store) DropGrant(id [16]byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.grants[id]
+	if !ok {
+		return ErrNotFound
+	}
+	if err := removeDir(s.grantDir(id)); err != nil {
+		return err
+	}
+	delete(s.grants, id)
+	if !m.complete {
+		s.pendN--
+	}
+	return nil
+}
+
+func (m *grantMeta) grant(id [16]byte) Grant {
+	return Grant{ID: id, ItemID: m.item, Grantee: m.grantee, V: m.v, Epoch: m.epoch, Scope: m.scope, NotAfter: m.notAfter,
+		Count: m.n, Complete: m.complete, Created: m.created, Uses: m.uses, Revoked: m.revoked, EditUsed: m.editUsed}
+}
+
+// PendingGrants returns the metadata of every grant not complete (no
+// approvals; Count set), oldest first.
+func (s *Store) PendingGrants() []Grant {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Grant
+	for id, m := range s.grants {
+		if !m.complete {
+			out = append(out, m.grant(id))
+		}
+	}
+	slices.SortFunc(out, func(a, b Grant) int {
+		if a.Created != b.Created {
+			return int(a.Created - b.Created)
+		}
+		return bytes.Compare(a.ID[:], b.ID[:])
+	})
+	return out
+}
+
+// Grant returns a stored grant with its approvals and its state.
 func (s *Store) Grant(id [16]byte) (Grant, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -942,20 +1196,125 @@ func (s *Store) Grant(id [16]byte) (Grant, error) {
 	if !ok {
 		return Grant{}, ErrNotFound
 	}
-	b, err := readFile(filepath.Join(s.grantDir(id), "approval"), maxGrantFile)
-	if err != nil {
-		return Grant{}, fmt.Errorf("%w: grant %x: %v", ErrCorrupt, id, err)
-	}
-	d := wire.NewDec(b, maxGrantFile)
-	g := Grant{ID: id, Uses: m.uses, Revoked: m.revoked, EditUsed: m.editUsed}
-	copy(g.ItemID[:], d.Fixed(16))
-	copy(g.Grantee[:], d.Fixed(32))
-	g.Approval = d.Bytes(maxSmallFile)
-	g.Envelopes = d.Bytes(maxGrantFile)
-	if err := d.Done(); err != nil {
-		return Grant{}, fmt.Errorf("%w: grant %x: %v", ErrCorrupt, id, err)
+	g := m.grant(id)
+	g.Approvals = make([]StoredApproval, 0, m.n)
+	for i := 0; i < m.n; i++ {
+		a, err := s.readApprovalLocked(id, i)
+		if err != nil {
+			return Grant{}, err
+		}
+		g.Approvals = append(g.Approvals, a)
 	}
 	return g, nil
+}
+
+// ---- requests ----
+//
+// A request is the file requests/<request id>: its time (Unix seconds),
+// the signed request and every reason envelope. The server keeps it so
+// that the first approval of a grant can be checked against it and a
+// GrantView can show it (P2-10).
+
+func (s *Store) requestPath(id [16]byte) string {
+	return filepath.Join(s.dir, "requests", hex.EncodeToString(id[:]))
+}
+
+func (s *Store) indexRequests() error {
+	ns, err := names(filepath.Join(s.dir, "requests"))
+	if err != nil {
+		return err
+	}
+	for _, n := range ns {
+		id, err := hex.DecodeString(n)
+		if err != nil || len(id) != 16 {
+			return fmt.Errorf("%w: unexpected request file %s", ErrCorrupt, n)
+		}
+		created, _, _, err := s.readRequest([16]byte(id))
+		if err != nil {
+			return err
+		}
+		s.reqs[[16]byte(id)] = created
+	}
+	return nil
+}
+
+func (s *Store) readRequest(id [16]byte) (created int64, signed, envelopes []byte, err error) {
+	b, err := readFile(s.requestPath(id), maxRequestFile)
+	if err != nil {
+		return 0, nil, nil, fmt.Errorf("%w: request %x: %v", ErrCorrupt, id, err)
+	}
+	d := wire.NewDec(b, maxRequestFile)
+	created = int64(d.U64())
+	signed = d.Bytes(proto.MaxBodyPostRequest)
+	envelopes = d.Bytes(items.MaxEnvelopesSize)
+	if err := d.Done(); err != nil {
+		return 0, nil, nil, fmt.Errorf("%w: request %x: %v", ErrCorrupt, id, err)
+	}
+	return created, signed, envelopes, nil
+}
+
+// PutRequest stores a signed request and its envelope list (an
+// items.EncodeEnvelopes list) under its request id, at created (Unix
+// seconds). The same signed request again is a no-op; another one under
+// a stored id is ErrExists. Past MaxRequests it is ErrFull.
+func (s *Store) PutRequest(id [16]byte, signed, envelopes []byte, created int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.reqs[id]; ok {
+		_, prev, _, err := s.readRequest(id)
+		if err != nil {
+			return err
+		}
+		if bytes.Equal(prev, signed) {
+			return nil
+		}
+		return ErrExists
+	}
+	if len(s.reqs) >= requestCap {
+		return ErrFull
+	}
+	var e wire.Enc
+	e.U64(uint64(created))
+	e.Bytes(signed)
+	e.Bytes(envelopes)
+	if len(e.Out()) > maxRequestFile {
+		return fmt.Errorf("store: request of %d bytes", len(e.Out()))
+	}
+	if err := writeAtomic(s.requestPath(id), e.Out()); err != nil {
+		return err
+	}
+	s.reqs[id] = created
+	return nil
+}
+
+// Request returns a stored request and its envelope list (ErrNotFound if
+// there is none).
+func (s *Store) Request(id [16]byte) (signed, envelopes []byte, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.reqs[id]; !ok {
+		return nil, nil, ErrNotFound
+	}
+	_, signed, envelopes, err = s.readRequest(id)
+	return signed, envelopes, err
+}
+
+// PruneRequests deletes the requests stored before before (Unix seconds).
+func (s *Store) PruneRequests(before int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var errs []error
+	for id, created := range s.reqs {
+		if created >= before {
+			continue
+		}
+		if err := os.Remove(s.requestPath(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+			continue
+		}
+		delete(s.reqs, id)
+	}
+	return errors.Join(errs...)
 }
 
 // Revoke marks a grant revoked; no release is recorded for it afterwards.

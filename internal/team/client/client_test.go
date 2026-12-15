@@ -1038,24 +1038,32 @@ func TestClientPagingKeepsAnchor(t *testing.T) {
 	}
 }
 
-// failVersion breaks the connection when a version is asked for.
+// failVersion breaks the connection when a request of type typ (a
+// version, or a grant) is sent.
 type failVersion struct {
 	Conn
-	on *bool
+	on  *bool
+	typ uint16
 }
 
 func (c *failVersion) WriteFrame(typ uint16, b []byte) error {
-	if *c.on && typ == proto.TypeGetVersion {
+	if *c.on && typ == c.typ {
 		c.Conn.Close()
 		return errors.New("connection reset")
 	}
 	return c.Conn.WriteFrame(typ, b)
 }
 
-// TestClientApprovalNotAckedOnFetchFailure: an approval whose version
-// cannot be fetched (the connection failed) is neither processed nor
-// acknowledged; the next Sync delivers it.
+// TestClientApprovalNotAckedOnFetchFailure: a grant notice whose grant or
+// version cannot be fetched (the connection failed) is neither processed
+// nor acknowledged; the next Sync delivers it.
 func TestClientApprovalNotAckedOnFetchFailure(t *testing.T) {
+	for _, typ := range []uint16{proto.TypeGetGrant, proto.TypeGetVersion} {
+		t.Run(fmt.Sprint(typ), func(t *testing.T) { testNotAckedOnFetchFailure(t, typ) })
+	}
+}
+
+func testNotAckedOnFetchFailure(t *testing.T, typ uint16) {
 	tm := newTeam(t)
 	var on bool
 	tm.dial = func(ctx context.Context, addr string, s crypto.Signer, node ed25519.PublicKey, knock []byte) (Conn, error) {
@@ -1063,7 +1071,7 @@ func TestClientApprovalNotAckedOnFetchFailure(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		return &failVersion{Conn: c, on: &on}, nil
+		return &failVersion{Conn: c, on: &on, typ: typ}, nil
 	}
 	tm.scope("ops")
 	tm.admit("carol", "ops")
@@ -1250,5 +1258,20 @@ func TestClientEditScopeChecked(t *testing.T) {
 	}
 	if _, v, err := tm.cl["alice"].PutVersion(ctx(t), "", "db", 0, content("v3"), &id, 2); err != nil || v != 3 {
 		t.Fatalf("edit without a scope: %d %v", v, err)
+	}
+}
+
+// TestServerErrThreshold: the threshold refusals map to the items errors,
+// so a server refusal and a local check match the same sentinel.
+func TestServerErrThreshold(t *testing.T) {
+	for code, want := range map[uint16]error{
+		proto.CodeStuck:        items.ErrStuck,
+		proto.CodePendingGrant: items.ErrPending,
+		proto.CodeEpochChanged: items.ErrEpochChanged,
+	} {
+		err := serverErr(&proto.Error{Code: code, Msg: "x"})
+		if !errors.Is(err, want) || !isCode(err, code) {
+			t.Fatalf("code %d: %v", code, err)
+		}
 	}
 }

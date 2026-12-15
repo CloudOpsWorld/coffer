@@ -90,6 +90,12 @@ var (
 	// member holds for it covers (a grant covers one version, spec §6.4).
 	// It wraps ErrNoGrant.
 	ErrNewVersion = fmt.Errorf("%w: the item has a newer version", ErrNoGrant)
+	// ErrStuck, ErrPending and ErrEpochChanged are the items errors of
+	// the same name, so a local check and a server refusal
+	// (CodeStuck, CodePendingGrant, CodeEpochChanged) match alike.
+	ErrStuck        = items.ErrStuck
+	ErrPending      = items.ErrPending
+	ErrEpochChanged = items.ErrEpochChanged
 )
 
 // serverErr maps a server refusal to the client's errors.
@@ -120,6 +126,12 @@ func serverErr(e *proto.Error) error {
 		s = ErrNotMember
 	case proto.CodeSuperseded:
 		s = ErrNewVersion
+	case proto.CodeStuck:
+		s = ErrStuck
+	case proto.CodePendingGrant:
+		s = ErrPending
+	case proto.CodeEpochChanged:
+		s = ErrEpochChanged
 	}
 	return &ServerError{sentinel: s, E: e}
 }
@@ -866,6 +878,7 @@ func (c *Client) Sync(ctx context.Context) (*SyncResult, error) {
 	var v *verified
 	var r proto.SyncResp
 	versions := map[[24]byte][]byte{}
+	views := map[[16]byte]proto.GrantView{}
 	err := c.do(ctx, func(s *session) error {
 		var err error
 		if v, r, err = c.fetchVerified(s, b, b.cursor); err != nil {
@@ -878,38 +891,43 @@ func (c *Client) Sync(ctx context.Context) (*SyncResult, error) {
 				return err
 			}
 		}
-		// The versions the new approvals cover, to check them.
+		// The completed grants (MailGrant carries only the id, P2-11) and
+		// the versions they cover, to check them.
 		me := c.cfg.Keys.KeyID()
 		for i, m := range r.Mail {
-			if m.Kind != proto.MailApproval {
+			if m.Kind != proto.MailGrant || len(m.Body) != 16 {
 				continue
 			}
-			rs, err := proto.UnmarshalReasoned(m.Body, proto.MaxBodyPostApproval, 1)
-			if err != nil {
+			id := [16]byte(m.Body)
+			if _, ok := views[id]; ok {
 				continue
 			}
-			app, _, err := decodeApproval(rs.Signed)
-			if err != nil || app.Grantee != me {
-				continue
+			view, err := s.getGrant(id)
+			var raw []byte
+			if err == nil {
+				views[id] = view
+				app, _, aerr := decodeApproval(view.Approvals[0].Signed)
+				if aerr != nil || app.Grantee != me {
+					continue
+				}
+				if _, ok := versions[verKey(app.ItemID, app.V)]; ok {
+					continue
+				}
+				if _, raw, err = s.getVersionWith(app.ItemID, app.V, v.keys, c); err == nil {
+					versions[verKey(app.ItemID, app.V)] = raw
+				}
 			}
-			k := verKey(app.ItemID, app.V)
-			if _, ok := versions[k]; ok {
-				continue
-			}
-			_, raw, err := s.getVersionWith(app.ItemID, app.V, v.keys, c)
 			if errors.Is(err, ErrLocked) {
 				return err
 			}
 			if errors.Is(err, errTransient) {
-				// A transient failure (the connection): this approval and
+				// A transient failure (the connection): this notice and
 				// the mail after it are not processed and not acknowledged
 				// (Next stays below it), so they come again next Sync.
+				delete(views, id)
 				r.Next, r.More = m.Seq, true
 				r.Mail = r.Mail[:i]
 				break
-			}
-			if err == nil {
-				versions[k] = raw
 			}
 		}
 		return nil
@@ -934,7 +952,7 @@ func (c *Client) Sync(ctx context.Context) (*SyncResult, error) {
 		res.Waiting = r.LogSize - v.head.Head.Size
 	}
 	c.waiting.Store(res.Waiting)
-	c.processMail(r.Mail, versions, res, now)
+	c.processMail(r.Mail, versions, views, res, now)
 	c.pruneJoins(res)
 	c.revalidate(res, now)
 	if c.life.Err() != nil {
@@ -988,8 +1006,9 @@ func decodeApproval(b []byte) (items.Approval, wire.Signed, error) {
 	return app, sa, err
 }
 
-// processMail handles one batch of mail on the verified state.
-func (c *Client) processMail(mail []proto.Mail, versions map[[24]byte][]byte, res *SyncResult, now time.Time) {
+// processMail handles one batch of mail on the verified state, with the
+// grants and versions Sync fetched for its MailGrant notices.
+func (c *Client) processMail(mail []proto.Mail, versions map[[24]byte][]byte, views map[[16]byte]proto.GrantView, res *SyncResult, now time.Time) {
 	me := c.cfg.Keys.KeyID()
 	st := c.State()
 	for _, m := range mail {
@@ -1048,30 +1067,50 @@ func (c *Client) processMail(mail []proto.Mail, versions map[[24]byte][]byte, re
 			if len(m.Body) == 16 && c.cfg.Cache.Remove([16]byte(m.Body)) {
 				res.Removed = append(res.Removed, [16]byte(m.Body))
 			}
-		case proto.MailApproval:
-			rs, err := proto.UnmarshalReasoned(m.Body, proto.MaxBodyPostApproval, 1)
-			if err != nil {
+		case proto.MailGrant:
+			if len(m.Body) != 16 {
 				continue
 			}
-			app, _, err := decodeApproval(rs.Signed)
-			if err != nil || app.Grantee != me {
+			id := [16]byte(m.Body)
+			view, ok := views[id]
+			if !ok {
 				continue
 			}
-			var envs wire.Enc
-			items.EncodeEnvelopes(&envs, items.EnvelopeFor(rs.Envelopes, me))
-			if _, held := c.cfg.Cache.Get(app.GrantID); held {
+			if _, held := c.cfg.Cache.Get(id); held {
 				continue
 			}
-			g := Grant{GrantID: app.GrantID, ItemID: app.ItemID, V: app.V, Scope: app.Scope, Tier: uint8(app.Tier),
-				Rights: app.Rights, Uses: app.Uses, NotAfter: app.NotAfter, Approvals: [][]byte{slices.Clone(rs.Signed)},
-				Envelopes: [][]byte{envs.Out()}, Version: versions[verKey(app.ItemID, app.V)]}
-			if c.grantValid(st, g, now) != nil {
+			g, ok := grantOfView(view, me, versions)
+			if !ok || c.grantValid(st, g, now) != nil {
 				continue
 			}
 			c.cfg.Cache.Put(g)
-			res.Granted = append(res.Granted, app.GrantID)
+			res.Granted = append(res.Granted, id)
 		}
 	}
+}
+
+// grantOfView builds the held grant of a GrantView for me: every approval
+// (each with my envelope only) and the version it covers. It checks only
+// the shape (every approval decodes, names the view's grant and me); the
+// caller checks the grant (grantValid).
+func grantOfView(v proto.GrantView, me [32]byte, versions map[[24]byte][]byte) (Grant, bool) {
+	var g Grant
+	for i, r := range v.Approvals {
+		app, _, err := decodeApproval(r.Signed)
+		if err != nil || app.GrantID != v.ID || app.Grantee != me {
+			return Grant{}, false
+		}
+		if i == 0 {
+			g = Grant{GrantID: app.GrantID, ItemID: app.ItemID, V: app.V, Scope: app.Scope, Tier: uint8(app.Tier),
+				Rights: app.Rights, Uses: app.Uses, NotAfter: app.NotAfter, Version: versions[verKey(app.ItemID, app.V)]}
+		}
+		g.NotAfter = min(g.NotAfter, app.NotAfter)
+		var envs wire.Enc
+		items.EncodeEnvelopes(&envs, items.EnvelopeFor(r.Envelopes, me))
+		g.Approvals = append(g.Approvals, slices.Clone(r.Signed))
+		g.Envelopes = append(g.Envelopes, envs.Out())
+	}
+	return g, len(g.Approvals) > 0
 }
 
 // addInbox appends x to one inbox list unless it is there; past max the
@@ -1358,6 +1397,38 @@ func (c *Client) ListItems(ctx context.Context) ([]proto.ItemInfo, error) {
 	}
 	c.mu.Unlock()
 	return out, nil
+}
+
+// getGrant fetches a grant (GetGrant): a complete one of this member's, or
+// any of a scope it administers. Nothing in it is verified here.
+func (s *session) getGrant(id [16]byte) (proto.GrantView, error) {
+	b, err := s.call(proto.TypeGetGrant, proto.GrantID{ID: id}.Marshal())
+	if err != nil {
+		if se := (*ServerError)(nil); !errors.As(err, &se) && !errors.Is(err, ErrLocked) {
+			err = fmt.Errorf("%w: %w", errTransient, err)
+		}
+		return proto.GrantView{}, err
+	}
+	v, err := proto.UnmarshalGrantView(b)
+	if err != nil {
+		return proto.GrantView{}, err
+	}
+	if v.ID != id {
+		return proto.GrantView{}, fmt.Errorf("%w: the server returned another grant", ErrRefused)
+	}
+	return v, nil
+}
+
+// GetGrant fetches a grant from the server (unverified: the caller checks
+// its approvals, items.ValidGrant or ValidPending).
+func (c *Client) GetGrant(ctx context.Context, id [16]byte) (proto.GrantView, error) {
+	var v proto.GrantView
+	err := c.do(ctx, func(s *session) error {
+		var err error
+		v, err = s.getGrant(id)
+		return err
+	})
+	return v, err
 }
 
 // getVersion fetches and verifies version v of item (0: the current one).

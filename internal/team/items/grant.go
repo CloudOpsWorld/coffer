@@ -35,6 +35,10 @@ var (
 	// ErrStuck: the (scope, tier) has fewer than k+1 admins and takes no
 	// new approvals (§6.5, P2-7); existing grants keep working.
 	ErrStuck = errors.New("items: too few admins to approve")
+	// ErrEpochChanged: an approval names a share epoch that is no longer
+	// the version's current complete one; rebuild it on the current epoch
+	// (a pending grant of an older epoch counts as absent, PF-10).
+	ErrEpochChanged = errors.New("items: the share epoch changed; approve again on the current one")
 )
 
 // grantIDLabel prefixes the GrantID derivation (P2-10).

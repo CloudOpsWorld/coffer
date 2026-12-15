@@ -475,21 +475,11 @@ func (f *fx) mkApproval(ver items.Built, approver, grantee *identity.Identity, u
 
 // mkApprovalEnv builds an approval whose reason "on call" is sealed to the
 // grantee and the scope's admins, with its envelopes.
+// The grantee's request is stored directly (storeRequest).
 func (f *fx) mkApprovalEnv(ver items.Built, approver, grantee *identity.Identity, uses uint32, rights uint8, d time.Duration) (wire.Signed, []items.Envelope, [16]byte) {
 	f.t.Helper()
-	var rid [16]byte
-	rand.Read(rid[:])
-	now := f.clk.Now()
-	app := items.Approval{RequestID: rid, NotBefore: now.Add(-time.Minute).Unix(), NotAfter: now.Add(d).Unix(), Uses: uses, Rights: rights}
-	envs, err := items.SealApprovalReason(f.s.cur, ver.Version, kid(approver), grantee.Public(), &app, "on call")
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	s, err := items.Approve(ver.Version, ver.Def, recFor(ver, approver), approver, grantee.Public(), app)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	return s, envs, app.GrantID
+	rid := f.storeRequest(grantee, ver.Version.ItemID)
+	return f.mkApprovalFor(ver, approver, grantee, rid, f.clk.Now().Add(-time.Minute).Unix(), uses, rights, d)
 }
 
 func (f *fx) fetchW(id *identity.Identity, grant [16]byte) ([]byte, *proto.Error) {
@@ -803,9 +793,7 @@ func TestFetchWRules(t *testing.T) {
 	// reached the store some other way.
 	self, sid := f.mkApproval(ver, f.f1, f.f1, 5, items.RightsUse, time.Hour)
 	f.refused(f.sess(f.f1), proto.TypePostApproval, proto.Reasoned{Signed: self.Marshal()}.Marshal(), proto.CodeSelfApproval)
-	if err := f.s.st.PutApproval(grantRecord(t, self)); err != nil {
-		t.Fatal(err)
-	}
+	f.putGrant(self)
 	if _, perr := f.fetchW(f.f1, sid); perr == nil || perr.Code != proto.CodeSelfApproval {
 		t.Fatalf("self-approved: %v", perr)
 	}
@@ -817,8 +805,7 @@ func TestFetchWRules(t *testing.T) {
 // mkApprovalBy forges an approval by a non-admin (who holds no share): it
 // signs the body directly.
 func (f *fx) mkApprovalBy(ver items.Version, signer, grantee *identity.Identity) (wire.Signed, [16]byte) {
-	var rid [16]byte
-	rand.Read(rid[:])
+	rid := f.storeRequest(grantee, ver.ItemID)
 	id := items.GrantIDFor(ver.TeamID, rid, ver.ItemID, kid(grantee), ver.V)
 	share, _ := identity.SealTo(grantee.Public().Enc, "x", make([]byte, 33))
 	now := f.clk.Now()
@@ -1162,7 +1149,7 @@ func TestPutVersionEditGrantCorrupt(t *testing.T) {
 	_, g := f.approve(v1, f.f2, f.m1, 1, items.RightsEdit, time.Hour)
 	var path string
 	filepath.WalkDir(f.dir, func(p string, d fs.DirEntry, err error) error {
-		if err == nil && !d.IsDir() && d.Name() == "approval" && filepath.Base(filepath.Dir(p)) == hex.EncodeToString(g[:]) {
+		if err == nil && !d.IsDir() && d.Name() == "a-00000000000000000000" && filepath.Base(filepath.Dir(p)) == hex.EncodeToString(g[:]) {
 			path = p
 		}
 		return nil
@@ -1493,15 +1480,21 @@ func TestPostRequestDelivered(t *testing.T) {
 	}
 }
 
-// grantRecord is the store record of a signed approval (to put one in the
-// store directly, bypassing PostApproval's checks).
-func grantRecord(t testing.TB, s wire.Signed) store.Grant {
-	t.Helper()
+// putGrant stores a complete grant of one signed approval directly,
+// bypassing PostApproval's checks.
+func (f *fx) putGrant(s wire.Signed) {
+	f.t.Helper()
 	app, err := items.UnmarshalApproval(s.Body)
 	if err != nil {
-		t.Fatal(err)
+		f.t.Fatal(err)
 	}
-	return store.Grant{ID: app.GrantID, ItemID: app.ItemID, Grantee: app.Grantee, Approval: s.Marshal()}
+	g := store.Grant{ItemID: app.ItemID, Grantee: app.Grantee, V: app.V, Epoch: app.Epoch, Scope: app.Scope, NotAfter: app.NotAfter, Created: f.clk.Now().Unix()}
+	if _, err := f.s.st.AddApproval(app.GrantID, g, store.StoredApproval{Signed: s.Marshal()}); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := f.s.st.MarkComplete(app.GrantID); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 // TestStrangerSessionsCapped: keys that are neither members nor witnesses
@@ -2215,9 +2208,7 @@ func TestGrantBoundToDef(t *testing.T) {
 	if _, err := f.s.st.Grant(app.GrantID); err == nil {
 		t.Fatal("the K 1 claim was stored")
 	}
-	if err := f.s.st.PutApproval(store.Grant{ID: app.GrantID, ItemID: item, Grantee: kid(f.m2), Approval: claim.Marshal()}); err != nil {
-		t.Fatal(err)
-	}
+	f.putGrant(claim)
 	if _, perr := f.fetchW(f.m2, app.GrantID); perr == nil {
 		t.Fatal("W released for one approval of a K 2 version")
 	}
