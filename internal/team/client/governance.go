@@ -293,7 +293,8 @@ func keptPolicies(st *teamlog.State, scope string) bool {
 // proposed), and marks each field that the change weakens. This version
 // accepts only strengthening (P2-4), but the text does not rely on it: the
 // co-signing admin sees what would change either way. A k raise also says
-// that existing versions keep their exposure until they are re-versioned.
+// that existing versions keep their exposure until they are re-versioned
+// (shown in the CLI and team pending, not in the OS prompt: see below).
 func describePolicy(st *teamlog.State, p teamlog.PolicySet) string {
 	head := fmt.Sprintf("policy for scope %q, tier %s", p.Scope, tierText(p.Tier))
 	if st == nil {
@@ -320,9 +321,13 @@ func describePolicy(st *teamlog.State, p teamlog.PolicySet) string {
 	}
 	if p.K > cur.K {
 		// Re-share moves shares but never changes a_v (Task 12 ruling,
-		// amended by the final review): say so where the k raise is
-		// proposed and co-signed.
-		// Kept short: a presence prompt shows 256 characters.
+		// amended by the final review): say so wherever this description
+		// is shown in full: team cosign prints it before its prompt, team
+		// policy set prints it after the proposal was sent, team pending
+		// lists it, and the audit records it. The OS presence prompt does
+		// not show it: it cuts the reason ("propose: " or "co-sign: "
+		// and this description) at hw.PromptReasonMax (48) characters,
+		// which keep the scope and tier, the part being approved.
 		b.WriteString("; older versions keep their exposure until edited (team edit)")
 	}
 	return b.String()

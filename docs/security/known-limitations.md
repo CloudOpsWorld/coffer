@@ -2629,9 +2629,15 @@ elsewhere:
   `k`, create a new version of each affected item (`coffer team edit`)**:
   only a version written after the raise has the `k`-of-N guarantee in
   §45; older versions have the server's check only (controller ruling,
-  §54). The change's description, in the propose and co-sign prompts and
-  in `coffer team pending`, says that older versions keep their exposure
-  until edited. `coffer team list` and `coffer team status` do not mark
+  §54). The change's description says that older versions keep their
+  exposure until edited, where it is shown in full: `coffer team cosign`
+  prints it before its confirmation prompt, `coffer team policy set`
+  prints it after the proposal was sent, `coffer team pending` lists it,
+  and the audit record holds it. **The OS presence prompt (Windows Hello,
+  Touch ID) does not show it**: the prompt cuts its reason ("propose: "
+  or "co-sign: " and the description) at 48 characters, which keep the
+  scope and tier being changed, so the warning never fits. Read it in
+  the CLI output before answering the prompt. `coffer team list` and `coffer team status` do not mark
   which versions had a `K` = 1 epoch in this release (the client would
   need one round trip per item to learn it): edit every item of the
   scope and tier.

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"coffer/internal/audit"
+	"coffer/internal/hw"
 	"coffer/internal/team/teamlog"
 	"coffer/internal/vault"
 )
@@ -456,12 +457,21 @@ func TestAgentRerequestShown(t *testing.T) {
 	w.do("alice", "team-propose", map[string]string{"change": "policy-set", "scope": "ops", "tier": "standard", "k": "2"}, nil, &p)
 	w.do("bob", "team-cosign", map[string]string{"id": p.ID}, nil, nil)
 	w.f.CoSign()
-	// The k raise's change, propose prompt and co-sign prompt say that
-	// existing versions keep their exposure until re-versioned.
+	// The k raise's change (printed by the CLI, listed by team pending)
+	// says that existing versions keep their exposure until re-versioned.
+	// The prompts' reasons carry the whole description, but the OS prompt
+	// cuts a reason at hw.PromptReasonMax: the warning is not in the text
+	// the person sees there, and the scope and tier are (§57).
 	const keep = "older versions keep their exposure until edited (team edit)"
 	pa, pb := w.gates["alice"].prompted(), w.gates["bob"].prompted()
 	if !strings.Contains(p.Change, keep) || !strings.Contains(pa[len(pa)-1], keep) || !strings.Contains(pb[len(pb)-1], keep) {
 		t.Fatalf("no re-version warning: change %q, prompts %q, %q", p.Change, pa[len(pa)-1], pb[len(pb)-1])
+	}
+	for _, r := range []string{pa[len(pa)-1], pb[len(pb)-1]} {
+		shown := hw.ComposePrompt(hw.Prompt{Reason: r, Item: "team t"}, 256)
+		if strings.Contains(shown, "exposure") || !strings.Contains(shown, `scope "ops"`) {
+			t.Fatalf("the OS prompt text %q: want the scope, and no room for the warning", shown)
+		}
 	}
 	var sr map[string]any
 	w.do("carol", "team-sync", nil, nil, &sr)

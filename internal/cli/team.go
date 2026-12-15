@@ -93,7 +93,7 @@ func init() {
 			"list the effective approval policies (approvals needed, grant ceiling, reason required, admins) of your scopes, " +
 				"and the tiers stuck for want of admins", teamPolicy},
 		{"pending", "", "list the proposed changes waiting for a second admin", teamSimple("team-pending", teamPrintPending)},
-		{"cosign", "ID", "co-sign a proposed change (the change, a policy shown as current and proposed, is printed and shown in the confirmation prompt)", teamCosign},
+		{"cosign", "ID", "co-sign a proposed change (the change, a policy shown as current and proposed, is printed before the confirmation prompt, which shows only its start)", teamCosign},
 		{"add", "SCOPE/NAME --tier standard|sensitive --from PERSONAL-ITEM",
 			"share a copy of a personal item's fields as a new team item (each secret field of PERSONAL-ITEM is released once)", teamAdd},
 		{"edit", "SCOPE/NAME --from PERSONAL-ITEM", "write a new version of a team item from a personal item's fields", teamEdit},

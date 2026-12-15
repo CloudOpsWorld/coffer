@@ -2495,9 +2495,10 @@ func (s *Server) opTeamPending(ctx context.Context, r policy.Requester, q *Reque
 	return okData(out)
 }
 
-// opTeamCosign (a second admin): Arg id. The decoded change is shown in
-// the presence prompt; the client refuses its own proposal, an expired
-// one, and one teamlog.Apply refuses.
+// opTeamCosign (a second admin): Arg id. The decoded change is the presence
+// prompt's reason (the OS prompt shows its first hw.PromptReasonMax
+// characters; team cosign prints it whole first); the client refuses its
+// own proposal, an expired one, and one teamlog.Apply refuses.
 func (s *Server) opTeamCosign(ctx context.Context, r policy.Requester, q *Request) Response {
 	ts, v, closes, err := s.teamBegin(r, q)
 	if err != nil {
