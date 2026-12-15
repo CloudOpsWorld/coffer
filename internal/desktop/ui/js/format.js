@@ -16,7 +16,24 @@ export function size(n) {
 }
 
 // typeLabel names an item type for people.
-const labels = { login: "Login", "secure-note": "Secure note", "api-token": "API token", "ssh-key": "SSH key", file: "File", card: "Card", identity: "Identity", totp: "One-time code" };
+// Every vault type has one (TestTypeLabels checks against vault.Catalogue).
+const labels = {
+  login: "Login",
+  "ssh-key": "SSH key",
+  "api-token": "API token",
+  "secure-note": "Secure note",
+  card: "Card",
+  "bank-account": "Bank account",
+  identity: "Identity",
+  "totp-seed": "Authenticator seed",
+  "recovery-codes": "Recovery codes",
+  certificate: "Certificate",
+  database: "Database",
+  wifi: "Wi-Fi",
+  "software-licence": "Software licence",
+  file: "File",
+  custom: "Custom",
+};
 export function typeLabel(t) {
   return labels[t] || t;
 }
