@@ -37,6 +37,20 @@ func defaultConnect() (bridge.Agent, error) {
 	return clientAgent{c}, nil
 }
 
+// defaultEvents opens the event connection to the same agent (started by
+// the page's connection, or here if it is not running yet).
+func defaultEvents() (EventSource, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	dir, err := store.Dir()
+	if err != nil {
+		return nil, err
+	}
+	return agent.EnsureRunningExe(platform.Select(dir).Presence, filepath.Join(filepath.Dir(exe), "coffer.exe"))
+}
+
 // clientAgent is an agent.Client as a bridge.Agent.
 type clientAgent struct{ *agent.Client }
 

@@ -185,6 +185,7 @@ type UIEvents struct {
 type Status struct {
 	Unlocked    bool   `json:"unlocked"`
 	Vault       string `json:"vault"`
+	NoVault     bool   `json:"no_vault,omitempty"` // nothing at Vault yet (`coffer init` makes one)
 	Weak        bool   `json:"weak,omitempty"`
 	Items       int    `json:"items,omitempty"`
 	IdleTimeout string `json:"idle_timeout"`

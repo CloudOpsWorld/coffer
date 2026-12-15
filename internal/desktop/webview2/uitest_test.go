@@ -133,6 +133,14 @@ func TestUISearch(t *testing.T) { checkUI(t, "search:") }
 func TestUIList(t *testing.T)   { checkUI(t, "list:") }
 func TestUIKeys(t *testing.T)   { checkUI(t, "keys:") }
 
+// TestLockScreenAgentStates: each refusal shows the agent's text and gives
+// the form back; with no vault the screen says how to make one.
+func TestLockScreenAgentStates(t *testing.T) { checkUI(t, "lock:states:") }
+
+// TestUnlockClearsPassField: the passphrase field is empty once unlock
+// answers, either way.
+func TestUnlockClearsPassField(t *testing.T) { checkUI(t, "lock:clear:") }
+
 // TestUIInjection: hostile item data renders as text, and a javascript:
 // link reaches only the host (which refuses it).
 func TestUIInjection(t *testing.T) {

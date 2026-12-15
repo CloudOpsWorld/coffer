@@ -189,6 +189,7 @@ const (
 	ctlGetWebView   = 25
 
 	wvGetSettings            = 3
+	wvGetSource              = 4
 	wvNavigate               = 5
 	wvAddNavigationStarting  = 7
 	wvAddFrameNavStarting    = 17

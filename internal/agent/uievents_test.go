@@ -303,3 +303,16 @@ func TestUICaptureRateLimited(t *testing.T) {
 		t.Fatalf("30 ui-capture calls wrote %d entries, want 1", n)
 	}
 }
+
+// Status says when there is no vault, so the desktop app can say how to
+// make one (desktop spec §3).
+func TestStatusNoVault(t *testing.T) {
+	e := newEnv(t, soft.NewPresence(true), 0)
+	if st, err := e.client(t).Status(); err != nil || st.NoVault {
+		t.Fatalf("with a vault: %+v, %v", st, err)
+	}
+	e2 := newEnv(t, soft.NewPresence(true), 0, func(s *Server) { s.Vault += ".none" })
+	if st, err := e2.client(t).Status(); err != nil || !st.NoVault || st.Unlocked {
+		t.Fatalf("without a vault: %+v, %v", st, err)
+	}
+}

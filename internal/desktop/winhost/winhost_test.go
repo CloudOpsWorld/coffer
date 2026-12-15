@@ -32,6 +32,7 @@ func testConfig(t *testing.T) Config {
 		StartHidden: true,
 		Instance:    fmt.Sprintf("test-%d-%s", windows.GetCurrentProcessId(), strings.ReplaceAll(t.Name(), "/", "-")),
 		Connect:     func() (bridge.Agent, error) { return nil, errors.New("no agent in this test") },
+		Events:      func() (EventSource, error) { return nil, errors.New("no agent in this test") },
 		LoaderPath:  loader,
 		UserDataDir: t.TempDir(),
 	}

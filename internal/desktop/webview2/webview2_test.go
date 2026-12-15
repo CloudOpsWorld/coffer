@@ -150,7 +150,7 @@ func TestRecreateEndsRenderer(t *testing.T) {
 		if !pumpUntil(rec.has("loaded"), 10*time.Second) {
 			t.Fatal("first page did not load")
 		}
-		before, err := v.rendererPIDs()
+		before, err := v.RendererPIDs()
 		if err != nil || len(before) == 0 {
 			t.Fatalf("renderer pids: %v %v", before, err)
 		}

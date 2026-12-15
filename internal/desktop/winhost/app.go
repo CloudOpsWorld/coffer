@@ -48,6 +48,9 @@ type Config struct {
 	// Connect returns the agent; nil = the agent of the coffer.exe next to
 	// this executable (started if needed).
 	Connect func() (bridge.Agent, error)
+	// Events returns a second agent connection for the UI event long
+	// poll; nil = another connection to the same agent.
+	Events func() (EventSource, error)
 	// LoaderPath and UserDataDir: "" = next to the executable, and
 	// %LOCALAPPDATA%\coffer\webview2.
 	LoaderPath, UserDataDir string
@@ -77,6 +80,7 @@ type App struct {
 	files     fileStore
 	clip      clipboard.Clipboard
 	clipStop  func()
+	events    EventSource // the live event connection, closed by tearDown
 	done      chan struct{}
 	waitErr   error
 	quitOnce  sync.Once
@@ -103,6 +107,9 @@ func Start(cfg Config) (*App, error) {
 	if cfg.Connect == nil {
 		cfg.Connect = defaultConnect
 	}
+	if cfg.Events == nil {
+		cfg.Events = defaultEvents
+	}
 	if cfg.UserDataDir == "" {
 		base, err := os.UserCacheDir() // %LOCALAPPDATA%
 		if err != nil {
@@ -125,6 +132,7 @@ func Start(cfg Config) (*App, error) {
 		return nil, err
 	}
 	go a.worker()
+	go a.watchEvents()
 	return a, nil
 }
 
@@ -242,7 +250,11 @@ func (a *App) tearDown() {
 		a.closed = true
 		queued := a.uiQueue
 		a.uiQueue = nil
+		events := a.events
 		a.mu.Unlock()
+		if events != nil {
+			events.Close() // ends a poll under way
+		}
 		for _, f := range queued {
 			f() // on this thread, before the view closes: waiting workers go on
 		}

@@ -229,8 +229,21 @@ func (v *View) fitParent() {
 	v.Resize(r)
 }
 
-// rendererPIDs lists the engine's renderer processes (tests).
-func (v *View) rendererPIDs() ([]uint32, error) {
+// Source is the page's current URL, fragment included ("" with no page).
+func (v *View) Source() string {
+	if v.wv == nil {
+		return ""
+	}
+	var p unsafe.Pointer
+	if call(v.wv, wvGetSource, uintptr(unsafe.Pointer(&p))) != sOK {
+		return ""
+	}
+	return coTaskString(p)
+}
+
+// RendererPIDs lists the engine's renderer processes (tests, and checks
+// that a lock ended the page's).
+func (v *View) RendererPIDs() ([]uint32, error) {
 	e8, err := queryInterface(v.env, &iidEnvironment8)
 	if err != nil {
 		return nil, err

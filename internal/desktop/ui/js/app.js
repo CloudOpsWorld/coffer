@@ -1,6 +1,8 @@
 // The desktop app page: a hash router over the screens (desktop spec §7).
 import { el, clear } from "./dom.js";
 import { setScope } from "./keys.js";
+import { call, onEvent } from "./bridge.js";
+import { renderLock } from "./screens/lock.js";
 
 const routes = ["lock", "vault", "item", "edit", "history", "audit", "status", "quick"];
 const screens = new Map();
@@ -36,8 +38,23 @@ function route() {
   else root.append(el("p", { class: "empty" }, "coffer"));
 }
 
+register("lock", (root) => renderLock(root, { onUnlocked: () => go("vault") }));
+
 if (document.body && !document.getElementById("fixture")) {
   document.body.append(root);
   addEventListener("hashchange", route);
-  route();
+  onEvent("locked", () => go("lock"));
+  onEvent("unlocked", () => {
+    if (parse(location.hash)[0] === "lock") go("vault");
+  });
+  // A fresh page (first start, or after a lock ended the old one) asks
+  // the agent where to start; anything but "unlocked" is the lock screen.
+  if (!location.hash) {
+    call("status").then(
+      (st) => go(st && st.agent && st.agent.unlocked ? "vault" : "lock"),
+      () => go("lock"),
+    );
+  } else {
+    route();
+  }
 }
