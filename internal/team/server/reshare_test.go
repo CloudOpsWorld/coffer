@@ -2,8 +2,11 @@ package server
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"testing"
@@ -529,6 +532,36 @@ func TestReshareGate(t *testing.T) {
 	f.runJob(ver)
 	f.checkEpoch(ver, f.mustNoJobEpoch(rsItem), []*identity.Identity{f.f1, f.f2, f.m2, f.m3, f.m4()}, []*identity.Identity{f.m1})
 	f.scopeAdmin(f.m2, "ops", false)
+}
+
+// TestReshareGateFailsClosed (final review, T7 m-2): an item the job
+// index could not read (its current version unreadable) is not skipped by
+// the gate: the gate reads it again, and refuses the entry when it still
+// cannot (fail closed, §58), where skipping it would let the removal
+// strand the version.
+func TestReshareGateFailsClosed(t *testing.T) {
+	f, _ := k3Admins4(t)
+	f.addMember(f.m3, "m3", "ops")
+	f.scopeAdmin(f.m3, "ops", true)
+	f.scopeAdmin(f.m1, "ops", false)
+	// Holders {f1, f2, m1, m2}, K 3: f1, f2 and m2 are still admins.
+	// Removing m2 would leave 2 < K. The version file goes bad, and the
+	// index loses the item (as a failed indexItem at load leaves it).
+	path := filepath.Join(f.dir, "items", hex.EncodeToString(rsItem[:]), fmt.Sprintf("%020d", 1))
+	if err := os.WriteFile(path, []byte("not a version"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.s.mu.Lock()
+	delete(f.s.idx, rsItem)
+	f.s.mu.Unlock()
+	e := f.scopeAdminEntry(f.m2, "ops", false)
+	if _, err := teamlog.Apply(f.st, e); err != nil {
+		t.Fatalf("teamlog refuses the removal itself: %v", err)
+	}
+	f.refused(f.sess(f.f1), proto.TypeAppendLog, e.Marshal(), proto.CodeInternal)
+	if !f.s.isAdminOf(kid(f.m2), "ops") {
+		t.Fatal("the removal was applied with an item the gate could not read")
+	}
 }
 
 // mustNoJobEpoch is item's current complete epoch, with no job left.

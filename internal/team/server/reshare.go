@@ -207,10 +207,22 @@ func adminHolders(st *teamlog.State, scope string, def items.ShareDef) int {
 // K holders who are admins of the scope, where the change lowers that
 // count (P2-9). A version whose scope ns deletes is not checked: its items
 // are out of everyone's reach. teamlog.Apply cannot see epochs, so this
-// is the server's check; clients do not repeat it.
+// is the server's check; clients do not repeat it. It fails closed: an
+// item with a current version that the job index lacks (its indexItem
+// failed) is read again, and if that fails too the entry is refused
+// (CodeInternal), never let through unchecked (final review, T7 m-2).
 func (s *Server) reshareGate(ns *teamlog.State) *proto.Error {
 	if s.cur == nil {
 		return nil
+	}
+	for _, item := range s.st.Items() {
+		if s.idx[item] != nil || s.st.CurrentV(item) == 0 {
+			continue
+		}
+		if err := s.indexItem(item); err != nil {
+			s.logf("re-share gate: item %x: %v", item[:4], err)
+			return internal("append: the re-share gate cannot read an item", err)
+		}
 	}
 	for _, item := range s.sortedIdx() {
 		m := s.idx[item]

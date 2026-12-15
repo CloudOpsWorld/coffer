@@ -2653,6 +2653,9 @@ again. The admins wait for the re-share, then remove.
   gate was skipped) is not refused, so the entries that repair it are not
   blocked either. Such a version stays without approvers until it is
   re-shared or edited.
+- **The gate fails closed.** If the server cannot read an item's current
+  version or share definition, it refuses every log entry (a storage
+  error, logged) until the item can be read again, rather than skip it.
 
 ## 59. Smaller threshold-approval limits
 
