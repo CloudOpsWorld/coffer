@@ -221,9 +221,13 @@ const clearsAfter = 30 * time.Second
 
 // Copy implements bridge.Host: the value goes on the clipboard (out of
 // clipboard history and cloud clipboard) and is cleared after 30 s if it
-// is still there. secret is wiped.
+// is still there, or sooner: on lock and when the app quits. secret is
+// wiped.
 func (a *App) Copy(secret []byte) error {
-	stop, err := clipboard.CopyFor(clipboard.System(), secret, clearsAfter)
+	a.mu.Lock()
+	clip := a.clip
+	a.mu.Unlock()
+	stop, err := clipboard.CopyFor(clip, secret, clearsAfter)
 	if err != nil {
 		return err
 	}
@@ -231,4 +235,16 @@ func (a *App) Copy(secret []byte) error {
 	a.clipStop = stop
 	a.mu.Unlock()
 	return nil
+}
+
+// clearClipboard clears the clipboard now if it still holds the last value
+// copied (CopyFor's stop); anything copied since by someone else stays.
+func (a *App) clearClipboard() {
+	a.mu.Lock()
+	stop := a.clipStop
+	a.clipStop = nil
+	a.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
 }

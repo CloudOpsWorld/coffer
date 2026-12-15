@@ -21,9 +21,12 @@ func (a *App) unregisterSession() {
 	}
 }
 
-// onSessionLock drops what the page holds when Windows locks. The agent
-// locks itself through its own session watcher.
-func (a *App) onSessionLock() { a.dropPage() }
+// onSessionLock drops what the page holds, and a copied value, when
+// Windows locks. The agent locks itself through its own session watcher.
+func (a *App) onSessionLock() {
+	a.clearClipboard()
+	a.dropPage()
+}
 
 // dropPage ends the page's renderer and everything it held, and reloads
 // the page (desktop spec §8.6; spike ruling W4). UI thread only.

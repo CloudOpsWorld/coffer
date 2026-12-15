@@ -23,6 +23,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"coffer/internal/clipboard"
 	"coffer/internal/desktop/bridge"
 	"coffer/internal/desktop/ui"
 	"coffer/internal/desktop/webview2"
@@ -74,6 +75,7 @@ type App struct {
 	uiQueue   []func()
 	work      chan job
 	files     fileStore
+	clip      clipboard.Clipboard
 	clipStop  func()
 	done      chan struct{}
 	waitErr   error
@@ -114,6 +116,7 @@ func Start(cfg Config) (*App, error) {
 		work:  make(chan job, workQueue),
 		done:  make(chan struct{}),
 		agent: &lazyAgent{connect: cfg.Connect},
+		clip:  clipboard.System(),
 	}
 	a.br = bridge.New(a.agent, a)
 	started := make(chan error, 1)
@@ -259,6 +262,7 @@ func (a *App) tearDown() {
 		if a.mutex != 0 {
 			windows.CloseHandle(a.mutex)
 		}
+		a.clearClipboard() // the 30 s timer dies with the process
 		close(a.work)
 		a.agent.close()
 	})

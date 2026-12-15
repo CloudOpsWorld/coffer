@@ -113,8 +113,10 @@ func (a *App) trayMenu() {
 	}
 }
 
-// lockNow locks the agent (on the worker), then drops the page's data.
+// lockNow locks the agent (on the worker), then drops the page's data and
+// a copied value.
 func (a *App) lockNow() {
+	a.clearClipboard()
 	a.enqueue(func() {
 		if err := a.agent.Lock(); err != nil {
 			logf("lock: %v", err)

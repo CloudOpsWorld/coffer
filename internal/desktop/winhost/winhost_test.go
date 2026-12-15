@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unsafe"
@@ -136,4 +137,74 @@ func containsNote(notes []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// memClip is an in-memory clipboard.
+type memClip struct {
+	mu   sync.Mutex
+	data []byte
+	n    int
+}
+
+func (m *memClip) Write(s []byte) (any, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.n++
+	m.data = append([]byte(nil), s...)
+	return m.n, nil
+}
+
+func (m *memClip) Holds(tok any) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return tok == m.n && m.data != nil
+}
+
+func (m *memClip) Clear() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.data = nil
+	return nil
+}
+
+func (m *memClip) held() []byte {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.data
+}
+
+// A copied value does not outlive the app: quitting before the 30 s
+// timer clears it.
+func TestQuitClearsClipboard(t *testing.T) {
+	a, err := Start(testConfig(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	clip := &memClip{}
+	a.clip = clip
+	if err := a.Copy([]byte("s3cret")); err != nil {
+		t.Fatal(err)
+	}
+	if string(clip.held()) != "s3cret" {
+		t.Fatalf("clipboard holds %q", clip.held())
+	}
+	a.Quit()
+	a.Wait()
+	if clip.held() != nil {
+		t.Fatalf("clipboard still holds %q after quit", clip.held())
+	}
+}
+
+// Locking (tray "Lock now" or Windows session lock) clears a copied value.
+func TestLockClearsClipboard(t *testing.T) {
+	a := start(t, testConfig(t))
+	clip := &memClip{}
+	a.clip = clip
+	if err := a.Copy([]byte("s3cret")); err != nil {
+		t.Fatal(err)
+	}
+	a.onUIWait(a.onSessionLock)
+	if !eventually(func() bool { return clip.held() == nil }) {
+		t.Fatalf("clipboard still holds %q after session lock", clip.held())
+	}
 }
