@@ -992,7 +992,7 @@ func (v *Vault) encodeBody(hb, vaultID []byte, bodyGen uint64, logKey, oldLogKey
 	if err != nil {
 		return nil, err
 	}
-	return encodeFile(hb, sealed), nil
+	return encodeFile(hb, sealed)
 }
 
 // Save writes the vault with generation+1, all while holding store.Lock on

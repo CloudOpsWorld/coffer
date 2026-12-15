@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -50,6 +51,7 @@ const (
 	containerVersion = 1
 	prefixLen        = len(magic) + 1
 	maxManifestLen   = 64 << 10
+	maxVaultLen      = math.MaxUint32 // the u32 vault length field
 )
 
 var (
@@ -107,6 +109,14 @@ func Write(v *vault.Vault, out string) error {
 	})
 	if err != nil {
 		return err
+	}
+	// The container's u32 length fields: Read refuses a manifest over
+	// maxManifestLen, and a vault over maxVaultLen would be framed truncated.
+	if len(mb) > maxManifestLen {
+		return fmt.Errorf("backup: manifest of %d bytes over the limit", len(mb))
+	}
+	if len(snap.Data) > maxVaultLen {
+		return fmt.Errorf("backup: vault of %d bytes is too large to back up", len(snap.Data))
 	}
 	msg := make([]byte, 0, prefixLen+8+len(mb)+len(snap.Data)+ed25519.SignatureSize)
 	msg = append(msg, magic...)

@@ -96,7 +96,7 @@ func rewriteHeader(t *testing.T, file []byte, f func(m map[string]any) []byte) [
 	if err := json.Unmarshal(hb, &m); err != nil {
 		t.Fatal(err)
 	}
-	return encodeFile(f(m), body)
+	return mustEncodeFile(t, f(m), body)
 }
 
 func remarshal(m map[string]any) []byte {
@@ -204,5 +204,37 @@ func TestBodyGenerationMismatch(t *testing.T) {
 	}
 	if _, err := Open(e.path, pass, e.be, e.ctr); !errors.Is(err, ErrFormat) {
 		t.Fatalf("err = %v, want ErrFormat", err)
+	}
+}
+
+// mustEncodeFile is encodeFile for test fixtures, which pass valid lengths.
+func mustEncodeFile(t testing.TB, hdr, body []byte) []byte {
+	t.Helper()
+	b, err := encodeFile(hdr, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// encodeFile refuses a header parseFile would refuse, so a save can never
+// write a vault that does not open (a body over the u32 field, 4 GiB, is
+// refused the same way; too large to allocate in a test).
+func TestEncodeFileRefusesBadHeader(t *testing.T) {
+	for name, hdr := range map[string][]byte{
+		"empty":    nil,
+		"too long": bytes.Repeat([]byte{' '}, maxHeaderLen+1),
+	} {
+		if _, err := encodeFile(hdr, []byte("body")); !errors.Is(err, ErrFormat) {
+			t.Errorf("%s: %v, want ErrFormat", name, err)
+		}
+	}
+	at := bytes.Repeat([]byte{' '}, maxHeaderLen)
+	b, err := encodeFile(at, []byte("body"))
+	if err != nil {
+		t.Fatalf("header at the limit: %v", err)
+	}
+	if got := binary.BigEndian.Uint32(b[len(magic)+1 : prefixLen]); got != maxHeaderLen {
+		t.Fatalf("header length field %d", got)
 	}
 }
