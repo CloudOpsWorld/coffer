@@ -76,34 +76,35 @@ type App struct {
 	trayOK     bool
 	sessionOK  bool
 
-	mu            sync.Mutex
-	notes         map[string]string // kind → note shown in Status
-	shows         int
-	closed        bool
-	uiQueue       []func()
-	work          chan job
-	files         fileStore
-	clip          clipboard.Clipboard
-	clipStop      func()
-	events        EventSource  // the live event connection, closed by tearDown
-	pageUsed      bool         // the page served a request since it was last dropped
-	onQuickPaint  func()       // tests: called on the quick window's WM_PAINT
-	onPageMessage func([]byte) // tests: each message of the main page
-	onPost        func([]byte) // tests: each reply posted to a page
-	pageGen       uint64       // bumped by every drop (a.mu): replies to an older page are wiped, not posted
-	dropping      bool         // UI thread: dropPage is recreating the pages
-	dropAgain     bool         // UI thread: another drop was asked for meanwhile
-	done          chan struct{}
-	waitErr       error
-	quitOnce      sync.Once
-	closeOnce     sync.Once
+	mu               sync.Mutex
+	notes            map[string]string // kind → note shown in Status
+	shows            int
+	closed           bool
+	uiQueue          []func()
+	work             chan job
+	files            fileStore
+	clip             clipboard.Clipboard
+	clipStop         func()
+	events           EventSource  // the live event connection, closed by tearDown
+	pageUsed         bool         // the page served a request since it was last dropped
+	onQuickPaint     func()       // tests: called on the quick window's WM_PAINT
+	onPageMessage    func([]byte) // tests: each message of the main page
+	onPost           func([]byte) // tests: each reply posted to a page
+	betweenRecreates func()       // tests: run in a drop after the main page is remade, before the quick one
+	pageGen          [2]uint64 // per page (main, quick), bumped as a drop remakes it (a.mu): replies to an older page are wiped
+	dropping         bool         // UI thread: dropPage is recreating the pages
+	dropAgain        bool         // UI thread: another drop was asked for meanwhile
+	done             chan struct{}
+	waitErr          error
+	quitOnce         sync.Once
+	closeOnce        sync.Once
 }
 
 // job is one unit of worker work: a page message or a host action.
 type job struct {
 	msg    []byte
 	source string
-	quick  bool // from the quick page: the reply goes there
+	quick  bool   // from the quick page: the reply goes there
 	gen    uint64 // the page generation that asked (pageGen)
 	fn     func()
 }
@@ -327,7 +328,7 @@ func (a *App) onMessage(msg []byte, source string) {
 func (a *App) enqueueMessage(msg []byte, source string, quick bool) {
 	cp := append([]byte(nil), msg...)
 	a.mu.Lock()
-	gen := a.pageGen
+	gen := a.pageGen[pageIndex(quick)]
 	a.mu.Unlock()
 	select {
 	case a.work <- job{msg: cp, source: source, quick: quick, gen: gen}:
@@ -347,10 +348,26 @@ func (a *App) enqueueMessage(msg []byte, source string, quick bool) {
 // current: the page that asked (generation gen) is still the one shown. A
 // lock made a new page since, and a reply meant for the old one (it may
 // hold a revealed value) must not reach it.
-func (a *App) current(gen uint64) bool {
+func (a *App) current(quick bool, gen uint64) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.pageGen == gen
+	return a.pageGen[pageIndex(quick)] == gen
+}
+
+func pageIndex(quick bool) int {
+	if quick {
+		return 1
+	}
+	return 0
+}
+
+// newPageGen starts a page's new generation. Call it right before that
+// page is remade, with no message pumped in between: its old page can then
+// send nothing more, and anything it sent before is stale.
+func (a *App) newPageGen(quick bool) {
+	a.mu.Lock()
+	a.pageGen[pageIndex(quick)]++
+	a.mu.Unlock()
 }
 
 // viewFor is the page a reply goes to. UI thread.
@@ -445,7 +462,7 @@ func (a *App) runJob(j job) {
 			out, _ := json.Marshal(bridge.Reply{ID: id, Code: "error", Err: "That did not work. Try again."})
 			quick := j.quick
 			a.onUI(func() {
-				if v := a.viewFor(quick); v != nil && a.current(j.gen) {
+				if v := a.viewFor(quick); v != nil && a.current(quick, j.gen) {
 					v.Post(out)
 				}
 			})
@@ -461,7 +478,7 @@ func (a *App) runJob(j job) {
 	reply := a.br.Handle(j.msg, j.source, true) // WebMessageReceived is the top-level page's
 	quick := j.quick
 	if !a.onUI(func() {
-		if v := a.viewFor(quick); v != nil && a.current(j.gen) {
+		if v := a.viewFor(quick); v != nil && a.current(quick, j.gen) {
 			if a.onPost != nil {
 				a.onPost(reply)
 			}

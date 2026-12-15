@@ -55,14 +55,18 @@ func (a *App) dropPage() {
 func (a *App) dropOnce() {
 	a.mu.Lock()
 	a.pageUsed = false
-	a.pageGen++ // replies to requests of the old page are wiped, never posted to the new one
 	a.mu.Unlock()
 	a.files.wipeAll() // files attached on the old page
+	a.newPageGen(false) // Recreate closes the old page before it pumps a message
 	if err := a.view.Recreate(); err != nil {
 		logf("recreate the page: %v", err)
 	}
+	if a.betweenRecreates != nil {
+		a.betweenRecreates()
+	}
 	if a.quickView != nil {
 		a.hideQuick()
+		a.newPageGen(true) // the old quick page lived on until here
 		if err := a.quickView.Recreate(); err != nil {
 			logf("recreate the quick page: %v", err)
 		}

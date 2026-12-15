@@ -267,3 +267,47 @@ func TestReadCappedOneBuffer(t *testing.T) {
 		t.Fatal("an oversize file was accepted")
 	}
 }
+
+// TestOldQuickPageMidDrop: while a lock remakes the main page, the old
+// quick page is still alive and may ask for a value; the reply must not
+// reach the quick page made by the same lock (security review).
+func TestOldQuickPageMidDrop(t *testing.T) {
+	cfg := testConfig(t)
+	fa := &fakeAgent{unlocked: true}
+	cfg.Connect = func() (bridge.Agent, error) { return fa, nil }
+	a := start(t, cfg)
+	if a.quickView == nil {
+		t.Fatal("no quick page in this test")
+	}
+	var mu sync.Mutex
+	var posted [][]byte
+	asked := false
+	a.onUIWait(func() {
+		a.onPost = func(b []byte) {
+			mu.Lock()
+			posted = append(posted, append([]byte(nil), b...))
+			mu.Unlock()
+		}
+		a.betweenRecreates = func() {
+			if !asked {
+				asked = true
+				a.enqueueMessage([]byte(`{"id":5,"action":"reveal","args":{"item":"github","field":"password"}}`), "https://app.coffer.invalid/index.html#quick", true)
+			}
+		}
+	})
+	a.onUIWait(a.dropPage)
+	done := make(chan struct{})
+	a.enqueue(func() { close(done) })
+	<-done
+	a.onUIWait(func() {})
+	if !asked {
+		t.Fatal("the hook between the two recreates never ran")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, p := range posted {
+		if strings.Contains(string(p), "revealed-s3cret") {
+			t.Fatalf("the old quick page's reply reached the new one: %s", p)
+		}
+	}
+}
