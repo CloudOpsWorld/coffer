@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"coffer/internal/clipboard"
 	"errors"
 	"flag"
 	"fmt"
@@ -207,17 +208,8 @@ func cmdTOTP(e *Env, args []string) error {
 	return nil
 }
 
-// Clipboard is the system clipboard.
-type Clipboard interface {
-	// Write puts secret on the clipboard and returns a token identifying
-	// this content (it must not be or contain the secret).
-	Write(secret []byte) (token any, err error)
-	// Holds reports whether the clipboard still holds the content Write put
-	// there (false if anything else was copied since, or on doubt).
-	Holds(token any) bool
-	// Clear empties the clipboard.
-	Clear() error
-}
+// Clipboard is the system clipboard (package clipboard).
+type Clipboard = clipboard.Clipboard
 
 // copySignals returns the signals that end `coffer copy` early (and clear
 // the clipboard) and a function that stops their delivery. A variable for

@@ -81,6 +81,26 @@ jobs:
       - name: end-to-end
         shell: powershell
         run: .\make.ps1 e2e
+      # Desktop app engine tests (spike ruling W7): the runner image is not
+      # documented to carry the WebView2 Runtime, so install Microsoft's
+      # Evergreen bootstrapper when its registry key is missing. The tests
+      # fail, never skip, if the runtime is still absent.
+      - name: WebView2 runtime
+        shell: powershell
+        run: |
+          $key = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $pv = (Get-ItemProperty -Path $key -Name pv -ErrorAction SilentlyContinue).pv
+          if ($pv -and $pv -ne '0.0.0.0') { "WebView2 Runtime $pv present"; exit 0 }
+          $exe = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebview2Setup.exe'
+          Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $exe
+          $sig = Get-AuthenticodeSignature $exe
+          if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { throw "bad signature: $($sig.Status) $($sig.SignerCertificate.Subject)" }
+          $p = Start-Process -FilePath $exe -ArgumentList '/silent','/install' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "WebView2 install exited $($p.ExitCode)" }
+          "WebView2 Runtime $((Get-ItemProperty -Path $key -Name pv).pv) installed"
+      - name: desktop engine tests
+        shell: powershell
+        run: go test -tags webview2 -count=1 ./internal/desktop/...
 
   macos:
     name: macos (unit, e2e)

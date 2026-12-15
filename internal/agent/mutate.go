@@ -650,7 +650,7 @@ func sameFieldList(cur, fin []vault.Field) bool {
 	})
 }
 
-func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Response {
+func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) (resp Response) {
 	if err := q.withSecret(func() error { return validArgs(q) }); err != nil {
 		return fail(err)
 	}
@@ -666,6 +666,7 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 		return fail(ErrLocked)
 	}
 	var ch change
+	defer func() { s.itemsChanged(q.Op, ch.id, resp) }() // runs after s.mu is released
 	err := q.withSecret(func() error {
 		var err error
 		ch, err = s.plan(s.v, q)

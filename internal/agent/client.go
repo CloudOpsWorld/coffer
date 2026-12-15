@@ -118,6 +118,19 @@ func (c *Client) Unlock(pass []byte) (info UnlockInfo, err error) {
 	return
 }
 
+// UIEvents long-polls for the UI events after seq after (blocks up to 25 s).
+func (c *Client) UIEvents(after uint64) (r UIEvents, err error) {
+	_, err = c.do("ui-events", map[string]string{"after": strconv.FormatUint(after, 10)}, nil, &r)
+	return
+}
+
+// UICapture records the desktop app's capture-exclusion change in the
+// audit log.
+func (c *Client) UICapture(excluded bool) error {
+	_, err := c.do("ui-capture", map[string]string{"excluded": strconv.FormatBool(excluded)}, nil, nil)
+	return err
+}
+
 func (c *Client) Lock() error { _, err := c.do("lock", nil, nil, nil); return err }
 
 // Shutdown locks the vault and stops the agent.
@@ -415,6 +428,11 @@ var spawnAgent = func() error {
 	if err != nil {
 		return err
 	}
+	return spawnAgentExe(exe)
+}
+
+// spawnAgentExe starts `exe agent --spawned` as spawnAgent does.
+func spawnAgentExe(exe string) error {
 	dir, err := store.Dir()
 	if err != nil {
 		return err
@@ -449,6 +467,24 @@ func EnsureRunning(pr hw.Presence) (*Client, error) {
 		return nil, err
 	}
 	return ensureRunning(n, spawnAgent, !hw.NeedsTerminal(pr), 10*time.Second)
+}
+
+// EnsureRunningExe is EnsureRunning for a process that is not the coffer
+// binary itself (the desktop app): an agent it starts is `exe agent
+// --spawned`, where exe is the absolute path of an existing coffer
+// executable (never looked up on PATH).
+func EnsureRunningExe(pr hw.Presence, exe string) (*Client, error) {
+	if !filepath.IsAbs(exe) {
+		return nil, fmt.Errorf("agent: coffer executable path %q is not absolute", exe)
+	}
+	if fi, err := os.Stat(exe); err != nil || !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("agent: no coffer executable at %s", exe)
+	}
+	n, err := store.SocketPath()
+	if err != nil {
+		return nil, err
+	}
+	return ensureRunning(n, func() error { return spawnAgentExe(exe) }, !hw.NeedsTerminal(pr), 10*time.Second)
 }
 
 func ensureRunning(n string, spawn func() error, allowSpawn bool, wait time.Duration) (*Client, error) {

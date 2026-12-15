@@ -11,6 +11,10 @@
 // Ops and their Args:
 //
 //	status                        Data: Status (does not count as activity)
+//	ui-events       [after]       Data: UIEvents: the events after seq "after", waiting
+//	                              up to 25 s for one (not activity, not audited)
+//	ui-capture      excluded      "true"|"false": audits the desktop app's capture
+//	                              exclusion change (kind ui-capture); no prompt
 //	unlock          Secret=pass   Data: UnlockInfo
 //	lock
 //	shutdown                      lock, then stop the agent (after answering)
@@ -163,9 +167,25 @@ var detailCodes = []error{ErrAuditTampered, ErrLockedOut, ErrDeviceUnavailable, 
 	ErrExpired, ErrNoGrant, ErrTeam}
 
 // Status describes the agent.
+// UIEvent is one change the desktop app shows: "locked", "unlocked", or
+// "items-changed" with the item IDs. It never carries a name or a value.
+type UIEvent struct {
+	Seq   uint64   `json:"seq"`
+	Kind  string   `json:"kind"`            // "locked" | "unlocked" | "items-changed"
+	Items []string `json:"items,omitempty"` // item IDs, for items-changed
+}
+
+// UIEvents answers ui-events.
+type UIEvents struct {
+	Seq    uint64    `json:"seq"` // the newest seq; pass it as after next time
+	Events []UIEvent `json:"events"`
+	Missed bool      `json:"missed,omitempty"` // after fell out of the ring: refresh everything
+}
+
 type Status struct {
 	Unlocked    bool   `json:"unlocked"`
 	Vault       string `json:"vault"`
+	NoVault     bool   `json:"no_vault,omitempty"` // nothing at Vault yet (`coffer init` makes one)
 	Weak        bool   `json:"weak,omitempty"`
 	Items       int    `json:"items,omitempty"`
 	IdleTimeout string `json:"idle_timeout"`

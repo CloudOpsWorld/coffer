@@ -1,6 +1,6 @@
 //go:build windows
 
-package cli
+package clipboard
 
 import (
 	"errors"
@@ -14,9 +14,9 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// systemClipboard uses the Win32 clipboard API (CF_UNICODETEXT). Its token is
+// systemClip uses the Win32 clipboard API (CF_UNICODETEXT). Its token is
 // the clipboard sequence number after our write: any later change bumps it.
-type systemClipboard struct{}
+type systemClip struct{}
 
 var (
 	user32                         = windows.NewLazySystemDLL("user32.dll")
@@ -204,18 +204,18 @@ func setClipboardBytes(format uint32, b []byte) error {
 	return nil // the system owns h now
 }
 
-func (systemClipboard) Write(secret []byte) (any, error) {
+func (systemClip) Write(secret []byte) (any, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	return writeClipboard(sysClipOps, secret)
 }
 
-func (systemClipboard) Holds(tok any) bool {
+func (systemClip) Holds(tok any) bool {
 	s, ok := tok.(uint32)
 	return ok && s != 0 && seqNumber() == s
 }
 
-func (systemClipboard) Clear() error {
+func (systemClip) Clear() error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if err := openClipboard(); err != nil {
@@ -229,7 +229,7 @@ func (systemClipboard) Clear() error {
 }
 
 // Available: the Win32 clipboard always exists.
-func (systemClipboard) Available() error { return nil }
+func (systemClip) Available() error { return nil }
 
 // globalBytes views n bytes of locked global memory at address p.
 func globalBytes(p uintptr, n int) []byte {

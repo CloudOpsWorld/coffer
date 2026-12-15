@@ -1,6 +1,6 @@
 //go:build !windows
 
-package cli
+package clipboard
 
 import (
 	"bytes"
@@ -15,11 +15,11 @@ import (
 	"coffer/internal/secmem"
 )
 
-// systemClipboard drives the platform clipboard tool (spec §11.2): pbcopy /
+// systemClip drives the platform clipboard tool (spec §11.2): pbcopy /
 // pbpaste on macOS; wl-copy / wl-paste under Wayland, else xclip on Linux
 // and other Unix. Its token is an HMAC of the content under a random key,
 // so Holds can compare a read-back without keeping the secret.
-type systemClipboard struct{}
+type systemClip struct{}
 
 type clipTool struct {
 	copy, paste, clear []string
@@ -59,7 +59,7 @@ func runWithInput(argv []string, in []byte) error {
 	return cmd.Run()
 }
 
-func (systemClipboard) Write(secret []byte) (any, error) {
+func (systemClip) Write(secret []byte) (any, error) {
 	t, err := findClipTool()
 	if err != nil {
 		return nil, err
@@ -74,7 +74,7 @@ func (systemClipboard) Write(secret []byte) (any, error) {
 	return clipToken{key: key, mac: macOf(key, secret)}, nil
 }
 
-func (systemClipboard) Holds(tok any) bool {
+func (systemClip) Holds(tok any) bool {
 	ct, ok := tok.(clipToken)
 	if !ok {
 		return false
@@ -92,7 +92,7 @@ func (systemClipboard) Holds(tok any) bool {
 	return err == nil && hmac.Equal(macOf(ct.key, b), ct.mac)
 }
 
-func (systemClipboard) Clear() error {
+func (systemClip) Clear() error {
 	t, err := findClipTool()
 	if err != nil {
 		return err
@@ -105,7 +105,7 @@ func (systemClipboard) Clear() error {
 
 // Available reports whether a clipboard tool exists (checked before the
 // secret is fetched).
-func (systemClipboard) Available() error {
+func (systemClip) Available() error {
 	_, err := findClipTool()
 	return err
 }
