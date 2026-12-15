@@ -2912,8 +2912,13 @@ What that means:
   archive ([checking a download](../setup/verifying-a-release.md)). They
   hold only if you run them before unpacking. Once installed, an unsigned
   binary that something has replaced looks the same as the real one.
-- SmartScreen warns on first start (Windows), and Gatekeeper refuses to
-  start the binary until the quarantine flag is cleared (macOS).
+- On Windows, SmartScreen warns when a program from the download is
+  started directly. `install.ps1` removes the download mark from what it
+  installs, so the installed copies start without that warning or any
+  other check of who built them. Where Smart App Control is On (Windows
+  11), unsigned programs do not run at all.
+- On macOS, Gatekeeper refuses to start the binary until the quarantine
+  flag is cleared.
 - The desktop spec's rule "no Windows release of the app ships unsigned"
   (spec §13.1) is relaxed for alpha pre-releases only. It binds the first
   non-alpha release.

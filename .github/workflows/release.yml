@@ -145,6 +145,14 @@ jobs:
         with:
           name: dist-signed
           path: dist
+      # The publish job reads this to write the signing notice: the dry run
+      # checks that the value gets here.
+      - name: Check the sign job's result
+        env:
+          SIGNED: ${{ needs.sign.outputs.signed }}
+        run: |
+          echo "signed=$SIGNED"
+          case $SIGNED in true|false) ;; *) echo "the sign job gave signed='$SIGNED'" >&2; exit 1 ;; esac
       - name: Package archives and checksums
         env:
           VERSION: ${{ needs.build.outputs.version }}

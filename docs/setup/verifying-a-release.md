@@ -53,10 +53,14 @@ The first alpha may be published **without code signatures**. Its release
 notes say whether the Windows programs are signed
 ([known limitations §64](../security/known-limitations.md#64-alpha-builds-may-be-unsigned)).
 
-- **Windows:** SmartScreen shows "Windows protected your PC" the first time
-  you start an unsigned `coffer.exe` or `coffer-desktop.exe`. Check the
-  archive as above first. Then choose **More info**, then **Run anyway**.
-  Do this only for an archive whose checksum and attestation both matched.
+- **Windows:** SmartScreen shows "Windows protected your PC" when you start
+  an unsigned `coffer.exe` or `coffer-desktop.exe` straight from the
+  unpacked download. Check the archive as above first. Then choose **More
+  info**, then **Run anyway**. Do this only for an archive whose checksum
+  and attestation both matched. `install.ps1` removes the download mark
+  from the files it installs, so the installed programs show no such
+  warning. **Smart App Control**, when it is On (Windows 11), blocks
+  unsigned programs outright: an unsigned coffer does not run there.
   A signed build shows the publisher's name in its file properties
   (**Properties**, then **Digital Signatures**). It can still show
   SmartScreen for a while after a new certificate is first used.

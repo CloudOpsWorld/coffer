@@ -78,7 +78,13 @@ func psQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + 
 // whether the script succeeded.
 func (f *fixture) run(extra string) (string, bool) {
 	f.t.Helper()
-	cmd := "& " + psQuote(filepath.Join(f.archive, "install.ps1")) +
+	return f.runScript(filepath.Join(f.archive, "install.ps1"), extra)
+}
+
+// runScript is run with another copy of install.ps1 (the installed one).
+func (f *fixture) runScript(script, extra string) (string, bool) {
+	f.t.Helper()
+	cmd := "& " + psQuote(script) +
 		" -Destination " + psQuote(f.dest) + " -NoPath -StartMenuDir " + psQuote(f.startDir) +
 		" -RunKey " + psQuote(f.runKey) + " -WebView2Keys @(" + psQuote(f.wv2Key) + ") " + extra
 	out, err := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", cmd).CombinedOutput()
@@ -106,7 +112,7 @@ func TestInstallDesktopAndUninstall(t *testing.T) {
 	if !ok {
 		t.Fatalf("install failed:\n%s", out)
 	}
-	for _, n := range []string{"coffer.exe", "coffer-desktop.exe", "WebView2Loader.dll"} {
+	for _, n := range []string{"coffer.exe", "coffer-desktop.exe", "WebView2Loader.dll", "install.ps1"} {
 		if !exists(filepath.Join(f.dest, n)) {
 			t.Errorf("%s not installed", n)
 		}
@@ -134,11 +140,13 @@ func TestInstallDesktopAndUninstall(t *testing.T) {
 	if err := os.WriteFile(other, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	out, ok = f.run("-Uninstall")
+	// Uninstall with the installed copy of the script: the archive may be
+	// long gone.
+	out, ok = f.runScript(filepath.Join(f.dest, "install.ps1"), "-Uninstall")
 	if !ok {
 		t.Fatalf("uninstall failed:\n%s", out)
 	}
-	for _, n := range []string{"coffer.exe", "coffer-desktop.exe", "WebView2Loader.dll"} {
+	for _, n := range []string{"coffer.exe", "coffer-desktop.exe", "WebView2Loader.dll", "install.ps1"} {
 		if exists(filepath.Join(f.dest, n)) {
 			t.Errorf("%s left after uninstall", n)
 		}

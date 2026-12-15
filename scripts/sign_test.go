@@ -72,7 +72,10 @@ func (f *signFixture) run(extra []string, env ...string) (string, bool) {
 
 func (f *signFixture) output() string {
 	b, _ := os.ReadFile(f.out)
-	return strings.ReplaceAll(strings.TrimPrefix(string(b), "\ufeff"), "\r\n", "\n")
+	if strings.HasPrefix(string(b), "\ufeff") {
+		f.t.Errorf("output file starts with a BOM: the runner would not see its first key")
+	}
+	return strings.ReplaceAll(string(b), "\r\n", "\n")
 }
 
 // No secrets: nothing is signed, nothing changes, and the job says so.

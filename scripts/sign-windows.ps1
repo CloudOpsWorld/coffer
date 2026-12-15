@@ -44,7 +44,9 @@ $PfxTimestamp = 'http://timestamp.digicert.com'
 
 function Write-Out([string]$Name, [string]$Value) {
     Write-Host "$Name=$Value"
-    if ($OutputFile) { Add-Content -LiteralPath $OutputFile -Value "$Name=$Value" -Encoding utf8 }
+    # UTF-8 without a BOM (Windows PowerShell's -Encoding utf8 writes one,
+    # which would hide the first key from the runner).
+    if ($OutputFile) { [IO.File]::AppendAllText($OutputFile, "$Name=$Value`n", (New-Object Text.UTF8Encoding $false)) }
 }
 
 function Test-Set([string[]]$Names) {

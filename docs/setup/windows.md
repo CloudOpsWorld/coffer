@@ -30,9 +30,9 @@ To try team sharing on one PC with dummy secrets, see [team-trial.md](team-trial
    powershell -ExecutionPolicy Bypass -File .\install.ps1
    ```
 
-   The default execution policy blocks a script that came from a download.
-   `-ExecutionPolicy Bypass` applies to this one run only. You can also
-   run `Unblock-File .\install.ps1` first.
+   Windows' default execution policy runs no scripts at all.
+   `-ExecutionPolicy Bypass` allows this one run only and changes no
+   setting.
 
    It installs for your account only (no administrator rights) into
    `%LOCALAPPDATA%\Programs\coffer`: `coffer.exe` (the CLI and the agent)
@@ -47,17 +47,32 @@ To try team sharing on one PC with dummy secrets, see [team-trial.md](team-trial
    | `-NoPath` | Leaves your PATH alone |
    | `-Uninstall` | Removes the programs, the Start menu entry, the sign-in entry and the PATH entry. Your vault, backups and audit log stay (in `%APPDATA%\coffer` and wherever you put backups). |
 
+   The installer copies itself into the install folder, so you can
+   uninstall without the archive:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\coffer\install.ps1" -Uninstall
+   ```
+
    To update, quit the desktop app (tray icon, then Quit), stop the
    agent, and run the new archive's `install.ps1`. The installer stops
    with a message while coffer runs from the install folder.
 3. The desktop app needs the **Microsoft Edge WebView2 Runtime**. Windows
    11 includes it. If it is missing, the installer says so and names
    Microsoft's download page; the CLI works without it.
-4. **Unsigned builds:** if the release notes say the Windows programs are
-   unsigned, SmartScreen warns the first time each one starts ("Windows
-   protected your PC"). After checking the zip, choose **More info**, then
-   **Run anyway**
+4. **Unsigned builds:** the release notes say whether the Windows programs
+   are signed
    ([known limitations §64](../security/known-limitations.md#64-alpha-builds-may-be-unsigned)).
+   - The installer removes the download mark from the files it installs, so
+     programs started from the install folder or the Start menu show no
+     SmartScreen warning. Starting `coffer.exe` or `coffer-desktop.exe`
+     straight from the unpacked download does show "Windows protected your
+     PC". After checking the zip, choose **More info**, then **Run anyway**.
+   - **Smart App Control** (Windows 11, **Windows Security**, **App & browser
+     control**) blocks unsigned programs when it is **On**, with no way to
+     allow one program. An unsigned coffer does not run there. Wait for a
+     signed release, or use a PC where Smart App Control is Off or in
+     Evaluation. Turning it off cannot easily be undone.
 
 The install folder belongs to your account. Any program running as you
 can change the files in it

@@ -12,6 +12,9 @@
   Windows 11). When it is missing the script says where Microsoft offers
   it; it never downloads anything.
 
+  It also copies itself there, so coffer can be uninstalled without the
+  archive:
+    powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\coffer\install.ps1" -Uninstall
   -Uninstall removes what the script installed: the program files, the
   Start menu entry, the sign-in entry and the PATH entry. It never touches
   the vault, its backups or the audit log (they are not in this folder).
@@ -20,9 +23,10 @@
     (Get-FileHash .\coffer_<version>_windows_amd64.zip -Algorithm SHA256).Hash
   and compare with the matching line of SHA256SUMS (see SETUP.md).
 
-  A script unpacked from a downloaded zip is blocked by the default
-  execution policy; run it as:
+  Windows' default execution policy runs no scripts at all (Restricted on
+  client editions); run it as:
     powershell -ExecutionPolicy Bypass -File .\install.ps1
+  (-ExecutionPolicy Bypass applies to that one run only).
 .EXAMPLE
   .\install.ps1
 .EXAMPLE
@@ -50,7 +54,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
-$Files = @('coffer.exe', 'coffer-desktop.exe', 'WebView2Loader.dll')
+$Files = @('coffer.exe', 'coffer-desktop.exe', 'WebView2Loader.dll', 'install.ps1')
 $Shortcut = Join-Path $StartMenuDir 'coffer.lnk'
 $RunName = 'coffer'
 $App = Join-Path $Destination 'coffer-desktop.exe'
@@ -106,6 +110,8 @@ if ($Uninstall) {
         Remove-Item -LiteralPath $Destination -Force
         Write-Host "removed: $Destination"
     }
+    # This script may be the installed copy it just removed: PowerShell has
+    # already read it, so it runs to the end.
     Write-Host 'coffer is uninstalled. Your vault, its backups and the audit log are untouched;'
     Write-Host 'delete them yourself only if you no longer need them (SETUP.md says where they are).'
     return
