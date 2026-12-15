@@ -11,8 +11,11 @@ package server
 // matches: P2-13). For the epoch in progress:
 //
 //   - holders of the complete epoch who are admins now send sub-shares for
-//     every new holder (postSubShares); the first K_old senders accepted
-//     are frozen, and later ones are refused (P2-14);
+//     every new holder (postSubShares); once K_old of them have posted,
+//     K_old senders are frozen, the lowest key ids among those posted
+//     (normally exactly the first K_old accepted; after a crash between
+//     a post and the freeze there may be more), and later ones are
+//     refused (P2-14);
 //   - each new holder fetches the frozen senders' sub-shares addressed to
 //     it (getSubShares), derives its share and posts its record, which
 //     must name the frozen senders (postShare);

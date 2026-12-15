@@ -391,8 +391,15 @@ func CheckApprovable(st *teamlog.State, scope string, tier Tier) error {
 // team state at the time of checking, at the wall-clock time now: every
 // check of ValidPending, and then at least Need = max(policy k now, the
 // approvals' K) approvals (ErrPending with fewer). Raising k therefore
-// stops grants with fewer approvals (P2-15). The server releases W only
-// for a grant that passes it.
+// stops grants with fewer approvals (P2-15).
+//
+// ValidGrant alone is not enough to release W: the K it uses is the
+// approvals' claim. A caller that releases W (the server) must also check
+// the grant with CheckGrantDef against its own stored definition of the
+// grant's share epoch, one that completed (so K, the holders and the
+// definition hash are the record's, not the approvals'), as
+// server.validGrantOn does. The server releases W only for a grant that
+// passes both.
 func ValidGrant(st *teamlog.State, ver Version, apps []wire.Signed, now time.Time) (Grant, error) {
 	g, err := ValidPending(st, ver, apps, now)
 	if err != nil {

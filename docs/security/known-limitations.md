@@ -2037,7 +2037,9 @@ version:
 
 **What to do (controller ruling, §54):** after raising `k`, and after
 removing an admin for compromise, create a new version of each affected
-item (`coffer team edit SCOPE/NAME --from ITEM`, rotating the credential
+item (`coffer team edit SCOPE/NAME --from PERSONAL-ITEM`, where
+`PERSONAL-ITEM` is the item in your own vault that holds the
+credential, rotating the credential
 if it may have been read). The new version has a new `D_v` and `a_v`,
 split `k`-of-N to the current admins. Until then the guarantee for the
 older versions is a server check only.
@@ -2501,10 +2503,13 @@ shares are moved to the new admins without rebuilding `a_v`
 (Desmedt–Jajodia redistribution, ruling P2-6). It runs in the admins'
 agents, in the background after each sync (every 15 minutes and at
 unlock), only while the vault is unlocked, without a presence prompt
-(it reveals no `a_v` and grants nobody access): holders of the old epoch
-who are still admins send signed sub-shares sealed to each new holder;
-the server freezes the first senders it accepted, as many as the old
-epoch's `K`; each
+(it reveals no `a_v` and grants nobody access; a job that would lower
+`K` is refused, §57): holders of the old epoch who are still admins
+send signed sub-shares sealed to each new holder; once the server holds
+sub-shares from as many such senders as the old epoch's `K`, it freezes
+that many senders, those with the lowest key ids among the senders it
+holds (normally exactly the first `K` it accepted; after a crash it may
+hold more); each
 new holder combines exactly their sub-shares into its new share and
 posts its record naming the frozen senders. The epoch completes when
 every new holder has posted. Then the server keeps only that epoch's
@@ -2624,7 +2629,12 @@ elsewhere:
   `k`, create a new version of each affected item (`coffer team edit`)**:
   only a version written after the raise has the `k`-of-N guarantee in
   §45; older versions have the server's check only (controller ruling,
-  §54).
+  §54). The change's description, in the propose and co-sign prompts and
+  in `coffer team pending`, says that older versions keep their exposure
+  until edited. `coffer team list` and `coffer team status` do not mark
+  which versions had a `K` = 1 epoch in this release (the client would
+  need one round trip per item to learn it): edit every item of the
+  scope and tier.
 - **A change cannot leave too few admins.** A removal of an admin or a
   scope admin, or a policy change, that would leave a (scope, tier) with
   fewer than `k` admins is refused (ruling P2-7); one that leaves `k`
