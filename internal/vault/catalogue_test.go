@@ -26,6 +26,14 @@ func TestCatalogueMatchesSpec(t *testing.T) {
 		{TypeWiFi, "password", []FieldTemplate{f("ssid", KindText, p), f("security", KindText, p), f("password", KindPassword, s)}},
 		{TypeSoftwareLicence, "key", []FieldTemplate{f("product", KindText, p), f("licensee", KindText, p), f("key", KindText, s)}},
 		{TypeFile, "file", []FieldTemplate{f("file", KindFile, s), f("description", KindText, p)}},
+		// Later additions (kept stable forever: the ids are stored).
+		{TypePGPKey, "private-key", []FieldTemplate{f("private-key", KindPGPPrivateKey, s), f("passphrase", KindPassword, s), f("public-key", KindPGPPublicKey, p), f("fingerprint", KindText, p), f("user-id", KindText, p), f("expires", KindDate, p)}},
+		{TypeCloudCredential, "secret-key", []FieldTemplate{f("provider", KindText, p), f("account", KindText, p), f("key-id", KindText, p), f("secret-key", KindPassword, s), f("key-file", KindFile, s), f("region", KindText, p)}},
+		{TypeOAuthClient, "client-secret", []FieldTemplate{f("issuer", KindURL, p), f("client-id", KindText, p), f("client-secret", KindPassword, s), f("redirect-uri", KindURL, p), f("scopes", KindText, p)}},
+		{TypeEncryptionKey, "key", []FieldTemplate{f("algorithm", KindText, p), f("key-id", KindText, p), f("key", KindMultiline, s), f("purpose", KindText, p)}},
+		{TypeDiskRecoveryKey, "recovery-key", []FieldTemplate{f("device", KindText, p), f("system", KindText, p), f("key-id", KindText, p), f("recovery-key", KindText, s)}},
+		{TypeCryptoWallet, "recovery-phrase", []FieldTemplate{f("wallet", KindText, p), f("address", KindText, p), f("recovery-phrase", KindMultiline, l), f("password", KindPassword, s)}},
+		{TypeVPN, "password", []FieldTemplate{f("server", KindText, p), f("username", KindText, p), f("password", KindPassword, s), f("pre-shared-key", KindPassword, s), f("config", KindFile, s)}},
 		{TypeCustom, "", nil},
 	}
 	got := Catalogue()

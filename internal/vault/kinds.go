@@ -2,6 +2,7 @@ package vault
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"net/mail"
@@ -34,14 +35,25 @@ const (
 	KindPIN           FieldKind = "pin"
 	KindDate          FieldKind = "date"
 	KindFile          FieldKind = "file"
+	// KindPGPPrivateKey and KindPGPPublicKey are ASCII-armored OpenPGP
+	// key blocks (later additions; stored ids, never changed).
+	KindPGPPrivateKey FieldKind = "pgp-private-key"
+	KindPGPPublicKey  FieldKind = "pgp-public-key"
 )
+
+// Kinds returns every known kind, in a fixed order (for help text).
+func Kinds() []FieldKind {
+	return []FieldKind{KindText, KindMultiline, KindURL, KindEmail, KindPassword, KindTOTP,
+		KindSSHPrivateKey, KindSSHPublicKey, KindPEM, KindPGPPrivateKey, KindPGPPublicKey,
+		KindCardNumber, KindExpiry, KindPIN, KindDate, KindFile}
+}
 
 // Valid reports whether k is a known kind.
 func (k FieldKind) Valid() bool {
 	switch k {
 	case KindText, KindMultiline, KindURL, KindEmail, KindPassword, KindTOTP,
 		KindSSHPrivateKey, KindSSHPublicKey, KindPEM, KindCardNumber, KindExpiry,
-		KindPIN, KindDate, KindFile:
+		KindPIN, KindDate, KindFile, KindPGPPrivateKey, KindPGPPublicKey:
 		return true
 	}
 	return false
@@ -167,6 +179,14 @@ func ValidateValue(k FieldKind, v []byte, fileName string) error {
 			return errors.New("vault: not a PEM block")
 		}
 		secmem.Wipe(b.Bytes)
+	case KindPGPPrivateKey:
+		if !validArmor(v, "PGP PRIVATE KEY BLOCK") {
+			return errors.New("vault: not an ASCII-armored OpenPGP private key block")
+		}
+	case KindPGPPublicKey:
+		if !validArmor(v, "PGP PUBLIC KEY BLOCK") {
+			return errors.New("vault: not an ASCII-armored OpenPGP public key block")
+		}
 	case KindFile:
 		if fileName == "" || len(fileName) > MaxFileName || strings.ContainsAny(fileName, "/\\") ||
 			strings.ContainsAny(fileName, "\x00\r\n") {
@@ -174,6 +194,121 @@ func ValidateValue(k FieldKind, v []byte, fileName string) error {
 		}
 	}
 	return nil
+}
+
+// validArmor reports whether v is exactly one ASCII-armored OpenPGP block
+// labelled label (RFC 9580 §6.2): its BEGIN line, optional "Key: value"
+// armor headers ended by a blank line (the blank line may be missing when
+// there are no headers), base64 data whose first octet is a packet tag,
+// an optional CRC24 line "=XXXX" (well-formed, its value not checked: RFC
+// 9580 §6.1 says a decoder must not reject on it), and the matching END
+// line. Blank lines may surround the block; lines may end in CRLF and
+// trailing spaces. Packets are not parsed. v is read in place (never
+// copied to a string); the base64 copy and the decoded data are wiped.
+func validArmor(v []byte, label string) bool {
+	const (
+		stBegin = iota
+		stHeaders
+		stBody
+		stCRC
+		stDone
+	)
+	begin := "-----BEGIN " + label + "-----"
+	end := "-----END " + label + "-----"
+	// Capacity len(v): appending never reallocates, so the one buffer
+	// wiped below is the only copy.
+	b64 := make([]byte, 0, len(v))
+	defer func() { secmem.Wipe(b64[:cap(b64)]) }()
+	st, headers := stBegin, false
+	for rest := v; len(rest) > 0; {
+		line := rest
+		if i := bytes.IndexByte(rest, '\n'); i >= 0 {
+			line, rest = rest[:i], rest[i+1:]
+		} else {
+			rest = nil
+		}
+		line = bytes.TrimRight(line, " \t\r")
+		switch st {
+		case stBegin, stDone:
+			switch {
+			case len(line) == 0:
+			case st == stBegin && string(line) == begin:
+				st = stHeaders
+			default:
+				return false
+			}
+			continue
+		case stHeaders:
+			if len(line) == 0 {
+				st = stBody
+				continue
+			}
+			if bytes.IndexByte(line, ':') >= 0 {
+				if !armorHeader(line) {
+					return false
+				}
+				headers = true
+				continue
+			}
+			if headers {
+				return false // headers must end with a blank line
+			}
+			st = stBody // no headers and no blank line: data starts here
+		case stCRC:
+			if string(line) != end {
+				return false
+			}
+			st = stDone
+			continue
+		}
+		// stBody
+		switch {
+		case string(line) == end:
+			st = stDone
+		case len(line) == 0:
+			return false
+		case line[0] == '=':
+			if len(line) != 5 || !base64Chars(line[1:]) {
+				return false
+			}
+			st = stCRC
+		default:
+			b64 = append(b64, line...)
+		}
+	}
+	if st != stDone || len(b64) == 0 {
+		return false
+	}
+	out := make([]byte, base64.StdEncoding.DecodedLen(len(b64)))
+	defer secmem.Wipe(out)
+	n, err := base64.StdEncoding.Decode(out, b64)
+	return err == nil && n > 0 && out[0]&0x80 != 0 // a packet tag has its top bit set
+}
+
+// armorHeader reports whether line is an armor header "Key: value": a
+// non-empty key of printable ASCII without spaces or colons.
+func armorHeader(line []byte) bool {
+	i := bytes.Index(line, []byte(": "))
+	if i <= 0 {
+		return false
+	}
+	for _, c := range line[:i] {
+		if c <= ' ' || c > '~' || c == ':' {
+			return false
+		}
+	}
+	return true
+}
+
+// base64Chars reports whether b holds only standard base64 characters
+// (no padding).
+func base64Chars(b []byte) bool {
+	for _, c := range b {
+		if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '+' || c == '/') {
+			return false
+		}
+	}
+	return true
 }
 
 // alias returns b as a string without copying it, for parsers that take

@@ -154,7 +154,7 @@ func init() {
 		{"unlock", "", "unlock the vault in the agent", cmdUnlock},
 		{"lock", "", "lock the vault", cmdLock},
 		{"status", "", "show agent and vault state", cmdStatus},
-		{"add", addArgs, "add an item of a type (see types): each field not given by a flag is asked for (secret ones without echo); --stdin reads the main field instead", cmdAdd},
+		{"add", addArgs, "add an item of a type (see types): each field not given by a flag is asked for (secret ones without echo); --stdin reads the main field instead; a multi-line value (a PGP or encryption key, a recovery phrase) comes from --stdin (the main field) or --file f=PATH", cmdAdd},
 		{"edit", editArgs, "change an item: fields, their protection, its type, name, tags or policy", cmdEdit},
 		{"rm", "<name>", "delete an item", cmdRm},
 		{"ls", "[--type T] [--tag t]", "list items (no secrets)", cmdLs},

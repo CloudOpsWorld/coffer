@@ -30,6 +30,16 @@ const (
 	TypeFile            ItemType = "file"
 	TypeCustom          ItemType = "custom"
 
+	// Later additions to the catalogue. Like every type id they are
+	// stored in vaults and never change.
+	TypePGPKey          ItemType = "pgp-key"
+	TypeCloudCredential ItemType = "cloud-credential"
+	TypeOAuthClient     ItemType = "oauth-client"
+	TypeEncryptionKey   ItemType = "encryption-key"
+	TypeDiskRecoveryKey ItemType = "disk-recovery-key"
+	TypeCryptoWallet    ItemType = "crypto-wallet"
+	TypeVPN             ItemType = "vpn"
+
 	// TypeTeamIdentity is internal: a member's team identity keys. It is not
 	// in Catalogue, LegacyType (so no CLI/agent add) or any list.
 	TypeTeamIdentity ItemType = "team-identity"

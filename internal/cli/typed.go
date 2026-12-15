@@ -29,12 +29,22 @@ func (t *typedFlags) register(fs *flag.FlagSet, edit bool) {
 	fs.Var(&t.fields, "field", fieldHelp)
 	fs.Var(&t.files, "file", "set a field from a file: `f=PATH` (repeatable; a new name adds a secret file field)")
 	fs.Var(&t.levels, "level", "set a field's protection: `f=plain|secret|locked` (repeatable)")
-	fs.Var(&t.customs, "custom", "add a custom field: `f:kind[:level]` (repeatable; level secret if not given)")
+	fs.Var(&t.customs, "custom", "add a custom field: `f:kind[:level]` (repeatable; level secret if not given; kinds: "+kindList()+")")
 	if edit {
 		fs.Var(&t.sets, "set", "ask for a new value of field `f` (repeatable)")
 		fs.Var(&t.rmFields, "rm-field", "remove field `f` (repeatable)")
 		fs.Var(&t.renames, "rename-field", "rename a field: `old=new` (repeatable)")
 	}
+}
+
+// kindList names every field kind, comma-separated.
+func kindList() string {
+	ks := vault.Kinds()
+	s := make([]string, len(ks))
+	for i, k := range ks {
+		s[i] = string(k)
+	}
+	return strings.Join(s, ", ")
 }
 
 // any reports whether a field flag was given.

@@ -75,8 +75,8 @@ numbers (code comments cite them); Plan 2 items start at §14.
 | 35 | No escrow for item lock passwords | new in items v2 (by design) |
 | 36 | Locked items are not usable by SSH or git | new in items v2 (by design, Q1) |
 | 37 | History reach | new in items v2 |
-| 38 | No downgrade to an older coffer | new in items v2 (release note) |
-| 39 | Size limits | new in items v2 |
+| 38 | No downgrade to an older coffer | new in items v2 (release note); extended for the later item types |
+| 39 | Size limits | new in items v2; PGP keys added |
 | 40 | Field names are in the audit log | new in items v2 |
 | 41 | What a lock wipes, and when | new (residual r4); team secrets in §52 |
 | 42 | Team server keys are files, not TPM-sealed | new in team sharing (spec §10.5 deferred) |
@@ -1672,6 +1672,19 @@ survives renames and works for a deleted item's ID). Its reach is limited:
   same data directory.
 - **Backups and transfers** made after the upgrade hold v2 bodies and
   cannot be restored or enrolled by an older binary.
+- **Later item types and kinds.** The types `pgp-key`,
+  `cloud-credential`, `oauth-client`, `encryption-key`,
+  `disk-recovery-key`, `crypto-wallet` and `vpn`, and the field kinds
+  `pgp-private-key` and `pgp-public-key`, were added without a body format
+  version change. A coffer that predates them refuses to open a vault that
+  holds an item of such a type, or a field of such a kind (also a
+  `--custom` field on an older type). It refuses the whole vault, not only
+  that item, with "malformed or tampered vault file" ("item record" or
+  "field record"). The vault is not changed or moved aside: the older
+  binary only fails to unlock and records an unlock failure. The same applies to backups and transfers
+  that hold such an item. The message says "tampered", but nothing was
+  tampered with. Upgrade the older coffer, or delete those items with the
+  newer one first. The check is `TestBodyRefusesUnknownTypeOrKind`.
 
 ## 39. Size limits
 
@@ -1685,6 +1698,14 @@ and never when opening, so a vault written before them (a migrated v1 item
 with many fields) still opens. The control socket carries **one** large file
 per request: a request with two files near the limit is refused, and
 `coffer add` and `coffer edit` say so (add large files one per edit).
+
+A `pgp-private-key` or `pgp-public-key` value is limited to 64 KiB like
+every other non-file kind. An exported public key that carries many
+third-party signatures can be larger. Export it with
+`gpg --export --armor --export-options export-minimal`, or store it in a
+`file` field (up to 1 MiB) instead. The armor is checked, but the OpenPGP
+packets inside it are not parsed. Only the first octet's packet-tag bit is
+checked.
 
 ## 40. Field names are in the audit log
 
