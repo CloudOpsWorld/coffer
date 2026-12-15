@@ -2,16 +2,20 @@ package store
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
 
 	"coffer/internal/team/teamlog"
+	"coffer/internal/team/wire"
 )
 
 var (
@@ -48,7 +52,50 @@ func entry(i int) teamlog.Entry {
 }
 
 func version(v uint64, w []byte) Version {
-	return Version{TeamID: testTeam, ItemID: testItem, V: v, Signed: []byte{byte(v), 1, 2, 3}, W: w}
+	return Version{TeamID: testTeam, ItemID: testItem, V: v, Signed: []byte{byte(v), 1, 2, 3}, W: w,
+		Def: []byte{byte(v), 'd'}, Shares: map[[32]byte][]byte{{2}: []byte("rec-b"), {1}: []byte("rec-a")}}
+}
+
+// TestVersionShareRecords: the def and the records are stored with the
+// version, read back whole, and served one holder at a time for epoch 0.
+func TestVersionShareRecords(t *testing.T) {
+	dir := t.TempDir()
+	k := key32(t)
+	s := open(t, dir, k)
+	want := version(1, []byte("w1"))
+	if err := s.PutVersion(want, 0); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s = open(t, dir, k)
+	defer s.Close()
+	got, err := s.GetVersion(testItem, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got.Def, want.Def) || !reflect.DeepEqual(got.Shares, want.Shares) || !bytes.Equal(got.Signed, want.Signed) {
+		t.Fatalf("read back %+v", got)
+	}
+	if e, err := s.ShareEpoch(testItem, 1); err != nil || e != 0 {
+		t.Fatalf("epoch %d %v", e, err)
+	}
+	if _, err := s.ShareEpoch(testItem, 2); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("epoch of a missing version: %v", err)
+	}
+	def, rec, err := s.ShareRecord(testItem, 1, 0, [32]byte{2})
+	if err != nil || !bytes.Equal(def, want.Def) || string(rec) != "rec-b" {
+		t.Fatalf("record: %q %q %v", def, rec, err)
+	}
+	for name, f := range map[string]func() error{
+		"another holder":  func() error { _, _, err := s.ShareRecord(testItem, 1, 0, [32]byte{3}); return err },
+		"another epoch":   func() error { _, _, err := s.ShareRecord(testItem, 1, 1, [32]byte{2}); return err },
+		"another version": func() error { _, _, err := s.ShareRecord(testItem, 2, 0, [32]byte{2}); return err },
+		"another item":    func() error { _, _, err := s.ShareRecord([16]byte{9}, 1, 0, [32]byte{2}); return err },
+	} {
+		if err := f(); !errors.Is(err, ErrNotFound) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
 }
 
 var errCrash = errors.New("simulated crash")
@@ -231,6 +278,49 @@ func TestWEncryptedAtRest(t *testing.T) {
 	}
 }
 
+// TestVersionFileTruncated: every truncation of a version file (with
+// records) and a file whose records are out of order read back as
+// ErrCorrupt, never a panic.
+func TestVersionFileTruncated(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir, key32(t))
+	defer s.Close()
+	if err := s.PutVersion(version(1, []byte("w1")), 0); err != nil {
+		t.Fatal(err)
+	}
+	p := s.versionPath(testItem, 1)
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < len(b); i++ {
+		if err := os.WriteFile(p, b[:i], 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.GetVersion(testItem, 1); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("truncated to %d: %v", i, err)
+		}
+		if _, _, err := s.ShareRecord(testItem, 1, 0, [32]byte{1}); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("record of a file truncated to %d: %v", i, err)
+		}
+	}
+	// Holder ids out of order: the file ends with the two records, each
+	// id ‖ U32 len ‖ 5 bytes ("rec-a", "rec-b"); swap the ids.
+	swapped := bytes.Clone(b)
+	const recLen = 32 + 4 + 5
+	i1, i2 := len(b)-2*recLen, len(b)-recLen
+	if swapped[i1] != 1 || swapped[i2] != 2 {
+		t.Fatal("holder ids not where expected")
+	}
+	swapped[i1], swapped[i2] = 2, 1
+	if err := os.WriteFile(p, swapped, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetVersion(testItem, 1); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("records out of order: %v", err)
+	}
+}
+
 // TestWBoundToItemAndVersion: a W file moved to another version's place
 // does not decrypt.
 func TestWBoundToItemAndVersion(t *testing.T) {
@@ -256,16 +346,35 @@ func TestWBoundToItemAndVersion(t *testing.T) {
 	}
 }
 
+// signedBy is a signed object by a fresh key (AddApproval reads the
+// signer of each approval).
+func signedBy(t *testing.T, body string) []byte {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return wire.Sign(priv, "test/approval", []byte(body)).Marshal()
+}
+
+// grantMeta0 is the metadata of a test grant.
+func grantMeta0(notAfter int64) Grant {
+	return Grant{ItemID: testItem, RequestID: [16]byte{6}, Grantee: [32]byte{5}, V: 1, Epoch: 3, Scope: "ops", NotAfter: notAfter, Created: 1_800_000_000}
+}
+
 func TestGrantsAndReleases(t *testing.T) {
 	dir := t.TempDir()
 	s := open(t, dir, key32(t))
 	id := [16]byte{4}
-	g := Grant{ID: id, ItemID: testItem, Grantee: [32]byte{5}, Approval: []byte("signed approval"), Envelopes: []byte("envelopes")}
-	if err := s.PutApproval(g); err != nil {
-		t.Fatal(err)
+	a := StoredApproval{Signed: signedBy(t, "signed approval"), Envelopes: []byte("envelopes")}
+	if n, err := s.AddApproval(id, grantMeta0(1_800_003_600), a); err != nil || n != 1 {
+		t.Fatal(n, err)
 	}
-	if err := s.PutApproval(g); !errors.Is(err, ErrExists) {
-		t.Fatalf("duplicate grant: %v", err)
+	if _, err := s.AddApproval(id, grantMeta0(1_800_003_600), a); !errors.Is(err, ErrExists) {
+		t.Fatalf("same approver again: %v", err)
+	}
+	if err := s.MarkComplete(id); err != nil {
+		t.Fatal(err)
 	}
 	now := time.Unix(1_800_000_000, 0)
 	for i := 0; i < 3; i++ {
@@ -292,7 +401,10 @@ func TestGrantsAndReleases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Uses != 3 || !got.Revoked || !got.EditUsed || !bytes.Equal(got.Approval, g.Approval) || !bytes.Equal(got.Envelopes, g.Envelopes) || got.Grantee != g.Grantee {
+	if got.Uses != 3 || !got.Revoked || !got.EditUsed || !got.Complete || len(got.Approvals) != 1 || got.Count != 1 ||
+		!bytes.Equal(got.Approvals[0].Signed, a.Signed) || !bytes.Equal(got.Approvals[0].Envelopes, a.Envelopes) ||
+		got.Grantee != [32]byte{5} || got.ItemID != testItem || got.RequestID != [16]byte{6} || got.V != 1 || got.Epoch != 3 || got.Scope != "ops" ||
+		got.NotAfter != 1_800_003_600 || got.Created != 1_800_000_000 {
 		t.Fatalf("grant after reopen: %+v", got)
 	}
 	rs, err := s.Releases(id)
@@ -301,6 +413,221 @@ func TestGrantsAndReleases(t *testing.T) {
 	}
 	if _, err := s.Grant([16]byte{8}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unknown grant: %v", err)
+	}
+	if len(s.PendingGrants()) != 0 {
+		t.Fatal("a complete grant is listed as pending")
+	}
+}
+
+// TestPendingGrantStore: approvals accumulate one file each, the earliest
+// NotAfter is kept, the pending list shows metadata only, and a pending
+// grant survives a reopen, completes, or is dropped.
+func TestPendingGrantStore(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir, nil)
+	id, other := [16]byte{1}, [16]byte{2}
+	a1 := StoredApproval{Signed: signedBy(t, "one"), Envelopes: []byte("e1")}
+	a2 := StoredApproval{Signed: signedBy(t, "two"), Envelopes: []byte("e2")}
+	if _, err := s.AddApproval(id, grantMeta0(2000), a1); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.AddApproval(id, grantMeta0(1500), a2); err != nil || n != 2 {
+		t.Fatal(n, err)
+	}
+	g2 := grantMeta0(3000)
+	g2.Created++
+	if _, err := s.AddApproval(other, g2, a1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddApproval(id, grantMeta0(1000), StoredApproval{Signed: []byte("not signed")}); err == nil {
+		t.Fatal("an unsigned approval was stored")
+	}
+	s.Close()
+	s = open(t, dir, nil)
+	defer s.Close()
+	ps := s.PendingGrants()
+	if len(ps) != 2 || ps[0].ID != id || ps[0].Count != 2 || ps[0].NotAfter != 1500 || ps[0].Approvals != nil || ps[1].ID != other {
+		t.Fatalf("pending after reopen: %+v", ps)
+	}
+	g, err := s.Grant(id)
+	if err != nil || len(g.Approvals) != 2 || !bytes.Equal(g.Approvals[1].Signed, a2.Signed) || g.Complete {
+		t.Fatalf("grant: %+v %v", g, err)
+	}
+	if err := s.MarkComplete(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DropGrant(other); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DropGrant(other); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second drop: %v", err)
+	}
+	if len(s.PendingGrants()) != 0 {
+		t.Fatal("still pending")
+	}
+	if _, err := os.Stat(s.grantDir(other)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dropped grant's directory: %v", err)
+	}
+	// Re-approving a dropped grant's id starts it anew.
+	if n, err := s.AddApproval(other, g2, a2); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+}
+
+// TestGrantFirstApprovalCrash: a first approval whose meta was never
+// written is no grant; Open removes its directory.
+func TestGrantFirstApprovalCrash(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir, nil)
+	id := [16]byte{7}
+	if err := writeAtomic(s.approvalPath(id, 0), encodeApproval(StoredApproval{Signed: signedBy(t, "x")})); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s = open(t, dir, nil)
+	defer s.Close()
+	if _, err := s.Grant(id); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("half-written grant: %v", err)
+	}
+	if _, err := os.Stat(s.grantDir(id)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("its directory: %v", err)
+	}
+}
+
+// TestPendingGrantCap: past the cap a new grant is ErrFull; an existing
+// pending grant still takes approvals, and a completed one frees a place.
+func TestPendingGrantCap(t *testing.T) {
+	defer func(n int) { pendingCap = n }(pendingCap)
+	pendingCap = 2
+	s := open(t, t.TempDir(), nil)
+	defer s.Close()
+	for i := range 2 {
+		if _, err := s.AddApproval([16]byte{byte(i)}, grantMeta0(2000), StoredApproval{Signed: signedBy(t, "a")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.AddApproval([16]byte{9}, grantMeta0(2000), StoredApproval{Signed: signedBy(t, "a")}); !errors.Is(err, ErrFull) {
+		t.Fatalf("past the cap: %v", err)
+	}
+	if _, err := s.AddApproval([16]byte{0}, grantMeta0(2000), StoredApproval{Signed: signedBy(t, "b")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MarkComplete([16]byte{0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AddApproval([16]byte{9}, grantMeta0(2000), StoredApproval{Signed: signedBy(t, "a")}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// signedAs is a signed object by priv (a request's signer is its
+// requester).
+func signedAs(priv ed25519.PrivateKey, body string) []byte {
+	return wire.Sign(priv, "test/request", []byte(body)).Marshal()
+}
+
+func newKey(t *testing.T) ed25519.PrivateKey {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return priv
+}
+
+// TestRequests: a stored request reads back after a reopen; the same one
+// again is a no-op, another under its id ErrExists; past the cap ErrFull;
+// pruning and DropRequest delete them.
+func TestRequests(t *testing.T) {
+	defer func(n int) { requestCap = n }(requestCap)
+	requestCap = 2
+	dir := t.TempDir()
+	s := open(t, dir, nil)
+	a, b := newKey(t), newKey(t)
+	req1 := signedAs(a, "req1")
+	if added, err := s.PutRequest([16]byte{1}, req1, []byte("env1"), 100); err != nil || !added {
+		t.Fatal(added, err)
+	}
+	if added, err := s.PutRequest([16]byte{1}, req1, []byte("env1"), 100); err != nil || added {
+		t.Fatalf("same request again: %v %v", added, err)
+	}
+	if _, err := s.PutRequest([16]byte{1}, signedAs(a, "other"), nil, 100); !errors.Is(err, ErrExists) {
+		t.Fatalf("another request under the id: %v", err)
+	}
+	if _, err := s.PutRequest([16]byte{2}, signedAs(b, "req2"), nil, 200); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.PutRequest([16]byte{3}, signedAs(b, "req3"), nil, 300); !errors.Is(err, ErrFull) {
+		t.Fatalf("past the cap: %v", err)
+	}
+	if _, err := s.PutRequest([16]byte{4}, []byte("not signed"), nil, 300); err == nil {
+		t.Fatal("an unsigned request was stored")
+	}
+	s.Close()
+	s = open(t, dir, nil)
+	defer s.Close()
+	sg, env, err := s.Request([16]byte{1})
+	if err != nil || !bytes.Equal(sg, req1) || string(env) != "env1" {
+		t.Fatalf("request after reopen: %q %v", env, err)
+	}
+	if err := s.PruneRequests(150); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.Request([16]byte{1}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("pruned request: %v", err)
+	}
+	if _, _, err := s.Request([16]byte{2}); err != nil {
+		t.Fatalf("kept request: %v", err)
+	}
+	if _, err := s.PutRequest([16]byte{3}, signedAs(b, "req3"), nil, 300); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DropRequest([16]byte{3}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DropRequest([16]byte{3}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second drop: %v", err)
+	}
+}
+
+// TestRequestsPerMember: one requester stops at its share
+// (ErrMemberRequests, an ErrFull) while another still stores requests;
+// the share counts again after a reopen, and a dropped or pruned request
+// gives its place back.
+func TestRequestsPerMember(t *testing.T) {
+	defer func(n int) { memberReqCap = n }(memberReqCap)
+	memberReqCap = 2
+	dir := t.TempDir()
+	s := open(t, dir, nil)
+	a, b := newKey(t), newKey(t)
+	for i := range 2 {
+		if _, err := s.PutRequest([16]byte{byte(i)}, signedAs(a, fmt.Sprint(i)), nil, int64(100+i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.PutRequest([16]byte{9}, signedAs(a, "x"), nil, 200); !errors.Is(err, ErrMemberRequests) || !errors.Is(err, ErrFull) {
+		t.Fatalf("past the member's share: %v", err)
+	}
+	if _, err := s.PutRequest([16]byte{10}, signedAs(b, "y"), nil, 200); err != nil {
+		t.Fatalf("another member: %v", err)
+	}
+	s.Close()
+	s = open(t, dir, nil)
+	defer s.Close()
+	if _, err := s.PutRequest([16]byte{9}, signedAs(a, "x"), nil, 200); !errors.Is(err, ErrMemberRequests) {
+		t.Fatalf("past the share after a reopen: %v", err)
+	}
+	if err := s.DropRequest([16]byte{0}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.PutRequest([16]byte{9}, signedAs(a, "x"), nil, 200); err != nil {
+		t.Fatalf("after a drop: %v", err)
+	}
+	if err := s.PruneRequests(150); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.PutRequest([16]byte{11}, signedAs(a, "z"), nil, 200); err != nil {
+		t.Fatalf("after pruning: %v", err)
 	}
 }
 

@@ -1,12 +1,15 @@
 package items
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"time"
 
 	"coffer/internal/secmem"
 	"coffer/internal/team/identity"
+	"coffer/internal/team/shamir"
 	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
 )
@@ -24,19 +27,25 @@ var (
 	ErrCeiling        = errors.New("items: grant longer than the tier ceiling")
 	ErrReasonRequired = errors.New("items: a reason is required for this tier")
 	ErrNotMember      = errors.New("items: grantee is not in the item's scope")
+	// ErrPending: a grant whose approvals are valid but fewer than it
+	// needs (max of the policy k now and the epoch's K).
+	ErrPending           = errors.New("items: the grant has fewer approvals than it needs")
+	ErrDuplicateApprover = errors.New("items: two approvals of one grant by one approver")
+	ErrMismatch          = errors.New("items: the approvals of one grant disagree")
+	// ErrStuck: the (scope, tier) has fewer than k+1 admins and takes no
+	// new approvals (§6.5, P2-7); existing grants keep working.
+	ErrStuck = errors.New("items: too few admins to approve")
+	// ErrEpochChanged: an approval names a share epoch that is no longer
+	// the version's current complete one; rebuild it on the current epoch
+	// (a pending grant of an older epoch counts as absent, PF-10).
+	ErrEpochChanged = errors.New("items: the share epoch changed; approve again on the current one")
 )
 
-// DefaultCeilings are the spec §6.5 defaults: standard until revoked (0),
-// sensitive 7 days. ValidGrant never allows more than these, whatever map
-// it is given.
-var DefaultCeilings = map[Tier]time.Duration{TierStandard: 0 /*until revoked*/, TierSensitive: 7 * 24 * time.Hour}
-
-// sensitiveMax is the fixed sensitive ceiling (spec §6.5: a policy may only
-// shorten it). It is a constant so changing DefaultCeilings cannot lift it.
-const sensitiveMax = 7 * 24 * time.Hour
+// grantIDLabel prefixes the GrantID derivation (P2-10).
+const grantIDLabel = "coffer team grant id\x00"
 
 const (
-	approvalSize = 16 + 16 + 16 + 8 + 1 + 4 + maxScope + 32 + 8 + 8 + 4 + 1 + 4 + maxReasonC + 32 + 4 + shareSize
+	approvalSize = 16 + 16 + 16 + 16 + 8 + 1 + 4 + maxScope + 32 + 4 + 1 + 32 + 8 + 8 + 4 + 1 + 4 + maxReasonC + 32 + 4 + shareSize
 	requestSize  = 16 + 16 + 32 + 8 + 4 + maxReasonC
 
 	// MaxSignedRequest and MaxSignedApproval are the largest encoded
@@ -48,19 +57,27 @@ const (
 )
 
 // Approval is one admin's signed approval (spec §6.4 step 2), signed under
-// DomainApproval. NotBefore and NotAfter are Unix seconds; the window is
-// [NotBefore, NotAfter). ShareToGrantee is a_v sealed to the grantee.
+// DomainApproval. A grant is one or more approvals under one GrantID
+// (P2-5). NotBefore and NotAfter are Unix seconds; the window is
+// [NotBefore, NotAfter). ShareToGrantee is the approver's 33-byte share
+// (x ‖ y) of epoch Epoch sealed to the grantee.
 // TeamID, Tier and Scope repeat the version's, so an approval cannot be
-// read against a version of another team, tier or scope. ReasonC is the
-// reason encrypted to the grantee and the scope's admins (reason.go).
+// read against a version of another team, tier or scope. GrantID is
+// GrantIDFor(TeamID, RequestID, ItemID, Grantee, V) (P2-10). Epoch, K and
+// DefHash name the share definition the share is of (P2-15). ReasonC is
+// the reason encrypted to the grantee and the scope's admins (reason.go).
 type Approval struct {
 	GrantID             [16]byte
+	RequestID           [16]byte
 	TeamID              [16]byte
 	ItemID              [16]byte
 	V                   uint64
 	Tier                Tier
 	Scope               string
 	Grantee             [32]byte
+	Epoch               uint32
+	K                   uint8
+	DefHash             [32]byte
 	NotBefore, NotAfter int64
 	Uses                uint32 // 0: unlimited until NotAfter (R33); else the server counts them
 	Rights              uint8  /*1 use, 2 use+edit*/
@@ -96,12 +113,16 @@ func (a Approval) ReasonContext() []byte {
 func (a Approval) Marshal() []byte {
 	var e wire.Enc
 	e.Fixed(a.GrantID[:])
+	e.Fixed(a.RequestID[:])
 	e.Fixed(a.TeamID[:])
 	e.Fixed(a.ItemID[:])
 	e.U64(a.V)
 	e.U8(uint8(a.Tier))
 	e.String(a.Scope)
 	e.Fixed(a.Grantee[:])
+	e.U32(a.Epoch)
+	e.U8(a.K)
+	e.Fixed(a.DefHash[:])
 	e.U64(uint64(a.NotBefore))
 	e.U64(uint64(a.NotAfter))
 	e.U32(a.Uses)
@@ -118,12 +139,16 @@ func UnmarshalApproval(b []byte) (Approval, error) {
 	d := wire.NewDec(b, approvalSize)
 	var a Approval
 	copy(a.GrantID[:], d.Fixed(16))
+	copy(a.RequestID[:], d.Fixed(16))
 	copy(a.TeamID[:], d.Fixed(16))
 	copy(a.ItemID[:], d.Fixed(16))
 	a.V = d.U64()
 	a.Tier = Tier(d.U8())
 	a.Scope = d.String(maxScope)
 	copy(a.Grantee[:], d.Fixed(32))
+	a.Epoch = d.U32()
+	a.K = d.U8()
+	copy(a.DefHash[:], d.Fixed(32))
 	a.NotBefore = int64(d.U64())
 	a.NotAfter = int64(d.U64())
 	a.Uses = d.U32()
@@ -206,111 +231,305 @@ func VerifyRequest(st *teamlog.State, s wire.Signed) (Request, error) {
 	return r, nil
 }
 
-// grantShareInfo binds the grantee's copy of a_v to the version context,
-// the grant id and the grantee.
-func grantShareInfo(ver *Version, grantID [16]byte, grantee [32]byte) string {
-	return string(label(grantInfo, ver.context(), grantID[:], grantee[:]))
+// GrantIDFor is the id of the grant answering request requestID of
+// requester for version v of item (P2-10): SHA-256("coffer team grant
+// id\x00" ‖ team ‖ requestID ‖ item ‖ requester ‖ U64(v))[:16]. Every
+// approver of one request computes the same id.
+func GrantIDFor(teamID, requestID, itemID [16]byte, requester [32]byte, v uint64) [16]byte {
+	var e wire.Enc
+	e.Fixed([]byte(grantIDLabel))
+	e.Fixed(teamID[:])
+	e.Fixed(requestID[:])
+	e.Fixed(itemID[:])
+	e.Fixed(requester[:])
+	e.U64(v)
+	h := sha256.Sum256(e.Out())
+	return [16]byte(h[:16])
 }
 
-// Approve opens approver's own share of ver, seals a_v to grantee, and
-// signs the approval under DomainApproval. It sets app's TeamID, ItemID, V,
-// Tier, Scope, Grantee, Approver and ShareToGrantee; the caller sets GrantID, the
-// window, Uses, Rights and ReasonC (SealApprovalReason for this version,
-// approver and grantee: a reason sealed for others does not open). a_v is wiped before return. It does not
-// check the approval's validity: ValidGrant does, on every side.
-func Approve(ver Version, approver *identity.Identity, grantee identity.Public, app Approval) (wire.Signed, error) {
+// grantShareInfo binds the grantee's copy of an approver's share to the
+// version context, the grant id, the grantee and the share's epoch:
+// label(grantInfo, ctx, grantID, grantee, U32(epoch)).
+func grantShareInfo(ver *Version, grantID [16]byte, grantee [32]byte, epoch uint32) string {
+	var e wire.Enc
+	e.U32(epoch)
+	return string(label(grantInfo, ver.context(), grantID[:], grantee[:], e.Out()))
+}
+
+// Approve opens approver's own share of ver from rec, a record of def
+// (ShareOf), seals that 33-byte share (x ‖ y) to grantee, and signs the
+// approval under DomainApproval. It sets app's TeamID, ItemID, V, Tier,
+// Scope, Grantee, Approver and ShareToGrantee; GrantID =
+// GrantIDFor(team, app.RequestID, item, grantee, V); and Epoch, K and
+// DefHash from def. The caller sets RequestID, the window, Uses, Rights
+// and ReasonC (SealApprovalReason for this version, request, approver and
+// grantee: a reason sealed for others does not open). The share is wiped
+// before return. It does not check the approval's validity: ValidGrant
+// does, on every side.
+func Approve(ver Version, def ShareDef, rec ShareRecord, approver *identity.Identity, grantee identity.Public, app Approval) (wire.Signed, error) {
 	if err := checkTier(ver.Tier); err != nil {
 		return wire.Signed{}, err
 	}
 	if !grantee.Valid() || !validReasonC(app.ReasonC) {
 		return wire.Signed{}, fmt.Errorf("%w: bad grantee or reason", ErrMalformed)
 	}
-	a, err := ShareOf(ver, approver)
+	share, err := ShareOf(ver, def, rec, approver)
 	if err != nil {
 		return wire.Signed{}, err
 	}
-	defer secmem.Wipe(a)
+	defer secmem.Wipe(share)
 	app.TeamID, app.ItemID, app.V, app.Tier, app.Scope = ver.TeamID, ver.ItemID, ver.V, ver.Tier, ver.Scope
 	app.Grantee = wire.KeyID(grantee.Sign)
 	app.Approver = wire.KeyID(approver.Public().Sign)
-	if app.ShareToGrantee, err = identity.SealTo(grantee.Enc, grantShareInfo(&ver, app.GrantID, app.Grantee), a); err != nil {
+	app.GrantID = GrantIDFor(ver.TeamID, app.RequestID, ver.ItemID, app.Grantee, ver.V)
+	app.Epoch, app.K, app.DefHash = def.Epoch, def.K, def.Hash()
+	if app.ShareToGrantee, err = identity.SealTo(grantee.Enc, grantShareInfo(&ver, app.GrantID, app.Grantee, app.Epoch), share); err != nil {
 		return wire.Signed{}, err
 	}
 	return wire.Sign(approver.Sign, DomainApproval, app.Marshal()), nil
 }
 
-// GranteeShare opens the grantee's copy of a_v from a validated approval.
-// The caller wipes it.
+// GranteeShare opens the 33-byte share (x ‖ y) an approver sealed to the
+// grantee in a validated approval. The caller wipes it.
 func GranteeShare(ver Version, app Approval, id *identity.Identity) ([]byte, error) {
 	if err := checkTier(ver.Tier); err != nil {
 		return nil, err
 	}
 	if id == nil || !id.Public().Valid() || wire.KeyID(id.Public().Sign) != app.Grantee ||
-		app.ItemID != ver.ItemID || app.V != ver.V {
+		app.TeamID != ver.TeamID || app.ItemID != ver.ItemID || app.V != ver.V {
 		return nil, ErrOpen
 	}
-	a, err := id.Open(grantShareInfo(&ver, app.GrantID, app.Grantee), app.ShareToGrantee)
+	share, err := id.Open(grantShareInfo(&ver, app.GrantID, app.Grantee, app.Epoch), app.ShareToGrantee)
 	if err != nil {
 		return nil, ErrOpen
 	}
-	if len(a) != keySize {
-		secmem.Wipe(a)
+	if len(share) != shamir.ShareSize || share[0] == 0 {
+		secmem.Wipe(share)
 		return nil, ErrOpen
+	}
+	return share, nil
+}
+
+// Grant is a set of approvals under one grant id that ValidGrant or
+// ValidPending accepted (P2-5). Every field but NotAfter, Need and
+// Approvals is the approvals' common value. NotAfter is the earliest of
+// their NotAfters. Need is the number of approvals the grant needs:
+// max(policy k now, K).
+type Grant struct {
+	ID, RequestID, ItemID [16]byte
+	V                     uint64
+	Tier                  Tier
+	Scope                 string
+	Grantee               [32]byte
+	Epoch                 uint32
+	K                     uint8
+	DefHash               [32]byte
+	NotBefore, NotAfter   int64
+	Uses                  uint32
+	Rights                uint8
+	Need                  int
+	Approvals             []Approval
+}
+
+// GrantKey rebuilds a_v for the grantee id from a validated grant: it
+// opens every approval's share (GranteeShare) and combines them all
+// (shamir.Combine, P2-20), wiping the shares. It is the only code that
+// combines shares into a_v. A grant with fewer approvals than its K or
+// Need, or more than MaxShares, is refused (ErrOpen) before anything is
+// opened. A wrong share shows as ErrSharesCorrupt: here when two shares
+// have one x, otherwise in OpenVersion. The caller wipes the result.
+func GrantKey(ver Version, g Grant, id *identity.Identity) ([]byte, error) {
+	n := len(g.Approvals)
+	if g.K == 0 || n < int(g.K) || n < g.Need || n > MaxShares {
+		return nil, fmt.Errorf("%w: %d approvals of a grant that needs %d", ErrOpen, n, max(int(g.K), g.Need))
+	}
+	shares := make([][]byte, 0, n)
+	defer func() {
+		for _, s := range shares {
+			secmem.Wipe(s)
+		}
+	}()
+	for _, app := range g.Approvals {
+		if app.GrantID != g.ID || app.Epoch != g.Epoch {
+			return nil, ErrOpen
+		}
+		s, err := GranteeShare(ver, app, id)
+		if err != nil {
+			return nil, err
+		}
+		shares = append(shares, s)
+	}
+	a, err := shamir.Combine(shares)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrSharesCorrupt, err)
 	}
 	return a, nil
 }
 
-// ceilingFor is the effective ceiling for tier (0 = until revoked). A
-// policy may shorten the defaults, never lengthen them: a missing, zero or
-// longer sensitive ceiling is 7 days. A negative ceiling is refused.
-func ceilingFor(tier Tier, ceiling map[Tier]time.Duration) (time.Duration, error) {
-	c, ok := ceiling[tier]
-	if c < 0 {
-		return 0, fmt.Errorf("%w: negative ceiling", ErrCeiling)
+// CheckApprovable refuses a new approval in (scope, tier) on st: top is
+// not implemented (ErrNotImplemented), an unknown tier is ErrTier, a scope
+// that does not exist is ErrNoGrant, and a tier with fewer than k+1
+// admins is stuck (ErrStuck, P2-7).
+func CheckApprovable(st *teamlog.State, scope string, tier Tier) error {
+	if err := checkTier(tier); err != nil {
+		return err
 	}
-	if tier == TierSensitive && (!ok || c == 0 || c > sensitiveMax) {
-		c = sensitiveMax
+	if st == nil {
+		return fmt.Errorf("%w: no state", ErrNoGrant)
 	}
-	return c, nil
+	if _, ok := st.Scopes[scope]; !ok {
+		return fmt.Errorf("%w: no scope %q", ErrNoGrant, scope)
+	}
+	if !st.Approvable(scope, uint8(tier)) {
+		return fmt.Errorf("%w: %s has %d admins, and approving needs k+1 = %d", ErrStuck, scope,
+			len(st.ScopeAdmins(scope)), int(st.Policy(scope, uint8(tier)).K)+1)
+	}
+	return nil
 }
 
-// ValidGrant checks a grant for ver with k = 1 (spec §6.3) against st, the
-// team state at the time of checking, at the wall-clock time now. ceiling
-// is the scope's policy (nil = DefaultCeilings); it can only shorten the
-// defaults. The checks, in order:
+// ValidGrant checks a complete grant for ver (spec §6.3) against st, the
+// team state at the time of checking, at the wall-clock time now: every
+// check of ValidPending, and then at least Need = max(policy k now, the
+// approvals' K) approvals (ErrPending with fewer). Raising k therefore
+// stops grants with fewer approvals (P2-15).
+//
+// ValidGrant alone is not enough to release W: the K it uses is the
+// approvals' claim. A caller that releases W (the server) must also check
+// the grant with CheckGrantDef against its own stored definition of the
+// grant's share epoch, one that completed (so K, the holders and the
+// definition hash are the record's, not the approvals'), as
+// server.validGrantOn does. The server releases W only for a grant that
+// passes both.
+func ValidGrant(st *teamlog.State, ver Version, apps []wire.Signed, now time.Time) (Grant, error) {
+	g, err := ValidPending(st, ver, apps, now)
+	if err != nil {
+		return Grant{}, err
+	}
+	if len(g.Approvals) < g.Need {
+		return Grant{}, fmt.Errorf("%w: %d of %d approvals", ErrPending, len(g.Approvals), g.Need)
+	}
+	return g, nil
+}
+
+// ValidPending checks the approvals of a grant for ver that may still be
+// incomplete (1 ≤ len(apps), any count up to MaxShares), against st at
+// now, with the policy of (ver.Scope, ver.Tier) on st. The checks, in
+// order:
 //
 //   - ver's tier is implemented (TierTop: ErrNotImplemented);
-//   - exactly one approval (ErrNoGrant), under DomainApproval, well formed,
-//     whose body names its signer as approver, signed by that member's key,
-//     for ver's team, item, version, tier and scope, with rights use or use+edit (ErrNoGrant;
+//   - 1 to MaxShares approvals, for a version of st's team in a scope that
+//     exists (ErrNoGrant).
+//
+// Then for each approval:
+//
+//   - under DomainApproval, well formed, whose body names its signer as
+//     approver, signed by that member's key, for ver's team, item,
+//     version, tier and scope, with rights use or use+edit (ErrNoGrant;
 //     an approver unknown to st: ErrNotAdmin);
 //   - the approver is not the grantee (ErrSelfApproval);
 //   - the approver is an admin of ver.Scope: a scope admin or a team admin
 //     (ErrNotAdmin);
 //   - the grantee is a member of ver.Scope or an admin of it (ErrNotMember);
-//   - NotBefore < NotAfter, NotBefore ≤ now < NotAfter (ErrExpired);
-//     Uses 0 is unlimited within the window (R33), else the server counts
-//     the releases;
-//   - for sensitive, a reason (ErrReasonRequired). The reason is encrypted
-//     (ReasonC), so this checks only that one is present; a blank reason
-//     is refused where it is sealed (SealReason) and where it is opened;
-//   - NotAfter − NotBefore ≤ the tier ceiling (ErrCeiling).
+//   - GrantID = GrantIDFor(team, RequestID, item, grantee, V), and
+//     1 ≤ K ≤ MaxShares (ErrNoGrant);
+//   - NotBefore < NotAfter (ErrExpired);
+//   - a reason when the policy requires one (ErrReasonRequired). The
+//     reason is encrypted (ReasonC), so this checks only that one is
+//     present; a blank reason is refused where it is sealed (SealReason)
+//     and where it is opened;
+//   - its own NotAfter − NotBefore ≤ the policy ceiling (ErrCeiling). A
+//     sensitive ceiling is never over 7 days, whatever st holds.
 //
-// Revocation and counting uses are the server's (and the caller's) job.
-func ValidGrant(st *teamlog.State, ver Version, apps []wire.Signed, now time.Time, ceiling map[Tier]time.Duration) (Approval, error) {
+// Then across the approvals:
+//
+//   - distinct approvers (ErrDuplicateApprover);
+//   - every field but Approver, ShareToGrantee, ReasonC and NotAfter equal
+//     to the first approval's (ErrMismatch);
+//   - NotBefore ≤ now < the earliest NotAfter (ErrExpired). Uses 0 is
+//     unlimited within the window (R33), else the server counts the
+//     releases.
+//
+// Whether the tier is stuck is not checked: existing grants keep working
+// (P2-7); CheckApprovable gates new approvals. Revocation and counting
+// uses are the server's (and the caller's) job.
+func ValidPending(st *teamlog.State, ver Version, apps []wire.Signed, now time.Time) (Grant, error) {
 	if err := checkTier(ver.Tier); err != nil {
-		return Approval{}, err
+		return Grant{}, err
 	}
-	if ceiling == nil {
-		ceiling = DefaultCeilings
-	}
-	if st == nil || len(apps) != 1 {
-		return Approval{}, fmt.Errorf("%w: need exactly 1 approval, have %d", ErrNoGrant, len(apps))
+	if st == nil || len(apps) == 0 || len(apps) > MaxShares {
+		return Grant{}, fmt.Errorf("%w: need 1 to %d approvals, have %d", ErrNoGrant, MaxShares, len(apps))
 	}
 	if _, ok := st.Scopes[ver.Scope]; !ok || ver.TeamID != st.TeamID {
-		return Approval{}, fmt.Errorf("%w: version is of another team or an unknown scope", ErrNoGrant)
+		return Grant{}, fmt.Errorf("%w: version is of another team or an unknown scope", ErrNoGrant)
 	}
-	s := apps[0]
+	pol := st.Policy(ver.Scope, uint8(ver.Tier))
+	ceiling := pol.Ceiling
+	if ver.Tier == TierSensitive && (ceiling == 0 || ceiling > teamlog.SensitiveMaxCeiling) {
+		ceiling = teamlog.SensitiveMaxCeiling
+	}
+	list := make([]Approval, 0, len(apps))
+	for _, s := range apps {
+		app, err := checkApproval(st, ver, s, pol, ceiling)
+		if err != nil {
+			return Grant{}, err
+		}
+		list = append(list, app)
+	}
+	f := list[0]
+	g := Grant{ID: f.GrantID, RequestID: f.RequestID, ItemID: f.ItemID, V: f.V, Tier: f.Tier, Scope: f.Scope,
+		Grantee: f.Grantee, Epoch: f.Epoch, K: f.K, DefHash: f.DefHash, NotBefore: f.NotBefore, NotAfter: f.NotAfter,
+		Uses: f.Uses, Rights: f.Rights, Need: max(int(pol.K), int(f.K)), Approvals: list}
+	common := commonPart(f)
+	seen := make(map[[32]byte]bool, len(list))
+	for _, app := range list {
+		if seen[app.Approver] {
+			return Grant{}, ErrDuplicateApprover
+		}
+		seen[app.Approver] = true
+		if !bytes.Equal(commonPart(app), common) {
+			return Grant{}, fmt.Errorf("%w: approvals of grant %x", ErrMismatch, g.ID)
+		}
+		g.NotAfter = min(g.NotAfter, app.NotAfter)
+	}
+	if t := now.Unix(); t < g.NotBefore || t >= g.NotAfter {
+		return Grant{}, fmt.Errorf("%w: window", ErrExpired)
+	}
+	return g, nil
+}
+
+// CheckGrantDef binds a grant ValidGrant or ValidPending accepted to def,
+// the trusted share definition of ver's epoch that the caller holds (the
+// server's stored definition, which AcceptVersion or the re-share checks
+// verified): def must be of ver (team, item, V and VersionHash), and the
+// grant's Epoch, K and DefHash must be def's (ErrMismatch). The approvals
+// agree on those fields (ValidPending), so this binds every one of them.
+// Need = max(policy k, K) then uses the definition's real K, not a claim
+// of the approvals: a grant claiming K 1 under a K 2 definition is
+// refused here, and so never releases W.
+func CheckGrantDef(ver Version, def ShareDef, g Grant) error {
+	if def.TeamID != ver.TeamID || def.ItemID != ver.ItemID || def.V != ver.V || def.VersionHash != versionHashOf(ver.Marshal()) {
+		return fmt.Errorf("%w: the share definition is not of this version", ErrMismatch)
+	}
+	if g.ItemID != ver.ItemID || g.V != ver.V || g.Epoch != def.Epoch || g.K != def.K || g.DefHash != def.Hash() {
+		return fmt.Errorf("%w: the grant names epoch %d, K %d, not the definition's epoch %d, K %d", ErrMismatch, g.Epoch, g.K, def.Epoch, def.K)
+	}
+	if g.Need < int(def.K) || len(g.Approvals) == 0 {
+		return fmt.Errorf("%w: the grant needs %d approvals", ErrMismatch, def.K)
+	}
+	return nil
+}
+
+// commonPart is the encoding of the fields every approval of one grant
+// shares: all but Approver, ShareToGrantee, ReasonC and NotAfter.
+func commonPart(a Approval) []byte {
+	a.Approver, a.ShareToGrantee, a.ReasonC, a.NotAfter = [32]byte{}, nil, nil, 0
+	return a.Marshal()
+}
+
+// checkApproval is ValidPending's check of one approval, with the policy
+// pol of ver's (scope, tier) and its effective ceiling in seconds (0 =
+// until revoked).
+func checkApproval(st *teamlog.State, ver Version, s wire.Signed, pol teamlog.Policy, ceiling uint64) (Approval, error) {
 	if s.Domain != DomainApproval {
 		return Approval{}, fmt.Errorf("%w: domain %q", ErrNoGrant, s.Domain)
 	}
@@ -343,21 +562,21 @@ func ValidGrant(st *teamlog.State, ver Version, apps []wire.Signed, now time.Tim
 	if !inScope(st, ver.Scope, app.Grantee) {
 		return Approval{}, ErrNotMember
 	}
-	t := now.Unix()
-	if app.NotBefore >= app.NotAfter || t < app.NotBefore || t >= app.NotAfter {
+	if app.GrantID != GrantIDFor(app.TeamID, app.RequestID, app.ItemID, app.Grantee, app.V) {
+		return Approval{}, fmt.Errorf("%w: grant id is not the request's", ErrNoGrant)
+	}
+	if app.K == 0 || app.K > MaxShares {
+		return Approval{}, fmt.Errorf("%w: K %d", ErrNoGrant, app.K)
+	}
+	if app.NotBefore >= app.NotAfter {
 		return Approval{}, fmt.Errorf("%w: window", ErrExpired)
 	}
-	if ver.Tier == TierSensitive && len(app.ReasonC) == 0 {
+	if pol.ReasonRequired && len(app.ReasonC) == 0 {
 		return Approval{}, ErrReasonRequired
 	}
-	c, err := ceilingFor(ver.Tier, ceiling)
-	if err != nil {
-		return Approval{}, err
-	}
 	// NotAfter > NotBefore, so the unsigned difference is the exact span.
-	span := uint64(app.NotAfter) - uint64(app.NotBefore)
-	if c > 0 && span > uint64(c/time.Second) {
-		return Approval{}, fmt.Errorf("%w: %d s over %v", ErrCeiling, span, c)
+	if span := uint64(app.NotAfter) - uint64(app.NotBefore); ceiling > 0 && span > ceiling {
+		return Approval{}, fmt.Errorf("%w: %d s over %d s", ErrCeiling, span, ceiling)
 	}
 	return app, nil
 }

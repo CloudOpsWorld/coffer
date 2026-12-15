@@ -13,6 +13,7 @@
 package proto
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 
@@ -52,6 +53,25 @@ const (
 	TypeListItems uint16 = 23
 	// TypeInviteCancel deletes an invite and its knock key (R37).
 	TypeInviteCancel uint16 = 24
+	// TypeGetShare fetches the caller's own share record of a version
+	// (body: GetVersion; response: MyShare).
+	TypeGetShare uint16 = 25
+	// TypeGetGrant fetches a grant, pending or complete (body: GrantID;
+	// response: GrantView).
+	TypeGetGrant uint16 = 26
+	// TypePendingGrants lists the pending grants of the scopes the caller
+	// administers (empty body; response: PendingGrantList).
+	TypePendingGrants uint16 = 27
+	// Re-share jobs (P2-6, P2-14). TypeReshareJobs lists the caller's jobs
+	// (empty body; response: JobList). TypePostSubShares posts the
+	// caller's signed sub-shares of one job (SubShareList). TypeGetSubShares
+	// fetches the frozen senders' sub-shares addressed to the caller
+	// (GetSubShares; response: SubShareList). TypePostShare posts the
+	// caller's derived share record (Blob of a signed items.ShareRecord).
+	TypeReshareJobs   uint16 = 28
+	TypePostSubShares uint16 = 29
+	TypeGetSubShares  uint16 = 30
+	TypePostShare     uint16 = 31
 
 	// TypeError is the type of every refusal (body: Error).
 	TypeError uint16 = 0xffff
@@ -106,30 +126,37 @@ const (
 
 // maxBody is the cap of each request body; a type not in it is unknown.
 var maxBody = map[uint16]int{
-	TypeBootstrap:    32,
-	TypeAppendLog:    MaxFrame,
-	TypeGetLog:       16,
-	TypeGetHead:      0,
-	TypeGetProofs:    8 + 8 + 4 + MaxProofIndices*8,
-	TypeSync:         16,
-	TypePutVersion:   MaxFrame,
-	TypeGetVersion:   16 + 8,
-	TypePostRequest:  4 + MaxBodyPostRequest + items.MaxEnvelopesSize,
-	TypePostApproval: 4 + MaxBodyPostApproval + items.MaxEnvelopesSize,
-	TypeRevoke:       16,
-	TypeFetchW:       16,
-	TypePostAudit:    4 + MaxAuditEvent,
-	TypeInvite:       4 + MaxInviteApproval + 4 + InviteKnockSize,
-	TypeJoinRequest:  32 + 4 + 2048 + 4 + MaxName + 4 + 64,
-	TypeCoSign:       4 + maxSig,
-	TypeKnockKey:     0,
-	TypeMailAck:      8,
-	TypeAlarm:        4 + MaxBodyAlarm,
-	TypePropose:      4 + MaxPendingEntry,
-	TypePending:      0,
-	TypeCoSignEntry:  32 + 4 + 64,
-	TypeListItems:    16,
-	TypeInviteCancel: MaxInviteApproval,
+	TypeBootstrap:     32,
+	TypeAppendLog:     MaxFrame,
+	TypeGetLog:        16,
+	TypeGetHead:       0,
+	TypeGetProofs:     8 + 8 + 4 + MaxProofIndices*8,
+	TypeSync:          16,
+	TypePutVersion:    MaxFrame,
+	TypeGetVersion:    16 + 8,
+	TypePostRequest:   4 + MaxBodyPostRequest + items.MaxEnvelopesSize,
+	TypePostApproval:  4 + MaxBodyPostApproval + items.MaxEnvelopesSize,
+	TypeRevoke:        16,
+	TypeFetchW:        16,
+	TypePostAudit:     4 + MaxAuditEvent,
+	TypeInvite:        4 + MaxInviteApproval + 4 + InviteKnockSize,
+	TypeJoinRequest:   32 + 4 + 2048 + 4 + MaxName + 4 + 64,
+	TypeCoSign:        4 + maxSig,
+	TypeKnockKey:      0,
+	TypeMailAck:       8,
+	TypeAlarm:         4 + MaxBodyAlarm,
+	TypePropose:       4 + MaxPendingEntry,
+	TypePending:       0,
+	TypeCoSignEntry:   32 + 4 + 64,
+	TypeListItems:     16,
+	TypeInviteCancel:  MaxInviteApproval,
+	TypeGetShare:      16 + 8,
+	TypeGetGrant:      16,
+	TypePendingGrants: 0,
+	TypeReshareJobs:   0,
+	TypePostSubShares: maxSubShareList,
+	TypeGetSubShares:  getSubSharesSize,
+	TypePostShare:     4 + items.MaxSignedShare,
 }
 
 // MaxBody returns the size cap of request type t, and false for a type that
@@ -165,6 +192,10 @@ const (
 	CodeEntryStale      uint16 = 21 // the log moved since the entry was built: rebuild and propose it again
 	CodeSameSigner      uint16 = 22 // the proposer cannot also co-sign its own entry
 	CodeSuperseded      uint16 = 23 // the grant's version is no longer the item's current version (R41)
+	CodeStuck           uint16 = 24 // the (scope, tier) has too few admins to approve (P2-7)
+	CodePendingGrant    uint16 = 25 // the grant has fewer approvals than it needs yet
+	CodeEpochChanged    uint16 = 26 // retryable: the share epoch moved; rebuild the approval on the current one
+	CodeReshareFirst    uint16 = 27 // a current version's share epoch would lose its holders: re-share first (P2-9)
 )
 
 // Error is the one refusal type.
@@ -179,7 +210,7 @@ func (e *Error) Error() string { return fmt.Sprintf("server refused (%d): %s", e
 // fresh state and try again.
 func (e *Error) Retryable() bool {
 	switch e.Code {
-	case CodeConflict, CodeAdminSetChanged, CodeHeadPending, CodeStale, CodeUnavailable, CodeEntryStale:
+	case CodeConflict, CodeAdminSetChanged, CodeHeadPending, CodeStale, CodeUnavailable, CodeEntryStale, CodeEpochChanged:
 		return true
 	}
 	return false
@@ -406,12 +437,14 @@ func UnmarshalSync(b []byte) (Sync, error) {
 
 // Mail kinds.
 const (
-	MailRequest  uint8 = 1 // a signed items.Request
-	MailApproval uint8 = 2 // a signed items.Approval
+	MailRequest uint8 = 1 // a signed items.Request
+	// 2 was MailApproval (one signed approval); it is retired and stays
+	// reserved: a grant's approvals are fetched with GetGrant (P2-11).
 	MailKnockKey uint8 = 3 // a KnockKeyResp: the key sealed to the member
 	MailJoin     uint8 = 4 // a Join: a newcomer's join request
 	MailRevoked  uint8 = 5 // a grant id (16 bytes)
 	MailAlarm    uint8 = 6 // a witness's signed Alarm (wire.Signed, DomainAlarm)
+	MailGrant    uint8 = 7 // a grant id (16 bytes): the grant is complete; fetch it with GetGrant
 )
 
 // CriticalMail reports whether mail of this kind is never refused at the
@@ -497,20 +530,29 @@ func UnmarshalSyncResp(b []byte) (SyncResp, error) {
 	return r, d.Done()
 }
 
-// PutVersion uploads a new version: the author's signed version body, W
-// (checked against the body's WSum), and for a non-admin editor the signed
-// use+edit approval of the grant it edits under.
+// PutVersion uploads a new version: the author's signed version body, its
+// epoch-0 share def (items.ShareDef) and author-signed share records (at
+// most items.MaxShares), W (checked against the body's WSum), and for a
+// non-admin editor the id of the use+edit grant it edits under (zero:
+// none; the server loads that grant's stored approvals).
 type PutVersion struct {
-	Version      []byte // wire.Signed
-	W            []byte
-	EditApproval []byte // wire.Signed, or empty
+	Version   []byte // wire.Signed
+	Def       []byte // items.ShareDef
+	Shares    [][]byte
+	W         []byte
+	EditGrant [16]byte
 }
 
 func (r PutVersion) Marshal() []byte {
 	var e wire.Enc
 	e.Bytes(r.Version)
+	e.Bytes(r.Def)
+	e.U32(uint32(len(r.Shares)))
+	for _, s := range r.Shares {
+		e.Bytes(s)
+	}
 	e.Bytes(r.W)
-	e.Bytes(r.EditApproval)
+	e.Fixed(r.EditGrant[:])
 	return e.Out()
 }
 
@@ -524,12 +566,48 @@ func UnmarshalPutVersion(b []byte) (PutVersion, error) {
 	if len(r.Version) > items.MaxSignedVersion {
 		return PutVersion{}, ErrItemTooLarge
 	}
-	r.W = d.Bytes(MaxW)
-	r.EditApproval = d.Bytes(MaxBodyPostApproval)
-	if len(r.EditApproval) == 0 {
-		r.EditApproval = nil
+	r.Def = d.Bytes(items.MaxShareDef)
+	n := d.U32()
+	if n > items.MaxShares {
+		return PutVersion{}, wire.ErrTooLong
 	}
+	for i := uint32(0); i < n && d.Err() == nil; i++ {
+		r.Shares = append(r.Shares, d.Bytes(items.MaxSignedShare))
+	}
+	r.W = d.Bytes(MaxW)
+	copy(r.EditGrant[:], d.Fixed(16))
 	return r, d.Done()
+}
+
+// MyShare is the response to GetShare: the caller's share record (a
+// wire.Signed items.ShareRecord) of the version's current complete epoch,
+// with that epoch's def (items.ShareDef).
+type MyShare struct {
+	Epoch uint32
+	Def   []byte
+	Share []byte
+}
+
+func (r MyShare) Marshal() []byte {
+	var e wire.Enc
+	e.U32(r.Epoch)
+	e.Bytes(r.Def)
+	e.Bytes(r.Share)
+	return e.Out()
+}
+
+// UnmarshalMyShare strictly decodes a MyShare: a non-empty def and record
+// within items.MaxShareDef and items.MaxSignedShare.
+func UnmarshalMyShare(b []byte) (MyShare, error) {
+	d := wire.NewDec(b, 4+4+items.MaxShareDef+4+items.MaxSignedShare)
+	r := MyShare{Epoch: d.U32(), Def: d.Bytes(items.MaxShareDef), Share: d.Bytes(items.MaxSignedShare)}
+	if err := d.Done(); err != nil {
+		return MyShare{}, err
+	}
+	if len(r.Def) == 0 || len(r.Share) == 0 {
+		return MyShare{}, wire.ErrTruncated
+	}
+	return r, nil
 }
 
 // MailAck deletes the caller's mailbox items below UpTo (R27).
@@ -586,7 +664,8 @@ func UnmarshalBlob(b []byte, max int) (Blob, error) {
 // Reasoned is a signed request or approval with the envelopes of its
 // reason key (items.Envelope; ruling R40a). It is the body of PostRequest
 // and PostApproval, with every recipient's envelope, and of a MailRequest
-// or MailApproval, with only the receiving member's envelope. The
+// and a GrantView's request and approvals, with only the receiving
+// member's envelope. The
 // envelopes are outside the signature: a changed envelope can only make
 // the reason unreadable (items/reason.go).
 type Reasoned struct {
@@ -1047,4 +1126,367 @@ func getOptHead(d *wire.Dec) *teamlog.CoSigned {
 		d.Fail(wire.ErrTrailing)
 		return nil
 	}
+}
+
+// ---- grants (P2-10, P2-11) ----
+
+// Caps of the grant messages.
+const (
+	// MaxPendingGrants is the most pending grants one PendingGrants
+	// response carries.
+	MaxPendingGrants = 256
+	// maxOneEnvelope is one encoded envelope list of a single envelope.
+	maxOneEnvelope = 4 + 32 + 4 + items.EnvelopeBoxSize
+	// maxViewRequest and maxViewApproval cap a GrantView's encoded request
+	// and each encoded approval: the signed object and the caller's one
+	// envelope.
+	maxViewRequest  = 4 + MaxBodyPostRequest + maxOneEnvelope
+	maxViewApproval = 4 + MaxBodyPostApproval + maxOneEnvelope
+	// MaxGrantView is the largest encoded GrantView: MaxShares senders,
+	// a request and MaxShares approvals. It fits one frame.
+	MaxGrantView = 16 + 1 + 1 + 4 + items.MaxShares*32 + 1 + 4 + maxViewRequest + 4 + items.MaxShares*(4+maxViewApproval)
+)
+
+// GrantView is the GetGrant response: a grant as the server holds it, for
+// the caller. Complete means the grant has the approvals it needs; Need is
+// how many it needs now (max(policy k, the epoch's K)). Senders is the
+// epoch's frozen sender metadata, ascending (P2-17; empty for epoch 0
+// and an epoch no longer kept). Request is
+// the member's signed request (Signed empty: the server no longer holds
+// it), and Approvals the signed approvals, each with only the caller's
+// envelope.
+type GrantView struct {
+	ID        [16]byte
+	Complete  bool
+	Need      uint8
+	Senders   [][32]byte
+	Request   Reasoned
+	Approvals []Reasoned
+}
+
+func (r GrantView) Marshal() []byte {
+	var e wire.Enc
+	e.Fixed(r.ID[:])
+	putBool(&e, r.Complete)
+	e.U8(r.Need)
+	e.U32(uint32(len(r.Senders)))
+	for _, s := range r.Senders {
+		e.Fixed(s[:])
+	}
+	if len(r.Request.Signed) == 0 {
+		e.U8(0)
+	} else {
+		e.U8(1)
+		e.Bytes(r.Request.Marshal())
+	}
+	e.U32(uint32(len(r.Approvals)))
+	for _, a := range r.Approvals {
+		e.Bytes(a.Marshal())
+	}
+	return e.Out()
+}
+
+// UnmarshalGrantView strictly decodes a GrantView: at most MaxShares
+// senders in strictly ascending order and 1 to MaxShares approvals, each Reasoned with at most one
+// envelope, no trailing bytes.
+func UnmarshalGrantView(b []byte) (GrantView, error) {
+	d := wire.NewDec(b, MaxGrantView)
+	var r GrantView
+	copy(r.ID[:], d.Fixed(16))
+	r.Complete = getBool(d)
+	r.Need = d.U8()
+	n := d.U32()
+	if n > items.MaxShares {
+		return GrantView{}, wire.ErrTooLong
+	}
+	for i := uint32(0); i < n && d.Err() == nil; i++ {
+		var s [32]byte
+		copy(s[:], d.Fixed(32))
+		if i > 0 && bytes.Compare(r.Senders[i-1][:], s[:]) >= 0 {
+			d.Fail(errSendersOrder)
+			break
+		}
+		r.Senders = append(r.Senders, s)
+	}
+	switch d.U8() {
+	case 0:
+	case 1:
+		req, err := UnmarshalReasoned(d.Bytes(maxViewRequest), MaxBodyPostRequest, 1)
+		if err != nil {
+			d.Fail(err)
+		}
+		r.Request = req
+	default:
+		d.Fail(wire.ErrTrailing)
+	}
+	n = d.U32()
+	if d.Err() == nil && (n == 0 || n > items.MaxShares) {
+		return GrantView{}, wire.ErrTooLong
+	}
+	for i := uint32(0); i < n && d.Err() == nil; i++ {
+		a, err := UnmarshalReasoned(d.Bytes(maxViewApproval), MaxBodyPostApproval, 1)
+		if err != nil {
+			d.Fail(err)
+			break
+		}
+		r.Approvals = append(r.Approvals, a)
+	}
+	if err := d.Done(); err != nil {
+		return GrantView{}, err
+	}
+	return r, nil
+}
+
+// PendingGrant is the summary of one pending grant in a PendingGrants
+// response (PF-5): its id, the request it answers, item version and
+// epoch, grantee, how many approvals it holds, and its earliest NotAfter
+// (Unix seconds). The approvals themselves, and the request, come with
+// GetGrant.
+type PendingGrant struct {
+	ID, RequestID, ItemID [16]byte
+	V                     uint64
+	Epoch                 uint32
+	Grantee               [32]byte
+	Approvals             uint8
+	NotAfter              int64
+}
+
+// PendingGrantList is the PendingGrants response: at most
+// MaxPendingGrants (the oldest), in ascending order of grant id, each id
+// once (canonical: the decoder refuses any other order).
+type PendingGrantList struct{ Grants []PendingGrant }
+
+const pendingGrantSize = 16 + 16 + 16 + 8 + 4 + 32 + 1 + 8
+
+func (r PendingGrantList) Marshal() []byte {
+	var e wire.Enc
+	e.U32(uint32(len(r.Grants)))
+	for _, g := range r.Grants {
+		e.Fixed(g.ID[:])
+		e.Fixed(g.RequestID[:])
+		e.Fixed(g.ItemID[:])
+		e.U64(g.V)
+		e.U32(g.Epoch)
+		e.Fixed(g.Grantee[:])
+		e.U8(g.Approvals)
+		e.U64(uint64(g.NotAfter))
+	}
+	return e.Out()
+}
+
+var errPendingOrder = errors.New("proto: pending grant ids not in strictly ascending order")
+
+// UnmarshalPendingGrants strictly decodes a PendingGrantList: grant ids
+// strictly ascending.
+func UnmarshalPendingGrants(b []byte) (PendingGrantList, error) {
+	d := wire.NewDec(b, 4+MaxPendingGrants*pendingGrantSize)
+	n := d.U32()
+	if n > MaxPendingGrants {
+		return PendingGrantList{}, wire.ErrTooLong
+	}
+	var r PendingGrantList
+	for i := uint32(0); i < n && d.Err() == nil; i++ {
+		var g PendingGrant
+		copy(g.ID[:], d.Fixed(16))
+		copy(g.RequestID[:], d.Fixed(16))
+		copy(g.ItemID[:], d.Fixed(16))
+		g.V = d.U64()
+		g.Epoch = d.U32()
+		copy(g.Grantee[:], d.Fixed(32))
+		g.Approvals = d.U8()
+		g.NotAfter = int64(d.U64())
+		if d.Err() == nil && i > 0 && bytes.Compare(r.Grants[i-1].ID[:], g.ID[:]) >= 0 {
+			return PendingGrantList{}, errPendingOrder
+		}
+		r.Grants = append(r.Grants, g)
+	}
+	if err := d.Done(); err != nil {
+		return PendingGrantList{}, err
+	}
+	return r, nil
+}
+
+// ---- re-share (P2-6, P2-14) ----
+
+// Caps of the re-share messages.
+const (
+	// MaxJobs is the most jobs one JobList carries. A job of two maximal
+	// defs and MaxShares senders is about 6.3 KiB, so a list of MaxJobs
+	// such jobs would not fit one frame: the server stops adding jobs
+	// before the frame is full and sets More, and the agent asks again
+	// once it has done the jobs it got (a done job is no longer listed).
+	MaxJobs = 256
+	// JobListOverhead is the encoded size of a JobList without its jobs:
+	// the count and More.
+	JobListOverhead = 4 + 1
+	// maxJob is the largest encoded Job.
+	maxJob = 4 + items.MaxShareDef + 4 + items.MaxShareDef + 4 + items.MaxShares*32 + 1 + 1
+	// maxSubShareList is the largest encoded SubShareList: MaxShares
+	// signed sub-shares at their cap.
+	maxSubShareList  = 4 + items.MaxShares*(4+items.MaxSignedSubShare)
+	getSubSharesSize = 16 + 8 + 4
+)
+
+// errSendersOrder: a Job's senders are not in strictly ascending order.
+var errSendersOrder = errors.New("proto: senders not in strictly ascending order")
+
+// Job is one re-share job of the caller (JobList): the def of the
+// version's current complete epoch (From) and of the epoch being built
+// (To), both items.ShareDef; Senders, the frozen senders in ascending key
+// id order (empty until K_old senders have posted); MustSend when the
+// caller is still to send its sub-shares, MustDerive when it is to derive
+// and post its share.
+type Job struct {
+	From, To   []byte
+	Senders    [][32]byte
+	MustSend   bool
+	MustDerive bool
+}
+
+// Size is j's encoded size in a JobList.
+func (j Job) Size() int { return 4 + len(j.From) + 4 + len(j.To) + 4 + 32*len(j.Senders) + 1 + 1 }
+
+// JobList is the ReshareJobs response, at most MaxJobs jobs. More means
+// the server left jobs out to stay within one frame (or MaxJobs).
+type JobList struct {
+	Jobs []Job
+	More bool
+}
+
+func (r JobList) Marshal() []byte {
+	var e wire.Enc
+	e.U32(uint32(len(r.Jobs)))
+	for _, j := range r.Jobs {
+		e.Bytes(j.From)
+		e.Bytes(j.To)
+		e.U32(uint32(len(j.Senders)))
+		for _, s := range j.Senders {
+			e.Fixed(s[:])
+		}
+		putBool(&e, j.MustSend)
+		putBool(&e, j.MustDerive)
+	}
+	putBool(&e, r.More)
+	return e.Out()
+}
+
+// UnmarshalJobList strictly decodes a JobList: at most MaxJobs jobs within
+// one frame, each with non-empty defs within items.MaxShareDef and at most
+// items.MaxShares senders in strictly ascending order, a 0/1 More, no
+// trailing bytes.
+func UnmarshalJobList(b []byte) (JobList, error) {
+	d := wire.NewDec(b, min(MaxFrame, JobListOverhead+MaxJobs*maxJob))
+	n := d.U32()
+	if n > MaxJobs {
+		return JobList{}, wire.ErrTooLong
+	}
+	var r JobList
+	for i := uint32(0); i < n && d.Err() == nil; i++ {
+		j := Job{From: d.Bytes(items.MaxShareDef), To: d.Bytes(items.MaxShareDef)}
+		m := d.U32()
+		if m > items.MaxShares {
+			return JobList{}, wire.ErrTooLong
+		}
+		for k := uint32(0); k < m && d.Err() == nil; k++ {
+			var s [32]byte
+			copy(s[:], d.Fixed(32))
+			if k > 0 && bytes.Compare(j.Senders[k-1][:], s[:]) >= 0 {
+				d.Fail(errSendersOrder)
+				break
+			}
+			j.Senders = append(j.Senders, s)
+		}
+		j.MustSend = getBool(d)
+		j.MustDerive = getBool(d)
+		if d.Err() == nil && (len(j.From) == 0 || len(j.To) == 0) {
+			d.Fail(wire.ErrTruncated)
+		}
+		r.Jobs = append(r.Jobs, j)
+	}
+	r.More = getBool(d)
+	if err := d.Done(); err != nil {
+		return JobList{}, err
+	}
+	return r, nil
+}
+
+// SubShareList is the body of PostSubShares and the GetSubShares
+// response: signed items.SubShare objects (wire.Signed), at most
+// items.MaxShares.
+type SubShareList struct{ Signed [][]byte }
+
+func (r SubShareList) Marshal() []byte {
+	var e wire.Enc
+	e.U32(uint32(len(r.Signed)))
+	for _, s := range r.Signed {
+		e.Bytes(s)
+	}
+	return e.Out()
+}
+
+// UnmarshalSubShareList strictly decodes a SubShareList: at most
+// items.MaxShares non-empty entries within items.MaxSignedSubShare, no
+// trailing bytes.
+func UnmarshalSubShareList(b []byte) (SubShareList, error) {
+	d := wire.NewDec(b, maxSubShareList)
+	n := d.U32()
+	if n > items.MaxShares {
+		return SubShareList{}, wire.ErrTooLong
+	}
+	var r SubShareList
+	for i := uint32(0); i < n && d.Err() == nil; i++ {
+		s := d.Bytes(items.MaxSignedSubShare)
+		if d.Err() == nil && len(s) == 0 {
+			d.Fail(wire.ErrTruncated)
+		}
+		r.Signed = append(r.Signed, s)
+	}
+	if err := d.Done(); err != nil {
+		return SubShareList{}, err
+	}
+	return r, nil
+}
+
+// GetSubShares asks for the sub-shares addressed to the caller in the job
+// building epoch Epoch of version V of an item.
+type GetSubShares struct {
+	ItemID [16]byte
+	V      uint64
+	Epoch  uint32
+}
+
+func (r GetSubShares) Marshal() []byte {
+	var e wire.Enc
+	e.Fixed(r.ItemID[:])
+	e.U64(r.V)
+	e.U32(r.Epoch)
+	return e.Out()
+}
+
+func UnmarshalGetSubShares(b []byte) (GetSubShares, error) {
+	d := wire.NewDec(b, getSubSharesSize)
+	var r GetSubShares
+	copy(r.ItemID[:], d.Fixed(16))
+	r.V = d.U64()
+	r.Epoch = d.U32()
+	return r, d.Done()
+}
+
+func putBool(e *wire.Enc, b bool) {
+	if b {
+		e.U8(1)
+	} else {
+		e.U8(0)
+	}
+}
+
+func getBool(d *wire.Dec) bool {
+	switch d.U8() {
+	case 0:
+		return false
+	case 1:
+		return true
+	}
+	d.Fail(wire.ErrTrailing)
+	return false
 }

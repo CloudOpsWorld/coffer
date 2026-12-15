@@ -6,7 +6,11 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -404,28 +408,58 @@ func (f *fx) knockKeysIn(id *identity.Identity) [][]byte {
 func (f *fx) admins() []identity.Public { return []identity.Public{f.f1.Public(), f.f2.Public()} }
 
 // putItem creates version 1 of item in scope as f1 and returns it.
-func (f *fx) putItem(item [16]byte, scope string, tier items.Tier) items.Version {
+func (f *fx) putItem(item [16]byte, scope string, tier items.Tier) items.Built {
 	f.t.Helper()
-	ver, err := items.NewVersion(testTeam, item, scope, 1, tier, []byte("secret content"), f.admins(), f.f1)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	f.ok(f.sess(f.f1), proto.TypePutVersion, f.putReq(ver, f.f1, nil))
-	return ver
+	b := f.newVersion(item, scope, 1, tier, []byte("secret content"), f.f1)
+	f.ok(f.sess(f.f1), proto.TypePutVersion, f.putReq(b, nil))
+	return b
 }
 
-func (f *fx) putReq(ver items.Version, author *identity.Identity, edit []byte) []byte {
+// newVersion builds version v of item for the scope's admins with the
+// scope's policy k, both on the server's state now.
+func (f *fx) newVersion(item [16]byte, scope string, v uint64, tier items.Tier, content []byte, author *identity.Identity) items.Built {
 	f.t.Helper()
-	sv, err := ver.Sign(author)
+	k, admins := uint8(1), f.admins()
+	if f.s.cur != nil {
+		k, admins = f.s.cur.Policy(scope, uint8(tier)).K, nil
+		for _, id := range f.s.cur.ScopeAdmins(scope) {
+			admins = append(admins, f.s.cur.Members[id].Public)
+		}
+	}
+	b, err := items.NewVersion(testTeam, item, scope, v, tier, content, k, admins, author)
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	return proto.PutVersion{Version: sv.Marshal(), W: ver.W, EditApproval: edit}.Marshal()
+	return b
+}
+
+// putReq is the PutVersion of b, editing under the grant id edit (nil:
+// none).
+func (f *fx) putReq(b items.Built, edit *[16]byte) []byte {
+	f.t.Helper()
+	r := proto.PutVersion{Version: b.Signed.Marshal(), Def: b.Def.Marshal(), W: b.Version.W}
+	for _, s := range b.Shares {
+		r.Shares = append(r.Shares, s.Marshal())
+	}
+	if edit != nil {
+		r.EditGrant = *edit
+	}
+	return r.Marshal()
+}
+
+// recFor is id's epoch-0 share record in b (zero if it holds none).
+func recFor(b items.Built, id *identity.Identity) items.ShareRecord {
+	for _, s := range b.Shares {
+		if r, err := items.UnmarshalShareRecord(s.Body); err == nil && r.Holder == kid(id) {
+			return r
+		}
+	}
+	return items.ShareRecord{}
 }
 
 // approve has approver approve grantee for ver, posts it, and returns the
 // signed approval.
-func (f *fx) approve(ver items.Version, approver, grantee *identity.Identity, uses uint32, rights uint8, d time.Duration) (wire.Signed, [16]byte) {
+func (f *fx) approve(ver items.Built, approver, grantee *identity.Identity, uses uint32, rights uint8, d time.Duration) (wire.Signed, [16]byte) {
 	f.t.Helper()
 	s, envs, id := f.mkApprovalEnv(ver, approver, grantee, uses, rights, d)
 	f.ok(f.sess(approver), proto.TypePostApproval, proto.Reasoned{Signed: s.Marshal(), Envelopes: envs}.Marshal())
@@ -434,28 +468,18 @@ func (f *fx) approve(ver items.Version, approver, grantee *identity.Identity, us
 
 // mkApproval is mkApprovalEnv without the reason envelopes (posted so, the
 // reason is unreadable to everyone, which the server accepts).
-func (f *fx) mkApproval(ver items.Version, approver, grantee *identity.Identity, uses uint32, rights uint8, d time.Duration) (wire.Signed, [16]byte) {
+func (f *fx) mkApproval(ver items.Built, approver, grantee *identity.Identity, uses uint32, rights uint8, d time.Duration) (wire.Signed, [16]byte) {
 	s, _, id := f.mkApprovalEnv(ver, approver, grantee, uses, rights, d)
 	return s, id
 }
 
 // mkApprovalEnv builds an approval whose reason "on call" is sealed to the
 // grantee and the scope's admins, with its envelopes.
-func (f *fx) mkApprovalEnv(ver items.Version, approver, grantee *identity.Identity, uses uint32, rights uint8, d time.Duration) (wire.Signed, []items.Envelope, [16]byte) {
+// The grantee's request is stored directly (storeRequest).
+func (f *fx) mkApprovalEnv(ver items.Built, approver, grantee *identity.Identity, uses uint32, rights uint8, d time.Duration) (wire.Signed, []items.Envelope, [16]byte) {
 	f.t.Helper()
-	var id [16]byte
-	rand.Read(id[:])
-	now := f.clk.Now()
-	app := items.Approval{GrantID: id, NotBefore: now.Add(-time.Minute).Unix(), NotAfter: now.Add(d).Unix(), Uses: uses, Rights: rights}
-	envs, err := items.SealApprovalReason(f.s.cur, ver, kid(approver), grantee.Public(), &app, "on call")
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	s, err := items.Approve(ver, approver, grantee.Public(), app)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	return s, envs, id
+	rid := f.storeRequest(grantee, ver.Version.ItemID)
+	return f.mkApprovalFor(ver, approver, grantee, rid, f.clk.Now().Add(-time.Minute).Unix(), uses, rights, d)
 }
 
 func (f *fx) fetchW(id *identity.Identity, grant [16]byte) ([]byte, *proto.Error) {
@@ -722,11 +746,11 @@ func TestFetchWRules(t *testing.T) {
 	if perr != nil {
 		t.Fatal(perr)
 	}
-	if bytes.Contains(sealed, ver.W) {
+	if bytes.Contains(sealed, ver.Version.W) {
 		t.Fatal("W in the clear")
 	}
 	w, err := f.m1.Open(proto.InfoW, sealed)
-	if err != nil || !bytes.Equal(w, ver.W) {
+	if err != nil || !bytes.Equal(w, ver.Version.W) {
 		t.Fatalf("grantee opens W: %v", err)
 	}
 	for _, other := range []*identity.Identity{f.m2, f.f1, f.f2} {
@@ -769,26 +793,24 @@ func TestFetchWRules(t *testing.T) {
 	// reached the store some other way.
 	self, sid := f.mkApproval(ver, f.f1, f.f1, 5, items.RightsUse, time.Hour)
 	f.refused(f.sess(f.f1), proto.TypePostApproval, proto.Reasoned{Signed: self.Marshal()}.Marshal(), proto.CodeSelfApproval)
-	if err := f.s.st.PutApproval(grantRecord(t, self)); err != nil {
-		t.Fatal(err)
-	}
+	f.putGrant(self)
 	if _, perr := f.fetchW(f.f1, sid); perr == nil || perr.Code != proto.CodeSelfApproval {
 		t.Fatalf("self-approved: %v", perr)
 	}
 	// An approval from a non-admin is refused.
-	bad, _ := f.mkApprovalBy(ver, f.m2, f.m1)
+	bad, _ := f.mkApprovalBy(ver.Version, f.m2, f.m1)
 	f.refused(f.sess(f.m2), proto.TypePostApproval, proto.Reasoned{Signed: bad.Marshal()}.Marshal(), proto.CodeNotAdmin)
 }
 
 // mkApprovalBy forges an approval by a non-admin (who holds no share): it
 // signs the body directly.
 func (f *fx) mkApprovalBy(ver items.Version, signer, grantee *identity.Identity) (wire.Signed, [16]byte) {
-	var id [16]byte
-	rand.Read(id[:])
-	share, _ := identity.SealTo(grantee.Public().Enc, "x", make([]byte, 32))
+	rid := f.storeRequest(grantee, ver.ItemID)
+	id := items.GrantIDFor(ver.TeamID, rid, ver.ItemID, kid(grantee), ver.V)
+	share, _ := identity.SealTo(grantee.Public().Enc, "x", make([]byte, 33))
 	now := f.clk.Now()
-	app := items.Approval{GrantID: id, TeamID: ver.TeamID, ItemID: ver.ItemID, V: ver.V, Tier: ver.Tier, Scope: ver.Scope,
-		Grantee: kid(grantee), NotBefore: now.Add(-time.Minute).Unix(), NotAfter: now.Add(time.Hour).Unix(),
+	app := items.Approval{GrantID: id, RequestID: rid, TeamID: ver.TeamID, ItemID: ver.ItemID, V: ver.V, Tier: ver.Tier, Scope: ver.Scope,
+		Grantee: kid(grantee), K: 1, NotBefore: now.Add(-time.Minute).Unix(), NotAfter: now.Add(time.Hour).Unix(),
 		Uses: 1, Rights: items.RightsUse, ReasonC: make([]byte, 61), Approver: kid(signer), ShareToGrantee: share}
 	return wire.Sign(signer.Sign, items.DomainApproval, app.Marshal()), id
 }
@@ -806,11 +828,8 @@ func TestFetchWRefusesSupersededVersion(t *testing.T) {
 	if _, perr := f.fetchW(f.m1, unl); perr != nil {
 		t.Fatal(perr)
 	}
-	v2, err := items.NewVersion(testTeam, item, "ops", 2, items.TierStandard, []byte("edited"), f.admins(), f.f1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.ok(f.sess(f.f1), proto.TypePutVersion, f.putReq(v2, f.f1, nil))
+	v2 := f.newVersion(item, "ops", 2, items.TierStandard, []byte("edited"), f.f1)
+	f.ok(f.sess(f.f1), proto.TypePutVersion, f.putReq(v2, nil))
 	for _, g := range [][16]byte{once, unl} {
 		if _, perr := f.fetchW(f.m1, g); perr == nil || perr.Code != proto.CodeSuperseded {
 			t.Fatalf("grant for v1 after v2: %v, want CodeSuperseded", perr)
@@ -1050,11 +1069,8 @@ func TestPutVersionCreationUnique(t *testing.T) {
 	item := [16]byte{0x20}
 	f.putItem(item, "ops", items.TierStandard)
 	for _, scope := range []string{"ops", "eng"} {
-		ver, err := items.NewVersion(testTeam, item, scope, 1, items.TierStandard, []byte("other"), f.admins(), f.f2)
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.refused(f.sess(f.f2), proto.TypePutVersion, f.putReq(ver, f.f2, nil), proto.CodeConflict)
+		ver := f.newVersion(item, scope, 1, items.TierStandard, []byte("other"), f.f2)
+		f.refused(f.sess(f.f2), proto.TypePutVersion, f.putReq(ver, nil), proto.CodeConflict)
 	}
 }
 
@@ -1067,11 +1083,7 @@ func TestConcurrentEdits(t *testing.T) {
 	f.putItem(item, "ops", items.TierStandard)
 	reqs := make([][]byte, 2)
 	for i, who := range []*identity.Identity{f.f1, f.f2} {
-		ver, err := items.NewVersion(testTeam, item, "ops", 2, items.TierStandard, []byte{byte(i)}, f.admins(), who)
-		if err != nil {
-			t.Fatal(err)
-		}
-		reqs[i] = f.putReq(ver, who, nil)
+		reqs[i] = f.putReq(f.newVersion(item, "ops", 2, items.TierStandard, []byte{byte(i)}, who), nil)
 	}
 	var wg sync.WaitGroup
 	errs := make([]*proto.Error, 2)
@@ -1100,34 +1112,58 @@ func TestEditApprovalSingleUse(t *testing.T) {
 	f.team()
 	item := [16]byte{0x22}
 	v1 := f.putItem(item, "ops", items.TierStandard)
-	app, g := f.approve(v1, f.f2, f.m1, 1, items.RightsEdit, time.Hour)
+	_, g := f.approve(v1, f.f2, f.m1, 1, items.RightsEdit, time.Hour)
 
 	// Without the approval the member cannot upload.
-	v2, err := items.NewVersion(testTeam, item, "ops", 2, items.TierStandard, []byte("edited"), f.admins(), f.m1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.refused(f.sess(f.m1), proto.TypePutVersion, f.putReq(v2, f.m1, nil), proto.CodeNoGrant)
+	v2 := f.newVersion(item, "ops", 2, items.TierStandard, []byte("edited"), f.m1)
+	f.refused(f.sess(f.m1), proto.TypePutVersion, f.putReq(v2, nil), proto.CodeNoGrant)
 	// With it: accepted, and the edit is recorded as used.
-	f.ok(f.sess(f.m1), proto.TypePutVersion, f.putReq(v2, f.m1, app.Marshal()))
+	f.ok(f.sess(f.m1), proto.TypePutVersion, f.putReq(v2, &g))
 	if gr, _ := f.s.st.Grant(g); !gr.EditUsed {
 		t.Fatal("edit not marked used")
 	}
-	// The same approval does not carry a second upload.
-	v3, err := items.NewVersion(testTeam, item, "ops", 3, items.TierStandard, []byte("again"), f.admins(), f.m1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, perr, _ := call(t, f.s, f.sess(f.m1), proto.TypePutVersion, f.putReq(v3, f.m1, app.Marshal())); perr == nil {
+	// The same grant does not carry a second upload.
+	v3 := f.newVersion(item, "ops", 3, items.TierStandard, []byte("again"), f.m1)
+	if _, perr, _ := call(t, f.s, f.sess(f.m1), proto.TypePutVersion, f.putReq(v3, &g)); perr == nil {
 		t.Fatal("edit approval used twice")
 	}
 	// A revoked edit grant does not carry an upload either.
-	app2, g2 := f.approve(v2, f.f2, f.m1, 1, items.RightsEdit, time.Hour)
+	_, g2 := f.approve(v2, f.f2, f.m1, 1, items.RightsEdit, time.Hour)
 	f.ok(f.sess(f.f2), proto.TypeRevoke, proto.GrantID{ID: g2}.Marshal())
-	f.refused(f.sess(f.m1), proto.TypePutVersion, f.putReq(v3, f.m1, app2.Marshal()), proto.CodeRevoked)
-	// An approval that is not the stored one (same id, other bytes) is refused.
-	forged, _ := f.mkApproval(v2, f.f2, f.m1, 1, items.RightsEdit, time.Hour)
-	f.refused(f.sess(f.m1), proto.TypePutVersion, f.putReq(v3, f.m1, forged.Marshal()), proto.CodeNoGrant)
+	f.refused(f.sess(f.m1), proto.TypePutVersion, f.putReq(v3, &g2), proto.CodeRevoked)
+	// A grant id the server does not hold is refused.
+	unknown := [16]byte{0x77}
+	f.refused(f.sess(f.m1), proto.TypePutVersion, f.putReq(v3, &unknown), proto.CodeNoGrant)
+	// Another member's edit grant does not carry this member's upload.
+	_, g3 := f.approve(v2, f.f2, f.m2, 1, items.RightsEdit, time.Hour)
+	f.refused(f.sess(f.m1), proto.TypePutVersion, f.putReq(v3, &g3), proto.CodeNotAdmin)
+}
+
+// TestPutVersionEditGrantCorrupt: an edit grant the store cannot read is
+// an internal error, not "no such grant".
+func TestPutVersionEditGrantCorrupt(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	item := [16]byte{0x25}
+	v1 := f.putItem(item, "ops", items.TierStandard)
+	_, g := f.approve(v1, f.f2, f.m1, 1, items.RightsEdit, time.Hour)
+	var path string
+	filepath.WalkDir(f.dir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && d.Name() == "a-00000000000000000000" && filepath.Base(filepath.Dir(p)) == hex.EncodeToString(g[:]) {
+			path = p
+		}
+		return nil
+	})
+	if path == "" {
+		t.Fatal("grant file not found")
+	}
+	if err := os.WriteFile(path, []byte{1, 2, 3}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v2 := f.newVersion(item, "ops", 2, items.TierStandard, []byte("edited"), f.m1)
+	f.refused(f.sess(f.m1), proto.TypePutVersion, f.putReq(v2, &g), proto.CodeInternal)
+	unknown := [16]byte{0x78}
+	f.refused(f.sess(f.m1), proto.TypePutVersion, f.putReq(v2, &unknown), proto.CodeNoGrant)
 }
 
 // TestPutVersionAdminSetChanged (N10): a version built for the old admin
@@ -1135,32 +1171,119 @@ func TestEditApprovalSingleUse(t *testing.T) {
 func TestPutVersionAdminSetChanged(t *testing.T) {
 	f := newFx(t)
 	f.team()
-	ver, err := items.NewVersion(testTeam, [16]byte{0x23}, "ops", 1, items.TierStandard, []byte("x"), f.admins(), f.f1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ver := f.newVersion([16]byte{0x23}, "ops", 1, items.TierStandard, []byte("x"), f.f1)
 	f.apply(mkEntry(teamlog.KindScopeAdminAdd, teamlog.ScopeAdminChange{Header: f.header(), Scope: "ops", Key: kid(f.m1)}.Marshal(), f.f1, f.f2))
-	perr := f.refused(f.sess(f.f1), proto.TypePutVersion, f.putReq(ver, f.f1, nil), proto.CodeAdminSetChanged)
+	perr := f.refused(f.sess(f.f1), proto.TypePutVersion, f.putReq(ver, nil), proto.CodeAdminSetChanged)
 	if !perr.Retryable() {
 		t.Fatal("not retryable")
+	}
+	// Built for the new admin set but the old policy k: rebuilt too.
+	ver = f.newVersion([16]byte{0x23}, "ops", 1, items.TierStandard, []byte("x"), f.f1)
+	f.setPolicy("ops", items.TierStandard, 2)
+	f.refused(f.sess(f.f1), proto.TypePutVersion, f.putReq(ver, nil), proto.CodeAdminSetChanged)
+	f.ok(f.sess(f.f1), proto.TypePutVersion, f.putReq(f.newVersion([16]byte{0x23}, "ops", 1, items.TierStandard, []byte("x"), f.f1), nil))
+}
+
+// setPolicy sets the approval k of (scope, tier), signed by the two team
+// admins.
+func (f *fx) setPolicy(scope string, tier items.Tier, k uint8) {
+	f.t.Helper()
+	p := f.st.Policy(scope, uint8(tier))
+	body := teamlog.PolicySet{Header: f.header(), Scope: scope, Tier: uint8(tier), K: k, Ceiling: p.Ceiling, ReasonRequired: p.ReasonRequired}
+	f.apply(mkEntry(teamlog.KindPolicySet, body.Marshal(), f.f1, f.f2))
+}
+
+// getShare is the caller's GetShare of item's current version.
+func (f *fx) getShare(id *identity.Identity, item [16]byte) (proto.MyShare, *proto.Error) {
+	f.t.Helper()
+	resp, perr, _ := call(f.t, f.s, f.sess(id), proto.TypeGetShare, proto.GetVersion{ItemID: item}.Marshal())
+	if perr != nil {
+		return proto.MyShare{}, perr
+	}
+	ms, err := proto.UnmarshalMyShare(resp)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return ms, nil
+}
+
+// TestPutVersionShares: a scope whose policy k is 2 stores a 2-of-3 share
+// set with the version, and GetShare returns each admin its own record
+// only.
+func TestPutVersionShares(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	f.apply(mkEntry(teamlog.KindScopeAdminAdd, teamlog.ScopeAdminChange{Header: f.header(), Scope: "ops", Key: kid(f.m1)}.Marshal(), f.f1, f.f2))
+	f.setPolicy("ops", items.TierStandard, 2)
+	item := [16]byte{0x41}
+	b := f.putItem(item, "ops", items.TierStandard)
+	if b.Def.K != 2 || len(b.Def.Holders) != 3 {
+		t.Fatalf("def %+v", b.Def)
+	}
+	stored, err := f.s.st.GetVersion(item, 1)
+	if err != nil || !bytes.Equal(stored.Def, b.Def.Marshal()) || len(stored.Shares) != 3 {
+		t.Fatalf("stored def/records: %d %v", len(stored.Shares), err)
+	}
+	for _, id := range []*identity.Identity{f.f1, f.f2, f.m1} {
+		ms, perr := f.getShare(id, item)
+		if perr != nil {
+			t.Fatalf("%x: %v", kid(id), perr)
+		}
+		if ms.Epoch != 0 || !bytes.Equal(ms.Def, b.Def.Marshal()) {
+			t.Fatalf("epoch %d or def differs", ms.Epoch)
+		}
+		sr, err := wire.UnmarshalSigned(ms.Share)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, err := items.VerifyShareRecord(testTeam, sr, b.Def, f.f1.Public().Sign, kid(f.f1))
+		if err != nil || rec.Holder != kid(id) {
+			t.Fatalf("another holder's record served (%v)", err)
+		}
+		if _, err := items.ShareOf(b.Version, b.Def, rec, id); err != nil {
+			t.Fatalf("own share does not open: %v", err)
+		}
+	}
+	// A version that does not carry a record per holder is refused.
+	short := f.newVersion([16]byte{0x42}, "ops", 1, items.TierStandard, []byte("x"), f.f1)
+	short.Shares = short.Shares[:2]
+	f.refused(f.sess(f.f1), proto.TypePutVersion, f.putReq(short, nil), proto.CodeRefused)
+}
+
+// TestGetShareNotHolder: a member who is not an admin of the scope, a
+// member of another scope, and an unknown item all get CodeNotFound.
+func TestGetShareNotHolder(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	item := [16]byte{0x43}
+	f.putItem(item, "ops", items.TierStandard)
+	f.addMember(f.m3, "m3", "eng")
+	for _, id := range []*identity.Identity{f.m1, f.m2, f.m3} {
+		if _, perr := f.getShare(id, item); perr == nil || perr.Code != proto.CodeNotFound {
+			t.Fatalf("%x: %v", kid(id), perr)
+		}
+	}
+	if _, perr := f.getShare(f.f1, [16]byte{0x44}); perr == nil || perr.Code != proto.CodeNotFound {
+		t.Fatalf("unknown item: %v", perr)
+	}
+	if _, perr := f.getShare(f.f1, item); perr != nil {
+		t.Fatalf("holder: %v", perr)
 	}
 }
 
 func TestPutVersionChecksW(t *testing.T) {
 	f := newFx(t)
 	f.team()
-	ver, err := items.NewVersion(testTeam, [16]byte{0x24}, "ops", 1, items.TierStandard, []byte("x"), f.admins(), f.f1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sv, _ := ver.Sign(f.f1)
-	bad := slices.Clone(ver.W)
-	bad[0] ^= 1
-	f.refused(f.sess(f.f1), proto.TypePutVersion, proto.PutVersion{Version: sv.Marshal(), W: bad}.Marshal(), proto.CodeMalformed)
+	b := f.newVersion([16]byte{0x24}, "ops", 1, items.TierStandard, []byte("x"), f.f1)
+	ver, sv := b.Version, b.Signed
+	badW := b
+	badW.Version.W = slices.Clone(ver.W)
+	badW.Version.W[0] ^= 1
+	f.refused(f.sess(f.f1), proto.TypePutVersion, f.putReq(badW, nil), proto.CodeMalformed)
 	// Another member cannot upload someone else's signed version.
-	f.refused(f.sess(f.f2), proto.TypePutVersion, proto.PutVersion{Version: sv.Marshal(), W: ver.W}.Marshal(), proto.CodeRefused)
+	f.refused(f.sess(f.f2), proto.TypePutVersion, f.putReq(b, nil), proto.CodeRefused)
 	// GetVersion: a scope member reads it, a member of another scope does not.
-	f.ok(f.sess(f.f1), proto.TypePutVersion, proto.PutVersion{Version: sv.Marshal(), W: ver.W}.Marshal())
+	f.ok(f.sess(f.f1), proto.TypePutVersion, f.putReq(b, nil))
 	resp := f.ok(f.sess(f.m1), proto.TypeGetVersion, proto.GetVersion{ItemID: ver.ItemID}.Marshal())
 	if b, _ := proto.UnmarshalBlob(resp, proto.MaxFrame); !bytes.Equal(b.Data, sv.Marshal()) || bytes.Contains(resp, ver.W) {
 		t.Fatal("GetVersion")
@@ -1357,15 +1480,21 @@ func TestPostRequestDelivered(t *testing.T) {
 	}
 }
 
-// grantRecord is the store record of a signed approval (to put one in the
-// store directly, bypassing PostApproval's checks).
-func grantRecord(t testing.TB, s wire.Signed) store.Grant {
-	t.Helper()
+// putGrant stores a complete grant of one signed approval directly,
+// bypassing PostApproval's checks.
+func (f *fx) putGrant(s wire.Signed) {
+	f.t.Helper()
 	app, err := items.UnmarshalApproval(s.Body)
 	if err != nil {
-		t.Fatal(err)
+		f.t.Fatal(err)
 	}
-	return store.Grant{ID: app.GrantID, ItemID: app.ItemID, Grantee: app.Grantee, Approval: s.Marshal()}
+	g := store.Grant{ItemID: app.ItemID, RequestID: app.RequestID, Grantee: app.Grantee, V: app.V, Epoch: app.Epoch, Scope: app.Scope, NotAfter: app.NotAfter, Created: f.clk.Now().Unix()}
+	if _, err := f.s.st.AddApproval(app.GrantID, g, store.StoredApproval{Signed: s.Marshal()}); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := f.s.st.MarkComplete(app.GrantID); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 // TestStrangerSessionsCapped: keys that are neither members nor witnesses
@@ -1540,7 +1669,7 @@ func TestMailboxBounded(t *testing.T) {
 	// Fill both admins' mailboxes with requests.
 	f.s.maxMailbox = max(f.s.st.MailCount(kid(f.f1)), f.s.st.MailCount(kid(f.f2))) + 2
 	post := func(i byte) *proto.Error {
-		req, err := items.NewRequest(f.m1, items.Request{RequestID: [16]byte{i}, ItemID: ver.ItemID, Want: time.Hour})
+		req, err := items.NewRequest(f.m1, items.Request{RequestID: [16]byte{i}, ItemID: ver.Version.ItemID, Want: time.Hour})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1997,33 +2126,27 @@ func TestEditGrantMarkedBeforeVersion(t *testing.T) {
 	f.team()
 	item := [16]byte{0x23}
 	v1 := f.putItem(item, "ops", items.TierStandard)
-	app, g := f.approve(v1, f.f2, f.m1, 1, items.RightsEdit, time.Hour)
-	v2, err := items.NewVersion(testTeam, item, "ops", 2, items.TierStandard, []byte("edited"), f.admins(), f.m1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, g := f.approve(v1, f.f2, f.m1, 1, items.RightsEdit, time.Hour)
+	v2 := f.newVersion(item, "ops", 2, items.TierStandard, []byte("edited"), f.m1)
 	defer func() { storeFail = nil }()
 	// The mark fails: nothing is stored.
 	storeFail = func(op string) bool { return op == "mark-edit" }
-	f.refused(f.sess(f.m1), proto.TypePutVersion, f.putReq(v2, f.m1, app.Marshal()), proto.CodeInternal)
+	f.refused(f.sess(f.m1), proto.TypePutVersion, f.putReq(v2, &g), proto.CodeInternal)
 	if v := f.s.st.CurrentV(item); v != 1 {
 		t.Fatalf("version %d stored although its edit grant could not be marked", v)
 	}
 	// The version write fails after the mark: the mark is given back.
 	storeFail = func(op string) bool { return op == "put-version" }
-	f.refused(f.sess(f.m1), proto.TypePutVersion, f.putReq(v2, f.m1, app.Marshal()), proto.CodeInternal)
+	f.refused(f.sess(f.m1), proto.TypePutVersion, f.putReq(v2, &g), proto.CodeInternal)
 	if gr, _ := f.s.st.Grant(g); gr.EditUsed || f.s.st.CurrentV(item) != 1 {
 		t.Fatalf("after a failed version write: edit used %v, version %d", gr.EditUsed, f.s.st.CurrentV(item))
 	}
 	// The write fails after the version reached its place: the edit stays
 	// spent (fail closed), whatever the error.
-	v3, err := items.NewVersion(testTeam, item, "ops", 2, items.TierStandard, []byte("edited too"), f.admins(), f.m1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	app3, g3 := f.approve(v1, f.f2, f.m1, 1, items.RightsEdit, time.Hour)
+	v3 := f.newVersion(item, "ops", 2, items.TierStandard, []byte("edited too"), f.m1)
+	_, g3 := f.approve(v1, f.f2, f.m1, 1, items.RightsEdit, time.Hour)
 	storeFail = func(op string) bool { return op == "put-version-written" }
-	f.refused(f.sess(f.m1), proto.TypePutVersion, f.putReq(v3, f.m1, app3.Marshal()), proto.CodeInternal)
+	f.refused(f.sess(f.m1), proto.TypePutVersion, f.putReq(v3, &g3), proto.CodeInternal)
 	if gr, _ := f.s.st.Grant(g3); !gr.EditUsed {
 		t.Fatal("the edit was given back although the version may be stored")
 	}
@@ -2031,7 +2154,7 @@ func TestEditGrantMarkedBeforeVersion(t *testing.T) {
 	if f.s.st.CurrentV(item) != 2 {
 		t.Fatalf("version %d", f.s.st.CurrentV(item))
 	}
-	_, _ = v2, app
+	_ = v2
 }
 
 // TestEditGrantMarkedBeforeVersionRetry: after a not-written failure the
@@ -2041,17 +2164,52 @@ func TestEditGrantMarkedBeforeVersionRetry(t *testing.T) {
 	f.team()
 	item := [16]byte{0x24}
 	v1 := f.putItem(item, "ops", items.TierStandard)
-	app, g := f.approve(v1, f.f2, f.m1, 1, items.RightsEdit, time.Hour)
-	v2, err := items.NewVersion(testTeam, item, "ops", 2, items.TierStandard, []byte("edited"), f.admins(), f.m1)
+	_, g := f.approve(v1, f.f2, f.m1, 1, items.RightsEdit, time.Hour)
+	v2 := f.newVersion(item, "ops", 2, items.TierStandard, []byte("edited"), f.m1)
+	defer func() { storeFail = nil }()
+	storeFail = func(op string) bool { return op == "put-version" }
+	f.refused(f.sess(f.m1), proto.TypePutVersion, f.putReq(v2, &g), proto.CodeInternal)
+	storeFail = nil
+	f.ok(f.sess(f.m1), proto.TypePutVersion, f.putReq(v2, &g))
+	if gr, _ := f.s.st.Grant(g); !gr.EditUsed || f.s.st.CurrentV(item) != 2 {
+		t.Fatal("edit not recorded")
+	}
+}
+
+// TestGrantBoundToDef: the approvals needed are counted with the stored
+// share definition's K, not the approvals' claim. With the policy below
+// the epoch's K (a later weakening, simulated on the server's state), one
+// admin's approval re-signed to claim K 1 is refused, and a grant of it
+// slipped into the store releases no W.
+func TestGrantBoundToDef(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	f.apply(mkEntry(teamlog.KindScopeAdminAdd, teamlog.ScopeAdminChange{Header: f.header(), Scope: "ops", Key: kid(f.m1)}.Marshal(), f.f1, f.f2))
+	f.setPolicy("ops", items.TierStandard, 2)
+	item := [16]byte{0x44}
+	b := f.putItem(item, "ops", items.TierStandard)
+	if b.Def.K != 2 {
+		t.Fatalf("def K %d", b.Def.K)
+	}
+	f.s.mu.Lock()
+	ns := f.s.cur.Clone()
+	delete(ns.Policies, teamlog.PolicyKey{Scope: "ops", Tier: uint8(items.TierStandard)})
+	f.s.cur = ns
+	f.s.mu.Unlock()
+
+	honest, _ := f.mkApproval(b, f.f1, f.m2, 0, items.RightsUse, time.Hour)
+	app, err := items.UnmarshalApproval(honest.Body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { storeFail = nil }()
-	storeFail = func(op string) bool { return op == "put-version" }
-	f.refused(f.sess(f.m1), proto.TypePutVersion, f.putReq(v2, f.m1, app.Marshal()), proto.CodeInternal)
-	storeFail = nil
-	f.ok(f.sess(f.m1), proto.TypePutVersion, f.putReq(v2, f.m1, app.Marshal()))
-	if gr, _ := f.s.st.Grant(g); !gr.EditUsed || f.s.st.CurrentV(item) != 2 {
-		t.Fatal("edit not recorded")
+	app.K = 1
+	claim := wire.Sign(f.f1.Sign, items.DomainApproval, app.Marshal())
+	f.refused(f.sess(f.f1), proto.TypePostApproval, proto.Reasoned{Signed: claim.Marshal()}.Marshal(), proto.CodeRefused)
+	if _, err := f.s.st.Grant(app.GrantID); err == nil {
+		t.Fatal("the K 1 claim was stored")
+	}
+	f.putGrant(claim)
+	if _, perr := f.fetchW(f.m2, app.GrantID); perr == nil {
+		t.Fatal("W released for one approval of a K 2 version")
 	}
 }

@@ -56,7 +56,7 @@ const (
 	maxReasonC = commitSize + nonceSize + maxReason + tagSize
 
 	// EnvelopeBoxSize is the exact size of one envelope's sealed k.
-	EnvelopeBoxSize = shareSize
+	EnvelopeBoxSize = keyBoxSize
 	// MaxEnvelopes caps the envelopes of one request or approval: every
 	// admin of a scope (MaxShares) plus the grantee.
 	MaxEnvelopes = MaxShares + 1
@@ -275,15 +275,18 @@ func SealRequestReason(st *teamlog.State, teamID [16]byte, scope string, request
 	return envs, nil
 }
 
-// SealApprovalReason seals reason for app (whose GrantID is set) of ver,
-// by approver for grantee, to the grantee and the admins of ver's scope on
-// st. It sets app's ReasonC and the fields its context binds (TeamID,
-// ItemID, V, Tier, Scope, Grantee, Approver), as Approve does; Approve
-// refuses to sign it as another approver or for another grantee.
+// SealApprovalReason seals reason for app (whose RequestID is set) of
+// ver, by approver for grantee, to the grantee and the admins of ver's
+// scope on st. It sets app's ReasonC and the fields its context binds
+// (TeamID, ItemID, V, Tier, Scope, Grantee, Approver, and GrantID =
+// GrantIDFor(team, app.RequestID, item, grantee, V)), as Approve does: the
+// reason opens only in the approval Approve signs from app for the same
+// approver and grantee.
 func SealApprovalReason(st *teamlog.State, ver Version, approver [32]byte, grantee identity.Public, app *Approval, reason string) ([]Envelope, error) {
 	a := *app
 	a.TeamID, a.ItemID, a.V, a.Tier, a.Scope = ver.TeamID, ver.ItemID, ver.V, ver.Tier, ver.Scope
 	a.Grantee, a.Approver = wire.KeyID(grantee.Sign), approver
+	a.GrantID = GrantIDFor(ver.TeamID, a.RequestID, ver.ItemID, a.Grantee, ver.V)
 	c, envs, err := SealReason(reason, a.ReasonContext(), ReasonRecipients(st, ver.Scope, grantee))
 	if err != nil {
 		return nil, err

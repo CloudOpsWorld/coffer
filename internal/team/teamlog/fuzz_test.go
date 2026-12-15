@@ -36,6 +36,7 @@ func FuzzUnmarshalEntry(f *testing.F) {
 		memberRemove(st, ks[2], "eng", A, A, B),
 		witnessSet(st, w.genesis.Witnesses, 2, A, A, B),
 		mkEntry(KindNodeSet, NodeSet{Header: header(st, A), Nodes: w.genesis.Nodes}.Marshal(), A.id.Sign, B.id.Sign),
+		policySet(st, "eng", TierSensitive, 2, 3600, true, A, A, B),
 	} {
 		f.Add(e.Marshal())
 	}
@@ -97,4 +98,29 @@ func check(t *testing.T, st *State, prefix []Entry, e Entry) {
 	if err != nil || !bytes.Equal(d.Marshal(), e.Marshal()) {
 		t.Fatalf("accepted entry not canonical: %v", err)
 	}
+}
+
+func FuzzPolicySetBody(f *testing.F) {
+	h := Header{TeamID: testTeam, Seq: 3, Prev: [32]byte{9}, Proposer: [32]byte{7}}
+	for _, p := range []PolicySet{
+		{Header: h, Scope: "ops", Tier: TierSensitive, K: 2, Ceiling: 3600, ReasonRequired: true},
+		{Header: h, Scope: "eng", Tier: TierStandard, K: 1},
+		{Header: h, Scope: "", Tier: 0xff, K: 0xff, Ceiling: ^uint64(0)},
+	} {
+		f.Add(p.Marshal())
+	}
+	f.Add([]byte{})
+	f.Add(make([]byte, headerLen+4))
+	f.Fuzz(func(t *testing.T, b []byte) {
+		var p PolicySet
+		if err := p.Unmarshal(b); err != nil {
+			if p != (PolicySet{}) {
+				t.Fatal("failed Unmarshal changed its target")
+			}
+			return
+		}
+		if !bytes.Equal(p.Marshal(), b) {
+			t.Fatalf("not canonical: %x", b)
+		}
+	})
 }

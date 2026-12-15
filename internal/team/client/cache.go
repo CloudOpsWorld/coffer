@@ -7,24 +7,26 @@ import (
 	"coffer/internal/secmem"
 )
 
-// Grant is one grant this member holds (spec §6.4): the signed approval
+// Grant is one grant this member holds (spec §6.4): its signed approvals
 // and the signed version it covers, and, once used, the cached parts that
-// let the item open offline until NotAfter: A (a_v, opened from the
-// approval) and SealedW (W_v as the server released it, sealed to this
-// member). One-use grants never cache their parts: each use fetches W.
+// let the item open offline until NotAfter: A (a_v, combined from the
+// approvals' shares) and SealedW (W_v as the server released it, sealed to
+// this member). One-use grants never cache their parts: each use fetches
+// W.
 type Grant struct {
-	GrantID  [16]byte
-	ItemID   [16]byte
-	V        uint64
-	Scope    string
-	Tier     uint8
-	Rights   uint8
-	Uses     uint32
-	NotAfter int64  // Unix seconds, wall clock
-	Approval []byte // the signed approval
-	// Envelopes is this member's envelope of the approval reason's key
-	// (an items.EncodeEnvelopes list, R40a); nil if none came.
-	Envelopes []byte
+	GrantID   [16]byte
+	ItemID    [16]byte
+	V         uint64
+	Scope     string
+	Tier      uint8
+	Rights    uint8
+	Uses      uint32
+	NotAfter  int64    // Unix seconds, wall clock: the earliest of the approvals'
+	Approvals [][]byte // the signed approvals
+	// Envelopes is parallel to Approvals: for each approval, this
+	// member's envelope of its reason's key (an items.EncodeEnvelopes
+	// list, R40a); nil if none came.
+	Envelopes [][]byte
 	Version   []byte
 	A         []byte // secret; nil until cached
 	SealedW   []byte // nil until cached
@@ -39,8 +41,20 @@ func (g *Grant) Cacheable() bool { return g.Uses == 0 }
 // public returns g without its secret parts.
 func (g Grant) public() Grant {
 	g.A, g.SealedW = nil, nil
-	g.Approval, g.Version, g.Envelopes = slices.Clone(g.Approval), slices.Clone(g.Version), slices.Clone(g.Envelopes)
+	g.Approvals, g.Version, g.Envelopes = cloneList(g.Approvals), slices.Clone(g.Version), cloneList(g.Envelopes)
 	return g
+}
+
+// cloneList copies a list and each of its elements.
+func cloneList(l [][]byte) [][]byte {
+	if l == nil {
+		return nil
+	}
+	out := make([][]byte, len(l))
+	for i, b := range l {
+		out[i] = slices.Clone(b)
+	}
+	return out
 }
 
 // Cache is the member's grant cache in memory. The agent loads it from the

@@ -244,9 +244,12 @@ func (c *Client) Describe(st *teamlog.State, e teamlog.Entry) string {
 		var b teamlog.ScopeChange
 		if b.Unmarshal(e.Body) == nil {
 			if e.Kind == teamlog.KindScopeCreate {
+				if keptPolicies(st, b.Scope) {
+					return fmt.Sprintf("create scope %q (re-creates a deleted scope: its kept approval policies apply)", b.Scope)
+				}
 				return fmt.Sprintf("create scope %q", b.Scope)
 			}
-			return fmt.Sprintf("delete scope %q", b.Scope)
+			return fmt.Sprintf("delete scope %q (its items stay on the server; its approval policies are kept and apply again if it is re-created)", b.Scope)
 		}
 	case teamlog.KindNodeSet:
 		var b teamlog.NodeSet
@@ -258,8 +261,111 @@ func (c *Client) Describe(st *teamlog.State, e teamlog.Entry) string {
 		if b.Unmarshal(e.Body) == nil {
 			return describeWitnesses(st, b.Witnesses, b.Quorum)
 		}
+	case teamlog.KindPolicySet:
+		var b teamlog.PolicySet
+		if b.Unmarshal(e.Body) == nil {
+			return describePolicy(st, b)
+		}
 	}
 	return fmt.Sprintf("a %s entry that does not decode", e.Kind)
+}
+
+// keptPolicies reports whether st holds policies of scope, which is not a
+// scope now: a deleted scope's policies stay, and a re-created scope
+// inherits them (teamlog, final review I-1).
+func keptPolicies(st *teamlog.State, scope string) bool {
+	if st == nil {
+		return false
+	}
+	if _, ok := st.Scopes[scope]; ok {
+		return false
+	}
+	for k := range st.Policies {
+		if k.Scope == scope {
+			return true
+		}
+	}
+	return false
+}
+
+// describePolicy shows a policy change field by field, the effective
+// policy on the verified state next to the proposed one (current →
+// proposed), and marks each field that the change weakens. This version
+// accepts only strengthening (P2-4), but the text does not rely on it: the
+// co-signing admin sees what would change either way. A k raise also says
+// that existing versions keep their exposure until they are re-versioned.
+func describePolicy(st *teamlog.State, p teamlog.PolicySet) string {
+	head := fmt.Sprintf("policy for scope %q, tier %s", p.Scope, tierText(p.Tier))
+	if st == nil {
+		return fmt.Sprintf("%s: k %d, ceiling %s, %s (NOT CHECKED: no verified state to compare with; sync first)",
+			head, p.K, ceilingText(p.Ceiling), reasonText(p.ReasonRequired))
+	}
+	cur := st.Policy(p.Scope, p.Tier)
+	weaker := func(w bool, what string) string {
+		if w {
+			return " (WEAKER: " + what + ")"
+		}
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s (current → proposed): k %d → %d%s", head, cur.K, p.K, weaker(p.K < cur.K, "fewer approving admins"))
+	longer := cur.Ceiling != 0 && (p.Ceiling == 0 || p.Ceiling > cur.Ceiling)
+	fmt.Fprintf(&b, ", ceiling %s → %s%s", ceilingText(cur.Ceiling), ceilingText(p.Ceiling), weaker(longer, "longer grants"))
+	fmt.Fprintf(&b, ", %s → %s%s", reasonText(cur.ReasonRequired), reasonText(p.ReasonRequired),
+		weaker(cur.ReasonRequired && !p.ReasonRequired, "no reason asked"))
+	if _, ok := st.Scopes[p.Scope]; !ok {
+		b.WriteString("; NO SUCH SCOPE")
+	} else {
+		fmt.Fprintf(&b, "; the scope has %d admins", len(st.ScopeAdmins(p.Scope)))
+	}
+	if p.K > cur.K {
+		// Re-share moves shares but never changes a_v (Task 12 ruling,
+		// amended by the final review): say so where the k raise is
+		// proposed and co-signed.
+		// Kept short: a presence prompt shows 256 characters.
+		b.WriteString("; older versions keep their exposure until edited (team edit)")
+	}
+	return b.String()
+}
+
+func tierText(t uint8) string {
+	switch t {
+	case teamlog.TierStandard:
+		return "standard"
+	case teamlog.TierSensitive:
+		return "sensitive"
+	case teamlog.TierTop:
+		return "top"
+	}
+	return fmt.Sprintf("%d (unknown)", t)
+}
+
+// ceilingText says a ceiling in seconds: 0 is until revoked.
+func ceilingText(s uint64) string {
+	unit := func(n uint64, name string) string {
+		if n == 1 {
+			return "1 " + name
+		}
+		return fmt.Sprintf("%d %ss", n, name)
+	}
+	switch {
+	case s == 0:
+		return "until revoked"
+	case s%86400 == 0:
+		return unit(s/86400, "day")
+	case s%3600 == 0:
+		return unit(s/3600, "hour")
+	case s%60 == 0:
+		return unit(s/60, "minute")
+	}
+	return unit(s, "second")
+}
+
+func reasonText(required bool) string {
+	if required {
+		return "reason required"
+	}
+	return "no reason"
 }
 
 // KeyFingerprint names a server or witness key in prompts: its key id's
