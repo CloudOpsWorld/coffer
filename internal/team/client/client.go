@@ -96,6 +96,13 @@ var (
 	ErrStuck        = items.ErrStuck
 	ErrPending      = items.ErrPending
 	ErrEpochChanged = items.ErrEpochChanged
+	// ErrMismatch: an approval that joins a pending grant does not agree
+	// with it (its uses or rights differ). It is the items error.
+	ErrMismatch = items.ErrMismatch
+	// ErrSharesCorrupt: the shares of a grant combine into a wrong a_v
+	// (P2-17). It is the items error; Use wraps it with the share epoch and
+	// the senders the server froze for it.
+	ErrSharesCorrupt = items.ErrSharesCorrupt
 )
 
 // serverErr maps a server refusal to the client's errors.
@@ -860,6 +867,13 @@ type SyncResult struct {
 	// witnesses, so not in the verified state. The count is the server's
 	// own claim (not verified); it is shown, never acted on.
 	Waiting uint64
+	// Rerequest lists the grants of Removed dropped because the policy now
+	// needs more approvals than they carry (k raised, P2-15): the member
+	// must request access again.
+	Rerequest [][16]byte
+	// Stuck lists the stuck tiers (fewer than k+1 admins: no new
+	// approvals, P2-7) of the scopes this member administers (P2-19).
+	Stuck []teamlog.StuckTier
 }
 
 // Waiting returns SyncResult.Waiting of the last successful Sync.
@@ -955,6 +969,7 @@ func (c *Client) Sync(ctx context.Context) (*SyncResult, error) {
 	c.processMail(r.Mail, versions, views, res, now)
 	c.pruneJoins(res)
 	c.revalidate(res, now)
+	res.Stuck = stuckOf(v.st, c.cfg.Keys.KeyID())
 	if c.life.Err() != nil {
 		return res, ErrLocked
 	}
@@ -1137,13 +1152,28 @@ func (c *Client) addInbox(list func(*Inbox) *[][]byte, x []byte, max int) bool {
 func (c *Client) revalidate(res *SyncResult, now time.Time) {
 	st := c.State()
 	for _, g := range c.cfg.Cache.List() {
-		if c.grantValid(st, g, now) == nil {
+		err := c.grantValid(st, g, now)
+		if err == nil {
 			continue
 		}
 		if c.cfg.Cache.Remove(g.GrantID) {
 			res.Removed = append(res.Removed, g.GrantID)
+			if errors.Is(err, ErrPending) {
+				res.Rerequest = append(res.Rerequest, g.GrantID)
+			}
 		}
 	}
+}
+
+// stuckOf is the stuck tiers on st of the scopes id administers.
+func stuckOf(st *teamlog.State, id [32]byte) []teamlog.StuckTier {
+	var out []teamlog.StuckTier
+	for _, s := range st.Stuck() {
+		if IsAdminOf(st, id, s.Scope) {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // grantValid checks a held grant against st at now (a future window at its
@@ -1651,6 +1681,9 @@ func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
 		}
 		if err := c.grantValid(st, g, now); err != nil {
 			lastErr = err
+			if errors.Is(err, ErrPending) {
+				lastErr = fmt.Errorf("%w; the policy now needs more approvals than this grant has: re-request access (`coffer team request`)", err)
+			}
 			continue
 		}
 		if pick == nil || g.V > pick.V || g.V == pick.V && c.cfg.Cache.Cached(g.GrantID) {
@@ -1687,7 +1720,7 @@ func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
 		})
 	})
 	if err != nil {
-		return nil, err
+		return nil, c.corrupt(ctx, ver, grant, err)
 	}
 	if !ok {
 		var sealed []byte
@@ -1732,7 +1765,7 @@ func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
 		})
 		if err != nil {
 			secmem.Wipe(a)
-			return nil, err
+			return nil, c.corrupt(ctx, ver, grant, err)
 		}
 		if pick.Cacheable() {
 			out.Cached = c.cfg.Cache.setParts(pick.GrantID, a, sealed)
@@ -1753,6 +1786,34 @@ func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
 		return nil, ErrLocked
 	}
 	return out, nil
+}
+
+// corrupt maps an open failure of grant on ver: ErrSharesCorrupt (the
+// shares combine into a wrong a_v, P2-17) becomes an error naming the
+// share epoch and who made its shares: for epoch 0 the version's author,
+// for a later epoch every sender the server froze for it (GetGrant's
+// Senders, the server's own metadata, fetched outside any key or cache
+// lock). Signatures attribute the bytes, not the fault, so all of them are
+// named. Any other error is returned as it is.
+func (c *Client) corrupt(ctx context.Context, ver items.Version, grant items.Grant, err error) error {
+	if !errors.Is(err, ErrSharesCorrupt) || c.life.Err() != nil {
+		return err
+	}
+	quote := func(id [32]byte) string { return fmt.Sprintf("%q", c.MemberName(id)) }
+	var who string
+	if grant.Epoch == 0 {
+		who = "written by " + quote(ver.Author) + " with the version"
+	} else if view, verr := c.GetGrant(ctx, grant.ID); verr != nil || len(view.Senders) == 0 {
+		who = "re-shared by senders the server no longer names"
+	} else {
+		names := make([]string, len(view.Senders))
+		for i, id := range view.Senders {
+			names[i] = quote(id)
+		}
+		who = "re-shared from the sub-shares of " + strings.Join(names, " and ") + " (as the server froze them; one of them sent bad data, and the signatures do not show which)"
+	}
+	return fmt.Errorf("%w: share epoch %d of version %d, %s; an admin must write a fresh version from the credential's source "+
+		"(`coffer team edit`, rotating the credential if needed)", ErrSharesCorrupt, grant.Epoch, ver.V, who)
 }
 
 // approvalNotBefore is the grant's NotBefore (its approvals agree on it):
@@ -1873,6 +1934,254 @@ type PendingRequest struct {
 	// Reason is the request's reason, opened with this admin's envelope
 	// (R40a): "" for none, ReasonUnreadable if it does not open.
 	Reason string
+	// Pending is the pending grant on this request that this admin's
+	// approval would join, verified (items.ValidPending on the verified
+	// state, bound to Share's def): nil when there is none, and when the
+	// server's pending grant is of another share epoch or past its window
+	// (the approval then starts the grant afresh, PF-10).
+	Pending *items.Grant
+	// pending is Pending's signed approvals (BuildApproval checks its own
+	// with them).
+	pending []wire.Signed
+}
+
+// pendingSummaries lists the server's pending grants of the scopes this
+// admin administers (PendingGrants op; unverified summaries).
+func (s *session) pendingSummaries() ([]proto.PendingGrant, error) {
+	b, err := s.call(proto.TypePendingGrants, nil)
+	if err != nil {
+		return nil, err
+	}
+	l, err := proto.UnmarshalPendingGrants(b)
+	if err != nil {
+		return nil, err
+	}
+	return l.Grants, nil
+}
+
+// PendingGrants lists the pending grants of the scopes this admin
+// administers, each verified on the verified state: its approvals pass
+// items.ValidPending for their version (fetched and verified) and bind to
+// this admin's current share def of it (items.CheckGrantDef), and it still
+// needs approvals. A grant that fails, or is of an older share epoch
+// (dropped by the server, PF-10), is left out. Nothing from the server's
+// summaries is shown: only the verified approvals.
+func (c *Client) PendingGrants(ctx context.Context) ([]items.Grant, error) {
+	if c.State() == nil {
+		return nil, ErrNoHead
+	}
+	var out []items.Grant
+	err := c.do(ctx, func(s *session) error {
+		sums, err := s.pendingSummaries()
+		if err != nil {
+			return err
+		}
+		type held struct {
+			pr  PendingRequest
+			err error
+		}
+		vers := map[[24]byte]held{}
+		for _, p := range sums {
+			if c.life.Err() != nil {
+				return ErrLocked
+			}
+			view, err := s.getGrant(p.ID)
+			if fatalIO(err) {
+				return err
+			}
+			if err != nil || len(view.Approvals) == 0 {
+				continue
+			}
+			app, _, err := decodeApproval(view.Approvals[0].Signed)
+			if err != nil {
+				continue
+			}
+			k := verKey(app.ItemID, app.V)
+			h, ok := vers[k]
+			if !ok {
+				h.err = s.prepareVersion(&h.pr, app.ItemID, app.V)
+				if fatalIO(h.err) {
+					return h.err
+				}
+				vers[k] = h
+			}
+			if h.err != nil {
+				continue
+			}
+			pr := h.pr
+			pr.Request = items.Request{RequestID: app.RequestID, ItemID: app.ItemID, Requester: app.Grantee}
+			if err := c.checkGrantPending(&pr, view); err == nil && pr.Pending != nil {
+				out = append(out, *pr.Pending)
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
+// fatalIO reports whether err ends a session: the connection failed or
+// the client was locked (a refusal or a bad answer only skips the item).
+func fatalIO(err error) bool {
+	return errors.Is(err, errTransient) || errors.Is(err, ErrLocked)
+}
+
+// prepareVersion fetches and verifies version v of item (0: the current
+// one) and this admin's share record of it into pr, after checking that
+// this member administers the item's scope.
+func (s *session) prepareVersion(pr *PendingRequest, item [16]byte, v uint64) error {
+	ver, signed, err := s.getVersion(item, v)
+	if err != nil {
+		return err
+	}
+	if !IsAdminOf(s.c.State(), s.c.cfg.Keys.KeyID(), ver.Scope) {
+		return fmt.Errorf("%w: not an admin of scope %q", ErrNotAdmin, ver.Scope)
+	}
+	share, err := s.getShare(ver, signed)
+	if err != nil {
+		return err
+	}
+	pr.Version, pr.Share = ver, share
+	return nil
+}
+
+// PrepareJoin prepares this admin's approval of a pending grant whose
+// request is not in its inbox (it was dropped, or arrived elsewhere):
+// requestID is the RequestID of one of PendingGrants. It is built from the
+// server's copy of the member's signed request (GetGrant), checked as an
+// inbox request is: items.VerifyRequest on the verified state, the
+// request's RequestID, ItemID and requester the grant's (Requester ==
+// Grantee) and the grant's id GrantIDFor them; the reason is opened with
+// this admin's envelope. The pending grant is checked as PrepareApprove
+// checks it (checkGrantPending). A request with no pending grant on it, or one
+// the server no longer holds, is ErrNotFound: approve it from the inbox.
+func (c *Client) PrepareJoin(ctx context.Context, requestID [16]byte) (PendingRequest, error) {
+	var pr PendingRequest
+	err := c.do(ctx, func(s *session) error {
+		sums, err := s.pendingSummaries()
+		if err != nil {
+			return err
+		}
+		i := slices.IndexFunc(sums, func(p proto.PendingGrant) bool { return p.RequestID == requestID })
+		if i < 0 {
+			return fmt.Errorf("%w: no pending grant answers request %x", ErrNotFound, requestID[:8])
+		}
+		view, err := s.getGrant(sums[i].ID)
+		if err != nil {
+			return err
+		}
+		if len(view.Request.Signed) == 0 {
+			return fmt.Errorf("%w: the server no longer holds request %x", ErrNotFound, requestID[:8])
+		}
+		if pr, err = c.DecodeRequest(view.Request.Marshal()); err != nil {
+			return err
+		}
+		if pr.Request.RequestID != requestID {
+			return fmt.Errorf("%w: the server returned another request", ErrRefused)
+		}
+		if pr.Request.Requester == c.cfg.Keys.KeyID() {
+			return ErrSelfApproval
+		}
+		// The version the grant is on: the approvals name it, and the
+		// grant id binds it to this request (checkGrantPending).
+		app, _, err := decodeApproval(view.Approvals[0].Signed)
+		if err != nil {
+			return err
+		}
+		if app.ItemID != pr.Request.ItemID || app.Grantee != pr.Request.Requester ||
+			view.ID != items.GrantIDFor(c.cfg.TeamID, pr.Request.RequestID, pr.Request.ItemID, pr.Request.Requester, app.V) {
+			return fmt.Errorf("%w: the pending grant does not answer this request", ErrRefused)
+		}
+		if err := s.prepareVersion(&pr, pr.Request.ItemID, app.V); err != nil {
+			return err
+		}
+		if err := c.checkGrantPending(&pr, view); err != nil {
+			return err
+		}
+		if pr.Pending == nil {
+			return fmt.Errorf("%w: the pending grant on request %x ended (its epoch or window passed); "+
+				"approve the request from the inbox", ErrNotFound, requestID[:8])
+		}
+		return nil
+	})
+	return pr, err
+}
+
+// pendingOf fetches the grant that would answer pr's request on
+// pr.Version (GrantIDFor, P2-10) and checks it into pr (checkGrantPending). No
+// grant on the server leaves pr.Pending nil.
+func (s *session) pendingOf(pr *PendingRequest) error {
+	id := items.GrantIDFor(s.c.cfg.TeamID, pr.Request.RequestID, pr.Request.ItemID, pr.Request.Requester, pr.Version.V)
+	view, err := s.getGrant(id)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return s.c.checkGrantPending(pr, view)
+}
+
+// checkGrantPending checks view, the server's grant on pr's request, against
+// pr (its request, Version and Share, verified before) on the verified
+// state, CPU only, and sets pr.Pending if this admin's approval would join
+// it:
+//
+//   - the view is the grant GrantIDFor(team, request, item, requester,
+//     Version.V), and every approval in it names that grant;
+//   - a complete grant is refused: the request is answered already;
+//   - a pending grant of another share epoch than Share's (superseded by a
+//     re-share, PF-10) or past its window is treated as absent: an approval
+//     then starts the grant afresh, as the server does;
+//   - otherwise its approvals must pass items.ValidPending on the verified
+//     state, bind to Share's def (items.CheckGrantDef) and be for the
+//     request's requester, request and item.
+func (c *Client) checkGrantPending(pr *PendingRequest, view proto.GrantView) error {
+	req := pr.Request
+	id := items.GrantIDFor(c.cfg.TeamID, req.RequestID, req.ItemID, req.Requester, pr.Version.V)
+	if view.ID != id || len(view.Approvals) == 0 {
+		return fmt.Errorf("%w: the server returned another grant", ErrRefused)
+	}
+	sas := make([]wire.Signed, len(view.Approvals))
+	stale := false
+	for i, r := range view.Approvals {
+		app, sa, err := decodeApproval(r.Signed)
+		if err != nil {
+			return fmt.Errorf("%w: an approval of the grant does not decode: %v", ErrRefused, err)
+		}
+		if app.GrantID != id {
+			return fmt.Errorf("%w: the grant holds an approval of another grant", ErrRefused)
+		}
+		stale = stale || app.Epoch != pr.Share.Epoch
+		sas[i] = sa
+	}
+	if view.Complete {
+		return fmt.Errorf("%w: the request is granted already (%d approvals)", ErrRefused, len(sas))
+	}
+	if stale {
+		return nil
+	}
+	g, err := items.ValidPending(c.State(), pr.Version, sas, c.Now())
+	if errors.Is(err, items.ErrExpired) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("the pending grant on this request does not verify: %w", err)
+	}
+	def, err := items.UnmarshalShareDef(pr.Share.Def)
+	if err != nil {
+		return err
+	}
+	if err := items.CheckGrantDef(pr.Version, def, g); err != nil {
+		return err
+	}
+	if g.Grantee != req.Requester || g.RequestID != req.RequestID || g.ItemID != req.ItemID {
+		return fmt.Errorf("%w: the pending grant does not answer this request", ErrRefused)
+	}
+	if len(g.Approvals) >= g.Need {
+		return fmt.Errorf("%w: the request is granted already (%d of %d approvals)", ErrRefused, len(g.Approvals), g.Need)
+	}
+	pr.Pending, pr.pending = &g, sas
+	return nil
 }
 
 // DecodeRequest checks a request from the inbox (a Reasoned: the signed
@@ -1905,32 +2214,26 @@ func (c *Client) DecodeRequest(b []byte) (PendingRequest, error) {
 }
 
 // PrepareApprove fetches and verifies the version a request would be
-// granted on and this admin's share record of it (GetShare), and checks
-// what this admin can check before its presence prompt: it is an admin of
-// the item's scope, and not the requester.
+// granted on (the current one) and this admin's share record of it
+// (GetShare: the current complete epoch), and checks what this admin can
+// check before its presence prompt: it is an admin of the item's scope,
+// and not the requester. It also fetches the grant this request would
+// make (GetGrant of GrantIDFor the request, P2-10): a pending one at this
+// epoch is verified into pr.Pending (checkGrantPending), and one already
+// complete is refused.
 func (c *Client) PrepareApprove(ctx context.Context, b []byte) (PendingRequest, error) {
 	pr, err := c.DecodeRequest(b)
 	if err != nil {
 		return pr, err
 	}
-	me := c.cfg.Keys.KeyID()
-	if pr.Request.Requester == me {
+	if pr.Request.Requester == c.cfg.Keys.KeyID() {
 		return pr, ErrSelfApproval
 	}
 	err = c.do(ctx, func(s *session) error {
-		ver, signed, err := s.getVersion(pr.Request.ItemID, 0)
-		if err != nil {
+		if err := s.prepareVersion(&pr, pr.Request.ItemID, 0); err != nil {
 			return err
 		}
-		if !IsAdminOf(c.State(), me, ver.Scope) {
-			return fmt.Errorf("%w: not an admin of scope %q", ErrNotAdmin, ver.Scope)
-		}
-		share, err := s.getShare(ver, signed)
-		if err != nil {
-			return err
-		}
-		pr.Version, pr.Share = ver, share
-		return nil
+		return s.pendingOf(&pr)
 	})
 	return pr, err
 }
@@ -1942,6 +2245,9 @@ func (c *Client) PrepareApprove(ctx context.Context, b []byte) (PendingRequest, 
 func (s *session) getShare(ver items.Version, signed []byte) (proto.MyShare, error) {
 	b, err := s.call(proto.TypeGetShare, proto.GetVersion{ItemID: ver.ItemID, V: ver.V}.Marshal())
 	if err != nil {
+		if se := (*ServerError)(nil); !errors.As(err, &se) && !errors.Is(err, ErrLocked) {
+			err = fmt.Errorf("%w: %w", errTransient, err)
+		}
 		return proto.MyShare{}, err
 	}
 	ms, err := proto.UnmarshalMyShare(b)
@@ -2012,20 +2318,49 @@ type BuiltApproval struct {
 // BuildApproval signs and checks an approval of pr (CPU only), so the
 // agent can record it before it is sent (B3). uses 0 is unlimited until
 // NotAfter (R33).
+//
+// It first refuses a stuck tier (items.CheckApprovable: ErrStuck, P2-7).
+// With pr.Pending set the approval joins that grant: it must be of the
+// same share epoch as pr.Share (ErrEpochChanged), and uses and rights
+// must be the pending grant's (ErrMismatch); its NotBefore is copied, and
+// its NotAfter is held to NotBefore + the tier's ceiling (the grant runs
+// to the earliest NotAfter, which is never later than that, so this
+// changes no term of the grant). The approval is checked with
+// items.ValidPending over the pending approvals and its own, and bound to
+// pr.Share's def (items.CheckGrantDef). It returns this admin's approval.
 func (c *Client) BuildApproval(pr PendingRequest, dur time.Duration, uses uint32, rights uint8, reason string) (items.Approval, BuiltApproval, error) {
 	if pr.Request.Requester == c.cfg.Keys.KeyID() {
 		return items.Approval{}, BuiltApproval{}, ErrSelfApproval
+	}
+	st := c.State()
+	if err := items.CheckApprovable(st, pr.Version.Scope, pr.Version.Tier); err != nil {
+		return items.Approval{}, BuiltApproval{}, err
+	}
+	def, err := items.UnmarshalShareDef(pr.Share.Def)
+	if err != nil {
+		return items.Approval{}, BuiltApproval{}, err
 	}
 	now := c.Now()
 	// The grant id is GrantIDFor the request (P2-10): every approver of
 	// it computes the same.
 	app := items.Approval{RequestID: pr.Request.RequestID, NotBefore: now.Unix(), NotAfter: now.Add(dur).Unix(), Uses: uses, Rights: rights}
-	// The reason is encrypted to the grantee and the scope's admins (R40a).
-	envs, err := items.SealApprovalReason(c.State(), pr.Version, c.cfg.Keys.KeyID(), pr.Requester, &app, reason)
-	if err != nil {
-		return app, BuiltApproval{}, err
+	var prior []wire.Signed
+	if p := pr.Pending; p != nil {
+		if p.Epoch != def.Epoch {
+			return app, BuiltApproval{}, fmt.Errorf("%w: the pending grant is of share epoch %d, this approval of %d", ErrEpochChanged, p.Epoch, def.Epoch)
+		}
+		if p.Uses != uses || p.Rights != rights {
+			return app, BuiltApproval{}, fmt.Errorf("%w: the pending grant is for %s, this approval for %s", ErrMismatch,
+				termsText(p.Uses, p.Rights), termsText(uses, rights))
+		}
+		app.NotBefore = p.NotBefore
+		if ceil := ceilingOf(st, pr.Version); ceil > 0 && app.NotAfter-app.NotBefore > int64(ceil) {
+			app.NotAfter = app.NotBefore + int64(ceil)
+		}
+		prior = pr.pending
 	}
-	def, err := items.UnmarshalShareDef(pr.Share.Def)
+	// The reason is encrypted to the grantee and the scope's admins (R40a).
+	envs, err := items.SealApprovalReason(st, pr.Version, c.cfg.Keys.KeyID(), pr.Requester, &app, reason)
 	if err != nil {
 		return app, BuiltApproval{}, err
 	}
@@ -2047,11 +2382,36 @@ func (c *Client) BuildApproval(pr PendingRequest, dur time.Duration, uses uint32
 	if err != nil {
 		return app, ba, err
 	}
-	got, err := items.ValidGrant(c.State(), pr.Version, []wire.Signed{sa}, now)
+	got, err := items.ValidPending(st, pr.Version, append(slices.Clone(prior), sa), now)
 	if err != nil {
 		return app, ba, err
 	}
-	return got.Approvals[0], ba, nil
+	if err := items.CheckGrantDef(pr.Version, def, got); err != nil {
+		return app, ba, err
+	}
+	return got.Approvals[len(got.Approvals)-1], ba, nil
+}
+
+// ceilingOf is the effective grant ceiling in seconds of ver's (scope,
+// tier) on st, as items.ValidPending applies it (0: until revoked).
+func ceilingOf(st *teamlog.State, ver items.Version) uint64 {
+	c := st.Policy(ver.Scope, uint8(ver.Tier)).Ceiling
+	if ver.Tier == items.TierSensitive && (c == 0 || c > teamlog.SensitiveMaxCeiling) {
+		c = teamlog.SensitiveMaxCeiling
+	}
+	return c
+}
+
+// termsText says a grant's uses and rights.
+func termsText(uses uint32, rights uint8) string {
+	u := "unlimited uses"
+	if uses > 0 {
+		u = fmt.Sprintf("%d use(s)", uses)
+	}
+	if rights == items.RightsEdit {
+		return u + ", use and edit"
+	}
+	return u + ", use"
 }
 
 // PostApproval sends a built approval and its reason envelopes to the
