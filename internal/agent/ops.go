@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+
 	"log"
 	"os"
 	"slices"
@@ -76,6 +77,10 @@ func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Res
 	switch q.Op {
 	case "status":
 		return s.opStatus()
+	case "ui-events": // like status: not activity
+		return s.opUIEvents(ctx, q)
+	case "ui-capture":
+		return s.opUICapture(r, q)
 	case "unlock":
 		return s.opUnlock(r, q)
 	case "lock":
@@ -168,6 +173,10 @@ func (s *Server) opStatus() Response {
 	}
 	defer s.mu.Unlock()
 	st := Status{Unlocked: s.v != nil, Vault: s.Vault, IdleTimeout: s.IdleTimeout.String(), PID: os.Getpid()}
+	if s.v == nil {
+		_, err := os.Stat(s.Vault) // opens nothing (a FIFO cannot stall it)
+		st.NoVault = errors.Is(err, os.ErrNotExist)
+	}
 	if s.v != nil {
 		st.Weak = s.v.Weak()
 		items := s.v.Items()
@@ -396,6 +405,7 @@ func (s *Server) opUnlock(r policy.Requester, q *Request) Response {
 	if quarantined == "" && len(earlier) > 0 {
 		quarantined, earlier = earlier[len(earlier)-1], earlier[:len(earlier)-1]
 	}
+	s.ui.emit("unlocked", nil)
 	return okData(UnlockInfo{Weak: v.Weak(), LogQuarantined: quarantined, EarlierQuarantined: earlier})
 }
 

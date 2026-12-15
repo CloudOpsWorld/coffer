@@ -1,6 +1,6 @@
 //go:build windows
 
-package cli
+package clipboard
 
 import (
 	"encoding/binary"
@@ -110,7 +110,7 @@ func TestRealClipboardMarkers(t *testing.T) {
 	if os.Getenv("COFFER_TEST_REAL_CLIPBOARD") != "1" {
 		t.Skip("set COFFER_TEST_REAL_CLIPBOARD=1 to write to the real clipboard")
 	}
-	var c systemClipboard
+	var c systemClip
 	tok, err := c.Write([]byte("coffer clipboard marker test"))
 	if err != nil {
 		t.Fatal(err)

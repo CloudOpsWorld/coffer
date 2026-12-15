@@ -228,6 +228,7 @@ type Server struct {
 
 	stop        context.CancelFunc // ends Serve (shutdown op); set before the first Accept
 	sshEndpoint string             // address of the SSH agent listener; "" when SSH is off
+	ui          uiRing             // UI events for the desktop app's long poll (own mutex)
 	stopping    bool               // shutdown requested: the audit log stays closed (s.mu)
 }
 
@@ -736,6 +737,7 @@ func (s *Server) lockLocked(reason string, r *policy.Requester) {
 	sums := s.takeRefusalSummaries()
 	run, err := s.sealLockRun(sums, e)
 	s.closeVault()
+	s.ui.emit("locked", nil)
 	if err != nil {
 		// Written by the settler once s.mu is free, not now: the lock
 		// answers without waiting for a write (M-1).

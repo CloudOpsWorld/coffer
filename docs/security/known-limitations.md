@@ -21,7 +21,8 @@ today, and whether a later plan fixes it.
 - **Team sharing** (core slice: `coffer team`, `coffer-server`) adds the
   first network code; its limits are §42 to §53. Threshold approvals
   (team sharing plan 2: `k` ≥ 2, Shamir shares, re-share, approval
-  policies) add §54 to §59.
+  policies) add §54 to §59. The desktop app (part 1, Windows) adds §60
+  to §63.
 
 The OS programs and libraries coffer relies on at run time are listed in
 [runtime-os-components.md](runtime-os-components.md). Per-OS setup:
@@ -2767,3 +2768,129 @@ again. The admins wait for the re-share, then remove.
   told about it.
 - **The re-share audit record can be lost** when the vault locks while a
   job is committed (§55).
+
+## 60. Desktop app: what the page holds in memory
+
+**Status: new in the desktop app (spec §8.4).**
+
+The desktop app never holds a key and decides no access: every secret
+comes from the agent, request by request. Some of them do reach the page,
+which runs in the WebView2 engine's renderer process:
+
+- a revealed value, while it is shown (it hides after 30 s, when the
+  window loses focus and on a lock);
+- a TOTP code, until it expires;
+- what the person types: the vault passphrase, a lock password, new field
+  values. Each field is emptied as soon as the request is sent.
+
+Copying a field, quick-access copy and saving a file field never reach
+the page: the value goes from the agent to the host and on to the
+clipboard or the file.
+
+**Residual:** JavaScript strings cannot be wiped. A revealed value or a
+typed password may stay in the renderer's memory until it is reused or the
+process ends. The limits:
+
+- values are shown briefly;
+- a lock ends the renderer: the host closes the page's engine controller
+  and opens a new one, and the old renderer process exits (spike ruling W4;
+  tested: `TestLockWhileRevealed`);
+- when the event connection to the agent was down or lost events, the
+  next sync drops the page as if locked (`TestEventsResyncDropsUsedPage`);
+- same-user malware can already read the screen and the process
+  (team spec §13).
+
+The host's own copies are wiped where it holds them as byte slices: the
+page's message, a copied or saved value, and the reply bytes once posted.
+Two copies cannot be wiped: a revealed value and a TOTP code are turned
+into Go strings to build the JSON reply, and the JSON encoder keeps its
+own buffer. They stay in the host's memory until the garbage collector
+reuses it, as the page's do in the renderer.
+
+## 61. Desktop app: the engine's own network traffic
+
+**Status: new in the desktop app (spec §8.3; spike ruling W6).**
+
+The app has no network code. The guard of ruling R16 covers
+`internal/desktop/...` and `cmd/coffer-desktop` (`TestDesktopNoNet`). The
+page can reach nothing either:
+
+- its CSP sets `connect-src 'none'`;
+- the host refuses every request that is not to `https://app.coffer.invalid/`;
+- every navigation elsewhere, new window, download and permission request
+  is cancelled;
+- SmartScreen, autofill, password saving and the other engine services
+  that can be turned off are off, and read back after start.
+
+The WebView2 engine is still Microsoft's browser engine. What was measured
+(ruling W6): with the page loaded for 22 s, neither the app nor any of its
+`msedgewebview2.exe` processes had a remote TCP connection open (sampled
+every 2 s).
+
+**Residual:**
+
+- UDP and DNS were not measured.
+- The Evergreen WebView2 Runtime updates itself through Microsoft's update
+  service, a system service outside the app. Its traffic is the
+  runtime's, not coffer's, and coffer cannot turn it off.
+- A future runtime version may add background services that the settings
+  do not cover. Each WebView2 runtime update is outside coffer's release
+  process.
+
+## 62. Desktop app: screen-capture exclusion depends on the OS
+
+**Status: new in the desktop app (spec §8.5; spike ruling W3).**
+
+On Windows 10 2004 and later, the main and quick-access windows are
+excluded from capture (`SetWindowDisplayAffinity`,
+`WDA_EXCLUDEFROMCAPTURE`, read back after setting; tested:
+`TestCaptureAffinity`). A GDI capture of the window's area shows what is
+behind it (ruling W3).
+
+**Residual:**
+
+- The Windows Graphics Capture path (Snipping Tool, Xbox Game Bar, a Teams
+  share) is not yet checked by hand
+  ([verification status](verification-status.md)).
+- Exclusion does not stop a camera, or capture by a driver or by malware
+  running at kernel level.
+- The person can turn exclusion off, for example for a screen-sharing
+  support session.
+  - Turning it off or on is recorded in the audit log (kind `ui-capture`,
+    action `capture-off` or `capture-on`), keyed while the vault is
+    unlocked and unkeyed while it is locked.
+  - Repeats from one program within a minute are counted, not written one
+    by one, as refusals are.
+  - Exclusion turns back on when the app restarts.
+- macOS (`NSWindow.sharingType = .none`) is best effort: ScreenCaptureKit
+  on macOS 15 and later is reported to ignore it. Linux has no known
+  mechanism. Both come with the later macOS and Linux parts of the
+  desktop app, so the team spec §13 mitigation holds on Windows only.
+
+## 63. The desktop app is Windows-only, and does not manage the vault
+
+**Status: new in the desktop app (spec §2.1, §3).**
+
+This release of `coffer-desktop` runs on Windows only. On macOS and Linux
+it exits with a message, and the CLI remains the way in (parts 5–6 of the
+plan bring the other platforms).
+
+The app also does not do the rare, high-stakes vault operations. It shows
+the CLI command instead:
+
+| Operation | CLI command |
+|---|---|
+| Create a vault | `coffer init` |
+| Restore from a backup | `coffer restore` |
+| Move to another machine | `coffer enroll-request`, `coffer enroll-approve`, `coffer enroll-complete` |
+| Change the passphrase or the recovery key | `coffer passwd`, `coffer rotate-recovery`, `coffer rekey` |
+| Presence PIN, device upgrade | `coffer device pin`, `coffer device upgrade` |
+| Team founding, invites and joining | `coffer team ...` |
+
+The app does not offer browser autofill. Use quick access and the
+clipboard.
+
+Each window runs its own WebView2 engine profile: one for the main window,
+one for quick access. Each is wiped at start. Two profiles mean two engine
+browser processes, so memory use is roughly that of two small Edge tabs.
+
