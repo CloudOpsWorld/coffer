@@ -13,6 +13,9 @@
 //	COFFER_TEST_PRESENCE=auto  presence prompts approve immediately
 //	COFFER_TEST_LOCK_KDF=min   item locks use the cheapest Argon2id
 //	                           parameters (8 MiB, t=1, p=1) instead of 256 MiB
+//	COFFER_TEST_TEAM_SYNC=D    the agent syncs its team and runs its re-share
+//	                           jobs every D (a Go duration, at least 1s)
+//	                           instead of every 15 minutes
 //
 // and passphrases / confirmations may be piped on stdin. COFFER_HOME (data
 // directory) is honoured by every build; a test-hook build refuses to run
@@ -28,6 +31,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"time"
 
 	"coffer/internal/crypto/sym"
 	"coffer/internal/hw"
@@ -41,6 +45,9 @@ func init() {
 	pipedSecrets = true
 	if os.Getenv("COFFER_TEST_LOCK_KDF") == "min" {
 		lockKDF = vault.LockKDF{Memory: 8192, Time: 1, Threads: 1}
+	}
+	if d, err := time.ParseDuration(os.Getenv("COFFER_TEST_TEAM_SYNC")); err == nil && d >= time.Second {
+		teamSyncInterval = d
 	}
 	preRun = func() error {
 		if len(os.Args) == 2 && os.Args[1] == "version" { // touches no data directory

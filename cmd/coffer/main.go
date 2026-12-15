@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"coffer/internal/cli"
 	"coffer/internal/vault"
@@ -36,6 +37,11 @@ var preRun func() error
 // (COFFER_TEST_LOCK_KDF=min).
 var lockKDF vault.LockKDF
 
+// teamSyncInterval is the background team sync interval of the agent this
+// process runs; zero: the default. Only test-hook builds set it
+// (COFFER_TEST_TEAM_SYNC).
+var teamSyncInterval time.Duration
+
 func main() {
 	if preRun != nil {
 		if err := preRun(); err != nil {
@@ -46,6 +52,7 @@ func main() {
 	args := os.Args[1:]
 	env := cli.DefaultEnv(Version, backends, pipedSecrets)
 	env.LockKDF = lockKDF
+	env.TeamSyncInterval = teamSyncInterval
 	os.Exit(runMain(args, func() int { return cli.Run(args, env) }))
 }
 

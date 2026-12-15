@@ -447,6 +447,33 @@ func TestClientOneUse(t *testing.T) {
 	}
 }
 
+// TestClientSpentGrantSkipped: a member holding two one-use grants on the
+// same version can use each once. The client keeps a spent one-use grant
+// until the server refuses it, and Use picks among equal grants by grant
+// id, so the second use first picks the spent grant again: the server's
+// "no uses left" must drop it and the other grant be tried, instead of
+// failing the use (found by the k = 2 e2e test, where a member holds one
+// spent grant per earlier request).
+func TestClientSpentGrantSkipped(t *testing.T) {
+	tm := newTeam(t)
+	tm.scope("ops")
+	tm.admit("carol", "ops")
+	id, _, _ := tm.cl["alice"].PutVersion(ctx(t), "ops", "k", items.TierStandard, content("x"), nil, 0)
+	tm.grant("carol", "alice", id, time.Hour, 1)
+	tm.grant("carol", "alice", id, time.Hour, 1)
+	for i := 1; i <= 2; i++ {
+		if o, err := tm.cl["carol"].Use(ctx(t), id); err != nil || !o.Fetched {
+			t.Fatalf("use %d of two one-use grants: %+v %v", i, o, err)
+		}
+	}
+	if _, err := tm.cl["carol"].Use(ctx(t), id); !errors.Is(err, ErrExhausted) {
+		t.Fatalf("third use (both grants spent): %v, want ErrExhausted", err)
+	}
+	if n := len(tm.cl["carol"].Cache().List()); n != 0 {
+		t.Fatalf("carol still holds %d grants after both were refused as spent", n)
+	}
+}
+
 // forging wraps the connections of a client and rewrites Sync responses.
 type forging struct {
 	Conn

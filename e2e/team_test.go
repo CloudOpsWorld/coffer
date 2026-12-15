@@ -617,14 +617,16 @@ func TestTeamEndToEnd(t *testing.T) {
 	t.Logf("server log tail:\n%s", tail(srv.p.output(), 5))
 }
 
-// grantUntil returns the UNTIL column of grant in `coffer team grants`.
+// grantUntil returns the UNTIL column of grant in `coffer team grants`
+// (GRANT ITEM VERSION USES RIGHTS UNTIL APPROVED BY: the sixth field; the
+// approvers after it may hold spaces).
 func grantUntil(t *testing.T, out, grant string) time.Time {
 	t.Helper()
 	for _, l := range strings.Split(out, "\n") {
 		if f := strings.Fields(l); len(f) >= 6 && f[0] == grant {
-			at, err := time.Parse(time.RFC3339, f[len(f)-1])
+			at, err := time.Parse(time.RFC3339, f[5])
 			if err != nil {
-				t.Fatalf("grant %s: UNTIL %q: %v", grant, f[len(f)-1], err)
+				t.Fatalf("grant %s: UNTIL %q: %v", grant, f[5], err)
 			}
 			return at
 		}
@@ -664,4 +666,296 @@ func TestTeamSilenceE2E(t *testing.T) {
 		t.Fatalf("closed after %s, want within 4 s", el)
 	}
 	t.Logf("silent: 0 bytes, closed after %s (read: %v)", el.Round(time.Millisecond), err)
+}
+
+// teamAdminSync is the background team sync interval of the admin agents
+// of TestTeamThresholdE2E (COFFER_TEST_TEAM_SYNC): an agent runs its
+// re-share jobs after each background sync (P2-16), never at `coffer team
+// sync`, so a re-share completes only after a few of these. Each tick
+// opens a few connections (sync, the job list, the jobs), all from
+// 127.0.0.1 like the paced commands and the witness: four agents every
+// 5 s overran the per-source budget (teamPaceGap) in a trial run, so the
+// admins sync every 15 s, under one connection a second in all.
+const teamAdminSync = 15 * time.Second
+
+// reshareWait bounds the wait for a re-share to complete: about three
+// sync intervals (each sender sends at its next tick, each new holder
+// derives at the one after), with room for a slow (-race) run.
+const reshareWait = 4 * time.Minute
+
+var (
+	approvalOfRE   = regexp.MustCompile(`Approval recorded \((\d+) of (\d+)\)`)
+	grantDoneRE    = regexp.MustCompile(`Grant (\S+) complete \((\d+) of (\d+)\) and delivered`)
+	reshareEpochRE = regexp.MustCompile(`derived a share: version \d+, epoch (\d+)`)
+	policyOpsRE    = regexp.MustCompile(`(?m)^ops\s+sensitive\s+2\s`)
+)
+
+// newTeamAdminMachine is newUnlocked for an admin: its agent syncs the
+// team and runs its re-share jobs every teamAdminSync.
+func newTeamAdminMachine(t *testing.T, name string) *machine {
+	t.Helper()
+	m := newMachine(t, name)
+	m.teamSync = teamAdminSync.String()
+	pass := randPass(t)
+	m.initVault(pass)
+	m.ok(pass+"\n", true, "unlock")
+	return m
+}
+
+// requestAt has member request item for 1h with reason "r" (the brief's
+// values) and returns the request id once each of admins has it.
+func requestAt(t *testing.T, member *machine, item string, admins ...*machine) string {
+	t.Helper()
+	r := member.ok("", true, "team", "request", item, "--for", "1h", "--reason", "r")
+	m := requestIDRE.FindStringSubmatch(r.stdout)
+	if m == nil {
+		t.Fatalf("team request printed no request id:\n%s", r.stdout)
+	}
+	for _, a := range admins {
+		a.ok("", true, "team", "sync")
+		if r := a.ok("", true, "team", "requests"); !strings.Contains(r.stdout, m[1]) || !strings.Contains(r.stdout, "reason: r") {
+			t.Fatalf("%s's inbox lacks request %s with its reason:\n%s", filepath.Base(a.home), m[1], r.stdout)
+		}
+	}
+	return m[1]
+}
+
+// approveFirst is the first of two approvals: "1 of 2", no grant yet.
+func approveFirst(t *testing.T, admin *machine, req, forD string) {
+	t.Helper()
+	r := admin.ok("", true, "team", "approve", req, "--for", forD, "--reason", "ok")
+	if m := approvalOfRE.FindStringSubmatch(r.stdout); m == nil || m[1] != "1" || m[2] != "2" {
+		t.Fatalf("first approval of %s: want \"1 of 2\":\n%s", req, r.stdout)
+	}
+}
+
+// approveLast is the second approval (joining the first's terms): "2 of
+// 2"; it returns the grant id.
+func approveLast(t *testing.T, admin *machine, req, forD string) string {
+	t.Helper()
+	r := admin.ok("", true, "team", "approve", req, "--for", forD, "--reason", "ok")
+	return grantDone(t, req, r.stdout)
+}
+
+func grantDone(t *testing.T, req, out string) string {
+	t.Helper()
+	m := grantDoneRE.FindStringSubmatch(out)
+	if m == nil || m[2] != "2" || m[3] != "2" {
+		t.Fatalf("second approval of %s: want \"Grant ... complete (2 of 2)\":\n%s", req, out)
+	}
+	return m[1]
+}
+
+// maxDerivedEpoch is the highest share epoch m's agent has derived a share
+// of (its team-reshare audit events, P2-16), or -1.
+func maxDerivedEpoch(t *testing.T, m *machine) int {
+	t.Helper()
+	r := m.ok("", true, "audit", "show", "--last", "500")
+	n := -1
+	for _, mm := range reshareEpochRE.FindAllStringSubmatch(r.stdout, -1) {
+		if e, err := strconv.Atoi(mm[1]); err == nil && e > n {
+			n = e
+		}
+	}
+	return n
+}
+
+// waitReshared waits until every one of ms has derived a share of the same
+// epoch above `above` (their agents' re-share audit events) and returns
+// it. When every holder of an epoch has derived its share the epoch is
+// complete (ruling P2-6), so ms must be all the new holders.
+func waitReshared(t *testing.T, above int, ms ...*machine) int {
+	t.Helper()
+	start := time.Now()
+	for {
+		e := maxDerivedEpoch(t, ms[0])
+		all := e > above
+		for _, m := range ms[1:] {
+			all = all && maxDerivedEpoch(t, m) == e
+		}
+		if all {
+			t.Logf("re-share to %d holders: epoch %d complete after %s", len(ms), e, time.Since(start).Round(time.Second))
+			return e
+		}
+		if time.Since(start) > reshareWait {
+			t.Fatalf("no re-share above epoch %d completed on all %d holders within %s", above, len(ms), reshareWait)
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+
+// TestTeamThresholdE2E is plan 2 end to end with k = 2 (spec §14): real
+// agents, server and witness on loopback, real cryptography (Shamir
+// shares, re-share by the admins' agents), presence by the test hook.
+//
+//  1. founding (A, B); scope ops; a third team admin C and a member M;
+//  2. `team policy set ops sensitive --k 2` (A proposes, B co-signs);
+//  3. A adds ops/db (sensitive); M requests it;
+//  4. A approves: 1 of 2, M's get is refused;
+//  5. B approves: 2 of 2, M's get returns the value;
+//  6. a fourth team admin D; once the admins' agents have re-shared, D
+//     (who had no share before) and C approve a new request, which opens;
+//  7. C and D stop being team admins, each once the re-share before it is
+//     complete (P2-9: a removal must not strand an epoch): the tier is
+//     stuck (status), A's approval of a new request is refused as stuck,
+//     and a grant made before (by A and B) still opens after two
+//     re-shares.
+//
+// Deviations from the brief's order: scope ops is created before C and M
+// join (a member enters a scope only by its admission, as in
+// TestTeamEndToEnd), and C is made a team admin after joining ops. The
+// status heading is "Stuck (too few admins ...):", not "Stuck:". M
+// requests by item id, not ops/db: a member learns an item's name only
+// once it has opened it on its device (the CLI says so).
+func TestTeamThresholdE2E(t *testing.T) {
+	srv := newTeamServer(t)
+	wit := newWitness(t)
+
+	// 1. Founders A and B, then scope ops.
+	a := newTeamAdminMachine(t, "a")
+	b := newTeamAdminMachine(t, "b")
+	fc, ans := codeFile(t, "found.code"), codeFile(t, "answer.code")
+	a.ok(srv.boot+"\n", true, "team", "found", "start", "--bootstrap-file", "-", "--name", "acme", "--as", "alice",
+		"--witness", wit.pub, "--quorum", "1", "--out", fc)
+	b.ok("", true, "team", "found", "join", fc, "--as", "bob", "--out", ans)
+	a.ok("", true, "team", "found", "finish", ans)
+	wc := witnessCdRE.FindStringSubmatch(srvRun(t, "", "witness-code", "--dir", srv.dir))
+	if wc == nil {
+		t.Fatal("witness-code printed no code")
+	}
+	wit.run(t, wc[1])
+	size := 1
+	a.waitLog(size)
+	b.waitLog(size)
+	size = govern(t, a, b, size, "scope", "create", "ops")
+
+	// C joins ops and becomes a team admin; M joins ops as a member.
+	c := newTeamAdminMachine(t, "c")
+	admitBoth(t, a, b, "carol", joinTeam(t, a, c, "carol"))
+	size++
+	c.ok("", true, "team", "join", "--resume", "--timeout", "60s")
+	for _, y := range []*machine{a, b, c} {
+		y.waitLog(size)
+	}
+	size = govern(t, a, b, size, "admin", "add", "carol")
+	m, _, _ := newUnlocked(t, "m") // the member: default sync interval
+	admitBoth(t, a, b, "mallory", joinTeam(t, a, m, "mallory"))
+	size++
+	m.ok("", true, "team", "join", "--resume", "--timeout", "60s")
+	for _, x := range []*machine{a, b, c, m} {
+		x.waitLog(size)
+	}
+
+	// 2. k = 2 for ops/sensitive (three admins: A, B, C).
+	size = govern(t, a, b, size, "policy", "set", "ops", "sensitive", "--k", "2")
+	if r := a.ok("", true, "team", "policy", "ops"); !policyOpsRE.MatchString(r.stdout) {
+		t.Fatalf("team policy ops does not show k 2 for sensitive:\n%s", r.stdout)
+	}
+	c.waitLog(size)
+	m.waitLog(size)
+
+	// 3. A adds ops/db (sensitive); M requests it.
+	const val = "e2e-threshold-secret-value"
+	a.addToken("db", val)
+	if r := a.ok("", true, "team", "add", "ops/db", "--tier", "sensitive", "--from", "db"); !strings.Contains(r.stdout, "Added ops/db") {
+		t.Fatalf("team add: %s", r.stdout)
+	}
+	r := m.ok("", true, "team", "list")
+	idm := itemIDRE.FindStringSubmatch(r.stdout)
+	if idm == nil {
+		t.Fatalf("M's team list shows no item:\n%s", r.stdout)
+	}
+	item := idm[1]
+	req1 := requestAt(t, m, item, a, b)
+
+	// 4. A approves: 1 of 2. M has no grant: nothing opens.
+	approveFirst(t, a, req1, "30m")
+	if r := b.ok("", true, "team", "requests"); !strings.Contains(r.stdout, "approved 1/2 by alice") {
+		t.Fatalf("B's inbox does not show A's approval of %s:\n%s", req1, r.stdout)
+	}
+	m.ok("", true, "team", "sync")
+	mustRefuse(t, m, item, "get with one approval of two", "grant")
+
+	// 5. B approves (joining A's terms): 2 of 2; the window is the
+	// shorter of the two (30m). M's get returns the value.
+	g1 := approveLast(t, b, req1, "45m")
+	m.ok("", true, "team", "sync")
+	r = m.ok("", true, "team", "grants")
+	if until := grantUntil(t, r.stdout, g1); time.Until(until) > 31*time.Minute || time.Until(until) < 25*time.Minute {
+		t.Fatalf("grant %s ends at %s, want about 30 minutes from now (the shorter approval)", g1, until)
+	}
+	mustGet(t, m, item, val)
+
+	// 6. A fourth team admin D. The admins' agents re-share ops/db to
+	// A, B, C and D in the background; D can approve only once that epoch
+	// is complete (before it D has no share: "no share of yours").
+	d := newTeamAdminMachine(t, "d")
+	admitBoth(t, a, b, "dave", joinTeam(t, a, d, "dave"))
+	size++
+	d.ok("", true, "team", "join", "--resume", "--timeout", "60s")
+	for _, y := range []*machine{a, b, d} {
+		y.waitLog(size)
+	}
+	size = govern(t, a, b, size, "admin", "add", "dave")
+	for _, x := range []*machine{c, d, m} {
+		x.waitLog(size)
+	}
+	req2 := requestAt(t, m, item, c, d)
+	start := time.Now()
+	for {
+		r := d.run("", "team", "approve", req2, "--for", "30m", "--reason", "ok")
+		if r.code == 0 {
+			if mm := approvalOfRE.FindStringSubmatch(r.stdout); mm == nil || mm[1] != "1" || mm[2] != "2" {
+				t.Fatalf("D's approval of %s: want \"1 of 2\":\n%s", req2, r.stdout)
+			}
+			break
+		}
+		if !strings.Contains(r.stderr, "no share of yours") {
+			t.Fatalf("D's approval of %s: exit %d, want success or \"no share of yours\" (re-share not done yet):\n%s", req2, r.code, r.stderr)
+		}
+		if time.Since(start) > reshareWait {
+			t.Fatalf("D still has no share %s after D became a team admin: %s", time.Since(start).Round(time.Second), r.stderr)
+		}
+		time.Sleep(2 * time.Second)
+	}
+	t.Logf("re-share to D complete: D approved %s after %s (sync interval %s)", req2, time.Since(start).Round(time.Second), teamAdminSync)
+	// D's share came from the re-share: its agent derived it (audited).
+	if e := maxDerivedEpoch(t, d); e < 1 {
+		t.Fatalf("D's audit shows no share derived by re-share (max epoch %d)", e)
+	}
+	g2 := approveLast(t, c, req2, "30m")
+	m.ok("", true, "team", "sync")
+	if r := m.ok("", true, "team", "grants"); !strings.Contains(r.stdout, g2) {
+		t.Fatalf("M's grants lack %s:\n%s", g2, r.stdout)
+	}
+	mustGet(t, m, item, val)
+
+	// 7. A grant by A and B, left unused; then C and D stop being team
+	// admins (each proposed by A, co-signed by B).
+	req3 := requestAt(t, m, item, a, b)
+	approveFirst(t, a, req3, "30m")
+	g3 := approveLast(t, b, req3, "30m")
+	m.ok("", true, "team", "sync")
+	epoch := waitReshared(t, 0, a, b, c, d) // the epoch D approved at
+	size = govern(t, a, b, size, "admin", "remove", "carol")
+	epoch = waitReshared(t, epoch, a, b, d)
+	size = govern(t, a, b, size, "admin", "remove", "dave")
+	st := a.ok("", true, "team", "status").stdout
+	if !strings.Contains(st, "Stuck (") || !regexp.MustCompile(`(?m)^\s+scope ops, tier sensitive: 2 admins, needs 3 \(k = 2\)`).MatchString(st) {
+		t.Fatalf("A's team status does not list ops sensitive as stuck:\n%s", st)
+	}
+	m.waitLog(size)
+	req4 := requestAt(t, m, item, a)
+	if r := a.run("", "team", "approve", req4, "--for", "30m", "--reason", "ok"); r.code == 0 || !strings.Contains(r.stderr, "stuck") {
+		t.Fatalf("A's approval on a stuck tier: exit %d, want a refusal naming \"stuck\"\nstdout:\n%s\nstderr:\n%s", r.code, r.stdout, r.stderr)
+	}
+	// D's removal starts a re-share to A and B; the grant made two epochs
+	// earlier keeps opening once it is complete.
+	waitReshared(t, epoch, a, b)
+	m.ok("", true, "team", "sync")
+	if r := m.ok("", true, "team", "grants"); !strings.Contains(r.stdout, g3) {
+		t.Fatalf("M's grant %s, made before the re-share, is gone after it:\n%s", g3, r.stdout)
+	}
+	mustGet(t, m, item, val)
+	t.Logf("server log tail:\n%s", tail(srv.p.output(), 5))
 }

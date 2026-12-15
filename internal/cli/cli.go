@@ -114,6 +114,11 @@ type Env struct {
 	// agent this process runs (`coffer agent`); zero: the default
 	// (vault.DefaultLockKDF). Only test-hook builds set it.
 	LockKDF vault.LockKDF
+
+	// TeamSyncInterval is how often the agent this process runs syncs its
+	// team and runs its re-share jobs in the background (0: the default,
+	// agent.DefaultTeamSyncInterval). Only test-hook builds set it.
+	TeamSyncInterval time.Duration
 }
 
 // usageError makes Run exit with ExitUsage.

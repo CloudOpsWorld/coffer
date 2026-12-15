@@ -1662,9 +1662,34 @@ type Opened struct {
 // the member is told to request access again. Without a ListItems (no
 // network, say) only the grant's own version is known, and it opens.
 func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
+	var dropped error
+	// Each round that goes on drops one grant from the cache: at most one
+	// round per grant held, and one more.
+	for n := len(c.cfg.Cache.List()); ; n-- {
+		out, gone, err := c.useGrant(ctx, item)
+		switch {
+		case err == nil:
+			return out, nil
+		case gone && n > 0:
+			// The server refused that grant for good (spent, revoked or
+			// ended) and it left the cache: try this member's next grant
+			// for the item.
+			dropped = err
+		case dropped != nil && errors.Is(err, ErrNoGrant):
+			return nil, dropped // no grant left: say why the last one went
+		default:
+			return nil, err
+		}
+	}
+}
+
+// useGrant is one attempt of Use with the grant it picks. gone reports
+// that the server refused that grant for good and it was dropped from the
+// cache.
+func (c *Client) useGrant(ctx context.Context, item [16]byte) (*Opened, bool, error) {
 	st := c.State()
 	if st == nil {
-		return nil, ErrNoHead
+		return nil, false, ErrNoHead
 	}
 	now := c.Now()
 	var pick *Grant
@@ -1695,18 +1720,18 @@ func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
 		}
 	}
 	if pick == nil {
-		return nil, lastErr
+		return nil, false, lastErr
 	}
 	c.mu.Lock()
 	cur, listed := c.items[item]
 	c.mu.Unlock()
 	if listed && cur.V > pick.V {
-		return nil, fmt.Errorf("%w: version %d is current, your grant covers version %d only; re-request access "+
+		return nil, false, fmt.Errorf("%w: version %d is current, your grant covers version %d only; re-request access "+
 			"to the current version (`coffer team request`)", ErrNewVersion, cur.V, pick.V)
 	}
 	ver, grant, err := c.validGrant(st, *pick, now)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	out := &Opened{ItemID: item, GrantID: pick.GrantID, V: pick.V, Scope: ver.Scope}
 	var plain []byte
@@ -1723,7 +1748,7 @@ func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
 		})
 	})
 	if err != nil {
-		return nil, c.corrupt(ctx, ver, grant, err)
+		return nil, false, c.corrupt(ctx, ver, grant, err)
 	}
 	if !ok {
 		var sealed []byte
@@ -1749,7 +1774,9 @@ func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
 			if errors.Is(err, ErrNewVersion) {
 				err = fmt.Errorf("%w; re-request access to the current version (`coffer team request`)", err)
 			}
-			return nil, err
+			// A newer version ends every grant of this one: no retry.
+			return nil, !errors.Is(err, ErrNewVersion) && (errors.Is(err, ErrRevoked) || errors.Is(err, ErrExpired) ||
+				errors.Is(err, ErrExhausted)), err
 		}
 		out.Fetched = true
 		var a []byte
@@ -1768,7 +1795,7 @@ func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
 		})
 		if err != nil {
 			secmem.Wipe(a)
-			return nil, c.corrupt(ctx, ver, grant, err)
+			return nil, false, c.corrupt(ctx, ver, grant, err)
 		}
 		if pick.Cacheable() {
 			out.Cached = c.cfg.Cache.setParts(pick.GrantID, a, sealed)
@@ -1778,7 +1805,7 @@ func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
 	}
 	name, secret, err := DecodeContent(plain)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	out.Name, out.Secret = name, slices.Clone(secret)
 	c.mu.Lock()
@@ -1786,9 +1813,9 @@ func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
 	c.mu.Unlock()
 	if c.life.Err() != nil {
 		secmem.Wipe(out.Secret)
-		return nil, ErrLocked
+		return nil, false, ErrLocked
 	}
-	return out, nil
+	return out, false, nil
 }
 
 // corrupt maps an open failure of grant on ver: ErrSharesCorrupt (the
