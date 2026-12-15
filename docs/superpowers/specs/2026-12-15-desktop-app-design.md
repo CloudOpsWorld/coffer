@@ -1,6 +1,6 @@
 # Desktop app: a fluent front end over the coffer agent
 
-Status: draft for approval. Project 3 of 3.
+Status: draft for owner review. Project 3 of 3.
 
 Parent specs: `2026-12-10-local-vault-design.md`,
 `2026-12-13-vault-items-v2-design.md` and
@@ -14,7 +14,9 @@ decided in conversation that day:
 - vendored Go libraries are allowed only from Google / the Go team or the
   platform's official maintainer, never from a third party;
 - the target is UI fluency similar to 1Password;
-- the approach is §5's option A.
+- the approach is §5's option A;
+- the app ships as a **signed installer** (§13.1), decided after the
+  builder check.
 
 ## 1. Intent
 
@@ -71,6 +73,8 @@ and known-limitations §36 left two jobs to this project:
 6. **Screen-capture exclusion** wherever the OS honours it (§8.5).
 7. **One-use unlock** of a `locked` SSH key or git password, so it can be
    used once without leaving the item unlocked (§10).
+8. **Signed installers** that put the agent, CLI and app in a folder only
+   an administrator can change (§13.1).
 
 ## 3. Non-goals (this project)
 
@@ -168,7 +172,7 @@ official-vendor libraries only) no cross-platform UI toolkit is available:
     DLL search order.
   - This is the one binary from an official maintainer the app adds. It goes
     in the SBOM and the runtime-components table.
-  - The spike (§13) checks whether the loader's job can instead be done in Go
+  - The spike (§13.2) checks whether the loader's job can instead be done in Go
     against documented behaviour. If it can, the DLL is dropped.
 - **Single instance.** A second launch focuses the running window, through a
   named mutex or lock file per user.
@@ -507,15 +511,23 @@ app's control.
    `git-credential`, with method `app-unlock-once`, the item and field, the
    requester chain and the decision. `lock-failed` is counted toward the
    item's backoff as today.
-8. **Which app receives unlock requests.**
-   - Only a connection whose peer executable is the installed
-     `coffer-desktop` receives `unlock-request` events.
-   - The check: the same install directory as the agent, and on Windows and
-     macOS a valid code signature from the same signer as the agent.
-   - This is best effort against same-user malware, which could still draw a
-     look-alike dialog of its own. The agent's own OS prompt, which names the
-     item and requester, stays the last word.
-   - To be recorded in known-limitations.
+8. **Which app receives unlock requests.** Only a connection whose peer
+   executable is the installed `coffer-desktop` receives `unlock-request`
+   events. The agent checks two things:
+   - **Location:** the executable is in the agent's own install folder,
+     which only an administrator (root on Linux) can write (§13.1).
+   - **Signature:** on Windows and macOS, a valid code signature from the
+     same signer as the agent's own binary. On Linux, distribution packages
+     are signed and the folder is root-owned.
+
+   A development build (not installed, or unsigned) never receives
+   `unlock-request` events, so one-use unlock is off there.
+
+   Same-user malware cannot pass the check by copying or replacing the app.
+   It could still draw a look-alike dialog of its own and ask for a lock
+   password, as any program can. The agent's own OS prompt, which names the
+   item and requester, stays the last word. To be recorded in
+   known-limitations.
 
 ## 11. Agent and API changes
 
@@ -589,7 +601,38 @@ vault body format changes once, for `app-unlock`.
   screenshot tools; Narrator / VoiceOver; quick-access hotkey; real presence
   prompts coming to the front.
 
-## 13. Delivery order
+## 13. Packaging and delivery
+
+### 13.1 Signed installers
+
+*(Owner's decision: a signed installer. Format choices below are the
+designer's call.)*
+
+- One installer per OS carries the agent, the CLI and the app, so the
+  agent and the app share one install folder and one signer.
+- **Windows:**
+  - A per-machine install under `Program Files`, which only administrators
+    can write.
+  - Every executable, the loader DLL (already Microsoft-signed) and the
+    installer itself carry an Authenticode signature with a timestamp.
+  - The installer is built with Microsoft's own tooling or our own Go code,
+    never a third-party installer framework. The builder picks the format
+    (MSI or MSIX) after checking that MSIX's file-system virtualisation does
+    not redirect the vault's data folder.
+- **macOS:** the existing plan: a signed, notarized `.app` bundle
+  (local-vault §11.3), now holding the app too. Distributed as a signed disk
+  image or package.
+- **Linux:** signed `.deb` and `.rpm` packages installing into root-owned
+  folders. The zip/tar archives stay for the CLI and agent only; the app is
+  not supported from an archive.
+- **Release pipeline:** a signing step in the protected release
+  environment, alongside the existing Sigstore provenance.
+- **Action for the organisation:** obtain a Windows code-signing
+  certificate whose key is held in hardware or a cloud signing service, as
+  the CA rules now require. The Apple Developer ID is already planned. No
+  Windows release of the app ships unsigned.
+
+### 13.2 Delivery order
 
 1. **Spike (throwaway, Windows):**
    - WebView2 from Go with no cgo: COM host, request interception, settings
@@ -607,9 +650,10 @@ vault body format changes once, for `app-unlock`.
 5. `ui-events`; audit and status screens.
 6. One-use unlock (agent and app).
 7. Team screens, as the team ops land (tracking the team-sharing parts).
-8. macOS host (inside the signed `.app` bundle, the same Developer ID).
-9. Linux host (WebKitGTK).
-10. Docs: setup pages, known-limitations entries, runtime-components table,
+8. Windows signed installer and release-pipeline signing (§13.1).
+9. macOS host (inside the signed `.app` bundle, the same Developer ID).
+10. Linux host (WebKitGTK) and signed packages.
+11. Docs: setup pages, known-limitations entries, runtime-components table,
     auditor notes (§15).
 
 ## 14. Changes to earlier rulings
@@ -621,11 +665,15 @@ vault body format changes once, for `app-unlock`.
 | No cgo in new packages | project rule | Allowed for the macOS and Linux desktop hosts only, as calls into OS frameworks and system libraries, never into third-party code. Windows stays cgo-free. |
 | Dependencies: Go stdlib + `x/{crypto,sys,term}` | all specs | Unchanged for Go modules. Added: Microsoft's `WebView2Loader.dll` (official Microsoft redistributable, signature-checked), unless the spike removes it. Libraries from Google / the Go team or the platform's official maintainer may be added with a written justification; third-party libraries never. |
 | Locked items unusable by SSH and git | known-limitations §36 | Usable once per approval through the app, for opted-in items (§10). |
+| Releases are archives with Sigstore provenance | release workflow | Adds signed installers per OS and an Authenticode signing step (§13.1). Archives remain for the CLI and agent. |
 | Screen-capture exclusion "in project 3" | team spec §13 | Holds on Windows; best effort on macOS; unavailable on Linux (§8.5). |
 | Project 3 is "the Windows desktop app"; items v2 and known-limitations §36 call it "project 2" | team spec header, items v2 §3, known-limitations §36 | One cross-platform app, Windows first. The earlier references are to be corrected to "project 3, the desktop app". |
 
 ## 15. For auditors
 
+- **Release integrity:** signed installers, an admin-only install folder,
+  and the app's signature checked by the agent before it may receive unlock
+  requests (§10.8, §13.1).
 - **SBOM:** Go modules unchanged. One added binary, `WebView2Loader.dll`
   (Microsoft, signed), unless the spike removes it.
 - **Runtime OS components** (add to `docs/security/runtime-os-components.md`):
