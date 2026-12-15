@@ -9,8 +9,11 @@ import { size, typeLabel } from "../format.js";
 import { withLockPassword } from "./lockdlg.js";
 import { modal } from "./modal.js";
 
+// Every vault field kind (TestEditorKinds checks against vault.Kinds).
 const kinds = ["text", "multiline", "url", "email", "password", "totp", "ssh-private-key", "ssh-public-key", "pem",
-  "card-number", "expiry", "pin", "date", "file"];
+  "card-number", "expiry", "pin", "date", "file", "pgp-private-key", "pgp-public-key"];
+// Kinds whose values span lines (key blocks) get a text area.
+const multiLine = ["multiline", "pem", "ssh-private-key", "pgp-private-key", "pgp-public-key"];
 const levels = ["plain", "secret", "locked"];
 
 // The CLI's words (internal/cli/itemlock.go), kept the same.
@@ -96,7 +99,7 @@ export function renderEdit(root, opts = {}) {
         }, (e) => showError(failText(e, "The file could not be attached.")))));
     } else {
       const secretLevel = fs.level !== "plain";
-      const input = fs.kind === "multiline" || fs.kind === "pem" || fs.kind === "ssh-private-key"
+      const input = multiLine.includes(fs.kind)
         ? el("textarea", { class: "fvalue-input", rows: "3", spellcheck: "false", "aria-label": fs.name })
         : el("input", { type: secretLevel ? "password" : "text", class: "fvalue-input", spellcheck: "false", autocomplete: "off", "aria-label": fs.name });
       if (secretLevel && item && fs.from && !fs.changed) input.placeholder = "unchanged";

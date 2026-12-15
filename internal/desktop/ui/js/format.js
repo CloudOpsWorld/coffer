@@ -31,6 +31,13 @@ const labels = {
   database: "Database",
   wifi: "Wi-Fi",
   "software-licence": "Software licence",
+  "pgp-key": "PGP key",
+  "cloud-credential": "Cloud credential",
+  "oauth-client": "OAuth client",
+  "encryption-key": "Encryption key",
+  "disk-recovery-key": "Disk recovery key",
+  "crypto-wallet": "Crypto wallet",
+  vpn: "VPN",
   file: "File",
   custom: "Custom",
 };

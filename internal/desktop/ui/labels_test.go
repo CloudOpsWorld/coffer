@@ -42,3 +42,34 @@ func TestTypeLabels(t *testing.T) {
 		}
 	}
 }
+
+// TestEditorKinds: the editor offers every field kind the vault has
+// (vault.Kinds), and key blocks get a multi-line box.
+func TestEditorKinds(t *testing.T) {
+	src, err := os.ReadFile("js/screens/edit.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := regexp.MustCompile(`(?s)const kinds = \[(.*?)\];`).FindSubmatch(src)
+	if list == nil {
+		t.Fatal("no kinds list in js/screens/edit.js")
+	}
+	offered := map[string]bool{}
+	for _, m := range regexp.MustCompile(`"([a-z-]+)"`).FindAllSubmatch(list[1], -1) {
+		offered[string(m[1])] = true
+	}
+	box := regexp.MustCompile(`(?s)const multiLine = \[(.*?)\];`).FindSubmatch(src)
+	if box == nil {
+		t.Fatal("no multiLine list in js/screens/edit.js")
+	}
+	for _, k := range vault.Kinds() {
+		if !offered[string(k)] {
+			t.Errorf("kind %q is not offered by the editor", k)
+		}
+	}
+	for _, k := range []string{"multiline", "pem", "ssh-private-key", "pgp-private-key", "pgp-public-key"} {
+		if !regexp.MustCompile(`"` + k + `"`).Match(box[1]) {
+			t.Errorf("kind %q does not get a multi-line box", k)
+		}
+	}
+}
