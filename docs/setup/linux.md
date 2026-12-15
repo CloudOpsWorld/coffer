@@ -28,6 +28,21 @@ fingerprint, pinentry and screen-lock have not run on a real Linux desktop
 All the steps below that need `sudo` are one-time machine setup. Nothing
 in coffer itself runs as root.
 
+## 0. Install
+
+Download `coffer_<version>_linux_amd64.tar.gz` (or `linux_arm64`) and
+`SHA256SUMS`, check the archive
+([checking a download](verifying-a-release.md)), then:
+
+```sh
+sha256sum -c SHA256SUMS --ignore-missing
+tar -xzf coffer_<version>_linux_amd64.tar.gz
+./coffer_<version>_linux_amd64/install.sh     # into ~/.local/bin; --prefix DIR for another
+```
+
+There is no Linux desktop app yet. The team server is a separate archive,
+`coffer-server_<version>_linux_<arch>.tar.gz`.
+
 ## 1. TPM access: group `tss` or a udev rule
 
 `/dev/tpmrm0` normally belongs to group `tss` with mode 0660. If you cannot

@@ -19,6 +19,25 @@ When it works, coffer on macOS uses:
 The frameworks involved are listed in
 [runtime OS components](../security/runtime-os-components.md#macos).
 
+## Install
+
+1. Download `coffer_<version>_darwin_arm64.tar.gz` (Apple silicon) or
+   `darwin_amd64` (Intel) and `SHA256SUMS`, and check the archive
+   ([checking a download](verifying-a-release.md)).
+2. Unpack it and clear the download quarantine flag. The binary is not
+   signed or notarized (no Apple Developer ID yet), so otherwise
+   Gatekeeper refuses to start it ("cannot be opened because the developer
+   cannot be verified"):
+
+   ```sh
+   tar -xzf coffer_<version>_darwin_arm64.tar.gz
+   xattr -dr com.apple.quarantine coffer_<version>_darwin_arm64
+   ./coffer_<version>_darwin_arm64/install.sh
+   ```
+
+   `install.sh` puts `coffer` in `~/.local/bin` (`--prefix DIR` for
+   another folder). There is no macOS desktop app yet.
+
 ## Unsigned builds are passphrase-only
 
 A persistent Secure Enclave key needs a signed application with the

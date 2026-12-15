@@ -88,6 +88,10 @@ jobs:
   # the "signing" environment, where the secrets are; any other run (the
   # dry run) has no environment and no secrets, and stays unsigned.
   # scripts/sign-windows.ps1 lists the secrets; half a set is an error.
+  # The "signing" environment MUST require a maintainer's approval and
+  # accept only v* tags, and v* tags must be protected by a ruleset: else
+  # anyone able to push a tag gets their code signed with the project's
+  # certificate (docs/setup/releasing.md).
   sign:
     needs: build
     runs-on: windows-2025

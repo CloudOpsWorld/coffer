@@ -18,6 +18,51 @@ real-hardware tests and the manual lock checks below are **still pending**
 
 To try team sharing on one PC with dummy secrets, see [team-trial.md](team-trial.md).
 
+## 0. Install
+
+1. Download `coffer_<version>_windows_amd64.zip` (`windows_arm64` on an
+   ARM PC; that one has no desktop app) and `SHA256SUMS` from the
+   release page. **Check the zip first:** see
+   [checking a download](verifying-a-release.md).
+2. Unpack it. From the unpacked folder, run the installer in PowerShell:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\install.ps1
+   ```
+
+   The default execution policy blocks a script that came from a download.
+   `-ExecutionPolicy Bypass` applies to this one run only. You can also
+   run `Unblock-File .\install.ps1` first.
+
+   It installs for your account only (no administrator rights) into
+   `%LOCALAPPDATA%\Programs\coffer`: `coffer.exe` (the CLI and the agent)
+   and, on x64, the desktop app `coffer-desktop.exe` with Microsoft's
+   `WebView2Loader.dll`. It adds that folder to your user PATH and adds
+   **coffer** to the Start menu. Options:
+
+   | Option | Effect |
+   |---|---|
+   | `-StartAtSignIn` | Starts the desktop app in the tray when you sign in |
+   | `-Destination <folder>` | Installs somewhere else |
+   | `-NoPath` | Leaves your PATH alone |
+   | `-Uninstall` | Removes the programs, the Start menu entry, the sign-in entry and the PATH entry. Your vault, backups and audit log stay (in `%APPDATA%\coffer` and wherever you put backups). |
+
+   To update, quit the desktop app (tray icon, then Quit), stop the
+   agent, and run the new archive's `install.ps1`. The installer stops
+   with a message while coffer runs from the install folder.
+3. The desktop app needs the **Microsoft Edge WebView2 Runtime**. Windows
+   11 includes it. If it is missing, the installer says so and names
+   Microsoft's download page; the CLI works without it.
+4. **Unsigned builds:** if the release notes say the Windows programs are
+   unsigned, SmartScreen warns the first time each one starts ("Windows
+   protected your PC"). After checking the zip, choose **More info**, then
+   **Run anyway**
+   ([known limitations §64](../security/known-limitations.md#64-alpha-builds-may-be-unsigned)).
+
+The install folder belongs to your account. Any program running as you
+can change the files in it
+([known limitations §65](../security/known-limitations.md#65-the-alpha-installs-per-user)).
+
 ## 1. Windows Hello is required for hardware protection
 
 Set up Windows Hello for your account: **Settings → Accounts → Sign-in
@@ -134,10 +179,12 @@ the agent, which still asks Windows Hello for each use. Details are in
 [the desktop app spec](../superpowers/specs/2026-12-15-desktop-app-design.md);
 its limits are in [known limitations §60–§63](../security/known-limitations.md#60-desktop-app-what-the-page-holds-in-memory).
 
-**Install.** Put `coffer-desktop.exe` and `WebView2Loader.dll` in the same
-folder as `coffer.exe`. The app needs the Microsoft Edge WebView2 Runtime.
-Windows 11 includes it. On Windows 10, install the Evergreen runtime from
-Microsoft if the app says it is missing.
+**Install.** `install.ps1` installs it with the CLI ([§0](#0-install)) and
+adds it to the Start menu. By hand, put `coffer-desktop.exe` and
+`WebView2Loader.dll` in the same folder as `coffer.exe`. The app needs the
+Microsoft Edge WebView2 Runtime. Windows 11 includes it. On Windows 10,
+install the Evergreen runtime from Microsoft if the app says it is
+missing.
 
 **First run.**
 

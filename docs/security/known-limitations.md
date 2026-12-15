@@ -2894,3 +2894,59 @@ Each window runs its own WebView2 engine profile: one for the main window,
 one for quick access. Each is wiped at start. Two profiles mean two engine
 browser processes, so memory use is roughly that of two small Edge tabs.
 
+## 64. Alpha builds may be unsigned
+
+**Status: the first alpha (`v0.1.0-alpha.1`); release stream, plan
+2026-12-16, ruling A7.**
+
+The release workflow Authenticode-signs the Windows programs only when the
+project's signing secrets are configured
+([releasing](../setup/releasing.md)). Until then, alpha releases ship
+**unsigned** Windows programs, and the release notes say so. The macOS
+binaries are unsigned in every release so far (no Apple Developer ID).
+
+What that means:
+
+- Nothing in the file itself says who built it. The checks that remain are
+  `SHA256SUMS` and the Sigstore build-provenance attestation for each
+  archive ([checking a download](../setup/verifying-a-release.md)). They
+  hold only if you run them before unpacking. Once installed, an unsigned
+  binary that something has replaced looks the same as the real one.
+- SmartScreen warns on first start (Windows), and Gatekeeper refuses to
+  start the binary until the quarantine flag is cleared (macOS).
+- The desktop spec's rule "no Windows release of the app ships unsigned"
+  (spec §13.1) is relaxed for alpha pre-releases only. It binds the first
+  non-alpha release.
+
+`WebView2Loader.dll` is always Microsoft-signed, and the app checks both
+its hash and its signature before loading it.
+
+## 65. The alpha installs per user
+
+**Status: the first alpha; release stream ruling A6.**
+
+`install.ps1` installs into `%LOCALAPPDATA%\Programs\coffer`, which your
+account can write, instead of the per-machine, admin-only `Program Files`
+folder of desktop spec §13.1. No administrator rights are needed, but any
+program running as you can replace `coffer.exe`, `coffer-desktop.exe` or
+the loader DLL there. The app's loader check still refuses a replaced DLL.
+Such a program can already read what you type and drive your session
+([§7](#7-requester-identity-pid-reuse-and-borrowed-sockets)), so this adds a quieter way to
+persist rather than a new kind of access. The Start menu shortcut and the
+sign-in entry point into the same folder.
+
+The signed per-machine installer of spec §13.1 replaces this.
+
+## 66. No MSI or MSIX installer yet
+
+**Status: the first alpha; release stream ruling A5.**
+
+The alpha's Windows installer is the zip plus `install.ps1`. There is no
+MSI or MSIX package, so coffer does not appear under **Installed apps**.
+Uninstall it with `install.ps1 -Uninstall`. Building an MSI with WiX
+would add a third-party build tool to the release pipeline. An MSIX
+package needs a signature to install and raises the data-folder
+virtualisation question of spec §13.1. The planned route is a small Go
+builder that drives Windows' own `msi.dll` (no cgo, no third-party tool),
+once signing is in place.
+
