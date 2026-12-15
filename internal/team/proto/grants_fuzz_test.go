@@ -58,17 +58,27 @@ func TestGrantViewBounds(t *testing.T) {
 		}
 	}
 	var pl PendingGrantList
-	for range MaxPendingGrants {
-		pl.Grants = append(pl.Grants, PendingGrant{Approvals: 1})
+	for i := range MaxPendingGrants {
+		pl.Grants = append(pl.Grants, PendingGrant{ID: [16]byte{byte(i >> 8), byte(i)}, Approvals: 1})
 	}
 	if pb := pl.Marshal(); len(pb) > MaxFrame-1024 {
 		t.Fatalf("full pending list %d bytes", len(pb))
 	} else if _, err := UnmarshalPendingGrants(pb); err != nil {
 		t.Fatal(err)
 	}
-	pl.Grants = append(pl.Grants, PendingGrant{})
+	pl.Grants = append(pl.Grants, PendingGrant{ID: [16]byte{0xff}})
 	if _, err := UnmarshalPendingGrants(pl.Marshal()); err == nil {
 		t.Fatal("a pending list over the cap decoded")
+	}
+	// Grant ids are unique and ascending (final review, T5 m-7).
+	for name, ids := range map[string][][16]byte{"unsorted": {{2}, {1}}, "duplicate": {{1}, {1}}} {
+		var l PendingGrantList
+		for _, id := range ids {
+			l.Grants = append(l.Grants, PendingGrant{ID: id, Approvals: 1})
+		}
+		if _, err := UnmarshalPendingGrants(l.Marshal()); err == nil {
+			t.Errorf("%s pending grant ids accepted", name)
+		}
 	}
 	none := v
 	none.Approvals = nil

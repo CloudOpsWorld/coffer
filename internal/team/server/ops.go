@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"time"
 
 	"coffer/internal/team/identity"
@@ -1076,6 +1077,8 @@ func (s *Server) pendingGrants(ss *session, now time.Time) []byte {
 		out.Grants = append(out.Grants, proto.PendingGrant{ID: g.ID, RequestID: g.RequestID, ItemID: g.ItemID, V: g.V, Epoch: g.Epoch, Grantee: g.Grantee,
 			Approvals: uint8(min(g.Count, 255)), NotAfter: g.NotAfter})
 	}
+	// The oldest are kept; the list is sent in grant id order (canonical).
+	slices.SortFunc(out.Grants, func(a, b proto.PendingGrant) int { return bytes.Compare(a.ID[:], b.ID[:]) })
 	return out.Marshal()
 }
 

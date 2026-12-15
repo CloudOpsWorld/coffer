@@ -1251,8 +1251,9 @@ type PendingGrant struct {
 	NotAfter              int64
 }
 
-// PendingGrantList is the PendingGrants response, oldest first, at most
-// MaxPendingGrants.
+// PendingGrantList is the PendingGrants response: at most
+// MaxPendingGrants (the oldest), in ascending order of grant id, each id
+// once (canonical: the decoder refuses any other order).
 type PendingGrantList struct{ Grants []PendingGrant }
 
 const pendingGrantSize = 16 + 16 + 16 + 8 + 4 + 32 + 1 + 8
@@ -1273,7 +1274,10 @@ func (r PendingGrantList) Marshal() []byte {
 	return e.Out()
 }
 
-// UnmarshalPendingGrants strictly decodes a PendingGrantList.
+var errPendingOrder = errors.New("proto: pending grant ids not in strictly ascending order")
+
+// UnmarshalPendingGrants strictly decodes a PendingGrantList: grant ids
+// strictly ascending.
 func UnmarshalPendingGrants(b []byte) (PendingGrantList, error) {
 	d := wire.NewDec(b, 4+MaxPendingGrants*pendingGrantSize)
 	n := d.U32()
@@ -1291,6 +1295,9 @@ func UnmarshalPendingGrants(b []byte) (PendingGrantList, error) {
 		copy(g.Grantee[:], d.Fixed(32))
 		g.Approvals = d.U8()
 		g.NotAfter = int64(d.U64())
+		if d.Err() == nil && i > 0 && bytes.Compare(r.Grants[i-1].ID[:], g.ID[:]) >= 0 {
+			return PendingGrantList{}, errPendingOrder
+		}
 		r.Grants = append(r.Grants, g)
 	}
 	if err := d.Done(); err != nil {

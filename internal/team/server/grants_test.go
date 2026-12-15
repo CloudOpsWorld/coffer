@@ -496,6 +496,31 @@ func TestGrantCompletedByTick(t *testing.T) {
 	})
 }
 
+// TestPendingGrantsCanonical (final review, T5 m-7): the server lists
+// pending grants in grant id order whatever order they were made in, so
+// the strict client decoder (ids unique and ascending) takes its list.
+func TestPendingGrantsCanonical(t *testing.T) {
+	f, ver := k2(t)
+	want := map[[16]byte]bool{}
+	for range 8 {
+		rid := f.storeRequest(f.m2, k2Item)
+		nb := f.clk.Now().Add(-time.Minute).Unix()
+		a, aenv, id := f.mkApprovalFor(ver, f.f1, f.m2, rid, nb, 0, items.RightsUse, time.Hour)
+		f.ok(f.sess(f.f1), proto.TypePostApproval, postBody(a, aenv))
+		want[id] = true
+		f.clk.Add(time.Second)
+	}
+	got := f.pendingGrants(f.f2) // decodes strictly
+	if len(got) != len(want) {
+		t.Fatalf("%d pending grants listed, want %d", len(got), len(want))
+	}
+	for _, g := range got {
+		if !want[g.ID] {
+			t.Fatalf("unknown grant %x", g.ID)
+		}
+	}
+}
+
 // TestApprovalWithoutRequest: the first approval of a grant must name a
 // stored request by the grantee for the approval's item (CodeRefused
 // otherwise).
