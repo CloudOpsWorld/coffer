@@ -61,7 +61,8 @@ func argsBounded(q *Request) bool {
 // agent's locks in the box, and vault.OpenFrom copies it for the key
 // derivation only (a lock zeroing the box never tears that copy, so it is
 // never counted as a wrong passphrase).
-func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Response {
+func (s *Server) handle(ctx context.Context, cs *connState, q *Request) Response {
+	r := cs.r
 	if !argsBounded(q) || len(q.Secret) > maxRequestSecret {
 		return fail(ErrBadRequest)
 	}

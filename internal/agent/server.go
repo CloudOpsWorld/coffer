@@ -59,6 +59,10 @@ type Server struct {
 	Backend  hw.Backend   // device backend for unlock
 	Presence hw.Presence  // presence prompts (policy gate, key-management ops)
 	Counter  hw.Counter   // rollback counter
+	// AppVerifier (optional, tests) replaces the desktop app identity check
+	// of desktop spec §10.8 (verifyApp): nil for the real check. It gets a
+	// peer's executable path and returns nil only for the installed app.
+	AppVerifier func(exe string) error
 	// Events (optional) delivers OS lock events: on hw.EventScreenLock or
 	// hw.EventSleep the vault is locked (keyed lock event, Method = the
 	// event). Notes and PresenceName describe the hardware selection for

@@ -71,7 +71,7 @@ func (s *Server) serveConn(parent context.Context, c net.Conn) {
 		return
 	}
 	// exe stays "" when the OS cannot tell us: Use then refuses grace.
-	r := policy.Requester{PID: pid, Exe: exe, Chain: ipc.ParentChain(pid, 4)}
+	cs := &connState{r: policy.Requester{PID: pid, Exe: exe, Chain: ipc.ParentChain(pid, 4)}}
 	in := make(chan []byte, 4)
 	go func() {
 		defer close(in)
@@ -117,7 +117,7 @@ func (s *Server) serveConn(parent context.Context, c net.Conn) {
 		if err != nil {
 			resp = Response{Err: ErrBadRequest.Error()}
 		} else {
-			resp = s.handle(ctx, r, &q)
+			resp = s.handle(ctx, cs, &q)
 		}
 		secmem.Wipe(q.Secret)
 		if responseSize(resp) > maxResponse {

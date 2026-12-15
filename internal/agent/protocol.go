@@ -275,10 +275,10 @@ type ItemMeta struct {
 	GraceMinutes int         `json:"grace_minutes,omitempty"`
 	// AppUnlock: the item's locked SSH key or git field may be used once
 	// per approval through the desktop app (item-app-unlock).
-	AppUnlock bool `json:"app_unlock,omitempty"`
-	Version      uint64      `json:"version"`
-	Created      time.Time   `json:"created"`
-	Updated      time.Time   `json:"updated"`
+	AppUnlock bool      `json:"app_unlock,omitempty"`
+	Version   uint64    `json:"version"`
+	Created   time.Time `json:"created"`
+	Updated   time.Time `json:"updated"`
 	// AuditError (put only): the change is saved, but an audit entry for
 	// it could not be written (as Data.audit_error of other changes).
 	AuditError string `json:"audit_error,omitempty"`
