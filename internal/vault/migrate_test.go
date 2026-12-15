@@ -351,7 +351,7 @@ func TestMigrateKeepsIdentity(t *testing.T) {
 }
 
 func TestBodyVersionUnknownRefused(t *testing.T) {
-	for _, ver := range []any{4, 1, -1, "2"} {
+	for _, ver := range []any{5, 1, -1, "2"} { // 4 is BodyVersionAppUnlock
 		e := newEnv(t, soft.NewNone())
 		v, _ := e.create(t)
 		if err := v.Save(); err != nil {
