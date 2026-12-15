@@ -803,7 +803,11 @@ func startLive(t *testing.T, tm *team) *live {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ln, err := transport.Listen("127.0.0.1:0", s.TLSConfig(), knock.NewChecker(s.KnockKeys))
+	// Every client here connects from 127.0.0.1, and a running witness
+	// reconnects every few milliseconds: lift the per-source rate limit,
+	// as servertest does, or a second client is refused as rate limited.
+	ln, err := transport.ListenWith("127.0.0.1:0", s.TLSConfig(), knock.NewChecker(s.KnockKeys),
+		transport.ListenOptions{SourceRate: 1e6, SourceBurst: 1e6})
 	if err != nil {
 		t.Fatal(err)
 	}
