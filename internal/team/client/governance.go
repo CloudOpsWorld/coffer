@@ -244,9 +244,12 @@ func (c *Client) Describe(st *teamlog.State, e teamlog.Entry) string {
 		var b teamlog.ScopeChange
 		if b.Unmarshal(e.Body) == nil {
 			if e.Kind == teamlog.KindScopeCreate {
+				if keptPolicies(st, b.Scope) {
+					return fmt.Sprintf("create scope %q (re-creates a deleted scope: its kept approval policies apply)", b.Scope)
+				}
 				return fmt.Sprintf("create scope %q", b.Scope)
 			}
-			return fmt.Sprintf("delete scope %q", b.Scope)
+			return fmt.Sprintf("delete scope %q (its items stay on the server; its approval policies are kept and apply again if it is re-created)", b.Scope)
 		}
 	case teamlog.KindNodeSet:
 		var b teamlog.NodeSet
@@ -265,6 +268,24 @@ func (c *Client) Describe(st *teamlog.State, e teamlog.Entry) string {
 		}
 	}
 	return fmt.Sprintf("a %s entry that does not decode", e.Kind)
+}
+
+// keptPolicies reports whether st holds policies of scope, which is not a
+// scope now: a deleted scope's policies stay, and a re-created scope
+// inherits them (teamlog, final review I-1).
+func keptPolicies(st *teamlog.State, scope string) bool {
+	if st == nil {
+		return false
+	}
+	if _, ok := st.Scopes[scope]; ok {
+		return false
+	}
+	for k := range st.Policies {
+		if k.Scope == scope {
+			return true
+		}
+	}
+	return false
 }
 
 // describePolicy shows a policy change field by field, the effective

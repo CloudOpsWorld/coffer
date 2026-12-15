@@ -315,31 +315,97 @@ func TestScopeAdmins(t *testing.T) {
 	}
 }
 
-func TestScopeDeleteDropsPolicies(t *testing.T) {
+// TestScopeDeleteKeepsPolicies (final review I-1, overturning P2-18's
+// "deleting a scope drops its policies"): a deleted scope's policies stay
+// in the state, so a scope re-created under the same name inherits them
+// and can never start looser than the deleted one. Other scopes are not
+// touched, and a replay gives the same state.
+func TestScopeDeleteKeepsPolicies(t *testing.T) {
 	w := newWorld(t, 1, 1)
 	A, B := w.founders[0], w.founders[1]
 	ks := keys(t, 3)
 	st := w.start(t)
+	log := []Entry{w.genesisEntry()}
+	apply := func(e Entry) {
+		t.Helper()
+		st = mustApply(t, st, e)
+		log = append(log, e)
+	}
+	apply(scopeCreate(st, "ops", A, A, B))
+	apply(scopeCreate(st, "eng", A, A, B))
+	apply(memberAdd(st, ks[2], "c", "eng", A, A, B))
+	apply(scopeAdminAdd(st, ks[2], "ops", A, A, B))
+	apply(policySet(st, "ops", TierSensitive, 2, 3600, true, A, A, B))
+	apply(policySet(st, "ops", TierStandard, 1, 0, true, A, A, B))
+	apply(policySet(st, "eng", TierStandard, 1, 0, true, A, A, B))
+	apply(scopeAdminRemove(st, ks[2], "ops", A, A, B)) // ops: 2 = k, stuck
+	apply(mkEntry(KindScopeDelete, ScopeChange{Header: header(st, A), Scope: "ops"}.Marshal(), A.id.Sign, B.id.Sign))
+	if _, ok := st.Scopes["ops"]; ok {
+		t.Fatal("scope not deleted")
+	}
+	sens := Policy{K: 2, Ceiling: 3600, ReasonRequired: true}
+	if st.Policies[PolicyKey{"ops", TierSensitive}] != sens || st.Policies[PolicyKey{"eng", TierStandard}] != (Policy{K: 1, ReasonRequired: true}) {
+		t.Fatalf("policies after the delete: %+v", st.Policies)
+	}
+	// A deleted scope takes no policy entry and is not reported stuck.
+	_, err := Apply(st, policySet(st, "ops", TierSensitive, 2, 60, true, A, A, B))
+	wantRule(t, err)
+	if len(st.Stuck()) != 0 {
+		t.Fatalf("a deleted scope is reported stuck: %+v", st.Stuck())
+	}
+	apply(scopeCreate(st, "ops", A, A, B))
+	if got := st.Policy("ops", TierSensitive); got != sens {
+		t.Fatalf("re-created scope's sensitive policy %+v, want %+v", got, sens)
+	}
+	if got := st.Policy("ops", TierStandard); got != (Policy{K: 1, ReasonRequired: true}) {
+		t.Fatalf("re-created scope's standard policy %+v", got)
+	}
+	if got := st.Stuck(); len(got) != 1 || got[0] != (StuckTier{Scope: "ops", Tier: TierSensitive, Admins: 2, K: 2}) {
+		t.Fatalf("re-created scope is not stuck at its inherited k: %+v", got)
+	}
+	// Weakening the re-created scope is still a weakening.
+	_, err = Apply(st, policySet(st, "ops", TierSensitive, 1, 3600, true, A, A, B))
+	wantErr(t, err, ErrNeedsKeyCheck)
+	r, err := Replay(log)
+	if err != nil || !reflect.DeepEqual(r.Policies, st.Policies) {
+		t.Fatalf("replay: %v %+v", err, r.Policies)
+	}
+}
+
+// TestScopeRecreateBelowKRefused: a team admin leaves while scope ops is
+// deleted, so re-creating ops with its inherited k = 3 would leave it with
+// 2 admins, fewer than k: P2-7 refuses the re-creation.
+func TestScopeRecreateBelowKRefused(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	A, B := w.founders[0], w.founders[1]
+	ks := keys(t, 4)
+	C, S := ks[2], ks[3]
+	st := w.start(t)
 	st = mustApply(t, st, scopeCreate(st, "ops", A, A, B))
 	st = mustApply(t, st, scopeCreate(st, "eng", A, A, B))
-	st = mustApply(t, st, memberAdd(st, ks[2], "c", "eng", A, A, B))
-	st = mustApply(t, st, scopeAdminAdd(st, ks[2], "ops", A, A, B))
-	st = w.setPolicy(t, st, "ops", TierSensitive, 2, 3600, true)
-	st = w.setPolicy(t, st, "ops", TierStandard, 1, 0, true)
-	st = w.setPolicy(t, st, "eng", TierStandard, 1, 0, true)
-	st = mustApply(t, st, scopeAdminRemove(st, ks[2], "ops", A, A, B)) // ops: 2 = k, stuck
+	st = mustApply(t, st, memberAdd(st, C, "c", "eng", A, A, B))
+	st = mustApply(t, st, teamAdminAdd(st, C, A, A, B))
+	st = mustApply(t, st, memberAdd(st, S, "s", "ops", A, A, B))
+	st = mustApply(t, st, scopeAdminAdd(st, S, "ops", A, A, B))
+	st = w.setPolicy(t, st, "ops", TierSensitive, 3, 3600, true) // N = 4
+	st = mustApply(t, st, scopeAdminRemove(st, S, "ops", A, A, B)) // N = 3 = k
+	st = mustApply(t, st, memberRemove(st, S, "ops", A, A, B))
 	st = mustApply(t, st, mkEntry(KindScopeDelete, ScopeChange{Header: header(st, A), Scope: "ops"}.Marshal(), A.id.Sign, B.id.Sign))
-	for k := range st.Policies {
-		if k.Scope == "ops" {
-			t.Fatalf("policy %+v survived scope delete", k)
-		}
+	st = mustApply(t, st, teamAdminRemove(st, C, A, A, B)) // no scope ops to keep openable
+	before := st.Clone()
+	_, err := Apply(st, scopeCreate(st, "ops", A, A, B))
+	wantRule(t, err)
+	if !strings.Contains(err.Error(), "fewer than its k = 3") {
+		t.Fatalf("refusal does not name the inherited k: %v", err)
 	}
-	if _, ok := st.Policies[PolicyKey{"eng", TierStandard}]; !ok {
-		t.Fatal("another scope's policy dropped")
+	if !reflect.DeepEqual(st, before) {
+		t.Fatal("Apply mutated its input")
 	}
+	// With the team admin back, the scope can be re-created, at k = 3.
+	st = mustApply(t, st, teamAdminAdd(st, C, A, A, B))
 	st = mustApply(t, st, scopeCreate(st, "ops", A, A, B))
-	if st.Policy("ops", TierSensitive) != DefaultPolicy(TierSensitive) || len(st.Stuck()) != 0 {
-		t.Fatal("re-created scope does not start from the defaults")
+	if st.Policy("ops", TierSensitive).K != 3 {
+		t.Fatal("inherited k lost")
 	}
 }
 

@@ -43,7 +43,8 @@ type State struct {
 	names      map[string][32]byte          // fold(Member.Name) → key id; derived from Members
 
 	// Policies holds the explicit approval policies (KindPolicySet) only;
-	// Policy adds the §6.5 defaults.
+	// Policy adds the §6.5 defaults. A deleted scope's policies stay (a
+	// tombstone): a scope re-created under its name inherits them.
 	Policies map[PolicyKey]Policy
 
 	Nodes     []Node
@@ -584,7 +585,14 @@ func (st *State) teamAdmin(e Entry) error {
 }
 
 // scope: create or delete, 2 distinct team admins. Delete needs an empty
-// scope (no members, no scope admins).
+// scope (no members, no scope admins). Deleting a scope keeps its
+// policies in Policies (a tombstone, final review I-1, overturning P2-18's
+// "deleting a scope drops its policies"): its items stay on the server,
+// and team admins are admins of every scope, so a scope re-created under
+// the same name must never start looser than the deleted one, or two team
+// admins could weaken a policy (P2-4) by deleting and re-creating it. A
+// re-created scope therefore inherits the policies, and its creation is
+// refused if it would break P2-7 (fewer admins than an inherited k).
 func (st *State) scope(e Entry) error {
 	var b ScopeChange
 	if err := openBody(st, e, &b, "scope"); err != nil {
@@ -603,6 +611,12 @@ func (st *State) scope(e Entry) error {
 				return rule("scope create: %q exists (names compare case-insensitively)", s)
 			}
 		}
+		after := *st
+		after.Scopes = maps.Clone(st.Scopes)
+		after.Scopes[b.Scope] = make(map[[32]byte]bool)
+		if err := after.checkOpenable("scope create"); err != nil {
+			return err
+		}
 		st.Scopes[b.Scope] = make(map[[32]byte]bool)
 		return nil
 	}
@@ -617,8 +631,7 @@ func (st *State) scope(e Entry) error {
 			return rule("scope delete: %q still has members", b.Scope)
 		}
 	}
-	delete(st.Scopes, b.Scope)
-	maps.DeleteFunc(st.Policies, func(k PolicyKey, _ Policy) bool { return k.Scope == b.Scope }) // P2-18
+	delete(st.Scopes, b.Scope) // its policies stay (see above)
 	return nil
 }
 

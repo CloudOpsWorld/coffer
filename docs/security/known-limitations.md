@@ -2588,9 +2588,27 @@ elsewhere:
   longer ceiling, dropping the reason) is refused
   (`teamlog.ErrNeedsKeyCheck`): it needs the security-key check of
   plan 3. The `top` tier is refused (`teamlog.ErrNotImplemented`). A
-  policy is a team-log entry signed by two admins; `k` is 1 to the
+  policy is a team-log entry signed by two team admins; `k` is 1 to the
   scope's admins minus one at that entry, and an entry that changes
   nothing is refused.
+- **Deleting a scope keeps its policies.** Two team admins can delete a
+  scope that has no members and no scope admins, even while it holds
+  items (team admins are admins of every scope, and the items stay on
+  the server). The scope's policies stay in the team state, and a scope
+  re-created under the same name inherits them, so deleting and
+  re-creating a scope cannot weaken its policy (final review I-1;
+  ruling P2-18 said the opposite). The re-creation is refused if the
+  team then has fewer admins than an inherited `k` (P2-7). The prompt
+  for the deletion and for the re-creation says so. A name that differs
+  only in case is a different scope: it starts from the defaults, and
+  the deleted scope's items do not belong to it.
+- **A re-share never lowers `K`.** Every admin's agent refuses a
+  re-share job whose new `K` is below the old epoch's (a sender sends
+  nothing, a new holder derives nothing: `teamlog.ErrNeedsKeyCheck`),
+  whatever the server lists. With a lower `K` the sub-shares would
+  carry more of `a_v` than the old threshold allowed (at `K` = 1 each is
+  the sender's whole share), so this is checked by the agents, not only
+  by the policy rule.
 - **Raising `k` ends grants with fewer approvals.** A grant needs
   max(policy `k` now, its epoch's `K`) approvals, so after `k` goes from
   1 to 2 every grant with one approval stops opening: the server refuses
