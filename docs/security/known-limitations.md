@@ -2646,15 +2646,22 @@ elsewhere:
   operation with their digest; the agent refuses before its prompt if
   what it would confirm is not exactly what was printed. The founders'
   fingerprints, and an approval's version, grantee fingerprint, window,
-  uses, rights and reasons, are read there. Limit: a client other than
+  uses, rights and reasons, are read there. The preview is never cut
+  (control, bidi and newline characters are replaced, as in a prompt, but
+  there is no length cap), and each value to check (a fingerprint, the
+  scope, tier, `k`, window, uses) has a line of its own with a fixed
+  label, ahead of names and reasons, which are quoted: a long name, or
+  one holding a fake "(fingerprint ...)", cannot push the real value out
+  or pass for it. A joined approval's request reason is shown only when
+  the request is in this admin's inbox, as `team requests` does. Limit: a client other than
   the CLI can skip the preview, and then only the cut prompt is shown.
 - **Which versions are affected: `coffer team list` and `coffer team
   status`.** The server's item list carries each current version's
   epoch-0 `K` (the `k` when it was written; `K` never goes down across a
   version's epochs, so this is the lowest it ever had). `coffer team list`
   marks a version written at `k` = 1 in a tier whose `k` is above 1 now
-  ("written at k=1: edit it"), and `coffer team status` lists them
-  ("k=1-era versions"). Limits: the value is **the server's claim, not
+  ("written at k=1 (server says): edit it"), and `coffer team status`
+  lists them ("k=1-era versions", or "none reported by the server"). Limits: the value is **the server's claim, not
   verified** by the client (as the complete flag in §59): a server that
   lies can hide the mark, so after raising `k` because an admin may be
   compromised, edit every item of the scope and tier anyway. A version

@@ -1,8 +1,10 @@
 package agent
 
 import (
+	"encoding/hex"
 	"errors"
 	"maps"
+	"slices"
 	"strings"
 	"testing"
 
@@ -35,10 +37,20 @@ func (w *teamWorld) shown(name, op string, args map[string]string, secret []byte
 	maps.Copy(a, args)
 	b := w.do(name, op, a, secret, out)
 	rs := w.gates[name].prompted()
-	if len(rs) == 0 || rs[len(rs)-1] != p.Reason {
+	if len(rs) == 0 || rs[len(rs)-1] != hw.CleanText(p.Reason) { // the prompt: the preview, capped
 		w.t.Fatalf("%s prompted %q, previewed %q", op, rs, p.Reason)
 	}
 	return b
+}
+
+// hasPrefix: a line of ls starts with prefix (a value on its own line).
+func hasPrefix(ls []string, prefix string) bool {
+	for _, l := range ls {
+		if strings.HasPrefix(l, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func hasLine(ls []string, subs ...string) bool {
@@ -65,7 +77,7 @@ func TestTeamPreviewFounding(t *testing.T) {
 	args := map[string]string{"name": "alice", "team": "acme", "server": w.f.Addr,
 		"node": client.B64.EncodeToString(w.f.Node), "witnesses": client.B64.EncodeToString(w.f.WitnessKeys()[0]), "quorum": "1"}
 	p := w.preview("alice", "team-found-start", args, sec)
-	if !hasLine(p.Details, "witnesses (quorum 1)", client.KeyFingerprint(w.f.WitnessKeys()[0])) {
+	if !hasLine(p.Details, "witness key: "+client.KeyFingerprint(w.f.WitnessKeys()[0])) || !hasLine(p.Details, "witness quorum: 1 of 1") {
 		t.Fatalf("found-start details %q", p.Details)
 	}
 	if _, err := w.cl["alice"].Team("team-status", nil, nil, nil); err == nil {
@@ -77,7 +89,7 @@ func TestTeamPreviewFounding(t *testing.T) {
 		t.Fatalf("found-start answered fingerprint %q", aFP)
 	}
 	p = w.preview("bob", "team-found-join", map[string]string{"name": "bob"}, code)
-	if !hasLine(p.Details, `first founder "alice": fingerprint `+aFP["fingerprint"]+" ") {
+	if !hasPrefix(p.Details, "first founder's fingerprint: "+aFP["fingerprint"]+" ") {
 		t.Fatalf("found-join details %q, want alice's fingerprint %s in full", p.Details, aFP["fingerprint"])
 	}
 	if strings.Contains(hw.ComposePrompt(hw.Prompt{Reason: p.Reason}, 256), aFP["fingerprint"]) {
@@ -85,7 +97,7 @@ func TestTeamPreviewFounding(t *testing.T) {
 	}
 	answer := w.shown("bob", "team-found-join", map[string]string{"name": "bob"}, code, p, &bFP)
 	p = w.preview("alice", "team-found-finish", nil, answer)
-	if !hasLine(p.Details, `second founder "bob": fingerprint `+bFP["fingerprint"]+" ") || !hasLine(p.Details, `you ("alice"): fingerprint `+aFP["fingerprint"]+" ") {
+	if !hasPrefix(p.Details, "second founder's fingerprint: "+bFP["fingerprint"]+" ") || !hasPrefix(p.Details, "your fingerprint: "+aFP["fingerprint"]+" ") {
 		t.Fatalf("found-finish details %q, want bob's %s and alice's %s", p.Details, bFP["fingerprint"], aFP["fingerprint"])
 	}
 	w.shown("alice", "team-found-finish", nil, answer, p, nil)
@@ -111,9 +123,12 @@ func TestTeamPreviewApprove(t *testing.T) {
 	args := map[string]string{"request": rq["request"], "duration": "30m", "uses": "2", "reason": "fix the db"}
 	p := w.preview("alice", "team-approve", args, nil)
 	for _, want := range [][]string{
-		{"item: k [team item", "(id " + item + "), version 1"},
-		{`grantee: "carol", fingerprint ` + reqs[0].Fingerprint},
-		{"rights: use", "2 uses"},
+		{"item id: " + item},
+		{"version: 1"},
+		{"grantee's fingerprint: " + reqs[0].Fingerprint},
+		{`grantee's name: "carol"`},
+		{"rights: use"},
+		{"uses: 2 uses"},
 		{"duration: for 30m0s"},
 		{`their reason: "deploy"`},
 		{`your reason: "fix the db"`},
@@ -155,7 +170,7 @@ func TestTeamPreviewEveryOp(t *testing.T) {
 	}
 	args = map[string]string{"join": joins[0].ID, "fingerprint": joins[0].Fingerprint, "scope": "ops"}
 	p := w.preview("alice", "team-admit", args, nil)
-	if !hasLine(p.Details, "newcomer's fingerprint: "+joins[0].Fingerprint+" ") {
+	if !hasPrefix(p.Details, "newcomer's fingerprint: "+joins[0].Fingerprint+" ") {
 		t.Fatalf("admit details %q", p.Details)
 	}
 	w.shown("alice", "team-admit", args, nil, p, nil)
@@ -170,7 +185,7 @@ func TestTeamPreviewEveryOp(t *testing.T) {
 	w.sync("bob")
 	args = map[string]string{"id": pi.ID}
 	p = w.preview("bob", "team-cosign", args, nil)
-	if !hasLine(p.Details, "change: ", `"dev"`) || !hasLine(p.Details, `proposed by "alice"`) {
+	if !hasLine(p.Details, `scope: "dev"`) || !hasLine(p.Details, `proposed by: "alice"`) {
 		t.Fatalf("cosign details %q", p.Details)
 	}
 	w.shown("bob", "team-cosign", args, nil, p, nil)
@@ -184,11 +199,22 @@ func TestTeamPreviewEveryOp(t *testing.T) {
 	w.sync("bob")
 	args = map[string]string{"request": rid, "duration": "1h", "join": "1", "reason": "second"}
 	p = w.preview("bob", "team-approve", args, nil)
-	if !hasLine(p.Details, "rights: use; 3 uses") || !hasLine(p.Details, "duration: for 1h0m0s, ending no later than ") {
+	if !hasLine(p.Details, "uses: 3 uses") || !hasLine(p.Details, "duration: for 1h0m0s, ending no later than ") ||
+		!hasLine(p.Details, `their reason: "deploy"`) {
 		t.Fatalf("joining approve details %q", p.Details)
 	}
 	var g map[string]any
 	w.shown("bob", "team-approve", args, nil, p, &g)
+	// A request not in bob's inbox, joined through its pending grant: its
+	// reason is withheld before the prompt, as team-requests withholds it.
+	other := w.request("carol", item, "alice", "dave")
+	w.do("alice", "team-approve", map[string]string{"request": other, "duration": "1h", "reason": "first"}, nil, nil)
+	// bob does not sync: the request is not in his inbox.
+	jargs := map[string]string{"request": other, "duration": "1h", "join": "1", "reason": "second"}
+	jp := w.preview("bob", "team-approve", jargs, nil)
+	if !hasLine(jp.Details, "their reason: not shown") || strings.Contains(jp.Reason, "deploy") || hasLine(jp.Details, "deploy") {
+		t.Fatalf("join from outside the inbox: reason %q details %q", jp.Reason, jp.Details)
+	}
 	gid, _ := g["grant"].(string)
 	w.sync("alice")
 	args = map[string]string{"grant": gid}
@@ -198,5 +224,54 @@ func TestTeamPreviewEveryOp(t *testing.T) {
 	w.shown("erin", "team-reset", args, nil, w.preview("erin", "team-reset", args, nil), nil)
 	if _, err := w.cl["erin"].Team("team-status", nil, nil, nil); err == nil {
 		t.Fatal("erin's identity outlived the abandon")
+	}
+}
+
+// TestTeamPreviewNotCut: a preview is never cut, and a chosen name cannot
+// push a fingerprint out or imitate one: co-signing "make <member> a team
+// admin" for a member whose name is quotes and a fake "(fingerprint ...)"
+// shows the real fingerprint on a line of its own, the name escaped, and
+// the whole description, past 256 characters. The digest binds every
+// detail.
+func TestTeamPreviewNotCut(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	name := strings.Repeat(`"`, 80) + " (fingerprint AAAA-BBBB-CCCC)"
+	code := w.do("alice", "team-invite", nil, nil, nil)
+	w.agent("carol", nil)
+	w.do("carol", "team-join", map[string]string{"name": name}, code, nil)
+	w.sync("alice")
+	var joins []JoinInfo
+	w.do("alice", "team-admit-list", nil, nil, &joins)
+	if len(joins) != 1 {
+		t.Fatalf("joins %+v", joins)
+	}
+	w.admitJoin(joins[0], "ops")
+	w.f.CoSign()
+	w.sync("alice", "bob", "carol")
+	var key [32]byte
+	st := w.session("alice").c.State()
+	for id, m := range st.Members {
+		if m.Name == name {
+			key = id
+		}
+	}
+	fp := joins[0].Fingerprint
+	args := map[string]string{"change": "team-admin-add", "member": hex.EncodeToString(key[:])}
+	p := w.preview("alice", "team-propose", args, nil)
+	if !slices.Contains(p.Details, "member fingerprint: "+fp) || !hasPrefix(p.Details, `member name: "\"\"`) {
+		t.Fatalf("details %q, want the fingerprint %s on its own line and the name escaped", p.Details, fp)
+	}
+	words := p.Details[len(p.Details)-1]
+	if n := len([]rune(words)); n <= 256 || !strings.Contains(words, fp) {
+		t.Fatalf("the description (%d runes) %q: want it whole, with %s", n, words, fp)
+	}
+	a := promptPreview("i", "r", []string{"member fingerprint: " + fp})
+	b := promptPreview("i", "r", []string{"member fingerprint: " + strings.Replace(fp, fp[:1], "Z", 1)})
+	if a.Digest == b.Digest {
+		t.Fatal("the digest does not bind the fingerprint")
+	}
+	if c := promptPreview("i", "r", []string{"x\ny: fake\u202e"}); c.Details[0] != "x?y: fake?" {
+		t.Fatalf("a newline or bidi override kept: %q", c.Details[0])
 	}
 }
