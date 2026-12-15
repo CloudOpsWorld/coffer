@@ -83,8 +83,8 @@ var internalCatalogue = []TypeInfo{
 		ft("node-key", KindText, lp), ft("genesis", KindText, lp), ft("knock-key", KindText, ls), ft("knock-created", KindText, lp),
 		ft("anchor", KindText, lp), ft("inbox", KindFile, ls), ft("names", KindFile, ls), ft("founding", KindText, ls), ft("joining", KindText, lp), ft("joined-at", KindText, lp)}},
 	{TypeTeamGrant, "", []FieldTemplate{ft("grant-id", KindText, lp), ft("item-id", KindText, lp), ft("not-after", KindText, lp),
-		ft("approval", KindText, ls), ft("a", KindText, ls), ft("sealed-w", KindText, ls), ft("version", KindFile, ls),
-		ft("envelopes", KindText, ls)}},
+		ft("approval", KindFile, ls), ft("a", KindText, ls), ft("sealed-w", KindText, ls), ft("version", KindFile, ls),
+		ft("envelopes", KindFile, ls)}},
 }
 
 // IsInternalType reports whether t is an internal type: hidden from

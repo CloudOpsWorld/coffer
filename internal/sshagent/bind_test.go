@@ -41,7 +41,7 @@ func (h hostKey) bindMsg(t *testing.T, forwarding, forge bool) []byte {
 	rand.Read(sid)
 	signed := sid
 	if forge {
-		signed = append([]byte{1}, sid[1:]...)
+		signed = append([]byte{sid[0] ^ 1}, sid[1:]...) // always differs from sid
 	}
 	sig, err := h.signer.Sign(rand.Reader, signed)
 	if err != nil {

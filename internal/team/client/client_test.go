@@ -447,6 +447,33 @@ func TestClientOneUse(t *testing.T) {
 	}
 }
 
+// TestClientSpentGrantSkipped: a member holding two one-use grants on the
+// same version can use each once. The client keeps a spent one-use grant
+// until the server refuses it, and Use picks among equal grants by grant
+// id, so the second use first picks the spent grant again: the server's
+// "no uses left" must drop it and the other grant be tried, instead of
+// failing the use (found by the k = 2 e2e test, where a member holds one
+// spent grant per earlier request).
+func TestClientSpentGrantSkipped(t *testing.T) {
+	tm := newTeam(t)
+	tm.scope("ops")
+	tm.admit("carol", "ops")
+	id, _, _ := tm.cl["alice"].PutVersion(ctx(t), "ops", "k", items.TierStandard, content("x"), nil, 0)
+	tm.grant("carol", "alice", id, time.Hour, 1)
+	tm.grant("carol", "alice", id, time.Hour, 1)
+	for i := 1; i <= 2; i++ {
+		if o, err := tm.cl["carol"].Use(ctx(t), id); err != nil || !o.Fetched {
+			t.Fatalf("use %d of two one-use grants: %+v %v", i, o, err)
+		}
+	}
+	if _, err := tm.cl["carol"].Use(ctx(t), id); !errors.Is(err, ErrExhausted) {
+		t.Fatalf("third use (both grants spent): %v, want ErrExhausted", err)
+	}
+	if n := len(tm.cl["carol"].Cache().List()); n != 0 {
+		t.Fatalf("carol still holds %d grants after both were refused as spent", n)
+	}
+}
+
 // forging wraps the connections of a client and rewrites Sync responses.
 type forging struct {
 	Conn
@@ -598,9 +625,28 @@ func TestClientAdminSetChangedRetry(t *testing.T) {
 	if old.Anchor().Size <= before.Size {
 		t.Fatal("the client did not refresh its state")
 	}
-	ver, err := tm.cl["bob"].Version(ctx(t), id)
-	if err != nil || len(ver.Shares) != 3 {
-		t.Fatalf("shares: %d %v", len(ver.Shares), err)
+	// carol, the new scope admin, holds a verified share of a 3-holder set.
+	carol := tm.cl["carol"]
+	if _, err := carol.Sync(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	err = carol.do(ctx(t), func(s *session) error {
+		ver, signed, err := s.getVersion(id, 0)
+		if err != nil {
+			return err
+		}
+		ms, err := s.getShare(ver, signed)
+		if err != nil {
+			return err
+		}
+		def, err := items.UnmarshalShareDef(ms.Def)
+		if err != nil || len(def.Holders) != 3 {
+			return fmt.Errorf("def of %d holders: %v", len(def.Holders), err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("carol's share: %v", err)
 	}
 }
 
@@ -1019,24 +1065,32 @@ func TestClientPagingKeepsAnchor(t *testing.T) {
 	}
 }
 
-// failVersion breaks the connection when a version is asked for.
+// failVersion breaks the connection when a request of type typ (a
+// version, or a grant) is sent.
 type failVersion struct {
 	Conn
-	on *bool
+	on  *bool
+	typ uint16
 }
 
 func (c *failVersion) WriteFrame(typ uint16, b []byte) error {
-	if *c.on && typ == proto.TypeGetVersion {
+	if *c.on && typ == c.typ {
 		c.Conn.Close()
 		return errors.New("connection reset")
 	}
 	return c.Conn.WriteFrame(typ, b)
 }
 
-// TestClientApprovalNotAckedOnFetchFailure: an approval whose version
-// cannot be fetched (the connection failed) is neither processed nor
-// acknowledged; the next Sync delivers it.
+// TestClientApprovalNotAckedOnFetchFailure: a grant notice whose grant or
+// version cannot be fetched (the connection failed) is neither processed
+// nor acknowledged; the next Sync delivers it.
 func TestClientApprovalNotAckedOnFetchFailure(t *testing.T) {
+	for _, typ := range []uint16{proto.TypeGetGrant, proto.TypeGetVersion} {
+		t.Run(fmt.Sprint(typ), func(t *testing.T) { testNotAckedOnFetchFailure(t, typ) })
+	}
+}
+
+func testNotAckedOnFetchFailure(t *testing.T, typ uint16) {
 	tm := newTeam(t)
 	var on bool
 	tm.dial = func(ctx context.Context, addr string, s crypto.Signer, node ed25519.PublicKey, knock []byte) (Conn, error) {
@@ -1044,7 +1098,7 @@ func TestClientApprovalNotAckedOnFetchFailure(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		return &failVersion{Conn: c, on: &on}, nil
+		return &failVersion{Conn: c, on: &on, typ: typ}, nil
 	}
 	tm.scope("ops")
 	tm.admit("carol", "ops")
@@ -1196,7 +1250,7 @@ func TestClientReasonsEncrypted(t *testing.T) {
 		t.Fatalf("carol got %d grants", len(g.Granted))
 	}
 	gs := tm.cl["carol"].Cache().List()
-	if len(gs) != 1 || bytes.Contains(gs[0].Approval, []byte("4711")) {
+	if len(gs) != 1 || len(gs[0].Approvals) != 1 || bytes.Contains(gs[0].Approvals[0], []byte("4711")) {
 		t.Fatal("the grant holds the plaintext reason")
 	}
 	if r := tm.cl["carol"].GrantReason(gs[0]); r != "ok for 4711" {
@@ -1231,5 +1285,20 @@ func TestClientEditScopeChecked(t *testing.T) {
 	}
 	if _, v, err := tm.cl["alice"].PutVersion(ctx(t), "", "db", 0, content("v3"), &id, 2); err != nil || v != 3 {
 		t.Fatalf("edit without a scope: %d %v", v, err)
+	}
+}
+
+// TestServerErrThreshold: the threshold refusals map to the items errors,
+// so a server refusal and a local check match the same sentinel.
+func TestServerErrThreshold(t *testing.T) {
+	for code, want := range map[uint16]error{
+		proto.CodeStuck:        items.ErrStuck,
+		proto.CodePendingGrant: items.ErrPending,
+		proto.CodeEpochChanged: items.ErrEpochChanged,
+	} {
+		err := serverErr(&proto.Error{Code: code, Msg: "x"})
+		if !errors.Is(err, want) || !isCode(err, code) {
+			t.Fatalf("code %d: %v", code, err)
+		}
 	}
 }

@@ -131,7 +131,7 @@ func mustContent(fs []items.Field) string {
 // teamItems is a team-list answer: ops/k standard, ops/s sensitive.
 var teamItems = []agent.TeamItemInfo{
 	{ID: strings.Repeat("11", 16), Name: "k", Scope: "ops", V: 3, Tier: "standard", Author: "alice"},
-	{ID: strings.Repeat("22", 16), Name: "s", Scope: "ops", V: 1, Tier: "sensitive", Author: "alice"},
+	{ID: strings.Repeat("22", 16), Name: "s", Scope: "ops", V: 1, Tier: "sensitive", Author: "alice", K: 1, CeilingS: 7 * 24 * 3600},
 }
 
 func withItems(f *fakeTeam) *fakeTeam {
@@ -191,6 +191,8 @@ func TestTeamParse(t *testing.T) {
 			map[string]string{"item": kID, "duration": "2h0m0s", "reason": "deploy"}, ""},
 		{[]string{"request", kID, "--for", "1d"}, "team-request", map[string]string{"item": kID, "duration": "24h0m0s"}, ""},
 		{[]string{"approve", strings.Repeat("aa", 16), "--for", "4h"}, "team-approve",
+			map[string]string{"request": strings.Repeat("aa", 16), "duration": "4h0m0s", "join": "1"}, ""},
+		{[]string{"approve", strings.Repeat("aa", 16), "--for", "4h", "--once"}, "team-approve",
 			map[string]string{"request": strings.Repeat("aa", 16), "duration": "4h0m0s", "uses": "1"}, ""},
 		{[]string{"approve", strings.Repeat("aa", 16), "--for", "4h", "--edit", "--reason", "ok"}, "team-approve",
 			map[string]string{"request": strings.Repeat("aa", 16), "duration": "4h0m0s", "uses": "1", "edit": "1", "reason": "ok"}, ""},
@@ -211,6 +213,7 @@ func TestTeamParse(t *testing.T) {
 			f.meta["personal"] = agent.ItemMeta{ID: "p1", Name: "personal", Type: "password",
 				Fields: []agent.FieldMeta{{Name: "password", Kind: "text", Level: "secret"}}}
 			f.reveal["p1/password"] = "pw"
+			f.data["team-pending"] = []agent.PendingInfo{{ID: "abcd", Change: "add scope", Proposer: "alice"}}
 			f.data["team-join-wait"] = map[string]any{"admitted": true, "fingerprint": "FP"}
 			f.data["team-join"] = map[string]any{"fingerprint": "FP", "team": "t"}
 			f.secrets["team-get"] = mustContent([]items.Field{{Name: "password", Secret: true, Value: []byte("pw")}})
@@ -299,7 +302,7 @@ func TestTeamOnce(t *testing.T) {
 	for _, c := range []struct {
 		flag, uses string
 		warn       bool
-	}{{"", "1", false}, {"--once", "1", false}, {"--unlimited", "0", true}} {
+	}{{"", "", false}, {"--once", "1", false}, {"--unlimited", "0", true}} {
 		f := withItems(newFakeTeam())
 		args := []string{"approve", req, "--for", "1h"}
 		if c.flag != "" {
@@ -323,7 +326,7 @@ func TestTeamHelp(t *testing.T) {
 	for _, sub := range []string{"found start", "found join", "found finish", "status", "sync", "invite cancel", "invite",
 		"join", "admit", "scope create", "scope delete", "scope admin add", "scope admin remove", "remove", "admin add",
 		"admin remove", "pending", "cosign", "add", "edit", "list", "requests", "request", "approve", "deny", "revoke",
-		"grants", "get", "copy", "reset"} {
+		"grants", "get", "copy", "reset", "policy", "policy set"} {
 		if !strings.Contains(out, "coffer team "+sub) {
 			t.Errorf("help lacks %q", sub)
 		}
@@ -821,5 +824,322 @@ func TestTeamDeliveryFailures(t *testing.T) {
 	errb.Reset()
 	if code := Run([]string{"team", "copy", "ops/k", "--no-clear"}, e); code == ExitOK || !strings.Contains(errb.String(), "spent") {
 		t.Errorf("clipboard: exit %d %q", code, errb.String())
+	}
+}
+
+// ---- threshold approvals and policy (plan 2, Task 10) ----
+
+// TestTeamPolicySetArgs: tier validation, --ceiling with --until-revoked,
+// and the args map sent.
+func TestTeamPolicySetArgs(t *testing.T) {
+	for _, args := range [][]string{
+		{"policy", "set"}, {"policy", "set", "ops"}, {"policy", "set", "ops", "top", "--k", "2"},
+		{"policy", "set", "ops", "gold"}, {"policy", "set", "ops", "standard", "--ceiling", "1d", "--until-revoked"},
+		{"policy", "set", "ops", "standard", "--ceiling", "soon"}, {"policy", "set", "ops", "standard", "--ceiling", "-1h"},
+		{"policy", "set", "ops", "standard", "--ceiling", "1500ms"}, {"policy", "set", "ops", "standard", "--k", "0"},
+		{"policy", "set", "ops", "standard", "extra", "--k", "2"}, {"policy", "a", "b"},
+	} {
+		f := newFakeTeam()
+		if code, _, _ := teamRun(t, f, false, args...); code != ExitUsage || len(f.calls) != 0 {
+			t.Errorf("%v: exit %d, ops %v", args, code, f.ops())
+		}
+	}
+	for _, c := range []struct {
+		args []string
+		want map[string]string
+	}{
+		{[]string{"policy", "set", "ops", "sensitive", "--k", "2"},
+			map[string]string{"change": "policy-set", "scope": "ops", "tier": "sensitive", "k": "2"}},
+		{[]string{"policy", "set", "ops", "sensitive", "--ceiling", "1d", "--reason-required"},
+			map[string]string{"change": "policy-set", "scope": "ops", "tier": "sensitive", "ceiling": "24h0m0s", "reason-required": "1"}},
+		{[]string{"policy", "set", "ops", "standard", "--until-revoked"},
+			map[string]string{"change": "policy-set", "scope": "ops", "tier": "standard", "ceiling": "until-revoked"}},
+		{[]string{"policy", "set", "ops", "standard", "--k", "3", "--ceiling", "90m"},
+			map[string]string{"change": "policy-set", "scope": "ops", "tier": "standard", "k": "3", "ceiling": "1h30m0s"}},
+	} {
+		f := newFakeTeam()
+		f.data["team-propose"] = agent.PendingInfo{ID: "ab12", Change: "policy of ops, tier sensitive: k 1 -> 2"}
+		code, out, errOut := teamRun(t, f, false, c.args...)
+		got, ok := f.last("team-propose")
+		if code != ExitOK || !ok || !reflect.DeepEqual(got.args, c.want) {
+			t.Errorf("%v: exit %d args %v, want %v: %s", c.args, code, got.args, c.want, errOut)
+		}
+		if !strings.Contains(out, "Proposed: policy of ops") || !strings.Contains(out, "coffer team cosign ID") {
+			t.Errorf("%v: output %q", c.args, out)
+		}
+	}
+}
+
+// TestTeamPolicyList: the effective policies print in plain words, a
+// stuck tier says so, and a scope is passed to the agent.
+func TestTeamPolicyList(t *testing.T) {
+	f := newFakeTeam()
+	f.data["team-policy"] = []agent.PolicyInfo{
+		{Scope: "ops", Tier: "standard", K: 1, Ceiling: "until-revoked", Admins: 3},
+		{Scope: "ops", Tier: "sensitive", K: 2, Ceiling: "168h0m0s", ReasonRequired: true, Admins: 2, Stuck: true},
+		{Scope: "e\x1bvil", Tier: "sensitive", K: 1, Ceiling: "24h0m0s", Admins: 2},
+	}
+	code, out, errOut := teamRun(t, f, true, "policy", "ops")
+	got, _ := f.last("team-policy")
+	if code != ExitOK || got.args["scope"] != "ops" {
+		t.Fatalf("exit %d args %v: %s", code, got.args, errOut)
+	}
+	for _, w := range []string{"until revoked", "7 days", "1 day", "required", "2 (stuck: needs 3)", "1 tier stuck"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("policy output lacks %q:\n%s", w, out)
+		}
+	}
+	if strings.ContainsRune(out, 0x1b) {
+		t.Errorf("not cleaned: %q", out)
+	}
+	f = newFakeTeam()
+	if code, _, _ := teamRun(t, f, true, "policy"); code != ExitOK {
+		t.Fatalf("no scope: exit %d", code)
+	}
+	if got, _ := f.last("team-policy"); len(got.args) != 0 {
+		t.Errorf("args %v", got.args)
+	}
+}
+
+// TestTeamApproveJoinSendsJoin: no term flag sends join=1 and no terms;
+// a term flag sends the terms as before and no join.
+func TestTeamApproveJoinSendsJoin(t *testing.T) {
+	req := strings.Repeat("aa", 16)
+	for _, c := range []struct {
+		flags []string
+		want  map[string]string
+	}{
+		{nil, map[string]string{"join": "1"}},
+		{[]string{"--reason", "r"}, map[string]string{"join": "1", "reason": "r"}},
+		{[]string{"--once"}, map[string]string{"uses": "1"}},
+		{[]string{"--unlimited"}, map[string]string{"uses": "0"}},
+		{[]string{"--edit"}, map[string]string{"uses": "1", "edit": "1"}},
+	} {
+		f := withItems(newFakeTeam())
+		if code, _, errOut := teamRun(t, f, false, append([]string{"approve", req, "--for", "1h"}, c.flags...)...); code != ExitOK {
+			t.Fatalf("%v: exit %d: %s", c.flags, code, errOut)
+		}
+		got, _ := f.last("team-approve")
+		want := map[string]string{"request": req, "duration": "1h0m0s"}
+		for k, v := range c.want {
+			want[k] = v
+		}
+		if !reflect.DeepEqual(got.args, want) {
+			t.Errorf("%v: args %v, want %v", c.flags, got.args, want)
+		}
+	}
+}
+
+// TestTeamApproveJoinOutput: a partial approval says who else must act;
+// the completing one says the grant is complete and delivered.
+func TestTeamApproveJoinOutput(t *testing.T) {
+	req := strings.Repeat("aa", 16)
+	grant := strings.Repeat("cd", 16)
+	f := withItems(newFakeTeam())
+	f.data["team-approve"] = map[string]any{"grant": grant, "approvals": 1, "need": 2}
+	code, out, errOut := teamRun(t, f, false, "approve", req, "--for", "1h")
+	want := "Approval recorded (1 of 2); another admin must run `coffer team approve " + req + "`."
+	if code != ExitOK || !strings.Contains(out, want) || strings.Contains(out, "delivered") {
+		t.Fatalf("partial: exit %d %q %s", code, out, errOut)
+	}
+	f.data["team-approve"] = map[string]any{"grant": grant, "approvals": 2, "need": 2}
+	code, out, errOut = teamRun(t, f, false, "approve", req, "--for", "1h")
+	want = "Grant " + grant + " complete (2 of 2) and delivered."
+	if code != ExitOK || !strings.Contains(out, want) {
+		t.Fatalf("complete: exit %d %q %s", code, out, errOut)
+	}
+	f.data["team-approve"] = map[string]any{"grant": grant, "approvals": 1, "need": 1}
+	if _, out, _ = teamRun(t, f, false, "approve", req, "--for", "1h"); !strings.Contains(out, "Grant "+grant+" delivered.") {
+		t.Errorf("k=1: %q", out)
+	}
+}
+
+// TestTeamApproveJoinConflict: the agent's refusal of explicit terms that
+// differ from the pending grant's is shown, naming the pending terms;
+// nothing is printed as done.
+func TestTeamApproveJoinConflict(t *testing.T) {
+	req := strings.Repeat("aa", 16)
+	f := withItems(newFakeTeam())
+	f.errs["team-approve"] = fmt.Errorf("%w: the pending grant is for uses=3, use only; join it with the same terms (or give none)",
+		agent.ErrBadRequest)
+	code, out, errOut := teamRun(t, f, false, "approve", req, "--for", "1h", "--once")
+	got, _ := f.last("team-approve")
+	if code == ExitOK || !strings.Contains(errOut, "uses=3") || got.args["uses"] != "1" || got.args["join"] != "" {
+		t.Fatalf("exit %d args %v: %s", code, got.args, errOut)
+	}
+	if strings.Contains(out, "delivered") || strings.Contains(out, "recorded") {
+		t.Errorf("stdout %q", out)
+	}
+}
+
+// TestTeamRequestsMine: a request this admin approved shows as waiting,
+// not as something to approve again, and approve refuses it locally.
+func TestTeamRequestsMine(t *testing.T) {
+	r1, r2 := strings.Repeat("aa", 16), strings.Repeat("bb", 16)
+	f := withItems(newFakeTeam())
+	f.data["team-requests"] = []agent.RequestInfo{
+		{ID: r1, Item: teamItems[0].ID, Name: "k", Requester: "carol", Want: "2h0m0s", Approvals: 1, Need: 3, Approvers: []string{"al\x1bice"}, Mine: true},
+		{ID: r2, Item: teamItems[0].ID, Name: "k", Requester: "dave", Want: "1h0m0s", Approvals: 1, Need: 2, Approvers: []string{"bob"}},
+	}
+	code, out, errOut := teamRun(t, f, true, "requests")
+	if code != ExitOK || strings.ContainsRune(out, 0x1b) {
+		t.Fatalf("exit %d %q %s", code, out, errOut)
+	}
+	if !strings.Contains(out, "approved 1/3 by al?ice; you approved it: waiting for 2 more approval(s) from other admins") {
+		t.Errorf("mine: %q", out)
+	}
+	if !strings.Contains(out, "approved 1/2 by bob; needs 1 more: `coffer team approve "+r2+"` adds yours") {
+		t.Errorf("other: %q", out)
+	}
+	if strings.Contains(out, "`coffer team approve "+r1+"`") {
+		t.Errorf("a request this admin approved is offered again: %q", out)
+	}
+	f.calls = nil
+	code, _, errOut = teamRun(t, f, false, "approve", r1, "--for", "1h")
+	if _, sent := f.last("team-approve"); code == ExitOK || sent || !strings.Contains(errOut, "approved request "+r1+" already") && !strings.Contains(errOut, "you approved request "+r1+" already") {
+		t.Errorf("approve of mine: exit %d sent %v: %s", code, sent, errOut)
+	}
+	f.data["team-requests"] = []agent.RequestInfo{{ID: r2, Item: teamItems[0].ID, Requester: "dave", Want: "1h"}}
+	if _, out, _ = teamRun(t, f, true, "requests"); strings.Contains(out, "approved") {
+		t.Errorf("no approvals yet: %q", out)
+	}
+}
+
+// TestTeamStatusStuck: status lists the stuck tiers and the grants a
+// stricter policy dropped, in plain words and cleaned.
+func TestTeamStatusStuck(t *testing.T) {
+	f := newFakeTeam()
+	f.data["team-status"] = agent.TeamStatus{Team: "acme", Fingerprint: "FP",
+		Stuck:     []string{"scope o\x1bps, tier standard: 2 admins, needs 3 (k = 2); no new grants"},
+		Rerequest: []string{"grant g1 on k: dropped; request access again (coffer team request)"}}
+	code, out, errOut := teamRun(t, f, true, "status")
+	if code != ExitOK || strings.ContainsRune(out, 0x1b) {
+		t.Fatalf("exit %d %q %s", code, out, errOut)
+	}
+	for _, w := range []string{"Stuck", "scope o?ps, tier standard: 2 admins, needs 3 (k = 2); no new grants",
+		"request access again", "grant g1 on k"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("status lacks %q:\n%s", w, out)
+		}
+	}
+	f.data["team-status"] = agent.TeamStatus{Team: "acme", Fingerprint: "FP"}
+	if _, out, _ = teamRun(t, f, true, "status"); strings.Contains(out, "Stuck") || strings.Contains(out, "stricter") {
+		t.Errorf("nothing stuck: %q", out)
+	}
+}
+
+// TestTeamSyncStuck: sync prints the stuck notice and the re-request
+// lines, and nothing when there are none.
+func TestTeamSyncStuck(t *testing.T) {
+	f := newFakeTeam()
+	f.data["team-sync"] = map[string]any{"log_size": 4,
+		"stuck":     []string{"scope ops, tier standard: 2 admins, needs 3 (k = 2); no new grants", "scope ops, tier sensitive: 2 admins, needs 3 (k = 2); no new grants"},
+		"rerequest": []string{"grant g1 on k: dropped at T; request access again (coffer team request)"}}
+	code, out, errOut := teamRun(t, f, true, "sync")
+	if code != ExitOK || !strings.Contains(out, "2 tier(s) stuck: see `coffer team status`") {
+		t.Fatalf("exit %d %q %s", code, out, errOut)
+	}
+	if !strings.Contains(out, "request access again") || !strings.Contains(out, "grant g1 on k") {
+		t.Errorf("re-request notice: %q", out)
+	}
+	f.data["team-sync"] = map[string]any{"log_size": 4}
+	if _, out, _ = teamRun(t, f, true, "sync"); strings.Contains(out, "stuck") || strings.Contains(out, "request access") {
+		t.Errorf("nothing stuck: %q", out)
+	}
+}
+
+// TestCheckCeilingFromPolicy: the ceiling is the policy's (CeilingS), not
+// a built-in default: a 1-day policy refuses --for 2d locally, a longer
+// one allows it.
+func TestCheckCeilingFromPolicy(t *testing.T) {
+	short := []agent.TeamItemInfo{{ID: strings.Repeat("11", 16), Name: "k", Scope: "ops", V: 3, Tier: "standard", CeilingS: 86400}}
+	f := newFakeTeam()
+	f.data["team-list"] = short
+	code, _, errOut := teamRun(t, f, false, "request", "ops/k", "--for", "2d")
+	if _, sent := f.last("team-request"); code == ExitOK || sent || !strings.Contains(errOut, "1 day") {
+		t.Fatalf("2d: exit %d sent %v: %s", code, sent, errOut)
+	}
+	if code, _, errOut = teamRun(t, f, false, "request", "ops/k", "--for", "20h"); code != ExitOK {
+		t.Fatalf("20h: exit %d: %s", code, errOut)
+	}
+	// Approve checks it too, from the request's item.
+	f = newFakeTeam()
+	f.data["team-list"] = short
+	f.data["team-requests"] = []agent.RequestInfo{{ID: strings.Repeat("aa", 16), Item: short[0].ID, Requester: "carol", Want: "2d"}}
+	code, _, errOut = teamRun(t, f, false, "approve", strings.Repeat("aa", 16), "--for", "2d")
+	if _, sent := f.last("team-approve"); code == ExitOK || sent || !strings.Contains(errOut, "1 day") {
+		t.Fatalf("approve 2d: exit %d sent %v: %s", code, sent, errOut)
+	}
+	// A standard item with no ceiling reported has none; a sensitive one
+	// with a longer policy than the old default allows it.
+	f = newFakeTeam()
+	f.data["team-list"] = []agent.TeamItemInfo{{ID: strings.Repeat("11", 16), Name: "k", Scope: "ops", V: 3, Tier: "sensitive", CeilingS: 10 * 86400}}
+	if code, _, errOut = teamRun(t, f, false, "request", "ops/k", "--for", "9d"); code != ExitOK {
+		t.Fatalf("9d under a 10-day policy: exit %d: %s", code, errOut)
+	}
+}
+
+// TestTeamUsageListsPolicy: the help lists policy and policy set, with the
+// strengthening-only note, and the changed commands' help mentions joining.
+func TestTeamUsageListsPolicy(t *testing.T) {
+	_, out, _ := teamRun(t, newFakeTeam(), false, "help")
+	for _, w := range []string{"coffer team policy [SCOPE]", "coffer team policy set SCOPE TIER", "--until-revoked", "--reason-required",
+		"only strengthening (raise k, shorten the ceiling, add a reason) is possible in this version",
+		"join a grant another admin", "approved 1/2 by NAME"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("help lacks %q", w)
+		}
+	}
+	for _, sub := range [][]string{{"policy"}, {"policy", "set"}} {
+		code, _, errOut := teamRun(t, newFakeTeam(), false, append(sub, "--help")...)
+		if code != ExitUsage || !strings.Contains(errOut, "usage: coffer team "+strings.Join(sub, " ")) {
+			t.Errorf("%v --help: exit %d %q", sub, code, errOut)
+		}
+	}
+}
+
+// TestTeamCosignShowsChange: the agent's description of a proposed change
+// (a policy: current and proposed) is printed before the co-sign op; the
+// CLI sends nothing but the id.
+func TestTeamCosignShowsChange(t *testing.T) {
+	f := newFakeTeam()
+	f.data["team-pending"] = []agent.PendingInfo{{ID: "ab12", Change: "policy of ops, tier sensitive: k 1 -> 2 (ceiling 7 days -> 1 day)", Proposer: "alice"}}
+	f.data["team-cosign"] = map[string]any{"log_entry": 9}
+	code, out, errOut := teamRun(t, f, false, "cosign", "ab12")
+	if code != ExitOK || !strings.Contains(out, "ceiling 7 days -> 1 day") || !strings.Contains(out, "Co-signed: appended as log entry 9") ||
+		strings.Index(out, "ceiling 7 days") > strings.Index(out, "Co-signed") {
+		t.Fatalf("exit %d %q %s", code, out, errOut)
+	}
+	got, _ := f.last("team-cosign")
+	if !reflect.DeepEqual(got.args, map[string]string{"id": "ab12"}) {
+		t.Errorf("args %v", got.args)
+	}
+}
+
+// TestTeamGrantsApprovers: the grants list names the approvers.
+func TestTeamGrantsApprovers(t *testing.T) {
+	f := newFakeTeam()
+	f.data["team-grants"] = []agent.GrantInfo{{ID: "g", Item: "i", Name: "k", Scope: "ops", V: 1, Uses: 1, Approvers: []string{"alice", "bo\x1bb"}}}
+	code, out, _ := teamRun(t, f, true, "grants")
+	if code != ExitOK || !strings.Contains(out, "alice, bo?b") || strings.ContainsRune(out, 0x1b) {
+		t.Fatalf("exit %d %q", code, out)
+	}
+}
+
+// TestTeamCosignFailsClosed: if the change cannot be shown (team-pending
+// fails, the id is not listed, or it has no description) no team-cosign is
+// sent.
+func TestTeamCosignFailsClosed(t *testing.T) {
+	for name, set := range map[string]func(f *fakeTeam){
+		"pending fails": func(f *fakeTeam) { f.errs["team-pending"] = errors.New("agent busy") },
+		"not listed":    func(f *fakeTeam) { f.data["team-pending"] = []agent.PendingInfo{{ID: "other", Change: "x"}} },
+		"no text":       func(f *fakeTeam) { f.data["team-pending"] = []agent.PendingInfo{{ID: "ab12", Change: " "}} },
+	} {
+		f := newFakeTeam()
+		set(f)
+		code, _, errOut := teamRun(t, f, false, "cosign", "ab12")
+		if _, sent := f.last("team-cosign"); sent || code == ExitOK || !strings.Contains(errOut, "not co-signing") {
+			t.Errorf("%s: exit %d sent %v: %s", name, code, sent, errOut)
+		}
 	}
 }

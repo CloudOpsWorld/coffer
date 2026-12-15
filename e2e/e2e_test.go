@@ -111,6 +111,10 @@ type machine struct {
 	// (COFFER_TEST_TPM_SOCKET) instead of the file-backed fake hardware
 	// key (e2e_swtpm_test.go).
 	tpmSock string
+	// teamSync: the agent's background team sync and re-share interval
+	// (COFFER_TEST_TEAM_SYNC, a Go duration); empty: the default 15
+	// minutes. It must be set before the agent starts.
+	teamSync string
 }
 
 // newMachine creates a data directory and registers stopping its agent;
@@ -143,6 +147,9 @@ func (m *machine) env() []string {
 	}
 	if !m.release {
 		env = append(env, "COFFER_TEST_PRESENCE=auto")
+	}
+	if m.teamSync != "" {
+		env = append(env, "COFFER_TEST_TEAM_SYNC="+m.teamSync)
 	}
 	return env
 }

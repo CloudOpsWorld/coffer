@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"coffer/internal/team/identity"
+	"coffer/internal/team/shamir"
 	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
 )
@@ -66,32 +67,69 @@ func (w *world) admins() []identity.Public {
 	return []identity.Public{w.ta1.Public(), w.ta2.Public(), w.sa.Public()}
 }
 
-func (w *world) version(t testing.TB, v uint64, tier Tier, content []byte) Version {
+func (w *world) version(t testing.TB, v uint64, tier Tier, content []byte) Built {
 	t.Helper()
-	ver, err := NewVersion(testTeam, testItem, testScope, v, tier, content, w.admins(), w.sa)
+	b, err := NewVersion(testTeam, testItem, testScope, v, tier, content, 1, w.admins(), w.sa)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return ver
+	return b
+}
+
+// shareOf opens id's share of b.
+func shareOf(b Built, id *identity.Identity) ([]byte, error) {
+	return ShareOf(b.Version, b.Def, recOf(b, id), id)
+}
+
+// recOf is id's record in b (decoded, not verified); a zero record if id
+// holds none.
+func recOf(b Built, id *identity.Identity) ShareRecord {
+	for _, s := range b.Shares {
+		if r, err := UnmarshalShareRecord(s.Body); err == nil && r.Holder == kid(id) {
+			return r
+		}
+	}
+	return ShareRecord{}
+}
+
+// keyOf is a_v rebuilt from the shares of ids (a test may combine).
+func keyOf(t testing.TB, b Built, ids ...*identity.Identity) []byte {
+	t.Helper()
+	var shares [][]byte
+	for _, id := range ids {
+		s, err := shareOf(b, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		shares = append(shares, s)
+	}
+	a, err := shamir.Combine(shares)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func TestTierValuesMatchTeamlog(t *testing.T) {
+	if uint8(TierStandard) != teamlog.TierStandard || uint8(TierSensitive) != teamlog.TierSensitive || uint8(TierTop) != teamlog.TierTop {
+		t.Fatal("items and teamlog tiers differ")
+	}
 }
 
 func TestVersionRoundTrip(t *testing.T) {
 	w := newWorld(t)
 	content := []byte("hunter2 and a long secret")
 	for _, tier := range []Tier{TierStandard, TierSensitive} {
-		ver := w.version(t, 1, tier, content)
-		if len(ver.Shares) != 3 {
-			t.Fatalf("shares: %d", len(ver.Shares))
+		b := w.version(t, 1, tier, content)
+		ver := b.Version
+		if len(b.Shares) != 3 || len(b.Def.Holders) != 3 || b.Def.K != 1 {
+			t.Fatalf("shares: %d, def %+v", len(b.Shares), b.Def)
 		}
 		if bytes.Contains(ver.Ciphertext, content) {
 			t.Fatal("content in clear")
 		}
 		for _, adm := range []*identity.Identity{w.ta1, w.ta2, w.sa} {
-			a, err := ShareOf(ver, adm)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got, err := OpenVersion(ver, a, ver.W)
+			got, err := OpenVersion(ver, keyOf(t, b, adm), ver.W)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -107,11 +145,9 @@ func TestVersionRoundTrip(t *testing.T) {
 
 func TestVersionAAD(t *testing.T) {
 	w := newWorld(t)
-	ver := w.version(t, 4, TierSensitive, []byte("content"))
-	a, err := ShareOf(ver, w.ta1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	b := w.version(t, 4, TierSensitive, []byte("content"))
+	ver := b.Version
+	a := keyOf(t, b, w.ta1)
 	mut := map[string]func(*Version){
 		"tier":    func(v *Version) { v.Tier = TierStandard },
 		"version": func(v *Version) { v.V = 5 },
@@ -119,35 +155,38 @@ func TestVersionAAD(t *testing.T) {
 		"team":    func(v *Version) { v.TeamID[0] ^= 1 },
 		"scope":   func(v *Version) { v.Scope = "eng" },
 	}
+	// W matches WSum, so a changed context fails at the unwrap, which is
+	// what a wrong a_v looks like.
 	for name, f := range mut {
 		c := ver
 		f(&c)
-		if _, err := OpenVersion(c, a, ver.W); !errors.Is(err, ErrOpen) {
-			t.Errorf("%s changed: err = %v, want ErrOpen", name, err)
+		if _, err := OpenVersion(c, a, ver.W); !errors.Is(err, ErrSharesCorrupt) {
+			t.Errorf("%s changed: err = %v, want ErrSharesCorrupt", name, err)
 		}
 	}
 	// The share itself is bound to the version context.
-	c := ver
-	c.V = 5
-	if _, err := ShareOf(c, w.ta1); !errors.Is(err, ErrOpen) {
+	c := b
+	c.Version.V = 5
+	c.Def.V = 5
+	if _, err := shareOf(c, w.ta1); !errors.Is(err, ErrOpen) {
 		t.Errorf("share opened under another version: %v", err)
 	}
 }
 
 func TestNewVersionFreshKeys(t *testing.T) {
 	w := newWorld(t)
-	v1 := w.version(t, 1, TierStandard, []byte("same"))
-	v2 := w.version(t, 1, TierStandard, []byte("same"))
+	b1 := w.version(t, 1, TierStandard, []byte("same"))
+	b2 := w.version(t, 1, TierStandard, []byte("same"))
+	v1, v2 := b1.Version, b2.Version
 	if bytes.Equal(v1.W, v2.W) || bytes.Equal(v1.Ciphertext, v2.Ciphertext) {
 		t.Fatal("W or ciphertext repeated")
 	}
-	a1, _ := ShareOf(v1, w.sa)
-	a2, _ := ShareOf(v2, w.sa)
+	a1, a2 := keyOf(t, b1, w.sa), keyOf(t, b2, w.sa)
 	if bytes.Equal(a1, a2) {
 		t.Fatal("a repeated")
 	}
-	for k, s := range v1.Shares {
-		if bytes.Equal(s, v2.Shares[k]) {
+	for i := range b1.Shares {
+		if bytes.Equal(b1.Shares[i].Body, b2.Shares[i].Body) {
 			t.Fatal("share repeated")
 		}
 	}
@@ -162,29 +201,34 @@ func TestNewVersionFreshKeys(t *testing.T) {
 
 func TestNewVersionRefused(t *testing.T) {
 	w := newWorld(t)
-	if _, err := NewVersion(testTeam, testItem, testScope, 1, TierTop, []byte("x"), w.admins(), w.sa); !errors.Is(err, ErrNotImplemented) {
+	if _, err := NewVersion(testTeam, testItem, testScope, 1, TierTop, []byte("x"), 1, w.admins(), w.sa); !errors.Is(err, ErrNotImplemented) {
 		t.Fatalf("top: %v", err)
 	}
 	for _, tier := range []Tier{0, 4, 255} {
-		if _, err := NewVersion(testTeam, testItem, testScope, 1, tier, []byte("x"), w.admins(), w.sa); !errors.Is(err, ErrTier) {
+		if _, err := NewVersion(testTeam, testItem, testScope, 1, tier, []byte("x"), 1, w.admins(), w.sa); !errors.Is(err, ErrTier) {
 			t.Fatalf("tier %d: %v", tier, err)
 		}
 	}
-	if _, err := NewVersion(testTeam, testItem, testScope, 1, TierStandard, []byte("x"), nil, w.sa); err == nil {
+	if _, err := NewVersion(testTeam, testItem, testScope, 1, TierStandard, []byte("x"), 1, nil, w.sa); err == nil {
 		t.Fatal("no admins accepted")
 	}
 	dup := []identity.Public{w.sa.Public(), w.sa.Public()}
-	if _, err := NewVersion(testTeam, testItem, testScope, 1, TierStandard, []byte("x"), dup, w.sa); err == nil {
+	if _, err := NewVersion(testTeam, testItem, testScope, 1, TierStandard, []byte("x"), 1, dup, w.sa); err == nil {
 		t.Fatal("duplicate admin accepted")
 	}
-	if _, err := NewVersion(testTeam, testItem, "", 1, TierStandard, []byte("x"), w.admins(), w.sa); err == nil {
+	if _, err := NewVersion(testTeam, testItem, "", 1, TierStandard, []byte("x"), 1, w.admins(), w.sa); err == nil {
 		t.Fatal("empty scope accepted")
+	}
+	for _, k := range []uint8{0, 4} {
+		if _, err := NewVersion(testTeam, testItem, testScope, 1, TierStandard, []byte("x"), k, w.admins(), w.sa); !errors.Is(err, ErrBadVersion) {
+			t.Fatalf("k %d of 3: %v", k, err)
+		}
 	}
 }
 
 func TestVersionMarshalStrict(t *testing.T) {
 	w := newWorld(t)
-	ver := w.version(t, 7, TierSensitive, []byte("content"))
+	ver := w.version(t, 7, TierSensitive, []byte("content")).Version
 	b := ver.Marshal()
 	got, err := UnmarshalVersion(b)
 	if err != nil {

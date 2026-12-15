@@ -5,9 +5,11 @@ import (
 	"crypto/rand"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
+	"coffer/internal/team/identity"
 	"coffer/internal/team/items"
 	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
@@ -37,7 +39,9 @@ func TestRoundTrips(t *testing.T) {
 		{Heads{Published: &ch}, func(b []byte) (any, error) { return UnmarshalHeads(b) }},
 		{SyncResp{LogSize: 3, Head: &ch, Handovers: []teamlog.CoSigned{ch}, Mail: []Mail{{Seq: 1, Kind: MailRequest, Body: []byte("x")}}, Next: 2, More: true},
 			func(b []byte) (any, error) { return UnmarshalSyncResp(b) }},
-		{PutVersion{Version: []byte("v"), W: []byte("w"), EditApproval: []byte("a")}, func(b []byte) (any, error) { return UnmarshalPutVersion(b) }},
+		{PutVersion{Version: []byte("v"), Def: []byte("d"), Shares: [][]byte{[]byte("s1"), []byte("s2")}, W: []byte("w"), EditGrant: [16]byte{3}},
+			func(b []byte) (any, error) { return UnmarshalPutVersion(b) }},
+		{MyShare{Epoch: 2, Def: []byte("d"), Share: []byte("s")}, func(b []byte) (any, error) { return UnmarshalMyShare(b) }},
 		{JoinRequest{Token: [32]byte{1}, Public: []byte("p"), Name: "Dana", Sig: make([]byte, 64)}, func(b []byte) (any, error) { return UnmarshalJoinRequest(b) }},
 		{Invite{Approval: []byte("a"), Knock: make([]byte, InviteKnockSize)}, func(b []byte) (any, error) { return UnmarshalInvite(b) }},
 		{InviteApproval{TeamID: [16]byte{1}, TokenHash: [32]byte{2}, NotAfter: 5, Scope: "ops"}, func(b []byte) (any, error) { return UnmarshalInviteApproval(b) }},
@@ -55,6 +59,9 @@ func TestRoundTrips(t *testing.T) {
 		{ListItems{After: [16]byte{4}}, func(b []byte) (any, error) { return UnmarshalListItems(b) }},
 		{ItemList{Items: []ItemInfo{{ItemID: [16]byte{1}, Scope: "ops", V: 2, Tier: 1, Author: [32]byte{7}}}, More: true},
 			func(b []byte) (any, error) { return UnmarshalItemList(b) }},
+		{jobListSeed(), func(b []byte) (any, error) { return UnmarshalJobList(b) }},
+		{SubShareList{Signed: [][]byte{[]byte("s1"), []byte("s2")}}, func(b []byte) (any, error) { return UnmarshalSubShareList(b) }},
+		{GetSubShares{ItemID: [16]byte{1}, V: 2, Epoch: 3}, func(b []byte) (any, error) { return UnmarshalGetSubShares(b) }},
 	}
 	for _, c := range cases {
 		b := c.in.Marshal()
@@ -84,7 +91,7 @@ func TestCaps(t *testing.T) {
 	if _, ok := MaxBody(TypeError); ok {
 		t.Fatal("TypeError is a request")
 	}
-	for typ := TypeBootstrap; typ <= TypeAlarm; typ++ {
+	for typ := TypeBootstrap; typ <= TypePostShare; typ++ {
 		if n, ok := MaxBody(typ); !ok || n > MaxFrame {
 			t.Fatalf("type %d: cap %d %v", typ, n, ok)
 		}
@@ -147,6 +154,13 @@ func TestHostileCounts(t *testing.T) {
 		"CoSigned":           func() error { _, err := UnmarshalCoSigned(u16(csPrefix, 0xffff)); return err },
 		"PendingList":        func() error { _, err := UnmarshalPendingList(u32(nil, ^uint32(0))); return err },
 		"ItemList":           func() error { _, err := UnmarshalItemList(u32(nil, ^uint32(0))); return err },
+		"PutVersion shares": func() error {
+			var e wire.Enc
+			e.Bytes([]byte("v"))
+			e.Bytes([]byte("d"))
+			_, err := UnmarshalPutVersion(u32(e.Out(), ^uint32(0)))
+			return err
+		},
 	}
 	for name, dec := range cases {
 		if err := dec(); !errors.Is(err, wire.ErrTooLong) {
@@ -159,10 +173,17 @@ func TestHostileCounts(t *testing.T) {
 }
 
 // TestPutVersionTooLarge (R26): a version over items.MaxSignedVersion is
-// refused by the decoder with ErrItemTooLarge; one at the limit decodes.
+// refused by the decoder with ErrItemTooLarge; one at the limit decodes,
+// with a def, MaxShares records and W at their caps, in one frame with
+// 32 KiB to spare. A def, record or record count over its cap is refused.
 func TestPutVersionTooLarge(t *testing.T) {
-	ok := PutVersion{Version: make([]byte, items.MaxSignedVersion), W: []byte("w")}.Marshal()
-	if len(ok) > MaxFrame {
+	shares := make([][]byte, items.MaxShares)
+	for i := range shares {
+		shares[i] = make([]byte, items.MaxSignedShare)
+	}
+	max := PutVersion{Version: make([]byte, items.MaxSignedVersion), Def: make([]byte, items.MaxShareDef), Shares: shares, W: make([]byte, MaxW)}
+	ok := max.Marshal()
+	if len(ok) > MaxFrame-32<<10 {
 		t.Fatalf("a maximal PutVersion is %d bytes", len(ok))
 	}
 	if _, err := UnmarshalPutVersion(ok); err != nil {
@@ -171,6 +192,59 @@ func TestPutVersionTooLarge(t *testing.T) {
 	big := PutVersion{Version: make([]byte, items.MaxSignedVersion+1), W: []byte("w")}.Marshal()
 	if _, err := UnmarshalPutVersion(big); !errors.Is(err, ErrItemTooLarge) {
 		t.Fatalf("over the limit: %v", err)
+	}
+	over := []func(*PutVersion){
+		func(p *PutVersion) { p.Def = make([]byte, items.MaxShareDef+1) },
+		func(p *PutVersion) { p.Shares = append(slices.Clone(p.Shares), []byte("s")) },
+		func(p *PutVersion) { p.Shares = [][]byte{make([]byte, items.MaxSignedShare+1)} },
+	}
+	for i, f := range over {
+		p := max
+		f(&p)
+		if _, err := UnmarshalPutVersion(p.Marshal()); err == nil {
+			t.Errorf("case %d over its cap accepted", i)
+		}
+	}
+	if n, ok := MaxBody(TypeGetShare); !ok || n != 24 {
+		t.Fatal("GetShare cap")
+	}
+}
+
+// TestRealPutVersionFitsAFrame (R26): the largest PutVersion that
+// items.NewVersion actually builds (MaxContent, MaxShares admins, the
+// longest scope) encodes within one frame with 32 KiB to spare, and
+// decodes.
+func TestRealPutVersionFitsAFrame(t *testing.T) {
+	team := [16]byte{1}
+	admins := make([]identity.Public, items.MaxShares)
+	var author *identity.Identity
+	for i := range admins {
+		id, err := identity.New(team)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(id.Wipe)
+		admins[i] = id.Public()
+		author = id
+	}
+	b, err := items.NewVersion(team, [16]byte{2}, strings.Repeat("s", 256), 1, items.TierStandard,
+		make([]byte, items.MaxContent), items.MaxShares-1, admins, author)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pv := PutVersion{Version: b.Signed.Marshal(), Def: b.Def.Marshal(), W: b.Version.W, EditGrant: [16]byte{9}}
+	for _, s := range b.Shares {
+		pv.Shares = append(pv.Shares, s.Marshal())
+	}
+	enc := pv.Marshal()
+	if len(enc) > MaxFrame-32<<10 {
+		t.Fatalf("largest real PutVersion is %d bytes", len(enc))
+	}
+	if n, _ := MaxBody(TypePutVersion); len(enc) > n {
+		t.Fatalf("largest real PutVersion %d over its request cap %d", len(enc), n)
+	}
+	if _, err := UnmarshalPutVersion(enc); err != nil {
+		t.Fatal(err)
 	}
 }
 

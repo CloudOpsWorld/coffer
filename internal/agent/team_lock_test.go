@@ -59,6 +59,14 @@ var lockCases = []lockCase{
 		w.sync("alice")
 		return "team-approve", map[string]string{"request": rq["request"], "duration": "1h"}, nil
 	}},
+	{"requests", "alice", func(w *teamWorld, st *stalling) (string, map[string]string, []byte) {
+		w.dials["alice"] = st.dial
+		w.found()
+		w.admit("carol", nil)
+		item := w.put("k", "x")
+		w.request("carol", item, "alice")
+		return "team-requests", nil, nil
+	}},
 	{"cosign", "bob", func(w *teamWorld, st *stalling) (string, map[string]string, []byte) {
 		w.dials["bob"] = st.dial
 		w.found()
@@ -468,5 +476,70 @@ func TestTeamCosignAuditedBeforeSent(t *testing.T) {
 	w.found() // bob co-signs the scope "ops"
 	if !hooked || !before {
 		t.Fatalf("co-signature sent before it was recorded (hooked %v)", hooked)
+	}
+}
+
+// TestReshareLockMidJob (P2-16, lock safety): the server never answers
+// alice's PostSubShares; a lock meanwhile wipes her identity and cache at
+// once, the background job ends with ErrLocked and records nothing, and
+// after the unlock the next tick does her part and the epoch completes.
+func TestReshareLockMidJob(t *testing.T) {
+	w := newTeamWorld(t)
+	st := newStall()
+	st.typ = proto.TypePostSubShares
+	w.dials["alice"] = st.dial
+	w.found()
+	w.put("db", "hunter2")
+	w.admit("dave", nil)
+	w.govern("alice", "bob", map[string]string{"change": "scope-admin-add", "scope": "ops", "member": "dave"})
+	e := w.env["alice"]
+	ts := w.session("alice")
+	st.arm()
+	done := make(chan struct{})
+	go func() {
+		e.srv.teamReshare(ts)
+		close(done)
+	}()
+	select {
+	case <-st.stalled:
+	case <-done:
+		t.Fatal("the re-share ended before PostSubShares")
+	case <-time.After(10 * time.Second):
+		t.Fatal("no PostSubShares")
+	}
+	if err := w.cl["alice"].Lock(); err != nil {
+		t.Fatal(err)
+	}
+	if !ts.c.Keys().Zero() || !ts.c.Cache().Zero() {
+		t.Fatal("team secrets not zero after the lock")
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the re-share did not return after the lock")
+	}
+	if _, err := ts.c.Reshare(t.Context()); !errors.Is(err, client.ErrLocked) {
+		t.Fatalf("the locked session's re-share: %v", err)
+	}
+	if n := len(w.reshareEvents("alice")); n != 0 {
+		t.Fatalf("%d re-share events from the interrupted job", n)
+	}
+	st.mu.Lock()
+	st.armed = false
+	st.mu.Unlock()
+	if _, err := w.cl["alice"].Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	ts2 := w.session("alice")
+	// The stalled request was written: the server may hold alice's
+	// sub-shares (then she is a frozen sender and derives next), or not
+	// (then she sends again). Either way the next tick does her part.
+	e.srv.teamTick(ts2) // a sync, then the jobs
+	if len(w.reshareEvents("alice")) == 0 {
+		t.Fatal("the next tick did no job")
+	}
+	w.reshareNow("alice", "bob", "dave")
+	if !w.derived("alice", "bob", "dave") {
+		t.Fatal("the epoch did not complete")
 	}
 }

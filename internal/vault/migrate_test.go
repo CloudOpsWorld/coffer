@@ -541,3 +541,73 @@ func TestBodyVersionInternal(t *testing.T) {
 		t.Fatalf("after the internal item went: body_version %d", got)
 	}
 }
+
+// TestTeamGrantTextFieldsOpen (review I-1): a vault written while the
+// team-grant approval and envelopes fields were text keeps opening after
+// they became files: each item keeps its own field kinds, the item reads
+// back, the vault's other items are untouched, and the item can be
+// rewritten with the new kinds.
+func TestTeamGrantTextFieldsOpen(t *testing.T) {
+	e := newEnv(t, soft.NewNone())
+	v, _ := e.create(t)
+	text := func(n string) Field { return Field{Name: n, Kind: KindText, Level: LevelSecret} }
+	old := Item{Name: "coffer.team-grant.old", Type: TypeTeamGrant, Fields: []Field{
+		{Name: "grant-id", Kind: KindText, Level: LevelPlain}, text("approval"), text("envelopes"),
+		{Name: "version", Kind: KindFile, Level: LevelSecret, FileName: "version.bin"}}}
+	if err := v.Put(old, map[string][]byte{"grant-id": []byte("00"), "approval": []byte("b2xk"), "envelopes": []byte("AAAAAA=="), "version": []byte("v")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Put(Item{Name: "gh", Type: TypeLogin, Fields: loginFields()}, loginValues()); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	v.Close()
+	v, err := Open(e.path, pass, e.be, e.ctr)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer v.Close()
+	it, err := v.Get(old.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f, ok := it.Field("approval"); !ok || f.Kind != KindText {
+		t.Fatalf("the stored item's approval field %+v", f)
+	}
+	if b, err := v.RevealField(it.ID, "approval"); err != nil || string(b) != "b2xk" {
+		t.Fatalf("approval reads %q, %v", b, err)
+	}
+	if _, err := v.Get("gh"); err != nil {
+		t.Fatalf("other item: %v", err)
+	}
+	// Rewritten with the catalogue's kinds now.
+	ti, _ := TypeOf(TypeTeamGrant)
+	nw := Item{ID: it.ID, Name: old.Name, Type: TypeTeamGrant}
+	vals := map[string][]byte{}
+	for _, f := range ti.Fields {
+		if f.Name == "a" || f.Name == "sealed-w" {
+			continue
+		}
+		fld := Field{Name: f.Name, Kind: f.Kind, Level: f.Level}
+		if f.Kind == KindFile {
+			fld.FileName = f.Name + ".bin"
+		}
+		nw.Fields = append(nw.Fields, fld)
+		vals[f.Name] = []byte("x")
+	}
+	if err := v.Put(nw, vals); err != nil {
+		t.Fatalf("rewrite with file fields: %v", err)
+	}
+	if err := v.Save(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := v.Get(old.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f, ok := got.Field("approval"); !ok || f.Kind != KindFile {
+		t.Fatalf("rewritten approval field %+v", f)
+	}
+}

@@ -135,7 +135,7 @@ func TestListItems(t *testing.T) {
 	a := f.putItem([16]byte{1}, "ops", items.TierStandard)
 	f.putItem([16]byte{2}, "eng", items.TierSensitive)
 	l, err := proto.UnmarshalItemList(f.ok(f.sess(f.m1), proto.TypeListItems, proto.ListItems{}.Marshal()))
-	if err != nil || len(l.Items) != 1 || l.Items[0].ItemID != a.ItemID || l.Items[0].Scope != "ops" ||
+	if err != nil || len(l.Items) != 1 || l.Items[0].ItemID != a.Version.ItemID || l.Items[0].Scope != "ops" ||
 		l.Items[0].V != 1 || l.Items[0].Tier != uint8(items.TierStandard) || l.Items[0].Author != kid(f.f1) {
 		t.Fatalf("member list %+v %v", l, err)
 	}

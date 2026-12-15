@@ -11,35 +11,37 @@ import (
 	"coffer/internal/team/wire"
 )
 
-// signed makes version v of the test item in scope, by author, shared to
-// admins, and signs it.
-func signed(t testing.TB, scope string, v uint64, tier Tier, admins []identity.Public, author *identity.Identity) (Version, wire.Signed) {
+// signed makes version v of the test item in scope, by author, shared
+// 1-of-N to admins, signed.
+func signed(t testing.TB, scope string, v uint64, tier Tier, admins []identity.Public, author *identity.Identity) Built {
 	t.Helper()
-	ver, err := NewVersion(testTeam, testItem, scope, v, tier, []byte("content"), admins, author)
+	b, err := NewVersion(testTeam, testItem, scope, v, tier, []byte("content"), 1, admins, author)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := ver.Sign(author)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return ver, s
+	return b
 }
+
+// resign replaces b's signed body with s, keeping b's share set.
+func resign(b Built, s wire.Signed) Built { b.Signed = s; return b }
 
 func TestAcceptVersionFirst(t *testing.T) {
 	w := newWorld(t)
-	ver, s := signed(t, testScope, 1, TierStandard, w.admins(), w.sa)
+	b := signed(t, testScope, 1, TierStandard, w.admins(), w.sa)
+	ver, s := b.Version, b.Signed
 	if s.Domain != DomainVersion || bytes.Contains(s.Body, ver.W) {
 		t.Fatal("domain or W in body")
 	}
-	got, err := AcceptVersion(w.st, s, nil, nil, now, nil)
+	got, err := accept(w.st, b, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.W != nil || got.WSum != ver.WSum || got.V != 1 || len(got.Shares) != 3 {
+	if got.W != nil || got.WSum != ver.WSum || got.V != 1 {
 		t.Fatalf("decoded %+v", got)
 	}
-	a, _ := ShareOf(got, w.ta2)
+	gb := b
+	gb.Version = got
+	a := keyOf(t, gb, w.ta2)
 	if err := CheckW(got, ver.W); err != nil {
 		t.Fatal(err)
 	}
@@ -47,67 +49,63 @@ func TestAcceptVersionFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	refuse := func(name string, s wire.Signed, want error) {
+	refuse := func(name string, b Built, want error) {
 		t.Helper()
-		_, err := AcceptVersion(w.st, s, nil, nil, now, nil)
+		_, err := accept(w.st, b, nil, nil)
 		if err == nil || (want != nil && !errors.Is(err, want)) {
 			t.Errorf("%s: err = %v, want %v", name, err, want)
 		}
 	}
-	refuse("wrong domain", wire.Sign(w.sa.Sign, DomainApproval, s.Body), ErrBadVersion)
-	refuse("signer not author", wire.Sign(w.ta1.Sign, DomainVersion, s.Body), ErrBadVersion)
-	_, s2 := signed(t, testScope, 1, TierStandard, w.admins(), w.m1)
-	refuse("member creates", s2, ErrNotAdmin)
-	_, s3 := signed(t, testScope, 2, TierStandard, w.admins(), w.sa)
-	refuse("first version not 1", s3, ErrBadVersion)
-	_, s4 := signed(t, testScope, 1, TierStandard, []identity.Public{w.ta1.Public(), w.sa.Public()}, w.sa)
-	refuse("share missing an admin", s4, ErrBadVersion)
-	_, s5 := signed(t, testScope, 1, TierStandard, append(w.admins(), w.m1.Public()), w.sa)
-	refuse("share to a non-admin", s5, ErrNotAdmin)
+	refuse("wrong domain", resign(b, wire.Sign(w.sa.Sign, DomainApproval, s.Body)), ErrBadVersion)
+	refuse("signer not author", resign(b, wire.Sign(w.ta1.Sign, DomainVersion, s.Body)), ErrBadVersion)
+	refuse("member creates", signed(t, testScope, 1, TierStandard, w.admins(), w.m1), ErrNotAdmin)
+	refuse("first version not 1", signed(t, testScope, 2, TierStandard, w.admins(), w.sa), ErrBadVersion)
+	refuse("share missing an admin", signed(t, testScope, 1, TierStandard, []identity.Public{w.ta1.Public(), w.sa.Public()}, w.sa), ErrBadVersion)
+	refuse("share to a non-admin", signed(t, testScope, 1, TierStandard, append(w.admins(), w.m1.Public()), w.sa), ErrNotAdmin)
 	if _, err := ver.Sign(w.ta1); err == nil {
 		t.Fatal("Sign by non-author")
 	}
 	zero := ver
 	zero.WSum = [32]byte{}
-	refuse("zero WSum", wire.Sign(w.sa.Sign, DomainVersion, zero.Marshal()), ErrMalformed)
+	refuse("zero WSum", resign(b, wire.Sign(w.sa.Sign, DomainVersion, zero.Marshal())), ErrMalformed)
 
 	st := w.st.Clone()
 	st.TeamID[0] ^= 1
-	if _, err := AcceptVersion(st, s, nil, nil, now, nil); err == nil {
+	if _, err := accept(st, b, nil, nil); err == nil {
 		t.Fatal("other team accepted")
 	}
 	st = w.st.Clone()
 	delete(st.Scopes, testScope)
-	if _, err := AcceptVersion(st, s, nil, nil, now, nil); err == nil {
+	if _, err := accept(st, b, nil, nil); err == nil {
 		t.Fatal("unknown scope accepted")
 	}
 }
 
 func TestAcceptVersionChain(t *testing.T) {
 	w := newWorld(t)
-	v1, s1 := signed(t, testScope, 1, TierStandard, w.admins(), w.sa)
-	prev, err := AcceptVersion(w.st, s1, nil, nil, now, nil)
+	v1 := signed(t, testScope, 1, TierStandard, w.admins(), w.sa)
+	prev, err := accept(w.st, v1, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	nb, na := window(time.Hour)
-	editApp := Approval{GrantID: [16]byte{1}, NotBefore: nb, NotAfter: na, Uses: 1, Rights: RightsEdit}
+	editApp := Approval{RequestID: [16]byte{1}, NotBefore: nb, NotAfter: na, Uses: 1, Rights: RightsEdit}
 	edit := []wire.Signed{approve(t, v1, w.sa, w.m1.Public(), editApp)}
 
 	// An editor with a signed use+edit grant for v1 writes v2.
-	_, s2 := signed(t, testScope, 2, TierStandard, w.admins(), w.m1)
-	if _, err := AcceptVersion(w.st, s2, &prev, edit, now, nil); err != nil {
+	s2 := signed(t, testScope, 2, TierStandard, w.admins(), w.m1)
+	if _, err := accept(w.st, s2, &prev, edit); err != nil {
 		t.Fatalf("editor v2: %v", err)
 	}
 	// An admin writes v2 without a grant; and may raise the tier.
-	_, sa2 := signed(t, testScope, 2, TierSensitive, w.admins(), w.sa)
-	if _, err := AcceptVersion(w.st, sa2, &prev, nil, now, nil); err != nil {
+	sa2 := signed(t, testScope, 2, TierSensitive, w.admins(), w.sa)
+	if _, err := accept(w.st, sa2, &prev, nil); err != nil {
 		t.Fatalf("admin raises tier: %v", err)
 	}
 
 	type tc struct {
 		name string
-		s    wire.Signed
+		s    Built
 		apps []wire.Signed
 		at   time.Time
 		want error
@@ -116,18 +114,16 @@ func TestAcceptVersionChain(t *testing.T) {
 	expiredApp.NotAfter = now.Unix()
 	useApp := editApp
 	useApp.Rights = RightsUse
-	other := func(scope string, v uint64, tier Tier, author *identity.Identity, admins []identity.Public) wire.Signed {
-		_, s := signed(t, scope, v, tier, admins, author)
-		return s
+	other := func(scope string, v uint64, tier Tier, author *identity.Identity, admins []identity.Public) Built {
+		return signed(t, scope, v, tier, admins, author)
 	}
 	engAdmins := []identity.Public{w.ta1.Public(), w.ta2.Public()}
-	otherItem := func() wire.Signed {
-		ver, err := NewVersion(testTeam, [16]byte{0xee}, testScope, 2, TierStandard, []byte("c"), w.admins(), w.sa)
+	otherItem := func() Built {
+		b, err := NewVersion(testTeam, [16]byte{0xee}, testScope, 2, TierStandard, []byte("c"), 1, w.admins(), w.sa)
 		if err != nil {
 			t.Fatal(err)
 		}
-		s, _ := ver.Sign(w.sa)
-		return s
+		return b
 	}()
 	cases := []tc{
 		{"editor changes tier", other(testScope, 2, TierSensitive, w.m1, w.admins()), edit, now, ErrNotAdmin},
@@ -137,47 +133,46 @@ func TestAcceptVersionChain(t *testing.T) {
 		{"V repeat", other(testScope, 1, TierStandard, w.sa, w.admins()), nil, now, ErrBadVersion},
 		{"other item", otherItem, nil, now, ErrBadVersion},
 		{"editor without grant", s2, nil, now, ErrNoGrant},
-		{"forged approval", s2, []wire.Signed{forge(w.m2, v1, w.m1, editApp)}, now, ErrNotAdmin},
+		{"forged approval", s2, []wire.Signed{forge(w.m2, v1.Version, w.m1, editApp)}, now, ErrNotAdmin},
 		{"expired approval", s2, []wire.Signed{approve(t, v1, w.sa, w.m1.Public(), expiredApp)}, now, ErrExpired},
 		{"use-only approval", s2, []wire.Signed{approve(t, v1, w.sa, w.m1.Public(), useApp)}, now, ErrNotAdmin},
 		{"approval for another grantee", s2, []wire.Signed{approve(t, v1, w.sa, w.m2.Public(), editApp)}, now, ErrNotAdmin},
 		{"grant used after its window", s2, edit, now.Add(2 * time.Hour), ErrExpired},
 	}
 	for _, c := range cases {
-		if _, err := AcceptVersion(w.st, c.s, &prev, c.apps, c.at, nil); !errors.Is(err, c.want) {
+		if _, err := AcceptVersion(w.st, c.s.Signed, c.s.Def, c.s.Shares, &prev, c.apps, c.at); !errors.Is(err, c.want) {
 			t.Errorf("%s: err = %v, want %v", c.name, err, c.want)
 		}
 	}
 
 	// An admin may not lower the tier.
-	_, ss1 := signed(t, testScope, 1, TierSensitive, w.admins(), w.sa)
-	sprev, err := AcceptVersion(w.st, ss1, nil, nil, now, nil)
+	ss1 := signed(t, testScope, 1, TierSensitive, w.admins(), w.sa)
+	sprev, err := accept(w.st, ss1, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, low := signed(t, testScope, 2, TierStandard, w.admins(), w.sa)
-	if _, err := AcceptVersion(w.st, low, &sprev, nil, now, nil); !errors.Is(err, ErrNeedsTwoAdmins) {
+	low := signed(t, testScope, 2, TierStandard, w.admins(), w.sa)
+	if _, err := accept(w.st, low, &sprev, nil); !errors.Is(err, ErrNeedsTwoAdmins) {
 		t.Errorf("admin lowers tier: %v", err)
 	}
 	// An editor with a valid edit grant may not lower it either.
-	sv1, err := NewVersion(testTeam, testItem, testScope, 1, TierSensitive, []byte("c"), w.admins(), w.sa)
+	sv1, err := NewVersion(testTeam, testItem, testScope, 1, TierSensitive, []byte("c"), 1, w.admins(), w.sa)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ss1b, _ := sv1.Sign(w.sa)
-	sprevB, err := AcceptVersion(w.st, ss1b, nil, nil, now, nil)
+	sprevB, err := accept(w.st, sv1, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	senEdit := editApp
 	senEdit.ReasonC = rc("fix the config")
 	senApps := []wire.Signed{approve(t, sv1, w.sa, w.m1.Public(), senEdit)}
-	_, keep := signed(t, testScope, 2, TierSensitive, w.admins(), w.m1)
-	if _, err := AcceptVersion(w.st, keep, &sprevB, senApps, now, nil); err != nil {
+	keep := signed(t, testScope, 2, TierSensitive, w.admins(), w.m1)
+	if _, err := accept(w.st, keep, &sprevB, senApps); err != nil {
 		t.Fatalf("editor keeps sensitive: %v", err)
 	}
-	_, elow := signed(t, testScope, 2, TierStandard, w.admins(), w.m1)
-	if _, err := AcceptVersion(w.st, elow, &sprevB, senApps, now, nil); !errors.Is(err, ErrNeedsTwoAdmins) {
+	elow := signed(t, testScope, 2, TierStandard, w.admins(), w.m1)
+	if _, err := accept(w.st, elow, &sprevB, senApps); !errors.Is(err, ErrNeedsTwoAdmins) {
 		t.Errorf("editor lowers tier: %v", err)
 	}
 
@@ -185,8 +180,8 @@ func TestAcceptVersionChain(t *testing.T) {
 	maxPrev := prev
 	maxPrev.V = math.MaxUint64
 	for _, v := range []uint64{1, 2} {
-		_, sv := signed(t, testScope, v, TierStandard, w.admins(), w.sa)
-		if _, err := AcceptVersion(w.st, sv, &maxPrev, nil, now, nil); !errors.Is(err, ErrBadVersion) {
+		sv := signed(t, testScope, v, TierStandard, w.admins(), w.sa)
+		if _, err := accept(w.st, sv, &maxPrev, nil); !errors.Is(err, ErrBadVersion) {
 			t.Errorf("prev.V = MaxUint64, V = %d: %v", v, err)
 		}
 	}
@@ -194,7 +189,8 @@ func TestAcceptVersionChain(t *testing.T) {
 
 func TestVerifyStored(t *testing.T) {
 	w := newWorld(t)
-	ver, s := signed(t, testScope, 1, TierStandard, w.admins(), w.sa)
+	b := signed(t, testScope, 1, TierStandard, w.admins(), w.sa)
+	ver, s := b.Version, b.Signed
 	got, err := VerifyStored(testTeam, s, w.sa.Public().Sign)
 	if err != nil {
 		t.Fatal(err)
@@ -208,7 +204,7 @@ func TestVerifyStored(t *testing.T) {
 	delete(st.Scopes[testScope], kid(w.sa))
 	delete(st.Members, kid(w.sa))
 	delete(st.TeamAdmins, kid(w.ta2))
-	if _, err := AcceptVersion(st, s, nil, nil, now, nil); err == nil {
+	if _, err := accept(st, b, nil, nil); err == nil {
 		t.Fatal("accept under the changed state")
 	}
 	if _, err := VerifyStored(testTeam, s, w.sa.Public().Sign); err != nil {
@@ -234,7 +230,7 @@ func TestVerifyStored(t *testing.T) {
 		t.Fatal("zero WSum")
 	}
 	// OpenVersion refuses a version without a W commitment.
-	a, _ := ShareOf(ver, w.sa)
+	a := keyOf(t, b, w.sa)
 	if _, err := OpenVersion(zero, a, ver.W); !errors.Is(err, ErrOpen) {
 		t.Fatalf("open with zero WSum: %v", err)
 	}

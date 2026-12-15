@@ -164,10 +164,10 @@ func TestRevokeNoticeQueued(t *testing.T) {
 	}
 }
 
-// TestApprovalRetryIdempotent (M5): an approval whose notice cannot be
-// delivered is stored and its notice queued; posting the same bytes again
-// succeeds (even with the grantee's mailbox full); the notice arrives
-// once.
+// TestApprovalRetryIdempotent (M5): an approval whose grant notice cannot
+// be delivered is stored and its notice queued; posting the same bytes
+// again succeeds (even with the grantee's mailbox full); the notice
+// arrives once.
 func TestApprovalRetryIdempotent(t *testing.T) {
 	f := newFx(t)
 	f.team()
@@ -183,9 +183,9 @@ func TestApprovalRetryIdempotent(t *testing.T) {
 	f.s.maxMailbox = MaxMailbox
 	f.s.tick(f.clk.Add(time.Second))
 	f.ok(f.sess(f.f2), proto.TypePostApproval, body)
-	as := f.mailOf(f.m1, proto.MailApproval)
-	if len(as) != 1 || !bytes.Equal(as[0], proto.Reasoned{Signed: sa.Marshal()}.Marshal()) {
-		t.Fatalf("approval notices: %d", len(as))
+	as := f.mailOf(f.m1, proto.MailGrant)
+	if len(as) != 1 || !bytes.Equal(as[0], g[:]) {
+		t.Fatalf("grant notices: %d", len(as))
 	}
 	if _, err := f.s.st.Grant(g); err != nil {
 		t.Fatal(err)

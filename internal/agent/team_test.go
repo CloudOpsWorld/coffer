@@ -209,10 +209,11 @@ func (w *teamWorld) grant(requester, item, dur, uses string) string {
 	var rq map[string]string
 	w.do(requester, "team-request", map[string]string{"item": item, "duration": dur, "reason": "deploy"}, nil, &rq)
 	w.sync("alice")
-	var g map[string]string
+	var g map[string]any
 	w.do("alice", "team-approve", map[string]string{"request": rq["request"], "duration": dur, "uses": uses}, nil, &g)
 	w.sync(requester)
-	return g["grant"]
+	id, _ := g["grant"].(string)
+	return id
 }
 
 // internal returns name's internal items of type typ.
@@ -390,8 +391,14 @@ func TestTeamReasonsShown(t *testing.T) {
 		t.Fatalf("grants: %+v", gs)
 	}
 	for _, it := range w.internal("carol", vault.TypeTeamGrant) {
-		if f, ok := it.Field("approval"); ok && strings.Contains(string(f.Value), "4711") {
-			t.Fatal("the stored grant holds the plaintext reason")
+		for _, name := range []string{"approval", "envelopes"} {
+			f, ok := it.Field(name)
+			if !ok {
+				t.Fatalf("the stored grant has no %s", name)
+			}
+			if b, _ := client.B64.DecodeString(string(f.Value)); strings.Contains(string(f.Value), "4711") || strings.Contains(string(b), "4711") {
+				t.Fatal("the stored grant holds the plaintext reason")
+			}
 		}
 	}
 }

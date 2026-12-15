@@ -356,15 +356,28 @@ Rules that keep this safe as teams change:
   grants. If admins leave and the count drops below that, the tier stops
   accepting new grants. Existing grants keep working. Every admin is told
   which scopes are stuck. Team admins count as admins of every scope, so a
-  small team can run with only team admins.
+  small team can run with only team admins. A change that would leave a
+  tier with fewer than `k` admins (an admin removal, a scope admin removal,
+  a policy change) is refused outright (§19, P2-7), and the server also
+  refuses one that would leave a current version with fewer than its `K`
+  share holders who are admins (§19, P2-9).
 - **Weakening needs more than strengthening.**
   - Raising `k`, shortening a ceiling or adding a requirement takes 2 team
     admins.
   - Lowering any of them takes 2 team admins with their security keys, and
-    every admin is notified.
+    every admin is notified. Until security keys exist (plan 3), every
+    weakening is refused.
   - `top`'s `k` can never go below 2.
+  - Deleting a scope keeps its policies, and a scope re-created under the
+    same name inherits them, so deleting and re-creating a scope is not a
+    way to weaken it (§19).
 - **Changing `k` or the admin set re-shares the current versions** in the
-  background, with no one ever rebuilding `a_v`:
+  background, with no one ever rebuilding `a_v`. A re-share keeps or
+  raises `K`, never lowers it, and every agent refuses a job that would
+  (§19). Until a version is re-shared, a grant of it needs max(policy `k`
+  now, its share epoch's `K`) approvals (§19, P2-15). Re-share never
+  changes `a_v`: a version that ever had a `K` = 1 epoch stays open to
+  whoever held `a_v` then until it is re-versioned (§19):
   - With `k` ≥ 2, at least `k` current shareholders run the share
     redistribution protocol of Desmedt–Jajodia (1997) on the Shamir shares
     over GF(2^8). It is linear, so it needs no new dependency. Old shares
@@ -379,8 +392,11 @@ Rules that keep this safe as teams change:
     - that is detected at the next combine, when the GCM check on `W_v`
       fails;
     - the scope's admins then recover by writing a fresh version through a
-      normal grant, and the sub-shares' signatures say who sent bad data
-      *(designer's call)*.
+      normal grant *(designer's call)*. The sub-shares' signatures prove
+      who sent which bytes, not which bytes were bad, so a corrupt epoch
+      is attributed to its frozen sender set as a whole (and, for a
+      grant, to its approvers, any of whom could have sealed a bad share),
+      never to one sender (§19, P2-17).
   - With `k` = 1, any one admin encrypts `a_v` to an added admin.
   - The cost grows with the scope's item count. Large scopes are split to
     bound it (§10.6).
@@ -675,7 +691,12 @@ fresh.
   - flags the item versions they obtained `W_v` for, as above.
 
   Items for which they only held a share are not flagged. With `k` ≥ 2, the
-  re-share makes their old share useless. With `k` = 1, the residual risk is
+  re-share makes their old share useless, but only for a version shared
+  with `K` ≥ 2 for as long as they were an admin. A version that had a
+  `K` = 1 epoch while they were an admin (written while `k` was 1, and `k`
+  raised later) gave them `a_v` itself, and re-share does not re-key it:
+  it stays open to them, with `W_v`, until an admin writes a new version
+  (`coffer team edit`, §19). With `k` = 1, the residual risk is
   that they still hold `a_v` and could collude with the server host. That
   is listed in §13, and the scope's admins can rotate those items in bulk.
 - **A lost laptop** is a lost device, not a lost person.
@@ -1072,9 +1093,29 @@ fixed or documented as rulings.
 | 5 | Opt-in did not fit the items-v2 lock format | The lock-set format (§8.1); escrow copy on the shard; the opener combines the shares and the set is re-keyed afterwards; re-split after admin changes. |
 | 6 | Knock key versus removed members | Rotation within an hour of removals, every 30 days, and at emergency stop; delivered by mailbox, not the log; the silence test was reworded. |
 | 7 | TLS identity with front nodes | A node set in the team log; a front node's compromise is in the threat model. |
-| 8 | Rotating everything when an admin leaves | Only versions they obtained `W` for; re-share for the rest. |
+| 8 | Rotating everything when an admin leaves | Only versions they obtained `W` for; re-share for the rest. Amended by plan 2 (§19): re-share does not re-key, so a version that had a `K` = 1 epoch while they were an admin also needs a new version. |
 | 9 | Re-sharing team items | Not allowed. |
 | 10 | Comparing tree heads independently of the server | Witnesses with a co-signature quorum. |
 | 11 | Group re-key cost against the scale claim | The claim is restated; the cost is bounded by group size and runs in the background. |
 | 12 | Item creation, tier changes, decoys and moves | Added to the §9.1 table. |
 | 13 | Item locks on team items | Not allowed; tiers replace them. |
+
+## 19. Plan 2 resolutions: threshold approvals (2026-12-15)
+
+Plan 2 (`k`-of-N Shamir shares, re-share, policies) made the rulings
+below. Where one changes a promise made above, the passage above is
+amended and points here. The code and
+[known limitations §54-§59](../../security/known-limitations.md#54-threshold-approvals-what-the-server-and-clients-check)
+follow this section.
+
+| Ruling | Resolution |
+|---|---|
+| P2-4, final review I-3 | Only strengthening a policy is possible in this release: any weakening is refused by the log rule (`ErrNeedsKeyCheck`), as `top` is (`ErrNotImplemented`). The proposing agent runs the log's rules on its verified state before its presence prompt, so a change the rules refuse gets no prompt and is never sent. |
+| P2-7 | A change that would leave any (scope, tier) with fewer than `k` admins (an admin removal, a scope admin removal, a policy change, a scope re-creation) is refused by every client and witness. With exactly `k` admins the tier is stuck: no new approvals, existing grants keep working, admins are told (§6.5). |
+| P2-9 | The server also refuses (`CodeReshareFirst`) a log entry that would leave a current version's latest complete share epoch with fewer than its `K` holders who are still admins. `teamlog` cannot see item epochs, so this is server-enforced only: a server that skips it costs availability, never secrecy. It fails closed on an item it cannot read. |
+| P2-15 | A grant needs max(policy `k` now, its share epoch's `K`) approvals from distinct current admins of the scope. Raising `k` ends grants with fewer approvals; members request again. The server binds `K` to its own stored definition of a complete epoch, never to the approvals' claim. |
+| P2-17, final review T8 m-1 | Re-share is not verifiable (§6.5). Signatures prove who sent which bytes, not which bytes were bad, so a corrupt epoch is reported with its epoch number, every sender the server froze for it, and the grant's approvers (any of whom could have sealed a bad share to the grantee), as possible sources, blaming none. Recovery is a fresh version (`coffer team edit`). |
+| Grants and re-share | A complete grant survives a re-share: it stays valid against the definition of the epoch it was made at, which the server keeps. A pending grant of an older epoch (or version) is dropped and must be approved again at the current epoch. The server completes a pending grant that holds its approvals by itself (at its timer and at start) if an interruption left it pending. |
+| `K` = 1-era versions (Task 12 ruling, amended by the final review) | Re-share moves shares but never changes `a_v`. A version written while `k` was 1 gave every admin of that time `a_v` itself, and raising `k` later does not take that away: such a version keeps that exposure (one such admin plus the server host can open it) until an admin writes a new version with `coffer team edit`. There is no automatic re-key. The policy change's description, shown when it is proposed and co-signed, says so. Which versions are affected is not listed by `team list` or `team status` in this release (the client does not learn each version's epoch history without a round trip per item). §9.4 and §18 row 8 are amended accordingly. |
+| Re-share never lowers `K` (final review I-1) | Every admin's agent refuses a re-share job whose new `K` is below the old epoch's (it sends no sub-share and derives no share), whatever the server lists. With a lower `K`, the sub-shares would carry more of `a_v` than the old threshold allowed (at `K` = 1, each is its sender's whole share). |
+| P2-18 as overturned by the final review (I-1) | Deleting a scope keeps its policies in the team state (a tombstone that every client and witness replays), and a scope re-created under the same name inherits them, so two team admins cannot weaken a policy by deleting and re-creating its scope. The re-creation is refused if the team then has fewer admins than an inherited `k` (P2-7). A name that differs only in case is another scope, with the defaults; the deleted scope's items do not belong to it. |

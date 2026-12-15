@@ -93,6 +93,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -719,6 +720,59 @@ func TestNetGraphCatches(t *testing.T) {
 	}
 }
 
+// skipScanDir reports whether the source scan skips the directory at
+// path, walked from root: vendored, test data, build output and git
+// metadata, and any nested git worktree or checkout (a directory other
+// than root holding a .git file or directory), which is another tree.
+func skipScanDir(root, path string, d fs.DirEntry) bool {
+	switch d.Name() {
+	case "vendor", "testdata", ".git", ".superpowers", "dist":
+		return true
+	}
+	if filepath.Clean(path) == filepath.Clean(root) {
+		return false
+	}
+	_, err := os.Lstat(filepath.Join(path, ".git"))
+	return err == nil
+}
+
+// TestSkipScanDirNestedWorktree: a nested directory with a .git file (a
+// git worktree) is skipped, with all its files; the root and ordinary
+// directories are not.
+func TestSkipScanDirNestedWorktree(t *testing.T) {
+	root := t.TempDir()
+	for _, f := range []string{".git", "a/x.go", "wt/.git", "wt/net.go", "wt/sub/y.go"} {
+		p := filepath.Join(root, f)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var seen []string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if skipScanDir(root, path, d) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, _ := filepath.Rel(root, path)
+		seen = append(seen, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{".git", "a/x.go"}; !slices.Equal(seen, want) {
+		t.Fatalf("visited %q, want %q", seen, want)
+	}
+}
+
 func TestNoNetworkCalls(t *testing.T) {
 	n := 0
 	err := filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
@@ -726,8 +780,7 @@ func TestNoNetworkCalls(t *testing.T) {
 			return err
 		}
 		if d.IsDir() {
-			switch d.Name() {
-			case "vendor", "testdata", ".git", ".superpowers", "dist":
+			if skipScanDir(".", path, d) {
 				return filepath.SkipDir
 			}
 			return nil
