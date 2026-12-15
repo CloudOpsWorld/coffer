@@ -2390,8 +2390,10 @@ func memberKey(st *teamlog.State, arg string) ([32]byte, bool) {
 // opTeamPropose (admins): Args change (scope-create, scope-delete,
 // member-remove, scope-admin-add, scope-admin-remove, team-admin-add,
 // team-admin-remove, policy-set), scope, member; for policy-set also tier,
-// k, ceiling and reason-required (policyArgs). Presence, then the entry
-// is posted as pending (7 days) for a second admin.
+// k, ceiling and reason-required (policyArgs). The log's rules are run
+// on the verified state first (teamlog.CheckProposal: a change they refuse
+// is refused without a prompt), then presence, then the entry is posted
+// as pending (7 days) for a second admin.
 func (s *Server) opTeamPropose(ctx context.Context, r policy.Requester, q *Request) Response {
 	ts, v, closes, err := s.teamBegin(r, q)
 	if err != nil {
@@ -2449,6 +2451,14 @@ func (s *Server) opTeamPropose(ctx context.Context, r policy.Requester, q *Reque
 			"team-admin-remove or policy-set"))
 	}
 	desc := ts.c.Describe(st, teamlog.Entry{Kind: kind, Body: build(teamlog.Header{})})
+	// Final review I-3: the log's rules run on the verified state before
+	// the prompt (CPU only), so a change they refuse (a policy weakening,
+	// a policy out of range, a removal that would leave a tier with fewer
+	// than k admins) gets no prompt, no "allow" record and is not sent.
+	me := ts.c.Keys().KeyID()
+	if err := teamlog.CheckProposal(st, kind, build(teamlog.Header{TeamID: st.TeamID, Seq: st.Seq, Prev: st.LastHash, Proposer: me})); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-propose", desc, "", fmt.Errorf("%w: %v", client.ErrRefused, err))
+	}
 	if err := s.teamConfirm(ctx, v, r, "team "+st.Name, "propose: "+desc); err != nil {
 		return s.teamRefuse(ts, closes, r, "team-propose", desc, "", err)
 	}
@@ -2574,8 +2584,9 @@ func ceilingArg(sec uint64) string {
 // policyArgs builds a policy-set entry from Args scope, tier (standard or
 // sensitive), k, ceiling (a Go duration of whole seconds, or
 // "until-revoked") and reason-required ("1"). A field left out keeps the
-// effective policy's value. CPU only; the log's rule (teamlog.Apply)
-// decides the rest (strengthening only, k ≤ N−1, the ceiling's range).
+// effective policy's value. CPU only; the log's rule decides the rest
+// (strengthening only, k ≤ N−1, the ceiling's range), which
+// opTeamPropose checks with teamlog.CheckProposal before its prompt.
 func policyArgs(st *teamlog.State, a map[string]string) (teamlog.PolicySet, error) {
 	scope := a["scope"]
 	if _, ok := st.Scopes[scope]; !ok {

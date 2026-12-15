@@ -333,6 +333,65 @@ func TestAgentPolicyPropose(t *testing.T) {
 	}
 }
 
+// TestAgentProposeRefusedBeforePrompt (final review I-3): a proposal the
+// log's rules refuse is refused by the proposing agent before its
+// presence prompt: no prompt, no "allow" propose record, nothing sent to
+// the server (team-pending stays empty). Scope ops has 3 admins at
+// sensitive k = 3 (stuck): lowering k, until-revoked or 30 s or 9 days on
+// sensitive, k = N, any other change to the stuck tier, and a removal
+// that would leave 2 < k admins.
+func TestAgentProposeRefusedBeforePrompt(t *testing.T) {
+	w := newKWorld(t, "sensitive", 2)
+	w.govern("alice", "bob", map[string]string{"change": "scope-admin-add", "scope": "ops", "member": "carol"}) // N = 4
+	w.govern("alice", "bob", map[string]string{"change": "policy-set", "scope": "ops", "tier": "sensitive", "k": "3"})
+	w.govern("alice", "bob", map[string]string{"change": "scope-admin-remove", "scope": "ops", "member": "carol"}) // N = 3 = k
+	proposed := func() int {
+		n := 0
+		for _, e := range w.eventsLocked("alice") {
+			if e.Kind == audit.KindTeamLog && e.Action == "propose" && e.Decision == "allow" {
+				n++
+			}
+		}
+		return n
+	}
+	before, records := w.prompts("alice"), proposed()
+	for _, args := range []map[string]string{
+		{"change": "policy-set", "scope": "ops", "tier": "sensitive", "k": "2"},
+		{"change": "policy-set", "scope": "ops", "tier": "sensitive", "ceiling": "until-revoked"},
+		{"change": "policy-set", "scope": "ops", "tier": "sensitive", "ceiling": "30s"},
+		{"change": "policy-set", "scope": "ops", "tier": "sensitive", "ceiling": "216h"},
+		{"change": "policy-set", "scope": "ops", "tier": "sensitive", "k": "4"},
+		{"change": "policy-set", "scope": "ops", "tier": "sensitive", "ceiling": "24h"},
+		{"change": "policy-set", "scope": "ops", "tier": "standard", "k": "3"},
+		{"change": "scope-admin-remove", "scope": "ops", "member": "dave"},
+	} {
+		if _, err := w.cl["alice"].Team("team-propose", args, nil, nil); !errors.Is(err, ErrTeam) {
+			t.Fatalf("propose %v: %v", args, err)
+		}
+	}
+	if _, err := w.cl["alice"].Team("team-propose", map[string]string{"change": "policy-set", "scope": "ops", "tier": "sensitive", "k": "2"}, nil, nil); err == nil ||
+		!strings.Contains(err.Error(), "lowering k from 3 to 2") {
+		t.Fatalf("a weakening's refusal: %v", err)
+	}
+	if n := w.prompts("alice") - before; n != 0 {
+		t.Fatalf("refused proposals prompted %d times", n)
+	}
+	if n := proposed() - records; n != 0 {
+		t.Fatalf("%d allowed propose records for refused proposals", n)
+	}
+	var ps []PendingInfo
+	w.do("bob", "team-pending", nil, nil, &ps)
+	if len(ps) != 0 {
+		t.Fatalf("refused proposals reached the server: %+v", ps)
+	}
+	// A change the rules accept still prompts once and is proposed.
+	var p PendingInfo
+	w.do("alice", "team-propose", map[string]string{"change": "scope-admin-add", "scope": "ops", "member": "carol"}, nil, &p)
+	if w.prompts("alice")-before != 1 || proposed()-records != 1 {
+		t.Fatalf("an accepted proposal: %d prompts, %d records", w.prompts("alice")-before, proposed()-records)
+	}
+}
+
 // TestAgentStatusStuck: removing an admin leaves ops' standard tier
 // stuck (2 admins, k = 2): team-status lists it, team-sync reports it,
 // one team-sync audit event with Decision "stuck" is written for the

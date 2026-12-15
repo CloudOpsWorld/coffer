@@ -50,6 +50,10 @@ type State struct {
 	Nodes     []Node
 	Witnesses []ed25519.PublicKey
 	Quorum    uint8
+
+	// trial is set on CheckProposal's copy only: sigs checks the
+	// proposer's eligibility instead of the signatures.
+	trial bool
 }
 
 // Clone returns a copy that shares no mutable data with st. Member.Public
@@ -111,6 +115,29 @@ func Replay(entries []Entry) (*State, error) {
 		}
 	}
 	return st, nil
+}
+
+// CheckProposal reports whether a proposed entry of kind with body (built
+// on st: its header names st's team, Seq and LastHash, and its proposer)
+// would be accepted by Apply once enough other eligible admins co-sign it.
+// It runs every rule of kind, exactly as Apply does, on a copy of st, with
+// one difference: the signature check is reduced to "the proposer is
+// eligible for this rule" (the entry is not signed yet). st is never
+// modified and nothing else is touched. The agent calls it before the
+// presence prompt of a proposal, so a change the rules refuse (a policy
+// weakening, a removal that would leave a tier with fewer than k admins,
+// a policy out of range) is refused without a prompt, without an audit
+// record of an allowed proposal, and is never sent (final review I-3).
+func CheckProposal(st *State, kind Kind, body []byte) error {
+	if st == nil || st.Seq == 0 {
+		return rule("no verified state to check a proposal against")
+	}
+	if kind == KindGenesis {
+		return rule("genesis: exactly once")
+	}
+	ns := st.Clone()
+	ns.trial = true
+	return ns.apply(Entry{Kind: kind, Body: body})
 }
 
 // Apply checks e against the §9.1 rules in force in st (nil or zero before
@@ -245,6 +272,18 @@ func checkSigs(e Entry, eligible map[[32]byte]ed25519.PublicKey, proposer [32]by
 		return rule("%s: needs %d distinct signers, has %d", what, need, len(e.Sigs))
 	}
 	return nil
+}
+
+// sigs is checkSigs for a rule applied to st; on CheckProposal's trial
+// copy it checks only that the proposer is eligible.
+func (st *State) sigs(e Entry, eligible map[[32]byte]ed25519.PublicKey, proposer [32]byte, need int, what string) error {
+	if st.trial {
+		if _, ok := eligible[proposer]; !ok {
+			return rule("%s: the proposer is not eligible for this rule", what)
+		}
+		return nil
+	}
+	return checkSigs(e, eligible, proposer, need, what)
 }
 
 func (st *State) teamAdminKeys() map[[32]byte]ed25519.PublicKey {
@@ -442,7 +481,7 @@ func (st *State) memberAdd(e Entry) error {
 	if !b.Member.Valid() || !validText(b.Name) {
 		return rule("member add: bad member")
 	}
-	if err := checkSigs(e, st.scopeAdminKeys(b.Scope), b.Proposer, 2, "member add"); err != nil {
+	if err := st.sigs(e, st.scopeAdminKeys(b.Scope), b.Proposer, 2, "member add"); err != nil {
 		return err
 	}
 	id := wire.KeyID(b.Member.Sign)
@@ -485,7 +524,7 @@ func (st *State) memberRemove(e Entry) error {
 		}
 		eligible, what = st.scopeAdminKeys(b.Scope), "member remove"
 	}
-	if err := checkSigs(e, eligible, b.Proposer, 2, what); err != nil {
+	if err := st.sigs(e, eligible, b.Proposer, 2, what); err != nil {
 		return err
 	}
 	m, ok := st.Members[b.Key]
@@ -518,7 +557,7 @@ func (st *State) scopeAdmin(e Entry) error {
 	if err := openBody(st, e, &b, "scope admin"); err != nil {
 		return err
 	}
-	if err := checkSigs(e, st.teamAdminKeys(), b.Proposer, 2, "scope admin"); err != nil {
+	if err := st.sigs(e, st.teamAdminKeys(), b.Proposer, 2, "scope admin"); err != nil {
 		return err
 	}
 	as, ok := st.Scopes[b.Scope]
@@ -555,7 +594,7 @@ func (st *State) teamAdmin(e Entry) error {
 	if err := openBody(st, e, &b, "team admin"); err != nil {
 		return err
 	}
-	if err := checkSigs(e, st.teamAdminKeys(), b.Proposer, 2, "team admin"); err != nil {
+	if err := st.sigs(e, st.teamAdminKeys(), b.Proposer, 2, "team admin"); err != nil {
 		return err
 	}
 	if e.Kind == KindTeamAdminAdd {
@@ -598,7 +637,7 @@ func (st *State) scope(e Entry) error {
 	if err := openBody(st, e, &b, "scope"); err != nil {
 		return err
 	}
-	if err := checkSigs(e, st.teamAdminKeys(), b.Proposer, 2, "scope"); err != nil {
+	if err := st.sigs(e, st.teamAdminKeys(), b.Proposer, 2, "scope"); err != nil {
 		return err
 	}
 	_, exists := st.Scopes[b.Scope]
@@ -641,7 +680,7 @@ func (st *State) nodeSet(e Entry) error {
 	if err := openBody(st, e, &b, "node set"); err != nil {
 		return err
 	}
-	if err := checkSigs(e, st.teamAdminKeys(), b.Proposer, 2, "node set"); err != nil {
+	if err := st.sigs(e, st.teamAdminKeys(), b.Proposer, 2, "node set"); err != nil {
 		return err
 	}
 	if err := checkNetwork(b.Nodes, st.Witnesses, st.Quorum); err != nil {
@@ -658,7 +697,7 @@ func (st *State) witnessSet(e Entry) error {
 	if err := openBody(st, e, &b, "witness set"); err != nil {
 		return err
 	}
-	if err := checkSigs(e, st.teamAdminKeys(), b.Proposer, 2, "witness set"); err != nil {
+	if err := st.sigs(e, st.teamAdminKeys(), b.Proposer, 2, "witness set"); err != nil {
 		return err
 	}
 	if err := checkNetwork(st.Nodes, b.Witnesses, b.Quorum); err != nil {

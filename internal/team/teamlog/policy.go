@@ -201,7 +201,7 @@ func (st *State) policySet(e Entry) error {
 	if err := openBody(st, e, &b, "policy set"); err != nil {
 		return err
 	}
-	if err := checkSigs(e, st.teamAdminKeys(), b.Proposer, 2, "policy set"); err != nil {
+	if err := st.sigs(e, st.teamAdminKeys(), b.Proposer, 2, "policy set"); err != nil {
 		return err
 	}
 	if _, ok := st.Scopes[b.Scope]; !ok {
