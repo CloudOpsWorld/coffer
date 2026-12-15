@@ -1,6 +1,6 @@
 # Desktop app: a fluent front end over the coffer agent
 
-Status: draft for owner review. Project 3 of 3.
+Status: approved by the owner, 2026-12-15. Project 3 of 3.
 
 Parent specs: `2026-12-10-local-vault-design.md`,
 `2026-12-13-vault-items-v2-design.md` and
