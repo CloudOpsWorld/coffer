@@ -19,7 +19,9 @@ func TestCheckProposal(t *testing.T) {
 	pol := func(p key, tier, k uint8, ceiling uint64, reason bool) []byte {
 		return PolicySet{Header: header(st, p), Scope: "ops", Tier: tier, K: k, Ceiling: ceiling, ReasonRequired: reason}.Marshal()
 	}
-	sar := func(p, m key) []byte { return ScopeAdminChange{Header: header(st, p), Scope: "ops", Key: m.kid()}.Marshal() }
+	sar := func(p, m key) []byte {
+		return ScopeAdminChange{Header: header(st, p), Scope: "ops", Key: m.kid()}.Marshal()
+	}
 	cases := []struct {
 		name string
 		kind Kind

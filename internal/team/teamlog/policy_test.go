@@ -387,7 +387,7 @@ func TestScopeRecreateBelowKRefused(t *testing.T) {
 	st = mustApply(t, st, teamAdminAdd(st, C, A, A, B))
 	st = mustApply(t, st, memberAdd(st, S, "s", "ops", A, A, B))
 	st = mustApply(t, st, scopeAdminAdd(st, S, "ops", A, A, B))
-	st = w.setPolicy(t, st, "ops", TierSensitive, 3, 3600, true) // N = 4
+	st = w.setPolicy(t, st, "ops", TierSensitive, 3, 3600, true)   // N = 4
 	st = mustApply(t, st, scopeAdminRemove(st, S, "ops", A, A, B)) // N = 3 = k
 	st = mustApply(t, st, memberRemove(st, S, "ops", A, A, B))
 	st = mustApply(t, st, mkEntry(KindScopeDelete, ScopeChange{Header: header(st, A), Scope: "ops"}.Marshal(), A.id.Sign, B.id.Sign))
