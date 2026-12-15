@@ -137,6 +137,12 @@ func TestUIKeys(t *testing.T)   { checkUI(t, "keys:") }
 // the form back; with no vault the screen says how to make one.
 func TestLockScreenAgentStates(t *testing.T) { checkUI(t, "lock:states:") }
 
+// TestUIVault: the list, search, keyboard and badges.
+func TestUIVault(t *testing.T) { checkUI(t, "vault:") }
+
+// TestUIDetail: reveal hiding, TOTP fetching, copy, the lock dialog.
+func TestUIDetail(t *testing.T) { checkUI(t, "detail:") }
+
 // TestUnlockClearsPassField: the passphrase field is empty once unlock
 // answers, either way.
 func TestUnlockClearsPassField(t *testing.T) { checkUI(t, "lock:clear:") }

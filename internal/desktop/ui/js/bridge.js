@@ -33,11 +33,16 @@ export function call(action, args = {}) {
   });
 }
 
-// onEvent calls fn for each host event {event: kind, ...}.
+// onEvent calls fn for each host event {event: kind, ...}; it returns a
+// function that stops it.
 export function onEvent(kind, fn) {
-  if (!handlers.has(kind)) handlers.set(kind, []);
-  handlers.get(kind).push(fn);
+  if (!handlers.has(kind)) handlers.set(kind, new Set());
+  handlers.get(kind).add(fn);
+  return () => handlers.get(kind).delete(fn);
 }
+
+// events is onEvent as the screens take it (tests pass a fake).
+export const events = { on: onEvent };
 
 // secret encodes a secret argument: base64 of its UTF-8.
 export function secret(str) {

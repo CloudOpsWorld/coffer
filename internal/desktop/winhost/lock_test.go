@@ -35,6 +35,14 @@ func (f *fakeAgent) RevealField(n, field string, lp []byte) ([]byte, agent.Field
 	return []byte("revealed-s3cret"), agent.FieldInfo{}, nil
 }
 
+func (f *fakeAgent) List(agent.ListFilter) ([]agent.ItemMeta, error) {
+	return []agent.ItemMeta{{ID: "i1", Name: "github", Type: "login"}}, nil
+}
+
+func (f *fakeAgent) Types() ([]agent.TypeMeta, error) {
+	return []agent.TypeMeta{{Type: "login", Main: "password"}}, nil
+}
+
 func (f *fakeAgent) Show(n string) (agent.ItemMeta, error) {
 	return agent.ItemMeta{ID: "i1", Name: n}, nil
 }

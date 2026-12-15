@@ -5,5 +5,7 @@ import "./list_test.js";
 import "./keys_test.js";
 import "./inject_test.js";
 import "./lock_test.js";
+import "./vault_test.js";
+import "./detail_test.js";
 
 run();

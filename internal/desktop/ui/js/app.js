@@ -3,6 +3,7 @@ import { el, clear } from "./dom.js";
 import { setScope } from "./keys.js";
 import { call, onEvent } from "./bridge.js";
 import { renderLock } from "./screens/lock.js";
+import { renderVault } from "./screens/vault.js";
 
 const routes = ["lock", "vault", "item", "edit", "history", "audit", "status", "quick"];
 const screens = new Map();
@@ -28,17 +29,26 @@ export function go(name, arg = "") {
 
 const root = el("div", { id: "app", class: "app" });
 
+let current = null; // the shown screen's {cleanup}, if it returned one
+
 function route() {
   const [name, arg] = parse(location.hash);
+  if (current && current.cleanup) current.cleanup();
+  current = null;
   setScope(name);
   root.dataset.route = name;
   clear(root);
   const render = screens.get(name);
-  if (render) render(root, arg);
+  if (render) current = render(root, arg) || null;
   else root.append(el("p", { class: "empty" }, "coffer"));
 }
 
 register("lock", (root) => renderLock(root, { onUnlocked: () => go("vault") }));
+register("vault", (root) => renderVault(root));
+register("item", (root, id) => {
+  setScope("vault");
+  return renderVault(root, { select: id });
+});
 
 if (document.body && !document.getElementById("fixture")) {
   document.body.append(root);

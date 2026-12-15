@@ -26,8 +26,8 @@
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
 button { font: inherit; color: inherit; }
-.app { display: grid; grid-template-columns: 220px 340px 1fr; height: 100vh; }
-.app[data-route="lock"], .app[data-route="quick"], .app[data-route="status"], .app[data-route="audit"] { display: block; }
+.app { height: 100vh; }
+.vault { display: grid; grid-template-columns: minmax(260px, 340px) 1fr; height: 100%; }
 .sidebar { background: var(--pane); border-right: 1px solid var(--line); padding: 12px 8px; overflow: auto; }
 .listpane { border-right: 1px solid var(--line); display: flex; flex-direction: column; min-width: 0; }
 .detailpane { overflow: auto; padding: 20px 28px; min-width: 0; }
@@ -57,3 +57,22 @@ button.primary { padding: 8px 14px; border: 0; border-radius: 6px; background: v
 button:disabled { opacity: 0.6; cursor: default; }
 .lock-error { color: var(--danger); width: 100%; text-align: center; margin: 4px 0 0; }
 .no-vault { color: var(--muted); }
+.listpane input.search { margin: 10px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); font: inherit; }
+.vrow { cursor: pointer; }
+.badge.lock { border: 0; padding: 0; }
+.badge.warn { color: var(--danger); max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.detail .meta { color: var(--muted); margin: 0 0 16px; }
+.detail .fields { display: flex; flex-direction: column; gap: 2px; }
+.field { display: grid; grid-template-columns: 140px 1fr auto; align-items: center; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.field .fname { color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+.field .fvalue { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.field .revealed, .field .totp .code { font-family: "Cascadia Mono", Consolas, monospace; }
+.field .totp .left { color: var(--muted); font-size: 12px; }
+.factions { display: flex; gap: 6px; }
+button.small { padding: 3px 10px; border: 1px solid var(--line); border-radius: 5px; background: var(--pane); cursor: pointer; }
+button.small:hover { border-color: var(--accent); }
+.toast { min-height: 1.4em; color: var(--muted); margin-top: 12px; }
+.lockdlg { position: fixed; inset: 0; background: rgb(0 0 0 / 35%); display: flex; align-items: center; justify-content: center; }
+.lockdlg-box { background: var(--bg); color: var(--fg); border-radius: 10px; padding: 20px; width: 360px; box-shadow: 0 10px 40px rgb(0 0 0 / 30%); display: flex; flex-direction: column; gap: 10px; }
+.lockdlg-box input.pass { padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); font: inherit; }
+.lockdlg-box .actions { display: flex; justify-content: flex-end; gap: 8px; }

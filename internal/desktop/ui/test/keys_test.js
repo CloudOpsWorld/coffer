@@ -22,3 +22,17 @@ test("keys: scoped bindings fire only in their scope", () => {
   eq(global, 2, "global binding in another scope");
   setScope("global");
 });
+
+test("keys: bind returns an unbind, and a handler returning false keeps the default", () => {
+  let n = 0;
+  const off = bind("ctrl+shift+j", () => n++);
+  press("J", { ctrlKey: true, shiftKey: true });
+  off();
+  press("J", { ctrlKey: true, shiftKey: true });
+  eq(n, 1, "fired after unbind");
+  const off2 = bind("ctrl+shift+h", () => false);
+  const e = new KeyboardEvent("keydown", { key: "H", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true });
+  document.body.dispatchEvent(e);
+  off2();
+  eq(e.defaultPrevented, false, "default prevented though the handler declined");
+});

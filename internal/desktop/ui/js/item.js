@@ -3,12 +3,18 @@
 import { el, isolate, link } from "./dom.js";
 import { typeLabel, size } from "./format.js";
 
-// itemRow is an item's row in the list.
+// itemRow is an item's row in the list, with its badges: 🔒 for an item
+// lock, "below template" when a field is weaker than its type's template,
+// and why SSH or git cannot use it.
 export function itemRow(item) {
+  const below = (item.fields || []).some((f) => f.below_template);
+  const why = (item.unavailable || []).join("; ");
   return el("div", { class: "item-row" },
     el("span", { class: "item-name" }, isolate(item.name)),
-    el("span", { class: "item-type" }, typeLabel(item.type)),
-    item.locked ? el("span", { class: "badge", title: "This item has a lock password" }, "locked") : null);
+    item.locked ? el("span", { class: "badge lock", title: "This item has a lock password", "aria-label": "locked" }, "🔒") : null,
+    below ? el("span", { class: "badge", title: "A field is less protected than its type's template" }, "below template") : null,
+    why ? el("span", { class: "badge warn", title: why }, isolate(why)) : null,
+    el("span", { class: "item-type" }, typeLabel(item.type)));
 }
 
 // fieldValue shows a field's value as the list and detail may: plain
