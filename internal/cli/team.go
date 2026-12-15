@@ -842,7 +842,7 @@ func teamPrintStatus(e *Env, c teamAgent) error {
 	}
 	printRerequest(e, st.Rerequest)
 	if len(st.KOneEra) > 0 {
-		fmt.Fprintln(e.Stdout, "Written while k was 1 (every admin of that time held the key; raising k did not take it away): "+
+		fmt.Fprintln(e.Stdout, "Written while k was 1, as the server reports it (every admin of that time held the key; raising k did not take it away): "+
 			"write a new version with `coffer team edit`:")
 		for _, s := range st.KOneEra {
 			fmt.Fprintf(e.Stdout, "  %s\n", clean(s))
@@ -858,9 +858,10 @@ func kOneEraSummary(st agent.TeamStatus) string {
 	if !st.ItemsChecked {
 		return "not checked (run `coffer team list` first)"
 	}
-	s := "none"
+	// The server's claim (BornK), not verified: never said as a fact.
+	s := "none reported by the server (its claim, not verified)"
 	if n := len(st.KOneEra); n > 0 {
-		s = fmt.Sprintf("%d (listed below)", n)
+		s = fmt.Sprintf("%d reported by the server (listed below)", n)
 	}
 	if st.KOneEraUnknown > 0 {
 		s += fmt.Sprintf("; %d item(s) unknown (the server did not say)", st.KOneEraUnknown)
@@ -1463,7 +1464,7 @@ func kOneEraNote(it agent.TeamItemInfo) string {
 	case !known:
 		return "k when written unknown"
 	case era:
-		return "written at k=1: edit it (team edit)"
+		return "written at k=1 (server says): edit it (team edit)"
 	}
 	return ""
 }

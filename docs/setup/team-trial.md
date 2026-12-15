@@ -665,8 +665,10 @@ does not take that away. In ALICE:
 coffer team list
 ```
 
-`ops/db` has `written at k=1: edit it (team edit)` in its NOTE column, and
-`coffer team status` lists it under `k=1-era versions`. (Before any
+`ops/db` has `written at k=1 (server says): edit it (team edit)` in its
+NOTE column, and `coffer team status` lists it under `k=1-era versions`
+(both are the server's claim: "none reported by the server" does not
+prove there are none, known limitations §57). (Before any
 `team list` since the unlock, status says `not checked`.) Alice writes a
 new version from a third dummy item (one prompt for `coffer add`, type
 `dummy-db-password-3`, then Enter three times; then two prompts for the

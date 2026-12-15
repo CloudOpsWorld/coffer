@@ -1196,7 +1196,7 @@ func TestTeamKOneEra(t *testing.T) {
 			lines[f[0]] = l
 		}
 	}
-	if !strings.Contains(lines["ops/old"], "written at k=1: edit it") || strings.Contains(lines["ops/new"], "k=1") ||
+	if !strings.Contains(lines["ops/old"], "written at k=1 (server says): edit it") || strings.Contains(lines["ops/new"], "k=1") ||
 		strings.Contains(lines["ops/new"], "unknown") || !strings.Contains(lines["ops/unk"], "k when written unknown") ||
 		strings.Contains(lines["ops/low"], "k=1") || !strings.Contains(out, "NOTE") {
 		t.Fatalf("team list:\n%s", out)
@@ -1206,13 +1206,13 @@ func TestTeamKOneEra(t *testing.T) {
 		t.Fatalf("status without an item list:\n%s", out)
 	}
 	f.data["team-status"] = agent.TeamStatus{Team: "acme", Fingerprint: "FP", ItemsChecked: true}
-	if _, out, _ = teamRun(t, f, true, "status"); !strings.Contains(out, "k=1-era versions:  none") {
+	if _, out, _ = teamRun(t, f, true, "status"); !strings.Contains(out, "k=1-era versions:  none reported by the server") {
 		t.Fatalf("status with none:\n%s", out)
 	}
 	f.data["team-status"] = agent.TeamStatus{Team: "acme", Fingerprint: "FP", ItemsChecked: true,
 		KOneEra: []string{"ops/old v1 (tier standard)"}, KOneEraUnknown: 2}
 	_, out, _ = teamRun(t, f, true, "status")
-	for _, w := range []string{"1 (listed below); 2 item(s) unknown", "Written while k was 1", "  ops/old v1 (tier standard)", "coffer team edit"} {
+	for _, w := range []string{"1 reported by the server (listed below); 2 item(s) unknown", "Written while k was 1", "  ops/old v1 (tier standard)", "coffer team edit"} {
 		if !strings.Contains(out, w) {
 			t.Fatalf("status lacks %q:\n%s", w, out)
 		}
