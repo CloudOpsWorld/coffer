@@ -178,7 +178,7 @@ func cmdAdd(e *Env, args []string) error {
 		if _, dup := values[ti.Main]; dup {
 			return usagef("field %q is given twice (--stdin sets it)", ti.Main)
 		}
-		v, err := readItemSecret(e, true, name)
+		v, err := readItemSecret(e, true, name, ti.Main, "")
 		if err != nil {
 			return err
 		}
@@ -344,13 +344,20 @@ func putErr(err error) error {
 }
 
 // readItemSecret reads a new item secret from stdin (--stdin) or the terminal.
-func readItemSecret(e *Env, fromStdin bool, name string) ([]byte, error) {
+func readItemSecret(e *Env, fromStdin bool, name, field string, kind vault.FieldKind) ([]byte, error) {
 	var s []byte
 	var err error
 	if fromStdin {
 		s, err = readAllSecret(e.Stdin)
 	} else {
-		s, err = e.ReadSecret(fmt.Sprintf("Secret for %s: ", clean(name)))
+		prompt := fmt.Sprintf("Secret for %s", clean(name))
+		switch lineMode(kind) {
+		case modeArmor:
+			prompt += ", paste it whole: read up to its -----END line"
+		case modeDot:
+			prompt += `, end it with a line holding only "."`
+		}
+		s, err = readValueLines(e, prompt+": ", field, kind, false)
 	}
 	if err != nil {
 		return nil, err
@@ -587,7 +594,11 @@ func cmdEdit(e *Env, args []string) error {
 		}
 	}
 	if hasSecret {
-		secret, err := readItemSecret(e, *fromStdin, cur.Name)
+		var kind vault.FieldKind
+		if i := findSpec(specs, main); i >= 0 {
+			kind = vault.FieldKind(specs[i].Kind)
+		}
+		secret, err := readItemSecret(e, *fromStdin, cur.Name, main, kind)
 		if err != nil {
 			return err
 		}

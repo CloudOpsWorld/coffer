@@ -69,6 +69,14 @@ var catalogue = []TypeInfo{
 	{TypeWiFi, "password", []FieldTemplate{ft("ssid", KindText, lp), ft("security", KindText, lp), ft("password", KindPassword, ls)}},
 	{TypeSoftwareLicence, "key", []FieldTemplate{ft("product", KindText, lp), ft("licensee", KindText, lp), ft("key", KindText, ls)}},
 	{TypeFile, "file", []FieldTemplate{ft("file", KindFile, ls), ft("description", KindText, lp)}},
+	// Later additions, before custom (which stays last).
+	{TypePGPKey, "private-key", []FieldTemplate{ft("private-key", KindPGPPrivateKey, ls), ft("passphrase", KindPassword, ls), ft("public-key", KindPGPPublicKey, lp), ft("fingerprint", KindText, lp), ft("user-id", KindText, lp), ft("expires", KindDate, lp)}},
+	{TypeCloudCredential, "secret-key", []FieldTemplate{ft("provider", KindText, lp), ft("account", KindText, lp), ft("key-id", KindText, lp), ft("secret-key", KindPassword, ls), ft("key-file", KindFile, ls), ft("region", KindText, lp)}},
+	{TypeOAuthClient, "client-secret", []FieldTemplate{ft("issuer", KindURL, lp), ft("client-id", KindText, lp), ft("client-secret", KindPassword, ls), ft("redirect-uri", KindURL, lp), ft("scopes", KindText, lp)}},
+	{TypeEncryptionKey, "key", []FieldTemplate{ft("algorithm", KindText, lp), ft("key-id", KindText, lp), ft("key", KindMultiline, ls), ft("purpose", KindText, lp)}},
+	{TypeDiskRecoveryKey, "recovery-key", []FieldTemplate{ft("device", KindText, lp), ft("system", KindText, lp), ft("key-id", KindText, lp), ft("recovery-key", KindText, ls)}},
+	{TypeCryptoWallet, "password", []FieldTemplate{ft("wallet", KindText, lp), ft("address", KindText, lp), ft("recovery-phrase", KindMultiline, ll), ft("password", KindPassword, ls)}},
+	{TypeVPN, "password", []FieldTemplate{ft("server", KindText, lp), ft("username", KindText, lp), ft("password", KindPassword, ls), ft("pre-shared-key", KindPassword, ls), ft("config", KindFile, ls)}},
 	{TypeCustom, "", nil},
 }
 

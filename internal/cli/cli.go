@@ -89,6 +89,18 @@ type Env struct {
 	AskPIN func(prompt string) ([]byte, error)
 	// ReadLine asks for a non-secret line (with echo), without its newline.
 	ReadLine func(prompt string) (string, error)
+	// ReadSecretLines asks for a multi-line secret without echo: it reads
+	// lines, in one echo-off read where the OS allows, until next (called
+	// with each line) reports that no more are needed, and returns them
+	// joined by "\n". nil: ReadSecret is called once per line. The caller
+	// wipes the result.
+	ReadSecretLines func(prompt string, next func(line []byte) bool) ([]byte, error)
+	// DiscardInput drops terminal input received but not read (the rest
+	// of a paste, lines typed ahead) and reports whether there was any,
+	// where the OS can tell (not on Windows). nil: nothing to drop. Run
+	// calls it before returning from a command that read the terminal, so
+	// no pasted line reaches the shell after coffer exits.
+	DiscardInput func() bool
 
 	// Backends returns the hardware selection (device backend, presence,
 	// rollback counter, lock events, fallbacks) for the data directory dir
@@ -154,7 +166,7 @@ func init() {
 		{"unlock", "", "unlock the vault in the agent", cmdUnlock},
 		{"lock", "", "lock the vault", cmdLock},
 		{"status", "", "show agent and vault state", cmdStatus},
-		{"add", addArgs, "add an item of a type (see types): each field not given by a flag is asked for (secret ones without echo); --stdin reads the main field instead", cmdAdd},
+		{"add", addArgs, "add an item of a type (see types): each field not given by a flag is asked for (secret ones without echo); --stdin reads the main field instead; a multi-line value (a PGP or encryption key, a recovery phrase) comes from --file f=PATH, --stdin if it is the main field, or is pasted at its prompt: a key block up to its -----END line, other text up to a line holding only \".\"", cmdAdd},
 		{"edit", editArgs, "change an item: fields, their protection, its type, name, tags or policy", cmdEdit},
 		{"rm", "<name>", "delete an item", cmdRm},
 		{"ls", "[--type T] [--tag t]", "list items (no secrets)", cmdLs},
@@ -198,12 +210,41 @@ func Run(args []string, e *Env) int {
 	}
 	for _, c := range commands {
 		if c.name == args[0] {
+			e, finish := trackInput(e)
+			defer finish()
 			return report(e, c.name, c.run(e, args[1:]))
 		}
 	}
 	fmt.Fprintf(e.Stderr, "coffer: unknown command %q\n", args[0])
 	printUsage(e.Stderr)
 	return ExitUsage
+}
+
+// trackInput returns a copy of e whose ReadLine, ReadSecret and
+// ReadSecretLines note that they were used, and finish, which then drops unread terminal input
+// (e.DiscardInput): a multi-line paste coffer did not take (into a
+// one-line prompt, or past an END line) never reaches the shell.
+func trackInput(e *Env) (*Env, func()) {
+	if e.DiscardInput == nil {
+		return e, func() {}
+	}
+	used := false
+	c := *e
+	rl, rs, rsl := e.ReadLine, e.ReadSecret, e.ReadSecretLines
+	if rl != nil {
+		c.ReadLine = func(p string) (string, error) { used = true; return rl(p) }
+	}
+	if rs != nil {
+		c.ReadSecret = func(p string) ([]byte, error) { used = true; return rs(p) }
+	}
+	if rsl != nil {
+		c.ReadSecretLines = func(p string, next func([]byte) bool) ([]byte, error) { used = true; return rsl(p, next) }
+	}
+	return &c, func() {
+		if used {
+			e.DiscardInput()
+		}
+	}
 }
 
 func printUsage(w io.Writer) {

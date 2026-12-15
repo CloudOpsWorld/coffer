@@ -76,6 +76,8 @@ Field kinds, used for validation and display:
 | `pin` | |
 | `date` | |
 | `file` | bytes plus a file name |
+| `pgp-private-key` | later addition: one ASCII-armored `PGP PRIVATE KEY BLOCK` (BEGIN and matching END line, optional armor headers, base64 data, optional CRC24 line; packets are not parsed) |
+| `pgp-public-key` | later addition: the same for a `PGP PUBLIC KEY BLOCK` |
 
 Types and their default fields. The protection level follows each field:
 `p` plain, `s` secret, `l` locked (section 5).
@@ -96,7 +98,24 @@ Types and their default fields. The protection level follows each field:
 | `wifi` | ssid p, security p, password s |
 | `software-licence` | product p, licensee p, key s |
 | `file` | file s, description p |
+| `pgp-key` | private key (pgp-private-key) s, passphrase s, public key (pgp-public-key) p, fingerprint p, user id p, expires (date) p |
+| `cloud-credential` | provider p, account p, key id p, secret key s, key file (file) s, region p |
+| `oauth-client` | issuer (url) p, client id p, client secret s, redirect uri (url) p, scopes p |
+| `encryption-key` | algorithm p, key id p, key (multiline) s, purpose p |
+| `disk-recovery-key` | device p, system p, key id p, recovery key s |
+| `crypto-wallet` | wallet p, address p, recovery phrase (multiline) l, password s |
+| `vpn` | server p, username p, password s, pre-shared key s, config (file) s |
 | `custom` | no defaults |
+
+*Later additions (2026-12-15):* the seven types from `pgp-key` to `vpn` and
+the two `pgp-*` kinds. Their main fields are `private-key`, `secret-key`,
+`client-secret`, `key`, `recovery-key`, and `password` for `crypto-wallet`
+and `vpn`. The wallet's main field is its password, not the recovery
+phrase, so a plain `get` or copy never puts the seed phrase on the
+clipboard.
+Type and kind ids are stored in vaults and never change. The body format
+version was not bumped for them: a coffer that predates them refuses a
+vault holding one as malformed (known-limitations §38).
 
 Rules:
 - *Default `locked` fields with no lock yet (Q4):* `add` for a type whose
