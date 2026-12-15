@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"sync"
 	"time"
@@ -99,7 +100,8 @@ func (s *Server) opUIEvents(ctx context.Context, q *Request) Response {
 // exclusion off or on. It releases nothing, so there is no presence
 // prompt; it works while locked, as an unkeyed entry. While unlocked the
 // entry is keyed, and a failed write fails the op (the app then keeps the
-// exclusion as it was).
+// exclusion as it was). Repeats within the refusal window are counted,
+// not written one by one.
 func (s *Server) opUICapture(r policy.Requester, q *Request) Response {
 	var action string
 	switch q.Args["excluded"] {
@@ -114,6 +116,16 @@ func (s *Server) opUICapture(r policy.Requester, q *Request) Response {
 	e.Action, e.Decision, e.Method = action, "allow", "app"
 	s.lockMu()
 	defer s.mu.Unlock()
+	// Any local process may send this: limited like a refusal (once per
+	// window per requester and action, the rest counted), so it cannot
+	// flood the log or eat its disk.
+	write, suppressed := s.limitRefusal(refusalKey{e.Requester, "ui-capture " + action}, "")
+	if !write {
+		return Response{OK: true}
+	}
+	if suppressed > 0 {
+		e.Method += fmt.Sprintf(" (+%d similar suppressed)", suppressed)
+	}
 	if s.v == nil {
 		s.appendLocked(e)
 		return Response{OK: true}

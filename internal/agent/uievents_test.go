@@ -282,3 +282,24 @@ func TestLockWipeNotBlockedByUIEvents(t *testing.T) {
 		t.Fatal("pollers were not woken by the lock")
 	}
 }
+
+// A process repeating ui-capture cannot flood the log: like a refusal, it
+// is written once per window per requester and action, the rest counted.
+func TestUICaptureRateLimited(t *testing.T) {
+	e := newEnv(t, soft.NewPresence(true), 0)
+	c := e.client(t)
+	for range 30 {
+		if err := c.UICapture(false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n := 0
+	for _, ev := range e.events(t) {
+		if ev.Kind == audit.KindUICapture {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("30 ui-capture calls wrote %d entries, want 1", n)
+	}
+}
