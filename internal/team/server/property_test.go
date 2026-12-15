@@ -37,7 +37,11 @@ import (
 //     epoch's K) distinct valid approvals bound to the stored ShareDef of
 //     the epoch its approvals name, which is complete and on record; a
 //     grant that meets that (and is current, unrevoked, in its window and
-//     uses) is released (a complete grant survives a re-share);
+//     uses) is released (a complete grant survives a re-share). The
+//     harness computes the binding from the approvals' raw fields
+//     (releasable, bound), using items.ValidPending only for each
+//     approval's validity, and fails if the product's check
+//     (ValidGrant, the stored def, CheckGrantDef) disagrees;
 //   - a new approval is taken only at the current complete epoch of the
 //     current version, by an admin, for someone else, on a tier that is
 //     not stuck; a pending grant of an older epoch is never shown or
@@ -46,33 +50,85 @@ import (
 //     and no sub-shares of it; older epochs keep their def and senders
 //     only, epoch-0 records leave the version file; also after a reopen;
 //   - one member's stored requests stay under store.MaxRequestsPerMember,
-//     and a request no admin mailbox took is not kept;
+//     and a request no admin mailbox took is not kept; a burst that no
+//     mailbox cap limits fills exactly that cap and is refused by it;
 //   - an approval for a grant that is complete already creates no second
 //     grant, no second notice and no extra approval; a request has at
 //     most one complete grant; each W release is one the harness saw;
-//   - a_v is never in the server's files.
+//   - a_v of no version is in the server's files (after every step).
 //
 // The rule that nothing outside items.GrantKey combines shares into a_v is
 // static (items.TestCombineOnlyInGrantKey scans every non-test file); this
 // harness only combines in its own checks.
 //
-// COFFER_PROP_SEED fixes the first sequence's seed (sequence i uses seed
-// + i), COFFER_PROP_CASES the number of sequences (default 4) and
-// COFFER_PROP_STEPS the steps of each (default 35). On a failure the seed,
-// the step and the last operations are printed; replay with
-// COFFER_PROP_SEED=<seed> COFFER_PROP_CASES=1.
+// The checks above hold vacuously in a run that never reaches the states
+// they are about, so a run of more than one sequence must reach each
+// state of seqCovered at least once, summed over its sequences. The
+// generator leans that way: honest approvals post a request when none is
+// stored, most grants are unlimited, removals mostly keep the tier
+// unstuck, opChurn re-shares while a grant is live, and the step after a
+// grant or an epoch completes is a fetch.
+//
+// COFFER_PROP_SEED sets the first sequence's seed (sequence i uses seed +
+// i; default seqDefaultSeed, fixed, so a default run is the same run each
+// time; "random" draws one), COFFER_PROP_CASES the number of sequences
+// (default 4) and COFFER_PROP_STEPS the steps of each (default 40). On a
+// failure the seed, the step and the last operations are printed; replay
+// with COFFER_PROP_SEED=<seed> COFFER_PROP_CASES=1 (one sequence: the
+// coverage is logged, not required).
 func TestThresholdSequences(t *testing.T) {
 	seed, cases, steps := seqEnv(t)
+	total := map[string]int{}
 	for i := range cases {
 		s := seed + uint64(i)
-		t.Run(strconv.FormatUint(s, 10), func(t *testing.T) { runSeq(t, s, steps) })
+		t.Run(strconv.FormatUint(s, 10), func(t *testing.T) {
+			for k, n := range runSeq(t, s, steps) {
+				total[k] += n
+			}
+		})
+	}
+	t.Logf("seeds %d..%d, %d steps each: %v", seed, seed+uint64(cases)-1, steps, total)
+	if t.Failed() || cases == 1 {
+		return
+	}
+	for _, c := range seqCovered {
+		if total[c] == 0 {
+			t.Errorf("no sequence of seeds %d..%d reached %q: the invariants about it were not exercised; raise COFFER_PROP_CASES or COFFER_PROP_STEPS, or bias the generator", seed, seed+uint64(cases)-1, c)
+		}
 	}
 }
 
+// seqDefaultSeed is the first seed of a default run: fixed, and checked to
+// reach every state of seqCovered at the default cases and steps.
+const seqDefaultSeed = 1
+
+// seqCovered are the counters a run must reach (TestThresholdSequences).
+var seqCovered = []string{
+	cApproval,         // an approval is accepted
+	cGrantComplete,    // a grant completes
+	cEpochComplete,    // a re-share completes an epoch
+	cRelease,          // W is released
+	cReleaseOld,       // W is released for a grant of an epoch before the current one
+	cStaleRefused,     // an approval of a stale record (an older epoch) is refused
+	cStoreRequestsCap, // a burst is refused by store.MaxRequestsPerMember
+}
+
+const (
+	cApproval         = "=approval accepted"
+	cGrantComplete    = "=grant completed"
+	cEpochComplete    = "=epoch completed"
+	cRelease          = "=W released"
+	cReleaseOld       = "=W released after a re-share"
+	cStaleRefused     = "=stale-epoch approval refused"
+	cStoreRequestsCap = "=burst capped by the store"
+)
+
 func seqEnv(t *testing.T) (seed uint64, cases, steps int) {
 	t.Helper()
-	seed, cases, steps = mrand.Uint64(), 4, 35
-	if s := os.Getenv("COFFER_PROP_SEED"); s != "" {
+	seed, cases, steps = seqDefaultSeed, 4, 40
+	if s := os.Getenv("COFFER_PROP_SEED"); s == "random" {
+		seed = mrand.Uint64()
+	} else if s != "" {
 		n, err := strconv.ParseUint(s, 10, 64)
 		if err != nil {
 			t.Fatalf("COFFER_PROP_SEED: %v", err)
@@ -134,6 +190,8 @@ type seq struct {
 	grants  map[[16]byte]*seqGrant
 	order   [][16]byte            // grant ids in the order the harness first saw them
 	recs    map[[32]byte][]seqRec // every record an admin was served, oldest first
+	keys    map[uint64][]byte     // a_v of each version, combined by the harness (checkNoKeyOnDisk)
+	scanned map[string]fileStamp  // the files checkNoKeyOnDisk read, as they were then
 	ops     []string
 	counts  map[string]int
 }
@@ -176,7 +234,8 @@ func (q *seq) members() []*identity.Identity { return q.people[2:] }
 
 func (q *seq) any(ids []*identity.Identity) *identity.Identity { return ids[q.rng.IntN(len(ids))] }
 
-func runSeq(t *testing.T, seed uint64, steps int) {
+// runSeq runs one sequence and returns its counters.
+func runSeq(t *testing.T, seed uint64, steps int) map[string]int {
 	f := newFx(t)
 	f.team()
 	f.addMember(f.m3, "m3", "ops")
@@ -184,7 +243,12 @@ func runSeq(t *testing.T, seed uint64, steps int) {
 	f.scopeAdmin(f.m1, "ops", true)
 	q := &seq{t: t, f: f, seed: seed, rng: mrand.New(mrand.NewPCG(seed, seed^0x5bd1e995)), k: 1,
 		vers: map[uint64]items.Built{}, content: map[uint64][]byte{}, people: []*identity.Identity{f.f1, f.f2, f.m1, f.m2, f.m3, f.m4()},
-		grants: map[[16]byte]*seqGrant{}, recs: map[[32]byte][]seqRec{}, counts: map[string]int{}}
+		grants: map[[16]byte]*seqGrant{}, recs: map[[32]byte][]seqRec{}, keys: map[uint64][]byte{}, scanned: map[string]fileStamp{}, counts: map[string]int{}}
+	t.Cleanup(func() {
+		for _, a := range q.keys {
+			secmem.Wipe(a)
+		}
+	})
 	if q.rng.IntN(2) == 0 {
 		f.setPolicy("ops", items.TierStandard, 2)
 		q.k = 2
@@ -199,27 +263,39 @@ func runSeq(t *testing.T, seed uint64, steps int) {
 	}
 	ops := []op{
 		{"request", 5, q.opRequest}, {"approve", 8, q.opApprove}, {"reshare", 5, q.opReshare}, {"fetch", 5, q.opFetch},
-		{"add-admin", 2, q.opAddAdmin}, {"remove-admin", 2, q.opRemoveAdmin}, {"raise-k", 1, q.opRaiseK}, {"put", 1, q.opPut},
+		{"add-admin", 3, q.opAddAdmin}, {"remove-admin", 3, q.opRemoveAdmin}, {"raise-k", 1, q.opRaiseK}, {"put", 1, q.opPut},
 		{"revoke", 1, q.opRevoke}, {"clock", 2, q.opClock}, {"tick", 1, q.opTick}, {"reopen", 1, q.opReopen}, {"burst", 1, q.opBurst},
+		{"churn", 2, q.opChurn},
 	}
 	total := 0
 	for _, o := range ops {
 		total += o.weight
 	}
+	follow := false
 	for q.step = 1; q.step <= steps; q.step++ {
-		n := q.rng.IntN(total)
-		for _, o := range ops {
-			if n < o.weight {
-				q.counts[o.name]++
-				o.run()
-				break
+		grants, epochs := q.counts[cGrantComplete], q.counts[cEpochComplete]
+		if follow {
+			// The step after a grant or an epoch completes is a fetch
+			// (of a grant of an older epoch, if there is one): the
+			// releases the rules are about follow those two states.
+			q.counts["fetch (follow-up)"]++
+			q.fetch(true, true)
+		} else {
+			n := q.rng.IntN(total)
+			for _, o := range ops {
+				if n < o.weight {
+					q.counts[o.name]++
+					o.run()
+					break
+				}
+				n -= o.weight
 			}
-			n -= o.weight
 		}
 		q.check()
+		follow = !follow && (q.counts[cGrantComplete] > grants || q.counts[cEpochComplete] > epochs)
 	}
-	q.checkNoKeyOnDisk()
 	t.Logf("seed %d: %v", seed, q.counts)
+	return q.counts
 }
 
 // ---- operations ----
@@ -285,6 +361,12 @@ func (q *seq) opRemoveAdmin() {
 		return
 	}
 	id := q.any(cands)
+	// Mostly keep the tier unstuck (k+1 admins): approvals and grants,
+	// which the release rules are about, need it.
+	if len(q.admins()) <= int(q.k)+1 && q.rng.IntN(4) != 0 {
+		q.logf("remove admin %s: skipped (the tier would be stuck)", q.name(id))
+		return
+	}
 	if !q.tryApply("remove admin "+q.name(id), q.f.scopeAdminEntry(id, "ops", false)) && !q.isAdmin(id) {
 		q.fatalf("a refused removal was applied")
 	}
@@ -331,16 +413,62 @@ func (q *seq) opRequest() {
 // opBurst: one member posts past its stored-request cap.
 func (q *seq) opBurst() {
 	id := q.any(q.members())
-	refused := 0
-	for range store.MaxRequestsPerMember + 4 {
-		if q.postRequest(id, false) != nil {
-			refused++
+	burst := store.MaxRequestsPerMember + 4
+	// Mostly, lift the mailbox cap for the rest of the sequence, so
+	// that the store's per-member cap is what refuses.
+	if q.f.s.maxHeldRequests <= store.MaxRequestsPerMember && q.rng.IntN(4) != 0 {
+		q.f.s.maxHeldRequests = MaxMailbox
+		q.logf("mailbox cap of one member's requests lifted to %d", MaxMailbox)
+	}
+	// The store's cap refuses (and alone) when no admin's mailbox can
+	// reach its cap of id's requests during the burst.
+	storeCap := true
+	for _, a := range q.admins() {
+		if q.f.s.st.HeldFrom(kid(a), kid(id))+burst > q.f.s.maxHeldRequests {
+			storeCap = false
 		}
 	}
-	q.logf("burst of %d requests by %s: %d refused", store.MaxRequestsPerMember+4, q.name(id), refused)
+	refused, capped := 0, 0
+	for range burst {
+		perr := q.postRequest(id, false)
+		if perr == nil {
+			continue
+		}
+		refused++
+		if perr.Code == proto.CodeFull && strings.Contains(perr.Msg, "requests waiting already") {
+			capped++
+		} else if storeCap {
+			q.fatalf("a request of the burst was refused by something else than the store's cap: %v", perr)
+		}
+	}
+	q.logf("burst of %d requests by %s (store cap %v): %d refused, %d by the store's per-member cap", burst, q.name(id), storeCap, refused, capped)
 	if refused == 0 {
 		q.fatalf("a burst past the per-member cap was all accepted")
 	}
+	if !storeCap {
+		return
+	}
+	if n := q.storedBy(id); n != store.MaxRequestsPerMember || capped == 0 {
+		q.fatalf("after a burst under the store's cap, %s holds %d stored requests (cap %d), %d refused by it", q.name(id), n, store.MaxRequestsPerMember, capped)
+	}
+	q.counts[cStoreRequestsCap]++
+}
+
+// isStored reports whether the store holds request r.
+func (q *seq) isStored(r *seqReq) bool {
+	_, _, err := q.f.s.st.Request(r.rid)
+	return err == nil
+}
+
+// storedBy is the number of id's requests the store holds.
+func (q *seq) storedBy(id *identity.Identity) int {
+	n := 0
+	for _, r := range q.reqs {
+		if _, _, err := q.f.s.st.Request(r.rid); err == nil && r.by == id {
+			n++
+		}
+	}
+	return n
 }
 
 // record is admin id's record of the current complete epoch of the
@@ -381,6 +509,14 @@ func (q *seq) record(id *identity.Identity, stale bool) (seqRec, bool) {
 	return r, true
 }
 
+// hasStale reports whether id was served a record of an epoch or version
+// that is no longer the current one.
+func (q *seq) hasStale(id *identity.Identity) bool {
+	v := q.cur()
+	e, _ := q.f.s.st.ShareEpoch(seqItem, v)
+	return slices.ContainsFunc(q.recs[kid(id)], func(r seqRec) bool { return r.v != v || r.def.Epoch != e })
+}
+
 // forged is a non-admin's approval with filler for the share it does not
 // hold (a modified client), naming the current epoch and def.
 func (q *seq) forged(signer, grantee *identity.Identity, rid [16]byte, v uint64, nb, na int64, uses uint32) wire.Signed {
@@ -405,17 +541,20 @@ func (q *seq) forged(signer, grantee *identity.Identity, rid [16]byte, v uint64,
 // anything goes: a request dropped already, the grantee itself, an admin
 // with an old record, or a non-admin with a forged approval.
 func (q *seq) opApprove() {
+	mode := q.rng.IntN(7) // 0–3 honest, 4 stale record, 5 a complete grant, 6 anything
+	if mode < 4 && !slices.ContainsFunc(q.reqs, q.isStored) {
+		q.opRequest() // something to approve
+	}
 	if len(q.reqs) == 0 {
 		return
 	}
-	mode := q.rng.IntN(7) // 0–3 honest, 4 stale record, 5 a complete grant, 6 anything
 	honest, stale := mode < 4, mode == 4
 	r := q.reqs[q.rng.IntN(len(q.reqs))]
 	approver := q.any(q.people)
 	if mode < 5 {
 		var stored []*seqReq
 		for _, r := range q.reqs {
-			if _, _, err := q.f.s.st.Request(r.rid); err == nil {
+			if q.isStored(r) {
 				stored = append(stored, r)
 			}
 		}
@@ -441,6 +580,17 @@ func (q *seq) opApprove() {
 			}
 		}
 		approver = q.any(cands)
+		if stale { // prefer an admin who holds a stale record
+			var olds []*identity.Identity
+			for _, id := range cands {
+				if q.hasStale(id) {
+					olds = append(olds, id)
+				}
+			}
+			if len(olds) > 0 {
+				approver = q.any(olds)
+			}
+		}
 	}
 	if mode == 5 && !q.completeTarget(&r, &approver) {
 		return
@@ -448,7 +598,7 @@ func (q *seq) opApprove() {
 	v := q.cur()
 	gid := items.GrantIDFor(testTeam, r.rid, seqItem, kid(r.by), v)
 	now := q.f.clk.Now()
-	nb, uses := now.Add(-time.Minute).Unix(), uint32(q.rng.IntN(3))
+	nb, uses := now.Add(-time.Minute).Unix(), []uint32{0, 0, 1, 2}[q.rng.IntN(4)] // mostly unlimited: it outlives fetches
 	if g, ok := q.grants[gid]; ok {
 		nb, uses = g.nb, g.uses // a join copies the grant's terms
 	}
@@ -491,6 +641,9 @@ func (q *seq) opApprove() {
 	if perr != nil && honest {
 		q.counts[fmt.Sprintf("~honest approval refused: code %d", perr.Code)]++
 	}
+	if perr != nil && ok && (rec.v != v || rec.def.Epoch != epoch) && q.isAdmin(approver) && approver != r.by {
+		q.counts[cStaleRefused]++
+	}
 	if perr != nil || repeat {
 		return
 	}
@@ -512,7 +665,7 @@ func (q *seq) opApprove() {
 		q.grants[app.GrantID] = g
 		q.order = append(q.order, app.GrantID)
 	}
-	q.counts["=approval accepted"]++
+	q.counts[cApproval]++
 	fresh := len(after.Approvals) == 1
 	if haveBefore && !fresh && len(after.Approvals) != len(before.Approvals)+1 {
 		q.fatalf("a join took the grant from %d to %d approvals", len(before.Approvals), len(after.Approvals))
@@ -576,9 +729,37 @@ func (q *seq) storedGrant(id [16]byte) (store.Grant, bool) {
 // opReshare: one participant with a job of the current version does its
 // next part (send, or derive and post); now and then the job runs to the
 // end.
-func (q *seq) opReshare() {
+func (q *seq) opReshare() { q.reshare(q.rng.IntN(4) != 0) }
+
+// opChurn: while a grant W would be released for is live, the admins
+// fetch their records, an admin is added and the whole re-share job that
+// starts is run, so that the follow-up fetch (runSeq) asks for W of a
+// grant of an older epoch and the admins hold stale records.
+func (q *seq) opChurn() {
+	live := slices.ContainsFunc(q.order, func(id [16]byte) bool {
+		sg, ok := q.storedGrant(id)
+		if !ok {
+			return false
+		}
+		r, _ := q.releasable(sg)
+		return r
+	})
+	if !live {
+		q.logf("churn: no live grant")
+		return
+	}
+	for _, id := range q.admins() {
+		q.record(id, false) // so that they hold a stale record after
+	}
+	q.opAddAdmin()
+	q.reshare(true)
+}
+
+// reshare runs one step of the pending re-share job of the current
+// version (an admin sends sub-shares or derives its record), or with all
+// up to 12 steps, until the job is done.
+func (q *seq) reshare(all bool) {
 	f := q.f
-	all := q.rng.IntN(2) == 0
 	for range 12 {
 		did := false
 		for _, id := range q.shuffled(f.everyone()) {
@@ -601,7 +782,7 @@ func (q *seq) opReshare() {
 				}
 				e, _ := f.s.st.ShareEpoch(seqItem, j.to.V)
 				if e == j.to.Epoch {
-					q.counts["=epoch completed"]++
+					q.counts[cEpochComplete]++
 				}
 				q.logf("%s derives epoch %d (current %d)", q.name(id), j.to.Epoch, e)
 			default:
@@ -628,10 +809,10 @@ func (q *seq) shuffled(ids []*identity.Identity) []*identity.Identity {
 	return out
 }
 
-// releasable is the harness's own reading of the W rule for grant g now:
-// complete, not revoked, of the current version, with uses left, valid on
-// the current state with at least max(k, K) distinct approvers, and bound
-// to the stored def of its epoch, which is complete and on record.
+// releasable is the harness's reading of the W rule for grant g now:
+// complete, not revoked, of the current version, with uses left, and
+// bound (bound). It also asks the product's check (productGrant, the
+// server's grantOn) and fails if the two disagree.
 func (q *seq) releasable(g store.Grant) (bool, string) {
 	if !g.Complete || g.Revoked {
 		return false, "not complete, or revoked"
@@ -648,25 +829,67 @@ func (q *seq) releasable(g store.Grant) (bool, string) {
 		return false, "no uses left"
 	}
 	ver := q.vers[g.V].Version
-	ig, err := items.ValidGrant(q.f.s.cur, ver, apps, q.f.clk.Now())
-	if err != nil {
-		return false, err.Error()
+	ok, why := q.bound(ver, apps)
+	perr := q.productGrant(ver, apps)
+	if (perr == nil) != ok {
+		q.fatalf("grant %x: the product's check says %v, the harness's reading %v (%s)", g.ID[:3], perr, ok, why)
 	}
-	cur, _ := q.f.s.st.ShareEpoch(seqItem, g.V)
-	defB, err := q.f.s.st.EpochDef(seqItem, g.V, ig.Epoch)
-	if err != nil || ig.Epoch > cur {
-		return false, fmt.Sprintf("epoch %d (current %d) not on record: %v", ig.Epoch, cur, err)
+	return ok, why
+}
+
+// bound is the harness's own reading of the binding part of the W rule
+// for approvals apps of version ver, from their raw fields:
+// items.ValidPending only checks each approval (signature, signer an
+// admin now, terms, window); the rest is computed here: distinct
+// approvers; every approval naming the same epoch e, K and DefHash; e
+// complete (at most the version's current epoch) and its def on record;
+// that stored def of this item and version, as the harness built it, with
+// epoch e and the approvals' K and DefHash; and at least max(policy k as
+// the harness applied it, the def's K) approvers.
+func (q *seq) bound(ver items.Version, apps []wire.Signed) (bool, string) {
+	if _, err := items.ValidPending(q.f.s.cur, ver, apps, q.f.clk.Now()); err != nil {
+		return false, "an approval is not valid: " + err.Error()
+	}
+	raw := make([]items.Approval, len(apps))
+	signers := map[[32]byte]bool{}
+	for i, s := range apps {
+		a, err := items.UnmarshalApproval(s.Body)
+		if err != nil {
+			q.fatalf("approval: %v", err)
+		}
+		raw[i] = a
+		signers[s.Signer] = true
+	}
+	if len(signers) != len(apps) {
+		return false, "an approver twice"
+	}
+	e, k, dh := raw[0].Epoch, raw[0].K, raw[0].DefHash
+	for _, a := range raw {
+		if a.Epoch != e || a.K != k || a.DefHash != dh {
+			return false, "the approvals name different epochs or defs"
+		}
+	}
+	cur, err := q.f.s.st.ShareEpoch(seqItem, ver.V)
+	if err != nil {
+		q.fatalf("share epoch: %v", err)
+	}
+	if e > cur {
+		return false, fmt.Sprintf("epoch %d is not complete (current %d)", e, cur)
+	}
+	defB, err := q.f.s.st.EpochDef(seqItem, ver.V, e)
+	if err != nil {
+		return false, fmt.Sprintf("epoch %d of v%d not on record: %v", e, ver.V, err)
 	}
 	def, err := items.UnmarshalShareDef(defB)
 	if err != nil {
 		q.fatalf("def: %v", err)
 	}
-	if err := items.CheckGrantDef(ver, def, ig); err != nil {
-		return false, err.Error()
+	built := q.vers[ver.V].Def
+	if def.TeamID != built.TeamID || def.ItemID != seqItem || def.V != ver.V || def.VersionHash != built.VersionHash || def.Epoch != e {
+		q.fatalf("the stored def of v%d epoch %d is not of this version", ver.V, e)
 	}
-	signers := map[[32]byte]bool{}
-	for _, a := range apps {
-		signers[a.Signer] = true
+	if k != def.K || dh != def.Hash() {
+		return false, fmt.Sprintf("the approvals name K %d, not the stored def's K %d (or another def)", k, def.K)
 	}
 	if need := int(max(q.k, def.K)); len(signers) < need {
 		return false, fmt.Sprintf("%d approvers of %d needed", len(signers), need)
@@ -674,20 +897,56 @@ func (q *seq) releasable(g store.Grant) (bool, string) {
 	return true, ""
 }
 
+// productGrant is the server's own check of a grant before W (grantOn):
+// items.ValidGrant, the stored def of the epoch the grant names, and
+// items.CheckGrantDef.
+func (q *seq) productGrant(ver items.Version, apps []wire.Signed) error {
+	ig, err := items.ValidGrant(q.f.s.cur, ver, apps, q.f.clk.Now())
+	if err != nil {
+		return err
+	}
+	defB, err := q.f.s.st.EpochDef(seqItem, ver.V, ig.Epoch)
+	if err != nil {
+		return err
+	}
+	def, err := items.UnmarshalShareDef(defB)
+	if err != nil {
+		return err
+	}
+	return items.CheckGrantDef(ver, def, ig)
+}
+
 // opFetch: a grantee (or now and then someone else) fetches W of a grant
 // the harness knows. The release must match the harness's reading of the
 // rule; a released W must open the version with the grant's shares.
-func (q *seq) opFetch() {
+func (q *seq) opFetch() { q.fetch(q.rng.IntN(2) == 0, false) }
+
+// fetch is opFetch; with old it prefers a grant of an older epoch, and
+// with live always a live complete grant if there is one.
+func (q *seq) fetch(old, live bool) {
 	if len(q.grants) == 0 {
 		return
 	}
 	ids := q.order
 	g := q.grants[ids[q.rng.IntN(len(ids))]]
-	if q.rng.IntN(3) != 0 { // mostly a complete grant
+	if live || q.rng.IntN(3) != 0 {
+		// Mostly a complete grant that is live (current version, not
+		// revoked), with old one of an older epoch (a re-share since it
+		// completed) if there is one; else any complete grant.
+		e, _ := q.f.s.st.ShareEpoch(seqItem, q.cur())
+		found := false
+		for _, try := range []bool{old, false} {
+			for _, id := range q.shuffledIDs(ids) {
+				sg, ok := q.storedGrant(id)
+				if found || !q.grants[id].complete || !ok || sg.V != q.cur() || sg.Revoked || (try && sg.Epoch >= e) {
+					continue
+				}
+				g, found = q.grants[id], true
+			}
+		}
 		for _, id := range q.shuffledIDs(ids) {
-			if q.grants[id].complete {
-				g = q.grants[id]
-				break
+			if !found && q.grants[id].complete {
+				g, found = q.grants[id], true
 			}
 		}
 	}
@@ -710,12 +969,15 @@ func (q *seq) opFetch() {
 		return
 	}
 	g.fetched++
-	q.counts["=W released"]++
+	q.counts[cRelease]++
 	apps, _ := signedApprovals(sg)
 	ver := q.vers[g.v].Version
 	ig, err := items.ValidGrant(q.f.s.cur, ver, apps, q.f.clk.Now())
 	if err != nil {
 		q.fatalf("released W for a grant ValidGrant refuses: %v", err)
+	}
+	if e, _ := q.f.s.st.ShareEpoch(seqItem, g.v); ig.Epoch < e {
+		q.counts[cReleaseOld]++ // a complete grant survived a re-share
 	}
 	w, err := who.Open(proto.InfoW, sealed)
 	if err != nil {
@@ -784,6 +1046,7 @@ func (q *seq) check() {
 	q.checkPending()
 	q.checkGrants()
 	q.checkRequests()
+	q.checkNoKeyOnDisk()
 }
 
 // checkEpochs: retention of version v's share epochs, on disk and through
@@ -913,7 +1176,7 @@ func (q *seq) checkGrants() {
 		}
 		if sg.Complete && !g.complete {
 			g.complete, g.approvals = true, len(sg.Approvals)
-			q.counts["=grant completed"]++
+			q.counts[cGrantComplete]++
 		}
 		mail, out := q.grantMails(kid(g.grantee), id)
 		switch {
@@ -960,10 +1223,62 @@ func (q *seq) checkRequests() {
 	}
 }
 
-// checkNoKeyOnDisk: a_v of the current version, combined here from the
-// current epoch's holders' shares, is in no file of the server.
+// fileStamp is a file's size and modification time.
+type fileStamp struct {
+	size int64
+	mod  time.Time
+}
+
+// checkNoKeyOnDisk: no a_v of any version is in a file of the server.
+// a_v of a version is combined once (keyOf), when the version first shows
+// up here. Each check walks the server's files and reads those whose size
+// or modification time changed since it last read them (all of them again
+// when a new a_v joins), so that a check after every step stays cheap.
 func (q *seq) checkNoKeyOnDisk() {
-	v := q.cur()
+	for v := uint64(1); v <= q.cur(); v++ {
+		if q.keys[v] == nil {
+			q.keys[v] = q.keyOf(v)
+			clear(q.scanned)
+		}
+	}
+	files := 0
+	err := filepath.WalkDir(q.f.dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || d.Name() == "store.lock" {
+			return err
+		}
+		files++
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		stamp := fileStamp{fi.Size(), fi.ModTime()}
+		if q.scanned[p] == stamp {
+			return nil
+		}
+		q.scanned[p] = stamp
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		for v, a := range q.keys {
+			if bytes.Contains(b, a) {
+				q.fatalf("%s holds a_v of v%d", p, v)
+			}
+		}
+		return nil
+	})
+	if err != nil || files == 0 {
+		q.fatalf("walk: %v (%d files)", err, files)
+	}
+}
+
+// keyOf combines a_v of version v (the current one: its holders still
+// serve their records) from the current epoch's holders' shares, and
+// checks that it opens v.
+func (q *seq) keyOf(v uint64) []byte {
+	if v != q.cur() {
+		q.fatalf("a_v of v%d is needed after v%d is superseded", v, v)
+	}
 	_, defB, err := q.f.s.st.CurrentDef(seqItem, v)
 	if err != nil {
 		q.fatalf("current def: %v", err)
@@ -994,26 +1309,8 @@ func (q *seq) checkNoKeyOnDisk() {
 	if err != nil {
 		q.fatalf("combine: %v", err)
 	}
-	defer secmem.Wipe(a)
 	if got, err := items.OpenVersion(q.vers[v].Version, a, q.vers[v].Version.W); err != nil || !bytes.Equal(got, q.content[v]) {
 		q.fatalf("the combined key does not open v%d: %v", v, err)
 	}
-	files := 0
-	err = filepath.WalkDir(q.f.dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || d.Name() == "store.lock" {
-			return err
-		}
-		b, err := os.ReadFile(p)
-		if err != nil {
-			return err
-		}
-		files++
-		if bytes.Contains(b, a) {
-			q.fatalf("%s holds a_v", p)
-		}
-		return nil
-	})
-	if err != nil || files == 0 {
-		q.fatalf("walk: %v (%d files)", err, files)
-	}
+	return a
 }
