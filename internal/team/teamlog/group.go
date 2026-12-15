@@ -3,6 +3,7 @@ package teamlog
 import (
 	"bytes"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 )
@@ -218,6 +219,9 @@ func (st *State) groupMembers(e Entry) error {
 			return rule("group members: %x is not in the group", k)
 		}
 	}
+	if len(b.Remove) > 0 && g.Rekey == math.MaxUint32 {
+		return rule("group members: %s", errRekeyExhausted)
+	}
 	ms := maps.Clone(g.Members) // copy on write (P3-17)
 	if ms == nil {
 		ms = make(map[[32]byte]bool, len(b.Add))
@@ -236,9 +240,27 @@ func (st *State) groupMembers(e Entry) error {
 	return nil
 }
 
+// errRekeyExhausted is the refusal of a removal from a group whose Rekey
+// cannot rise again (fail closed: a wrapped count would reuse old keys'
+// numbers).
+const errRekeyExhausted = "re-key count exhausted; delete and re-create the group"
+
+// checkLeaveGroups refuses, before memberRemove writes anything, a removal
+// that would take key out of a live group of scope whose Rekey is at its
+// maximum.
+func (st *State) checkLeaveGroups(key [32]byte, scope string) error {
+	for _, g := range st.Groups {
+		if !g.Deleted && g.Scope == scope && g.Members[key] && g.Rekey == math.MaxUint32 {
+			return rule("member remove: group %q: %s", g.Name, errRekeyExhausted)
+		}
+	}
+	return nil
+}
+
 // leaveGroups takes key out of every live group of scope that holds it,
 // raising each one's Rekey (P3-5), copying each changed member map (P3-17).
-// memberRemove calls it after all of its checks.
+// memberRemove calls it after all of its checks (checkLeaveGroups among
+// them).
 func (st *State) leaveGroups(key [32]byte, scope string) {
 	for id, g := range st.Groups {
 		if g.Deleted || g.Scope != scope || !g.Members[key] {

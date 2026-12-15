@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -332,18 +333,30 @@ func TestGroupBatchCap(t *testing.T) {
 		t.Fatal("not all added")
 	}
 
-	// The decoder refuses 1025, in one list or across both.
+	// The decoder refuses 1025, in one list or across both (encoded by
+	// hand: Marshal refuses them).
 	var b GroupMembers
-	over := GroupMembers{Header: header(st, g.S), GroupID: gid(1), Add: ids}
-	if err := b.Unmarshal(over.Marshal()); err == nil {
+	over := rawGroupMembers(header(st, g.S), gid(1), ids, nil)
+	if err := b.Unmarshal(over); err == nil {
 		t.Fatal("decoder accepted 1025 adds")
 	}
-	split := GroupMembers{Header: header(st, g.S), GroupID: gid(1), Add: ids[:1000], Remove: ids[1000:]}
-	if err := b.Unmarshal(split.Marshal()); err == nil {
+	if err := b.Unmarshal(rawGroupMembers(header(st, g.S), gid(1), ids[:1000], ids[1000:])); err == nil {
 		t.Fatal("decoder accepted 1025 keys across both lists")
 	}
-	_, err := Apply(st, mkEntry(KindGroupMembers, over.Marshal(), g.S.id.Sign, g.A.id.Sign))
+	_, err := Apply(st, mkEntry(KindGroupMembers, over, g.S.id.Sign, g.A.id.Sign))
 	wantRule(t, err)
+
+	// Marshal refuses them too, rather than wrapping the U16 count.
+	for _, m := range []GroupMembers{{Add: ids}, {Add: ids[:1000], Remove: ids[1000:]}, {Remove: make([][32]byte, 1<<16)}} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatalf("Marshal of %d+%d keys did not panic", len(m.Add), len(m.Remove))
+				}
+			}()
+			m.Marshal()
+		}()
+	}
 
 	// The 1024-key entry with MaxSigs signatures fits a pending entry
 	// (proto.MaxPendingEntry = 64 KiB; teamlog does not import proto).
@@ -589,5 +602,48 @@ func TestGroupBodiesRoundTrip(t *testing.T) {
 		if err := x.Unmarshal(bad.Marshal()); err == nil {
 			t.Fatalf("decoder accepted %+v", bad)
 		}
+	}
+}
+
+// rawGroupMembers encodes a GroupMembers body without Marshal's length
+// check, for decoder tests.
+func rawGroupMembers(h Header, id [16]byte, add, remove [][32]byte) []byte {
+	return encode(h, func(e *wire.Enc) {
+		e.Fixed(id[:])
+		encIDs(e, add)
+		encIDs(e, remove)
+	})
+}
+
+// TestGroupRekeyExhausted: a removal that would raise a Rekey past
+// MaxUint32 is refused (fail closed), by GroupMembers and by MemberRemove;
+// adds still apply.
+func TestGroupRekeyExhausted(t *testing.T) {
+	g := newGroupWorld(t)
+	st := mustApply(t, g.st, gCreate(g.st, gid(1), "ops", "oncall", g.S, g.S, g.A))
+	st = mustApply(t, st, gMembers(st, gid(1), kids(g.m[0]), nil, g.S, g.S, g.A))
+	// Hand-built: 2^32 removals are not reachable in a test.
+	hb := st.Clone()
+	grp := hb.Groups[gid(1)]
+	grp.Rekey = math.MaxUint32
+	hb.Groups[gid(1)] = grp
+
+	_, err := Apply(hb, gMembers(hb, gid(1), nil, kids(g.m[0]), g.S, g.S, g.A))
+	wantRuleText(t, err, "re-key count exhausted")
+	_, err = Apply(hb, memberRemove(hb, g.m[0], "ops", g.S, g.S, g.A))
+	wantRuleText(t, err, "re-key count exhausted")
+	if !hb.InGroup(gid(1), g.m[0].kid()) {
+		t.Fatal("a refused entry changed the state")
+	}
+	// A member not in the exhausted group can still leave the scope, and
+	// adds still apply.
+	mustApply(t, hb, memberRemove(hb, g.m[1], "ops", g.S, g.S, g.A))
+	mustApply(t, hb, gMembers(hb, gid(1), kids(g.m[1]), nil, g.S, g.S, g.A))
+	// One below the maximum still re-keys, to the maximum.
+	grp.Rekey = math.MaxUint32 - 1
+	hb.Groups[gid(1)] = grp
+	ns := mustApply(t, hb, gMembers(hb, gid(1), nil, kids(g.m[0]), g.S, g.S, g.A))
+	if got, _ := ns.Group(gid(1)); got.Rekey != math.MaxUint32 {
+		t.Fatalf("rekey %d", got.Rekey)
 	}
 }

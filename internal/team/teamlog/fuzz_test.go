@@ -3,6 +3,7 @@ package teamlog
 import (
 	"bytes"
 	"encoding/binary"
+	"maps"
 	"reflect"
 	"testing"
 )
@@ -47,7 +48,7 @@ func FuzzUnmarshalEntry(f *testing.F) {
 	f.Add([]byte{})
 	f.Add([]byte{byte(KindNodeSet), 0, 0, 0, 0, 0xff, 0xff})
 
-	before := st.Clone()
+	before := deepClone(st)
 	f.Fuzz(func(t *testing.T, b []byte) {
 		e, err := UnmarshalEntry(b)
 		if err != nil {
@@ -175,4 +176,16 @@ func FuzzGroupBodies(f *testing.F) {
 			}
 		}
 	})
+}
+
+// deepClone is Clone plus a copy of every group member map, which Clone
+// shares (P3-17): a mutation check against it also sees a write into a
+// shared member map.
+func deepClone(st *State) *State {
+	c := st.Clone()
+	for id, g := range c.Groups {
+		g.Members = maps.Clone(g.Members)
+		c.Groups[id] = g
+	}
+	return c
 }

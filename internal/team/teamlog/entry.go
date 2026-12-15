@@ -623,6 +623,7 @@ type GroupMembers struct {
 	Add, Remove [][32]byte
 }
 
+// encIDs writes a key list; GroupMembers.Marshal has checked its length.
 func encIDs(e *wire.Enc, ids [][32]byte) {
 	e.U16(uint16(len(ids)))
 	for _, id := range ids {
@@ -650,7 +651,13 @@ func decIDs(d *wire.Dec, max int) [][32]byte {
 	return out
 }
 
+// Marshal panics on more than MaxGroupBatch keys in all: a caller bug (a
+// U16 count would otherwise wrap), as wire.Enc.Bytes panics on an
+// over-long string.
 func (g GroupMembers) Marshal() []byte {
+	if len(g.Add)+len(g.Remove) > MaxGroupBatch {
+		panic("teamlog: more than MaxGroupBatch key ids")
+	}
 	return encode(g.Header, func(e *wire.Enc) {
 		e.Fixed(g.GroupID[:])
 		encIDs(e, g.Add)

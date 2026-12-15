@@ -559,6 +559,9 @@ func (st *State) memberRemove(e Entry) error {
 		return rule("member remove: member holds an admin role; remove the role first")
 	}
 	if b.Scope != "" {
+		if err := st.checkLeaveGroups(b.Key, b.Scope); err != nil {
+			return err
+		}
 		st.leaveGroups(b.Key, b.Scope)
 	}
 	m.Scopes = slices.DeleteFunc(m.Scopes, func(s string) bool { return s == b.Scope })
