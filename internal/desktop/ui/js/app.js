@@ -5,6 +5,9 @@ import { call, onEvent } from "./bridge.js";
 import { renderLock } from "./screens/lock.js";
 import { renderVault } from "./screens/vault.js";
 import { renderEdit } from "./screens/edit.js";
+import { renderHistory } from "./screens/history.js";
+import { renderAudit } from "./screens/audit.js";
+import { renderStatus } from "./screens/status.js";
 
 const routes = ["lock", "vault", "item", "edit", "history", "audit", "status", "quick"];
 const screens = new Map();
@@ -45,12 +48,15 @@ function route() {
 }
 
 register("lock", (root) => renderLock(root, { onUnlocked: () => go("vault") }));
-const vaultNav = { onNew: () => go("edit", "new"), onEdit: (it) => go("edit", it.id) };
+const vaultNav = { onNew: () => go("edit", "new"), onEdit: (it) => go("edit", it.id), onHistory: (it) => go("history", it.id) };
 register("vault", (root) => renderVault(root, vaultNav));
 register("item", (root, id) => {
   setScope("vault");
   return renderVault(root, { ...vaultNav, select: id });
 });
+register("history", (root, id) => renderHistory(root, id));
+register("audit", (root) => renderAudit(root));
+register("status", (root) => renderStatus(root));
 register("edit", (root, id) => {
   const nav = { onDone: (m) => (m ? go("item", m.id) : go("vault")), onCancel: () => history.back() };
   if (id === "new" || id === "") return renderEdit(root, nav);

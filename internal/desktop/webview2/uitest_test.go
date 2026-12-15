@@ -146,6 +146,11 @@ func TestUIDetail(t *testing.T) { checkUI(t, "detail:") }
 // TestUIEdit: add and edit forms, item locks, delete, file fields.
 func TestUIEdit(t *testing.T) { checkUI(t, "edit:") }
 
+// TestUIHistory, TestUIAudit, TestUIStatus: the read-only screens.
+func TestUIHistory(t *testing.T) { checkUI(t, "history:") }
+func TestUIAudit(t *testing.T)   { checkUI(t, "audit:") }
+func TestUIStatus(t *testing.T)  { checkUI(t, "status:") }
+
 // TestUnlockClearsPassField: the passphrase field is empty once unlock
 // answers, either way.
 func TestUnlockClearsPassField(t *testing.T) { checkUI(t, "lock:clear:") }

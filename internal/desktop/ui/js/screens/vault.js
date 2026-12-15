@@ -36,7 +36,7 @@ export function renderVault(root, opts = {}) {
     detail = null;
     const it = list.selected();
     clear(detailPane);
-    if (it) detail = renderDetail(detailPane, it, { call, events, onEdit: opts.onEdit });
+    if (it) detail = renderDetail(detailPane, it, { call, events, onEdit: opts.onEdit, onHistory: opts.onHistory });
   };
   undo.push(() => detail && detail.cleanup());
 

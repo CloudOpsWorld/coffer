@@ -99,3 +99,18 @@ button.danger, button.small.danger { color: var(--danger); }
 .modal-box .warn { color: var(--danger); font-weight: 600; }
 .modal-box .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 .checks { display: flex; flex-wrap: wrap; gap: 4px 12px; }
+.history, .audit, .status { padding: 20px 28px; max-width: 1000px; }
+.hist-row, .audit-row { display: grid; grid-template-columns: 170px 1fr minmax(0, 30%) auto auto; gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--line); align-items: baseline; }
+.hist-row.gap { grid-template-columns: 170px 1fr auto; color: var(--danger); font-style: italic; }
+.hist-row .time, .audit-row .time { color: var(--muted); font-size: 12px; }
+.hist-row .who, .audit-row .who { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.src { font-size: 11px; color: var(--muted); border: 1px dashed var(--line); border-radius: 4px; padding: 0 4px; }
+.verify.good { color: var(--fg); }
+.verify.bad { color: var(--danger); font-weight: 600; }
+.audit-filter { margin: 8px 0; padding: 6px 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); color: var(--fg); font: inherit; width: 320px; }
+.status-list { display: grid; grid-template-columns: max-content 1fr; gap: 6px 18px; }
+.status-list dt { color: var(--muted); }
+.status-list dd { margin: 0; }
+.status-list ul { margin: 0; padding-left: 18px; }
+.status-actions { display: flex; gap: 8px; margin-top: 18px; }
+.muted { color: var(--muted); }

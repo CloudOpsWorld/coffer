@@ -152,7 +152,8 @@ export function renderDetail(root, item, opts = {}) {
   const tags = (item.tags || []).map((t) => el("span", { class: "tag" }, isolate(t)));
   root.append(el("section", { class: "detail" },
     el("div", { class: "detail-head" }, el("h1", {}, isolate(item.name)),
-      opts.onEdit ? btn("Edit", () => opts.onEdit(item)) : null),
+      el("span", { class: "factions" }, opts.onHistory ? btn("History", () => opts.onHistory(item)) : null,
+        opts.onEdit ? btn("Edit", () => opts.onEdit(item)) : null)),
     el("p", { class: "meta" }, typeLabel(item.type), item.locked ? " · 🔒 lock password" : "", tags.length ? " · " : "", tags),
     el("div", { class: "fields" }, (item.fields || []).map(fieldEl)),
     toast));

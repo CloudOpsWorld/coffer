@@ -8,5 +8,6 @@ import "./lock_test.js";
 import "./vault_test.js";
 import "./detail_test.js";
 import "./edit_test.js";
+import "./screens_test.js";
 
 run();
