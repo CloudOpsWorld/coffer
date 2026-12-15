@@ -28,8 +28,10 @@ import (
 // sub-shares) and "r-<holder>" (a new holder's signed record). The epoch
 // directory above current that has its def is the epoch in progress; there
 // is at most one. Completing an epoch writes "current" first and then
-// deletes its sub-shares, every other epoch's directory and the epoch-0
+// deletes its sub-shares, every older epoch's records and the epoch-0
 // records of the version file; Open finishes that cleanup after a crash.
+// An older complete epoch keeps only its def and senders (public, small):
+// a complete grant stays checkable against the def of its own epoch.
 // The store checks no rules (the server does): it keeps the epoch numbers
 // unique, one sub-share list per sender, one record per holder, and serves
 // only the frozen senders' sub-shares and the current epoch's records.
@@ -327,8 +329,8 @@ func (s *Store) FreezeSenders(item [16]byte, v uint64, epoch uint32, senders [][
 
 // Senders returns the frozen senders of epoch of version v of item,
 // ascending: those of the epoch in progress (nil until frozen), or the
-// sender metadata kept for the current complete epoch (P2-17). Any other
-// epoch has none.
+// sender metadata kept for the current or an older complete epoch
+// (P2-17). Any other epoch has none.
 func (s *Store) Senders(item [16]byte, v uint64, epoch uint32) [][32]byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -340,6 +342,12 @@ func (s *Store) Senders(item [16]byte, v uint64, epoch uint32) [][32]byte {
 		return slices.Clone(es.frozen)
 	case epoch == es.current:
 		return slices.Clone(es.curSenders)
+	case epoch < es.current:
+		if b, err := readFile(filepath.Join(s.epochDir(item, v, epoch), "senders"), maxSmallFile); err == nil {
+			if ids, err := decodeKeys(b); err == nil {
+				return ids
+			}
+		}
 	}
 	return nil
 }
@@ -422,9 +430,9 @@ func (s *Store) EpochHolders(item [16]byte, v uint64, epoch uint32) [][32]byte {
 // CompleteEpoch makes epoch, the epoch in progress of version v of item
 // (else ErrNotFound), its current complete epoch. It writes the current
 // pointer first, in one atomic step; then it deletes the epoch's
-// sub-shares, every other epoch's directory and the epoch-0 records stored
-// with the version, and keeps the epoch's def, records and sender
-// metadata. A cleanup error leaves the epoch complete; calling
+// sub-shares, every older epoch's records and the epoch-0 records stored
+// with the version. It keeps the epoch's def, records and sender
+// metadata, and every older epoch's def and senders. A cleanup error leaves the epoch complete; calling
 // CompleteEpoch again for the current epoch (or reopening the store)
 // finishes the cleanup.
 func (s *Store) CompleteEpoch(item [16]byte, v uint64, epoch uint32) error {
@@ -463,10 +471,12 @@ func (s *Store) AbandonEpoch(item [16]byte, v uint64, epoch uint32) error {
 	return nil
 }
 
-// cleanEpochsLocked removes what no epoch needs: every epoch directory but
-// the current and the in-progress one, the current epoch's sub-shares and,
-// once a later epoch is complete, the epoch-0 records in the version file
-// (P2-6: old epochs stop being offered). s.mu is held.
+// cleanEpochsLocked removes what no epoch needs: the current epoch's
+// sub-shares; below current, every file of an epoch but its def and
+// senders (a directory without a def, from a start that crashed, goes
+// whole); above current, every epoch directory but the in-progress one;
+// and, once a later epoch is complete, the epoch-0 records in the version
+// file (P2-6: old epochs' shares stop being offered). s.mu is held.
 func (s *Store) cleanEpochsLocked(k epochKey, es *epochState) error {
 	dir := s.epochsDir(k.item, k.v)
 	ns, err := names(dir)
@@ -503,6 +513,11 @@ func (s *Store) cleanEpochsLocked(k epochKey, es *epochState) error {
 		if ok && es.prog != 0 && e == uint64(es.prog) {
 			continue
 		}
+		if ok && e < uint64(es.current) {
+			if kept, err := keepDefOnly(filepath.Join(dir, n)); err != nil || kept {
+				return err
+			}
+		}
 		if err := removeDir(filepath.Join(dir, n)); err != nil {
 			return err
 		}
@@ -511,6 +526,60 @@ func (s *Store) cleanEpochsLocked(k epochKey, es *epochState) error {
 		return nil
 	}
 	return s.dropEpoch0SharesLocked(k.item, k.v)
+}
+
+// keepDefOnly removes every file of the older epoch directory ed but its
+// def and senders, and reports whether it has a def (false: nothing kept,
+// the caller removes the directory).
+func keepDefOnly(ed string) (bool, error) {
+	fs, err := names(ed)
+	if err != nil || !slices.Contains(fs, "def") {
+		return false, err
+	}
+	removed := false
+	for _, f := range fs {
+		if f == "def" || f == "senders" {
+			continue
+		}
+		if err := os.Remove(filepath.Join(ed, f)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return true, err
+		}
+		removed = true
+	}
+	if removed {
+		return true, fsx.SyncDir(ed)
+	}
+	return true, nil
+}
+
+// EpochDef returns the def of epoch of version v of item if epoch is
+// complete: the current one or an older one whose def is kept (epoch 0:
+// the def stored with the version). An epoch in progress, an abandoned or
+// a future one is ErrNotFound.
+func (s *Store) EpochDef(item [16]byte, v uint64, epoch uint32) ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if v == 0 || v > s.items[item] {
+		return nil, ErrNotFound
+	}
+	cur := uint32(0)
+	es := s.epochs[epochKey{item, v}]
+	if es != nil {
+		cur = es.current
+	}
+	switch {
+	case epoch > cur:
+		return nil, ErrNotFound
+	case epoch == 0:
+		ver, _, err := s.readVersionLocked(item, v)
+		if err != nil {
+			return nil, err
+		}
+		return ver.Def, nil
+	case epoch == cur:
+		return slices.Clone(es.curDef), nil
+	}
+	return readFile(filepath.Join(s.epochDir(item, v, epoch), "def"), maxSmallFile)
 }
 
 // dropEpoch0SharesLocked rewrites the version file of version v of item

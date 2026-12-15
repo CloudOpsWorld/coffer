@@ -305,14 +305,47 @@ func TestCompleteEpochCrash(t *testing.T) {
 			if err := s.CompleteEpoch(testItem, 1, 2); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := os.Stat(s.epochDir(testItem, 1, 1)); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("epoch 1 kept after epoch 2 completed: %v", err)
-			}
-			if s.Senders(testItem, 1, 1) != nil {
-				t.Fatal("epoch 1's senders served after epoch 2 completed")
+			// Epoch 1 keeps only its def and senders (ruling: complete
+			// grants of epoch 1 stay checkable); its records are gone.
+			for _, h := range [][32]byte{keyC, keyD} {
+				if _, err := os.Stat(s.recordPath(testItem, 1, 1, h)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("epoch 1 record kept after epoch 2 completed: %v", err)
+				}
 			}
 			if _, _, err := s.ShareRecord(testItem, 1, 1, keyC); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("epoch 1 record served: %v", err)
+			}
+			if d, err := s.EpochDef(testItem, 1, 1); err != nil || string(d) != "def-1" {
+				t.Fatalf("epoch 1 def %q %v", d, err)
+			}
+			if got := s.Senders(testItem, 1, 1); !reflect.DeepEqual(got, [][32]byte{keyA, keyB}) {
+				t.Fatalf("epoch 1 senders %x", got)
+			}
+			for e, want := range map[uint32]string{0: string(version(1, nil).Def), 2: "def-2"} {
+				if d, err := s.EpochDef(testItem, 1, e); err != nil || string(d) != want {
+					t.Fatalf("epoch %d def %q %v", e, d, err)
+				}
+			}
+			if _, err := s.EpochDef(testItem, 1, 3); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("future epoch def: %v", err)
+			}
+			if err := s.StartEpoch(testItem, 1, 3, []byte("def-3")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.EpochDef(testItem, 1, 3); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("def of an epoch in progress: %v", err)
+			}
+			if err := s.AbandonEpoch(testItem, 1, 3); err != nil {
+				t.Fatal(err)
+			}
+			s.Close()
+			s = open(t, dir, k)
+			defer s.Close()
+			if d, err := s.EpochDef(testItem, 1, 1); err != nil || string(d) != "def-1" {
+				t.Fatalf("epoch 1 def after reopen %q %v", d, err)
+			}
+			if _, err := s.EpochDef(testItem, 1, 3); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("abandoned epoch def: %v", err)
 			}
 		})
 	}

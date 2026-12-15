@@ -290,10 +290,12 @@ func (f *fx) approveOn(ver items.Built, def items.ShareDef, rec items.ShareRecor
 // TestReshareAddAdmin: k 2 with 3 admins; adding a 4th starts epoch 1.
 // Two old holders must send; after two posts the senders are frozen and a
 // third post is refused; all four derive and post; the epoch completes
-// and GetShare serves epoch 1. An approval of epoch 0 is then refused
-// (CodeEpochChanged), approvals of epoch 1 make a grant that releases W
-// and names the frozen senders, and the epoch-0 grant made before stops
-// releasing W (obligation a).
+// and GetShare serves epoch 1. Then (controller ruling on grants across a
+// re-share): the complete epoch-0 grant still releases W, checked against
+// epoch 0's kept def, until it is revoked; the pending epoch-0 grant is
+// gone; a new approval of epoch 0 is refused (CodeEpochChanged); and
+// approvals of epoch 1 make a grant that releases W and names the frozen
+// senders.
 func TestReshareAddAdmin(t *testing.T) {
 	f, ver := k2Admins3(t)
 	nb := f.clk.Now().Add(-time.Minute).Unix()
@@ -358,10 +360,13 @@ func TestReshareAddAdmin(t *testing.T) {
 	// An approval naming epoch 0 is refused.
 	c, cenv, _ := f.mkApprovalFor(ver, f.f1, f.m2, f.storeRequest(f.m2, rsItem), nb, 0, items.RightsUse, time.Hour)
 	f.refused(f.sess(f.f1), proto.TypePostApproval, postBody(c, cenv), proto.CodeEpochChanged)
-	// The complete epoch-0 grant no longer releases W: grants bind to the
-	// current complete epoch's def (obligation a).
-	_, perr := f.fetchW(f.m2, oldID)
-	f.wantCode(perr, proto.CodeNoGrant, "fetch of an epoch-0 grant after epoch 1 completed")
+	// The complete epoch-0 grant still releases W after epoch 1 completed.
+	if _, perr := f.fetchW(f.m2, oldID); perr != nil {
+		t.Fatalf("complete epoch-0 grant after the re-share: %v", perr)
+	}
+	if v, perr := f.getGrant(f.m2, oldID); perr != nil || !v.Complete || v.Need != 2 || len(v.Senders) != 0 {
+		t.Fatalf("epoch-0 grant view %+v %v", v, perr)
+	}
 	// Approvals of epoch 1 make a grant that releases W and names the
 	// frozen senders (PF-4).
 	rid1 := f.storeRequest(f.m2, rsItem)
@@ -379,6 +384,10 @@ func TestReshareAddAdmin(t *testing.T) {
 	if perr != nil || !v.Complete || v.Need != 2 || !reflect.DeepEqual(v.Senders, ids32(f.f1, f.f2)) {
 		t.Fatalf("grant view %+v %v", v, perr)
 	}
+	// Revoking still ends the complete epoch-0 grant.
+	f.ok(f.sess(f.f1), proto.TypeRevoke, proto.GrantID{ID: oldID}.Marshal())
+	_, perr = f.fetchW(f.m2, oldID)
+	f.wantCode(perr, proto.CodeRevoked, "fetch of a revoked epoch-0 grant")
 	// Old epochs' shares are gone from the store (obligation c).
 	if stored, err := f.s.st.GetVersion(rsItem, 1); err != nil || len(stored.Shares) != 0 {
 		t.Fatalf("epoch-0 records kept: %d %v", len(stored.Shares), err)
@@ -750,10 +759,10 @@ func TestReshareItemErr(t *testing.T) {
 	}
 }
 
-// TestReshareEndsEditGrant (obligation a, edit grants): a member's
-// complete edit grant of epoch 0 no longer carries an upload once epoch 1
-// is complete (CodeNoGrant), and the refusal does not spend the edit.
-func TestReshareEndsEditGrant(t *testing.T) {
+// TestReshareKeepsEditGrant (controller ruling, edit grants): a member's
+// complete edit grant of epoch 0 still carries its one upload after epoch
+// 1 completes, and is then spent.
+func TestReshareKeepsEditGrant(t *testing.T) {
 	f := newFx(t)
 	f.team()
 	ver := f.putItem(rsItem, "ops", items.TierStandard)
@@ -764,11 +773,40 @@ func TestReshareEndsEditGrant(t *testing.T) {
 		t.Fatalf("epoch %d", e)
 	}
 	v2 := f.newVersion(rsItem, "ops", 2, items.TierStandard, []byte("edited"), f.m2)
-	f.refused(f.sess(f.m2), proto.TypePutVersion, f.putReq(v2, &g), proto.CodeNoGrant)
-	if gr, err := f.s.st.Grant(g); err != nil || gr.EditUsed {
-		t.Fatalf("the refused upload spent the edit (%v)", err)
+	f.ok(f.sess(f.m2), proto.TypePutVersion, f.putReq(v2, &g))
+	if gr, err := f.s.st.Grant(g); err != nil || !gr.EditUsed {
+		t.Fatalf("the upload did not spend the edit (%v)", err)
 	}
-	if cur := f.s.st.CurrentV(rsItem); cur != 1 {
+	if cur := f.s.st.CurrentV(rsItem); cur != 2 {
 		t.Fatalf("current version %d", cur)
+	}
+}
+
+// TestGrantOfUnrecordedEpoch: approvals naming an epoch that never
+// completed (here the one in progress) make no grant, whatever their
+// signatures: there is no def on record to check them against.
+func TestGrantOfUnrecordedEpoch(t *testing.T) {
+	f, ver := k2Admins3(t)
+	f.addMember(f.m3, "m3", "ops")
+	f.scopeAdmin(f.m3, "ops", true)
+	j := f.mustJob(f.f1, rsItem)
+	rid := f.storeRequest(f.m2, rsItem)
+	var apps []wire.Signed
+	for _, id := range []*identity.Identity{f.f1, f.f2} {
+		honest, _, _ := f.mkApprovalFor(ver, id, f.m2, rid, f.clk.Now().Add(-time.Minute).Unix(), 0, items.RightsUse, time.Hour)
+		app, err := items.UnmarshalApproval(honest.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		app.Epoch, app.K, app.DefHash = j.to.Epoch, j.to.K, j.to.Hash()
+		apps = append(apps, wire.Sign(id.Sign, items.DomainApproval, app.Marshal()))
+	}
+	f.refused(f.sess(f.f1), proto.TypePostApproval, proto.Reasoned{Signed: apps[0].Marshal()}.Marshal(), proto.CodeEpochChanged)
+	a, _ := items.UnmarshalApproval(apps[0].Body)
+	for _, s := range apps {
+		f.putGrant(s)
+	}
+	if _, perr := f.fetchW(f.m2, a.GrantID); perr == nil || perr.Code != proto.CodeNoGrant {
+		t.Fatalf("grant of an epoch in progress: %v", perr)
 	}
 }
