@@ -2894,3 +2894,94 @@ Each window runs its own WebView2 engine profile: one for the main window,
 one for quick access. Each is wiped at start. Two profiles mean two engine
 browser processes, so memory use is roughly that of two small Edge tabs.
 
+## 70. One-use unlock: app identity and look-alike dialogs
+
+**Status: new in the desktop app, part 2 (spec §10.8).**
+
+A locked SSH key or git credential (see
+[§36](#36-locked-items-are-not-usable-by-ssh-or-git)) can be used once,
+with the person's approval through the desktop app, when its item allows
+it ("Allow one-use unlock" on the item). The agent sends the request to
+the app only if the app passes an identity check. On Windows the check
+is:
+
+- the executable is `coffer-desktop.exe` in the same folder as the
+  agent's own `coffer.exe` (final paths, links resolved);
+- that folder and both files can be written only by Administrators,
+  SYSTEM or TrustedInstaller;
+- both files carry a valid Authenticode signature (no user interface, no
+  network revocation check) from the same leaf certificate.
+
+A development build (not installed, or unsigned) fails the check, so
+one-use unlock is off there: requests are refused as before (`item
+locked`). So does an install in a folder the user can write, such as a
+per-user install under `%LOCALAPPDATA%`, and an unsigned release: same-user
+malware could replace the app there. One-use unlock needs a signed build
+installed for all users (for example under `C:\Program Files`). On macOS
+and Linux the check always fails in this release.
+
+**What the check stops:** a copied, replaced or look-alike program
+started by same-user malware does not receive unlock requests and cannot
+answer one (`unlock-once` from any other requester is refused and
+audited).
+
+**What it does not stop:**
+
+- code injected into the genuine running app, or a borrowed pipe handle
+  ([§7](#7-requester-identity-pid-reuse-and-borrowed-sockets)); such
+  malware can already read the screen and the process;
+- a look-alike dialog drawn by any program that asks for a lock password.
+  It gets nothing from the agent by itself, but a person who types the
+  password into it has given the password away.
+
+The agent's own presence prompt, which names the item and the requester,
+stays the last word: no one-use unlock happens without it. The lock
+password is still checked by the agent, and wrong ones count toward the
+item's backoff as for any locked field.
+
+## 71. One-use unlock: vaults with it cannot be opened by older builds
+
+**Status: new in the desktop app, part 2 (spec §10.2).**
+
+The item flag that allows a one-use unlock is stored in the vault body.
+While at least one item has it on, the body is written as version 4;
+with none, it is written as before (version 2, or 3 with internal team
+data), so a vault that never uses the feature stays readable by older
+builds.
+
+A build from before part 2 refuses a version 4 body ("unknown body
+version"). This is the rule of
+[§38](#38-no-downgrade-to-an-older-coffer): there is no downgrade. To
+open such a vault with an older build, turn the flag off on every item
+first (the vault is rewritten at the older version), or restore a backup
+made before it was turned on.
+
+The flag needs the item's SSH key or git field to be locked: removing the
+lock, or changing the item so the field is no longer locked, clears it.
+
+## 72. One-use unlock: holds and the SSH client's own timeout
+
+**Status: new in the desktop app, part 2 (spec §10.3).**
+
+A request for an item with one-use unlock is held while the app asks the
+person, then refused if no answer comes:
+
+- the hold lasts at most 60 s;
+- at most one request per item is held at a time, and at most 4 in all;
+  a further request is refused at once (`item locked`), as is any request
+  while the app is not attached;
+- a lock of the vault, the agent stopping, or the SSH or git client going
+  away ends the hold.
+
+SSH clients and git have their own timeouts. A client may give up before
+the person answers; the answer then finds nothing to unlock, and the
+dialog closes when the agent ends the request. Answer the dialog
+promptly, or cancel it so the client can move on.
+
+Each approval is good for one signature or one credential, with no grace
+window: every new SSH connection or git credential request asks again.
+
+Forwarded and unbound SSH requests (`ssh -A`, older clients) are held
+like any other: the dialog says FORWARDED, or that the host is unknown,
+before anything else, and the audit entry records it. Refuse a request
+you did not expect.
