@@ -38,7 +38,9 @@ var (
 	cssURL    = regexp.MustCompile(`(?i)(@import\s+(url\(\s*)?|url\(\s*)["']?([^"')\s]*)`)
 )
 
-// lint returns every content violation in fsys.
+// lint returns every content violation in fsys. Files under test/ (the
+// in-engine test pages, never shipped) may hold external URLs as test data
+// and load scripts from their own directory.
 func lint(fsys fs.FS) []string {
 	var v []string
 	bad := func(name, f string, a ...any) { v = append(v, name+": "+fmt.Sprintf(f, a...)) }
@@ -57,6 +59,7 @@ func lint(fsys fs.FS) []string {
 			return nil
 		}
 		src := string(b)
+		testPage := strings.HasPrefix(name, "test/")
 		if ext == ".js" || ext == ".html" {
 			for _, re := range forbiddenJS {
 				if re.MatchString(src) {
@@ -69,7 +72,8 @@ func lint(fsys fs.FS) []string {
 				s := srcAttr.FindStringSubmatch(m[1])
 				if s == nil {
 					bad(name, "inline <script>")
-				} else if !strings.HasPrefix(s[1], "js/") || strings.Contains(s[1], "..") {
+				} else if strings.Contains(s[1], "..") || strings.Contains(s[1], ":") || strings.HasPrefix(s[1], "/") ||
+					!testPage && !strings.HasPrefix(s[1], "js/") {
 					bad(name, "script src %q not under js/", s[1])
 				}
 			}
@@ -84,7 +88,7 @@ func lint(fsys fs.FS) []string {
 			}
 		}
 		for _, u := range urlRef.FindAllString(src, -1) {
-			if !strings.HasPrefix(u, Origin) {
+			if !testPage && !strings.HasPrefix(u, Origin) {
 				bad(name, "external URL %s", u)
 			}
 		}
@@ -121,27 +125,31 @@ func TestUILint(t *testing.T) {
 
 func TestUILintCatches(t *testing.T) {
 	bad := fstest.MapFS{
-		"a.js":       {Data: []byte("el.innerHTML = x")},
-		"b.js":       {Data: []byte("setTimeout('go()', 5)")},
-		"c.js":       {Data: []byte("eval (s)")},
-		"d.js":       {Data: []byte("fetch('https://example.com/x')")},
-		"e.js":       {Data: []byte("el.setAttribute('onclick', s)")},
-		"f.js":       {Data: []byte("document.write(s)")},
-		"g.js":       {Data: []byte("new Function('a', s)")},
-		"a.html":     {Data: []byte(`<script>go()</script>`)},
-		"b.html":     {Data: []byte(`<script src="https://cdn.example/x.js"></script>`)},
-		"c.html":     {Data: []byte(`<div style="color:red">`)},
-		"d.html":     {Data: []byte(`<style>p{}</style>`)},
-		"e.html":     {Data: []byte(`<button onclick="go()">`)},
-		"f.html":     {Data: []byte(`<script src="js/../../x.js"></script>`)},
-		"a.css":      {Data: []byte(`@import "https://fonts.example/f.css";`)},
-		"b.css":      {Data: []byte(`p { background: url(//evil.example/x.png) }`)},
-		"c.css":      {Data: []byte(`p { background: url("/abs.png") }`)},
-		"d.css":      {Data: []byte(`@import url(../x.css);`)},
-		"ok.js":      {Data: []byte("el.textContent = 'x'; setTimeout(() => go(), 5); const u = '" + Origin + "index.html';")},
-		"ok.html":    {Data: []byte(`<script type="module" src="js/app.js"></script>`)},
-		"ok.css":     {Data: []byte(`p { background: url("img/a.svg"), url(data:image/png;base64,AA==) }`)},
-		"notcode.md": {Data: []byte("innerHTML https://example.com")},
+		"a.js":         {Data: []byte("el.innerHTML = x")},
+		"b.js":         {Data: []byte("setTimeout('go()', 5)")},
+		"c.js":         {Data: []byte("eval (s)")},
+		"d.js":         {Data: []byte("fetch('https://example.com/x')")},
+		"e.js":         {Data: []byte("el.setAttribute('onclick', s)")},
+		"f.js":         {Data: []byte("document.write(s)")},
+		"g.js":         {Data: []byte("new Function('a', s)")},
+		"a.html":       {Data: []byte(`<script>go()</script>`)},
+		"b.html":       {Data: []byte(`<script src="https://cdn.example/x.js"></script>`)},
+		"c.html":       {Data: []byte(`<div style="color:red">`)},
+		"d.html":       {Data: []byte(`<style>p{}</style>`)},
+		"e.html":       {Data: []byte(`<button onclick="go()">`)},
+		"f.html":       {Data: []byte(`<script src="js/../../x.js"></script>`)},
+		"a.css":        {Data: []byte(`@import "https://fonts.example/f.css";`)},
+		"b.css":        {Data: []byte(`p { background: url(//evil.example/x.png) }`)},
+		"c.css":        {Data: []byte(`p { background: url("/abs.png") }`)},
+		"d.css":        {Data: []byte(`@import url(../x.css);`)},
+		"ok.js":        {Data: []byte("el.textContent = 'x'; setTimeout(() => go(), 5); const u = '" + Origin + "index.html';")},
+		"ok.html":      {Data: []byte(`<script type="module" src="js/app.js"></script>`)},
+		"ok.css":       {Data: []byte(`p { background: url("img/a.svg"), url(data:image/png;base64,AA==) }`)},
+		"notcode.md":   {Data: []byte("innerHTML https://example.com")},
+		"test/t.html":  {Data: []byte(`<script src="https://cdn.example/x.js"></script>`)},
+		"test/ok.html": {Data: []byte(`<script src="errors.js"></script><script type="module" src="run.js"></script>`)},
+		"test/ok.js":   {Data: []byte("link('x', 'https://example.com/help')")},
+		"test/i.js":    {Data: []byte("el.innerHTML = x")},
 	}
 	got := lint(bad)
 	for name := range bad {
@@ -149,7 +157,8 @@ func TestUILintCatches(t *testing.T) {
 		for _, x := range got {
 			hit = hit || strings.HasPrefix(x, name+":")
 		}
-		if want := !strings.HasPrefix(name, "ok.") && name != "notcode.md"; hit != want {
+		base := path.Base(name)
+		if want := !strings.HasPrefix(base, "ok.") && name != "notcode.md"; hit != want {
 			t.Errorf("%s: flagged=%v want %v (%q)", name, hit, want, got)
 		}
 	}

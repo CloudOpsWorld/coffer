@@ -1,1 +1,50 @@
-:root { color-scheme: light dark; }
+/* coffer desktop: light and dark themes, three-pane layout (spec §7). */
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --pane: #f5f5f7;
+  --fg: #1d1d1f;
+  --muted: #6e6e73;
+  --line: #d2d2d7;
+  --accent: #0a64d6;
+  --sel: #dbe8fb;
+  --danger: #c4302b;
+  font: 14px/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1c1c1e;
+    --pane: #232326;
+    --fg: #f2f2f7;
+    --muted: #98989f;
+    --line: #3a3a3c;
+    --accent: #4c9bff;
+    --sel: #23395b;
+    --danger: #ff6961;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); }
+button { font: inherit; color: inherit; }
+.app { display: grid; grid-template-columns: 220px 340px 1fr; height: 100vh; }
+.app[data-route="lock"], .app[data-route="quick"], .app[data-route="status"], .app[data-route="audit"] { display: block; }
+.sidebar { background: var(--pane); border-right: 1px solid var(--line); padding: 12px 8px; overflow: auto; }
+.listpane { border-right: 1px solid var(--line); display: flex; flex-direction: column; min-width: 0; }
+.detailpane { overflow: auto; padding: 20px 28px; min-width: 0; }
+.vlist { position: relative; overflow-y: auto; flex: 1; contain: strict; }
+.vspacer { width: 1px; }
+.vrow { position: absolute; top: 0; left: 0; right: 0; display: flex; align-items: center; padding: 0 12px; cursor: default; }
+.vrow[aria-selected="true"] { background: var(--sel); }
+.item-row { display: flex; gap: 8px; align-items: baseline; min-width: 0; width: 100%; }
+.item-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.item-type { color: var(--muted); font-size: 12px; }
+.badge { font-size: 11px; border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; color: var(--muted); }
+bdi.iso { unicode-bidi: isolate; }
+.detail h1 { font-size: 22px; margin: 0 0 6px; }
+.tags .tag { display: inline-block; margin-right: 6px; padding: 0 6px; border-radius: 10px; background: var(--pane); color: var(--muted); font-size: 12px; }
+.fields { display: grid; grid-template-columns: max-content 1fr; gap: 8px 16px; }
+.fields dt { color: var(--muted); }
+.fields dd { margin: 0; overflow-wrap: anywhere; }
+.hidden-value { letter-spacing: 2px; color: var(--muted); }
+button.link { background: none; border: 0; padding: 0; color: var(--accent); text-decoration: underline; cursor: pointer; text-align: start; }
+.empty { color: var(--muted); padding: 40px; text-align: center; }

@@ -1,0 +1,8 @@
+import { run } from "./harness.js";
+import "./dom_test.js";
+import "./search_test.js";
+import "./list_test.js";
+import "./keys_test.js";
+import "./inject_test.js";
+
+run();
