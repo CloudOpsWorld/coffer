@@ -63,9 +63,10 @@ func TestTeamApproveUnlimitedExplicit(t *testing.T) {
 	item := w.put("k", "x")
 	w.grant("carol", item, "1h", "0")
 	p := lastPrompt(w.gates["alice"], "approve:")
-	end := w.f.Clock.Now().Add(time.Hour).UTC().Format(time.RFC3339)
-	if !strings.Contains(p, "unlimited uses until "+end+"; a revoke takes effect at the member's next sync") {
-		t.Fatalf("approve prompt: %q (want the end %s)", p, end)
+	// The end is the window (for 1h): no clock reading in the text, so
+	// team-preview shows exactly what is confirmed.
+	if !strings.Contains(p, "for 1h0m0s, unlimited uses until the grant ends; a revoke takes effect at the member's next sync") {
+		t.Fatalf("approve prompt: %q", p)
 	}
 	for range 3 {
 		if s := w.do("carol", "team-get", map[string]string{"item": item}, nil, nil); string(s) != string(tcontent("x")) {

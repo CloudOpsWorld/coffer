@@ -18,6 +18,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/netip"
 	"os"
@@ -44,13 +45,86 @@ type teamAgent interface {
 	Close() error
 }
 
-// teamConnect returns a client to the agent (starting it if needed).
-var teamConnect = func(e *Env) (teamAgent, error) {
+// teamDial returns a client to the agent (starting it if needed); tests
+// replace it.
+var teamDial = func(e *Env) (teamAgent, error) {
 	c, err := connect(e)
 	if err != nil {
 		return nil, err
 	}
 	return c, nil
+}
+
+// teamConnect returns a client to the agent that shows, before each team
+// op with a presence prompt, what that prompt will confirm (shownAgent).
+func teamConnect(e *Env) (teamAgent, error) {
+	c, err := teamDial(e)
+	if err != nil {
+		return nil, err
+	}
+	return &shownAgent{teamAgent: c, e: e}, nil
+}
+
+// shownOps are the team ops whose presence prompt's reason can be longer
+// than the OS prompt shows (hw.PromptReasonMax): before each, the agent's
+// team-preview of the prompt is printed in full. The rest (put, get, copy)
+// name what they confirm in the prompt's item and a reason that fits.
+var shownOps = map[string]bool{
+	"team-found-start": true, "team-found-join": true, "team-found-finish": true, "team-invite": true,
+	"team-invite-cancel": true, "team-join": true, "team-reset": true, "team-admit": true, "team-propose": true,
+	"team-cosign": true, "team-approve": true, "team-revoke": true,
+}
+
+// shownAgent runs each shownOps op in two steps: team-preview, whose
+// answer (what the agent will confirm and sign, as the agent computes it)
+// is printed to stderr, then the op with Args "shown" set to the
+// preview's digest, so that the agent refuses before its prompt if what
+// it would confirm is not what was printed. An agent that cannot preview
+// (an older one) is not asked to run the op at all.
+type shownAgent struct {
+	teamAgent
+	e *Env
+}
+
+func (c *shownAgent) Team(op string, args map[string]string, secret []byte, out any) ([]byte, error) {
+	if !shownOps[op] {
+		return c.teamAgent.Team(op, args, secret, out)
+	}
+	a := map[string]string{"op": op}
+	for k, v := range args {
+		if k != "op" && k != "shown" {
+			a[k] = v
+		}
+	}
+	var p agent.PromptPreview
+	if _, err := c.teamAgent.Team("team-preview", a, secret, &p); err != nil {
+		return nil, err // refused before its prompt, or an agent without team-preview
+	}
+	if p.Digest == "" {
+		return nil, errors.New("not asking the agent to confirm: it did not show what its prompt would confirm " +
+			"(an older agent? run `coffer agent stop`, then try again)")
+	}
+	printPreview(c.e, p)
+	a = maps.Clone(args)
+	if a == nil {
+		a = map[string]string{}
+	}
+	a["shown"] = p.Digest
+	b, err := c.teamAgent.Team(op, a, secret, out)
+	if errors.Is(err, agent.ErrConflict) {
+		err = fmt.Errorf("%w (what it would confirm is no longer what is printed above, or changed during the prompt; "+
+			"nothing was confirmed: run the command again)", err)
+	}
+	return b, err
+}
+
+// printPreview prints what the next presence prompt confirms, in full.
+func printPreview(e *Env, p agent.PromptPreview) {
+	fmt.Fprintln(e.Stderr, "Confirm in the prompt that follows only if this is what you mean (the prompt shows the start of it):")
+	fmt.Fprintf(e.Stderr, "  %s: %s\n", clean(p.Item), clean(p.Reason))
+	for _, d := range p.Details {
+		fmt.Fprintf(e.Stderr, "    %s\n", clean(d))
+	}
 }
 
 type teamSub struct {
@@ -623,8 +697,11 @@ func teamFoundStart(e *Env, args []string) error {
 	if err != nil {
 		return err
 	}
+	var mine struct {
+		Fingerprint string `json:"fingerprint"`
+	}
 	fc, err := teamDo(e, "team-found-start", map[string]string{"team": *team, "name": *as, "server": addr,
-		"node": base64.StdEncoding.EncodeToString(node), "witnesses": strings.Join(keys, ","), "quorum": strconv.Itoa(*quorum)}, secret, nil)
+		"node": base64.StdEncoding.EncodeToString(node), "witnesses": strings.Join(keys, ","), "quorum": strconv.Itoa(*quorum)}, secret, &mine)
 	if err != nil {
 		o.abort()
 		return err
@@ -632,6 +709,7 @@ func teamFoundStart(e *Env, args []string) error {
 	if err := o.write(e, fc, "founding code", "this vault now holds an unfinished team identity: remove it with `coffer team reset`"); err != nil {
 		return err
 	}
+	printOwnFingerprint(e, mine.Fingerprint, "the second founder")
 	fmt.Fprintln(e.Stdout, "Give the founding code to the second founder privately. They run `coffer team found join FILE --as NAME`,")
 	fmt.Fprintln(e.Stdout, "and you then run `coffer team found finish ANSWER-FILE` with the answer they give back.")
 	return nil
@@ -657,7 +735,10 @@ func teamFoundJoin(e *Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	ans, err := teamDo(e, "team-found-join", map[string]string{"name": *as}, code, nil)
+	var mine struct {
+		Fingerprint string `json:"fingerprint"`
+	}
+	ans, err := teamDo(e, "team-found-join", map[string]string{"name": *as}, code, &mine)
 	if err != nil {
 		o.abort()
 		return err
@@ -665,8 +746,17 @@ func teamFoundJoin(e *Env, args []string) error {
 	if err := o.write(e, ans, "founder's answer", "this vault now holds an unfinished team identity: remove it with `coffer team reset`"); err != nil {
 		return err
 	}
+	printOwnFingerprint(e, mine.Fingerprint, "the first founder")
 	fmt.Fprintln(e.Stdout, "Give the answer to the first founder privately; they run `coffer team found finish FILE`.")
 	return nil
+}
+
+// printOwnFingerprint prints this founder's new identity fingerprint, for
+// the other founder to compare with the one their prompt confirms.
+func printOwnFingerprint(e *Env, fp, other string) {
+	if fp != "" {
+		fmt.Fprintf(e.Stdout, "Your fingerprint: %s\n    read it out to %s, who compares it before confirming.\n", clean(fp), other)
+	}
 }
 
 func teamFoundFinish(e *Env, args []string) error {

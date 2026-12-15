@@ -63,7 +63,7 @@ agent and is brought to the front. In this trial:
 | `coffer unlock` | one |
 | the very first confirmation on your Windows account | one extra, creating the `coffer-presence-v2` key (skipped if you already use coffer) |
 | `coffer add` (a personal item) | one |
-| `team found start`, `found join`, `found finish` | one each, naming the team (the other founder's name and fingerprint are in the reason, past the 48 characters shown: see below) |
+| `team found start`, `found join`, `found finish` | one each, naming the team (the other founder's name and fingerprint are past the 48 characters shown; the terminal prints them in full first: see below) |
 | `team scope create`, `team scope admin add` / `remove`, `team policy set` (proposals), `team cosign` | one each ("propose: ..." / "co-sign: ...") |
 | `team add`, `team edit` | **two**: reading the personal item's secret field, then "write a new team item" (or "a new version") |
 | `team approve` | one: the item, and the start of the terms (`approve: give "bob", who claims to be that memb…`; a second admin joining a grant: `approve: joining the grant already approved by …`) |
@@ -77,13 +77,20 @@ agent and is brought to the front. In this trial:
 `team request`, `deny`, `sync`, `status`, `list`, `requests`, `grants`,
 `pending`, `policy` and `admit` without arguments ask nothing.
 
-**A prompt shows only the start of the reason.** The "what" part of a
-prompt is cut at 48 characters, so the rest of a long one is not on
-screen: for an approval, how long, the uses and the member's reason; for
-a policy change, everything after the scope and tier, including the
-warning that older versions keep their exposure. `team requests` shows a
-request in full, `team cosign` prints the change before its prompt, and
-`team pending` lists it. Read them there before you answer. **Cancel** on a prompt
+**A prompt shows only the start of the reason; the terminal shows all
+of it first.** The "what" part of a prompt is cut at 48 characters, so
+the rest of a long one is not on screen: a founder's fingerprint; for an
+approval, the version, the grantee's fingerprint, how long, the uses and
+the reasons; for a policy change, everything after the scope and tier,
+including the warning that older versions keep their exposure. So before
+every prompt of `team found start` / `join` / `finish`, `invite`,
+`join`, `admit`, `reset`, the proposals, `cosign`, `approve` and
+`revoke`, the
+terminal prints `Confirm in the prompt that follows only if this is what
+you mean ...` and below it the prompt's text in full and what the agent
+will sign: these come from the agent, which then refuses ("item changed
+during confirmation") instead of prompting if what it would confirm is no
+longer exactly that. Read them there before you answer. **Cancel** on a prompt
 refuses that one action. Win+L locks every trial vault. Run `coffer unlock`
 again in each person's terminal afterwards.
 
@@ -206,15 +213,22 @@ pipe can add an invisible byte-order mark, and the code is then refused as
 founding code is now in `$T\handover\found.code`.
 
 Bob, the second founder, co-signs it (one prompt, `co-found team "acme"
-on "127.0.0.1:...`; Alice's name and fingerprint come after the cut):
+on "127.0.0.1:...`; Alice's name and fingerprint come after the cut, so
+the terminal prints them first: `first founder "alice": fingerprint ...`,
+in full). Alice's own `found start` printed `Your fingerprint: ...`:
+in a real team she reads it out and Bob compares the two before
+answering:
 
 ```powershell
 coffer team found join "$T\handover\found.code" --as bob --out "$T\handover\answer.code"
 ```
 
 Alice finishes (one prompt, `create team "acme" with "bob" (fingerprint …`:
-the fingerprint itself is cut off). In a real team both founders compare
-their fingerprints with each other first; the prompt does not show them:
+the fingerprint itself is cut off). The terminal prints both in full
+first (`second founder "bob": fingerprint ...` and `you ("alice"):
+fingerprint ...`); Bob's `found join` printed his as `Your fingerprint:`.
+In a real team both founders compare them with each other before
+answering:
 
 ```powershell
 coffer team found finish "$T\handover\answer.code"
@@ -268,8 +282,8 @@ coffer team status
 
 `synced: log size 1`, then `log: size 1, newest head ...`, with no
 "waiting for witnesses". Bob's status says `you: bob`, `team admin: yes`.
-Each fingerprint shown is the one the other founder's prompt was about
-(cut off on screen there, step 6): compare them now, before going on.
+Each fingerprint shown is the one the other founder's terminal printed
+before their prompt (step 6), where the prompt itself cut it off.
 
 ## 10. Create a scope, co-signed (ALICE, BOB)
 
@@ -355,8 +369,9 @@ coffer team requests
 The request id, `db (item ...) for 1h0m0s`, `by bob, fingerprint ...`,
 `reason: trial: check the db`. She approves it for 30 minutes (one prompt
 naming the item and starting `approve: give "bob", who claims to be that
-memb…`: the time, the uses and his reason are past the cut, so check them
-in `team requests` first; a reason is required for `sensitive` items):
+memb…`: the time, the uses and his reason are past the cut, so the
+terminal prints them first, with the version and his fingerprint in
+full; a reason is required for `sensitive` items):
 
 ```powershell
 coffer team approve REQUEST-ID --for 30m --reason "trial: ok"
@@ -626,7 +641,8 @@ The request shows `approved 1/2 by alice`. Carol joins Alice's grant: she
 gives **no** `--once`, `--unlimited` or `--edit`, so her approval takes
 the terms Alice chose (one use, use rights), and a term flag that differs
 is refused. One prompt (`approve: joining the grant already approved by
-…`; `team requests` showed the rest):
+…`; the terminal prints the rest first, the terms taken and the latest
+end included):
 
 ```powershell
 coffer team approve REQUEST-ID --for 30m --reason "trial: second of two"

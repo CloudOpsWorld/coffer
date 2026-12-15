@@ -2203,7 +2203,8 @@ Consequences:
 
 - **A team behind one NAT address shares one budget.** Every team
   operation dials anew, so each `coffer team` command opens one to four
-  connections. `coffer team get` and `coffer team copy` open up to four:
+  connections (up to twice that for one with a cut presence prompt: the
+  preview, §57, runs the op up to its prompt first). `coffer team get` and `coffer team copy` open up to four:
   the item list (to find the item by name), the item list again inside
   the use (to check the version is still current), the `W_v` fetch (when
   the grant's parts are not cached) and the signed audit event sent to
@@ -2637,7 +2638,16 @@ elsewhere:
   Touch ID) does not show it**: the prompt cuts its reason ("propose: "
   or "co-sign: " and the description) at 48 characters, which keep the
   scope and tier being changed, so the warning never fits. Read it in
-  the CLI output before answering the prompt.
+  the CLI output before answering the prompt: for every team prompt
+  whose reason can be cut (founding, invite, join, admit, reset,
+  proposals, co-sign, approve, revoke), the CLI first asks the agent for the
+  prompt's text and the details it will sign (team-preview: no prompt,
+  nothing done) and prints them in full to stderr, then sends the
+  operation with their digest; the agent refuses before its prompt if
+  what it would confirm is not exactly what was printed. The founders'
+  fingerprints, and an approval's version, grantee fingerprint, window,
+  uses, rights and reasons, are read there. Limit: a client other than
+  the CLI can skip the preview, and then only the cut prompt is shown.
 - **Which versions are affected: `coffer team list` and `coffer team
   status`.** The server's item list carries each current version's
   epoch-0 `K` (the `k` when it was written; `K` never goes down across a
