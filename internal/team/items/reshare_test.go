@@ -362,6 +362,59 @@ func TestNewSubSharesRefuses(t *testing.T) {
 	}
 }
 
+// TestReshareNeverLowersK (final review I-1 b): a job whose to.K is below
+// from.K is refused by CheckJob, NewSubShares, VerifySubShare and
+// DeriveShare, even when to is exactly the def a verified state with a
+// lower policy k gives. With to.K = 1 every sub-share would be its
+// sender's whole share, so every new holder would end up holding a_v.
+func TestReshareNeverLowersK(t *testing.T) {
+	w := newWorld(t)
+	b := w.versionK(t, 1, TierStandard, []byte("k2 secret"), 2)
+	vh := VersionHash(b.Signed)
+	low := withPolicy(w.st, TierStandard, teamlog.Policy{K: 1})
+	to, err := DefFor(low, b.Version, vh, 1)
+	if err != nil || to.K != 1 || b.Def.K != 2 {
+		t.Fatalf("defs: from K %d, to %+v, %v", b.Def.K, to, err)
+	}
+	if err := CheckJob(low, b.Version, vh, b.Def, to); !errors.Is(err, teamlog.ErrNeedsKeyCheck) {
+		t.Errorf("CheckJob: %v", err)
+	}
+	recips := pubsOf(w.ta1, w.ta2, w.sa)
+	if _, err := NewSubShares(b.Version, b.Def, recOf(b, w.ta1), to, w.ta1, recips); !errors.Is(err, teamlog.ErrNeedsKeyCheck) {
+		t.Errorf("NewSubShares: %v", err)
+	}
+	// A recipient refuses any sub-share offered for the lower job (here
+	// one made for the K 2 job), before it looks at the sub-share.
+	same := to
+	same.K = 2
+	subs, err := NewSubShares(b.Version, b.Def, recOf(b, w.ta1), same, w.ta1, recips)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifySubShare(testTeam, subs[0], b.Def, to, w.ta1.Public().Sign); !errors.Is(err, teamlog.ErrNeedsKeyCheck) {
+		t.Errorf("VerifySubShare: %v", err)
+	}
+	if _, err := DeriveShare(b.Version, b.Def, to, nil, w.ta1); !errors.Is(err, teamlog.ErrNeedsKeyCheck) {
+		t.Errorf("DeriveShare: %v", err)
+	}
+	// Keeping K, or raising it, is accepted.
+	for _, k := range []uint8{2, 3} {
+		st := withPolicy(w.st, TierStandard, teamlog.Policy{K: k})
+		if err := CheckJob(st, b.Version, vh, b.Def, mustDef(t, st, b.Version, vh, 1)); err != nil {
+			t.Errorf("K 2 to %d: %v", k, err)
+		}
+	}
+}
+
+func mustDef(t testing.TB, st *teamlog.State, ver Version, vh [32]byte, epoch uint32) ShareDef {
+	t.Helper()
+	d, err := DefFor(st, ver, vh, epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
 // TestVerifySubShareSigner: a sub-share is accepted only signed by its
 // Sender, checked with the Sender's key.
 func TestVerifySubShareSigner(t *testing.T) {

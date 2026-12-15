@@ -137,7 +137,8 @@ func subShareSealInfo(ctx []byte, from, to uint32, sender, recipient [32]byte) s
 }
 
 // checkPair checks that from and to are well-formed defs of one version
-// (team, item, V and VersionHash) and that to's epoch is after from's.
+// (team, item, V and VersionHash), that to's epoch is after from's and
+// that to.K is at least from.K (teamlog.ErrNeedsKeyCheck otherwise).
 func checkPair(from, to ShareDef) error {
 	if _, err := UnmarshalShareDef(from.Marshal()); err != nil {
 		return fmt.Errorf("%w: from def: %w", ErrBadVersion, err)
@@ -150,6 +151,14 @@ func checkPair(from, to ShareDef) error {
 	}
 	if to.Epoch <= from.Epoch {
 		return fmt.Errorf("%w: epoch %d does not follow epoch %d", ErrBadVersion, to.Epoch, from.Epoch)
+	}
+	// A re-share keeps or raises K, never lowers it (final review I-1):
+	// with a lower K the sub-shares carry more of a_v than the old
+	// threshold allowed (with K 1, each is its sender's whole share), so
+	// fewer admins than the old K, or one, would hold a_v. Lowering a
+	// threshold is a weakening, which needs security keys (plan 3).
+	if to.K < from.K {
+		return fmt.Errorf("%w: a re-share from K %d down to K %d", teamlog.ErrNeedsKeyCheck, from.K, to.K)
 	}
 	return nil
 }

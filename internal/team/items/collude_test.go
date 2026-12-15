@@ -226,7 +226,8 @@ func TestServerPlusOneAdmin(t *testing.T) {
 // colludeJobs: a re-share job the server lists to steer the senders'
 // sub-shares to the colluder sa alone, or with a lower K, or to a holder
 // who is not an admin, fails CheckJob on the verified state st (the
-// honest sender then sends nothing).
+// honest sender then sends nothing). A lower K is refused before the def
+// is compared (teamlog.ErrNeedsKeyCheck: a re-share never lowers K).
 func colludeJobs(t *testing.T, w *world, st *teamlog.State, sv serverView) {
 	t.Helper()
 	vh := versionHashOf(sv.ver.Marshal())
@@ -252,7 +253,7 @@ func colludeJobs(t *testing.T, w *world, st *teamlog.State, sv serverView) {
 	jobs["a stranger as holder"] = foreign
 	for name, to := range jobs {
 		err := CheckJob(st, sv.ver, vh, sv.def0, to)
-		if !errors.Is(err, ErrBadVersion) && !errors.Is(err, ErrNotAdmin) {
+		if !errors.Is(err, ErrBadVersion) && !errors.Is(err, ErrNotAdmin) && !errors.Is(err, teamlog.ErrNeedsKeyCheck) {
 			t.Fatalf("a job to %s: %v", name, err)
 		}
 	}

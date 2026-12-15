@@ -415,7 +415,7 @@ func (c *propCase) checkGrant(st *teamlog.State, ver Version, def ShareDef, apps
 
 // reshareCase moves the sharing of b from epoch 0 to epoch 1 over a random
 // new admin set: some old admins removed (leaving at least k of them and
-// two team admins), some spares added as scope admins, and a random k'.
+// two team admins), some spares added as scope admins, and a random k' ≥ k.
 // The new epoch follows the same rule, mixes of fewer than k old and fewer
 // than k' new shares never open, an approval set across the epochs is
 // refused, and the epoch-0 grant is valid on the new state exactly when
@@ -450,7 +450,9 @@ func (c *propCase) reshareCase(b Built, k uint8, old map[[32]byte][]byte, apps0 
 	}
 	newAdmins := c.admins(st2)
 	n2 := len(newAdmins)
-	k2 := uint8(1 + c.rng.IntN(n2-1))
+	// A re-share keeps or raises K (final review I-1): k ≤ k' ≤ max(k, N'−1).
+	hi := max(n2-1, int(k))
+	k2 := uint8(int(k) + c.rng.IntN(hi-int(k)+1))
 	pol := st2.Policy(testScope, uint8(c.tier))
 	pol.K = k2
 	st2.Policies[teamlog.PolicyKey{Scope: testScope, Tier: uint8(c.tier)}] = pol
