@@ -519,6 +519,15 @@ func TestDescribePolicy(t *testing.T) {
 	if strings.Contains(got, "WEAKER") {
 		t.Fatalf("a strengthening marked weaker: %q", got)
 	}
+	// Raising k warns that existing versions keep their exposure until
+	// they are re-versioned (final review, Task 12 ruling amended).
+	const keep = "older versions keep their exposure until edited (team edit)"
+	if !strings.HasSuffix(got, "; "+keep) {
+		t.Fatalf("a k raise without the re-version warning: %q", got)
+	}
+	if got := desc(teamlog.PolicySet{Scope: "ops", Tier: teamlog.TierSensitive, K: 1, Ceiling: 86400, ReasonRequired: true}); strings.Contains(got, keep) {
+		t.Fatalf("a change that keeps k warns: %q", got)
+	}
 	got = desc(teamlog.PolicySet{Scope: "ops", Tier: teamlog.TierStandard, K: 2, Ceiling: 3600})
 	for _, w := range []string{"tier standard", "k 1 → 2", "ceiling until revoked → 1 hour", "no reason → no reason"} {
 		if !strings.Contains(got, w) {

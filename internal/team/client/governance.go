@@ -292,7 +292,8 @@ func keptPolicies(st *teamlog.State, scope string) bool {
 // policy on the verified state next to the proposed one (current →
 // proposed), and marks each field that the change weakens. This version
 // accepts only strengthening (P2-4), but the text does not rely on it: the
-// co-signing admin sees what would change either way.
+// co-signing admin sees what would change either way. A k raise also says
+// that existing versions keep their exposure until they are re-versioned.
 func describePolicy(st *teamlog.State, p teamlog.PolicySet) string {
 	head := fmt.Sprintf("policy for scope %q, tier %s", p.Scope, tierText(p.Tier))
 	if st == nil {
@@ -316,6 +317,13 @@ func describePolicy(st *teamlog.State, p teamlog.PolicySet) string {
 		b.WriteString("; NO SUCH SCOPE")
 	} else {
 		fmt.Fprintf(&b, "; the scope has %d admins", len(st.ScopeAdmins(p.Scope)))
+	}
+	if p.K > cur.K {
+		// Re-share moves shares but never changes a_v (Task 12 ruling,
+		// amended by the final review): say so where the k raise is
+		// proposed and co-signed.
+		// Kept short: a presence prompt shows 256 characters.
+		b.WriteString("; older versions keep their exposure until edited (team edit)")
 	}
 	return b.String()
 }

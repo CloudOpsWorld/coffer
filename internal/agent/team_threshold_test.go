@@ -456,6 +456,13 @@ func TestAgentRerequestShown(t *testing.T) {
 	w.do("alice", "team-propose", map[string]string{"change": "policy-set", "scope": "ops", "tier": "standard", "k": "2"}, nil, &p)
 	w.do("bob", "team-cosign", map[string]string{"id": p.ID}, nil, nil)
 	w.f.CoSign()
+	// The k raise's change, propose prompt and co-sign prompt say that
+	// existing versions keep their exposure until re-versioned.
+	const keep = "older versions keep their exposure until edited (team edit)"
+	pa, pb := w.gates["alice"].prompted(), w.gates["bob"].prompted()
+	if !strings.Contains(p.Change, keep) || !strings.Contains(pa[len(pa)-1], keep) || !strings.Contains(pb[len(pb)-1], keep) {
+		t.Fatalf("no re-version warning: change %q, prompts %q, %q", p.Change, pa[len(pa)-1], pb[len(pb)-1])
+	}
 	var sr map[string]any
 	w.do("carol", "team-sync", nil, nil, &sr)
 	rr, _ := sr["rerequest"].([]any)
