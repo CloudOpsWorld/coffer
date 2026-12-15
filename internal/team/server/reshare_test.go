@@ -843,3 +843,48 @@ func TestGrantOfUnrecordedEpoch(t *testing.T) {
 		t.Fatalf("grant of an epoch in progress: %v", perr)
 	}
 }
+
+// TestListItemsBornK: ListItems reports the K of each current version's
+// epoch 0. A version written at k 1 keeps BornK 1 after it is re-shared to
+// K 2 (a re-share never changes a_v), after a restart too; a version
+// written at k 2 has BornK 2; a version the job index lacks is 0
+// (unknown), never a K.
+func TestListItemsBornK(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	f.scopeAdmin(f.m1, "ops", true)
+	old := f.putItem(rsItem, "ops", items.TierStandard)
+	f.setPolicy("ops", items.TierStandard, 2)
+	f.runJob(old)
+	if def := f.checkEpoch(old, 1, []*identity.Identity{f.f1, f.f2, f.m1}, nil); def.K != 2 {
+		t.Fatalf("re-shared K %d", def.K)
+	}
+	born2 := [16]byte{0x7f}
+	f.putItem(born2, "ops", items.TierStandard)
+	list := func() map[[16]byte]uint8 {
+		t.Helper()
+		l, err := proto.UnmarshalItemList(f.ok(f.sess(f.f1), proto.TypeListItems, proto.ListItems{}.Marshal()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[[16]byte]uint8{}
+		for _, it := range l.Items {
+			out[it.ItemID] = it.BornK
+		}
+		return out
+	}
+	want := map[[16]byte]uint8{rsItem: 1, born2: 2}
+	if got := list(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("born K %v, want %v", got, want)
+	}
+	f.reopen()
+	if got := list(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("after a restart: born K %v, want %v", got, want)
+	}
+	f.s.mu.Lock()
+	delete(f.s.idx, born2)
+	f.s.mu.Unlock()
+	if got := list(); got[born2] != 0 || got[rsItem] != 1 {
+		t.Fatalf("an item missing from the index: born K %v, want 0 (unknown)", got)
+	}
+}

@@ -1143,3 +1143,48 @@ func TestTeamCosignFailsClosed(t *testing.T) {
 		}
 	}
 }
+
+// TestTeamKOneEra: team list marks a version written at k 1 in a tier now
+// at k 2, not one written at k 2, and marks an unknown k when written (an
+// absent born_k) as unknown, never blank. team status says "not checked"
+// until the agent has an item list, then lists the k=1-era versions.
+func TestTeamKOneEra(t *testing.T) {
+	f := newFakeTeam()
+	f.data["team-list"] = []agent.TeamItemInfo{
+		{ID: strings.Repeat("11", 16), Name: "old", Scope: "ops", V: 1, Tier: "standard", K: 2, BornK: 1},
+		{ID: strings.Repeat("22", 16), Name: "new", Scope: "ops", V: 1, Tier: "standard", K: 2, BornK: 2},
+		{ID: strings.Repeat("33", 16), Name: "unk", Scope: "ops", V: 1, Tier: "standard", K: 2},
+		{ID: strings.Repeat("44", 16), Name: "low", Scope: "ops", V: 1, Tier: "sensitive", K: 1, BornK: 1},
+	}
+	code, out, errOut := teamRun(t, f, true, "list")
+	if code != ExitOK {
+		t.Fatalf("exit %d %s", code, errOut)
+	}
+	lines := map[string]string{}
+	for _, l := range strings.Split(out, "\n") {
+		if f := strings.Fields(l); len(f) > 0 {
+			lines[f[0]] = l
+		}
+	}
+	if !strings.Contains(lines["ops/old"], "written at k=1: edit it") || strings.Contains(lines["ops/new"], "k=1") ||
+		strings.Contains(lines["ops/new"], "unknown") || !strings.Contains(lines["ops/unk"], "k when written unknown") ||
+		strings.Contains(lines["ops/low"], "k=1") || !strings.Contains(out, "NOTE") {
+		t.Fatalf("team list:\n%s", out)
+	}
+	f.data["team-status"] = agent.TeamStatus{Team: "acme", Fingerprint: "FP"}
+	if _, out, _ = teamRun(t, f, true, "status"); !strings.Contains(out, "not checked (run `coffer team list` first)") {
+		t.Fatalf("status without an item list:\n%s", out)
+	}
+	f.data["team-status"] = agent.TeamStatus{Team: "acme", Fingerprint: "FP", ItemsChecked: true}
+	if _, out, _ = teamRun(t, f, true, "status"); !strings.Contains(out, "k=1-era versions:  none") {
+		t.Fatalf("status with none:\n%s", out)
+	}
+	f.data["team-status"] = agent.TeamStatus{Team: "acme", Fingerprint: "FP", ItemsChecked: true,
+		KOneEra: []string{"ops/old v1 (tier standard)"}, KOneEraUnknown: 2}
+	_, out, _ = teamRun(t, f, true, "status")
+	for _, w := range []string{"1 (listed below); 2 item(s) unknown", "Written while k was 1", "  ops/old v1 (tier standard)", "coffer team edit"} {
+		if !strings.Contains(out, w) {
+			t.Fatalf("status lacks %q:\n%s", w, out)
+		}
+	}
+}

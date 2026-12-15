@@ -2637,10 +2637,23 @@ elsewhere:
   Touch ID) does not show it**: the prompt cuts its reason ("propose: "
   or "co-sign: " and the description) at 48 characters, which keep the
   scope and tier being changed, so the warning never fits. Read it in
-  the CLI output before answering the prompt. `coffer team list` and `coffer team status` do not mark
-  which versions had a `K` = 1 epoch in this release (the client would
-  need one round trip per item to learn it): edit every item of the
-  scope and tier.
+  the CLI output before answering the prompt.
+- **Which versions are affected: `coffer team list` and `coffer team
+  status`.** The server's item list carries each current version's
+  epoch-0 `K` (the `k` when it was written; `K` never goes down across a
+  version's epochs, so this is the lowest it ever had). `coffer team list`
+  marks a version written at `k` = 1 in a tier whose `k` is above 1 now
+  ("written at k=1: edit it"), and `coffer team status` lists them
+  ("k=1-era versions"). Limits: the value is **the server's claim, not
+  verified** by the client (as the complete flag in §59): a server that
+  lies can hide the mark, so after raising `k` because an admin may be
+  compromised, edit every item of the scope and tier anyway. A version
+  whose `k` when written is unknown (the server could not read it, or an
+  older agent) is marked "k when written unknown", never left blank;
+  `coffer team status` says "not checked" until an item list was fetched
+  since the unlock (`coffer team list`). The mark is about the current
+  version only: older versions of an item are not listed (a grant covers
+  one version, and only the current one can be approved).
 - **A change cannot leave too few admins.** A removal of an admin or a
   scope admin, or a policy change, that would leave a (scope, tier) with
   fewer than `k` admins is refused (ruling P2-7); one that leaves `k`

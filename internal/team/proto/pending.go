@@ -110,13 +110,18 @@ func UnmarshalListItems(b []byte) (ListItems, error) {
 
 // ItemInfo is the public metadata of an item's current version: what the
 // server sees anyway (spec §13: ids, tiers and scopes; names and contents
-// stay encrypted).
+// stay encrypted). BornK is the K of the version's epoch 0, the policy k
+// when it was written: 1 means every admin of that time held a_v, and a
+// later re-share does not take that away (known limitations §57). 0 means
+// unknown (the server could not read it), never "safe". It is the server's
+// claim: the client does not verify it.
 type ItemInfo struct {
 	ItemID [16]byte
 	Scope  string
 	V      uint64
 	Tier   uint8
 	Author [32]byte
+	BornK  uint8
 }
 
 // ItemList is the ListItems response; More means items above the last one
@@ -135,6 +140,7 @@ func (r ItemList) Marshal() []byte {
 		e.U64(it.V)
 		e.U8(it.Tier)
 		e.Fixed(it.Author[:])
+		e.U8(it.BornK)
 	}
 	if r.More {
 		e.U8(1)
@@ -158,6 +164,7 @@ func UnmarshalItemList(b []byte) (ItemList, error) {
 		it.V = d.U64()
 		it.Tier = d.U8()
 		copy(it.Author[:], d.Fixed(32))
+		it.BornK = d.U8()
 		r.Items = append(r.Items, it)
 	}
 	switch d.U8() {

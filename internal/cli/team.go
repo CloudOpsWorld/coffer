@@ -97,7 +97,7 @@ func init() {
 		{"add", "SCOPE/NAME --tier standard|sensitive --from PERSONAL-ITEM",
 			"share a copy of a personal item's fields as a new team item (each secret field of PERSONAL-ITEM is released once)", teamAdd},
 		{"edit", "SCOPE/NAME --from PERSONAL-ITEM", "write a new version of a team item from a personal item's fields", teamEdit},
-		{"list", "[SCOPE]", "list the team items in your scopes (no secrets)", teamList},
+		{"list", "[SCOPE]", "list the team items in your scopes (no secrets); marks versions written while k was 1", teamList},
 		{"requests", "", "list the access requests waiting for an admin, with the approvals a pending one has so far (\"approved 1/2 by NAME\")",
 			teamSimple("team-requests", teamPrintRequests)},
 		{"request", "SCOPE/NAME --for DUR [--reason R]",
@@ -737,6 +737,7 @@ func teamPrintStatus(e *Env, c teamAgent) error {
 	row("clock:", st.Clock)
 	row("inbox:", fmt.Sprintf("%d access requests, %d join requests", st.Requests, st.Joins))
 	row("grants:", strconv.Itoa(st.Grants))
+	row("k=1-era versions:", kOneEraSummary(st))
 	if err := tw.Flush(); err != nil {
 		return err
 	}
@@ -750,7 +751,31 @@ func teamPrintStatus(e *Env, c teamAgent) error {
 		}
 	}
 	printRerequest(e, st.Rerequest)
+	if len(st.KOneEra) > 0 {
+		fmt.Fprintln(e.Stdout, "Written while k was 1 (every admin of that time held the key; raising k did not take it away): "+
+			"write a new version with `coffer team edit`:")
+		for _, s := range st.KOneEra {
+			fmt.Fprintf(e.Stdout, "  %s\n", clean(s))
+		}
+	}
 	return nil
+}
+
+// kOneEraSummary is status's k=1-era line. Without an item list since the
+// unlock (or from an older agent, which sends none) it says "not
+// checked", never "none".
+func kOneEraSummary(st agent.TeamStatus) string {
+	if !st.ItemsChecked {
+		return "not checked (run `coffer team list` first)"
+	}
+	s := "none"
+	if n := len(st.KOneEra); n > 0 {
+		s = fmt.Sprintf("%d (listed below)", n)
+	}
+	if st.KOneEraUnknown > 0 {
+		s += fmt.Sprintf("; %d item(s) unknown (the server did not say)", st.KOneEraUnknown)
+	}
+	return s
 }
 
 // printRerequest says which grants a stricter policy dropped: the member
@@ -1323,7 +1348,7 @@ func teamList(e *Env, args []string) error {
 		return err
 	}
 	tw := tabwriter.NewWriter(e.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "ITEM\tID\tTIER\tVERSION\tAUTHOR")
+	fmt.Fprintln(tw, "ITEM\tID\tTIER\tVERSION\tAUTHOR\tNOTE")
 	for _, it := range l {
 		if len(pos) == 1 && it.Scope != pos[0] {
 			continue
@@ -1332,9 +1357,25 @@ func teamList(e *Env, args []string) error {
 		if name == "" {
 			name = "(name not known here)"
 		}
-		fmt.Fprintf(tw, "%s/%s\t%s\t%s\t%d\t%s\n", clean(it.Scope), clean(name), clean(it.ID), clean(it.Tier), it.V, clean(it.Author))
+		fmt.Fprintf(tw, "%s/%s\t%s\t%s\t%d\t%s\t%s\n", clean(it.Scope), clean(name), clean(it.ID), clean(it.Tier), it.V, clean(it.Author),
+			kOneEraNote(it))
 	}
 	return tw.Flush()
+}
+
+// kOneEraNote marks a version written while its tier's k was 1, in a tier
+// whose k is above 1 now: every admin of that time held its key, and
+// raising k did not take that away (known limitations §57). A version
+// whose k when written is unknown (an older agent or server) is marked
+// so, never left blank as if safe.
+func kOneEraNote(it agent.TeamItemInfo) string {
+	switch era, known := it.KOneEra(); {
+	case !known:
+		return "k when written unknown"
+	case era:
+		return "written at k=1: edit it (team edit)"
+	}
+	return ""
 }
 
 // ---- access ----

@@ -53,11 +53,17 @@ var jobBudget = proto.MaxFrame
 
 // jobItem is the job index's entry for an item: its current version's
 // header (the fields DefFor reads; no ciphertext and no W), the version's
-// hash, and the def of its current complete epoch.
+// hash, the def of its current complete epoch, and bornK, the K of its
+// epoch 0 (the policy k when the version was written; ListItems reports
+// it). K never goes down across a version's epochs (a re-share never
+// lowers K: items.CheckJob, every agent; a policy is only strengthened,
+// and a re-created scope inherits its policies), so bornK is the lowest
+// K the version ever had: 1 means every admin of that time held a_v.
 type jobItem struct {
-	ver items.Version
-	vh  [32]byte
-	def items.ShareDef
+	ver   items.Version
+	vh    [32]byte
+	def   items.ShareDef
+	bornK uint8
 }
 
 // indexItem (re)reads item's current version and the def of its current
@@ -81,20 +87,24 @@ func (s *Server) indexItem(item [16]byte) error {
 	if err != nil {
 		return err
 	}
-	defB := sv.Def
-	if e, err := s.st.ShareEpoch(item, v); err != nil {
-		return err
-	} else if e > 0 {
-		if _, defB, err = s.st.CurrentDef(item, v); err != nil {
-			return err
-		}
-	}
-	def, err := items.UnmarshalShareDef(defB)
+	born, err := items.UnmarshalShareDef(sv.Def) // epoch 0's, kept with the version
 	if err != nil {
 		return err
 	}
+	def := born
+	if e, err := s.st.ShareEpoch(item, v); err != nil {
+		return err
+	} else if e > 0 {
+		_, defB, err := s.st.CurrentDef(item, v)
+		if err != nil {
+			return err
+		}
+		if def, err = items.UnmarshalShareDef(defB); err != nil {
+			return err
+		}
+	}
 	ver.Ciphertext, ver.W = nil, nil
-	s.idx[item] = &jobItem{ver: ver, vh: items.VersionHash(signed), def: def}
+	s.idx[item] = &jobItem{ver: ver, vh: items.VersionHash(signed), def: def, bornK: born.K}
 	return nil
 }
 

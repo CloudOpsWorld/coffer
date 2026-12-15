@@ -3393,6 +3393,22 @@ type TeamItemInfo struct {
 	K              int   `json:"k"`
 	CeilingS       int64 `json:"ceiling_s"`
 	ReasonRequired bool  `json:"reason_required,omitempty"`
+	// BornK is the K of the version's epoch 0, the policy k when it was
+	// written, as the server reports it (not verified): 1 means every
+	// admin of that time held a_v, and raising k since has not taken it
+	// away (known limitations §57: edit the item). 0, or absent (an older
+	// agent or server), is unknown, never safe.
+	BornK int `json:"born_k,omitempty"`
+}
+
+// KOneEra reports whether it is a version written while its tier's k was
+// 1 in a tier whose k is now above 1 (or not known), and whether that is
+// known: BornK 0 is unknown.
+func (it TeamItemInfo) KOneEra() (era, known bool) {
+	if it.K == 1 {
+		return false, true // the tier is at k 1: nothing to mark
+	}
+	return it.BornK == 1, it.BornK != 0
 }
 
 // tierName is a tier as team-list reports it: its real name, or
@@ -3423,7 +3439,7 @@ func (s *Server) opTeamList(ctx context.Context, r policy.Requester, q *Request)
 	out := []TeamItemInfo{}
 	for _, it := range l {
 		info := TeamItemInfo{ID: hex.EncodeToString(it.ItemID[:]), Name: hw.CleanText(names[it.ItemID]), Scope: hw.CleanText(it.Scope), V: it.V,
-			Tier: tierName(items.Tier(it.Tier)), Author: hw.CleanText(ts.c.MemberName(it.Author))}
+			Tier: tierName(items.Tier(it.Tier)), Author: hw.CleanText(ts.c.MemberName(it.Author)), BornK: int(it.BornK)}
 		if st != nil {
 			p := st.Policy(it.Scope, it.Tier)
 			info.K, info.CeilingS, info.ReasonRequired = int(p.K), int64(effectiveCeiling(st, it.Scope, items.Tier(it.Tier))), p.ReasonRequired
@@ -3465,6 +3481,15 @@ type TeamStatus struct {
 	// Rerequest lists the held grants a stricter policy dropped since the
 	// unlock (k raised, P2-15): request access again.
 	Rerequest []string `json:"rerequest,omitempty"`
+	// ItemsChecked is true when KOneEra and KOneEraUnknown come from an
+	// item list fetched since the unlock (team list, requests or get). False
+	// or absent (an older agent): not checked, which is never "none".
+	ItemsChecked bool `json:"items_checked,omitempty"`
+	// KOneEra lists the versions written while their tier's k was 1, in
+	// a tier whose k is above 1 now (TeamItemInfo.KOneEra), and
+	// KOneEraUnknown counts those whose k when written is unknown.
+	KOneEra        []string `json:"k1_era,omitempty"`
+	KOneEraUnknown int      `json:"k1_era_unknown,omitempty"`
 }
 
 // opTeamStatus answers from memory (no network I/O).
@@ -3502,6 +3527,10 @@ func (s *Server) opTeamStatus(ctx context.Context, r policy.Requester, q *Reques
 		out.Clock = fmt.Sprintf("clock off by %d s (at least: this computer's clock is %s the team server's, from the newest head's time)",
 			int64(off/time.Second), dir)
 	}
+	if l, ok := c.ListedItems(); ok {
+		out.ItemsChecked = true
+		out.KOneEra, out.KOneEraUnknown = kOneEra(c.State(), c.Names(), l)
+	}
 	in := c.Inbox()
 	out.Requests, out.Joins = len(in.Requests), len(in.Joins)
 	s.lockMu()
@@ -3523,6 +3552,33 @@ func (s *Server) opTeamStatus(ctx context.Context, r policy.Requester, q *Reques
 		out.Alarms = append(out.Alarms, hw.CleanText(line))
 	}
 	return okData(out)
+}
+
+// kOneEra lists the items of l whose current version was written at k 1
+// in a tier whose k is not 1 now ("SCOPE/NAME vN (tier T)", sorted), and
+// counts those whose k when written is unknown. Without a verified state
+// the tier's k is unknown, and every version not known to be born at
+// k >= 2 is reported.
+func kOneEra(st *teamlog.State, names map[[16]byte]string, l map[[16]byte]proto.ItemInfo) (era []string, unknown int) {
+	for id, it := range l {
+		info := TeamItemInfo{BornK: int(it.BornK)}
+		if st != nil {
+			info.K = int(st.Policy(it.Scope, it.Tier).K)
+		}
+		is, known := info.KOneEra()
+		switch {
+		case !known:
+			unknown++
+		case is:
+			name := names[id]
+			if name == "" {
+				name = "(item " + hex.EncodeToString(id[:8]) + ")"
+			}
+			era = append(era, hw.CleanText(fmt.Sprintf("%s/%s v%d (tier %s)", it.Scope, name, it.V, tierName(items.Tier(it.Tier)))))
+		}
+	}
+	slices.Sort(era)
+	return era, unknown
 }
 
 // opTeamSync syncs now.

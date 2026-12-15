@@ -243,6 +243,7 @@ type Client struct {
 	cursor   uint64
 	inbox    Inbox
 	items    map[[16]byte]proto.ItemInfo
+	listed   bool // a ListItems succeeded: items is the server's list
 	names    map[[16]byte]string
 	lastSync time.Time
 	// seenHead/seenAt: the newest head the server served and this
@@ -348,6 +349,14 @@ func (c *Client) Items() map[[16]byte]proto.ItemInfo {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return maps.Clone(c.items)
+}
+
+// ListedItems is Items, with ok false until a ListItems succeeded (the
+// empty map is then "not listed", not "no items").
+func (c *Client) ListedItems() (l map[[16]byte]proto.ItemInfo, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return maps.Clone(c.items), c.listed
 }
 
 // Member returns a member's public identity and name from the log's key
@@ -1428,6 +1437,7 @@ func (c *Client) ListItems(ctx context.Context) ([]proto.ItemInfo, error) {
 	for _, it := range out {
 		c.items[it.ItemID] = it
 	}
+	c.listed = true
 	c.mu.Unlock()
 	return out, nil
 }

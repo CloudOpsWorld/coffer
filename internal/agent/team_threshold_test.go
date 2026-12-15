@@ -668,3 +668,45 @@ func TestLoadGrantOldFormatDropped(t *testing.T) {
 	}
 	w.do("carol", "team-get", map[string]string{"item": item}, nil, nil)
 }
+
+// TestAgentKOneEra: team-list reports each version's k when written
+// (BornK) and marks a version written at k 1 in a tier now at k 2, not
+// one written after the raise; team-status says "not checked" until an
+// item list was fetched, then lists the k=1-era version only.
+func TestAgentKOneEra(t *testing.T) {
+	w := newKWorld(t, "standard", 1)
+	old := w.put("db", "hunter2")
+	w.govern("alice", "bob", map[string]string{"change": "policy-set", "scope": "ops", "tier": "standard", "k": "2"})
+	w.sync("alice", "carol")
+	fresh := w.put("api", "s3cret")
+	var st TeamStatus
+	w.do("carol", "team-status", nil, nil, &st)
+	if st.ItemsChecked || len(st.KOneEra) != 0 {
+		t.Fatalf("status before any list: %+v", st)
+	}
+	var list []TeamItemInfo
+	w.do("carol", "team-list", nil, nil, &list)
+	got := map[string]TeamItemInfo{}
+	for _, it := range list {
+		got[it.ID] = it
+	}
+	if got[old].BornK != 1 || got[old].K != 2 || got[fresh].BornK != 2 {
+		t.Fatalf("team-list %+v", list)
+	}
+	if era, known := got[old].KOneEra(); !era || !known {
+		t.Fatalf("old version not marked: %+v", got[old])
+	}
+	if era, known := got[fresh].KOneEra(); era || !known {
+		t.Fatalf("a version born at k 2 marked: %+v", got[fresh])
+	}
+	st = TeamStatus{}
+	w.do("carol", "team-status", nil, nil, &st)
+	if !st.ItemsChecked || st.KOneEraUnknown != 0 || len(st.KOneEra) != 1 ||
+		!strings.HasPrefix(st.KOneEra[0], "ops/(item "+old[:16]+") v1 (tier standard)") {
+		t.Fatalf("status after a list: %+v", st)
+	}
+	// An absent BornK (an older server or agent) is unknown, never safe.
+	if era, known := (TeamItemInfo{K: 2}).KOneEra(); era || known {
+		t.Fatalf("absent born K: era %v known %v", era, known)
+	}
+}
