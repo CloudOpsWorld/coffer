@@ -233,3 +233,24 @@ func TestLoadGrantTextFields(t *testing.T) {
 		t.Fatal("a text-field grant item loaded")
 	}
 }
+
+// TestUnlimitedGrantAfterRelock: an unlimited grant stored before its
+// first use (no cached parts) still opens after a lock and unlock: its
+// absent parts load as none, not as empty parts.
+func TestUnlimitedGrantAfterRelock(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	w.admit("carol", nil)
+	item := w.put("db", "hunter2")
+	w.grant("carol", item, "1h", "0")
+	if err := w.cl["carol"].Lock(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.cl["carol"].Unlock(pass); err != nil {
+		t.Fatal(err)
+	}
+	w.sync("carol")
+	if sec := w.do("carol", "team-get", map[string]string{"item": item}, nil, nil); string(sec) != string(tcontent("hunter2")) {
+		t.Fatalf("team-get after the relock: %q", sec)
+	}
+}

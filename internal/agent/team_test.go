@@ -209,10 +209,11 @@ func (w *teamWorld) grant(requester, item, dur, uses string) string {
 	var rq map[string]string
 	w.do(requester, "team-request", map[string]string{"item": item, "duration": dur, "reason": "deploy"}, nil, &rq)
 	w.sync("alice")
-	var g map[string]string
+	var g map[string]any
 	w.do("alice", "team-approve", map[string]string{"request": rq["request"], "duration": dur, "uses": uses}, nil, &g)
 	w.sync(requester)
-	return g["grant"]
+	id, _ := g["grant"].(string)
+	return id
 }
 
 // internal returns name's internal items of type typ.

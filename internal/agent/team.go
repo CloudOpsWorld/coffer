@@ -28,9 +28,11 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"strconv"
@@ -75,9 +77,18 @@ type teamSession struct {
 	// cached parts.
 	grantItems map[[16]byte]string
 	grantParts map[[16]byte]bool
-	lastErr    string // last sync failure (status)
-	lastSync   time.Time
-	alarms     []client.Alarm
+	// undecodable is the vault ids of grant items loadGrant dropped (an
+	// older format, P2-1): the next persist deletes them.
+	undecodable []string
+	lastErr     string // last sync failure (status)
+	lastSync    time.Time
+	alarms      []client.Alarm
+	// stuck is the stuck tiers (stuckLines) of the last sync's result,
+	// as last audited: a change is audited once (P2-19).
+	stuck []string
+	// rerequest says which grants a stricter policy dropped since the
+	// unlock (SyncResult.Rerequest): their members must request again.
+	rerequest []string
 	// persisted is a digest of the identity item's mutable fields as last
 	// written, and changed whether the vault needs saving after the last
 	// persist (B10): it wrote something, or an earlier write is not saved
@@ -237,6 +248,7 @@ func (s *Server) loadTeamLocked() (*teamSession, error) {
 		}
 		g, parts := loadGrant(v, gi)
 		if g == nil {
+			ts.undecodable = append(ts.undecodable, gi.ID)
 			continue
 		}
 		ts.grantItems[g.GrantID] = gi.ID
@@ -343,9 +355,12 @@ func loadGrant(v *vault.Vault, gi vault.Item) (*client.Grant, bool) {
 		}
 		g.NotAfter = min(g.NotAfter, app.NotAfter)
 	}
+	// unb64 of an absent field is empty, not nil: a grant stored without
+	// its parts has none (else an unlimited grant not yet used would open
+	// with empty parts after a reload).
 	a := unb64(reveal(v, gi, "a"))
 	w := unb64(reveal(v, gi, "sealed-w"))
-	if a != nil && w != nil {
+	if len(a) > 0 && len(w) > 0 {
 		g.A, g.SealedW = a, w
 		return g, true
 	}
@@ -375,10 +390,19 @@ func (s *Server) teamAtUnlockLocked() {
 	if err != nil || s.teamInterval() < 0 {
 		return
 	}
-	go s.teamSyncNow(context.Background(), ts, nil)
+	go s.teamTick(ts)
 }
 
-// teamLoop syncs every iv while the session lives.
+// teamTick is one background round: a sync, then, if it succeeded, this
+// member's re-share jobs (P2-16).
+func (s *Server) teamTick(ts *teamSession) {
+	if _, err := s.teamSyncNow(context.Background(), ts, nil); err == nil {
+		s.teamReshare(ts)
+	}
+}
+
+// teamLoop syncs (and runs the re-share jobs) every iv while the session
+// lives.
 func (s *Server) teamLoop(ts *teamSession, iv time.Duration) {
 	t := time.NewTicker(iv)
 	defer t.Stop()
@@ -389,7 +413,7 @@ func (s *Server) teamLoop(ts *teamSession, iv time.Duration) {
 		case <-ts.stop:
 			return
 		case <-t.C:
-			s.teamSyncNow(context.Background(), ts, nil)
+			s.teamTick(ts)
 		case <-exp.C:
 			s.teamExpire(ts)
 		}
@@ -419,8 +443,11 @@ func (s *Server) teamExpire(ts *teamSession) {
 // alarm). Called by the client without its locks; it waits for s.mu.
 func (s *Server) teamAuditAsync(ce client.Event) {
 	e := event(audit.KindTeamSync, nil)
-	if ce.Kind == "team-alarm" {
+	switch ce.Kind {
+	case "team-alarm":
 		e.Kind = audit.KindTeamAlarm
+	case "team-reshare":
+		e.Kind = audit.KindTeamReshare
 	}
 	e.Decision, e.Method = ce.Decision, hw.CleanText(ce.Detail)
 	s.lockMu()
@@ -546,6 +573,18 @@ func teamDetail(err error) string {
 		return "log moved"
 	case errors.Is(err, errFoundingDue):
 		return "founding unfinished"
+	case errors.Is(err, client.ErrStuck):
+		return "tier stuck"
+	case errors.Is(err, client.ErrDuplicateApprover):
+		return "approved already"
+	case errors.Is(err, client.ErrMismatch):
+		return "terms differ"
+	case errors.Is(err, client.ErrEpochChanged):
+		return "shares re-split, retry"
+	case errors.Is(err, client.ErrPending):
+		return "too few approvals"
+	case errors.Is(err, client.ErrSharesCorrupt):
+		return "shares corrupt"
 	}
 	return "refused"
 }
@@ -572,7 +611,9 @@ func teamFail(err error) Response {
 		return Response{Err: ErrNotFound.Error() + ": " + clean(err)}
 	case errors.Is(err, client.ErrHead), errors.Is(err, client.ErrTLSRefused), errors.Is(err, client.ErrUnreachable),
 		errors.Is(err, client.ErrRefused), errors.Is(err, client.ErrNotAdmin), errors.Is(err, client.ErrStale),
-		errors.Is(err, client.ErrNoHead), errors.Is(err, client.ErrNotMember), errors.Is(err, errFoundingDue):
+		errors.Is(err, client.ErrNoHead), errors.Is(err, client.ErrNotMember), errors.Is(err, errFoundingDue),
+		errors.Is(err, client.ErrStuck), errors.Is(err, client.ErrDuplicateApprover), errors.Is(err, client.ErrMismatch),
+		errors.Is(err, client.ErrEpochChanged), errors.Is(err, client.ErrPending), errors.Is(err, client.ErrSharesCorrupt):
 		return Response{Err: ErrTeam.Error() + ": " + teamDetail(err) + ": " + strings.TrimPrefix(clean(err), "team: ")}
 	}
 	return fail(err)
@@ -608,7 +649,8 @@ func putInternal(v *vault.Vault, cur *vault.Item, name string, typ vault.ItemTyp
 
 // teamPersistLocked writes what the session changed: the identity item's
 // anchor, inbox, names and knock key, and the grant items (new, with or
-// without cached parts, and removed). s.mu held; no file I/O (the caller
+// without cached parts, and removed, and those of an older format that
+// loadGrant dropped). s.mu held; no file I/O (the caller
 // saves, or appendKeyed does). A write that fails does not stop the
 // others: every grant and every removal is still attempted, a failed one
 // is retried at the next persist, and the failures are returned together.
@@ -727,6 +769,15 @@ func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 		}
 		ts.grantItems[g.GrantID], ts.grantParts[g.GrantID] = gi.ID, cached
 	}
+	var left []string
+	for _, itemID := range ts.undecodable {
+		ts.changed = true
+		if err := v.Delete(itemID); err != nil && !errors.Is(err, vault.ErrNotFound) {
+			errs = append(errs, fmt.Errorf("team grant item %s: %w", itemID, err))
+			left = append(left, itemID)
+		}
+	}
+	ts.undecodable = left
 	for gid, itemID := range ts.grantItems {
 		if held[gid] {
 			continue
@@ -755,6 +806,12 @@ func (s *Server) teamSyncNow(ctx context.Context, ts *teamSession, r *policy.Req
 		}
 		closes := s.closes.Load()
 		s.mu.Unlock()
+		// The held grants' items, to name those the sync drops for a
+		// stricter policy (they are gone from the cache after it).
+		before := map[[16]byte]client.Grant{}
+		for _, g := range ts.c.Cache().List() {
+			before[g.GrantID] = g
+		}
 		res, err := ts.c.Sync(ctx)
 		ts.c.ExpireGrants()
 		cerr := s.teamCommit(ts, closes, func(v *vault.Vault) error {
@@ -767,9 +824,29 @@ func (s *Server) teamSyncNow(ctx context.Context, ts *teamSession, r *policy.Req
 				if len(ts.alarms) > client.MaxInboxAlarms {
 					ts.alarms = ts.alarms[len(ts.alarms)-client.MaxInboxAlarms:]
 				}
+				for _, id := range res.Rerequest {
+					ts.rerequest = append(ts.rerequest, rerequestLine(ts, id, before[id], ts.lastSync))
+				}
+				if len(ts.rerequest) > maxRerequest {
+					ts.rerequest = ts.rerequest[len(ts.rerequest)-maxRerequest:]
+				}
 			}
 			if perr := s.teamPersistLocked(v, ts); perr != nil {
 				return perr
+			}
+			if err == nil {
+				// P2-19: a change of the stuck tiers is audited once.
+				if lines := stuckLines(res.Stuck); !slices.Equal(lines, ts.stuck) {
+					e := event(audit.KindTeamSync, r)
+					e.Decision, e.Method = "stuck", "stuck tiers of the scopes this member administers: none"
+					if len(lines) > 0 {
+						e.Method = "stuck tiers of the scopes this member administers: " + strings.Join(lines, "; ")
+					}
+					if err := s.appendKeyed(e); err != nil {
+						return err
+					}
+					ts.stuck = lines
+				}
 			}
 			if res != nil {
 				for _, a := range res.Alarms {
@@ -800,6 +877,87 @@ func (s *Server) teamSyncNow(ctx context.Context, ts *teamSession, r *policy.Req
 		}
 	}
 	return last, nil
+}
+
+// stuckLines says each stuck tier (P2-7, P2-19), e.g. "scope ops, tier
+// sensitive: 2 admins, needs 3 (k = 2); no new grants".
+func stuckLines(l []teamlog.StuckTier) []string {
+	var out []string
+	for _, s := range l {
+		out = append(out, fmt.Sprintf("scope %s, tier %s: %d admins, needs %d (k = %d); no new grants",
+			hw.CleanText(s.Scope), tierName(items.Tier(s.Tier)), s.Admins, s.K+1, s.K))
+	}
+	return out
+}
+
+// maxRerequest caps TeamStatus.Rerequest.
+const maxRerequest = 32
+
+// rerequestLine tells the member that a stricter policy dropped grant id
+// (g: the grant as held before the sync, if known), at.
+func rerequestLine(ts *teamSession, id [16]byte, g client.Grant, at time.Time) string {
+	what := fmt.Sprintf("grant %x", id[:8])
+	if g.GrantID == id {
+		what += " on " + itemLabel(ts, g.ItemID, hw.CleanText(g.Scope))
+	}
+	return fmt.Sprintf("%s: dropped at %s, the item's policy now needs more approvals than it has; request access again (coffer team request)",
+		what, at.UTC().Format(time.RFC3339))
+}
+
+// teamReshare runs this member's re-share jobs (P2-16) after a background
+// sync: no prompt (it reveals no a_v and grants nobody access), the
+// network I/O outside s.mu (as teamSyncNow), and each job done audited as
+// KindTeamReshare with its senders and the SHA-256 of each sub-share
+// (P2-17). A lock during it wipes the team secrets and ends it with
+// ErrLocked (the client's calls are cancelled); the next tick of the new
+// session lists the jobs again.
+func (s *Server) teamReshare(ts *teamSession) {
+	s.lockMu()
+	if s.team != ts || s.v == nil {
+		s.mu.Unlock()
+		return
+	}
+	closes := s.closes.Load()
+	s.mu.Unlock()
+	// A job that fails (or a lock: ErrLocked) is listed again at the next
+	// tick; what was done before it is in res either way.
+	res, _ := ts.c.Reshare(context.Background())
+	if len(res.Sent)+len(res.Derived) == 0 {
+		return
+	}
+	_ = s.teamCommit(ts, closes, func(*vault.Vault) error {
+		for _, d := range res.Sent {
+			s.auditReshare(ts, d, "send")
+		}
+		for _, d := range res.Derived {
+			s.auditReshare(ts, d, "derive")
+		}
+		return nil
+	})
+}
+
+// auditReshare records one re-share job done (best effort, like the
+// client's refusals: the job is done on the server either way). The
+// sender key ids and sub-share hashes are compact (8-byte key id, base64
+// SHA-256) so 64 of them fit one audit field. s.mu held.
+func (s *Server) auditReshare(ts *teamSession, d client.ReshareDone, action string) {
+	var b strings.Builder
+	what := "sent sub-shares"
+	if action == "derive" {
+		what = "derived a share"
+	}
+	fmt.Fprintf(&b, "team-reshare %s: version %d, epoch %d; senders", what, d.V, d.Epoch)
+	for _, id := range d.Senders {
+		fmt.Fprintf(&b, " %x", id[:8])
+	}
+	b.WriteString("; sub-share sha256")
+	for _, h := range d.SubShareHashes {
+		b.WriteString(" " + base64.RawStdEncoding.EncodeToString(h[:]))
+	}
+	e := event(audit.KindTeamReshare, nil)
+	e.Item, e.ItemID, e.Decision, e.Action = itemLabel(ts, d.ItemID, ""), hex.EncodeToString(d.ItemID[:]), "allow", action
+	e.Method = b.String()
+	s.auditBestEffort(e)
 }
 
 // ---- codes (founding, invites) ----
@@ -2231,8 +2389,9 @@ func memberKey(st *teamlog.State, arg string) ([32]byte, bool) {
 
 // opTeamPropose (admins): Args change (scope-create, scope-delete,
 // member-remove, scope-admin-add, scope-admin-remove, team-admin-add,
-// team-admin-remove), scope, member. Presence, then the entry is posted
-// as pending (7 days) for a second admin.
+// team-admin-remove, policy-set), scope, member; for policy-set also tier,
+// k, ceiling and reason-required (policyArgs). Presence, then the entry
+// is posted as pending (7 days) for a second admin.
 func (s *Server) opTeamPropose(ctx context.Context, r policy.Requester, q *Request) Response {
 	ts, v, closes, err := s.teamBegin(r, q)
 	if err != nil {
@@ -2278,8 +2437,16 @@ func (s *Server) opTeamPropose(ctx context.Context, r policy.Requester, q *Reque
 			kind = teamlog.KindTeamAdminRemove
 		}
 		build = func(h teamlog.Header) []byte { return teamlog.TeamAdminChange{Header: h, Key: key}.Marshal() }
+	case "policy-set":
+		ps, err := policyArgs(st, q.Args)
+		if err != nil {
+			return fail(err)
+		}
+		kind = teamlog.KindPolicySet
+		build = func(h teamlog.Header) []byte { ps.Header = h; return ps.Marshal() }
 	default:
-		return fail(badRequest("change: scope-create, scope-delete, member-remove, scope-admin-add, scope-admin-remove, team-admin-add or team-admin-remove"))
+		return fail(badRequest("change: scope-create, scope-delete, member-remove, scope-admin-add, scope-admin-remove, team-admin-add, " +
+			"team-admin-remove or policy-set"))
 	}
 	desc := ts.c.Describe(st, teamlog.Entry{Kind: kind, Body: build(teamlog.Header{})})
 	if err := s.teamConfirm(ctx, v, r, "team "+st.Name, "propose: "+desc); err != nil {
@@ -2371,6 +2538,128 @@ func (s *Server) opTeamCosign(ctx context.Context, r policy.Requester, q *Reques
 	return okData(map[string]uint64{"log_entry": idx})
 }
 
+// ---- approval policy (§6.5) ----
+
+// policyTier parses a tier argument: standard or sensitive (top is not
+// implemented in this version).
+func policyTier(a string) (items.Tier, error) {
+	switch a {
+	case "standard":
+		return items.TierStandard, nil
+	case "sensitive":
+		return items.TierSensitive, nil
+	}
+	return 0, badRequest("tier: standard or sensitive")
+}
+
+// effectiveCeiling is the grant ceiling in seconds of (scope, tier) on st
+// as items applies it (0: until revoked; sensitive is capped at 7 days).
+func effectiveCeiling(st *teamlog.State, scope string, tier items.Tier) uint64 {
+	c := st.Policy(scope, uint8(tier)).Ceiling
+	if tier == items.TierSensitive && (c == 0 || c > teamlog.SensitiveMaxCeiling) {
+		c = teamlog.SensitiveMaxCeiling
+	}
+	return c
+}
+
+// ceilingArg says a ceiling as the ceiling argument takes it:
+// "until-revoked" for 0, else a Go duration.
+func ceilingArg(sec uint64) string {
+	if sec == 0 {
+		return "until-revoked"
+	}
+	return (time.Duration(sec) * time.Second).String()
+}
+
+// policyArgs builds a policy-set entry from Args scope, tier (standard or
+// sensitive), k, ceiling (a Go duration of whole seconds, or
+// "until-revoked") and reason-required ("1"). A field left out keeps the
+// effective policy's value. CPU only; the log's rule (teamlog.Apply)
+// decides the rest (strengthening only, k ≤ N−1, the ceiling's range).
+func policyArgs(st *teamlog.State, a map[string]string) (teamlog.PolicySet, error) {
+	scope := a["scope"]
+	if _, ok := st.Scopes[scope]; !ok {
+		return teamlog.PolicySet{}, fmt.Errorf("%w: no scope %q", ErrNotFound, hw.CleanText(scope))
+	}
+	tier, err := policyTier(a["tier"])
+	if err != nil {
+		return teamlog.PolicySet{}, err
+	}
+	cur := st.Policy(scope, uint8(tier))
+	ps := teamlog.PolicySet{Scope: scope, Tier: uint8(tier), K: cur.K, Ceiling: cur.Ceiling, ReasonRequired: cur.ReasonRequired}
+	if k := a["k"]; k != "" {
+		n, err := strconv.ParseUint(k, 10, 8)
+		if err != nil || n == 0 {
+			return ps, badRequest("k: a number of approving admins, at least 1")
+		}
+		ps.K = uint8(n)
+	}
+	switch c := a["ceiling"]; c {
+	case "":
+	case "until-revoked":
+		ps.Ceiling = 0
+	default:
+		d, err := time.ParseDuration(c)
+		if err != nil || d < time.Second || d%time.Second != 0 {
+			return ps, badRequest("ceiling: a duration in whole seconds (e.g. 24h), or until-revoked")
+		}
+		ps.Ceiling = uint64(d / time.Second)
+	}
+	switch a["reason-required"] {
+	case "":
+	case "1":
+		ps.ReasonRequired = true
+	default:
+		return ps, badRequest("reason-required: 1, or leave it out")
+	}
+	if (teamlog.Policy{K: ps.K, Ceiling: ps.Ceiling, ReasonRequired: ps.ReasonRequired}) == cur {
+		return ps, badRequest("the policy of scope %q, tier %s is that already", hw.CleanText(scope), tierName(tier))
+	}
+	return ps, nil
+}
+
+// PolicyInfo is the effective approval policy of one (scope, tier).
+// Ceiling is a Go duration, or "until-revoked". Admins is the scope's
+// admin count N; Stuck: fewer than k+1 admins, so no new grants (P2-7).
+type PolicyInfo struct {
+	Scope          string `json:"scope"`
+	Tier           string `json:"tier"`
+	K              int    `json:"k"`
+	Ceiling        string `json:"ceiling"`
+	ReasonRequired bool   `json:"reason_required,omitempty"`
+	Admins         int    `json:"admins"`
+	Stuck          bool   `json:"stuck,omitempty"`
+}
+
+// opTeamPolicy lists the effective policies of the standard and sensitive
+// tiers of every scope, or of Arg scope, on the verified state (no I/O).
+func (s *Server) opTeamPolicy(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, _, _, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	st := ts.c.State()
+	if st == nil {
+		return teamFail(client.ErrNoHead)
+	}
+	scopes := slices.Sorted(maps.Keys(st.Scopes))
+	if sc, ok := q.Args["scope"]; ok && sc != "" {
+		if _, ok := st.Scopes[sc]; !ok {
+			return fail(fmt.Errorf("%w: no scope %q", ErrNotFound, hw.CleanText(sc)))
+		}
+		scopes = []string{sc}
+	}
+	out := []PolicyInfo{}
+	for _, sc := range scopes {
+		for _, tier := range []items.Tier{items.TierStandard, items.TierSensitive} {
+			p := st.Policy(sc, uint8(tier))
+			out = append(out, PolicyInfo{Scope: hw.CleanText(sc), Tier: tierName(tier), K: int(p.K), Ceiling: ceilingArg(effectiveCeiling(st, sc, tier)),
+				ReasonRequired: p.ReasonRequired, Admins: len(st.ScopeAdmins(sc)), Stuck: !st.Approvable(sc, uint8(tier))})
+		}
+	}
+	return okData(out)
+}
+
 // ---- access ----
 
 // parseItemID parses a team item id (hex).
@@ -2421,7 +2710,9 @@ func (s *Server) opTeamRequest(ctx context.Context, r policy.Requester, q *Reque
 	return okData(map[string]string{"request": hex.EncodeToString(rid[:])})
 }
 
-// RequestInfo describes an access request in the inbox.
+// RequestInfo describes an access request waiting for an admin: one in the
+// inbox, or one whose pending grant (PendingGrants) this admin can join
+// although its inbox does not hold the request.
 type RequestInfo struct {
 	ID          string `json:"id"`
 	Item        string `json:"item"`
@@ -2430,28 +2721,139 @@ type RequestInfo struct {
 	Fingerprint string `json:"fingerprint"`
 	Want        string `json:"want"`
 	Reason      string `json:"reason,omitempty"`
+	// Approvals is how many approvals a pending grant on the request has
+	// (0: none yet), of Need (P2-5), by Approvers (their names).
+	Approvals int      `json:"approvals,omitempty"`
+	Need      int      `json:"need,omitempty"`
+	Approvers []string `json:"approvers,omitempty"`
+	// Mine: this admin approved the pending grant already; it waits for
+	// another admin (team-approve refuses this admin's second approval).
+	Mine bool `json:"mine,omitempty"`
 }
 
-// opTeamRequests lists the access requests in the inbox that verify on
-// the verified state (no I/O, no prompt; the requester's name and reason
-// are cleaned for display).
+// pendingInfo fills info's approval fields from the pending grant p.
+func pendingInfo(ts *teamSession, info *RequestInfo, p client.PendingGrant) {
+	info.Approvals, info.Need, info.Mine = len(p.Approvals), p.Need, p.Mine
+	for _, a := range p.Approvals {
+		info.Approvers = append(info.Approvers, hw.CleanText(ts.c.MemberName(a.Approver)))
+	}
+}
+
+// opTeamRequests lists the access requests waiting for this admin (the
+// requester's name and reason cleaned for display). It asks the server
+// (no prompt):
+//   - the pending grants of the scopes this admin administers
+//     (client.PendingGrants, verified): a request with one shows its
+//     approvals, and one this admin's inbox lacks is listed from it;
+//   - for each other inbox request, its grant on the item's current
+//     version (GetGrant of items.GrantIDFor): a complete grant (revoked or
+//     expired ones stay complete on the server) means another admin
+//     answered it, so it leaves the inbox instead of staying approvable.
+//     The server's Complete flag is not verified here: a lying server can
+//     hide a request this way, as it can by never delivering it
+//     (availability, not disclosure).
 func (s *Server) opTeamRequests(ctx context.Context, r policy.Requester, q *Request) Response {
-	ts, _, _, err := s.teamBegin(r, q)
+	ts, _, closes, err := s.teamBegin(r, q)
 	if err != nil {
 		return teamFail(err)
 	}
+	st := ts.c.State()
+	if st == nil {
+		return teamFail(client.ErrNoHead)
+	}
+	pend, err := ts.c.PendingGrants(ctx)
+	if err != nil {
+		return teamFail(err)
+	}
+	byReq := map[[16]byte]client.PendingGrant{}
+	for _, p := range pend {
+		byReq[p.RequestID] = p
+	}
 	names := ts.c.Names()
+	var cur map[[16]byte]uint64 // the items' current versions, listed once when needed
+	var answered [][]byte
+	seen := map[[16]byte]bool{}
 	out := []RequestInfo{}
 	for _, b := range ts.c.Inbox().Requests {
 		pr, err := ts.c.DecodeRequest(b)
 		if err != nil {
 			continue
 		}
-		out = append(out, RequestInfo{ID: hex.EncodeToString(pr.Request.RequestID[:]), Item: hex.EncodeToString(pr.Request.ItemID[:]),
-			Name: hw.CleanText(names[pr.Request.ItemID]), Requester: hw.CleanText(pr.Name), Fingerprint: pr.Fingerprint,
-			Want: pr.Request.Want.String(), Reason: hw.CleanText(pr.Reason)})
+		rq := pr.Request
+		info := RequestInfo{ID: hex.EncodeToString(rq.RequestID[:]), Item: hex.EncodeToString(rq.ItemID[:]),
+			Name: hw.CleanText(names[rq.ItemID]), Requester: hw.CleanText(pr.Name), Fingerprint: pr.Fingerprint,
+			Want: rq.Want.String(), Reason: hw.CleanText(pr.Reason)}
+		if p, ok := byReq[rq.RequestID]; ok {
+			pendingInfo(ts, &info, p)
+		} else {
+			if cur == nil {
+				l, err := ts.c.ListItems(ctx)
+				if err != nil {
+					return teamFail(err)
+				}
+				cur = map[[16]byte]uint64{}
+				for _, it := range l {
+					cur[it.ItemID] = it.V
+				}
+			}
+			done, err := requestAnswered(ctx, ts, rq, cur)
+			if err != nil {
+				return teamFail(err)
+			}
+			if done {
+				answered = append(answered, b)
+				continue
+			}
+		}
+		seen[rq.RequestID] = true
+		out = append(out, info)
+	}
+	for _, p := range pend {
+		if seen[p.RequestID] {
+			continue
+		}
+		seen[p.RequestID] = true
+		info := RequestInfo{ID: hex.EncodeToString(p.RequestID[:]), Item: hex.EncodeToString(p.ItemID[:]), Name: hw.CleanText(names[p.ItemID]),
+			Requester: hw.CleanText(ts.c.MemberName(p.Grantee)), Want: (time.Duration(p.NotAfter-p.NotBefore) * time.Second).String()}
+		if m, ok := st.Members[p.Grantee]; ok {
+			info.Fingerprint = identity.Fingerprint(ts.c.TeamID(), m.Public)
+		}
+		pendingInfo(ts, &info, p)
+		out = append(out, info)
+	}
+	if len(answered) > 0 {
+		for _, b := range answered {
+			ts.c.DropRequest(b)
+		}
+		err = s.teamCommit(ts, closes, func(v *vault.Vault) error {
+			if err := s.teamPersistLocked(v, ts); err != nil {
+				return err
+			}
+			return teamSaveLocked(v, ts)
+		})
+		if err != nil {
+			return teamFail(err)
+		}
 	}
 	return okData(out)
+}
+
+// requestAnswered reports whether rq's grant on its item's current version
+// (cur, as listed) is complete on the server. No grant, or a refusal, is
+// false; a connection failure is an error.
+func requestAnswered(ctx context.Context, ts *teamSession, rq items.Request, cur map[[16]byte]uint64) (bool, error) {
+	v, ok := cur[rq.ItemID]
+	if !ok {
+		return false, nil
+	}
+	view, err := ts.c.GetGrant(ctx, items.GrantIDFor(ts.c.TeamID(), rq.RequestID, rq.ItemID, rq.Requester, v))
+	if se := (*client.ServerError)(nil); errors.As(err, &se) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return view.Complete, nil
 }
 
 func (s *Server) findRequest(ts *teamSession, id string) ([]byte, client.PendingRequest, bool) {
@@ -2464,11 +2866,82 @@ func (s *Server) findRequest(ts *teamSession, id string) ([]byte, client.Pending
 	return nil, client.PendingRequest{}, false
 }
 
+// errNoRequest: team-approve found the request neither in the inbox nor
+// as a pending grant on the server.
+var errNoRequest = fmt.Errorf("%w: no such request in the inbox, and no pending grant on it (team-sync first)", ErrNotFound)
+
+// prepareApprove prepares an approval of request id: from the inbox
+// (client.PrepareApprove), or else as a join of the pending grant on it
+// (client.PrepareJoin: an admin whose inbox lacks the request). rb is the
+// inbox entry (nil for a join without one). Every refusal the client can
+// make before a presence prompt is made here: a stuck tier, a complete
+// grant, this admin's own pending approval, the scope (P2-7, P2-10).
+func (s *Server) prepareApprove(ctx context.Context, ts *teamSession, id string) ([]byte, client.PendingRequest, error) {
+	if rb, _, ok := s.findRequest(ts, id); ok {
+		pr, err := ts.c.PrepareApprove(ctx, rb)
+		return rb, pr, err
+	}
+	rid, err := parseItemID(id)
+	if err != nil {
+		return nil, client.PendingRequest{}, badRequest("request: a request id (32 hex digits)")
+	}
+	pr, err := ts.c.PrepareJoin(ctx, rid)
+	if errors.Is(err, client.ErrNotFound) {
+		return nil, pr, errNoRequest
+	}
+	return nil, pr, err
+}
+
+// approvalsNeed is how many approvals pr's grant needs: max(the policy k
+// now, the share def's K) (P2-5, P2-15).
+func approvalsNeed(st *teamlog.State, pr client.PendingRequest) int {
+	k := int(st.Policy(pr.Version.Scope, uint8(pr.Version.Tier)).K)
+	if def, err := items.UnmarshalShareDef(pr.Share.Def); err == nil {
+		k = max(k, int(def.K))
+	}
+	return k
+}
+
+// approverNames says who approved a pending grant, for the prompt.
+func approverNames(ts *teamSession, apps []items.Approval) string {
+	var l []string
+	for _, a := range apps {
+		l = append(l, fmt.Sprintf("%q", ts.c.MemberName(a.Approver)))
+	}
+	return strings.Join(l, ", ")
+}
+
+// grantTerms says a grant's uses and rights as team-approve takes them.
+func grantTerms(uses uint32, rights uint8) string {
+	u := fmt.Sprintf("uses=%d", uses)
+	if uses == 0 {
+		u = "uses=0 (unlimited)"
+	}
+	if rights == items.RightsEdit {
+		return u + ", edit"
+	}
+	return u + ", use only"
+}
+
 // opTeamApprove (an admin of the item's scope): Args request, duration,
 // uses (default 1: one use, fetched from the server; 0 only when asked:
-// unlimited until the grant ends, kept on the device; R34), edit ("1": use+edit), reason. The
-// presence prompt names the item, the requester (grantee) and the
-// duration.
+// unlimited until the grant ends, kept on the device; R34), edit ("1":
+// use+edit), reason, join ("1": the terms were not given; with a pending
+// grant on the request its uses and rights are taken, else the defaults).
+//
+// With a pending grant on the request (k > 1, another admin approved
+// first) this approval joins it: explicit terms that differ from it are
+// refused (badRequest, naming its terms), its NotBefore is kept and the
+// window ends at the earliest of the pending grant's end, now + duration
+// and NotBefore + the tier's ceiling (client.BuildApproval). A request
+// not in the inbox is joined through its pending grant
+// (client.PrepareJoin).
+//
+// Every refusal that needs no presence comes before the prompt: those of
+// prepareApprove, the terms, the reason the policy requires, and a
+// duration over the tier's ceiling. The prompt names the item, the
+// requester (grantee), the window, and for a join the admins who approved
+// already (n of k). Data: {"grant": hex, "approvals": n, "need": k}.
 func (s *Server) opTeamApprove(ctx context.Context, r policy.Requester, q *Request) Response {
 	ts, v, closes, err := s.teamBegin(r, q)
 	if err != nil {
@@ -2478,6 +2951,9 @@ func (s *Server) opTeamApprove(ctx context.Context, r policy.Requester, q *Reque
 	if err != nil || dur <= 0 {
 		return fail(badRequest("duration: e.g. 1h"))
 	}
+	// The terms: given, unless join=1 leaves out those not sent.
+	join := q.Args["join"] == "1"
+	usesSet, editSet := !join || q.Args["uses"] != "", !join || q.Args["edit"] != ""
 	uses := uint32(1) // R34: one use unless the approver asks for more
 	if u := q.Args["uses"]; u != "" {
 		n, err := strconv.ParseUint(u, 10, 32)
@@ -2490,48 +2966,82 @@ func (s *Server) opTeamApprove(ctx context.Context, r policy.Requester, q *Reque
 	if q.Args["edit"] == "1" {
 		rights = items.RightsEdit
 	}
-	rb, _, ok := s.findRequest(ts, q.Args["request"])
-	if !ok {
-		return fail(fmt.Errorf("%w: no such request (team-sync first)", ErrNotFound))
+	rb, pr, err := s.prepareApprove(ctx, ts, q.Args["request"])
+	if errors.Is(err, errNoRequest) || errors.Is(err, ErrBadRequest) {
+		return fail(err)
 	}
-	pr, err := ts.c.PrepareApprove(ctx, rb)
 	if err != nil {
 		return s.teamRefuse(ts, closes, r, "team-approve", "", hex.EncodeToString(pr.Request.ItemID[:]), err)
 	}
+	st := ts.c.State()
 	label := itemLabel(ts, pr.Version.ItemID, pr.Version.Scope)
+	itemHex := hex.EncodeToString(pr.Version.ItemID[:])
+	refuse := func(err error) Response { return s.teamRefuse(ts, closes, r, "team-approve", label, itemHex, err) }
+	now := s.teamClock()()
+	until := now.Add(dur)
+	ceil := effectiveCeiling(st, pr.Version.Scope, pr.Version.Tier)
+	n, need := 1, approvalsNeed(st, pr)
+	joining := ""
+	if p := pr.Pending; p != nil {
+		if usesSet && uses != p.Uses || editSet && rights != p.Rights {
+			return refuse(badRequest("the pending grant on this request, approved by %s, is for %s; join it with the same terms "+
+				"(or give none), or ask for a new request", hw.CleanText(approverNames(ts, p.Approvals)), grantTerms(p.Uses, p.Rights)))
+		}
+		uses, rights = p.Uses, p.Rights
+		n, need = len(p.Approvals)+1, p.Need
+		end := min(until.Unix(), p.NotAfter)
+		if ceil > 0 {
+			end = min(end, p.NotBefore+int64(ceil))
+		}
+		until = time.Unix(end, 0)
+		joining = fmt.Sprintf("joining the grant already approved by %s (%d of %d): ", approverNames(ts, p.Approvals), n, need)
+	} else if ceil > 0 && dur > time.Duration(ceil)*time.Second {
+		return refuse(badRequest("duration: %s is over the ceiling of %s for this item's tier", dur, ceilingArg(ceil)))
+	}
+	if st.Policy(pr.Version.Scope, uint8(pr.Version.Tier)).ReasonRequired && q.Args["reason"] == "" {
+		return refuse(badRequest("reason: this item's tier requires one"))
+	}
 	usesText := fmt.Sprintf("%d uses, each fetched from the server; a revoke takes effect at once", uses)
 	if uses == 1 {
 		usesText = "one use, fetched from the server; a revoke takes effect at once"
 	}
 	if uses == 0 {
-		usesText = fmt.Sprintf("unlimited uses until %s; a revoke takes effect at the member's next sync",
-			s.teamClock()().Add(dur).UTC().Format(time.RFC3339))
+		usesText = fmt.Sprintf("unlimited uses until %s; a revoke takes effect at the member's next sync", until.UTC().Format(time.RFC3339))
 	}
-	reason := fmt.Sprintf("approve: give %q, who claims to be that member (fingerprint %s), %s access for %s, %s; their reason: %q",
-		pr.Name, pr.Fingerprint, map[uint8]string{items.RightsUse: "use", items.RightsEdit: "use+edit"}[rights], dur, usesText, hw.CleanText(pr.Reason))
-	itemHex := hex.EncodeToString(pr.Version.ItemID[:])
+	window := fmt.Sprintf("for %s", dur)
+	if joining != "" {
+		window = "until " + until.UTC().Format(time.RFC3339)
+	}
+	reason := fmt.Sprintf("approve: %sgive %q, who claims to be that member (fingerprint %s), %s access %s, %s; their reason: %q",
+		joining, pr.Name, pr.Fingerprint, map[uint8]string{items.RightsUse: "use", items.RightsEdit: "use+edit"}[rights], window, usesText,
+		hw.CleanText(pr.Reason))
 	if err := s.teamConfirm(ctx, v, r, label, reason); err != nil {
-		return s.teamRefuse(ts, closes, r, "team-approve", label, itemHex, err)
+		return refuse(err)
 	}
 	app, ba, err := ts.c.BuildApproval(pr, dur, uses, rights, q.Args["reason"])
 	if err != nil {
-		return s.teamRefuse(ts, closes, r, "team-approve", label, itemHex, err)
+		return refuse(err)
 	}
 	// B3: the approval is on record before the server sees it.
 	err = s.teamCommit(ts, closes, func(*vault.Vault) error {
 		e := event(audit.KindTeamApprove, &r)
 		e.Item, e.ItemID, e.Decision = label, itemHex, "allow"
-		e.Method = fmt.Sprintf("team-approve grant %x to %s (%s) until %s, %s",
-			app.GrantID[:8], pr.Name, pr.Fingerprint, time.Unix(app.NotAfter, 0).UTC().Format(time.RFC3339), usesText)
+		e.Method = fmt.Sprintf("team-approve grant %x to %s (%s) until %s, %s; approval %d of %d",
+			app.GrantID[:8], pr.Name, pr.Fingerprint, time.Unix(app.NotAfter, 0).UTC().Format(time.RFC3339), usesText, n, need)
 		return s.appendKeyed(e)
 	})
 	if err != nil {
 		return teamFail(err)
 	}
 	if err := ts.c.PostApproval(ctx, ba); err != nil {
-		return s.teamRefuse(ts, closes, r, "team-approve", label, itemHex, fmt.Errorf("grant %x not delivered: %w", app.GrantID[:8], err))
+		return refuse(fmt.Errorf("grant %x not delivered: %w", app.GrantID[:8], err))
 	}
-	ts.c.DropRequest(rb)
+	// A pending approval keeps the request in the inbox (team-requests
+	// shows it as this admin's, waiting for another); a complete grant
+	// answers it.
+	if rb != nil && n >= need {
+		ts.c.DropRequest(rb)
+	}
 	err = s.teamCommit(ts, closes, func(v *vault.Vault) error {
 		if err := s.teamPersistLocked(v, ts); err != nil {
 			return err
@@ -2541,7 +3051,7 @@ func (s *Server) opTeamApprove(ctx context.Context, r policy.Requester, q *Reque
 	if err != nil {
 		return teamFail(err)
 	}
-	return okData(map[string]string{"grant": hex.EncodeToString(app.GrantID[:])})
+	return okData(map[string]any{"grant": hex.EncodeToString(app.GrantID[:]), "approvals": n, "need": need})
 }
 
 // opTeamDeny: Arg request. The request leaves the inbox; the requester is
@@ -2613,6 +3123,24 @@ type GrantInfo struct {
 	// Reason is the approval's reason, opened with this member's envelope
 	// (R40a) and cleaned for display.
 	Reason string `json:"reason,omitempty"`
+	// Approvers names the admins whose approvals make the grant.
+	Approvers []string `json:"approvers,omitempty"`
+}
+
+// grantApprovers names the approvers of a held grant (its approvals were
+// verified when it was accepted).
+func grantApprovers(ts *teamSession, g client.Grant) []string {
+	var out []string
+	for _, b := range g.Approvals {
+		sa, err := wire.UnmarshalSigned(b)
+		if err != nil {
+			continue
+		}
+		if app, err := items.UnmarshalApproval(sa.Body); err == nil {
+			out = append(out, hw.CleanText(ts.c.MemberName(app.Approver)))
+		}
+	}
+	return out
 }
 
 func (s *Server) opTeamGrants(ctx context.Context, r policy.Requester, q *Request) Response {
@@ -2625,7 +3153,7 @@ func (s *Server) opTeamGrants(ctx context.Context, r policy.Requester, q *Reques
 	for _, g := range ts.c.Cache().List() {
 		out = append(out, GrantInfo{ID: hex.EncodeToString(g.GrantID[:]), Item: hex.EncodeToString(g.ItemID[:]), Name: hw.CleanText(names[g.ItemID]),
 			Scope: hw.CleanText(g.Scope), V: g.V, Uses: g.Uses, Edit: g.Rights == items.RightsEdit, NotAfter: time.Unix(g.NotAfter, 0).UTC(),
-			Cached: ts.c.Cache().Cached(g.GrantID), Reason: hw.CleanText(ts.c.GrantReason(g))})
+			Cached: ts.c.Cache().Cached(g.GrantID), Reason: hw.CleanText(ts.c.GrantReason(g)), Approvers: grantApprovers(ts, g)})
 	}
 	return okData(out)
 }
@@ -2847,6 +3375,12 @@ type TeamItemInfo struct {
 	V      uint64 `json:"v"`
 	Tier   string `json:"tier"`
 	Author string `json:"author"`
+	// The effective approval policy of the item's scope and tier (§6.5):
+	// approvals needed, the grant ceiling in seconds (0: until revoked)
+	// and whether an approval must give a reason.
+	K              int   `json:"k"`
+	CeilingS       int64 `json:"ceiling_s"`
+	ReasonRequired bool  `json:"reason_required,omitempty"`
 }
 
 // tierName is a tier as team-list reports it: its real name, or
@@ -2873,10 +3407,16 @@ func (s *Server) opTeamList(ctx context.Context, r policy.Requester, q *Request)
 		return teamFail(err)
 	}
 	names := ts.c.Names()
+	st := ts.c.State()
 	out := []TeamItemInfo{}
 	for _, it := range l {
-		out = append(out, TeamItemInfo{ID: hex.EncodeToString(it.ItemID[:]), Name: hw.CleanText(names[it.ItemID]), Scope: hw.CleanText(it.Scope), V: it.V,
-			Tier: tierName(items.Tier(it.Tier)), Author: hw.CleanText(ts.c.MemberName(it.Author))})
+		info := TeamItemInfo{ID: hex.EncodeToString(it.ItemID[:]), Name: hw.CleanText(names[it.ItemID]), Scope: hw.CleanText(it.Scope), V: it.V,
+			Tier: tierName(items.Tier(it.Tier)), Author: hw.CleanText(ts.c.MemberName(it.Author))}
+		if st != nil {
+			p := st.Policy(it.Scope, it.Tier)
+			info.K, info.CeilingS, info.ReasonRequired = int(p.K), int64(effectiveCeiling(st, it.Scope, items.Tier(it.Tier))), p.ReasonRequired
+		}
+		out = append(out, info)
 	}
 	return okData(out)
 }
@@ -2907,6 +3447,12 @@ type TeamStatus struct {
 	// published head at the last sync: not yet co-signed by the
 	// witnesses (client.SyncResult.Waiting; the server's claim).
 	Waiting uint64 `json:"waiting,omitempty"`
+	// Stuck lists every stuck tier on the verified state (P2-7, P2-19):
+	// fewer than k+1 admins, so no new grants.
+	Stuck []string `json:"stuck,omitempty"`
+	// Rerequest lists the held grants a stricter policy dropped since the
+	// unlock (k raised, P2-15): request access again.
+	Rerequest []string `json:"rerequest,omitempty"`
 }
 
 // opTeamStatus answers from memory (no network I/O).
@@ -2930,6 +3476,7 @@ func (s *Server) opTeamStatus(ctx context.Context, r policy.Requester, q *Reques
 			}
 		}
 		slices.Sort(out.AdminOf)
+		out.Stuck = stuckLines(st.Stuck())
 	}
 	if h, at := c.Head(); h != nil {
 		out.LogSize, out.HeadTime, out.LastSync = h.Head.Size, time.Unix(h.Head.Time, 0).UTC(), at
@@ -2947,6 +3494,7 @@ func (s *Server) opTeamStatus(ctx context.Context, r policy.Requester, q *Reques
 	out.Requests, out.Joins = len(in.Requests), len(in.Joins)
 	s.lockMu()
 	out.SyncError = hw.CleanText(ts.lastErr) // B6
+	out.Rerequest = slices.Clone(ts.rerequest)
 	s.mu.Unlock()
 	for _, b := range in.Alarms {
 		a, err := c.VerifyAlarm(b)
@@ -2980,6 +3528,15 @@ func (s *Server) opTeamSync(ctx context.Context, r policy.Requester, q *Request)
 	if res.Waiting > 0 {
 		out["waiting"] = res.Waiting
 	}
+	if len(res.Stuck) > 0 {
+		out["stuck"] = stuckLines(res.Stuck)
+	}
+	if len(res.Rerequest) > 0 {
+		// The lines this sync added (teamSyncNow), naming each grant.
+		s.lockMu()
+		out["rerequest"] = slices.Clone(ts.rerequest[max(0, len(ts.rerequest)-len(res.Rerequest)):])
+		s.mu.Unlock()
+	}
 	return okData(out)
 }
 
@@ -2998,6 +3555,7 @@ func (s *Server) handleTeam(ctx context.Context, r policy.Requester, q *Request)
 		"team-approve": s.opTeamApprove, "team-deny": s.opTeamDeny, "team-revoke": s.opTeamRevoke,
 		"team-grants": s.opTeamGrants, "team-put": s.opTeamPut, "team-get": s.opTeamGet, "team-copy": s.opTeamGet,
 		"team-list": s.opTeamList, "team-reset": s.opTeamReset, "team-requests": s.opTeamRequests,
+		"team-policy": s.opTeamPolicy,
 	}
 	op, ok := ops[q.Op]
 	if !ok {

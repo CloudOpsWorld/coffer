@@ -114,8 +114,9 @@ const (
 	KindTeamJoin    = "team-join"    // asked to join a team with an invite
 	KindTeamFound   = "team-found"   // a step of founding a team
 	KindTeamLog     = "team-log"     // proposed or co-signed another governance change
-	KindTeamSync    = "team-sync"    // the server's log or head was refused (forged, forked, stale)
+	KindTeamSync    = "team-sync"    // the server's log or head was refused (forged, forked, stale), or the stuck tiers changed (Decision stuck)
 	KindTeamAlarm   = "team-alarm"   // a witness alarm arrived (verified), or one was refused
+	KindTeamReshare = "team-reshare" // a re-share job done in the background (Action send or derive; Method: senders, sub-share hashes), or one refused
 	KindTeamReset   = "team-reset"   // removed this vault's team identity (Action: reset, or abandon for an active one)
 	KindItemLock    = "item-lock"    // item lock set, changed or removed (Action says which); a wrong lock password is KindDenied with Action lock-failed
 )
