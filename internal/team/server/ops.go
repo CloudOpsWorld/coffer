@@ -828,6 +828,14 @@ func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Er
 	if have {
 		for _, a := range g.Approvals {
 			if bytes.Equal(a.Signed, b.Signed) {
+				if g.Complete {
+					return nil
+				}
+				// The heal of a crash between storing an approval and
+				// completing, under the gates tick applies.
+				if perr := s.readyToComplete(g, now); perr != nil {
+					return perr
+				}
 				return s.completeGrant(g, now)
 			}
 		}
@@ -951,6 +959,22 @@ func (s *Server) completeGrant(g store.Grant, now time.Time) *proto.Error {
 	return nil
 }
 
+// readyToComplete is the one gate in front of completeGrant for a stored
+// pending grant, shared by tick (completeReady) and a repeated approval
+// (postApproval): the grant is not stale (pendingStale, and the item's
+// current version in the index is the grant's), and the tier takes
+// approvals (items.CheckApprovable: CodeStuck). A grant that fails waits.
+func (s *Server) readyToComplete(g store.Grant, now time.Time) *proto.Error {
+	m := s.idx[g.ItemID]
+	if m == nil || m.ver.V != g.V || s.pendingStale(g, now) {
+		return proto.Errf(proto.CodeNotFound, "approval: no such grant")
+	}
+	if err := items.CheckApprovable(s.cur, m.ver.Scope, m.ver.Tier); err != nil {
+		return itemErr(err, false)
+	}
+	return nil
+}
+
 // completeReady completes every pending grant that holds the approvals it
 // needs already (final review I-2). That happens when the approval that
 // completes a grant is stored but the completion does not finish: a crash
@@ -970,13 +994,10 @@ func (s *Server) completeGrant(g store.Grant, now time.Time) *proto.Error {
 func (s *Server) completeReady(now time.Time) {
 	for _, g := range s.st.PendingGrants() {
 		m := s.idx[g.ItemID]
-		if m == nil || m.ver.V != g.V || s.pendingStale(g, now) {
+		if m == nil || s.readyToComplete(g, now) != nil {
 			continue
 		}
 		if g.Count < max(int(s.cur.Policy(m.ver.Scope, uint8(m.ver.Tier)).K), int(m.def.K)) {
-			continue
-		}
-		if items.CheckApprovable(s.cur, m.ver.Scope, m.ver.Tier) != nil {
 			continue
 		}
 		full, err := s.st.Grant(g.ID)

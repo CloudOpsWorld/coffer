@@ -427,6 +427,75 @@ func TestGrantCrashHeals(t *testing.T) {
 	}
 }
 
+// crashedGrant stores both approvals of a k 2 grant and fails the
+// completion, leaving a pending grant that holds what it needs. It returns
+// the grant id and the completing approval's post body.
+func crashedGrant(t *testing.T) (*fx, [16]byte, []byte) {
+	f, ver := k2(t)
+	rid := f.storeRequest(f.m2, k2Item)
+	nb := f.clk.Now().Add(-time.Minute).Unix()
+	a, aenv, id := f.mkApprovalFor(ver, f.f1, f.m2, rid, nb, 0, items.RightsUse, time.Hour)
+	f.ok(f.sess(f.f1), proto.TypePostApproval, postBody(a, aenv))
+	b, benv, _ := f.mkApprovalFor(ver, f.f2, f.m2, rid, nb, 0, items.RightsUse, time.Hour)
+	body := postBody(b, benv)
+	storeFail = func(op string) bool { return op == "approval-stored" }
+	f.refused(f.sess(f.f2), proto.TypePostApproval, body, proto.CodeInternal)
+	storeFail = nil
+	if g, err := f.s.st.Grant(id); err != nil || g.Complete || len(g.Approvals) != 2 {
+		t.Fatalf("after the crash: %v, complete %v", err, g.Complete)
+	}
+	return f, id, body
+}
+
+// TestRepeatApprovalHealsOnce: a repeat post of the stored completing
+// approval completes a ready grant once, and again changes nothing.
+func TestRepeatApprovalHealsOnce(t *testing.T) {
+	f, id, body := crashedGrant(t)
+	f.ok(f.sess(f.f2), proto.TypePostApproval, body)
+	if g, err := f.s.st.Grant(id); err != nil || !g.Complete {
+		t.Fatalf("the repeat did not complete the grant: %v", err)
+	}
+	f.ok(f.sess(f.f2), proto.TypePostApproval, body)
+	if n := len(f.grantMails(f.m2)); n != 1 {
+		t.Fatalf("%d grant mails", n)
+	}
+	if _, perr := f.fetchW(f.m2, id); perr != nil {
+		t.Fatal(perr)
+	}
+}
+
+// TestRepeatApprovalStuckTierWaits: a repeat post completes a grant only
+// under tick's gates: on a stuck tier it is refused (CodeStuck, as a new
+// approval is) and the grant stays pending, with no notice.
+func TestRepeatApprovalStuckTierWaits(t *testing.T) {
+	f, id, body := crashedGrant(t)
+	f.apply(mkEntry(teamlog.KindScopeAdminRemove, teamlog.ScopeAdminChange{Header: f.header(), Scope: "ops", Key: kid(f.m1)}.Marshal(), f.f1, f.f2))
+	if f.s.cur.Approvable("ops", uint8(items.TierStandard)) {
+		t.Fatal("ops standard is not stuck")
+	}
+	f.refused(f.sess(f.f2), proto.TypePostApproval, body, proto.CodeStuck)
+	if g, err := f.s.st.Grant(id); err != nil || g.Complete {
+		t.Fatalf("a repeat completed a grant of a stuck tier: %v", err)
+	}
+	if n := len(f.grantMails(f.m2)); n != 0 {
+		t.Fatalf("%d grant mails", n)
+	}
+}
+
+// TestRepeatApprovalStaleGrantNotCompleted: a stale pending grant counts as
+// absent (PF-10): a repeat post does not complete it.
+func TestRepeatApprovalStaleGrantNotCompleted(t *testing.T) {
+	f, id, body := crashedGrant(t)
+	SetEpochForTest(t, k2Item, 1, 1)
+	f.refused(f.sess(f.f2), proto.TypePostApproval, body, proto.CodeEpochChanged)
+	if g, err := f.s.st.Grant(id); err == nil && g.Complete {
+		t.Fatal("a repeat completed a stale grant")
+	}
+	if n := len(f.grantMails(f.m2)); n != 0 {
+		t.Fatalf("%d grant mails", n)
+	}
+}
+
 // TestGrantCompletedByTick (final review I-2): the completion of a grant
 // that holds its approvals is retried by tick, without a restart: after a
 // crash right after the last approval was stored, and after the grantee's
