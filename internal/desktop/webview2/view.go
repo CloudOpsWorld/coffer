@@ -317,6 +317,7 @@ func regString(root windows.Handle, path, name string) string {
 var (
 	user32                          = windows.NewLazySystemDLL("user32.dll")
 	procPeekMessageW                = user32.NewProc("PeekMessageW")
+	procPostQuitMessage             = user32.NewProc("PostQuitMessage")
 	procTranslateMessage            = user32.NewProc("TranslateMessage")
 	procDispatchMessageW            = user32.NewProc("DispatchMessageW")
 	procMsgWaitForMultipleObjectsEx = user32.NewProc("MsgWaitForMultipleObjectsEx")
@@ -325,7 +326,7 @@ var (
 // pumpUntil dispatches this thread's window messages until done reports
 // true (checked after each message) or timeout passes.
 func pumpUntil(done func() bool, timeout time.Duration) bool {
-	const pmRemove, qsAllInput, mwmoInputAvailable = 1, 0x04FF, 0x4
+	const pmRemove, qsAllInput, mwmoInputAvailable, wmQuit = 1, 0x04FF, 0x4, 0x0012
 	deadline := time.Now().Add(timeout)
 	var msg [48]byte
 	for !done() {
@@ -334,6 +335,12 @@ func pumpUntil(done func() bool, timeout time.Duration) bool {
 			return false
 		}
 		if r, _, _ := procPeekMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0, pmRemove); r != 0 {
+			if *(*uint32)(unsafe.Pointer(&msg[8])) == wmQuit {
+				// The thread is quitting: hand the quit back to its own
+				// loop (MSG.wParam is the exit code) and stop waiting.
+				procPostQuitMessage.Call(*(*uintptr)(unsafe.Pointer(&msg[16])))
+				return false
+			}
 			procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
 			procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
 			continue

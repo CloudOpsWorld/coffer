@@ -34,6 +34,9 @@ func (a *App) dropPage() {
 	if a.view == nil {
 		return
 	}
+	a.mu.Lock()
+	a.pageUsed = false // a request queued before this is answered to the new page, which ignores it
+	a.mu.Unlock()
 	if err := a.view.Recreate(); err != nil {
 		logf("recreate the page: %v", err)
 	}

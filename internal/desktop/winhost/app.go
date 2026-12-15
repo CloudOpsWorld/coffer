@@ -81,6 +81,7 @@ type App struct {
 	clip      clipboard.Clipboard
 	clipStop  func()
 	events    EventSource // the live event connection, closed by tearDown
+	pageUsed  bool        // the page served a request since it was last dropped
 	done      chan struct{}
 	waitErr   error
 	quitOnce  sync.Once
@@ -313,6 +314,9 @@ func (a *App) worker() {
 			j.fn()
 			continue
 		}
+		a.mu.Lock()
+		a.pageUsed = true
+		a.mu.Unlock()
 		reply := a.br.Handle(j.msg, j.source, true) // WebMessageReceived is the top-level page's
 		if !a.onUI(func() {
 			if a.view != nil {

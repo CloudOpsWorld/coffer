@@ -152,3 +152,47 @@ func processAlive(pid uint32) bool {
 	ev, _ := windows.WaitForSingleObject(h, 0)
 	return ev == uint32(windows.WAIT_TIMEOUT)
 }
+
+// TestEventsResyncDropsUsedPage: when the event connection comes up (or
+// back) after the page was used, a lock may have been missed meanwhile:
+// the page is dropped (fail closed).
+func TestEventsResyncDropsUsedPage(t *testing.T) {
+	fa := &fakeAgent{unlocked: true}
+	ev := newFakeEvents()
+	allow := make(chan struct{})
+	cfg := testConfig(t)
+	cfg.Connect = func() (bridge.Agent, error) { return fa, nil }
+	cfg.Events = func() (EventSource, error) {
+		select {
+		case <-allow:
+			return ev, nil
+		default:
+			return nil, errors.New("not reachable yet")
+		}
+	}
+	a := start(t, cfg)
+	// The page boots and asks status (a request served) with no events.
+	var before []uint32
+	if !eventually(func() bool {
+		var src string
+		a.onUIWait(func() { src = a.view.Source(); before, _ = a.view.RendererPIDs() })
+		return strings.HasSuffix(src, "#vault") && len(before) > 0
+	}) {
+		t.Fatal("page did not reach #vault")
+	}
+	close(allow)
+	for _, pid := range before {
+		if !eventually(func() bool { return !processAlive(pid) }) {
+			t.Fatalf("renderer %d of a page used while events were down still runs after the resync", pid)
+		}
+	}
+	// The new page asks status again and, still unlocked, goes back to
+	// the vault (and the engine is idle before the test's folder goes).
+	if !eventually(func() bool {
+		var src string
+		a.onUIWait(func() { src = a.view.Source() })
+		return strings.HasSuffix(src, "#vault")
+	}) {
+		t.Fatal("no new page after the drop")
+	}
+}

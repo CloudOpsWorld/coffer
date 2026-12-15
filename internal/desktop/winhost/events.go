@@ -68,7 +68,9 @@ func (a *App) watchEvents() {
 			continue
 		}
 		if r.Missed {
-			if after != resync {
+			// Events were lost, or this is a (re)sync: a lock may have
+			// passed unseen. Fail closed if the page may hold anything.
+			if after != resync || a.pageWasUsed() {
 				a.onLocked()
 			}
 			after = r.Seq
@@ -114,6 +116,14 @@ func (a *App) setEvents(s EventSource) bool {
 	}
 	a.events = s
 	return true
+}
+
+// pageWasUsed reports whether the page served a request since it was
+// last dropped (so it may hold something from an unlocked vault).
+func (a *App) pageWasUsed() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.pageUsed
 }
 
 func (a *App) isClosed() bool {
