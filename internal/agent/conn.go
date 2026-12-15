@@ -72,6 +72,7 @@ func (s *Server) serveConn(parent context.Context, c net.Conn) {
 	}
 	// exe stays "" when the OS cannot tell us: Use then refuses grace.
 	cs := &connState{r: policy.Requester{PID: pid, Exe: exe, Chain: ipc.ParentChain(pid, 4)}}
+	defer s.detachApp(cs)
 	in := make(chan []byte, 4)
 	go func() {
 		defer close(in)

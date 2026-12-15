@@ -54,3 +54,32 @@ func (s *Server) opSetAppUnlock(v *vault.Vault, r *policy.Requester, ch change) 
 	}
 	return okData(metaOf(saved))
 }
+
+// attachApp counts cs as an attached app (once): a verified connection
+// that polls ui-events. It stays attached until it closes (ruling P2-5).
+func (s *Server) attachApp(cs *connState) {
+	s.attachMu.Lock()
+	defer s.attachMu.Unlock()
+	if !cs.attached {
+		cs.attached = true
+		s.attachedApps++
+	}
+}
+
+// detachApp ends cs's attachment when its connection closes.
+func (s *Server) detachApp(cs *connState) {
+	s.attachMu.Lock()
+	defer s.attachMu.Unlock()
+	if cs.attached {
+		cs.attached = false
+		s.attachedApps--
+	}
+}
+
+// appAttached reports whether some attached app can answer an unlock
+// request.
+func (s *Server) appAttached() bool {
+	s.attachMu.Lock()
+	defer s.attachMu.Unlock()
+	return s.attachedApps > 0
+}

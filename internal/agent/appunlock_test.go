@@ -5,11 +5,13 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"coffer/internal/audit"
 	"coffer/internal/hw"
+	"coffer/internal/hw/soft"
 	"coffer/internal/vault"
 )
 
@@ -138,5 +140,85 @@ func TestPutKeepsAppUnlock(t *testing.T) {
 	}
 	if !got.AppUnlock {
 		t.Fatal("a rename cleared app-unlock")
+	}
+}
+
+// appSwitch is a fake app identity check: a connection is the app if the
+// switch was on when it was first checked (every test connection has the
+// same executable, so the check is told apart by time).
+type appSwitch struct{ on atomic.Bool }
+
+func withApp(sw *appSwitch) func(*Server) {
+	return func(s *Server) {
+		s.AppVerifier = func(string) error {
+			if sw.on.Load() {
+				return nil
+			}
+			return errors.New("not the app")
+		}
+	}
+}
+
+// appClient dials a connection that passes the identity check and attaches
+// it (one ui-events call, answered at once).
+func (e *env) appClient(t *testing.T, sw *appSwitch) *Client {
+	t.Helper()
+	sw.on.Store(true)
+	defer sw.on.Store(false)
+	c := e.client(t)
+	if _, err := c.UIEvents(^uint64(0)); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestAppAttachedAfterVerifiedPoll(t *testing.T) {
+	sw := &appSwitch{}
+	e := newEnv(t, soft.NewPresence(true), 0, withApp(sw))
+	if e.srv.appAttached() {
+		t.Fatal("attached before any app")
+	}
+	c := e.appClient(t, sw)
+	if !e.srv.appAttached() {
+		t.Fatal("a verified poller is not attached")
+	}
+	c.Close()
+	waitFor(t, "detach", func() bool { return !e.srv.appAttached() })
+}
+
+func TestAppNotAttachedUnverified(t *testing.T) {
+	sw := &appSwitch{}
+	e := newEnv(t, soft.NewPresence(true), 0, withApp(sw))
+	if _, err := e.client(t).UIEvents(^uint64(0)); err != nil {
+		t.Fatal(err)
+	}
+	if e.srv.appAttached() {
+		t.Fatal("an unverified poller attached")
+	}
+}
+
+func TestUIEventsFiltersUnlockForUnverified(t *testing.T) {
+	shortUIWait(t, 200*time.Millisecond)
+	sw := &appSwitch{}
+	e := newEnv(t, soft.NewPresence(true), 0, withApp(sw))
+	app, other := e.appClient(t, sw), e.client(t)
+	start, err := other.UIEvents(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.srv.ui.emitUnlock("unlock-request", UnlockRequest{ID: "x", Item: "id1", Field: "password", Channel: "git"})
+	r, err := other.UIEvents(start.Seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Events) != 0 || r.Seq != start.Seq+1 {
+		t.Fatalf("unverified poller: %+v (start %d)", r, start.Seq)
+	}
+	r, err = app.UIEvents(start.Seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Events) != 1 || r.Events[0].Kind != "unlock-request" || r.Events[0].Unlock == nil || r.Events[0].Unlock.ID != "x" {
+		t.Fatalf("app poller: %+v", r)
 	}
 }

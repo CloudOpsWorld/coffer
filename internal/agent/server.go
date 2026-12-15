@@ -63,6 +63,11 @@ type Server struct {
 	// of desktop spec §10.8 (verifyApp): nil for the real check. It gets a
 	// peer's executable path and returns nil only for the installed app.
 	AppVerifier func(exe string) error
+
+	// attachMu guards attachedApps: the connections that passed the app
+	// identity check and made a ui-events call (ruling P2-5).
+	attachMu     sync.Mutex
+	attachedApps int
 	// Events (optional) delivers OS lock events: on hw.EventScreenLock or
 	// hw.EventSleep the vault is locked (keyed lock event, Method = the
 	// event). Notes and PresenceName describe the hardware selection for

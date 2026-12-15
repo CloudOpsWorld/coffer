@@ -79,7 +79,7 @@ func (s *Server) handle(ctx context.Context, cs *connState, q *Request) Response
 	case "status":
 		return s.opStatus()
 	case "ui-events": // like status: not activity
-		return s.opUIEvents(ctx, q)
+		return s.opUIEvents(ctx, cs, q)
 	case "ui-capture":
 		return s.opUICapture(r, q)
 	case "unlock":

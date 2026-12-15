@@ -172,10 +172,30 @@ var detailCodes = []error{ErrAuditTampered, ErrLockedOut, ErrDeviceUnavailable, 
 // Status describes the agent.
 // UIEvent is one change the desktop app shows: "locked", "unlocked", or
 // "items-changed" with the item IDs. It never carries a name or a value.
+//
+// unlock-request and unlock-ended (desktop spec §10) carry Unlock and reach
+// only connections that pass the app identity check; other pollers skip
+// them (their Seq still advances).
 type UIEvent struct {
-	Seq   uint64   `json:"seq"`
-	Kind  string   `json:"kind"`            // "locked" | "unlocked" | "items-changed"
-	Items []string `json:"items,omitempty"` // item IDs, for items-changed
+	Seq    uint64         `json:"seq"`
+	Kind   string         `json:"kind"`             // "locked" | "unlocked" | "items-changed" | "unlock-request" | "unlock-ended"
+	Items  []string       `json:"items,omitempty"`  // item IDs, for items-changed
+	Unlock *UnlockRequest `json:"unlock,omitempty"` // unlock-request; unlock-ended carries only its ID
+}
+
+// UnlockRequest is a held SSH or git request for an item with app-unlock
+// (desktop spec §10.3; ruling P2-10): IDs and display metadata, never a
+// secret or a reason text. The app answers with unlock-once or
+// unlock-cancel naming ID.
+type UnlockRequest struct {
+	ID          string   `json:"id"`                     // 32 hex characters
+	Item        string   `json:"item,omitempty"`         // item ID
+	Field       string   `json:"field,omitempty"`        // the locked field
+	Channel     string   `json:"channel,omitempty"`      // "ssh" | "git"
+	Chain       []string `json:"chain,omitempty"`        // the requester, then its parents (display names)
+	Host        string   `json:"host,omitempty"`         // ssh: the destination host key fingerprint ("" = unbound)
+	Forwarded   bool     `json:"forwarded,omitempty"`    // ssh: a forwarded agent connection
+	SecondsLeft int      `json:"seconds_left,omitempty"` // until the hold ends
 }
 
 // UIEvents answers ui-events.
