@@ -1973,9 +1973,9 @@ has not been built; it is not a claim that the risk is covered.
 | An approved person copies or photographs a secret during their grant | Grants are short: `sensitive` at most 7 days (refused above it by the CLI, the agent and the server); `approve` gives one use by default (ruling R34), and `--unlimited` needs an explicit flag and prints a warning. `sensitive` approvals must carry a reason (refused without one by the client and the server; the reason is encrypted, so the server checks only that one is present, §53). Every use raises a presence prompt and is audited on the member's device and, best effort, on the server. `coffer team copy` puts the value on the clipboard and clears it after 30 s (§28 applies). | Use without display (SSH, git, TOTP from a team item), alerts (spec §11.2), the `top` tier and its rotation flag |
 | Malware on an approved person's computer during use | Items are decrypted only for a use, after the presence prompt; a lock wipes the team secrets the agent holds (§52). | Screen-capture exclusion (project 3). Malware that can read the screen or the agent's memory sees the secret. |
 | A modified coffer keeps `D_v` past expiry | Every edit creates a new version with new `D` and `a` (spec §6.3), and the server releases `W_v` only against a valid grant for that version, so a kept `D_v` opens only the versions that were current during the grant. | — |
-| An admin plus the server host | With `k` = 1 (the default for `standard` and `sensitive`): not held (§45). The admins can set `k` ≥ 2 per scope and tier (`coffer team policy set SCOPE TIER --k N`); then one admin holds one Shamir share, useless alone, and the server releases `W_v` only after `k` admins approved (§45, §54). | Lowering `k` again (needs the security-key check of plan 3, §57) |
+| An admin plus the server host | With `k` = 1 (the default for `standard` and `sensitive`): not held (§45). The admins can set `k` ≥ 2 per scope and tier (`coffer team policy set SCOPE TIER --k N`). For a version **written after** that (shares of `K` ≥ 2), one admin holds one Shamir share, useless alone, and the server releases `W_v` only after `k` admins approved (§45, §54). A version written while `k` was 1 stays exposed to anyone who was an admin then until it is edited (`coffer team edit`): raising `k` and re-share do not change its `a_v` (§45, §57). | Lowering `k` again (needs the security-key check of plan 3, §57); re-versioning existing items automatically |
 | `k` admins collude, or an admin approves an accomplice | With `k` = 1 one admin approves alone; with `k` ≥ 2, `k` distinct admins must each approve (none of them the grantee). Every request, approval, revocation and log entry is signed by its author and attributed; each admin's fingerprint comparison at an admission is audited locally and sent to the server as a signed event. A new member needs two admins (spec §9.1). | Alerts and audit reports |
-| A removed admin keeps an old share | The admins' agents re-share every current version to the admins in the verified state (§55), and the server then deletes the old epoch's shares. With `k` = 1 a share is `a_v` itself, so a removed admin who kept it still holds `a_v`; with `k` ≥ 2 a kept share is useless without `k` − 1 other shares of the same epoch (§56). An edit makes a new version whose `a` is split to the current admins only. | Bulk rotation (spec §6.5): with `k` = 1, until an item is edited, its current version stays openable by a removed admin who kept `a_v` and obtains its `W_v` (for example from a colluding grantee or the server host) |
+| A removed admin keeps an old share | The admins' agents re-share every current version to the admins in the verified state (§55), and the server then deletes the old epoch's shares. With `k` = 1 a share is `a_v` itself, so a removed admin who kept it still holds `a_v`, also after a re-share to `K` ≥ 2 (re-share keeps `a_v`); a kept share of an epoch with `K` ≥ 2 is useless without `K` − 1 other shares of the same epoch (§56). Only an edit makes a new version whose `a` is new and split to the current admins only: edit each affected item after removing an admin for compromise. | Bulk rotation (spec §6.5): until an item is edited, a version that ever had a `K` = 1 epoch stays openable by an admin of that time who kept `a_v` and obtains its `W_v` (for example from a colluding grantee or the server host) |
 | Someone is coerced into unlocking | Per-use audit; short grants. | The emergency stop (spec §11.3; ruling R12) |
 | A recipient copies a team item with a modified coffer | A member gets only what was granted to them, and every grant is audited. | Must-lock and no-reshare (spec §8) are not in this release |
 | A witness operator, or the server colluding with witnesses | A witness sees the team log in the clear (names, roles, public keys) and the current knock key, never item data (§43). A split view needs the server and a quorum of witnesses together; each client's anchor refuses a log that does not extend the one it accepted. | Client gossip of heads (so split views are detected without one client seeing both branches) |
@@ -2018,12 +2018,34 @@ the server is the second party (spec §6.3). So, at `k` = 1:
 
 **Raising `k` is the control, and it exists**: `coffer team policy set
 SCOPE TIER --k N` (proposed by one admin, co-signed by a second; `N` from
-1 to the scope's admins minus one). With `k` ≥ 2 the rows above change:
+1 to the scope's admins minus one). For a version whose `a_v` was split
+with `K` ≥ 2 **from the start** (written, or edited, after `k` was
+raised), the rows above change as below.
 
-| Rule, with `k` ≥ 2 | Against one dishonest admin or a modified coffer | Against an admin plus the server host | Against `k` admins plus the server host |
+**Versions written while `k` was 1 are not covered by this table until
+they are edited.** Re-share moves shares but never changes `a_v` (§55),
+and at `K` = 1 every admin of that time held `a_v` itself. So for such a
+version:
+
+- until its re-share to the new `k` completes, it still has a `K` = 1
+  epoch, and "an admin cannot open without `k` − 1 other admins" is only
+  the server's count of approvals (max(`k`, `K`), §54): an admin plus the
+  server host can open it, as in the `k` = 1 table above;
+- after the re-share, anyone who was an admin while it was at `K` = 1
+  (including an admin removed since) may still know `a_v`, and with
+  `W_v` opens it.
+
+**What to do (controller ruling, §54):** after raising `k`, and after
+removing an admin for compromise, create a new version of each affected
+item (`coffer team edit SCOPE/NAME --from ITEM`, rotating the credential
+if it may have been read). The new version has a new `D_v` and `a_v`,
+split `k`-of-N to the current admins. Until then the guarantee for the
+older versions is a server check only.
+
+| Rule, for a version shared with `K` ≥ 2 from the start | Against one dishonest admin or a modified coffer | Against an admin plus the server host | Against `k` admins plus the server host |
 |---|---|---|---|
 | A member without a grant cannot open | cryptographic | cryptographic (one share and `W_v` do not give `a_v`) | **not held** |
-| An admin cannot open without `k` − 1 other admins | cryptographic (one share is useless alone, ruling P2-2) | cryptographic | **not held** |
+| An admin cannot open without `k` − 1 other admins | cryptographic (one share of an epoch with `K` ≥ 2 is useless alone, ruling P2-2) | cryptographic | **not held** |
 | A grant needs `k` distinct admins | server-enforced for `W_v` (the server counts max(policy `k` now, the epoch's `K`) distinct valid approvals, §54) and cryptographic for `a_v` (the grantee combines one share from each approval) | cryptographic for `a_v`: the host can withhold or release `W_v` but cannot make the missing shares | **not held** |
 
 `k` admins who collude can always open an item: that is what `k` means.
@@ -2456,6 +2478,14 @@ approvals (`coffer team policy SCOPE` shows it):
   the current policy next to the proposed one. If the CLI cannot fetch
   that description it refuses to co-sign: a change that was not shown is
   never co-signed.
+- **Raising `k` does not re-key existing versions (controller ruling,
+  Task 12 review).** Re-share redistributes the same `a_v`, so a version
+  that had a `K` = 1 epoch keeps its exposure to the admins of that time
+  (§45, §56). This is a documented limit of plan 2, not a code change:
+  after raising `k`, or after removing an admin for compromise, admins
+  must create a new version of each affected item (`coffer team edit`) to
+  get the `k`-of-N guarantee for it; until then the guarantee for the
+  older versions is a server check.
 - **Refusals before the prompt.** An approval that would be refused
   anyway (a stuck tier, a grant that is complete already, a second
   approval of your own, terms that differ from the pending grant's) is
@@ -2532,10 +2562,17 @@ elsewhere:
   against a valid grant to the grantee (so they need a colluding grantee
   or the server host). Edit the item to make a new version: its `a` is
   split to the current admins only.
-- **`k` ≥ 2:** one share is useless alone. A removed admin needs
-  `K` − 1 other shares **of the same epoch** (from other current or
-  former holders of that epoch) plus `W_v`. Shares of different epochs
-  do not combine: each re-share draws a new polynomial.
+- **Shares of an epoch with `K` ≥ 2:** one share is useless alone. A
+  removed admin needs `K` − 1 other shares **of the same epoch** (from
+  other current or former holders of that epoch) plus `W_v`. Shares of
+  different epochs do not combine: each re-share draws a new polynomial.
+- **But re-share keeps `a_v`.** If the version ever had a `K` = 1 epoch
+  while the removed person was an admin (it was written while `k` was 1,
+  and `k` was raised later), they held `a_v` itself, and a later re-share
+  to `K` ≥ 2 does not take that away. Only a new version does: after
+  removing an admin for compromise, edit each item of their scopes
+  (`coffer team edit`), rotating the credential where it may have been
+  read.
 - Approval reasons sealed to a removed admin while they were an admin
   stay readable by them (§53).
 - Grants the removed admin approved end with the removal (§54); grants
@@ -2561,9 +2598,15 @@ elsewhere:
   (`coffer team sync` and `coffer team status`: "the item's policy now
   needs more approvals than it has; request access again"). Members
   request again, and `k` admins approve.
-- **The shares follow at the next re-share.** Existing versions keep their
-  epoch's `K` until the admins' agents re-share them to the new `k`
-  (§55); a grant still needs max(`k`, `K`) approvals meanwhile.
+- **The shares follow at the next re-share, but `a_v` does not change.**
+  Existing versions keep their epoch's `K` until the admins' agents
+  re-share them to the new `k` (§55); a grant still needs max(`k`, `K`)
+  approvals meanwhile. Re-share never changes `a_v`, so every admin of
+  the time a version was at `K` = 1 keeps `a_v` of it. **After raising
+  `k`, create a new version of each affected item (`coffer team edit`)**:
+  only a version written after the raise has the `k`-of-N guarantee in
+  §45; older versions have the server's check only (controller ruling,
+  §54).
 - **A change cannot leave too few admins.** A removal of an admin or a
   scope admin, or a policy change, that would leave a (scope, tier) with
   fewer than `k` admins is refused (ruling P2-7); one that leaves `k`

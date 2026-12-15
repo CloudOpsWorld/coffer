@@ -1661,6 +1661,10 @@ type Opened struct {
 // password since changed, say) is never served as if it were current, and
 // the member is told to request access again. Without a ListItems (no
 // network, say) only the grant's own version is known, and it opens.
+//
+// When the server refuses the picked grant for good (spent, revoked or
+// ended), that grant is dropped and the member's next grant for the item
+// is tried; with none left, the last refusal is returned.
 func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
 	var dropped error
 	// Each round that goes on drops one grant from the cache: at most one
