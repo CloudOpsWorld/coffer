@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -27,6 +28,8 @@ const (
 	formatVersion = 1
 	prefixLen     = len(magic) + 1 + 4
 	maxHeaderLen  = 1 << 20
+	// maxBodyLen is the largest sealed body the u32 bodyLen field holds.
+	maxBodyLen = math.MaxUint32
 
 	vaultIDLen = 16
 	saltLen    = 16
@@ -187,15 +190,23 @@ type lockJSON struct {
 
 func formatErr(why string) error { return fmt.Errorf("%w: %s", ErrFormat, why) }
 
-// encodeFile assembles the on-disk layout.
-func encodeFile(hdr, sealedBody []byte) []byte {
+// encodeFile assembles the on-disk layout. It refuses a header parseFile
+// would refuse and a body too long for its u32 length field (which would
+// otherwise be written truncated), so it never writes a file it cannot read.
+func encodeFile(hdr, sealedBody []byte) ([]byte, error) {
+	if len(hdr) == 0 || len(hdr) > maxHeaderLen {
+		return nil, formatErr("bad header length")
+	}
+	if len(sealedBody) > maxBodyLen {
+		return nil, formatErr("body too large")
+	}
 	out := make([]byte, 0, prefixLen+len(hdr)+4+len(sealedBody))
 	out = append(out, magic...)
 	out = append(out, formatVersion)
 	out = binary.BigEndian.AppendUint32(out, uint32(len(hdr)))
 	out = append(out, hdr...)
 	out = binary.BigEndian.AppendUint32(out, uint32(len(sealedBody)))
-	return append(out, sealedBody...)
+	return append(out, sealedBody...), nil
 }
 
 // parseFile splits and validates the layout and header. It returns the

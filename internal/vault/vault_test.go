@@ -434,7 +434,7 @@ func TestItemSwapImpossible(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(b.path, encodeFile(hdrB, bodyA), 0o600); err != nil {
+	if err := os.WriteFile(b.path, mustEncodeFile(t, hdrB, bodyA), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Open(b.path, pass, b.be, b.ctr); !errors.Is(err, ErrFormat) {
@@ -477,7 +477,7 @@ func TestBodyRollbackWithinSameVaultRefused(t *testing.T) {
 	cur, _ := os.ReadFile(e.path)
 	_, _, oldBody, _ := parseFile(old)
 	_, curHdr, _, _ := parseFile(cur)
-	os.WriteFile(e.path, encodeFile(curHdr, oldBody), 0o600)
+	os.WriteFile(e.path, mustEncodeFile(t, curHdr, oldBody), 0o600)
 	if _, err := Open(e.path, pass, e.be, e.ctr); !errors.Is(err, ErrFormat) {
 		t.Fatalf("err = %v, want ErrFormat", err)
 	}

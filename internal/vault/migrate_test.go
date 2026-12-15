@@ -78,7 +78,7 @@ func editBody(t *testing.T, path string, vdk []byte, edit func(m map[string]any)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, encodeFile(hb, ns), 0o600); err != nil {
+	if err := os.WriteFile(path, mustEncodeFile(t, hb, ns), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }

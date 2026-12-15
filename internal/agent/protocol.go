@@ -490,14 +490,22 @@ func (l *lineReader) wipe() {
 	secmem.Wipe(l.line[:cap(l.line)])
 }
 
+// errMsgTooLarge: writeMsg was given a message over maxResponse.
+var errMsgTooLarge = errors.New("agent: message too large to send")
+
 // writeMsg writes v (whose own secret field must be nil) as one JSON line,
 // splicing in "secret":"<base64>" by hand. encoding/json's pooled encode
 // buffers are never wiped, so secret bytes must not pass through them; the
-// line is built in a private buffer that is wiped after the write.
+// line is built in a private buffer that is wiped after the write. A
+// message no reader accepts (over maxResponse, the largest line either side
+// reads) is refused before anything is allocated or written.
 func writeMsg(w io.Writer, v any, secret []byte) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
+	}
+	if len(b) > maxResponse || len(secret) > maxResponse {
+		return errMsgTooLarge
 	}
 	enc := base64.StdEncoding
 	buf := make([]byte, 0, len(b)+enc.EncodedLen(len(secret))+16)

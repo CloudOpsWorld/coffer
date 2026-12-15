@@ -16,6 +16,9 @@ var ErrAuth = errors.New("sym: authentication failed")
 const (
 	keyLen   = 32
 	nonceLen = 12
+	// maxPlaintext is AES-GCM's own limit for one message under one nonce
+	// (NIST SP 800-38D: 2^39-256 bits); crypto/cipher panics past it.
+	maxPlaintext = (1<<32 - 2) * aes.BlockSize
 )
 
 func newGCM(key []byte) (cipher.AEAD, error) {
@@ -30,11 +33,15 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 }
 
 // Seal encrypts plaintext with AES-256-GCM under key, binding aad. The random
-// 12-byte nonce is prepended to the returned ciphertext.
+// 12-byte nonce is prepended to the returned ciphertext. A plaintext over
+// AES-GCM's limit is refused with an error.
 func Seal(key, plaintext, aad []byte) ([]byte, error) {
 	g, err := newGCM(key)
 	if err != nil {
 		return nil, err
+	}
+	if len(plaintext) > maxPlaintext {
+		return nil, errors.New("sym: plaintext too large for AES-GCM")
 	}
 	out := make([]byte, nonceLen, nonceLen+len(plaintext)+g.Overhead())
 	if _, err := rand.Read(out); err != nil {
