@@ -18,6 +18,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/netip"
 	"os"
@@ -44,13 +45,86 @@ type teamAgent interface {
 	Close() error
 }
 
-// teamConnect returns a client to the agent (starting it if needed).
-var teamConnect = func(e *Env) (teamAgent, error) {
+// teamDial returns a client to the agent (starting it if needed); tests
+// replace it.
+var teamDial = func(e *Env) (teamAgent, error) {
 	c, err := connect(e)
 	if err != nil {
 		return nil, err
 	}
 	return c, nil
+}
+
+// teamConnect returns a client to the agent that shows, before each team
+// op with a presence prompt, what that prompt will confirm (shownAgent).
+func teamConnect(e *Env) (teamAgent, error) {
+	c, err := teamDial(e)
+	if err != nil {
+		return nil, err
+	}
+	return &shownAgent{teamAgent: c, e: e}, nil
+}
+
+// shownOps are the team ops whose presence prompt's reason can be longer
+// than the OS prompt shows (hw.PromptReasonMax): before each, the agent's
+// team-preview of the prompt is printed in full. The rest (put, get, copy)
+// name what they confirm in the prompt's item and a reason that fits.
+var shownOps = map[string]bool{
+	"team-found-start": true, "team-found-join": true, "team-found-finish": true, "team-invite": true,
+	"team-invite-cancel": true, "team-join": true, "team-reset": true, "team-admit": true, "team-propose": true,
+	"team-cosign": true, "team-approve": true, "team-revoke": true,
+}
+
+// shownAgent runs each shownOps op in two steps: team-preview, whose
+// answer (what the agent will confirm and sign, as the agent computes it)
+// is printed to stderr, then the op with Args "shown" set to the
+// preview's digest, so that the agent refuses before its prompt if what
+// it would confirm is not what was printed. An agent that cannot preview
+// (an older one) is not asked to run the op at all.
+type shownAgent struct {
+	teamAgent
+	e *Env
+}
+
+func (c *shownAgent) Team(op string, args map[string]string, secret []byte, out any) ([]byte, error) {
+	if !shownOps[op] {
+		return c.teamAgent.Team(op, args, secret, out)
+	}
+	a := map[string]string{"op": op}
+	for k, v := range args {
+		if k != "op" && k != "shown" {
+			a[k] = v
+		}
+	}
+	var p agent.PromptPreview
+	if _, err := c.teamAgent.Team("team-preview", a, secret, &p); err != nil {
+		return nil, err // refused before its prompt, or an agent without team-preview
+	}
+	if p.Digest == "" {
+		return nil, errors.New("not asking the agent to confirm: it did not show what its prompt would confirm " +
+			"(an older agent? run `coffer agent stop`, then try again)")
+	}
+	printPreview(c.e, p)
+	a = maps.Clone(args)
+	if a == nil {
+		a = map[string]string{}
+	}
+	a["shown"] = p.Digest
+	b, err := c.teamAgent.Team(op, a, secret, out)
+	if errors.Is(err, agent.ErrConflict) {
+		err = fmt.Errorf("%w (what it would confirm is no longer what is printed above, or changed during the prompt; "+
+			"nothing was confirmed: run the command again)", err)
+	}
+	return b, err
+}
+
+// printPreview prints what the next presence prompt confirms, in full.
+func printPreview(e *Env, p agent.PromptPreview) {
+	fmt.Fprintln(e.Stderr, "Confirm in the prompt that follows only if this is what you mean (the prompt shows the start of it):")
+	fmt.Fprintf(e.Stderr, "  %s: %s\n", clean(p.Item), clean(p.Reason))
+	for _, d := range p.Details {
+		fmt.Fprintf(e.Stderr, "    %s\n", clean(d))
+	}
 }
 
 type teamSub struct {
@@ -93,11 +167,11 @@ func init() {
 			"list the effective approval policies (approvals needed, grant ceiling, reason required, admins) of your scopes, " +
 				"and the tiers stuck for want of admins", teamPolicy},
 		{"pending", "", "list the proposed changes waiting for a second admin", teamSimple("team-pending", teamPrintPending)},
-		{"cosign", "ID", "co-sign a proposed change (the change, a policy shown as current and proposed, is printed and shown in the confirmation prompt)", teamCosign},
+		{"cosign", "ID", "co-sign a proposed change (the change, a policy shown as current and proposed, is printed before the confirmation prompt, which shows only its start)", teamCosign},
 		{"add", "SCOPE/NAME --tier standard|sensitive --from PERSONAL-ITEM",
 			"share a copy of a personal item's fields as a new team item (each secret field of PERSONAL-ITEM is released once)", teamAdd},
 		{"edit", "SCOPE/NAME --from PERSONAL-ITEM", "write a new version of a team item from a personal item's fields", teamEdit},
-		{"list", "[SCOPE]", "list the team items in your scopes (no secrets)", teamList},
+		{"list", "[SCOPE]", "list the team items in your scopes (no secrets); marks versions written while k was 1", teamList},
 		{"requests", "", "list the access requests waiting for an admin, with the approvals a pending one has so far (\"approved 1/2 by NAME\")",
 			teamSimple("team-requests", teamPrintRequests)},
 		{"request", "SCOPE/NAME --for DUR [--reason R]",
@@ -623,8 +697,11 @@ func teamFoundStart(e *Env, args []string) error {
 	if err != nil {
 		return err
 	}
+	var mine struct {
+		Fingerprint string `json:"fingerprint"`
+	}
 	fc, err := teamDo(e, "team-found-start", map[string]string{"team": *team, "name": *as, "server": addr,
-		"node": base64.StdEncoding.EncodeToString(node), "witnesses": strings.Join(keys, ","), "quorum": strconv.Itoa(*quorum)}, secret, nil)
+		"node": base64.StdEncoding.EncodeToString(node), "witnesses": strings.Join(keys, ","), "quorum": strconv.Itoa(*quorum)}, secret, &mine)
 	if err != nil {
 		o.abort()
 		return err
@@ -632,6 +709,7 @@ func teamFoundStart(e *Env, args []string) error {
 	if err := o.write(e, fc, "founding code", "this vault now holds an unfinished team identity: remove it with `coffer team reset`"); err != nil {
 		return err
 	}
+	printOwnFingerprint(e, mine.Fingerprint, "the second founder")
 	fmt.Fprintln(e.Stdout, "Give the founding code to the second founder privately. They run `coffer team found join FILE --as NAME`,")
 	fmt.Fprintln(e.Stdout, "and you then run `coffer team found finish ANSWER-FILE` with the answer they give back.")
 	return nil
@@ -657,7 +735,10 @@ func teamFoundJoin(e *Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	ans, err := teamDo(e, "team-found-join", map[string]string{"name": *as}, code, nil)
+	var mine struct {
+		Fingerprint string `json:"fingerprint"`
+	}
+	ans, err := teamDo(e, "team-found-join", map[string]string{"name": *as}, code, &mine)
 	if err != nil {
 		o.abort()
 		return err
@@ -665,8 +746,17 @@ func teamFoundJoin(e *Env, args []string) error {
 	if err := o.write(e, ans, "founder's answer", "this vault now holds an unfinished team identity: remove it with `coffer team reset`"); err != nil {
 		return err
 	}
+	printOwnFingerprint(e, mine.Fingerprint, "the first founder")
 	fmt.Fprintln(e.Stdout, "Give the answer to the first founder privately; they run `coffer team found finish FILE`.")
 	return nil
+}
+
+// printOwnFingerprint prints this founder's new identity fingerprint, for
+// the other founder to compare with the one their prompt confirms.
+func printOwnFingerprint(e *Env, fp, other string) {
+	if fp != "" {
+		fmt.Fprintf(e.Stdout, "Your fingerprint: %s\n    read it out to %s, who compares it before confirming.\n", clean(fp), other)
+	}
 }
 
 func teamFoundFinish(e *Env, args []string) error {
@@ -737,6 +827,7 @@ func teamPrintStatus(e *Env, c teamAgent) error {
 	row("clock:", st.Clock)
 	row("inbox:", fmt.Sprintf("%d access requests, %d join requests", st.Requests, st.Joins))
 	row("grants:", strconv.Itoa(st.Grants))
+	row("k=1-era versions:", kOneEraSummary(st))
 	if err := tw.Flush(); err != nil {
 		return err
 	}
@@ -750,7 +841,32 @@ func teamPrintStatus(e *Env, c teamAgent) error {
 		}
 	}
 	printRerequest(e, st.Rerequest)
+	if len(st.KOneEra) > 0 {
+		fmt.Fprintln(e.Stdout, "Written while k was 1, as the server reports it (every admin of that time held the key; raising k did not take it away): "+
+			"write a new version with `coffer team edit`:")
+		for _, s := range st.KOneEra {
+			fmt.Fprintf(e.Stdout, "  %s\n", clean(s))
+		}
+	}
 	return nil
+}
+
+// kOneEraSummary is status's k=1-era line. Without an item list since the
+// unlock (or from an older agent, which sends none) it says "not
+// checked", never "none".
+func kOneEraSummary(st agent.TeamStatus) string {
+	if !st.ItemsChecked {
+		return "not checked (run `coffer team list` first)"
+	}
+	// The server's claim (BornK), not verified: never said as a fact.
+	s := "none reported by the server (its claim, not verified)"
+	if n := len(st.KOneEra); n > 0 {
+		s = fmt.Sprintf("%d reported by the server (listed below)", n)
+	}
+	if st.KOneEraUnknown > 0 {
+		s += fmt.Sprintf("; %d item(s) unknown (the server did not say)", st.KOneEraUnknown)
+	}
+	return s
 }
 
 // printRerequest says which grants a stricter policy dropped: the member
@@ -1323,7 +1439,7 @@ func teamList(e *Env, args []string) error {
 		return err
 	}
 	tw := tabwriter.NewWriter(e.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "ITEM\tID\tTIER\tVERSION\tAUTHOR")
+	fmt.Fprintln(tw, "ITEM\tID\tTIER\tVERSION\tAUTHOR\tNOTE")
 	for _, it := range l {
 		if len(pos) == 1 && it.Scope != pos[0] {
 			continue
@@ -1332,9 +1448,25 @@ func teamList(e *Env, args []string) error {
 		if name == "" {
 			name = "(name not known here)"
 		}
-		fmt.Fprintf(tw, "%s/%s\t%s\t%s\t%d\t%s\n", clean(it.Scope), clean(name), clean(it.ID), clean(it.Tier), it.V, clean(it.Author))
+		fmt.Fprintf(tw, "%s/%s\t%s\t%s\t%d\t%s\t%s\n", clean(it.Scope), clean(name), clean(it.ID), clean(it.Tier), it.V, clean(it.Author),
+			kOneEraNote(it))
 	}
 	return tw.Flush()
+}
+
+// kOneEraNote marks a version written while its tier's k was 1, in a tier
+// whose k is above 1 now: every admin of that time held its key, and
+// raising k did not take that away (known limitations §57). A version
+// whose k when written is unknown (an older agent or server) is marked
+// so, never left blank as if safe.
+func kOneEraNote(it agent.TeamItemInfo) string {
+	switch era, known := it.KOneEra(); {
+	case !known:
+		return "k when written unknown"
+	case era:
+		return "written at k=1 (server says): edit it (team edit)"
+	}
+	return ""
 }
 
 // ---- access ----

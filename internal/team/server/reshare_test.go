@@ -843,3 +843,104 @@ func TestGrantOfUnrecordedEpoch(t *testing.T) {
 		t.Fatalf("grant of an epoch in progress: %v", perr)
 	}
 }
+
+// TestListItemsBornK: ListItems reports the K of each current version's
+// epoch 0. A version written at k 1 keeps BornK 1 after it is re-shared to
+// K 2 (a re-share never changes a_v), after a restart too; a version
+// written at k 2 has BornK 2; a version the job index lacks is 0
+// (unknown), never a K.
+func TestListItemsBornK(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	f.scopeAdmin(f.m1, "ops", true)
+	old := f.putItem(rsItem, "ops", items.TierStandard)
+	f.setPolicy("ops", items.TierStandard, 2)
+	f.runJob(old)
+	if def := f.checkEpoch(old, 1, []*identity.Identity{f.f1, f.f2, f.m1}, nil); def.K != 2 {
+		t.Fatalf("re-shared K %d", def.K)
+	}
+	born2 := [16]byte{0x7f}
+	f.putItem(born2, "ops", items.TierStandard)
+	list := func() map[[16]byte]uint8 {
+		t.Helper()
+		l, err := proto.UnmarshalItemList(f.ok(f.sess(f.f1), proto.TypeListItems, proto.ListItems{}.Marshal()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[[16]byte]uint8{}
+		for _, it := range l.Items {
+			out[it.ItemID] = it.BornK
+		}
+		return out
+	}
+	want := map[[16]byte]uint8{rsItem: 1, born2: 2}
+	if got := list(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("born K %v, want %v", got, want)
+	}
+	f.reopen()
+	if got := list(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("after a restart: born K %v, want %v", got, want)
+	}
+	f.s.mu.Lock()
+	delete(f.s.idx, born2)
+	f.s.mu.Unlock()
+	if got := list(); got[born2] != 0 || got[rsItem] != 1 {
+		t.Fatalf("an item missing from the index: born K %v, want 0 (unknown)", got)
+	}
+}
+
+// TestReshareGateSkipsDeletedScope pins the §58 ruling on deleted scopes:
+// a deleted scope's items get no re-share (DefFor has no admins for it),
+// so the gate does not count them, and team-admin removals that strand
+// such a version's epoch are accepted. Counting them would refuse every
+// removal of a holder until the scope is re-created, a re-share no admin
+// can start while it is deleted. Re-created, the scope's version is short
+// of holders who are admins: no sender set can be frozen, and only a new
+// version (team edit) recovers it, an availability loss only.
+func TestReshareGateSkipsDeletedScope(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	teamAdmin := func(id *identity.Identity, add bool, signers ...*identity.Identity) {
+		t.Helper()
+		kind := teamlog.KindTeamAdminAdd
+		if !add {
+			kind = teamlog.KindTeamAdminRemove
+		}
+		f.apply(mkEntry(kind, teamlog.TeamAdminChange{Header: f.header(), Key: kid(id)}.Marshal(), signers...))
+	}
+	teamAdmin(f.m1, true, f.f1, f.f2)
+	f.setPolicy("eng", items.TierStandard, 2) // eng: no members, admins f1, f2, m1
+	ver := f.putItem(rsItem, "eng", items.TierStandard)
+	if ver.Def.K != 2 || len(ver.Def.Holders) != 3 {
+		t.Fatalf("def K %d, %d holders", ver.Def.K, len(ver.Def.Holders))
+	}
+	f.apply(mkEntry(teamlog.KindScopeDelete, teamlog.ScopeChange{Header: f.header(), Scope: "eng"}.Marshal(), f.f1, f.f2))
+	if _, ok := f.jobFor(f.f1, rsItem); ok {
+		t.Fatal("a re-share job for a deleted scope's item")
+	}
+	teamAdmin(f.m2, true, f.f1, f.f2)
+	teamAdmin(f.m1, false, f.f1, f.f2) // holders who are admins: f1, f2
+	teamAdmin(f.f2, false, f.f1, f.m2) // f1 only, below K 2: not refused
+	// Re-created: admins f1 and m2, k 2 inherited (a stuck tier).
+	f.apply(mkEntry(teamlog.KindScopeCreate, teamlog.ScopeChange{Header: f.header(), Scope: "eng"}.Marshal(), f.f1, f.m2))
+	if p := f.s.cur.Policy("eng", uint8(items.TierStandard)); p.K != 2 {
+		t.Fatalf("re-created eng's k %d", p.K)
+	}
+	f.s.mu.Lock()
+	m := f.s.idx[rsItem]
+	n := adminHolders(f.s.cur, "eng", m.def)
+	f.s.mu.Unlock()
+	if m.def.Epoch != 0 || n != 1 {
+		t.Fatalf("epoch %d with %d holders who are admins, want epoch 0 with 1", m.def.Epoch, n)
+	}
+	// The only old holder who is an admin sends; K_old 2 senders never
+	// come, so nothing is frozen and the new holder cannot derive.
+	f.send(f.f1, ver)
+	if j, ok := f.jobFor(f.m2, rsItem); ok && (len(j.Senders) != 0 || j.MustDerive) {
+		t.Fatalf("job after the one possible sender: %+v", j.Job)
+	}
+	e, _, ok := f.s.st.InProgress(rsItem, 1)
+	if !ok || f.s.st.Senders(rsItem, 1, e) != nil {
+		t.Fatalf("epoch in progress %v (%d): senders frozen", ok, e)
+	}
+}

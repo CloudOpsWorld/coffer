@@ -11,8 +11,13 @@
   folder: the printed commands set COFFER_HOME (and PATH) only in the
   terminal where you paste them. No downloads, no administrator rights.
 
+  The walkthrough covers the first slice (steps 1-14) and threshold
+  approvals (steps 15-19: a third admin, a policy needing two approvals
+  per grant, joined approvals, re-share, versions written while k was 1,
+  a stuck tier). Steps 14-19 need all three people: alice, bob and carol.
+
   The trial is for dummy secrets only: no real credential goes into a
-  team before the external review (spec section 16).
+  team before the external review and penetration test (spec section 16).
 
   -Root    the trial folder (default: $HOME\coffer-team-trial). It must be
            absent or empty, unless -Force.
@@ -203,8 +208,8 @@ function Write-Terminals([int]$Port) {
         'ALICE (Alice''s commands)'         = @("`$env:COFFER_HOME = '$Root\alice'")
         'BOB-AGENT (Bob''s coffer agent)'   = @("`$env:COFFER_HOME = '$Root\bob'")
         'BOB (Bob''s commands)'             = @("`$env:COFFER_HOME = '$Root\bob'")
-        'CAROL-AGENT (optional)'            = @("`$env:COFFER_HOME = '$Root\carol'")
-        'CAROL (optional)'                  = @("`$env:COFFER_HOME = '$Root\carol'")
+        'CAROL-AGENT (Carol''s coffer agent, steps 14-19)' = @("`$env:COFFER_HOME = '$Root\carol'")
+        'CAROL (Carol''s commands, steps 14-19)'           = @("`$env:COFFER_HOME = '$Root\carol'")
     }
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine("coffer team trial in $Root (server port $Port)")
@@ -215,6 +220,7 @@ function Write-Terminals([int]$Port) {
         foreach ($l in ($common + $terms[$k])) { [void]$sb.AppendLine($l) }
     }
     [void]$sb.AppendLine('')
+    [void]$sb.AppendLine('Dummy secrets only: no real credential goes into a team (spec section 16).')
     [void]$sb.AppendLine('Then follow docs/setup/team-trial.md from step 2. Clean up with: scripts\team-trial.ps1 -Clean' +
         $(if ($Root -ne [IO.Path]::GetFullPath((Join-Path $HOME 'coffer-team-trial'))) { " -Root '$Root'" } else { '' }))
     $text = $sb.ToString()

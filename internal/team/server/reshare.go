@@ -53,11 +53,17 @@ var jobBudget = proto.MaxFrame
 
 // jobItem is the job index's entry for an item: its current version's
 // header (the fields DefFor reads; no ciphertext and no W), the version's
-// hash, and the def of its current complete epoch.
+// hash, the def of its current complete epoch, and bornK, the K of its
+// epoch 0 (the policy k when the version was written; ListItems reports
+// it). K never goes down across a version's epochs (a re-share never
+// lowers K: items.CheckJob, every agent; a policy is only strengthened,
+// and a re-created scope inherits its policies), so bornK is the lowest
+// K the version ever had: 1 means every admin of that time held a_v.
 type jobItem struct {
-	ver items.Version
-	vh  [32]byte
-	def items.ShareDef
+	ver   items.Version
+	vh    [32]byte
+	def   items.ShareDef
+	bornK uint8
 }
 
 // indexItem (re)reads item's current version and the def of its current
@@ -81,20 +87,24 @@ func (s *Server) indexItem(item [16]byte) error {
 	if err != nil {
 		return err
 	}
-	defB := sv.Def
-	if e, err := s.st.ShareEpoch(item, v); err != nil {
-		return err
-	} else if e > 0 {
-		if _, defB, err = s.st.CurrentDef(item, v); err != nil {
-			return err
-		}
-	}
-	def, err := items.UnmarshalShareDef(defB)
+	born, err := items.UnmarshalShareDef(sv.Def) // epoch 0's, kept with the version
 	if err != nil {
 		return err
 	}
+	def := born
+	if e, err := s.st.ShareEpoch(item, v); err != nil {
+		return err
+	} else if e > 0 {
+		_, defB, err := s.st.CurrentDef(item, v)
+		if err != nil {
+			return err
+		}
+		if def, err = items.UnmarshalShareDef(defB); err != nil {
+			return err
+		}
+	}
 	ver.Ciphertext, ver.W = nil, nil
-	s.idx[item] = &jobItem{ver: ver, vh: items.VersionHash(signed), def: def}
+	s.idx[item] = &jobItem{ver: ver, vh: items.VersionHash(signed), def: def, bornK: born.K}
 	return nil
 }
 
@@ -208,8 +218,14 @@ func adminHolders(st *teamlog.State, scope string, def items.ShareDef) int {
 // reshareGate refuses (CodeReshareFirst, not retryable) a change to ns
 // that would leave a current version's complete epoch with fewer than its
 // K holders who are admins of the scope, where the change lowers that
-// count (P2-9). A version whose scope ns deletes is not checked: its items
-// are out of everyone's reach. teamlog.Apply cannot see epochs, so this
+// count (P2-9). A version of a scope that ns does not have (deleted) is
+// not checked (known limitations §58): no re-share runs for it while the
+// scope is deleted (DefFor finds no admins), so counting it would refuse
+// any removal that leaves fewer than K of its holders as team admins, a
+// compromised admin's included, until the scope is re-created and
+// re-shared. Skipping it costs availability only: if the
+// scope is re-created with fewer than K of the epoch's holders as admins,
+// that version needs a new one (team edit). teamlog.Apply cannot see epochs, so this
 // is the server's check; clients do not repeat it. It fails closed: an
 // item with a current version that the job index lacks (its indexItem
 // failed) is read again, and if that fails too the entry is refused
@@ -318,7 +334,7 @@ func (s *Server) completeJob(m *jobItem, to items.ShareDef, now time.Time) error
 func (s *Server) dropStalePending(item [16]byte, now time.Time) {
 	for _, g := range s.st.PendingGrants() {
 		if g.ItemID == item && s.pendingStale(g, now) {
-			_ = s.st.DropGrant(g.ID) // tick retries
+			_ = s.dropGrant(g.ID) // tick retries
 		}
 	}
 }

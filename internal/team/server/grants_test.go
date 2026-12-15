@@ -775,3 +775,131 @@ func TestStoredRequestsPerMember(t *testing.T) {
 		t.Fatalf("an earlier request was dropped by its retry: %v", err)
 	}
 }
+
+// TestUnreadyGrantNotRetried: a pending grant that holds its approvals but
+// whose approver is no longer an admin of the scope is read once by tick's
+// completeReady, then skipped while the state and its approvals stay the
+// same (no re-read at every tick), and never completed; a sibling grant
+// completes meanwhile. A state change makes completeReady read it once
+// more, and re-admitting the approver lets it complete: it is skipped,
+// never dropped.
+func TestUnreadyGrantNotRetried(t *testing.T) {
+	f, ver := k2(t)
+	f.addMember(f.m3, "m3", "ops")
+	f.scopeAdmin(f.m3, "ops", true) // N = 4: removing m1 leaves the tier approvable
+	nb := f.clk.Now().Add(-time.Minute).Unix()
+	// crashed stores both approvals of a grant for grantee, the second
+	// one's completion failing: a pending grant that holds what it needs.
+	crashed := func(grantee, first, second *identity.Identity) [16]byte {
+		t.Helper()
+		rid := f.storeRequest(grantee, k2Item)
+		a, aenv, id := f.mkApprovalFor(ver, first, grantee, rid, nb, 0, items.RightsUse, time.Hour)
+		f.ok(f.sess(first), proto.TypePostApproval, postBody(a, aenv))
+		b, benv, _ := f.mkApprovalFor(ver, second, grantee, rid, nb, 0, items.RightsUse, time.Hour)
+		storeFail = func(op string) bool { return op == "approval-stored" }
+		f.refused(f.sess(second), proto.TypePostApproval, postBody(b, benv), proto.CodeInternal)
+		storeFail = nil
+		if g, err := f.s.st.Grant(id); err != nil || g.Complete || len(g.Approvals) != 2 {
+			t.Fatalf("after the crash: %v, complete %v", err, g.Complete)
+		}
+		return id
+	}
+	bad := crashed(f.m2, f.f1, f.m1)
+	sibling := crashed(f.m3, f.f1, f.f2)
+	f.scopeAdmin(f.m1, "ops", false)
+
+	reads := map[[16]byte]int{}
+	completeReadHook = func(id [16]byte) { reads[id]++ }
+	t.Cleanup(func() { completeReadHook = nil })
+	f.s.tick(f.clk.Add(time.Second))
+	if reads[bad] != 1 {
+		t.Fatalf("first tick read the grant %d times, want 1", reads[bad])
+	}
+	if g, err := f.s.st.Grant(sibling); err != nil || !g.Complete {
+		t.Fatalf("the sibling grant did not complete: %v", err)
+	}
+	for range 3 {
+		f.s.tick(f.clk.Add(time.Second))
+	}
+	if reads[bad] != 1 {
+		t.Fatalf("later ticks re-read the grant: %d reads", reads[bad])
+	}
+	if g, err := f.s.st.Grant(bad); err != nil || g.Complete || len(f.grantMails(f.m2)) != 0 {
+		t.Fatalf("the grant: %v, complete %v, %d mails", err, g.Complete, len(f.grantMails(f.m2)))
+	}
+	// An unrelated state change: read once more, still not completed.
+	f.scope("dev")
+	f.s.tick(f.clk.Add(time.Second))
+	f.s.tick(f.clk.Add(time.Second))
+	if reads[bad] != 2 {
+		t.Fatalf("after a state change: %d reads, want 2", reads[bad])
+	}
+	if g, err := f.s.st.Grant(bad); err != nil || g.Complete {
+		t.Fatalf("the grant after a state change: %v, complete %v", err, g.Complete)
+	}
+	// m1 is an admin again: its approval is valid, and the grant completes.
+	f.scopeAdmin(f.m1, "ops", true)
+	f.s.tick(f.clk.Add(time.Second))
+	if g, err := f.s.st.Grant(bad); err != nil || !g.Complete {
+		t.Fatalf("the grant after re-admitting its approver: %v", err)
+	}
+	if _, perr := f.fetchW(f.m2, bad); perr != nil {
+		t.Fatal(perr)
+	}
+	f.s.mu.Lock()
+	n := len(f.s.unready)
+	f.s.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("%d grants still marked unready", n)
+	}
+}
+
+// TestUnreadyGrantRecreated: a grant marked unready, then dropped (as a
+// re-share drops a stale pending grant: dropGrant) and re-created under
+// the same id with valid approvals, the same count, in the same second and
+// with no log change, is read again at the next tick and completes: the
+// mark went with the drop.
+func TestUnreadyGrantRecreated(t *testing.T) {
+	f, ver := k2(t)
+	f.addMember(f.m3, "m3", "ops")
+	f.scopeAdmin(f.m3, "ops", true)
+	nb := f.clk.Now().Add(-time.Minute).Unix()
+	rid := f.storeRequest(f.m2, k2Item)
+	crash := func(first, second *identity.Identity) [16]byte {
+		t.Helper()
+		a, aenv, id := f.mkApprovalFor(ver, first, f.m2, rid, nb, 0, items.RightsUse, time.Hour)
+		f.ok(f.sess(first), proto.TypePostApproval, postBody(a, aenv))
+		b, benv, _ := f.mkApprovalFor(ver, second, f.m2, rid, nb, 0, items.RightsUse, time.Hour)
+		storeFail = func(op string) bool { return op == "approval-stored" }
+		f.refused(f.sess(second), proto.TypePostApproval, postBody(b, benv), proto.CodeInternal)
+		storeFail = nil
+		return id
+	}
+	id := crash(f.f1, f.m1)
+	f.scopeAdmin(f.m1, "ops", false)
+	reads := 0
+	completeReadHook = func(g [16]byte) {
+		if g == id {
+			reads++
+		}
+	}
+	t.Cleanup(func() { completeReadHook = nil })
+	f.s.tick(f.clk.Now())
+	f.s.tick(f.clk.Now())
+	if reads != 1 {
+		t.Fatalf("%d reads before the drop, want 1 (marked unready)", reads)
+	}
+	f.s.mu.Lock()
+	err := f.s.dropGrant(id)
+	f.s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again := crash(f.f1, f.f2); again != id {
+		t.Fatalf("re-created under another id %x", again[:4])
+	}
+	f.s.tick(f.clk.Now())
+	if g, err := f.s.st.Grant(id); err != nil || !g.Complete || reads != 2 {
+		t.Fatalf("the re-created grant: %v, complete %v, %d reads", err, g.Complete, reads)
+	}
+}

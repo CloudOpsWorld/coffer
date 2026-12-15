@@ -95,6 +95,10 @@ func CleanText(s string) string {
 	return string(r)
 }
 
+// CleanFull is CleanText without the 256-rune cap: for text shown in full
+// (a terminal, not a prompt), never cut.
+func CleanFull(s string) string { return cleanRunes(s) }
+
 // cleanRunes is CleanText without the length cap. Besides control, format
 // and non-graphic runes it replaces (audit C-15):
 //   - "letters" that render as blank space (Hangul fillers, the braille

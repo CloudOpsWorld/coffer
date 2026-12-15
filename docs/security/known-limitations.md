@@ -2203,7 +2203,8 @@ Consequences:
 
 - **A team behind one NAT address shares one budget.** Every team
   operation dials anew, so each `coffer team` command opens one to four
-  connections. `coffer team get` and `coffer team copy` open up to four:
+  connections (up to twice that for one with a cut presence prompt: the
+  preview, §57, runs the op up to its prompt first). `coffer team get` and `coffer team copy` open up to four:
   the item list (to find the item by name), the item list again inside
   the use (to check the version is still current), the `W_v` fetch (when
   the grant's parts are not cached) and the signed audit event sent to
@@ -2629,12 +2630,47 @@ elsewhere:
   `k`, create a new version of each affected item (`coffer team edit`)**:
   only a version written after the raise has the `k`-of-N guarantee in
   §45; older versions have the server's check only (controller ruling,
-  §54). The change's description, in the propose and co-sign prompts and
-  in `coffer team pending`, says that older versions keep their exposure
-  until edited. `coffer team list` and `coffer team status` do not mark
-  which versions had a `K` = 1 epoch in this release (the client would
-  need one round trip per item to learn it): edit every item of the
-  scope and tier.
+  §54). The change's description says that older versions keep their
+  exposure until edited, where it is shown in full: `coffer team cosign`
+  prints it before its confirmation prompt, `coffer team policy set`
+  prints it after the proposal was sent, `coffer team pending` lists it,
+  and the audit record holds it. **The OS presence prompt (Windows Hello,
+  Touch ID) does not show it**: the prompt cuts its reason ("propose: "
+  or "co-sign: " and the description) at 48 characters, which keep the
+  scope and tier being changed, so the warning never fits. Read it in
+  the CLI output before answering the prompt: for every team prompt
+  whose reason can be cut (founding, invite, join, admit, reset,
+  proposals, co-sign, approve, revoke), the CLI first asks the agent for the
+  prompt's text and the details it will sign (team-preview: no prompt,
+  nothing done) and prints them in full to stderr, then sends the
+  operation with their digest; the agent refuses before its prompt if
+  what it would confirm is not exactly what was printed. The founders'
+  fingerprints, and an approval's version, grantee fingerprint, window,
+  uses, rights and reasons, are read there. The preview is never cut
+  (control, bidi and newline characters are replaced, as in a prompt, but
+  there is no length cap), and each value to check (a fingerprint, the
+  scope, tier, `k`, window, uses) has a line of its own with a fixed
+  label, ahead of names and reasons, which are quoted: a long name, or
+  one holding a fake "(fingerprint ...)", cannot push the real value out
+  or pass for it. A joined approval's request reason is shown only when
+  the request is in this admin's inbox, as `team requests` does. Limit: a client other than
+  the CLI can skip the preview, and then only the cut prompt is shown.
+- **Which versions are affected: `coffer team list` and `coffer team
+  status`.** The server's item list carries each current version's
+  epoch-0 `K` (the `k` when it was written; `K` never goes down across a
+  version's epochs, so this is the lowest it ever had). `coffer team list`
+  marks a version written at `k` = 1 in a tier whose `k` is above 1 now
+  ("written at k=1 (server says): edit it"), and `coffer team status`
+  lists them ("k=1-era versions", or "none reported by the server"). Limits: the value is **the server's claim, not
+  verified** by the client (as the complete flag in §59): a server that
+  lies can hide the mark, so after raising `k` because an admin may be
+  compromised, edit every item of the scope and tier anyway. A version
+  whose `k` when written is unknown (the server could not read it, or an
+  older agent) is marked "k when written unknown", never left blank;
+  `coffer team status` says "not checked" until an item list was fetched
+  since the unlock (`coffer team list`). The mark is about the current
+  version only: older versions of an item are not listed (a grant covers
+  one version, and only the current one can be approved).
 - **A change cannot leave too few admins.** A removal of an admin or a
   scope admin, or a policy change, that would leave a (scope, tier) with
   fewer than `k` admins is refused (ruling P2-7); one that leaves `k`
@@ -2666,6 +2702,27 @@ again. The admins wait for the re-share, then remove.
 - **The gate fails closed.** If the server cannot read an item's current
   version or share definition, it refuses every log entry (a storage
   error, logged) until the item can be read again, rather than skip it.
+- **The gate skips the items of a deleted scope (ruling, follow-up to
+  plan 2).** A deleted scope's items stay on the server with their last
+  complete epoch, and its policies are kept (§57), so a scope re-created
+  under that name owns them again and they may need a re-share then. But
+  no re-share can run while the scope is deleted: it has no admins, so
+  the server plans no job for its items and abandons one in progress. If
+  the gate counted those items, any removal of a team admin that would
+  leave fewer than the epoch's `K` of its holders as team admins would be
+  refused until two team admins re-created the scope and its re-share
+  completed, including the removal of an admin
+  whose device or account may be compromised. Holding that removal back
+  is worse than the loss it would prevent, so the gate does not count
+  them. The cost is availability only: if team admins who hold shares of
+  such a version are removed while the scope is deleted, and the scope is
+  re-created with fewer than the epoch's `K` of its holders as admins,
+  that version cannot be re-shared or approved again (no sender set can
+  be frozen). Nobody gains access. An admin writes a new version from the
+  credential's source (`coffer team edit`), whose shares go to the
+  current admins. To avoid it, re-create the scope and let its re-share
+  complete before removing team admins, or edit its items after
+  re-creating it. (`TestReshareGateSkipsDeletedScope` pins this.)
 
 ## 59. Smaller threshold-approval limits
 

@@ -212,7 +212,9 @@ func (s *Server) coSignEntry(ss *session, body []byte, now time.Time) ([]byte, *
 }
 
 // listItems answers ListItems: the current version of every item in a
-// scope the caller is in or administers, by ascending id.
+// scope the caller is in or administers, by ascending id, with the K of
+// the version's epoch 0 from the job index (BornK; 0, unknown, if the
+// index lacks the version).
 func (s *Server) listItems(ss *session, body []byte) ([]byte, *proto.Error) {
 	r, err := proto.UnmarshalListItems(body)
 	if err != nil {
@@ -231,7 +233,11 @@ func (s *Server) listItems(ss *session, body []byte) ([]byte, *proto.Error) {
 			out.More = true
 			break
 		}
-		out.Items = append(out.Items, proto.ItemInfo{ItemID: id, Scope: ver.Scope, V: ver.V, Tier: uint8(ver.Tier), Author: ver.Author})
+		info := proto.ItemInfo{ItemID: id, Scope: ver.Scope, V: ver.V, Tier: uint8(ver.Tier), Author: ver.Author}
+		if m := s.idx[id]; m != nil && m.ver.V == ver.V {
+			info.BornK = m.bornK
+		}
+		out.Items = append(out.Items, info)
 	}
 	return out.Marshal(), nil
 }

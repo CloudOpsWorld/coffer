@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -31,14 +32,18 @@ type teamCall struct {
 
 // fakeTeam records the team ops and answers canned data.
 type fakeTeam struct {
-	calls   []teamCall
-	data    map[string]any    // op -> Data
-	secrets map[string]string // op -> Response.Secret
-	errs    map[string]error
-	meta    map[string]agent.ItemMeta // personal items (Show)
-	reveal  map[string]string         // "item/field" -> value
-	reveals []string
-	closed  bool
+	calls    []teamCall
+	previews []teamCall        // team-preview calls (shownAgent)
+	shown    []string          // each op's Args "shown" (empty: none)
+	stderr   *bytes.Buffer     // the run's stderr (teamRun)
+	errAt    map[string]string // op -> stderr when the op itself was sent
+	data     map[string]any    // op -> Data
+	secrets  map[string]string // op -> Response.Secret
+	errs     map[string]error
+	meta     map[string]agent.ItemMeta // personal items (Show)
+	reveal   map[string]string         // "item/field" -> value
+	reveals  []string
+	closed   bool
 }
 
 func newFakeTeam() *fakeTeam {
@@ -51,6 +56,29 @@ func (f *fakeTeam) Team(op string, args map[string]string, secret []byte, out an
 	for k, v := range args {
 		a[k] = v
 	}
+	if op == "team-preview" {
+		// The CLI's preview before a prompting op (shownAgent): recorded
+		// apart, so f.calls lists the ops themselves.
+		f.previews = append(f.previews, teamCall{op, a, string(secret)})
+		if err := f.errs[op]; err != nil {
+			return nil, err
+		}
+		p := agent.PromptPreview{Item: "team acme", Reason: "approve: " + a["op"], Details: []string{"grantee: \"bob\", fingerprint FP-BOB"},
+			Digest: "d-" + a["op"]}
+		if d, ok := f.data[op]; ok {
+			p = d.(agent.PromptPreview)
+		}
+		b, _ := json.Marshal(p)
+		return nil, json.Unmarshal(b, out)
+	}
+	f.shown = append(f.shown, a["shown"])
+	if f.stderr != nil {
+		if f.errAt == nil {
+			f.errAt = map[string]string{}
+		}
+		f.errAt[op] = f.stderr.String()
+	}
+	delete(a, "shown")
 	f.calls = append(f.calls, teamCall{op, a, string(secret)})
 	if err := f.errs[op]; err != nil {
 		return nil, err
@@ -106,16 +134,18 @@ func (f *fakeTeam) last(op string) (teamCall, bool) {
 // teamRun runs `coffer team args...` against f, stdout a terminal when tty.
 func teamRun(t *testing.T, f *fakeTeam, tty bool, args ...string) (int, string, string) {
 	t.Helper()
-	old := teamConnect
-	teamConnect = func(*Env) (teamAgent, error) { return f, nil }
-	defer func() { teamConnect = old }()
+	old := teamDial
+	teamDial = func(*Env) (teamAgent, error) { return f, nil }
+	defer func() { teamDial = old }()
 	var out, errb bytes.Buffer
 	e := &Env{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errb,
 		StdoutTTY: func() bool { return tty }, StdinTTY: func() bool { return false },
 		Clipboard: &fakeClipboard{}, ClearAfter: time.Millisecond,
 		ReadSecret: func(string) ([]byte, error) { return nil, errors.New("no terminal") },
 		ReadLine:   func(string) (string, error) { return "", errors.New("no terminal") }}
+	f.stderr = &errb
 	code := Run(append([]string{"team"}, args...), e)
+	f.stderr = nil
 	return code, out.String(), errb.String()
 }
 
@@ -812,9 +842,9 @@ func TestTeamDeliveryFailures(t *testing.T) {
 	content := mustContent([]items.Field{{Name: "password", Secret: true, Value: []byte("pw")}})
 	f := withItems(newFakeTeam())
 	f.secrets["team-get"] = content
-	old := teamConnect
-	teamConnect = func(*Env) (teamAgent, error) { return f, nil }
-	defer func() { teamConnect = old }()
+	old := teamDial
+	teamDial = func(*Env) (teamAgent, error) { return f, nil }
+	defer func() { teamDial = old }()
 	var errb bytes.Buffer
 	e := &Env{Stdout: errWriter{}, Stderr: &errb, StdoutTTY: func() bool { return false }, Clipboard: &errClipboard{}}
 	if code := Run([]string{"team", "get", "ops/k", "--force"}, e); code == ExitOK || !strings.Contains(errb.String(), "spent") {
@@ -1141,5 +1171,90 @@ func TestTeamCosignFailsClosed(t *testing.T) {
 		if _, sent := f.last("team-cosign"); sent || code == ExitOK || !strings.Contains(errOut, "not co-signing") {
 			t.Errorf("%s: exit %d sent %v: %s", name, code, sent, errOut)
 		}
+	}
+}
+
+// TestTeamKOneEra: team list marks a version written at k 1 in a tier now
+// at k 2, not one written at k 2, and marks an unknown k when written (an
+// absent born_k) as unknown, never blank. team status says "not checked"
+// until the agent has an item list, then lists the k=1-era versions.
+func TestTeamKOneEra(t *testing.T) {
+	f := newFakeTeam()
+	f.data["team-list"] = []agent.TeamItemInfo{
+		{ID: strings.Repeat("11", 16), Name: "old", Scope: "ops", V: 1, Tier: "standard", K: 2, BornK: 1},
+		{ID: strings.Repeat("22", 16), Name: "new", Scope: "ops", V: 1, Tier: "standard", K: 2, BornK: 2},
+		{ID: strings.Repeat("33", 16), Name: "unk", Scope: "ops", V: 1, Tier: "standard", K: 2},
+		{ID: strings.Repeat("44", 16), Name: "low", Scope: "ops", V: 1, Tier: "sensitive", K: 1, BornK: 1},
+	}
+	code, out, errOut := teamRun(t, f, true, "list")
+	if code != ExitOK {
+		t.Fatalf("exit %d %s", code, errOut)
+	}
+	lines := map[string]string{}
+	for _, l := range strings.Split(out, "\n") {
+		if f := strings.Fields(l); len(f) > 0 {
+			lines[f[0]] = l
+		}
+	}
+	if !strings.Contains(lines["ops/old"], "written at k=1 (server says): edit it") || strings.Contains(lines["ops/new"], "k=1") ||
+		strings.Contains(lines["ops/new"], "unknown") || !strings.Contains(lines["ops/unk"], "k when written unknown") ||
+		strings.Contains(lines["ops/low"], "k=1") || !strings.Contains(out, "NOTE") {
+		t.Fatalf("team list:\n%s", out)
+	}
+	f.data["team-status"] = agent.TeamStatus{Team: "acme", Fingerprint: "FP"}
+	if _, out, _ = teamRun(t, f, true, "status"); !strings.Contains(out, "not checked (run `coffer team list` first)") {
+		t.Fatalf("status without an item list:\n%s", out)
+	}
+	f.data["team-status"] = agent.TeamStatus{Team: "acme", Fingerprint: "FP", ItemsChecked: true}
+	if _, out, _ = teamRun(t, f, true, "status"); !strings.Contains(out, "k=1-era versions:  none reported by the server") {
+		t.Fatalf("status with none:\n%s", out)
+	}
+	f.data["team-status"] = agent.TeamStatus{Team: "acme", Fingerprint: "FP", ItemsChecked: true,
+		KOneEra: []string{"ops/old v1 (tier standard)"}, KOneEraUnknown: 2}
+	_, out, _ = teamRun(t, f, true, "status")
+	for _, w := range []string{"1 reported by the server (listed below); 2 item(s) unknown", "Written while k was 1", "  ops/old v1 (tier standard)", "coffer team edit"} {
+		if !strings.Contains(out, w) {
+			t.Fatalf("status lacks %q:\n%s", w, out)
+		}
+	}
+}
+
+// TestTeamPreviewShownFirst: each op with a presence prompt is previewed
+// first, the preview (the agent's text, in full) is on stderr before the op
+// is sent, and the op carries the preview's digest; ops without a cut
+// prompt (team-get) are sent directly.
+func TestTeamPreviewShownFirst(t *testing.T) {
+	f := newFakeTeam()
+	f.data["team-preview"] = agent.PromptPreview{Item: "ops/db", Reason: "approve: give \"bob\", who claims to be that member, use for 30m",
+		Details: []string{"grantee: \"bob\", fingerprint ABCD-EFGH-IJKL-MNOP-QRST-UVWX", "duration: for 30m0s"}, Digest: "d1"}
+	code, _, errs := teamRun(t, f, false, "approve", strings.Repeat("aa", 16), "--for", "30m")
+	if code != 0 {
+		t.Fatalf("approve: %d %s", code, errs)
+	}
+	if len(f.previews) != 1 || f.previews[0].args["op"] != "team-approve" || f.previews[0].args["request"] != strings.Repeat("aa", 16) {
+		t.Fatalf("previews %+v", f.previews)
+	}
+	before := f.errAt["team-approve"]
+	for _, want := range []string{"Confirm in the prompt that follows", "ops/db: approve: give \"bob\", who claims to be that member, use for 30m",
+		"grantee: \"bob\", fingerprint ABCD-EFGH-IJKL-MNOP-QRST-UVWX", "duration: for 30m0s"} {
+		if !strings.Contains(before, want) {
+			t.Fatalf("stderr before team-approve was sent: %q, want %q", before, want)
+		}
+	}
+	if n := len(f.calls); n == 0 || f.calls[n-1].op != "team-approve" || f.shown[n-1] != "d1" || slices.Contains(f.shown[:n-1], "d1") {
+		t.Fatalf("calls %+v shown %q: want team-approve last, sent with the preview's digest", f.calls, f.shown)
+	}
+	// A preview the agent refuses is the op's refusal: the op is not sent.
+	f = newFakeTeam()
+	f.errs["team-preview"] = agent.ErrBadRequest
+	if code, _, _ := teamRun(t, f, false, "cosign", strings.Repeat("bb", 16)); code == 0 || slices.ContainsFunc(f.calls, func(c teamCall) bool { return c.op == "team-cosign" }) {
+		t.Fatalf("cosign after a refused preview: %d, calls %+v", code, f.calls)
+	}
+	// No preview for an op whose prompt is not cut.
+	f = withItems(newFakeTeam())
+	f.errs["team-get"] = agent.ErrNoGrant
+	teamRun(t, f, false, "get", "ops/k", "--force")
+	if len(f.previews) != 0 || !slices.ContainsFunc(f.calls, func(c teamCall) bool { return c.op == "team-get" }) {
+		t.Fatalf("team get: previews %+v, calls %+v", f.previews, f.calls)
 	}
 }

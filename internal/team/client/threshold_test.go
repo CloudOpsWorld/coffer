@@ -548,3 +548,23 @@ func TestDescribePolicy(t *testing.T) {
 		t.Fatalf("without a state: %q", got)
 	}
 }
+
+// TestListItemsBornK: ListItems and Items carry each current version's
+// epoch-0 K as the server reports it: 1 for a version written while k
+// was 1, kept after k is raised and the version re-shared to K 2; 2 for
+// a version written after the raise.
+func TestListItemsBornK(t *testing.T) {
+	tm := newOps(t, teamlog.TierStandard, 1)
+	old := tm.put(items.TierStandard, "s1")
+	tm.setK("ops", teamlog.TierStandard, 2)
+	tm.reshareAll("alice", "bob", "dave")
+	fresh := tm.put(items.TierStandard, "s2")
+	l, err := tm.cl["carol"].ListItems(ctx(t))
+	if err != nil || len(l) != 2 {
+		t.Fatalf("list %+v %v", l, err)
+	}
+	got := tm.cl["carol"].Items()
+	if got[old].BornK != 1 || got[fresh].BornK != 2 {
+		t.Fatalf("born K: old %d, fresh %d; want 1 and 2", got[old].BornK, got[fresh].BornK)
+	}
+}

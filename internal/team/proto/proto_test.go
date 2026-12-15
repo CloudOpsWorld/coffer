@@ -57,7 +57,7 @@ func TestRoundTrips(t *testing.T) {
 		{PendingList{Entries: []Pending{{Entry: []byte("e"), Created: 1, Expires: 2}}}, func(b []byte) (any, error) { return UnmarshalPendingList(b) }},
 		{CoSignEntry{ID: [32]byte{3}, Sig: []byte("sig")}, func(b []byte) (any, error) { return UnmarshalCoSignEntry(b) }},
 		{ListItems{After: [16]byte{4}}, func(b []byte) (any, error) { return UnmarshalListItems(b) }},
-		{ItemList{Items: []ItemInfo{{ItemID: [16]byte{1}, Scope: "ops", V: 2, Tier: 1, Author: [32]byte{7}}}, More: true},
+		{ItemList{Items: []ItemInfo{{ItemID: [16]byte{1}, Scope: "ops", V: 2, Tier: 1, Author: [32]byte{7}, BornK: 2}, {ItemID: [16]byte{2}, Scope: "ops", V: 1, Tier: 1}}, More: true},
 			func(b []byte) (any, error) { return UnmarshalItemList(b) }},
 		{jobListSeed(), func(b []byte) (any, error) { return UnmarshalJobList(b) }},
 		{SubShareList{Signed: [][]byte{[]byte("s1"), []byte("s2")}}, func(b []byte) (any, error) { return UnmarshalSubShareList(b) }},

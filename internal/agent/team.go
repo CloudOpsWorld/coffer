@@ -30,6 +30,7 @@ import (
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -489,8 +490,124 @@ func (s *Server) teamCommit(ts *teamSession, closes uint64, fn func(v *vault.Vau
 	return fn(s.v)
 }
 
-// teamConfirm asks for presence (s.mu not held).
-func (s *Server) teamConfirm(ctx context.Context, v *vault.Vault, r policy.Requester, item, reason string) error {
+// PromptPreview is the Data of team-preview: what a team op's presence
+// prompt will confirm, in full (the OS prompt shows only the first
+// hw.PromptReasonMax characters of Reason), with the details the op signs
+// that the reason does not spell out, and Digest, the SHA-256 of all of
+// it. The CLI prints it before it sends the op with Args "shown" set to
+// Digest; teamConfirm then refuses, before any prompt, if what it would
+// confirm is not exactly what was shown.
+type PromptPreview struct {
+	Item    string   `json:"item"`
+	Reason  string   `json:"reason"`
+	Details []string `json:"details,omitempty"`
+	Digest  string   `json:"digest"`
+}
+
+// previewOps are the team ops team-preview runs: each raises its presence
+// prompt before it changes anything (it reads and syncs only), so run in
+// preview it stops there and has done nothing a second run repeats.
+var previewOps = map[string]bool{
+	"team-found-start": true, "team-found-join": true, "team-found-finish": true, "team-invite": true,
+	"team-invite-cancel": true, "team-join": true, "team-reset": true, "team-admit": true, "team-propose": true,
+	"team-cosign": true, "team-approve": true, "team-revoke": true, "team-put": true, "team-get": true, "team-copy": true,
+}
+
+type (
+	previewKey struct{} // ctx: this run is a team-preview
+	shownKey   struct{} // ctx: the Digest the CLI showed (Args "shown")
+)
+
+// previewError ends a team-preview run at its prompt: teamRefuse and
+// preRefuse answer it with its preview (no audit record).
+type previewError struct{ p PromptPreview }
+
+func (e *previewError) Error() string { return "agent: preview only; nothing was confirmed or done" }
+
+// previewResponse answers a previewError, if err is one.
+func previewResponse(err error) (Response, bool) {
+	var pe *previewError
+	if errors.As(err, &pe) {
+		return okData(pe.p), true
+	}
+	return Response{}, false
+}
+
+// promptPreview is the preview of a prompt, and its digest over every
+// part, each length-prefixed. Each part is cleaned as a prompt is (control,
+// format and bidi characters, newlines included, become '?', so no text
+// can draw a line of its own) but never cut: the prompt's 256-rune cap is
+// not applied (hw.CleanFull), so the preview, and what its digest binds,
+// is the whole text. Callers put each value a confirmer must check on a
+// line of its own, before chosen text (names, reasons: quoted with %q).
+func promptPreview(item, reason string, details []string) PromptPreview {
+	out := PromptPreview{Item: hw.CleanFull(item), Reason: hw.CleanFull(reason)}
+	h := sha256.New()
+	put := func(s string) { fmt.Fprintf(h, "%d:%s\n", len(s), s) }
+	put(out.Item)
+	put(out.Reason)
+	for _, d := range details {
+		d = hw.CleanFull(d)
+		out.Details = append(out.Details, d)
+		put(d)
+	}
+	out.Digest = hex.EncodeToString(h.Sum(nil))
+	return out
+}
+
+// itemNameLine names an item for a preview (its name is chosen text).
+func itemNameLine(ts *teamSession, id [16]byte) string {
+	if n := ts.c.Names()[id]; n != "" {
+		return fmt.Sprintf("item name: %q", n)
+	}
+	return "item name: (not known here)"
+}
+
+// prefixed is each of l after prefix.
+func prefixed(prefix string, l []string) []string {
+	out := make([]string, len(l))
+	for i, v := range l {
+		out[i] = prefix + v
+	}
+	return out
+}
+
+// opTeamPreview (Arg op, and that op's args and secret) runs a previewOps
+// op up to its presence prompt and answers the prompt's PromptPreview:
+// no prompt, nothing signed, sent or stored. An op refused before its
+// prompt answers that refusal.
+func (s *Server) opTeamPreview(ctx context.Context, r policy.Requester, q *Request) Response {
+	name := q.Args["op"]
+	op, ok := s.teamOps()[name]
+	if !ok || !previewOps[name] {
+		return fail(badRequest("op: a team op with a presence prompt"))
+	}
+	q2 := *q
+	q2.Op, q2.Args = name, maps.Clone(q.Args)
+	delete(q2.Args, "op")
+	delete(q2.Args, "shown")
+	resp := op(context.WithValue(ctx, previewKey{}, true), r, &q2)
+	if resp.OK {
+		var p PromptPreview
+		if json.Unmarshal(resp.Data, &p) != nil || p.Digest == "" {
+			return fail(fmt.Errorf("agent: %s answered without reaching its prompt", name))
+		}
+	}
+	return resp
+}
+
+// teamConfirm asks for presence (s.mu not held). details are what the op
+// signs beyond the reason (team-preview shows them). In a team-preview run
+// it answers the preview instead (previewError); with a shown digest that
+// is not this prompt's it refuses (ErrConflict), both before any prompt.
+func (s *Server) teamConfirm(ctx context.Context, v *vault.Vault, r policy.Requester, item, reason string, details ...string) error {
+	pv := promptPreview(item, reason, details)
+	if ctx.Value(previewKey{}) != nil {
+		return &previewError{pv}
+	}
+	if want, _ := ctx.Value(shownKey{}).(string); want != "" && want != pv.Digest {
+		return ErrConflict // a wire code, without detail: the CLI says what moved
+	}
 	err := s.Presence.Confirm(s.presenceCtx(ctx, v), hw.SanitizePrompt(hw.Prompt{
 		Item: item, Requester: hw.RequesterText(displayExe(r), r.Chain, hw.PromptRequesterMax), Reason: reason}, policy.Clean))
 	var le *hw.LockoutError
@@ -510,6 +627,9 @@ func (s *Server) teamConfirm(ctx context.Context, v *vault.Vault, r policy.Reque
 
 // teamRefuse records a refused team op (best effort) unless locked.
 func (s *Server) teamRefuse(ts *teamSession, closes uint64, r policy.Requester, kind, item, itemID string, err error) Response {
+	if resp, ok := previewResponse(err); ok {
+		return resp
+	}
 	if !errors.Is(err, ErrLocked) && !errors.Is(err, client.ErrLocked) {
 		_ = s.teamCommit(ts, closes, func(*vault.Vault) error {
 			e := event(audit.KindDenied, &r)
@@ -525,6 +645,9 @@ func (s *Server) teamRefuse(ts *teamSession, closes uint64, r policy.Requester, 
 // preRefuse records a refused pre-session team op (found-*, join) unless
 // a lock interrupted it (B8).
 func (s *Server) preRefuse(r policy.Requester, op, item string, err error) Response {
+	if resp, ok := previewResponse(err); ok {
+		return resp
+	}
 	if !errors.Is(err, ErrLocked) {
 		s.lockMu()
 		if s.v != nil {
@@ -1307,7 +1430,15 @@ func (s *Server) opTeamFoundStart(ctx context.Context, r policy.Requester, q *Re
 	v, closes := s.v, s.closes.Load()
 	s.touchLocked()
 	s.mu.Unlock()
-	if err := s.teamConfirm(ctx, v, r, "team "+p.TeamName, fmt.Sprintf("found team %q on %q as %q", p.TeamName, p.Addr, p.AName)); err != nil {
+	wits := make([]string, len(p.Witnesses))
+	for i, w := range p.Witnesses {
+		wits[i] = client.KeyFingerprint(w)
+	}
+	if err := s.teamConfirm(ctx, v, r, "team "+p.TeamName, fmt.Sprintf("found team %q on %q as %q", p.TeamName, p.Addr, p.AName),
+		append([]string{"server: " + p.Addr, "server node key: " + client.KeyFingerprint(p.Node),
+			fmt.Sprintf("witness quorum: %d of %d", p.Quorum, len(wits))}, append(prefixed("witness key: ", wits),
+			"your fingerprint: made after you confirm, then printed for the second founder to compare",
+			fmt.Sprintf("team name: %q", p.TeamName), fmt.Sprintf("your name: %q", p.AName))...)...); err != nil {
 		return s.preRefuse(r, "team-found-start", "team "+p.TeamName, err)
 	}
 	rand.Read(p.TeamID[:])
@@ -1341,7 +1472,7 @@ func (s *Server) opTeamFoundStart(ctx context.Context, r policy.Requester, q *Re
 		return fail(err)
 	}
 	out = codeText(bytes.Clone(code))
-	return Response{OK: true, Secret: out}
+	return Response{OK: true, Secret: out, Data: mustJSON(map[string]string{"fingerprint": identity.Fingerprint(p.TeamID, id.Public())})}
 }
 
 // opTeamFoundJoin: the second founder. Arg name; Secret: the founding
@@ -1377,8 +1508,13 @@ func (s *Server) opTeamFoundJoin(ctx context.Context, r policy.Requester, q *Req
 	v, closes := s.v, s.closes.Load()
 	s.touchLocked()
 	s.mu.Unlock()
-	reason := fmt.Sprintf("co-found team %q on %q with %q (fingerprint %s)", p.TeamName, p.Addr, p.AName, identity.Fingerprint(p.TeamID, aPub))
-	if err := s.teamConfirm(ctx, v, r, "team "+p.TeamName, reason); err != nil {
+	aFP := identity.Fingerprint(p.TeamID, aPub)
+	reason := fmt.Sprintf("co-found team %q on %q with %q (fingerprint %s)", p.TeamName, p.Addr, p.AName, aFP)
+	if err := s.teamConfirm(ctx, v, r, "team "+p.TeamName, reason,
+		"first founder's fingerprint: "+aFP+" (compare it in full with the one they read out to you)",
+		"your fingerprint: made after you confirm, then printed for the first founder to compare",
+		fmt.Sprintf("team id: %x", p.TeamID), "server: "+p.Addr, "server node key: "+client.KeyFingerprint(p.Node),
+		fmt.Sprintf("first founder's name: %q", p.AName), fmt.Sprintf("team name: %q", p.TeamName), fmt.Sprintf("your name: %q", name)); err != nil {
 		return s.preRefuse(r, "team-found-join", "team "+p.TeamName, err)
 	}
 	id, err := identity.New(p.TeamID)
@@ -1408,7 +1544,7 @@ func (s *Server) opTeamFoundJoin(ctx context.Context, r policy.Requester, q *Req
 	if err := s.appendKeyed(e); err != nil {
 		return fail(err)
 	}
-	return Response{OK: true, Secret: codeText(jc.marshal())}
+	return Response{OK: true, Secret: codeText(jc.marshal()), Data: mustJSON(map[string]string{"fingerprint": identity.Fingerprint(p.TeamID, id.Public())})}
 }
 
 // opTeamFoundFinish: the first founder again. Secret: the second
@@ -1476,7 +1612,15 @@ func (s *Server) opTeamFoundFinish(ctx context.Context, r policy.Requester, q *R
 		reason = fmt.Sprintf("finish founding team %q with %q (fingerprint %s); the server already holds its genesis",
 			p.TeamName, jc.BName, identity.Fingerprint(p.TeamID, bPub))
 	}
-	if err := s.teamConfirm(ctx, v, r, "team "+p.TeamName, reason); err != nil {
+	mine := "(unknown: the founding code holds no valid key)"
+	if aPub, err := identity.UnmarshalPublic(p.APublic); err == nil {
+		mine = identity.Fingerprint(p.TeamID, aPub)
+	}
+	if err := s.teamConfirm(ctx, v, r, "team "+p.TeamName, reason,
+		"second founder's fingerprint: "+identity.Fingerprint(p.TeamID, bPub)+" (compare it in full with the one they read out to you)",
+		"your fingerprint: "+mine+" (read it out to them)",
+		fmt.Sprintf("team id: %x", p.TeamID), "server: "+p.Addr,
+		fmt.Sprintf("second founder's name: %q", jc.BName), fmt.Sprintf("team name: %q", p.TeamName), fmt.Sprintf("your name: %q", p.AName)); err != nil {
 		return s.preRefuse(r, "team-found-finish", "team "+p.TeamName, err)
 	}
 	// B7: a lock during the prompt ends here.
@@ -2327,7 +2471,13 @@ func (s *Server) opTeamAdmit(ctx context.Context, r policy.Requester, q *Request
 	if pc != nil {
 		reason += fmt.Sprintf("; proposed by %q", hw.CleanText(ts.c.MemberName(pc.Proposer)))
 	}
-	if err := s.teamConfirm(ctx, v, r, "team member, fingerprint "+fp, reason); err != nil {
+	details := []string{"newcomer's fingerprint: " + fp + " (compare it in full with the one they read out to you)",
+		"step: " + step + " the admission", fmt.Sprintf("scope: %q", scope),
+		fmt.Sprintf("newcomer's name: %q", name), fmt.Sprintf("invited by: %q", ji.InviterName)}
+	if pc != nil {
+		details = append(details, fmt.Sprintf("proposed by: %q", ts.c.MemberName(pc.Proposer)))
+	}
+	if err := s.teamConfirm(ctx, v, r, "team member, fingerprint "+fp, reason, details...); err != nil {
 		return s.teamRefuse(ts, closes, r, "team-admit", name, "", err)
 	}
 	at := ts.c.Now().UTC()
@@ -2459,7 +2609,8 @@ func (s *Server) opTeamPropose(ctx context.Context, r policy.Requester, q *Reque
 	if err := teamlog.CheckProposal(st, kind, build(teamlog.Header{TeamID: st.TeamID, Seq: st.Seq, Prev: st.LastHash, Proposer: me})); err != nil {
 		return s.teamRefuse(ts, closes, r, "team-propose", desc, "", fmt.Errorf("%w: %v", client.ErrRefused, err))
 	}
-	if err := s.teamConfirm(ctx, v, r, "team "+st.Name, "propose: "+desc); err != nil {
+	fields := ts.c.DescribeFields(st, teamlog.Entry{Kind: kind, Body: build(teamlog.Header{})})
+	if err := s.teamConfirm(ctx, v, r, "team "+st.Name, "propose: "+desc, append(fields, "in words: "+desc)...); err != nil {
 		return s.teamRefuse(ts, closes, r, "team-propose", desc, "", err)
 	}
 	pc, err := ts.c.Propose(ctx, kind, build)
@@ -2495,9 +2646,10 @@ func (s *Server) opTeamPending(ctx context.Context, r policy.Requester, q *Reque
 	return okData(out)
 }
 
-// opTeamCosign (a second admin): Arg id. The decoded change is shown in
-// the presence prompt; the client refuses its own proposal, an expired
-// one, and one teamlog.Apply refuses.
+// opTeamCosign (a second admin): Arg id. The decoded change is the presence
+// prompt's reason (the OS prompt shows its first hw.PromptReasonMax
+// characters; team cosign prints it whole first); the client refuses its
+// own proposal, an expired one, and one teamlog.Apply refuses.
 func (s *Server) opTeamCosign(ctx context.Context, r policy.Requester, q *Request) Response {
 	ts, v, closes, err := s.teamBegin(r, q)
 	if err != nil {
@@ -2529,7 +2681,9 @@ func (s *Server) opTeamCosign(ctx context.Context, r policy.Requester, q *Reques
 		return s.teamRefuse(ts, closes, r, "team-cosign", pc.Desc, "", err)
 	}
 	reason := fmt.Sprintf("co-sign: %s (proposed by %q)", pc.Desc, ts.c.MemberName(pc.Proposer))
-	if err := s.teamConfirm(ctx, v, r, "team change", reason); err != nil {
+	fields := append(ts.c.DescribeFields(ts.c.State(), pc.Entry), "expires: "+time.Unix(pc.Expires, 0).UTC().Format(time.RFC3339),
+		fmt.Sprintf("proposed by: %q", ts.c.MemberName(pc.Proposer)), "in words: "+pc.Desc)
+	if err := s.teamConfirm(ctx, v, r, "team change", reason, fields...); err != nil {
 		return s.teamRefuse(ts, closes, r, "team-cosign", pc.Desc, "", err)
 	}
 	// B3: the co-signature is on record before the server sees it.
@@ -3017,16 +3171,43 @@ func (s *Server) opTeamApprove(ctx context.Context, r policy.Requester, q *Reque
 		usesText = "one use, fetched from the server; a revoke takes effect at once"
 	}
 	if uses == 0 {
-		usesText = fmt.Sprintf("unlimited uses until %s; a revoke takes effect at the member's next sync", until.UTC().Format(time.RFC3339))
+		usesText = "unlimited uses until the grant ends; a revoke takes effect at the member's next sync"
 	}
+	// The window as the approval will hold it, with no clock reading in it
+	// (team-preview shows the same text a moment before the real run): a
+	// joined grant ends at the earliest of now + dur and the pending
+	// grant's end (and its ceiling).
 	window := fmt.Sprintf("for %s", dur)
-	if joining != "" {
-		window = "until " + until.UTC().Format(time.RFC3339)
+	if p := pr.Pending; p != nil {
+		end := p.NotAfter
+		if ceil > 0 {
+			end = min(end, p.NotBefore+int64(ceil))
+		}
+		window = fmt.Sprintf("for %s, ending no later than %s", dur, time.Unix(end, 0).UTC().Format(time.RFC3339))
 	}
-	reason := fmt.Sprintf("approve: %sgive %q, who claims to be that member (fingerprint %s), %s access %s, %s; their reason: %q",
+	// A request joined through its pending grant (not in this admin's
+	// inbox) has its reason withheld, as team-requests withholds it: it is
+	// not shown before the prompt.
+	theirReason := fmt.Sprintf("%q", pr.Reason)
+	if rb == nil {
+		theirReason = "not shown (the request is not in your inbox; team requests does not show it either)"
+	}
+	reason := fmt.Sprintf("approve: %sgive %q, who claims to be that member (fingerprint %s), %s access %s, %s; their reason: %s",
 		joining, pr.Name, pr.Fingerprint, map[uint8]string{items.RightsUse: "use", items.RightsEdit: "use+edit"}[rights], window, usesText,
-		hw.CleanText(pr.Reason))
-	if err := s.teamConfirm(ctx, v, r, label, reason); err != nil {
+		theirReason)
+	details := []string{
+		"grantee's fingerprint: " + pr.Fingerprint,
+		"item id: " + itemHex, fmt.Sprintf("version: %d", pr.Version.V), "tier: " + tierName(pr.Version.Tier),
+		"rights: " + map[uint8]string{items.RightsUse: "use", items.RightsEdit: "use+edit"}[rights], "uses: " + usesText,
+		"duration: " + window, fmt.Sprintf("approval: %d of %d", n, need),
+		fmt.Sprintf("scope: %q", pr.Version.Scope), itemNameLine(ts, pr.Version.ItemID),
+		fmt.Sprintf("grantee's name: %q", pr.Name),
+	}
+	if joining != "" {
+		details = append(details, "joining: the grant already approved by "+approverNames(ts, pr.Pending.Approvals))
+	}
+	details = append(details, "their reason: "+theirReason, fmt.Sprintf("your reason: %q", q.Args["reason"]))
+	if err := s.teamConfirm(ctx, v, r, label, reason, details...); err != nil {
 		return refuse(err)
 	}
 	app, ba, err := ts.c.BuildApproval(pr, dur, uses, rights, q.Args["reason"])
@@ -3392,6 +3573,22 @@ type TeamItemInfo struct {
 	K              int   `json:"k"`
 	CeilingS       int64 `json:"ceiling_s"`
 	ReasonRequired bool  `json:"reason_required,omitempty"`
+	// BornK is the K of the version's epoch 0, the policy k when it was
+	// written, as the server reports it (not verified): 1 means every
+	// admin of that time held a_v, and raising k since has not taken it
+	// away (known limitations §57: edit the item). 0, or absent (an older
+	// agent or server), is unknown, never safe.
+	BornK int `json:"born_k,omitempty"`
+}
+
+// KOneEra reports whether it is a version written while its tier's k was
+// 1 in a tier whose k is now above 1 (or not known), and whether that is
+// known: BornK 0 is unknown.
+func (it TeamItemInfo) KOneEra() (era, known bool) {
+	if it.K == 1 {
+		return false, true // the tier is at k 1: nothing to mark
+	}
+	return it.BornK == 1, it.BornK != 0
 }
 
 // tierName is a tier as team-list reports it: its real name, or
@@ -3422,7 +3619,7 @@ func (s *Server) opTeamList(ctx context.Context, r policy.Requester, q *Request)
 	out := []TeamItemInfo{}
 	for _, it := range l {
 		info := TeamItemInfo{ID: hex.EncodeToString(it.ItemID[:]), Name: hw.CleanText(names[it.ItemID]), Scope: hw.CleanText(it.Scope), V: it.V,
-			Tier: tierName(items.Tier(it.Tier)), Author: hw.CleanText(ts.c.MemberName(it.Author))}
+			Tier: tierName(items.Tier(it.Tier)), Author: hw.CleanText(ts.c.MemberName(it.Author)), BornK: int(it.BornK)}
 		if st != nil {
 			p := st.Policy(it.Scope, it.Tier)
 			info.K, info.CeilingS, info.ReasonRequired = int(p.K), int64(effectiveCeiling(st, it.Scope, items.Tier(it.Tier))), p.ReasonRequired
@@ -3464,6 +3661,15 @@ type TeamStatus struct {
 	// Rerequest lists the held grants a stricter policy dropped since the
 	// unlock (k raised, P2-15): request access again.
 	Rerequest []string `json:"rerequest,omitempty"`
+	// ItemsChecked is true when KOneEra and KOneEraUnknown come from an
+	// item list fetched since the unlock (team list, requests or get). False
+	// or absent (an older agent): not checked, which is never "none".
+	ItemsChecked bool `json:"items_checked,omitempty"`
+	// KOneEra lists the versions written while their tier's k was 1, in
+	// a tier whose k is above 1 now (TeamItemInfo.KOneEra), and
+	// KOneEraUnknown counts those whose k when written is unknown.
+	KOneEra        []string `json:"k1_era,omitempty"`
+	KOneEraUnknown int      `json:"k1_era_unknown,omitempty"`
 }
 
 // opTeamStatus answers from memory (no network I/O).
@@ -3501,6 +3707,10 @@ func (s *Server) opTeamStatus(ctx context.Context, r policy.Requester, q *Reques
 		out.Clock = fmt.Sprintf("clock off by %d s (at least: this computer's clock is %s the team server's, from the newest head's time)",
 			int64(off/time.Second), dir)
 	}
+	if l, ok := c.ListedItems(); ok {
+		out.ItemsChecked = true
+		out.KOneEra, out.KOneEraUnknown = kOneEra(c.State(), c.Names(), l)
+	}
 	in := c.Inbox()
 	out.Requests, out.Joins = len(in.Requests), len(in.Joins)
 	s.lockMu()
@@ -3522,6 +3732,33 @@ func (s *Server) opTeamStatus(ctx context.Context, r policy.Requester, q *Reques
 		out.Alarms = append(out.Alarms, hw.CleanText(line))
 	}
 	return okData(out)
+}
+
+// kOneEra lists the items of l whose current version was written at k 1
+// in a tier whose k is not 1 now ("SCOPE/NAME vN (tier T)", sorted), and
+// counts those whose k when written is unknown. Without a verified state
+// the tier's k is unknown, and every version not known to be born at
+// k >= 2 is reported.
+func kOneEra(st *teamlog.State, names map[[16]byte]string, l map[[16]byte]proto.ItemInfo) (era []string, unknown int) {
+	for id, it := range l {
+		info := TeamItemInfo{BornK: int(it.BornK)}
+		if st != nil {
+			info.K = int(st.Policy(it.Scope, it.Tier).K)
+		}
+		is, known := info.KOneEra()
+		switch {
+		case !known:
+			unknown++
+		case is:
+			name := names[id]
+			if name == "" {
+				name = "(item " + hex.EncodeToString(id[:8]) + ")"
+			}
+			era = append(era, hw.CleanText(fmt.Sprintf("%s/%s v%d (tier %s)", it.Scope, name, it.V, tierName(items.Tier(it.Tier)))))
+		}
+	}
+	slices.Sort(era)
+	return era, unknown
 }
 
 // opTeamSync syncs now.
@@ -3556,9 +3793,25 @@ func mustJSON(v any) []byte {
 	return r.Data
 }
 
-// handleTeam dispatches the team ops.
+// handleTeam dispatches the team ops; Arg "shown" (a PromptPreview
+// digest) goes to teamConfirm.
 func (s *Server) handleTeam(ctx context.Context, r policy.Requester, q *Request) (Response, bool) {
-	ops := map[string]func(context.Context, policy.Requester, *Request) Response{
+	if q.Op == "team-preview" {
+		return s.opTeamPreview(ctx, r, q), true
+	}
+	op, ok := s.teamOps()[q.Op]
+	if !ok {
+		return Response{}, false
+	}
+	if d := q.Args["shown"]; d != "" {
+		ctx = context.WithValue(ctx, shownKey{}, d)
+	}
+	return op(ctx, r, q), true
+}
+
+// teamOps maps each team op to its handler.
+func (s *Server) teamOps() map[string]func(context.Context, policy.Requester, *Request) Response {
+	return map[string]func(context.Context, policy.Requester, *Request) Response{
 		"team-found-start": s.opTeamFoundStart, "team-found-join": s.opTeamFoundJoin, "team-found-finish": s.opTeamFoundFinish,
 		"team-status": s.opTeamStatus, "team-sync": s.opTeamSync, "team-invite": s.opTeamInvite, "team-invite-cancel": s.opTeamInviteCancel, "team-join": s.opTeamJoin, "team-join-wait": s.opTeamJoinWait,
 		"team-admit-list": s.opTeamAdmitList, "team-admit": s.opTeamAdmit, "team-propose": s.opTeamPropose,
@@ -3568,11 +3821,6 @@ func (s *Server) handleTeam(ctx context.Context, r policy.Requester, q *Request)
 		"team-list": s.opTeamList, "team-reset": s.opTeamReset, "team-requests": s.opTeamRequests,
 		"team-policy": s.opTeamPolicy,
 	}
-	op, ok := ops[q.Op]
-	if !ok {
-		return Response{}, false
-	}
-	return op(ctx, r, q), true
 }
 
 // parallel is envs with n elements: cut, or padded with nil (no

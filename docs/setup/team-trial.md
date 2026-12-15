@@ -1,9 +1,12 @@
 # Trying team sharing on one Windows PC
 
-This walkthrough lets you try coffer's team sharing (the first slice: a
+This walkthrough lets you try coffer's team sharing on one Windows PC: a
 team server, a witness, two founders, scopes, shared items, requests,
-approvals, revocation, new versions and invites) on one Windows PC. Every
-role runs on 127.0.0.1, each person with their own throwaway vault.
+approvals, revocation, new versions and invites (steps 1-14), then
+threshold approvals: a third admin, an approval policy that needs two
+admins per grant, joined approvals, re-share, versions written while `k`
+was 1, and a stuck tier (steps 15-19). Every role runs on 127.0.0.1, each
+person with their own throwaway vault.
 
 **Dummy secrets only.** Team sharing has not had its independent
 cryptographic review and penetration test yet. Until it has, no real
@@ -38,8 +41,8 @@ vault and `COFFER_HOME` are never touched.
 | ALICE | Alice's commands: first founder, team admin | `$T\alice` |
 | BOB-AGENT | Bob's `coffer agent` (stays running) | `$T\bob` |
 | BOB | Bob's commands: second founder, team admin | `$T\bob` |
-| CAROL-AGENT | Carol's `coffer agent` (optional, step 12) | `$T\carol` |
-| CAROL | Carol's commands: a member who joins with an invite (optional) | `$T\carol` |
+| CAROL-AGENT | Carol's `coffer agent` (steps 14-19) | `$T\carol` |
+| CAROL | Carol's commands: a member who joins with an invite (step 14), then a scope admin (steps 15-19) | `$T\carol` |
 
 Never run `coffer` in the SERVER or WITNESS terminal: it has no
 `COFFER_HOME` there, so it would use your real vault.
@@ -60,10 +63,11 @@ agent and is brought to the front. In this trial:
 | `coffer unlock` | one |
 | the very first confirmation on your Windows account | one extra, creating the `coffer-presence-v2` key (skipped if you already use coffer) |
 | `coffer add` (a personal item) | one |
-| `team found start`, `found join`, `found finish` | one each, naming the team and the other founder |
-| `team scope create` (a proposal), `team cosign` | one each ("propose: ..." / "co-sign: ...") |
+| `team found start`, `found join`, `found finish` | one each, naming the team (the other founder's name and fingerprint are past the 48 characters shown; the terminal prints them in full first: see below) |
+| `team scope create`, `team scope admin add` / `remove`, `team policy set` (proposals), `team cosign` | one each ("propose: ..." / "co-sign: ...") |
 | `team add`, `team edit` | **two**: reading the personal item's secret field, then "write a new team item" (or "a new version") |
-| `team approve` | one, naming the member, the item, how long and their reason |
+| `team approve` | one: the item, and the start of the terms (`approve: give "bob", who claims to be that memb…`; a second admin joining a grant: `approve: joining the grant already approved by …`) |
+| `coffer lock`, then `coffer unlock` (to run a re-share now, steps 15-19) | one (the unlock) |
 | `team revoke` | one |
 | `team get` | one ("use team item") |
 | `team invite` | one |
@@ -71,7 +75,22 @@ agent and is brought to the front. In this trial:
 | `team admit JOINID ...` | one per admin, naming the fingerprint you compared |
 
 `team request`, `deny`, `sync`, `status`, `list`, `requests`, `grants`,
-`pending` and `admit` without arguments ask nothing. **Cancel** on a prompt
+`pending`, `policy` and `admit` without arguments ask nothing.
+
+**A prompt shows only the start of the reason; the terminal shows all
+of it first.** The "what" part of a prompt is cut at 48 characters, so
+the rest of a long one is not on screen: a founder's fingerprint; for an
+approval, the version, the grantee's fingerprint, how long, the uses and
+the reasons; for a policy change, everything after the scope and tier,
+including the warning that older versions keep their exposure. So before
+every prompt of `team found start` / `join` / `finish`, `invite`,
+`join`, `admit`, `reset`, the proposals, `cosign`, `approve` and
+`revoke`, the
+terminal prints `Confirm in the prompt that follows only if this is what
+you mean ...` and below it the prompt's text in full and what the agent
+will sign: these come from the agent, which then refuses ("item changed
+during confirmation") instead of prompting if what it would confirm is no
+longer exactly that. Read them there before you answer. **Cancel** on a prompt
 refuses that one action. Win+L locks every trial vault. Run `coffer unlock`
 again in each person's terminal afterwards.
 
@@ -193,15 +212,23 @@ pipe can add an invisible byte-order mark, and the code is then refused as
 "not a bootstrap code". One Windows Hello prompt (found team "acme"). The
 founding code is now in `$T\handover\found.code`.
 
-Bob, the second founder, co-signs it (one prompt, naming Alice and her
-fingerprint):
+Bob, the second founder, co-signs it (one prompt, `co-found team "acme"
+on "127.0.0.1:...`; Alice's name and fingerprint come after the cut, so
+the terminal prints them first: `first founder "alice": fingerprint ...`,
+in full). Alice's own `found start` printed `Your fingerprint: ...`:
+in a real team she reads it out and Bob compares the two before
+answering:
 
 ```powershell
 coffer team found join "$T\handover\found.code" --as bob --out "$T\handover\answer.code"
 ```
 
-Alice finishes (one prompt, naming Bob and his fingerprint). In a real team
-both founders compare those fingerprints with each other first:
+Alice finishes (one prompt, `create team "acme" with "bob" (fingerprint …`:
+the fingerprint itself is cut off). The terminal prints both in full
+first (`second founder "bob": fingerprint ...` and `you ("alice"):
+fingerprint ...`); Bob's `found join` printed his as `Your fingerprint:`.
+In a real team both founders compare them with each other before
+answering:
 
 ```powershell
 coffer team found finish "$T\handover\answer.code"
@@ -255,7 +282,8 @@ coffer team status
 
 `synced: log size 1`, then `log: size 1, newest head ...`, with no
 "waiting for witnesses". Bob's status says `you: bob`, `team admin: yes`.
-Each fingerprint shown is the one the other founder saw in their prompt.
+Each fingerprint shown is the one the other founder's terminal printed
+before their prompt (step 6), where the prompt itself cut it off.
 
 ## 10. Create a scope, co-signed (ALICE, BOB)
 
@@ -340,15 +368,20 @@ coffer team requests
 
 The request id, `db (item ...) for 1h0m0s`, `by bob, fingerprint ...`,
 `reason: trial: check the db`. She approves it for 30 minutes (one prompt
-naming Bob, the item, the time and his reason; a reason is required for
-`sensitive` items):
+naming the item and starting `approve: give "bob", who claims to be that
+memb…`: the time, the uses and his reason are past the cut, so the
+terminal prints them first, with the version and his fingerprint in
+full; a reason is required for `sensitive` items):
 
 ```powershell
 coffer team approve REQUEST-ID --for 30m --reason "trial: ok"
 ```
 
-`Grant ... delivered.` An admin cannot approve their own request: if Bob
-tries, he gets "an admin may not approve their own access". Bob fetches
+`Grant ... delivered.` With no `--once`, `--unlimited` or `--edit`,
+`team approve` gives one use, or, when another admin has approved the
+request already, joins that admin's grant on its terms (step 17). An admin
+cannot approve their own request: if Bob tries, he gets "an admin may not
+approve their own access". Bob fetches
 his grant and reads the value, still by the id (one prompt, "use team
 item"):
 
@@ -430,7 +463,7 @@ Alice approves it (`coffer team sync`, `coffer team requests`,
 `coffer team sync`, and then `coffer team get ops/db --reveal` prints
 `dummy-db-password-2`.
 
-## 14. Invite a member, admitted by both admins (optional: CAROL)
+## 14. Invite a member, admitted by both admins (CAROL)
 
 Open CAROL-AGENT and CAROL with their lines from step 1. In CAROL, check
 with `coffer status` that the vault path is `...\carol\vault.coffer`, then
@@ -493,7 +526,199 @@ Carol can now do what Bob did in step 11. She runs `coffer team list`
 Alice approves it with `coffer team approve`. Carol runs `coffer team sync`,
 and then `coffer team get ITEM-ID --reveal` prints `dummy-db-password-2`.
 
-## 15. Clean up
+Steps 15-19 need Carol: do step 14 first.
+
+## 15. Make Carol an admin of `ops`; the re-share (ALICE, BOB, CAROL)
+
+A grant can need more than one admin's approval: each version's key is
+split into one share per admin of the scope, and any `k` of them open it,
+where `k` is the tier's policy (`coffer team policy`). With two admins
+there is no room for `k` = 2: it needs at least three, so that one admin
+can be away (a tier with fewer than `k` + 1 admins is *stuck*, step 19).
+Alice proposes Carol as an admin of `ops` (one prompt), Bob co-signs it as
+in step 10 (`coffer team sync`, `coffer team pending`,
+`coffer team cosign PROPOSAL-ID`):
+
+```powershell
+coffer team scope admin add ops carol
+```
+
+After a few seconds for the witness, in ALICE:
+
+```powershell
+coffer team sync
+```
+
+```powershell
+coffer team policy ops
+```
+
+Two lines, `ops standard` and `ops sensitive`, each with `APPROVALS 1`
+and `ADMINS 3`. The shares of `ops/db` still belong to Alice and Bob only.
+Moving them to the three admins is a *re-share*: each admin's agent does
+its part in the background, with no prompt, at unlock and every 15
+minutes, and only while that vault is unlocked. To run it now, in ALICE,
+then BOB, then CAROL, one at a time (passphrase and one prompt each):
+
+```powershell
+coffer lock
+```
+
+```powershell
+coffer unlock
+```
+
+Nothing is printed: the agents send and derive the new shares by
+themselves. If Carol's approval in step 17 answers "no share of yours for
+this version", the re-share has not finished: lock and unlock again in
+ALICE, BOB and CAROL. A re-share never rebuilds a version's key, and the
+server never sees a share in the clear
+([known limitations §55](../security/known-limitations.md#55-re-share-is-not-verifiable)).
+
+## 16. Raise `k` to 2 for sensitive items (ALICE, BOB)
+
+Alice proposes that a `sensitive` grant in `ops` needs two approvals (one
+prompt):
+
+```powershell
+coffer team policy set ops sensitive --k 2
+```
+
+It prints the change after the proposal was sent: `policy for scope "ops",
+tier sensitive (current → proposed): k 1 → 2, ...; the scope has 3 admins;
+older versions keep their exposure until edited (team edit)`. In BOB,
+`coffer team sync`, then:
+
+```powershell
+coffer team cosign PROPOSAL-ID
+```
+
+prints `Change to co-sign: ...`, the same text, **before** the Windows
+Hello prompt. The prompt itself shows only `coffer: co-sign: policy for
+scope "ops", tier sensitive… team change for ...`: read the rest in the
+terminal. Only a stronger
+policy can be proposed in this version (a higher `k`, a shorter ceiling,
+a reason required); `--k 1` now would be refused before any prompt.
+
+After `coffer team sync`, `coffer team policy ops` shows `APPROVALS 2` for
+`sensitive`. A grant that had only one approval stops opening: its holder's
+`coffer team sync` and `coffer team status` say "the item's policy now
+needs more approvals than it has; request access again". Bob's and Carol's
+grants from steps 13 and 14 were one use and are spent already. Run the
+re-share of step 15 again (`coffer lock`, `coffer unlock` in ALICE, BOB,
+CAROL) to move `ops/db`'s shares to `K` = 2; grants work meanwhile, with
+two approvals.
+
+## 17. Two approvals for one grant (BOB, ALICE, CAROL)
+
+Bob asks again (no prompt):
+
+```powershell
+coffer team request ops/db --for 1h --reason "trial: two admins"
+```
+
+Alice approves first (`coffer team sync`, `coffer team requests`, then one
+prompt):
+
+```powershell
+coffer team approve REQUEST-ID --for 30m --reason "trial: first of two"
+```
+
+`Approval recorded (1 of 2); another admin must run coffer team approve
+REQUEST-ID.` Bob has no grant yet, and is not told of a half-approved one.
+If Alice runs the same command again, it is refused before any prompt:
+she approved it already. In CAROL:
+
+```powershell
+coffer team sync
+```
+
+```powershell
+coffer team requests
+```
+
+The request shows `approved 1/2 by alice`. Carol joins Alice's grant: she
+gives **no** `--once`, `--unlimited` or `--edit`, so her approval takes
+the terms Alice chose (one use, use rights), and a term flag that differs
+is refused. One prompt (`approve: joining the grant already approved by
+…`; the terminal prints the rest first, the terms taken and the latest
+end included):
+
+```powershell
+coffer team approve REQUEST-ID --for 30m --reason "trial: second of two"
+```
+
+`Grant ... complete (2 of 2) and delivered.` The grant ends at the earlier
+of the two approvers' ends. In BOB, `coffer team sync`, then
+`coffer team grants` shows `APPROVED BY alice, carol`, and
+`coffer team get ops/db --reveal` prints `dummy-db-password-2`. Bob's
+client combined one share from each approval; neither admin's share alone
+opens the item.
+
+## 18. Versions written while `k` was 1 (ALICE)
+
+Raising `k` moved `ops/db`'s shares, but its version 2 was written while
+`k` was 1: every admin of that time held its whole key, and a re-share
+does not take that away. In ALICE:
+
+```powershell
+coffer team list
+```
+
+`ops/db` has `written at k=1 (server says): edit it (team edit)` in its
+NOTE column, and `coffer team status` lists it under `k=1-era versions`
+(both are the server's claim: "none reported by the server" does not
+prove there are none, known limitations §57). (Before any
+`team list` since the unlock, status says `not checked`.) Alice writes a
+new version from a third dummy item (one prompt for `coffer add`, type
+`dummy-db-password-3`, then Enter three times; then two prompts for the
+edit):
+
+```powershell
+coffer add demo-db-3 --type token
+```
+
+```powershell
+coffer team edit ops/db --from demo-db-3
+```
+
+`coffer team list` now shows version 3 with no note: it was split 2-of-3
+when it was written. The note is what the server reports, not checked by
+the client. After raising `k` because an admin may be compromised, edit
+every item of the scope and tier anyway
+([known limitations §57](../security/known-limitations.md#57-policy-changes-raising-k-ends-grants-weakening-needs-plan-3)).
+
+## 19. A stuck tier (ALICE, BOB, CAROL)
+
+Alice proposes removing Carol as an admin of `ops` (one prompt); Bob
+co-signs it (step 10's way):
+
+```powershell
+coffer team scope admin remove ops carol
+```
+
+Two admins are left, and `sensitive` needs `k` = 2: nobody could be away,
+so the tier is *stuck*. After `coffer team sync` in ALICE (which prints
+`1 tier(s) stuck: see coffer team status`), `coffer team policy ops`
+shows `2 (stuck: needs 3)` for `sensitive`, and `coffer team status` has a
+`Stuck` block. In BOB, a request is still accepted:
+
+```powershell
+coffer team request ops/db --for 1h --reason "trial: stuck"
+```
+
+but Alice's `coffer team approve REQUEST-ID --for 30m --reason "trial"` is
+refused before any prompt ("too few admins to approve"). Grants made
+before keep working. A change that would leave fewer than `k` admins (here,
+removing Bob as well) is refused by every client and witness. To unstick
+the tier, add an admin again: `coffer team scope admin add ops carol`
+(Alice), co-signed by Bob. If a re-share ran while Carol was not an admin
+(at an unlock, or a 15-minute background sync), she needs a new share
+before she can approve: run the lock and unlock round of step 15 again,
+twice in each terminal (two old holders must each send before the new
+shares can be derived).
+
+## 20. Clean up
 
 1. In SERVER and WITNESS, press Ctrl+C.
 2. In each person's terminal (ALICE, BOB, CAROL), stop their agent:
@@ -551,5 +776,8 @@ Linux and macOS: the commands are the same, but this guide and its script
 are written for Windows PowerShell and have been run only on Windows.
 Also not covered here: a witness outage (sync and status then say "waiting
 for witnesses", and newcomers wait), removing a member
-(`coffer team remove`), `--unlimited` and `--edit` grants, and invite
-cancellation. `coffer team help` lists every sub-command.
+(`coffer team remove`), `--unlimited` and `--edit` grants, invite
+cancellation, the `top` tier and weakening a policy (both refused in this
+version), and a corrupt re-share (a grant then says "shares corrupt"; see
+[known limitations §55](../security/known-limitations.md#55-re-share-is-not-verifiable)).
+`coffer team help` lists every sub-command.

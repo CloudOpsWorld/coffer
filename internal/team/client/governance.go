@@ -270,6 +270,92 @@ func (c *Client) Describe(st *teamlog.State, e teamlog.Entry) string {
 	return fmt.Sprintf("a %s entry that does not decode", e.Kind)
 }
 
+// DescribeFields says what an entry does as fixed-label lines, the values
+// a co-signer must check (fingerprints, scope, tier, k) each on a line of
+// its own and ahead of any chosen text (names, quoted), so that no name
+// can push them out of view or imitate one: team-preview shows them
+// before the presence prompt. nil for an entry with nothing to add to
+// Describe (node and witness sets, which name keys only).
+func (c *Client) DescribeFields(st *teamlog.State, e teamlog.Entry) []string {
+	who := func(role string, id [32]byte) []string {
+		var p identity.Public
+		var n string
+		ok := false
+		if p, n, ok = c.Member(id); !ok && st != nil {
+			if m, in := st.Members[id]; in {
+				p, n, ok = m.Public, m.Name, true
+			}
+		}
+		if !ok {
+			return []string{fmt.Sprintf("%s key id: %x (not a member known here)", role, id[:])}
+		}
+		return []string{fmt.Sprintf("%s fingerprint: %s", role, identity.Fingerprint(c.cfg.TeamID, p)), fmt.Sprintf("%s name: %q", role, n)}
+	}
+	scope := func(s string) string {
+		if s == "" {
+			return "scope: (the whole team)"
+		}
+		return fmt.Sprintf("scope: %q", s)
+	}
+	switch e.Kind {
+	case teamlog.KindMemberAdd:
+		var b teamlog.MemberAdd
+		if b.Unmarshal(e.Body) == nil {
+			return []string{"change: add a member", "member fingerprint: " + identity.Fingerprint(c.cfg.TeamID, b.Member), scope(b.Scope),
+				fmt.Sprintf("member name: %q", b.Name)}
+		}
+	case teamlog.KindMemberRemove:
+		var b teamlog.MemberRemove
+		if b.Unmarshal(e.Body) == nil {
+			return append([]string{"change: remove a member", scope(b.Scope)}, who("member", b.Key)...)
+		}
+	case teamlog.KindScopeAdminAdd, teamlog.KindScopeAdminRemove:
+		var b teamlog.ScopeAdminChange
+		if b.Unmarshal(e.Body) == nil {
+			ch := "change: make a scope admin"
+			if e.Kind == teamlog.KindScopeAdminRemove {
+				ch = "change: remove a scope admin"
+			}
+			return append([]string{ch, scope(b.Scope)}, who("member", b.Key)...)
+		}
+	case teamlog.KindTeamAdminAdd, teamlog.KindTeamAdminRemove:
+		var b teamlog.TeamAdminChange
+		if b.Unmarshal(e.Body) == nil {
+			ch := "change: make a team admin"
+			if e.Kind == teamlog.KindTeamAdminRemove {
+				ch = "change: remove a team admin"
+			}
+			return append([]string{ch}, who("member", b.Key)...)
+		}
+	case teamlog.KindScopeCreate, teamlog.KindScopeDelete:
+		var b teamlog.ScopeChange
+		if b.Unmarshal(e.Body) == nil {
+			ch := "change: create a scope"
+			if e.Kind == teamlog.KindScopeDelete {
+				ch = "change: delete a scope"
+			}
+			return []string{ch, scope(b.Scope)}
+		}
+	case teamlog.KindPolicySet:
+		var b teamlog.PolicySet
+		if b.Unmarshal(e.Body) == nil {
+			out := []string{"change: set an approval policy", "tier: " + tierText(b.Tier)}
+			if st == nil {
+				return append(out, fmt.Sprintf("k: %d (not checked: no verified state)", b.K), "ceiling: "+ceilingText(b.Ceiling),
+					reasonText(b.ReasonRequired), scope(b.Scope))
+			}
+			cur := st.Policy(b.Scope, b.Tier)
+			out = append(out, fmt.Sprintf("k: %d -> %d", cur.K, b.K), "ceiling: "+ceilingText(cur.Ceiling)+" -> "+ceilingText(b.Ceiling),
+				"reason: "+reasonText(cur.ReasonRequired)+" -> "+reasonText(b.ReasonRequired))
+			if b.K > cur.K {
+				out = append(out, "note: older versions keep their exposure until edited (team edit)")
+			}
+			return append(out, scope(b.Scope))
+		}
+	}
+	return nil
+}
+
 // keptPolicies reports whether st holds policies of scope, which is not a
 // scope now: a deleted scope's policies stay, and a re-created scope
 // inherits them (teamlog, final review I-1).
@@ -293,7 +379,8 @@ func keptPolicies(st *teamlog.State, scope string) bool {
 // proposed), and marks each field that the change weakens. This version
 // accepts only strengthening (P2-4), but the text does not rely on it: the
 // co-signing admin sees what would change either way. A k raise also says
-// that existing versions keep their exposure until they are re-versioned.
+// that existing versions keep their exposure until they are re-versioned
+// (shown in the CLI and team pending, not in the OS prompt: see below).
 func describePolicy(st *teamlog.State, p teamlog.PolicySet) string {
 	head := fmt.Sprintf("policy for scope %q, tier %s", p.Scope, tierText(p.Tier))
 	if st == nil {
@@ -320,9 +407,13 @@ func describePolicy(st *teamlog.State, p teamlog.PolicySet) string {
 	}
 	if p.K > cur.K {
 		// Re-share moves shares but never changes a_v (Task 12 ruling,
-		// amended by the final review): say so where the k raise is
-		// proposed and co-signed.
-		// Kept short: a presence prompt shows 256 characters.
+		// amended by the final review): say so wherever this description
+		// is shown in full: team cosign prints it before its prompt, team
+		// policy set prints it after the proposal was sent, team pending
+		// lists it, and the audit records it. The OS presence prompt does
+		// not show it: it cuts the reason ("propose: " or "co-sign: "
+		// and this description) at hw.PromptReasonMax (48) characters,
+		// which keep the scope and tier, the part being approved.
 		b.WriteString("; older versions keep their exposure until edited (team edit)")
 	}
 	return b.String()

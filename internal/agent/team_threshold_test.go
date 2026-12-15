@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"coffer/internal/audit"
+	"coffer/internal/hw"
 	"coffer/internal/team/teamlog"
 	"coffer/internal/vault"
 )
@@ -456,12 +457,21 @@ func TestAgentRerequestShown(t *testing.T) {
 	w.do("alice", "team-propose", map[string]string{"change": "policy-set", "scope": "ops", "tier": "standard", "k": "2"}, nil, &p)
 	w.do("bob", "team-cosign", map[string]string{"id": p.ID}, nil, nil)
 	w.f.CoSign()
-	// The k raise's change, propose prompt and co-sign prompt say that
-	// existing versions keep their exposure until re-versioned.
+	// The k raise's change (printed by the CLI, listed by team pending)
+	// says that existing versions keep their exposure until re-versioned.
+	// The prompts' reasons carry the whole description, but the OS prompt
+	// cuts a reason at hw.PromptReasonMax: the warning is not in the text
+	// the person sees there, and the scope and tier are (§57).
 	const keep = "older versions keep their exposure until edited (team edit)"
 	pa, pb := w.gates["alice"].prompted(), w.gates["bob"].prompted()
 	if !strings.Contains(p.Change, keep) || !strings.Contains(pa[len(pa)-1], keep) || !strings.Contains(pb[len(pb)-1], keep) {
 		t.Fatalf("no re-version warning: change %q, prompts %q, %q", p.Change, pa[len(pa)-1], pb[len(pb)-1])
+	}
+	for _, r := range []string{pa[len(pa)-1], pb[len(pb)-1]} {
+		shown := hw.ComposePrompt(hw.Prompt{Reason: r, Item: "team t"}, 256)
+		if strings.Contains(shown, "exposure") || !strings.Contains(shown, `scope "ops"`) {
+			t.Fatalf("the OS prompt text %q: want the scope, and no room for the warning", shown)
+		}
 	}
 	var sr map[string]any
 	w.do("carol", "team-sync", nil, nil, &sr)
@@ -657,4 +667,46 @@ func TestLoadGrantOldFormatDropped(t *testing.T) {
 		t.Fatalf("grant items after the persist: %d (the old one kept)", n)
 	}
 	w.do("carol", "team-get", map[string]string{"item": item}, nil, nil)
+}
+
+// TestAgentKOneEra: team-list reports each version's k when written
+// (BornK) and marks a version written at k 1 in a tier now at k 2, not
+// one written after the raise; team-status says "not checked" until an
+// item list was fetched, then lists the k=1-era version only.
+func TestAgentKOneEra(t *testing.T) {
+	w := newKWorld(t, "standard", 1)
+	old := w.put("db", "hunter2")
+	w.govern("alice", "bob", map[string]string{"change": "policy-set", "scope": "ops", "tier": "standard", "k": "2"})
+	w.sync("alice", "carol")
+	fresh := w.put("api", "s3cret")
+	var st TeamStatus
+	w.do("carol", "team-status", nil, nil, &st)
+	if st.ItemsChecked || len(st.KOneEra) != 0 {
+		t.Fatalf("status before any list: %+v", st)
+	}
+	var list []TeamItemInfo
+	w.do("carol", "team-list", nil, nil, &list)
+	got := map[string]TeamItemInfo{}
+	for _, it := range list {
+		got[it.ID] = it
+	}
+	if got[old].BornK != 1 || got[old].K != 2 || got[fresh].BornK != 2 {
+		t.Fatalf("team-list %+v", list)
+	}
+	if era, known := got[old].KOneEra(); !era || !known {
+		t.Fatalf("old version not marked: %+v", got[old])
+	}
+	if era, known := got[fresh].KOneEra(); era || !known {
+		t.Fatalf("a version born at k 2 marked: %+v", got[fresh])
+	}
+	st = TeamStatus{}
+	w.do("carol", "team-status", nil, nil, &st)
+	if !st.ItemsChecked || st.KOneEraUnknown != 0 || len(st.KOneEra) != 1 ||
+		!strings.HasPrefix(st.KOneEra[0], "ops/(item "+old[:16]+") v1 (tier standard)") {
+		t.Fatalf("status after a list: %+v", st)
+	}
+	// An absent BornK (an older server or agent) is unknown, never safe.
+	if era, known := (TeamItemInfo{K: 2}).KOneEra(); era || known {
+		t.Fatalf("absent born K: era %v known %v", era, known)
+	}
 }
