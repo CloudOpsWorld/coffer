@@ -29,7 +29,12 @@ export function renderLock(root, opts = {}) {
   clear(root);
   const name = el("p", { class: "vault-name" });
   const box = el("div", { class: "lock-box" });
-  const screen = el("main", { class: "lock-screen" }, el("h1", { class: "brand" }, "coffer"), name, box);
+  const card = el("div", { class: "lock-card" },
+    el("span", { class: "mark big", "aria-hidden": "true" }), el("h1", { class: "brand" }, "coffer"), name, box);
+  // The brand's landscape: sky, two ranges and two hills (decoration).
+  const horizon = el("div", { class: "horizon", "aria-hidden": "true" },
+    el("span", { class: "ridge r1" }), el("span", { class: "ridge r2" }), el("span", { class: "ridge r3" }), el("span", { class: "ridge r4" }));
+  const screen = el("main", { class: "lock-screen" }, horizon, card);
   root.append(screen);
 
   call("status").then(

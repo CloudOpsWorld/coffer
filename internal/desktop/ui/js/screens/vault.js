@@ -9,10 +9,12 @@ import { VirtualList } from "../list.js";
 import { itemRow } from "../item.js";
 import { renderDetail } from "./detail.js";
 
-const rowHeight = 44;
+const rowHeight = 56;
 
 // renderVault draws the vault into root; opts: call, events (tests pass
-// fakes), select (an item id to select first). It returns {list, cleanup}.
+// fakes), select (an item id to select first), category (an item type to
+// show only), onCounts (called with {type: count} at each load). It
+// returns {list, cleanup}.
 export function renderVault(root, opts = {}) {
   const call = opts.call || bridgeCall;
   const events = opts.events || bridgeEvents;
@@ -22,11 +24,12 @@ export function renderVault(root, opts = {}) {
   let detail = null;
 
   clear(root);
-  const search = el("input", { type: "search", class: "search", placeholder: "Search", "aria-label": "Search", spellcheck: "false", autocomplete: "off" });
+  const search = el("input", { type: "search", class: "search", placeholder: "Search coffer", "aria-label": "Search", spellcheck: "false", autocomplete: "off" });
   const listBox = el("div", { class: "vlist", "aria-label": "Items" });
   const detailPane = el("div", { class: "detailpane" });
   const empty = el("p", { class: "empty", hidden: true }, "No items.");
   const newBtn = el("button", { type: "button", class: "small new-item", title: "New item (Ctrl+N)" }, "New");
+  const category = opts.category || "";
   newBtn.addEventListener("click", () => opts.onNew && opts.onNew());
   root.append(el("div", { class: "vault" }, el("div", { class: "listpane" }, el("div", { class: "list-head" }, search, newBtn), listBox, empty), detailPane));
   const list = new VirtualList(listBox, rowHeight, (it) => itemRow(it));
@@ -41,7 +44,7 @@ export function renderVault(root, opts = {}) {
   undo.push(() => detail && detail.cleanup());
 
   const apply = (keepID) => {
-    const shown = filter(items, search.value);
+    const shown = filter(category ? items.filter((it) => it.type === category) : items, search.value);
     list.setItems(shown);
     empty.hidden = shown.length > 0;
     let i = keepID ? shown.findIndex((it) => it.id === keepID) : 0;
@@ -106,6 +109,11 @@ export function renderVault(root, opts = {}) {
       items = l || [];
       mains = {};
       for (const t of ts || []) if (t.main) mains[t.type] = t.main;
+      if (opts.onCounts) {
+        const counts = {};
+        for (const it of items) counts[it.type] = (counts[it.type] || 0) + 1;
+        opts.onCounts(counts);
+      }
       apply(keepID);
     }, (e) => {
       clear(detailPane);

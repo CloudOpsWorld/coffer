@@ -6,6 +6,7 @@ import { el, clear, isolate, link } from "../dom.js";
 import { call as bridgeCall, events as bridgeEvents } from "../bridge.js";
 import { typeLabel, size } from "../format.js";
 import { withLockPassword } from "./lockdlg.js";
+import { tile } from "../item.js";
 
 const mask = "••••••••";
 
@@ -34,20 +35,33 @@ export function renderDetail(root, item, opts = {}) {
   };
   const toast = el("p", { class: "toast", role: "status" });
   let toastTimer = 0;
-  const notify = (text) => {
+  const notify = (text, kind = "info") => {
     clear(toast);
     toast.append(text);
+    toast.dataset.kind = kind;
+    toast.classList.add("on");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => clear(toast), 4000);
+    toastTimer = setTimeout(() => {
+      toast.classList.remove("on");
+      clear(toast);
+    }, 4000);
   };
   undo.push(() => clearTimeout(toastTimer));
   const failed = (e) => {
-    if (e && e.code !== "locked") notify((e && e.err) || "That did not work.");
+    if (e && e.code !== "locked") notify((e && e.err) || "That did not work.", "err");
   };
 
   const copy = (f) =>
     fieldRequest(call, item, f, "copy").then((r) => {
-      if (r) notify(`Copied, clears in ${r.clearsIn ?? 30} s`);
+      if (!r) return;
+      notify(`Copied, clears in ${r.clearsIn ?? 30} s`, "ok");
+      const rowEl = root.querySelector(`[data-field="${CSS.escape(f.name)}"]`);
+      if (rowEl) {
+        rowEl.classList.remove("copied");
+        void rowEl.offsetWidth; // restart the flash
+        rowEl.classList.add("copied");
+        later(() => rowEl.classList.remove("copied"), 900);
+      }
     }, failed);
 
   const hideAll = () => {
@@ -151,7 +165,7 @@ export function renderDetail(root, item, opts = {}) {
   clear(root);
   const tags = (item.tags || []).map((t) => el("span", { class: "tag" }, isolate(t)));
   root.append(el("section", { class: "detail" },
-    el("div", { class: "detail-head" }, el("h1", {}, isolate(item.name)),
+    el("div", { class: "detail-head" }, tile(item), el("h1", {}, isolate(item.name)),
       el("span", { class: "factions" }, opts.onHistory ? btn("History", () => opts.onHistory(item)) : null,
         opts.onEdit ? btn("Edit", () => opts.onEdit(item)) : null)),
     el("p", { class: "meta" }, typeLabel(item.type), item.locked ? " · 🔒 lock password" : "", tags.length ? " · " : "", tags),

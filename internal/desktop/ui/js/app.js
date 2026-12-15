@@ -1,6 +1,7 @@
 // The desktop app page: a hash router over the screens (desktop spec §7).
 import { el, clear } from "./dom.js";
-import { setScope } from "./keys.js";
+import { setScope, bind } from "./keys.js";
+import { renderShell, getCategory } from "./shell.js";
 import { call, onEvent } from "./bridge.js";
 import { renderLock } from "./screens/lock.js";
 import { renderVault } from "./screens/vault.js";
@@ -9,6 +10,7 @@ import { renderHistory } from "./screens/history.js";
 import { renderAudit } from "./screens/audit.js";
 import { renderStatus } from "./screens/status.js";
 import { renderQuick } from "./screens/quick.js";
+import { closeDialogs } from "./screens/modal.js";
 
 const routes = ["lock", "vault", "item", "edit", "history", "audit", "status", "quick"];
 const screens = new Map();
@@ -34,26 +36,53 @@ export function go(name, arg = "") {
 
 const root = el("div", { id: "app", class: "app" });
 
+// Screens inside the window frame (sidebar); lock and quick stand alone.
+const framed = new Set(["vault", "item", "edit", "history", "audit", "status"]);
+let shell = null;
 let current = null; // the shown screen's {cleanup}, if it returned one
 
 function route() {
   const [name, arg] = parse(location.hash);
   if (current && current.cleanup) current.cleanup();
   current = null;
+  closeDialogs();
   setScope(name);
   root.dataset.route = name;
-  clear(root);
+  let into = root;
+  if (framed.has(name)) {
+    if (!shell) shell = renderShell(root, shellNav);
+    shell.setRoute(name);
+    into = shell.main;
+  } else {
+    shell = null;
+  }
+  clear(into);
   const render = screens.get(name);
-  if (render) current = render(root, arg) || null;
-  else root.append(el("p", { class: "empty" }, "coffer"));
+  if (render) current = render(into, arg) || null;
+  else into.append(el("p", { class: "empty" }, "coffer"));
 }
 
+const shellNav = {
+  vault: (cat) => {
+    if (parse(location.hash)[0] === "vault") route(); // same hash: redraw for the category
+    else go("vault");
+  },
+  audit: () => go("audit"),
+  status: () => go("status"),
+  lock: () => call("lock").catch(() => {}),
+};
+
 register("lock", (root) => renderLock(root, { onUnlocked: () => go("vault") }));
-const vaultNav = { onNew: () => go("edit", "new"), onEdit: (it) => go("edit", it.id), onHistory: (it) => go("history", it.id) };
-register("vault", (root) => renderVault(root, vaultNav));
+const vaultNav = {
+  onNew: () => go("edit", "new"),
+  onEdit: (it) => go("edit", it.id),
+  onHistory: (it) => go("history", it.id),
+  onCounts: (c) => shell && shell.setCounts(c),
+};
+register("vault", (root) => renderVault(root, { ...vaultNav, category: getCategory() }));
 register("item", (root, id) => {
   setScope("vault");
-  return renderVault(root, { ...vaultNav, select: id });
+  return renderVault(root, { ...vaultNav, category: getCategory(), select: id });
 });
 register("history", (root, id) => renderHistory(root, id));
 register("audit", (root) => renderAudit(root));
@@ -73,6 +102,7 @@ if (document.body && !document.getElementById("fixture")) {
   document.body.append(root);
   addEventListener("hashchange", route);
   onEvent("locked", () => go("lock"));
+  bind("ctrl+l", () => (shell ? shellNav.lock() : false));
   onEvent("unlocked", () => {
     if (parse(location.hash)[0] === "lock") go("vault");
   });

@@ -6,7 +6,7 @@ import { el, clear, isolate } from "../dom.js";
 import { call as bridgeCall, events as bridgeEvents } from "../bridge.js";
 import { bind } from "../keys.js";
 import { filter } from "../search.js";
-import { typeLabel } from "../format.js";
+import { itemRow } from "../item.js";
 import { fieldRequest } from "./detail.js";
 
 const shown = 8; // results on screen
@@ -39,8 +39,7 @@ export function renderQuick(root, opts = {}) {
   function draw() {
     clear(list);
     results.slice(0, shown).forEach((it, i) => {
-      const row = el("div", { class: "qrow", role: "option", "aria-selected": i === sel ? "true" : "false" },
-        el("span", { class: "item-name" }, isolate(it.name)), el("span", { class: "item-type" }, typeLabel(it.type)));
+      const row = el("div", { class: "qrow", role: "option", "aria-selected": i === sel ? "true" : "false" }, itemRow(it));
       row.addEventListener("click", () => {
         sel = i;
         chosen = -1;

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0.000 0.000 100.000 100.000" width="100" height="100" role="img" aria-label="CloudOps World icon"><defs><linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#6AA9D2"/><stop offset="1" stop-color="#93C2E0"/></linearGradient></defs>
+<g transform="translate(0.000,0.000) scale(1.00000)">
+<clipPath id="ic"><rect x="0" y="0" width="100" height="100" rx="22" ry="22"/></clipPath>
+<g clip-path="url(#ic)">
+<rect x="0" y="0" width="100" height="100" fill="url(#sky)"/>
+<g fill="#FFFFFF" opacity="1">
+<g><circle cx="57" cy="24" r="6.2"/><circle cx="66.5" cy="20" r="8.6"/><circle cx="76" cy="24" r="6.4"/><rect x="51" y="23.5" width="31" height="6.6" rx="3.3"/></g>
+<g><circle cx="20" cy="40.5" r="4.4"/><circle cx="27" cy="37.5" r="5.8"/><circle cx="34" cy="40.5" r="4.6"/><rect x="15.6" y="40" width="22.8" height="4.6" rx="2.3"/></g>
+</g>
+<path d="M-2 60 L16 47 L31 57 L47 43 L63 56 L80 46 L102 58 L102 102 L-2 102 Z" fill="#3F6F99"/>
+<path d="M-2 70 L20 58 L39 70 L57 60 L77 70 L102 62 L102 102 L-2 102 Z" fill="#1F4A6D"/>
+<path d="M-2 80 Q28 71 56 79 Q80 85 102 78 L102 102 L-2 102 Z" fill="#2E5A3B"/>
+<path d="M-2 90 Q34 82 66 89 Q86 93 102 88 L102 102 L-2 102 Z" fill="#173D20"/>
+</g>
+</g>
+</svg>

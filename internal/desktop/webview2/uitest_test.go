@@ -156,6 +156,9 @@ func TestUIHistory(t *testing.T) { checkUI(t, "history:") }
 func TestUIAudit(t *testing.T)   { checkUI(t, "audit:") }
 func TestUIStatus(t *testing.T)  { checkUI(t, "status:") }
 
+// TestUIDialogs: a route change closes dialogs and empties their fields.
+func TestUIDialogs(t *testing.T) { checkUI(t, "dialogs:") }
+
 // TestUIQuick: quick access keys (Enter, Tab, Ctrl+T, Esc).
 func TestUIQuick(t *testing.T) { checkUI(t, "quick:") }
 

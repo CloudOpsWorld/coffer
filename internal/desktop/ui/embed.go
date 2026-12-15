@@ -6,7 +6,7 @@ import "embed"
 
 // FS holds the page.
 //
-//go:embed index.html app.css js
+//go:embed index.html app.css js brand
 var FS embed.FS
 
 // Origin is the private origin the page is served at.

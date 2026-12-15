@@ -1,5 +1,7 @@
+import { el, clear } from "../js/dom.js";
+import { modal, closeDialogs } from "../js/screens/modal.js";
+import { withLockPassword } from "../js/screens/lockdlg.js";
 import { test, assert, eq, sleep } from "./harness.js";
-import { clear } from "../js/dom.js";
 import { renderHistory } from "../js/screens/history.js";
 import { renderAudit } from "../js/screens/audit.js";
 import { renderStatus } from "../js/screens/status.js";
@@ -117,4 +119,17 @@ test("status: the capture toggle sends excluded:false and warns", async () => {
   eq(c.args.excluded, false, "excluded");
   assert(f.textContent.includes("Screenshots and screen sharing will show coffer until you restart the app"), "warning not shown after");
   document.querySelectorAll(".modal").forEach((n) => n.remove());
+});
+
+test("dialogs: a route change closes them and empties their fields", async () => {
+  const typed = el("input", { type: "password", class: "pass" });
+  modal("Set lock password", typed, "Set", () => {});
+  typed.value = "hunter2-hunter2";
+  withLockPassword("GitHub", "password", () => new Promise(() => {}));
+  const lp = document.querySelector(".lockdlg input");
+  lp.value = "lock-pass";
+  eq(document.querySelectorAll(".modal, .lockdlg").length, 2, "dialogs open");
+  closeDialogs();
+  eq(document.querySelectorAll(".modal, .lockdlg").length, 0, "dialogs left open");
+  eq(typed.value + lp.value, "", "typed values kept");
 });

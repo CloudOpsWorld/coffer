@@ -49,3 +49,12 @@ export function modal(title, body, okLabel, onOk, opts = {}) {
   (first || ok).focus();
   return ctl;
 }
+
+// closeDialogs closes every open dialog and empties its fields (a lock
+// password may be typed there): the router calls it on each route change.
+export function closeDialogs() {
+  for (const o of document.querySelectorAll(".modal, .lockdlg")) {
+    for (const i of o.querySelectorAll("input, textarea")) i.value = "";
+    o.remove();
+  }
+}
