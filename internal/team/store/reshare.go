@@ -146,7 +146,11 @@ func decodeSubShares(b []byte) ([][]byte, error) {
 	}
 	var out [][]byte
 	for i := uint32(0); i < n && d.Err() == nil; i++ {
-		out = append(out, d.Bytes(items.MaxSignedSubShare))
+		b := d.Bytes(items.MaxSignedSubShare)
+		if d.Err() == nil && len(b) == 0 {
+			return nil, ErrCorrupt // no empty entry (final review, T7 m-4)
+		}
+		out = append(out, b)
 	}
 	if err := d.Done(); err != nil {
 		return nil, ErrCorrupt

@@ -486,3 +486,20 @@ func TestOpenHealsCleanup(t *testing.T) {
 	s = open(t, dir, k)
 	checkOnlyCurrent(t, s, 3)
 }
+
+// TestDecodeSubSharesStrict (final review, T7 m-4): a stored sub-share
+// list holds 1 to MaxShares signed sub-shares, none of them empty.
+func TestDecodeSubSharesStrict(t *testing.T) {
+	if l, err := decodeSubShares(encodeSubShares([][]byte{{1, 2}, {3}})); err != nil || len(l) != 2 {
+		t.Fatalf("a good list: %v %v", l, err)
+	}
+	for name, l := range map[string][][]byte{
+		"none":        nil,
+		"empty entry": {{1}, {}},
+		"only empty":  {{}},
+	} {
+		if _, err := decodeSubShares(encodeSubShares(l)); !errors.Is(err, ErrCorrupt) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
