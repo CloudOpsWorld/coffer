@@ -78,7 +78,7 @@ func (f *fx) groupRequestSigned(requester *identity.Identity, item, group [16]by
 	f.t.Helper()
 	var rid [16]byte
 	rand.Read(rid[:])
-	s, err := items.NewRequest(requester, items.Request{RequestID: rid, ItemID: item, Want: time.Hour, Group: group})
+	s, err := items.NewRequest(requester, items.Request{RequestID: rid, ItemID: item, Want: groupGrantLife, Group: group})
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -107,12 +107,16 @@ func (f *fx) storeGroupRequest(requester *identity.Identity, item, group [16]byt
 	return rid
 }
 
+// groupGrantLife is how long the group requests and approvals of these
+// tests last (a test that outlives GroupKeyLife raises it).
+var groupGrantLife = time.Hour
+
 // groupApproval is approver's approval of request rid of requester, sealed
-// to gk, use only, with uses, for an hour; with its reason envelopes and
-// grant id.
+// to gk, use only, with uses, for groupGrantLife; with its reason
+// envelopes and grant id.
 func (f *fx) groupApproval(ver items.Built, approver, requester *identity.Identity, rid [16]byte, gk groupkey.Key, uses uint32) (wire.Signed, []items.Envelope, [16]byte) {
 	f.t.Helper()
-	app := items.Approval{RequestID: rid, NotBefore: f.clk.Now().Add(-time.Minute).Unix(), NotAfter: f.clk.Now().Add(time.Hour).Unix(),
+	app := items.Approval{RequestID: rid, NotBefore: f.clk.Now().Add(-time.Minute).Unix(), NotAfter: f.clk.Now().Add(groupGrantLife).Unix(),
 		Uses: uses, Rights: items.RightsUse}
 	envs, err := items.SealApprovalReason(f.s.cur, ver.Version, kid(approver), requester.Public(), &app, "on call")
 	if err != nil {

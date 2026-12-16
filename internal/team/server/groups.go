@@ -309,13 +309,22 @@ func (s *Server) rewrapGrant(g store.Grant, now time.Time) (items.Grant, *proto.
 //     log entry, not once per check;
 //   - abandoned holds when each generator's attempt at rekey was abandoned
 //     (T7-4): it waits one GroupKeyLife after that. It is memory only: a
-//     restart forgets it, which only shortens the wait.
+//     restart forgets it, which only shortens the wait;
+//   - offered is when a key job from the latest complete key was first
+//     offered at rekey with no attempt stored since (zero: none), and
+//     fresh is set once that lasted GroupKeyLife (final review I-1): the
+//     key job then makes a fresh key with no re-wraps (From NoRekey), and
+//     the grants it cannot carry are revoked when it completes
+//     (revokeOrphans). Memory only: a restart forgets both, which
+//     restarts the wait (still bounded by GroupKeyLife after it).
 type rekeyState struct {
 	rekey     uint32
 	todo      map[[16]byte]bool
 	seq       uint64
 	verdict   map[[16]byte]bool
 	abandoned map[[32]byte]time.Time
+	offered   time.Time
+	fresh     bool
 }
 
 // rekeyFor is group's rekeyState at rekey, reset when it was another's.
@@ -373,10 +382,13 @@ func (s *Server) needsRewrap(rs *rekeyState, g store.Grant, rekey, latest uint32
 // rekey and have none stored there (HasRewraps: no file read). With
 // first, it stops at the first one (keyJobFrom).
 func (s *Server) rewrapTodo(rs *rekeyState, group [16]byte, rekey uint32, now time.Time, first bool) (map[[16]byte]bool, error) {
+	todo := make(map[[16]byte]bool)
+	if rs.fresh {
+		return todo, nil // a fresh key re-wraps nothing (I-1)
+	}
 	if rekeyScanHook != nil {
 		rekeyScanHook(group)
 	}
-	todo := make(map[[16]byte]bool)
 	latest, err := s.st.LatestGroupKey(group)
 	if errors.Is(err, store.ErrNotFound) {
 		return todo, nil // no complete key: no grant was ever approved
@@ -425,6 +437,11 @@ func (s *Server) anyHolder(grp teamlog.Group, rekey uint32) bool {
 // attempt at this rekey was abandoned, a member may not try again while
 // another member that may, and is not itself waiting, exists; after that
 // window, or with nobody else, it may.
+//
+// I-1: a key job from the latest complete key that stays offered for
+// GroupKeyLife with no attempt stored (every holder fails to open its
+// wrap, e.g. junk wraps by a generator since removed) falls back: any
+// member may make a fresh key from NoRekey (fallBack).
 func (s *Server) keyJobFrom(grp teamlog.Group, id [32]byte, now time.Time) (from uint32, ok bool) {
 	if !grp.Members[id] || !s.memberOfScope(id, grp.Scope) {
 		return 0, false
@@ -438,6 +455,8 @@ func (s *Server) keyJobFrom(grp teamlog.Group, id [32]byte, now time.Time) (from
 	case err != nil || latest.Rekey >= grp.Rekey:
 		return 0, false
 	case !s.anyHolder(grp, latest.Rekey):
+		anyone = true
+	case s.fallBack(grp, latest.Rekey, now):
 		anyone = true
 	default:
 		l, holds = latest.Rekey, s.st.HasGroupWrap(grp.ID, latest.Rekey, id)
@@ -460,9 +479,38 @@ func (s *Server) keyJobFrom(grp teamlog.Group, id [32]byte, now time.Time) (from
 		}
 	}
 	if holds {
+		if rs := s.rekeyFor(grp.ID, grp.Rekey); rs.offered.IsZero() {
+			rs.offered = now
+		}
 		return l, true
 	}
 	return proto.NoRekey, true
+}
+
+// fallBack reports whether grp's key job at its current rekey has fallen
+// back to a fresh key (I-1): a job from latest, the latest complete
+// rekey, was first offered GroupKeyLife ago or more and no attempt was
+// stored since. It records the fallback once, in the server log. A first
+// offer in the future (the clock went back) restarts the wait.
+func (s *Server) fallBack(grp teamlog.Group, latest uint32, now time.Time) bool {
+	rs := s.rekeyFor(grp.ID, grp.Rekey)
+	if rs.fresh {
+		return true
+	}
+	if rs.offered.IsZero() {
+		return false
+	}
+	if now.Before(rs.offered) {
+		rs.offered = now
+		return false
+	}
+	if now.Before(rs.offered.Add(GroupKeyLife)) {
+		return false
+	}
+	rs.fresh, rs.todo = true, nil
+	s.logf("group %x: rekey %d: no member stored a key from rekey %d within %s of the first offer; the key job falls back to a fresh key, "+
+		"and the grants it cannot carry are revoked when it completes", grp.ID[:4], grp.Rekey, latest, GroupKeyLife)
+	return true
 }
 
 // waiting reports whether id's attempt at group's rekey was abandoned less
@@ -579,6 +627,8 @@ func (s *Server) putGroupKey(ss *session, body []byte, now time.Time) *proto.Err
 	case err != nil:
 		return internal("put group key", err)
 	}
+	// An attempt is stored: the I-1 wait for one restarts after it.
+	s.rekeyFor(k.GroupID, k.Rekey).offered = time.Time{}
 	return nil
 }
 

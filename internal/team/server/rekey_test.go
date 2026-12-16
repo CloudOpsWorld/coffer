@@ -5,6 +5,8 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -1132,5 +1134,63 @@ func TestRekeyOrphansRetried(t *testing.T) {
 		if must(f.s.st.Grant(id)).Revoked {
 			t.Fatal("a re-wrapped grant was revoked")
 		}
+	}
+}
+
+// TestRekeyStuckFallsBack (final review I-1): the generator of rekey 0 is
+// removed, and every remaining holder is offered the key job from rekey 0
+// but never stores a key (its wrap does not open: junk wraps by the
+// removed generator). After GroupKeyLife from the first such offer, the
+// key job falls back to a fresh key (From NoRekey) for any member; that
+// key completes with no re-wraps, and the grants it cannot carry are
+// revoked, each requester mailed. The fallback is logged.
+func TestRekeyStuckFallsBack(t *testing.T) {
+	groupGrantLife = 4 * time.Hour // the grants outlive the wait
+	t.Cleanup(func() { groupGrantLife = time.Hour })
+	f, ver, _, _, a, b := rekeyFx(t)
+	var logged []string
+	f.s.cfg.Logf = func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) }
+	f.groupMembers(oncall, nil, []*identity.Identity{f.m1})
+	f.mustKeyJob(f.m2, oncall, 1, 0)
+	f.clk.Add(GroupKeyLife - time.Second)
+	f.s.tick(f.clk.Now())
+	f.mustKeyJob(f.m2, oncall, 1, 0)
+	f.mustKeyJob(f.m3, oncall, 1, 0)
+	f.clk.Add(time.Second)
+	f.mustKeyJob(f.m3, oncall, 1, proto.NoRekey)
+	f.mustKeyJob(f.m2, oncall, 1, proto.NoRekey)
+	sk, p1 := f.newKey(f.m3, oncall)
+	if perr := f.putKey(f.m3, sk); perr != nil {
+		t.Fatal(perr)
+	}
+	if perr := f.putWraps(f.m3, p1, f.m2, f.m3); perr != nil {
+		t.Fatal(perr)
+	}
+	if !f.keyComplete(oncall, 1) {
+		t.Fatal("the fresh key did not complete without re-wraps")
+	}
+	for _, id := range [][16]byte{a, b} {
+		if g := must(f.s.st.Grant(id)); !g.Revoked {
+			t.Fatal("a grant the fresh key cannot carry was not revoked")
+		}
+	}
+	for _, m := range []*identity.Identity{f.m1, f.m2} {
+		if n := len(f.mailOf(m, proto.MailRevoked)); n != 1 {
+			t.Fatalf("%d revocation notices", n)
+		}
+	}
+	found := false
+	for _, l := range logged {
+		if strings.Contains(l, "falls back to a fresh key") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the fallback was not logged: %q", logged)
+	}
+	// The group works again: a new grant at rekey 1 opens.
+	id := f.groupGrant(ver, f.m2, p1.Key(), 0)
+	if rk := f.openGrant(ver, f.m3, id); rk != 0 {
+		t.Fatalf("opened through re-wraps at %d", rk)
 	}
 }
