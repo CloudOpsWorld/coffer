@@ -33,6 +33,10 @@ const (
 	// PublicSize is the size of an encoded Public: two u32 length prefixes
 	// and the two keys.
 	PublicSize = 2*4 + ed25519.PublicKeySize + xwing.PublicKeySize
+
+	// SealOverhead is what SealTo adds to the plaintext: the KEM
+	// ciphertext, the nonce and the GCM tag.
+	SealOverhead = xwing.CiphertextSize + nonceSize + 16
 )
 
 var b32 = base32.StdEncoding.WithPadding(base32.NoPadding)
@@ -173,7 +177,7 @@ func (id *Identity) Open(info string, sealed []byte) ([]byte, error) {
 // identity's EncSeed or a group key's seed). A seal it cannot open is
 // ErrOpen; a seed that is not 32 bytes is xwing's error.
 func OpenSeed(seed []byte, info string, sealed []byte) ([]byte, error) {
-	if len(sealed) < xwing.CiphertextSize+nonceSize+16 {
+	if len(sealed) < SealOverhead {
 		return nil, ErrOpen
 	}
 	k, err := xwing.NewKeyFromSeed(seed)

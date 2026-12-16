@@ -194,6 +194,15 @@ func TestOpenSeed(t *testing.T) {
 	if _, err := OpenSeed(other.EncSeed, "info-s", sealed); !errors.Is(err, ErrOpen) {
 		t.Fatalf("wrong seed: %v, want ErrOpen", err)
 	}
+	if _, err := OpenSeed(id.EncSeed[:31], "info-s", sealed); err == nil {
+		t.Fatal("a 31-byte seed opened")
+	}
+	if _, err := OpenSeed(nil, "info-s", sealed); err == nil {
+		t.Fatal("a nil seed opened")
+	}
+	if len(sealed) != SealOverhead+len("seeded") {
+		t.Fatalf("sealed %d bytes, SealOverhead says %d", len(sealed), SealOverhead+len("seeded"))
+	}
 	if _, err := OpenSeed(id.EncSeed, "info-s", sealed[:10]); !errors.Is(err, ErrOpen) {
 		t.Fatalf("short: %v, want ErrOpen", err)
 	}

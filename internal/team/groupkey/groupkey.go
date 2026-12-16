@@ -51,9 +51,8 @@ const (
 	keyHashLabel = "coffer group key\x00"
 	wrapLabel    = "coffer group wrap\x00"
 
-	// sealedSize is identity.SealTo's output for a 32-byte seed: the KEM
-	// ciphertext, a 12-byte nonce, the seed and a 16-byte GCM tag.
-	sealedSize = xwing.CiphertextSize + 12 + xwing.SeedSize + 16
+	// sealedSize is identity.SealTo's output for a 32-byte seed.
+	sealedSize = identity.SealOverhead + xwing.SeedSize
 
 	keySize  = 16 + 16 + 4 + 1 + 4 + xwing.PublicKeySize + 32
 	wrapSize = 16 + 16 + 4 + 32 + 32 + 32 + 4 + sealedSize
@@ -184,8 +183,11 @@ type Private struct {
 	key  Key
 }
 
-// Key returns the public record of p (a copy).
+// Key returns the public record of p (a copy); the zero Key for nil.
 func (p *Private) Key() Key {
+	if p == nil {
+		return Key{}
+	}
 	k := p.key
 	k.Public = bytes.Clone(k.Public)
 	return k
@@ -255,7 +257,8 @@ func New(st *teamlog.State, group [16]byte, me *identity.Identity, rnd io.Reader
 }
 
 // NewWrap seals p's seed to member, signed by me. It checks no state:
-// VerifyWrap does.
+// VerifyWrap does. The caller must take member from the verified state's
+// Members (st.Members), never from its own input or a server's claim.
 func NewWrap(p *Private, me *identity.Identity, member identity.Public) (wire.Signed, error) {
 	if p == nil || len(p.seed) != xwing.SeedSize {
 		return wire.Signed{}, fmt.Errorf("%w: no key to wrap", ErrMalformed)
@@ -390,6 +393,11 @@ func sameKey(k Key, w Wrap) error {
 // OpenWrap opens me's wrap w of k: w.Member must be me. It derives the
 // public key from the opened seed and compares it with k.Public
 // (ErrKeyMismatch), wiping the seed on every error.
+//
+// Contract: k must come from VerifyKey and w from VerifyWrap, both against
+// the caller's verified state. OpenWrap checks no state: beyond the member
+// and that w names k, it checks only that the opened seed matches
+// k.Public.
 func OpenWrap(k Key, w Wrap, me *identity.Identity) (*Private, error) {
 	if me == nil || len(me.Sign) != ed25519.PrivateKeySize {
 		return nil, ErrMalformed

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"maps"
+	"strings"
 	"testing"
 
 	"coffer/internal/crypto/xwing"
@@ -456,4 +457,97 @@ func TestMarshalStrict(t *testing.T) {
 	if k.Hash() == h {
 		t.Fatal("hash ignores the rekey")
 	}
+}
+
+// TestReviewMinors covers the branches the Task 3 review asked for.
+func TestReviewMinors(t *testing.T) {
+	w := newWorld(t)
+	s, p := mustNew(t, w.st, w.m1)
+	k, err := VerifyKey(w.st, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good, err := NewWrap(p, w.m1, w.m2.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw, err := UnmarshalWrap(good.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// relabel returns k changed by f and a wrap signed by m1 that names it,
+	// so sameKey passes and the later check is the one reached.
+	relabel := func(f func(k *Key)) (Key, wire.Signed) {
+		k2 := k
+		k2.Public = bytes.Clone(k.Public)
+		f(&k2)
+		x := gw
+		x.TeamID, x.GroupID, x.Rekey, x.KeyHash = k2.TeamID, k2.GroupID, k2.Rekey, k2.Hash()
+		return k2, wire.Sign(w.m1.Sign, DomainWrap, x.Marshal())
+	}
+
+	t.Run("VerifyWrap another team", func(t *testing.T) {
+		k2, ws := relabel(func(k *Key) { k.TeamID[0] ^= 1 })
+		_, err := VerifyWrap(w.st, k2, ws)
+		if !errors.Is(err, ErrMalformed) || !strings.Contains(err.Error(), "another team") {
+			t.Fatalf("%v", err)
+		}
+	})
+	t.Run("VerifyWrap unknown group", func(t *testing.T) {
+		k2, ws := relabel(func(k *Key) { k.GroupID = [16]byte{0x6f, 9} })
+		if _, err := VerifyWrap(w.st, k2, ws); !errors.Is(err, ErrNotMember) || !strings.Contains(err.Error(), "no live group") {
+			t.Fatalf("%v", err)
+		}
+	})
+	t.Run("VerifyWrap deleted group", func(t *testing.T) {
+		deleted := withGroup(w.st, testGroup, func(g *teamlog.Group) { g.Deleted = true; g.Members = nil })
+		if _, err := VerifyWrap(deleted, k, good); !errors.Is(err, ErrNotMember) || !strings.Contains(err.Error(), "no live group") {
+			t.Fatalf("%v", err)
+		}
+	})
+	t.Run("New wipes the seed on short randomness", func(t *testing.T) {
+		rec := recordWipes(t)
+		short := bytes.Repeat([]byte{0xab}, xwing.SeedSize-1)
+		if _, _, err := New(w.st, testGroup, w.m1, bytes.NewReader(short)); err == nil {
+			t.Fatal("short randomness accepted")
+		}
+		if len(*rec) != 1 {
+			t.Fatalf("%d wipes, want 1", len(*rec))
+		}
+		r := (*rec)[0]
+		if len(r.slice) != xwing.SeedSize || !bytes.Equal(r.before[:len(short)], short) ||
+			!bytes.Equal(r.slice, make([]byte, xwing.SeedSize)) {
+			t.Fatal("the partly read seed was not wiped")
+		}
+	})
+	t.Run("VerifyKey wipes its trial shared secret", func(t *testing.T) {
+		rec := recordWipes(t)
+		if _, err := VerifyKey(w.st, s); err != nil {
+			t.Fatal(err)
+		}
+		if len(*rec) != 1 {
+			t.Fatalf("%d wipes, want 1", len(*rec))
+		}
+		r := (*rec)[0]
+		if len(r.slice) != xwing.SharedSecretSize || bytes.Equal(r.before, make([]byte, len(r.before))) ||
+			!bytes.Equal(r.slice, make([]byte, len(r.slice))) {
+			t.Fatal("the trial shared secret was not wiped")
+		}
+	})
+	t.Run("New with an identity of another team", func(t *testing.T) {
+		other, err := identity.New([16]byte{0x7e, 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer other.Wipe()
+		if _, _, err := New(w.st, testGroup, other, rand.Reader); !errors.Is(err, ErrMalformed) {
+			t.Fatalf("%v", err)
+		}
+	})
+	t.Run("nil Private", func(t *testing.T) {
+		var np *Private
+		if k := np.Key(); k.Public != nil || k.Rekey != 0 {
+			t.Fatal("nil Private has a key")
+		}
+	})
 }
