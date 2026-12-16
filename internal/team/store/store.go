@@ -483,8 +483,27 @@ func ensureDir(dir string) error {
 
 // readFile reads a regular file of at most max bytes. A missing file is
 // ErrNotFound; an oversized one ErrCorrupt.
+// replaceWait bounds how long a read waits for a replace of its file to
+// end (writeAtomic's rename takes well under a millisecond).
+const replaceWait = 2 * time.Second
+
+// openWhileReplaced opens path for reading, waiting (at most replaceWait)
+// while a writer replaces it: on Windows an open during the replace fails
+// with a sharing violation (transientOpenErr). Any other error, or one
+// that lasts, is returned as it is.
+func openWhileReplaced(path string) (*os.File, error) {
+	deadline := time.Now().Add(replaceWait)
+	for {
+		f, err := fsx.OpenRegular(path)
+		if err == nil || !transientOpenErr(err) || time.Now().After(deadline) {
+			return f, err
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func readFile(path string, max int) ([]byte, error) {
-	f, err := fsx.OpenRegular(path)
+	f, err := openWhileReplaced(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, ErrNotFound
