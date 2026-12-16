@@ -14,13 +14,17 @@ import (
 // this member). One-use grants never cache their parts: each use fetches
 // W.
 type Grant struct {
-	GrantID   [16]byte
-	ItemID    [16]byte
-	V         uint64
-	Scope     string
-	Tier      uint8
-	Rights    uint8
-	Uses      uint32
+	GrantID [16]byte
+	ItemID  [16]byte
+	V       uint64
+	Scope   string
+	Tier    uint8
+	Rights  uint8
+	Uses    uint32
+	// Group is the group of a group grant (P3-6): its approvals' Group,
+	// every member of the group holds it. The zero id for a personal
+	// grant.
+	Group     [16]byte
 	NotAfter  int64    // Unix seconds, wall clock: the earliest of the approvals'
 	Approvals [][]byte // the signed approvals
 	// Envelopes is parallel to Approvals: for each approval, this
@@ -140,6 +144,14 @@ func (c *Cache) Get(id [16]byte) (Grant, bool) {
 		return Grant{}, false
 	}
 	return g.public(), true
+}
+
+// Has reports whether a grant is held (no copy made).
+func (c *Cache) Has(id [16]byte) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.m[id]
+	return ok
 }
 
 // Cached reports whether a grant holds its cached parts.

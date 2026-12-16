@@ -319,8 +319,73 @@ func (c *Client) Describe(st *teamlog.State, e teamlog.Entry) string {
 		if b.Unmarshal(e.Body) == nil {
 			return describePolicy(st, b)
 		}
+	case teamlog.KindGroupCreate:
+		var b teamlog.GroupCreate
+		if b.Unmarshal(e.Body) == nil {
+			return fmt.Sprintf("create group %q in scope %q", b.Name, b.Scope)
+		}
+	case teamlog.KindGroupDelete:
+		var b teamlog.GroupDelete
+		if b.Unmarshal(e.Body) == nil {
+			return fmt.Sprintf("delete group %s (its grants stop)", groupText(st, b.GroupID))
+		}
+	case teamlog.KindGroupMembers:
+		var b teamlog.GroupMembers
+		if b.Unmarshal(e.Body) == nil {
+			var parts []string
+			if len(b.Add) > 0 {
+				parts = append(parts, "add "+c.nameList(st, b.Add))
+			}
+			if len(b.Remove) > 0 {
+				parts = append(parts, "remove "+c.nameList(st, b.Remove))
+			}
+			out := fmt.Sprintf("group %s: %s", groupText(st, b.GroupID), strings.Join(parts, "; "))
+			if len(b.Remove) > 0 {
+				out += " (re-keys the group)"
+			}
+			return out
+		}
 	}
 	return fmt.Sprintf("a %s entry that does not decode", e.Kind)
+}
+
+// maxDescribeNames is the most names a Describe list shows (PF3-3): a
+// 1024-key group entry must not flood a prompt or the audit.
+const maxDescribeNames = 8
+
+// groupText names a group in a description: scope/name on st, or its id.
+func groupText(st *teamlog.State, id [16]byte) string {
+	if st != nil {
+		if g, ok := st.Group(id); ok {
+			return g.Scope + "/" + g.Name
+		}
+	}
+	return fmt.Sprintf("%x (not a group known here)", id[:])
+}
+
+// nameList is the quoted directory names of ids (a short key id for one
+// not known here), sorted, at most maxDescribeNames, then "+N more".
+func (c *Client) nameList(st *teamlog.State, ids [][32]byte) string {
+	names := make([]string, 0, len(ids))
+	for _, id := range ids {
+		var m teamlog.Member
+		known := false
+		if st != nil {
+			m, known = st.Members[id]
+		}
+		if _, n, ok := c.Member(id); ok {
+			names = append(names, fmt.Sprintf("%q", n))
+		} else if known {
+			names = append(names, fmt.Sprintf("%q", m.Name))
+		} else {
+			names = append(names, fmt.Sprintf("key %x", id[:8]))
+		}
+	}
+	slices.Sort(names)
+	if len(names) <= maxDescribeNames {
+		return strings.Join(names, ", ")
+	}
+	return strings.Join(names[:maxDescribeNames], ", ") + fmt.Sprintf(", +%d more", len(names)-maxDescribeNames)
 }
 
 // DescribeFields says what an entry does as fixed-label lines, the values
@@ -405,8 +470,78 @@ func (c *Client) DescribeFields(st *teamlog.State, e teamlog.Entry) []string {
 			}
 			return append(out, scope(b.Scope))
 		}
+	case teamlog.KindGroupCreate:
+		var b teamlog.GroupCreate
+		if b.Unmarshal(e.Body) == nil {
+			return []string{"change: create a group", scope(b.Scope), fmt.Sprintf("group id: %x", b.GroupID[:]), fmt.Sprintf("group name: %q", b.Name)}
+		}
+	case teamlog.KindGroupDelete:
+		var b teamlog.GroupDelete
+		if b.Unmarshal(e.Body) == nil {
+			lines, name := groupFields(st, b.GroupID, scope)
+			out := append([]string{"change: delete a group"}, lines...)
+			if name != "" {
+				out = append(out, name)
+			}
+			return append(out, "effect: every grant of the group stops at once")
+		}
+	case teamlog.KindGroupMembers:
+		var b teamlog.GroupMembers
+		if b.Unmarshal(e.Body) == nil {
+			lines, name := groupFields(st, b.GroupID, scope)
+			out := append([]string{"change: group membership"}, lines...)
+			switch n, err := teamlog.SigsNeeded(st, e.Kind, e.Body); {
+			case st == nil:
+				out = append(out, "signatures needed: (not checked: no verified state)")
+			case err != nil:
+				out = append(out, "signatures needed: (none: the verified state refuses this change)")
+			default:
+				out = append(out, fmt.Sprintf("signatures needed: %d", n))
+			}
+			if len(b.Remove) > 0 {
+				out = append(out, "effect: re-keys the group")
+			}
+			// Checked values (fingerprints) first, then the chosen text
+			// (the group's and the members' names), in the same order.
+			var names []string
+			member := func(role string, id [32]byte) {
+				p, n, ok := c.Member(id)
+				if !ok && st != nil {
+					if m, in := st.Members[id]; in {
+						p, n, ok = m.Public, m.Name, true
+					}
+				}
+				if !ok {
+					out = append(out, fmt.Sprintf("%s member key id: %x (not a member known here)", role, id[:]))
+					return
+				}
+				out = append(out, fmt.Sprintf("%s member fingerprint: %s", role, identity.Fingerprint(c.cfg.TeamID, p)))
+				names = append(names, fmt.Sprintf("%s member name: %q", role, n))
+			}
+			for _, id := range b.Add {
+				member("add", id)
+			}
+			for _, id := range b.Remove {
+				member("remove", id)
+			}
+			if name != "" {
+				out = append(out, name)
+			}
+			return append(out, names...)
+		}
 	}
 	return nil
+}
+
+// groupFields is a group's checked lines on st (its scope and id, or its
+// id marked unknown) and its quoted name line ("" when unknown).
+func groupFields(st *teamlog.State, id [16]byte, scope func(string) string) (lines []string, name string) {
+	if st != nil {
+		if g, ok := st.Group(id); ok {
+			return []string{scope(g.Scope), fmt.Sprintf("group id: %x", id[:])}, fmt.Sprintf("group name: %q", g.Name)
+		}
+	}
+	return []string{fmt.Sprintf("group id: %x (not a group known here)", id[:])}, ""
 }
 
 // keptPolicies reports whether st holds policies of scope, which is not a

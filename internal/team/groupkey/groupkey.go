@@ -211,6 +211,17 @@ func (p *Private) Wipe() {
 	p.seed = nil
 }
 
+// WipeWith is Wipe through w instead of this package's wipe: a caller that
+// records its own wipes (client.wipeSeed, PF3-8) passes its hook. w must
+// zero the slice it is given. It is safe on nil and idempotent.
+func (p *Private) WipeWith(w func([]byte)) {
+	if p == nil || p.seed == nil {
+		return
+	}
+	w(p.seed)
+	p.seed = nil
+}
+
 // memberKey returns the signing key of key id if it is a current member of
 // the live group id.
 func memberKey(st *teamlog.State, group [16]byte, id [32]byte, who string) (ed25519.PublicKey, error) {

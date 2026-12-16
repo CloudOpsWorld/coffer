@@ -551,3 +551,22 @@ func TestReviewMinors(t *testing.T) {
 		}
 	})
 }
+
+// TestPrivateWipeWith: WipeWith zeroes the seed through the given func,
+// once (a second call and a nil Private are no-ops), and the private key
+// no longer opens.
+func TestPrivateWipeWith(t *testing.T) {
+	w := newWorld(t)
+	_, p := mustNew(t, w.st, w.m1)
+	var got [][]byte
+	rec := func(b []byte) { secmem.Wipe(b); got = append(got, b) }
+	p.WipeWith(rec)
+	p.WipeWith(rec)
+	(*Private)(nil).WipeWith(rec)
+	if len(got) != 1 || !bytes.Equal(got[0], make([]byte, len(got[0]))) || len(got[0]) == 0 {
+		t.Fatalf("wipes: %d %x", len(got), got)
+	}
+	if _, err := p.Open("x", make([]byte, 64)); err == nil {
+		t.Fatal("a wiped private key opened")
+	}
+}

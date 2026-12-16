@@ -314,7 +314,9 @@ const myEnvelopesSize = 4 + 32 + 4 + items.EnvelopeBoxSize
 // loadGrant reads one grant item: its "approval" field holds the
 // encodeGrantList of the signed approvals, and its "envelopes" field the
 // parallel list of envelope lists. An item it cannot decode (a plan-1
-// item with one signed approval in "approval", say) is dropped (P2-1).
+// item with one signed approval in "approval", say, or one whose approvals
+// predate the group fields, P3-2) is dropped (P2-1). A group grant's Group
+// is its approvals' (every one must name the same group).
 func loadGrant(v *vault.Vault, gi vault.Item) (*client.Grant, bool) {
 	ab := unb64(reveal(v, gi, "approval"))
 	eb := unb64(reveal(v, gi, "envelopes"))
@@ -348,10 +350,10 @@ func loadGrant(v *vault.Vault, gi vault.Item) (*client.Grant, bool) {
 		}
 		if g == nil {
 			g = &client.Grant{GrantID: app.GrantID, ItemID: app.ItemID, V: app.V, Scope: app.Scope, Tier: uint8(app.Tier),
-				Rights: app.Rights, Uses: app.Uses, NotAfter: app.NotAfter, Approvals: apps, Envelopes: envs, Version: vb}
+				Rights: app.Rights, Uses: app.Uses, Group: app.Group, NotAfter: app.NotAfter, Approvals: apps, Envelopes: envs, Version: vb}
 			continue
 		}
-		if app.GrantID != g.GrantID {
+		if app.GrantID != g.GrantID || app.Group != g.Group {
 			return drop()
 		}
 		g.NotAfter = min(g.NotAfter, app.NotAfter)
@@ -860,6 +862,8 @@ func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 			"envelopes": b64(encodeGrantList(parallel(g.Envelopes, len(g.Approvals)))),
 			"version":   g.Version,
 		}
+		// A group grant's Group is carried by its approvals (each names
+		// it, P3-6), which loadGrant reads it back from.
 		var clr []string
 		if cached {
 			a, w := c.Cache().Parts(g.GrantID)

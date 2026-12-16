@@ -641,6 +641,13 @@ func TestLoadGrantOldFormatDropped(t *testing.T) {
 	// A plan-1 grant item: one signed approval, not a list (P2-1).
 	err := putInternal(e.srv.v, nil, teamGrantPrefix+"0000", vault.TypeTeamGrant, map[string][]byte{
 		"approval": b64(g.Approvals[0]), "envelopes": b64([]byte{0, 0, 0, 0}), "version": g.Version})
+	// A plan-2 grant item: its approval body predates the group fields
+	// (P3-2), 52 bytes shorter.
+	if err == nil {
+		err = putInternal(e.srv.v, nil, teamGrantPrefix+"0001", vault.TypeTeamGrant, map[string][]byte{
+			"approval":  b64(encodeGrantList([][]byte{preGroupApproval(t, g.Approvals[0])})),
+			"envelopes": b64(encodeGrantList(g.Envelopes)), "version": g.Version})
+	}
 	if err == nil {
 		err = saveVault(e.srv.v)
 	}
@@ -648,8 +655,8 @@ func TestLoadGrantOldFormatDropped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := len(w.internal("carol", vault.TypeTeamGrant)); n != 2 {
-		t.Fatalf("grant items with the old one: %d", n)
+	if n := len(w.internal("carol", vault.TypeTeamGrant)); n != 3 {
+		t.Fatalf("grant items with the old ones: %d", n)
 	}
 	if err := w.cl["carol"].Lock(); err != nil {
 		t.Fatal(err)
@@ -664,7 +671,7 @@ func TestLoadGrantOldFormatDropped(t *testing.T) {
 	}
 	w.sync("carol") // persists: the old item goes
 	if n := len(w.internal("carol", vault.TypeTeamGrant)); n != 1 {
-		t.Fatalf("grant items after the persist: %d (the old one kept)", n)
+		t.Fatalf("grant items after the persist: %d (an old one kept)", n)
 	}
 	w.do("carol", "team-get", map[string]string{"item": item}, nil, nil)
 }
