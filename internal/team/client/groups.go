@@ -83,8 +83,9 @@ type servedKey struct {
 // key there is ErrGroupKeyPending; a key below the group's current re-key
 // count whose generator left the group (P3-18) or above the verified
 // state's re-key count (the state lags) is ErrGroupKeyPending or
-// ErrGroupChanged; any other failure, a key at the current count by
-// someone not in the group included, is ErrRefused.
+// ErrGroupChanged; any other failure is ErrRefused, including a key at
+// the current count by someone not in the group, and a key of any count
+// at or below the state's signed by someone never in the team.
 //
 // pin (nil: none) names the key hashes that grants validated on st pin
 // (their approvals, by admins outside the group, name them). A key below
@@ -129,13 +130,29 @@ func (s *session) groupKey(st *teamlog.State, group [16]byte, rekey uint32, pin 
 		}
 	}
 	if errors.Is(err, groupkey.ErrNotMember) {
-		// A key at the group's current re-key count (or above it) whose
-		// generator is not in the group is never a re-key in progress: a
-		// generator leaving raises the count. It is the server's doing.
 		if uk, uerr := groupkey.UnmarshalKey(sk.Body); uerr == nil {
-			if g, ok := st.Group(group); ok && uk.GroupID == group && uk.Rekey >= g.Rekey {
-				return servedKey{}, fmt.Errorf("%w: the server's group key at rekey %d, the group's current one, is signed by %s, "+
-					"who is not in the group", ErrRefused, uk.Rekey, s.c.namesIn(st, [][32]byte{sk.Signer}))
+			if g, ok := st.Group(group); ok && uk.GroupID == group {
+				_, inTeam := st.Members[sk.Signer]
+				_, _, ever := s.c.Member(sk.Signer)
+				switch {
+				case uk.Rekey > g.Rekey:
+					// VerifyKey checks the generator before the re-key count:
+					// a key above this state's count may be by a member added
+					// since. The state lags.
+					return servedKey{}, fmt.Errorf("%w: the server's group key is at rekey %d, your team state at %d: sync and try again",
+						ErrGroupChanged, uk.Rekey, g.Rekey)
+				case uk.Rekey == g.Rekey:
+					// A key at the current count whose generator is not in the
+					// group is never a re-key in progress: a generator leaving
+					// raises the count. It is the server's doing.
+					return servedKey{}, fmt.Errorf("%w: the server's group key at rekey %d, the group's current one, is signed by %s, "+
+						"who is not in the group", ErrRefused, uk.Rekey, s.c.namesIn(st, [][32]byte{sk.Signer}))
+				case !inTeam && !ever:
+					// An older key by someone who was never in the team (P3-18
+					// covers generators who left, who are in the key history).
+					return servedKey{}, fmt.Errorf("%w: the server's group key at rekey %d is signed by %x, who was never a member of the team",
+						ErrRefused, uk.Rekey, sk.Signer[:6])
+				}
 			}
 		}
 	}

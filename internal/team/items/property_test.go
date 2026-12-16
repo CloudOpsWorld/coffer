@@ -242,12 +242,14 @@ func TestAccessRuleProperty(t *testing.T) {
 	if cases >= 50 && grouped.Load() < int64(cases)/5 {
 		t.Fatalf("only %d of %d cases had a group grantee", grouped.Load(), cases)
 	}
-	if cases >= 50 && (propSeen.removedOpened.Load() == 0 || propSeen.removedRefused.Load() == 0 || propSeen.rewrapOpened.Load() == 0) {
-		t.Fatalf("group outcomes not met: a removed member opening %d, refused %d, a member opening through re-wraps %d",
-			propSeen.removedOpened.Load(), propSeen.removedRefused.Load(), propSeen.rewrapOpened.Load())
+	if cases >= 50 && (propSeen.removedOpened.Load() == 0 || propSeen.removedRefused.Load() == 0 || propSeen.rewrapOpened.Load() == 0 ||
+		propSeen.partial.Load() == 0) {
+		t.Fatalf("group outcomes not met: a removed member opening %d, refused %d, a member opening through re-wraps %d, partial re-wrap sets %d",
+			propSeen.removedOpened.Load(), propSeen.removedRefused.Load(), propSeen.rewrapOpened.Load(), propSeen.partial.Load())
 	}
-	t.Logf("%d group cases: a removed member opened %d (P3-16) and was refused %d times, a member opened through re-wraps %d times",
-		grouped.Load(), propSeen.removedOpened.Load(), propSeen.removedRefused.Load(), propSeen.rewrapOpened.Load())
+	t.Logf("%d group cases: a removed member opened %d (P3-16) and was refused %d times, a member opened through re-wraps %d times, "+
+		"%d partial re-wrap sets", grouped.Load(), propSeen.removedOpened.Load(), propSeen.removedRefused.Load(), propSeen.rewrapOpened.Load(),
+		propSeen.partial.Load())
 }
 
 // accessRuleCase runs one case; it returns false for a top-tier case
@@ -654,7 +656,7 @@ var propGroup = [16]byte{0x9a, 0x0c, 1}
 // met for the run to mean anything: an identity out of the group now that
 // held a key and opened a complete grant (P3-16's residual risk) or was
 // refused one, and a member at the latest rekey opening through re-wraps.
-var propSeen struct{ removedOpened, removedRefused, rewrapOpened atomic.Int64 }
+var propSeen struct{ removedOpened, removedRefused, rewrapOpened, partial atomic.Int64 }
 
 // propWrapInfo is groupkey's wrap seal info (its wrapInfo, unexported),
 // rebuilt so the cases can try every identity on every wrap; a member's
@@ -683,10 +685,10 @@ type propGrant struct {
 }
 
 // openableAt reports whether a member holding the key of rekey r can
-// rebuild the grant's shares: the approvals at its own rekey, or one full
-// set of re-wraps at r.
+// rebuild the grant's shares through GroupGrantKey: the approvals at its
+// own rekey, or one full set of re-wraps at r.
 func (pg *propGrant) openableAt(r uint32) bool {
-	return pg.valid && (r == pg.rekey || pg.rewraps[r] != nil)
+	return pg.valid && (r == pg.rekey || len(pg.rewraps[r]) == len(pg.apps))
 }
 
 // groupWorld is a group case: the group's current state, the key and the
@@ -986,16 +988,33 @@ func (gw *groupWorld) check() {
 	latest := gw.rekey()
 	wrong := make([]byte, len(ver.W))
 	rand.Read(wrong)
+	// A server that lost (or withholds) re-wraps: in one grant's rekey of
+	// four, a random subset of its re-wraps is left (review M-1).
+	for _, pg := range gw.grants {
+		for _, r := range slices.Sorted(maps.Keys(pg.rewraps)) {
+			if c.rng.IntN(4) == 0 {
+				rs := slices.Clone(pg.rewraps[r])
+				c.rng.Shuffle(len(rs), func(i, j int) { rs[i], rs[j] = rs[j], rs[i] })
+				pg.rewraps[r] = rs[:c.rng.IntN(len(rs)+1)]
+				propSeen.partial.Add(1)
+			}
+		}
+	}
 	for gi, pg := range gw.grants {
 		for key, id := range c.byKey {
 			mine := gw.held[key] // nil for an identity never in the group
-			byApprover := map[[32]byte][]byte{}
-			keep := func(approver [32]byte, s []byte) {
-				if _, dup := byApprover[approver]; dup {
-					secmem.Wipe(s)
-					return
+			// The shares opened, by the rekey of the key that opened them:
+			// the approvals (at the grant's rekey) or the re-wraps of one
+			// rekey, by approver.
+			at := map[uint32]map[[32]byte][]byte{}
+			keep := func(r uint32, approver [32]byte, s []byte) {
+				if at[r] == nil {
+					at[r] = map[[32]byte][]byte{}
 				}
-				byApprover[approver] = s
+				if _, dup := at[r][approver]; dup {
+					c.fatalf("two shares of one approver at rekey %d", r)
+				}
+				at[r][approver] = s
 			}
 			// Every approval's share, under every key held.
 			for _, sa := range pg.apps {
@@ -1010,7 +1029,7 @@ func (gw *groupWorld) check() {
 						c.fatalf("grant %d (rekey %d): an approval's share opened by %x with its rekey-%d key: %v", gi, pg.rekey, key[:4], r, err)
 					}
 					if err == nil {
-						keep(app.Approver, s)
+						keep(r, app.Approver, s)
 					}
 				}
 				if _, err := GranteeShare(ver, app, id); err == nil {
@@ -1027,21 +1046,43 @@ func (gw *groupWorld) check() {
 							c.fatalf("grant %d: a rekey-%d re-wrap opened by %x with its rekey-%d key: %v", gi, rr, key[:4], r, err)
 						}
 						if err == nil {
-							keep(rw.Approver, s)
+							keep(r, rw.Approver, s)
 						}
 					}
 				}
 			}
+			// The rule, one rekey at a time: the shares sealed at r open
+			// D_v (with W) exactly when there are k or more of them.
+			union := map[[32]byte][]byte{}
+			for r, byApp := range at {
+				var shares [][]byte
+				for a, s := range byApp {
+					shares = append(shares, s)
+					union[a] = s
+				}
+				if got, want := c.opens(ver, shares, ver.W), len(shares) >= int(gw.k); got != want {
+					c.fatalf("grant %d (rekey %d, %d approvals, k %d): %x with the %d shares of rekey %d, with W: opened %v",
+						gi, pg.rekey, len(pg.apps), gw.k, key[:4], len(shares), r, got)
+				}
+				if c.opens(ver, shares, wrong) {
+					c.fatalf("grant %d: the shares of rekey %d opened with a wrong W", gi, r)
+				}
+			}
+			// Across rekeys: a re-wrap carries the approval's own share, so
+			// shares of several rekeys held by one opener are points of one
+			// sharing, and any k distinct ones open. The re-wraps hand an
+			// opener no point it could not open at the rekeys it was in.
 			var shares [][]byte
-			for _, s := range byApprover {
+			for _, s := range union {
 				shares = append(shares, s)
 			}
-			want := false
+			want := len(shares) >= int(gw.k)
+			full := false
 			for r := range mine {
-				want = want || pg.openableAt(r)
+				full = full || pg.openableAt(r)
 			}
-			if want && len(shares) < int(gw.k) {
-				c.fatalf("grant %d: %x holds %d shares, k %d", gi, key[:4], len(shares), gw.k)
+			if full && !want {
+				c.fatalf("grant %d: %x can open it at a rekey but holds %d shares, k %d", gi, key[:4], len(shares), gw.k)
 			}
 			if got := c.opens(ver, shares, ver.W); got != want {
 				c.fatalf("grant %d (rekey %d, %d approvals, k %d, complete %v, re-wrapped at %v; group at rekey %d): %x holding keys of rekeys %v "+
@@ -1061,7 +1102,11 @@ func (gw *groupWorld) check() {
 			if c.opens(ver, shares, wrong) || c.opens(ver, shares, nil) {
 				c.fatalf("grant %d: opened without the real W", gi)
 			}
-			wipeAll(shares)
+			for _, byApp := range at {
+				for _, s := range byApp {
+					secmem.Wipe(s)
+				}
+			}
 			gw.checkAPI(pg, gi, key, id, mine, latest)
 		}
 	}
@@ -1090,6 +1135,14 @@ func (gw *groupWorld) checkAPI(pg *propGrant, gi int, key [32]byte, id *identity
 		secmem.Wipe(a)
 		if !ok {
 			c.fatalf("grant %d: a member at the latest rekey did not open", gi)
+		}
+	}
+	if p := mine[latest]; p != nil && latest != pg.rekey && !pg.openableAt(latest) {
+		// Missing re-wraps at the latest rekey: GroupGrantKey needs one per
+		// approval.
+		if a, err := GroupGrantKey(gw.ver, pg.g, p, pg.rewraps[latest]); !errors.Is(err, ErrOpen) {
+			secmem.Wipe(a)
+			c.fatalf("grant %d: GroupGrantKey with %d of %d re-wraps: %v", gi, len(pg.rewraps[latest]), len(pg.apps), err)
 		}
 	}
 	if rs := pg.rewraps[latest]; rs != nil {
