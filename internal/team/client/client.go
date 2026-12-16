@@ -1939,6 +1939,7 @@ func (c *Client) corrupt(ctx context.Context, ver items.Version, grant items.Gra
 // the re-wrappers of its shares (if any) and the generator of the group
 // key at that re-key count.
 type groupBlame struct {
+	st         *teamlog.State // the state the names were checked on
 	rekey      uint32
 	rewrappers [][32]byte
 	generator  [32]byte
@@ -1947,9 +1948,9 @@ type groupBlame struct {
 func (b *groupBlame) text(c *Client) string {
 	if len(b.rewrappers) > 0 {
 		return fmt.Sprintf(", a share re-wrapped to the group key at rekey %d by %s (the key made by %s)",
-			b.rekey, c.namesText(b.rewrappers), c.namesText([][32]byte{b.generator}))
+			b.rekey, c.namesIn(b.st, b.rewrappers), c.namesIn(b.st, [][32]byte{b.generator}))
 	}
-	return fmt.Sprintf(", the group key at rekey %d made by %s", b.rekey, c.namesText([][32]byte{b.generator}))
+	return fmt.Sprintf(", the group key at rekey %d made by %s", b.rekey, c.namesIn(b.st, [][32]byte{b.generator}))
 }
 
 // namesText quotes the directory names of ids, sorted and joined with
@@ -2165,6 +2166,15 @@ func (c *Client) PendingGrants(ctx context.Context) ([]PendingGrant, error) {
 			app, _, err := decodeApproval(view.Approvals[0].Signed)
 			if err != nil {
 				continue
+			}
+			// A pending group grant PrepareJoin would refuse is not
+			// listed: this admin is in the group (P3-6), or the grant is at
+			// another re-key count than the group's (stale, P3-10).
+			if app.Group != ([16]byte{}) {
+				grp, ok := c.State().Group(app.Group)
+				if !ok || app.GroupRekey != grp.Rekey || c.refuseInGroup(app.Group) != nil {
+					continue
+				}
 			}
 			k := verKey(app.ItemID, app.V)
 			h, ok := vers[k]

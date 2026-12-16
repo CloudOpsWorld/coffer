@@ -431,6 +431,19 @@ func VerifyPinnedWrap(st *teamlog.State, k Key, s wire.Signed, me [32]byte) (Wra
 	if w.Member != me {
 		return Wrap{}, fmt.Errorf("%w: the wrap is for another member", ErrNotMember)
 	}
+	// Its own bound: only a key older than the group's current one may
+	// stand on a pin (the current key's wraps need VerifyWrap).
+	if k.TeamID != st.TeamID {
+		return Wrap{}, fmt.Errorf("%w: wrap of another team", ErrMalformed)
+	}
+	g, ok := st.Group(k.GroupID)
+	if !ok {
+		return Wrap{}, fmt.Errorf("%w: no live group %x", ErrNotMember, k.GroupID)
+	}
+	if k.Rekey >= g.Rekey {
+		return Wrap{}, fmt.Errorf("%w: a pinned wrap must be of a key older than the group's (key at rekey %d, group at %d)",
+			ErrNotPinned, k.Rekey, g.Rekey)
+	}
 	if s.Signer != w.Wrapper {
 		return Wrap{}, fmt.Errorf("%w: wrap signed by someone other than its wrapper", ErrMalformed)
 	}

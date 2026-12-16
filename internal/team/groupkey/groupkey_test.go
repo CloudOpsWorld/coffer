@@ -626,6 +626,11 @@ func TestPinnedKey(t *testing.T) {
 	if _, err := VerifyPinnedWrap(left, pk, ws, kid(w.m3)); !errors.Is(err, ErrNotMember) {
 		t.Fatalf("another member's wrap: %v", err)
 	}
+	// Its own bound: at the group's current rekey a pinned wrap is
+	// refused (the current key's wraps need VerifyWrap).
+	if _, err := VerifyPinnedWrap(w.st, k, ws, kid(w.m2)); !errors.Is(err, ErrNotPinned) {
+		t.Fatalf("a pinned wrap of the current key: %v", err)
+	}
 	op, err := OpenWrap(pk, wr, w.m2)
 	if err != nil {
 		t.Fatal(err)

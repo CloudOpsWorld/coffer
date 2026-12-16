@@ -1,7 +1,6 @@
 package client
 
 import (
-	"crypto/rand"
 	"errors"
 	"io"
 	"slices"
@@ -320,7 +319,7 @@ func TestGeneratorLeftPinned(t *testing.T) {
 
 // TestPinnedKeyNotPinnedRefused (T8-1): after the generator left the
 // team (no key left to check its signature with), a key at the old re-key
-// count whose hash no grant pins (the server changed it) is refused, by
+// count whose hash no grant pins (the server changed it) is refused as tampering (ErrRefused), by
 // Use (no W fetched) and by the key job (no key made); unchanged, it is
 // accepted on its pinned hash alone.
 func TestPinnedKeyNotPinnedRefused(t *testing.T) {
@@ -354,7 +353,9 @@ func TestPinnedKeyNotPinnedRefused(t *testing.T) {
 		v.Key = sk.Marshal()
 		return typ, v.Marshal()
 	})
-	if _, err := tm.cl["m2"].Use(ctx(t), item); !errors.Is(err, ErrGroupKeyPending) {
+	// The server's tampering, not a re-key in progress: ErrRefused, the
+	// generator who left the team marked unverified.
+	if _, err := tm.cl["m2"].Use(ctx(t), item); !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), `"m1" (unverified)`) {
 		t.Fatalf("use with an unpinned old key: %v", err)
 	}
 	if tp.count(proto.TypeFetchW) != 0 {
@@ -416,34 +417,11 @@ func TestRewrapGrace(t *testing.T) {
 	}
 }
 
-// forgeRewraps makes the next key jobs of this test send re-wraps with
-// every binding right but a garbage share (a member sending bad data).
-func forgeRewraps(t *testing.T) {
-	t.Helper()
-	newRewraps = func(ver items.Version, g items.Grant, from *groupkey.Private, fromRewraps []items.Rewrap, to groupkey.Key, me *identity.Identity) ([]wire.Signed, error) {
-		var out []wire.Signed
-		for _, app := range g.Approvals {
-			share := make([]byte, 33)
-			if _, err := io.ReadFull(rand.Reader, share); err != nil {
-				return nil, err
-			}
-			share[0] = 1 // a non-zero x
-			s, err := items.SealRewrap(ver, g, app.Approver, to, share, me)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, s)
-		}
-		return out, nil
-	}
-	t.Cleanup(func() { newRewraps = items.NewRewraps })
-}
-
 // rekeyChain: m1 makes key 0, a grant (uses) is approved at rekey 0 for
 // m2's request, m3 leaves (rekey 1) and m1 makes key 1, re-wrapping the
 // grant (with forge, garbage shares); then m1 leaves (rekey 2). With
 // beforeRemoval, m2 uses the grant at rekey 0 first.
-func rekeyChain(t *testing.T, uses uint32, forge, beforeRemoval bool) (*team, [16]byte, [16]byte) {
+func rekeyChain(t *testing.T, uses uint32, forge func(*testing.T), beforeRemoval bool) (*team, [16]byte, [16]byte) {
 	t.Helper()
 	tm, item := groupTeam(t, "m1", "m2", "m3")
 	tm.groupJobs("m1")
@@ -453,8 +431,8 @@ func rekeyChain(t *testing.T, uses uint32, forge, beforeRemoval bool) (*team, [1
 		tm.use("m2", item, "s3cret")
 	}
 	tm.groupChange(true, nil, []string{"m3"})
-	if forge {
-		forgeRewraps(t)
+	if forge != nil {
+		forge(t)
 	}
 	if r := tm.groupJobs("m1"); len(r.Keys) != 1 || r.Keys[0].Rekey != 1 || r.Keys[0].Rewrapped != 1 {
 		t.Fatalf("m1's re-key: %+v", r)
@@ -471,7 +449,7 @@ func rekeyChain(t *testing.T, uses uint32, forge, beforeRemoval bool) (*team, [1
 // cached W, re-wraps from m1's re-wraps to rekey 2 with no W fetched, and
 // m3, added back, uses it through m2's re-wraps.
 func TestRewrapChainGeneratorLeft(t *testing.T) {
-	tm, item, id := rekeyChain(t, 0, false, false)
+	tm, item, id := rekeyChain(t, 0, nil, false)
 	tm.sync("m2")
 	tm.use("m2", item, "s3cret")
 	tp := tm.tap("m2")
@@ -490,63 +468,4 @@ func TestRewrapChainGeneratorLeft(t *testing.T) {
 		t.Fatal("m3 does not hold the grant")
 	}
 	tm.use("m3", item, "s3cret")
-}
-
-// TestForgedRewrapLimited (T8-3): m1 re-wraps a limited grant with
-// garbage shares at rekey 1 and leaves. m2's use through them is refused
-// as corrupt shares naming m1 as re-wrapper and as the key's generator;
-// m2's key job, holding no cached W for a limited grant, re-wraps them
-// onward unchecked (no W fetched); the next use is refused again, naming
-// the re-wrapper and generator of rekey 2 (m2: one hop of provenance).
-func TestForgedRewrapLimited(t *testing.T) {
-	tm, item, _ := rekeyChain(t, 5, true, false)
-	tm.sync("m2")
-	_, err := tm.cl["m2"].Use(ctx(t), item)
-	if !errors.Is(err, ErrSharesCorrupt) || !strings.Contains(err.Error(), `re-wrapped to the group key at rekey 1 by "m1" (the key made by "m1")`) {
-		t.Fatalf("use of forged re-wraps: %v", err)
-	}
-	tp := tm.tap("m2")
-	r := tm.groupJobs("m2")
-	if len(r.Keys) != 1 || r.Keys[0].Rekey != 2 || r.Keys[0].Rewrapped != 1 || tp.count(proto.TypeFetchW) != 0 {
-		t.Fatalf("m2's unchecked re-key: %+v (%d FetchW)", r, tp.count(proto.TypeFetchW))
-	}
-	_, err = tm.cl["m2"].Use(ctx(t), item)
-	if !errors.Is(err, ErrSharesCorrupt) || !strings.Contains(err.Error(), `re-wrapped to the group key at rekey 2 by "m2" (the key made by "m2")`) {
-		t.Fatalf("use after the onward re-wrap: %v", err)
-	}
-}
-
-// TestForgedRewrapCachedRefused (T8-3): m2 used an unlimited grant (its
-// W cached); m1 re-wraps it with garbage shares at rekey 1 and leaves.
-// m2's key job checks the re-wrapped shares against the cached W and
-// refuses before anything is sent: no W fetched, no key, no re-wrap,
-// audited naming m1 as re-wrapper and generator.
-func TestForgedRewrapCachedRefused(t *testing.T) {
-	tm, _, id := rekeyChain(t, 0, true, true)
-	tm.sync("m2")
-	if !tm.cl["m2"].cfg.Cache.Cached(id) {
-		t.Fatal("m2 holds no cached parts")
-	}
-	tp := tm.tap("m2")
-	r, err := tm.cl["m2"].GroupJobs(ctx(t))
-	if err != nil || len(r.Keys) != 0 {
-		t.Fatalf("m2's key job over forged re-wraps: %+v %v", r, err)
-	}
-	for _, typ := range []uint16{proto.TypeFetchW, proto.TypePutGroupKey, proto.TypePutGroupWraps, proto.TypePutRewraps} {
-		if n := tp.count(typ); n != 0 {
-			t.Fatalf("%d frames of type %d", n, typ)
-		}
-	}
-	tm.mu.Lock()
-	defer tm.mu.Unlock()
-	found := false
-	for _, e := range tm.events {
-		if e.Kind == "team-group-key" && e.Decision == "refused" &&
-			strings.Contains(e.Detail, `re-wrapped to the group key at rekey 1 by "m1" (the key made by "m1") do not open the version`) {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("no refusal naming m1: %+v", tm.events)
-	}
 }

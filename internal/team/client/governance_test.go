@@ -174,6 +174,10 @@ func TestDescribeGroups(t *testing.T) {
 	for i := range 1024 {
 		many = append(many, [32]byte{0xee, byte(i >> 8), byte(i)})
 	}
+	// Neither adds nor removes: a sentence, not a trailing ": ".
+	if got := c.Describe(st, entry(teamlog.KindGroupMembers, teamlog.GroupMembers{Header: h, GroupID: g}.Marshal())); got != "group ops/oncall: no member added or removed" {
+		t.Errorf("empty membership change: %q", got)
+	}
 	big := c.Describe(st, entry(teamlog.KindGroupMembers, teamlog.GroupMembers{Header: h, GroupID: g, Add: many}.Marshal()))
 	if !strings.HasPrefix(big, "group ops/oncall: add ") || !strings.HasSuffix(big, ", +1016 more") || strings.Count(big, "key ") != 8 ||
 		strings.Contains(big, "re-keys") {

@@ -339,6 +339,9 @@ func (c *Client) Describe(st *teamlog.State, e teamlog.Entry) string {
 			if len(b.Remove) > 0 {
 				parts = append(parts, "remove "+c.nameList(st, b.Remove))
 			}
+			if len(parts) == 0 {
+				parts = []string{"no member added or removed"}
+			}
 			out := fmt.Sprintf("group %s: %s", groupText(st, b.GroupID), strings.Join(parts, "; "))
 			if len(b.Remove) > 0 {
 				out += " (re-keys the group)"

@@ -174,6 +174,18 @@ func (c *Cache) Parts(id [16]byte) (a, sealedW []byte) {
 	return slices.Clone(g.A), slices.Clone(g.SealedW)
 }
 
+// SealedW returns a copy of a grant's cached sealed W alone (nil if it has
+// no cached parts): a key job's check needs no a_v (T8-3).
+func (c *Cache) SealedW(id [16]byte) []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	g, ok := c.m[id]
+	if !ok || c.dead || g.A == nil {
+		return nil
+	}
+	return slices.Clone(g.SealedW)
+}
+
 // withParts runs fn with a grant's cached parts under the mutex (CPU
 // only). ok is false if the grant or its parts are missing.
 func (c *Cache) withParts(id [16]byte, fn func(a, sealedW []byte) error) (ok bool, err error) {
