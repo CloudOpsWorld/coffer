@@ -12,6 +12,7 @@ package cli
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -32,6 +33,7 @@ import (
 	"coffer/internal/secmem"
 	"coffer/internal/store"
 	"coffer/internal/team/items"
+	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
 	"coffer/internal/vault"
 )
@@ -166,6 +168,16 @@ func init() {
 		{"policy", "[SCOPE]",
 			"list the effective approval policies (approvals needed, grant ceiling, reason required, admins) of your scopes, " +
 				"and the tiers stuck for want of admins", teamPolicy},
+		{"group create", "SCOPE/NAME", "propose a new group of members of SCOPE, to ask for grants as one (a second admin co-signs)", teamGroupPropose("group-create")},
+		{"group delete", "SCOPE/NAME", "propose deleting a group; its grants stop at once (a second admin co-signs)", teamGroupPropose("group-delete")},
+		{"group add", "SCOPE/NAME MEMBER...",
+			"propose adding members to a group; members must be in SCOPE; adding needs as many admins as the scope's highest k (a second admin co-signs)",
+			teamGroupPropose("group-add")},
+		{"group remove", "SCOPE/NAME MEMBER...",
+			"propose removing members from a group; removing re-keys the group in the background; members must be in SCOPE (a second admin co-signs)",
+			teamGroupPropose("group-remove")},
+		{"groups", "[SCOPE] [--keys]",
+			"list the groups of your scopes: members, re-key count, the admins outside each, and with --keys whether its key is ready", teamGroups},
 		{"pending", "", "list the proposed changes waiting for a second admin", teamSimple("team-pending", teamPrintPending)},
 		{"cosign", "ID", "co-sign a proposed change (the change, a policy shown as current and proposed, is printed before the confirmation prompt, which shows only its start)", teamCosign},
 		{"add", "SCOPE/NAME --tier standard|sensitive --from PERSONAL-ITEM",
@@ -174,8 +186,8 @@ func init() {
 		{"list", "[SCOPE]", "list the team items in your scopes (no secrets); marks versions written while k was 1", teamList},
 		{"requests", "", "list the access requests waiting for an admin, with the approvals a pending one has so far (\"approved 1/2 by NAME\")",
 			teamSimple("team-requests", teamPrintRequests)},
-		{"request", "SCOPE/NAME --for DUR [--reason R]",
-			"ask the scope's admins for access to an item (DUR like 8h or 2d; sensitive items: at most 7 days)", teamRequest},
+		{"request", "SCOPE/NAME --for DUR [--group NAME] [--reason R]",
+			"ask the scope's admins for access to an item (DUR like 8h or 2d; sensitive items: at most 7 days); --group NAME asks for the grant to go to your group SCOPE/NAME, for all its members", teamRequest},
 		{"approve", "REQID --for DUR [--once|--unlimited] [--edit] [--reason R]",
 			"grant a request: one use by default (--once); --unlimited allows any number of uses until it ends; --edit also allows new versions. " +
 				"Where the policy needs several admins, each runs it: give no --once, --unlimited or --edit to join a grant another admin " +
@@ -875,7 +887,8 @@ func printRerequest(e *Env, l []string) {
 	if len(l) == 0 {
 		return
 	}
-	fmt.Fprintln(e.Stdout, "Grants dropped because a stricter policy now needs more approvals; request access again (`coffer team request`):")
+	fmt.Fprintln(e.Stdout, "Grants that no longer hold (a stricter policy needs more approvals, or an approver joined the grantee group); "+
+		"request access again (`coffer team request`):")
 	for _, s := range l {
 		fmt.Fprintf(e.Stdout, "  %s\n", clean(s))
 	}
@@ -1182,6 +1195,139 @@ func teamProposeSend(e *Env, a map[string]string) error {
 	}
 	fmt.Fprintf(e.Stdout, "Proposed: %s\nid %s\n", clean(p.Change), clean(p.ID))
 	fmt.Fprintln(e.Stdout, "A second admin must run `coffer team cosign ID` within 7 days.")
+	return nil
+}
+
+// teamGroupPropose proposes a group change: group-create (SCOPE/NAME),
+// group-delete (SCOPE/NAME), group-add and group-remove (SCOPE/NAME
+// MEMBER...: one group-members change). A create draws the group's
+// 16-byte id here, once, and sends it as Arg id: shownAgent clones the
+// args, so the preview and the real run carry the same id (PF3-2).
+func teamGroupPropose(kind string) func(*Env, []string) error {
+	sub := map[string]string{"group-create": "group create", "group-delete": "group delete", "group-add": "group add",
+		"group-remove": "group remove"}[kind]
+	return func(e *Env, args []string) error {
+		pos, err := parse(teamFlags(e, sub), args)
+		if err != nil {
+			return err
+		}
+		if len(pos) == 0 {
+			return teamUsage(sub)
+		}
+		scope, name, ok := splitRef(pos[0])
+		if !ok || strings.Contains(name, "/") {
+			return teamUsage(sub)
+		}
+		a := map[string]string{"scope": scope, "group": name}
+		switch kind {
+		case "group-create", "group-delete":
+			if len(pos) != 1 {
+				return teamUsage(sub)
+			}
+			a["change"] = kind
+			if kind == "group-create" {
+				var id [16]byte
+				if _, err := rand.Read(id[:]); err != nil {
+					return fmt.Errorf("drawing the group id: %w", err)
+				}
+				a["id"] = hex.EncodeToString(id[:])
+			}
+		default:
+			members := pos[1:]
+			if len(members) == 0 {
+				return teamUsage(sub)
+			}
+			if len(members) > teamlog.MaxGroupBatch {
+				return usagef("%d members in one change, at most %d: split the list", len(members), teamlog.MaxGroupBatch)
+			}
+			for _, m := range members {
+				if m == "" || strings.Contains(m, ",") {
+					return usagef("member %q: give each member as its own argument, a name or key id without a comma", clean(m))
+				}
+			}
+			a["change"] = "group-members"
+			if kind == "group-add" {
+				a["add"] = strings.Join(members, ",")
+			} else {
+				a["remove"] = strings.Join(members, ",")
+			}
+		}
+		return teamProposeSend(e, a)
+	}
+}
+
+// teamGroups lists the groups (team-groups); --keys also asks whether each
+// readable group key is at its current re-key count.
+func teamGroups(e *Env, args []string) error {
+	fs := teamFlags(e, "groups")
+	keys := fs.Bool("keys", false, "also check whether each group's key is ready (one request per group you may read)")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 1 {
+		return teamUsage("groups")
+	}
+	a := map[string]string{}
+	if len(pos) == 1 {
+		a["scope"] = pos[0]
+	}
+	if *keys {
+		a["keys"] = "1"
+	}
+	var l []agent.GroupInfo
+	if _, err := teamDo(e, "team-groups", a, nil, &l); err != nil {
+		return err
+	}
+	return teamPrintGroups(e, l, *keys)
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return fmt.Sprintf("%d %s", n, one)
+	}
+	return fmt.Sprintf("%d %s", n, many)
+}
+
+func teamPrintGroups(e *Env, l []agent.GroupInfo, keys bool) error {
+	if len(l) == 0 {
+		fmt.Fprintln(e.Stdout, "No groups.")
+		return nil
+	}
+	for _, g := range l {
+		names := make([]string, len(g.Members))
+		for i, m := range g.Members {
+			names[i] = clean(m)
+		}
+		fmt.Fprintf(e.Stdout, "%s/%s (id %s), rekey %d\n", clean(g.Scope), clean(g.Name), clean(g.ID), g.Rekey)
+		members := plural(len(names), "member", "members")
+		if len(names) > 0 {
+			members += ": " + strings.Join(names, ", ")
+		}
+		fmt.Fprintf(e.Stdout, "    %s\n", members)
+		in := "you are not in it"
+		if g.Member {
+			in = "you are in it"
+		}
+		fmt.Fprintf(e.Stdout, "    %s; %s outside it\n", in, plural(g.Approvers, "admin", "admins"))
+		if keys {
+			switch {
+			case g.KeyError != "":
+				fmt.Fprintf(e.Stdout, "    key not checked: %s\n", clean(g.KeyError))
+			case g.KeyReady == nil:
+				fmt.Fprintln(e.Stdout, "    key: not shown to you")
+			case *g.KeyReady:
+				fmt.Fprintln(e.Stdout, "    key ready")
+			default:
+				fmt.Fprintln(e.Stdout, "    re-keying: a new grant waits for the new key")
+			}
+		}
+		if g.NeedK > 0 && g.Approvers < g.NeedK {
+			fmt.Fprintf(e.Stdout, "    warning: %s outside it, fewer than the %d a grant to it needs "+
+				"(counted against the policy k; an older version's k may be higher)\n",
+				plural(g.Approvers, "admin", "admins"), g.NeedK)
+		}
+	}
 	return nil
 }
 
@@ -1499,12 +1645,13 @@ func kOneEraNote(it agent.TeamItemInfo) string {
 func teamRequest(e *Env, args []string) error {
 	fs := teamFlags(e, "request")
 	forS := fs.String("for", "", "how long (`DUR`: 8h, 90m, 2d)")
+	group := fs.String("group", "", "ask for the grant to go to your group `NAME` of the item's scope (all its members use it)")
 	reason := fs.String("reason", "", "why (encrypted to the admins who may approve; the server cannot read it)")
 	pos, err := parse(fs, args)
 	if err != nil {
 		return err
 	}
-	if len(pos) != 1 || *forS == "" || !validRef(pos[0]) {
+	if len(pos) != 1 || *forS == "" || !validRef(pos[0]) || strings.Contains(*group, "/") {
 		return teamUsage("request")
 	}
 	d, err := teamDuration(*forS)
@@ -1529,6 +1676,9 @@ func teamRequest(e *Env, args []string) error {
 	if *reason != "" {
 		a["reason"] = *reason
 	}
+	if *group != "" {
+		a["group"] = *group // team-request raises no prompt: no preview (PF3-9)
+	}
 	var r struct {
 		Request string `json:"request"`
 	}
@@ -1551,6 +1701,9 @@ func teamPrintRequests(e *Env, c teamAgent) error {
 		}
 		fmt.Fprintf(e.Stdout, "%s\n    %s (item %s) for %s\n    by %s, fingerprint %s\n", clean(q.ID), clean(name), clean(q.Item),
 			clean(q.Want), clean(q.Requester), clean(q.Fingerprint))
+		if q.Group != "" {
+			fmt.Fprintf(e.Stdout, "    group %s\n", clean(q.Group))
+		}
 		if q.Reason != "" {
 			fmt.Fprintf(e.Stdout, "    reason: %s\n", clean(q.Reason))
 		}
@@ -1711,6 +1864,9 @@ func teamPrintGrants(e *Env, c teamAgent) error {
 		rights := "use"
 		if g.Edit {
 			rights = "use+edit"
+		}
+		if g.Group != "" {
+			rights += ", group " + clean(g.Group)
 		}
 		approvers := make([]string, len(g.Approvers))
 		for i, a := range g.Approvers {
