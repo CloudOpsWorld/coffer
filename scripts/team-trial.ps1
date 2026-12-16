@@ -15,7 +15,8 @@
   approvals (steps 15-19: a third admin, a policy needing two approvals
   per grant, joined approvals, re-share, versions written while k was 1,
   a stuck tier), then a group (step 20: one grant for every member of
-  ops/oncall). Steps 14-20 need all three people: alice, bob and carol.
+  ops/oncall, and a re-key when a member is removed). Steps 14-20 need
+  alice, bob and carol; step 20 adds a fourth person, dave.
 
   The trial is for dummy secrets only: no real credential goes into a
   team before the external review and penetration test (spec section 16).
@@ -52,8 +53,8 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $MarkerName = '.coffer-team-trial'
-$Roles = @('server', 'witness', 'alice', 'bob', 'carol', 'handover')
-$People = @('alice', 'bob', 'carol')
+$Roles = @('server', 'witness', 'alice', 'bob', 'carol', 'dave', 'handover')
+$People = @('alice', 'bob', 'carol', 'dave')
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 
 $Root = [IO.Path]::GetFullPath($Root)
@@ -209,8 +210,10 @@ function Write-Terminals([int]$Port) {
         'ALICE (Alice''s commands)'         = @("`$env:COFFER_HOME = '$Root\alice'")
         'BOB-AGENT (Bob''s coffer agent)'   = @("`$env:COFFER_HOME = '$Root\bob'")
         'BOB (Bob''s commands)'             = @("`$env:COFFER_HOME = '$Root\bob'")
-        'CAROL-AGENT (Carol''s coffer agent, steps 14-19)' = @("`$env:COFFER_HOME = '$Root\carol'")
-        'CAROL (Carol''s commands, steps 14-19)'           = @("`$env:COFFER_HOME = '$Root\carol'")
+        'CAROL-AGENT (Carol''s coffer agent, steps 14-20)' = @("`$env:COFFER_HOME = '$Root\carol'")
+        'CAROL (Carol''s commands, steps 14-20)'           = @("`$env:COFFER_HOME = '$Root\carol'")
+        'DAVE-AGENT (Dave''s coffer agent, step 20)'       = @("`$env:COFFER_HOME = '$Root\dave'")
+        'DAVE (Dave''s commands, step 20)'                 = @("`$env:COFFER_HOME = '$Root\dave'")
     }
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine("coffer team trial in $Root (server port $Port)")
