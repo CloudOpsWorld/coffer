@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"coffer/internal/team/groupkey"
 	"coffer/internal/team/identity"
 	"coffer/internal/team/items"
 	"coffer/internal/team/teamlog"
@@ -64,6 +65,9 @@ func TestRoundTrips(t *testing.T) {
 		{jobListSeed(), func(b []byte) (any, error) { return UnmarshalJobList(b) }},
 		{SubShareList{Signed: [][]byte{[]byte("s1"), []byte("s2")}}, func(b []byte) (any, error) { return UnmarshalSubShareList(b) }},
 		{GetSubShares{ItemID: [16]byte{1}, V: 2, Epoch: 3}, func(b []byte) (any, error) { return UnmarshalGetSubShares(b) }},
+		{func() GrantView { v := grantViewSeed(); v.RewrapRekey = 2; v.Rewraps = [][]byte{[]byte("r")}; return v }(),
+			func(b []byte) (any, error) { return UnmarshalGrantView(b) }},
+		{PendingGrantList{Grants: []PendingGrant{{ID: [16]byte{1}, Group: [16]byte{7}, Approvals: 1}}}, func(b []byte) (any, error) { return UnmarshalPendingGrants(b) }},
 	}
 	for _, c := range cases {
 		b := c.in.Marshal()
@@ -112,7 +116,7 @@ func TestCaps(t *testing.T) {
 	if _, ok := MaxBody(TypeError); ok {
 		t.Fatal("TypeError is a request")
 	}
-	for typ := TypeBootstrap; typ <= TypePostShare; typ++ {
+	for typ := TypeBootstrap; typ <= TypePutRewraps; typ++ {
 		if n, ok := MaxBody(typ); !ok || n > MaxFrame {
 			t.Fatalf("type %d: cap %d %v", typ, n, ok)
 		}
@@ -326,5 +330,71 @@ func TestValidNameMatchesLog(t *testing.T) {
 		if ValidName(n) {
 			t.Fatalf("%q accepted", n)
 		}
+	}
+}
+
+// TestGroupListsFitFrame (P3-13): every group list at its cap fits one
+// frame with 32 KiB to spare, and decodes.
+func TestGroupListsFitFrame(t *testing.T) {
+	room := MaxFrame - 32<<10
+	fill := func(n, size int) [][]byte {
+		out := make([][]byte, n)
+		for i := range out {
+			out[i] = make([]byte, size)
+		}
+		return out
+	}
+	wl := WrapList{Wraps: fill(MaxWrapBatch, groupkey.MaxSignedWrap)}.Marshal()
+	rl := RewrapList{Rewraps: fill(items.MaxShares, items.MaxSignedRewrap)}.Marshal()
+	var gl GroupGrantList
+	for i := range MaxGroupGrants {
+		gl.IDs = append(gl.IDs, [16]byte{byte(i >> 8), byte(i)})
+	}
+	gb := gl.Marshal()
+	var jl GroupJobList
+	for range MaxGroupJobs {
+		jl.Jobs = append(jl.Jobs, GroupJob{Kind: GroupJobWrap, Missing: make([][32]byte, MaxWrapBatch)})
+	}
+	jb := jl.Marshal()
+	env := []items.Envelope{{To: [32]byte{7}, Box: make([]byte, items.EnvelopeBoxSize)}}
+	big := GrantView{Need: items.MaxShares, Request: Reasoned{Signed: make([]byte, MaxBodyPostRequest), Envelopes: env},
+		RewrapRekey: 1, Rewraps: fill(items.MaxShares, items.MaxSignedRewrap)}
+	for i := range items.MaxShares {
+		big.Senders = append(big.Senders, [32]byte{byte(i)})
+		big.Approvals = append(big.Approvals, Reasoned{Signed: make([]byte, MaxBodyPostApproval), Envelopes: env})
+	}
+	vb := big.Marshal()
+	kv := GroupKeyView{Key: make([]byte, groupkey.MaxSignedKey), Complete: true, Wrap: make([]byte, groupkey.MaxSignedWrap)}.Marshal()
+	for name, enc := range map[string][]byte{"WrapList": wl, "RewrapList": rl, "GroupGrantList": gb, "GroupJobList": jb, "GrantView": vb, "GroupKeyView": kv} {
+		if len(enc) > room {
+			t.Errorf("%s at its cap is %d bytes, over %d", name, len(enc), room)
+		}
+	}
+	if _, err := UnmarshalWrapList(wl); err != nil {
+		t.Errorf("WrapList: %v", err)
+	}
+	if _, err := UnmarshalRewrapList(rl); err != nil {
+		t.Errorf("RewrapList: %v", err)
+	}
+	if _, err := UnmarshalGroupGrantList(gb); err != nil {
+		t.Errorf("GroupGrantList: %v", err)
+	}
+	if _, err := UnmarshalGroupJobList(jb); err != nil {
+		t.Errorf("GroupJobList: %v", err)
+	}
+	if _, err := UnmarshalGrantView(vb); err != nil {
+		t.Errorf("GrantView: %v", err)
+	}
+	if _, err := UnmarshalGroupKeyView(kv); err != nil {
+		t.Errorf("GroupKeyView: %v", err)
+	}
+	if n, _ := MaxBody(TypePutGroupWraps); len(wl) > n {
+		t.Errorf("WrapList %d over its request cap %d", len(wl), n)
+	}
+	if n, _ := MaxBody(TypePutRewraps); len(rl) > n {
+		t.Errorf("RewrapList %d over its request cap %d", len(rl), n)
+	}
+	if MaxGrantView > MaxFrame-1024 {
+		t.Errorf("MaxGrantView %d", MaxGrantView)
 	}
 }
