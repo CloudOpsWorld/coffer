@@ -193,7 +193,7 @@ func init() {
 				"Where the policy needs several admins, each runs it: give no --once, --unlimited or --edit to join a grant another admin " +
 				"started, on its terms (a flag that differs is refused); the grant is delivered once enough admins approved", teamApprove},
 		{"deny", "REQID", "deny a request (the requester is not told)", teamOneArg("team-deny", "request", "Request denied.")},
-		{"revoke", "GRANTID", "revoke a grant (yours, or one on an item of a scope you administer)", teamOneArg("team-revoke", "grant", "Grant revoked.")},
+		{"revoke", "GRANTID", "revoke a grant (one you requested and still hold, or one on an item of a scope you administer)", teamOneArg("team-revoke", "grant", "Grant revoked.")},
 		{"grants", "", "list the grants this vault holds", teamSimple("team-grants", teamPrintGrants)},
 		{"get", "SCOPE/NAME [FIELD] [--force|--reveal]",
 			"write a field (default: the main one) of a team item you hold a grant for to stdout: --force to a pipe or file, --reveal to a terminal", teamGet},

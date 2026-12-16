@@ -3582,7 +3582,8 @@ func (s *Server) opTeamDeny(ctx context.Context, r policy.Requester, q *Request)
 	return teamFail(err)
 }
 
-// opTeamRevoke: Arg grant (an admin of its scope, or its grantee).
+// opTeamRevoke: Arg grant (an admin of its scope, or its grantee while it
+// still holds it: for a group grant, while still in the group, M-4).
 func (s *Server) opTeamRevoke(ctx context.Context, r policy.Requester, q *Request) Response {
 	ts, v, closes, err := s.teamBegin(r, q)
 	if err != nil {

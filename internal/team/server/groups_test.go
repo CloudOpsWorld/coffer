@@ -775,6 +775,18 @@ func TestGroupRevokeByFormerRequester(t *testing.T) {
 	f.wantCode(perr, proto.CodeRevoked, "a member after an admin revoked")
 }
 
+// TestGroupRevokeFormerRequesterLiveGrant (M-4): with other members
+// holding the key (no P3-19 revocation), a requester who left the group
+// is refused and the grant stays live for the others.
+func TestGroupRevokeFormerRequesterLiveGrant(t *testing.T) {
+	f, _, _, _, a, _ := rekeyFx(t)
+	f.groupMembers(oncall, nil, []*identity.Identity{f.m1})
+	f.refused(f.sess(f.m1), proto.TypeRevoke, proto.GrantID{ID: a}.Marshal(), proto.CodeNotAdmin)
+	if g := must(f.s.st.Grant(a)); g.Revoked {
+		t.Fatal("a former requester revoked a live group grant")
+	}
+}
+
 // TestGroupRevokeByRequesterInGroup (M-4): the requester, still in the
 // group, may revoke its group grant.
 func TestGroupRevokeByRequesterInGroup(t *testing.T) {
