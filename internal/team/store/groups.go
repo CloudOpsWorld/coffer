@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"cmp"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -450,7 +451,9 @@ func (s *Store) LatestGroupKey(group [16]byte) (GroupKeyRec, error) {
 // for the key at rekey, which must be stored (ErrNotFound) with key hash
 // keyHash (ErrConflict). A member that has a wrap already keeps it: the
 // first wrap wins, and added counts the wraps taken. The new wraps are one
-// atomic file (P3-13): after a crash all of them are stored or none.
+// atomic file (P3-13): after a crash all of them are stored or none. A
+// write that failed after its rename left the batch in place and indexed
+// it, so added can be non-zero together with a non-nil error.
 func (s *Store) PutGroupWraps(group [16]byte, rekey uint32, keyHash [32]byte, wraps map[[32]byte][]byte) (added int, err error) {
 	if len(wraps) > proto.MaxWrapBatch {
 		return 0, fmt.Errorf("store: %d wraps in a batch", len(wraps))
@@ -512,11 +515,16 @@ func (s *Store) GroupWrap(group [16]byte, rekey uint32, member [32]byte) ([]byte
 		return nil, fmt.Errorf("%w: group %x wrap batch %d: %v", ErrCorrupt, group, loc.batch, err)
 	}
 	defer f.Close()
-	buf := make([]byte, loc.len)
-	if _, err := f.ReadAt(buf, int64(loc.off)); err != nil {
+	// Read the entry's member id and length prefix with the wrap, and check
+	// them against the index: a batch file changed in place is corrupt.
+	buf := make([]byte, 32+4+loc.len)
+	if _, err := f.ReadAt(buf, int64(loc.off-36)); err != nil {
 		return nil, fmt.Errorf("%w: group %x wrap batch %d: %v", ErrCorrupt, group, loc.batch, err)
 	}
-	return buf, nil
+	if !bytes.Equal(buf[:32], member[:]) || int(binary.BigEndian.Uint32(buf[32:36])) != loc.len {
+		return nil, fmt.Errorf("%w: group %x wrap batch %d does not hold the indexed wrap", ErrCorrupt, group, loc.batch)
+	}
+	return buf[36:], nil
 }
 
 // GroupWrapCount is how many members have a wrap of the key at rekey.

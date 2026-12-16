@@ -576,3 +576,50 @@ func TestGroupUnknownFileCorrupt(t *testing.T) {
 		}
 	}
 }
+
+// TestGroupWrapChecksEntry: a batch file changed in place after Open (a
+// member id flipped, two same-size entries swapped, a length changed) is
+// ErrCorrupt on read, never another member's wrap.
+func TestGroupWrapChecksEntry(t *testing.T) {
+	dir, k := t.TempDir(), key32(t)
+	s := open(t, dir, k)
+	defer s.Close()
+	if err := s.PutGroupKey(testGroup, keyRec(0, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.PutGroupWraps(testGroup, 0, [32]byte{1}, wrapsOf(1, 2)); err != nil {
+		t.Fatal(err)
+	}
+	p := s.batchPath(testGroup, 0, 0)
+	orig, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Entries are 32+4+2 bytes each after the 4-byte count.
+	for name, mut := range map[string]func(b []byte){
+		"member id flipped": func(b []byte) { b[4] ^= 0xff },
+		"entries swapped": func(b []byte) {
+			e1, e2 := bytes.Clone(b[4:42]), bytes.Clone(b[42:80])
+			copy(b[4:], e2)
+			copy(b[42:], e1)
+		},
+		"length changed": func(b []byte) { b[4+32+3]++ },
+	} {
+		b := bytes.Clone(orig)
+		mut(b)
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		bad := 0
+		for m := byte(1); m <= 2; m++ {
+			if w, err := s.GroupWrap(testGroup, 0, [32]byte{m}); errors.Is(err, ErrCorrupt) {
+				bad++
+			} else if err != nil || !bytes.Equal(w, []byte{m, 0xaa}) {
+				t.Errorf("%s: member %d got %q %v", name, m, w, err)
+			}
+		}
+		if bad == 0 {
+			t.Errorf("%s: not detected", name)
+		}
+	}
+}
