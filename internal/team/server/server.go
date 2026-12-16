@@ -192,6 +192,9 @@ type Server struct {
 	// current state (completeReady: skipped until the state or their
 	// approvals change).
 	unready map[[16]byte]unreadyMark
+	// rekeys is the in-progress re-key bookkeeping of each group
+	// (groups.go, rekeyState): memory only, rebuilt from the store.
+	rekeys map[[16]byte]*rekeyState
 
 	view atomic.Pointer[peerView]
 	keys atomic.Pointer[[][]byte]

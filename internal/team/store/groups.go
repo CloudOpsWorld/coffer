@@ -338,12 +338,16 @@ func (s *Store) loadRekey(g [16]byte, rekey uint32, dir string) (*groupKeyState,
 }
 
 // pruneRewrapsLocked removes grant id's re-wrap files whose rekey keep
-// refuses.
+// refuses, and rebuilds the grant's re-wrap index from the files kept.
 func (s *Store) pruneRewrapsLocked(id [16]byte, keep func(rekey uint32) bool) error {
 	dir := s.grantDir(id)
 	ns, err := names(dir)
 	if err != nil {
 		return err
+	}
+	idx := make(map[uint32]bool)
+	if m := s.grants[id]; m != nil {
+		defer func() { m.rewraps = idx }()
 	}
 	removed := false
 	for _, n := range ns {
@@ -357,10 +361,13 @@ func (s *Store) pruneRewrapsLocked(id [16]byte, keep func(rekey uint32) bool) er
 		}
 		if !keep(uint32(r)) {
 			if err := os.Remove(filepath.Join(dir, n)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				idx[uint32(r)] = true // still there
 				return err
 			}
 			removed = true
+			continue
 		}
+		idx[uint32(r)] = true
 	}
 	if removed {
 		return fsx.SyncDir(dir)
@@ -582,10 +589,28 @@ func (s *Store) PutRewraps(grant [16]byte, rekey uint32, signed [][]byte) error 
 		return ErrNotFound
 	}
 	p := s.rewrapPath(grant, rekey)
+	if m.rewraps == nil {
+		m.rewraps = make(map[uint32]bool)
+	}
 	if _, err := os.Lstat(p); err == nil {
+		m.rewraps[rekey] = true // a write that failed after its rename
 		return ErrExists
 	}
-	return writeAtomic(p, encodeRewraps(signed))
+	renamed, err := writeAtomicR(p, encodeRewraps(signed))
+	if renamed {
+		m.rewraps[rekey] = true
+	}
+	return err
+}
+
+// HasRewraps reports whether grant has re-wraps stored at rekey. It reads
+// the in-memory index, never the file, so a check over many grants costs no
+// I/O.
+func (s *Store) HasRewraps(grant [16]byte, rekey uint32) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m, ok := s.grants[grant]
+	return ok && m.rewraps[rekey]
 }
 
 // Rewraps returns the signed re-wraps of grant at rekey (ErrNotFound if

@@ -33,6 +33,14 @@ var GroupGrantsPage = proto.MaxGroupGrants
 // tick abandons it with its wraps and re-wraps (P3-9).
 const GroupKeyLife = time.Hour
 
+// groupJobsCap and wrapMissingCap are the most jobs one GroupJobs response
+// carries and the most members one wrap job lists (P3-13). They are
+// variables so that tests can reach the caps with few groups and members.
+var (
+	groupJobsCap   = proto.MaxGroupJobs
+	wrapMissingCap = proto.MaxWrapBatch
+)
+
 // memberOfScope reports whether id is a member of scope (Member.Scopes; an
 // admin role alone does not count), as a group member must be (P3-3).
 func (s *Server) memberOfScope(id [32]byte, scope string) bool {
@@ -249,13 +257,14 @@ func (s *Server) liveGroupGrant(g store.Grant, now time.Time) bool {
 }
 
 // rewrapGrant is the one rule for "this grant's shares are moved to a new
-// key" (P3-9), shared by putRewraps, checkGroupKeyDone and the key job
-// eligibility: g (stored, with its approvals) is a live group grant
+// key" (P3-9), shared by putRewraps and, through needsRewrap, by
+// checkGroupKeyDone and the key job eligibility: g (stored, with its approvals) is a live group grant
 // (liveGroupGrant) that the server would release W for now, as fetchW
 // checks it: ValidGrant bound to the stored definition (at its start, if
 // that is ahead) and no approver in the group. It returns the validated
 // grant, which VerifyRewrap needs. A grant that fails can never be
-// re-wrapped by an honest client, so it never holds a re-key back.
+// re-wrapped by an honest client, so it never holds a re-key back; it is
+// revoked when the key completes (revokeOrphans, T7-1).
 func (s *Server) rewrapGrant(g store.Grant, now time.Time) (items.Grant, *proto.Error) {
 	if g.Group == ([16]byte{}) || !s.liveGroupGrant(g, now) {
 		return items.Grant{}, proto.Errf(proto.CodeNoGrant, "re-wrap: not a live group grant")
@@ -286,35 +295,110 @@ func (s *Server) rewrapGrant(g store.Grant, now time.Time) (items.Grant, *proto.
 	return ig, nil
 }
 
-// rewrapsMissing reports whether a grant of group still needs its re-wraps
-// at rekey: one approved below rekey that rewrapGrant accepts, with no
-// re-wraps stored at rekey. It reads each grant's approvals only when its
-// re-wraps are missing, and stops at the first such grant.
-func (s *Server) rewrapsMissing(group [16]byte, rekey uint32, now time.Time) (bool, error) {
-	for _, m := range s.st.GroupGrants(group) {
-		if m.GroupRekey >= rekey || !s.liveGroupGrant(m, now) {
+// rekeyState is the server's memory of one group's re-key at a rekey
+// (s.rekeys), rebuilt from the store whenever it is missing (a restart,
+// a new rekey):
+//   - todo is the set of grants that still need their re-wraps there (nil:
+//     not computed yet). It is computed by a full scan (rewrapTodo) when
+//     every member is wrapped, at each tick, and once more before the key
+//     completes; each stored re-wrap list only removes its grant, so an
+//     upload costs no scan (T7-2);
+//   - verdict caches rewrapGrant's answer per grant for the log size seq:
+//     a grant's validity changes only with the state (or with its expiry,
+//     which liveGroupGrant checks), so a dead grant is verified once per
+//     log entry, not once per check;
+//   - abandoned holds the generators whose attempt at rekey was abandoned
+//     (T7-4). It is memory only: a restart forgets it.
+type rekeyState struct {
+	rekey     uint32
+	todo      map[[16]byte]bool
+	seq       uint64
+	verdict   map[[16]byte]bool
+	abandoned map[[32]byte]bool
+}
+
+// rekeyFor is group's rekeyState at rekey, reset when it was another's.
+func (s *Server) rekeyFor(group [16]byte, rekey uint32) *rekeyState {
+	if s.rekeys == nil {
+		s.rekeys = make(map[[16]byte]*rekeyState)
+	}
+	rs := s.rekeys[group]
+	if rs == nil || rs.rekey != rekey {
+		rs = &rekeyState{rekey: rekey}
+		s.rekeys[group] = rs
+	}
+	return rs
+}
+
+// rekeyScanHook, when set, is called at each full scan of a group's grants
+// for a re-key (tests count them).
+var rekeyScanHook func(group [16]byte)
+
+// openableAt reports whether g's shares can be opened with the group's key
+// at latest, the latest complete rekey: g was approved there, or has
+// re-wraps there (T7-1). Only such a grant can be re-wrapped to a newer
+// key; any other is revoked when the next key completes (revokeOrphans).
+func (s *Server) openableAt(g store.Grant, latest uint32) bool {
+	return g.GroupRekey == latest || s.st.HasRewraps(g.ID, latest)
+}
+
+// needsRewrap reports whether g (metadata) needs re-wraps to rekey: live,
+// approved below rekey, openable from latest, accepted by rewrapGrant
+// (cached in rs per log size). It reads the grant's approvals only for a
+// verdict not cached.
+func (s *Server) needsRewrap(rs *rekeyState, g store.Grant, rekey, latest uint32, now time.Time) (bool, error) {
+	if g.GroupRekey >= rekey || !s.liveGroupGrant(g, now) || !s.openableAt(g, latest) {
+		return false, nil
+	}
+	if rs.seq != s.cur.Seq || rs.verdict == nil {
+		rs.seq, rs.verdict = s.cur.Seq, make(map[[16]byte]bool)
+	}
+	if ok, known := rs.verdict[g.ID]; known {
+		return ok, nil
+	}
+	full, err := s.st.Grant(g.ID)
+	if err != nil {
+		return false, err
+	}
+	_, perr := s.rewrapGrant(full, now)
+	if perr != nil && perr.Code == proto.CodeInternal {
+		return false, errors.New(perr.Msg)
+	}
+	rs.verdict[g.ID] = perr == nil
+	return perr == nil, nil
+}
+
+// rewrapTodo is the full scan: the grants of group that need re-wraps to
+// rekey and have none stored there (HasRewraps: no file read). With
+// first, it stops at the first one (keyJobFrom).
+func (s *Server) rewrapTodo(rs *rekeyState, group [16]byte, rekey uint32, now time.Time, first bool) (map[[16]byte]bool, error) {
+	if rekeyScanHook != nil {
+		rekeyScanHook(group)
+	}
+	todo := make(map[[16]byte]bool)
+	latest, err := s.st.LatestGroupKey(group)
+	if errors.Is(err, store.ErrNotFound) {
+		return todo, nil // no complete key: no grant was ever approved
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, g := range s.st.GroupGrants(group) {
+		if s.st.HasRewraps(g.ID, rekey) {
 			continue
 		}
-		_, err := s.st.Rewraps(m.ID, rekey)
-		if err == nil {
-			continue
-		}
-		if !errors.Is(err, store.ErrNotFound) {
-			return false, err
-		}
-		g, err := s.st.Grant(m.ID)
+		need, err := s.needsRewrap(rs, g, rekey, latest.Rekey, now)
 		if err != nil {
-			return false, err
+			return nil, err
 		}
-		_, perr := s.rewrapGrant(g, now)
-		if perr == nil {
-			return true, nil
-		}
-		if perr.Code == proto.CodeInternal {
-			return false, errors.New(perr.Msg)
+		if need {
+			todo[g.ID] = true
+			if first {
+				break
+			}
 		}
 	}
-	return false, nil
+	return todo, nil
 }
 
 // anyHolder reports whether a current member of grp holds a wrap of the
@@ -329,32 +413,60 @@ func (s *Server) anyHolder(grp teamlog.Group, rekey uint32) bool {
 }
 
 // keyJobFrom is P3-9's rule for who may make grp's key at its current
-// rekey, which has no key stored: ok for a member of grp in its scope
-// that holds a wrap of the latest complete earlier key (From is that
-// rekey), or for any such member when there is no complete earlier key,
-// when no current member holds one (P3-19: tick revoked the grants; From
-// is NoRekey) or when no grant needs a re-wrap (From is NoRekey: nothing
-// to open).
+// rekey, which has no key stored. A member of grp in its scope may:
+//   - when there is no complete key, when no current member holds a wrap
+//     of the latest complete one (P3-19: tick revoked the grants), or when
+//     no grant needs a re-wrap: any member;
+//   - otherwise only a member holding a wrap of the latest complete key.
+//
+// From is that latest complete rekey when the caller holds it, else
+// NoRekey (it has nothing to open). T7-4: a member whose attempt at this
+// rekey was abandoned may not try again while another member that may,
+// and did not fail, exists.
 func (s *Server) keyJobFrom(grp teamlog.Group, id [32]byte, now time.Time) (from uint32, ok bool) {
 	if !grp.Members[id] || !s.memberOfScope(id, grp.Scope) {
 		return 0, false
 	}
+	anyone, holds := false, false
+	var l uint32
 	latest, err := s.st.LatestGroupKey(grp.ID)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		return proto.NoRekey, true
+		anyone = true
 	case err != nil || latest.Rekey >= grp.Rekey:
 		return 0, false
-	case s.st.HasGroupWrap(grp.ID, latest.Rekey, id):
-		return latest.Rekey, true
 	case !s.anyHolder(grp, latest.Rekey):
-		return proto.NoRekey, true
+		anyone = true
+	default:
+		l, holds = latest.Rekey, s.st.HasGroupWrap(grp.ID, latest.Rekey, id)
+		if !holds || s.abandonedBy(grp.ID, grp.Rekey, id) { // the scan only when it decides
+			todo, err := s.rewrapTodo(s.rekeyFor(grp.ID, grp.Rekey), grp.ID, grp.Rekey, now, true)
+			if err != nil {
+				return 0, false
+			}
+			anyone = len(todo) == 0
+		}
 	}
-	missing, err := s.rewrapsMissing(grp.ID, grp.Rekey, now)
-	if err != nil || missing {
+	if !anyone && !holds {
 		return 0, false
 	}
+	if rs := s.rekeys[grp.ID]; s.abandonedBy(grp.ID, grp.Rekey, id) {
+		for m := range grp.Members {
+			if m != id && !rs.abandoned[m] && s.memberOfScope(m, grp.Scope) && (anyone || s.st.HasGroupWrap(grp.ID, l, m)) {
+				return 0, false
+			}
+		}
+	}
+	if holds {
+		return l, true
+	}
 	return proto.NoRekey, true
+}
+
+// abandonedBy reports whether id's attempt at group's rekey was abandoned.
+func (s *Server) abandonedBy(group [16]byte, rekey uint32, id [32]byte) bool {
+	rs := s.rekeys[group]
+	return rs != nil && rs.rekey == rekey && rs.abandoned[id]
 }
 
 // groupJobs lists the caller's jobs (P3-4, P3-9), in group id order, at
@@ -370,7 +482,7 @@ func (s *Server) keyJobFrom(grp teamlog.Group, id [32]byte, now time.Time) (from
 func (s *Server) groupJobs(ss *session, now time.Time) ([]byte, *proto.Error) {
 	var out proto.GroupJobList
 	for _, gid := range s.cur.GroupsOf(ss.id) {
-		if len(out.Jobs) == proto.MaxGroupJobs {
+		if len(out.Jobs) >= min(groupJobsCap, proto.MaxGroupJobs) {
 			break
 		}
 		grp, ok := s.cur.Group(gid)
@@ -400,7 +512,7 @@ func (s *Server) groupJobs(ss *session, now time.Time) ([]byte, *proto.Error) {
 		for _, m := range s.cur.GroupMembers(gid) {
 			if !s.st.HasGroupWrap(gid, grp.Rekey, m) {
 				j.Missing = append(j.Missing, m)
-				if len(j.Missing) == proto.MaxWrapBatch {
+				if len(j.Missing) >= min(wrapMissingCap, proto.MaxWrapBatch) {
 					break
 				}
 			}
@@ -523,8 +635,12 @@ func (s *Server) putGroupWraps(ss *session, body []byte, now time.Time) *proto.E
 	}
 	// A failure after the batch file's rename leaves it stored and indexed
 	// (added > 0): the client retries, and tick checks the completion.
-	if _, err := s.st.PutGroupWraps(r.Group, r.Rekey, rec.KeyHash, wraps); err != nil {
+	added, err := s.st.PutGroupWraps(r.Group, r.Rekey, rec.KeyHash, wraps)
+	if err != nil {
 		return internal("put wraps", err)
+	}
+	if added == 0 { // a replay: no completion check (T7-2)
+		return proto.Errf(proto.CodeConflict, "put wraps: every member in the batch is wrapped already")
 	}
 	if !rec.Complete {
 		s.checkGroupKeyDone(r.Group, r.Rekey, now)
@@ -571,6 +687,14 @@ func (s *Server) putRewraps(ss *session, body []byte, now time.Time) *proto.Erro
 	if g.GroupRekey >= r.Rekey {
 		return proto.Errf(proto.CodeRefused, "put re-wraps: the grant was approved at rekey %d", g.GroupRekey)
 	}
+	if s.st.HasRewraps(g.ID, r.Rekey) {
+		return proto.Errf(proto.CodeConflict, "put re-wraps: the grant's re-wraps at rekey %d are stored already", r.Rekey)
+	}
+	// Only a grant that opens with the latest complete key can be moved
+	// (T7-1): any other is revoked when this key completes.
+	if latest, err := s.st.LatestGroupKey(g.Group); err != nil || !s.openableAt(g, latest.Rekey) {
+		return proto.Errf(proto.CodeRefused, "put re-wraps: the grant does not open with the group's latest complete key")
+	}
 	ig, perr := s.rewrapGrant(g, now)
 	if perr != nil {
 		if perr.Code == proto.CodeInternal {
@@ -616,16 +740,23 @@ func (s *Server) putRewraps(ss *session, body []byte, now time.Time) *proto.Erro
 	case err != nil:
 		return internal("put re-wraps", err)
 	}
+	if rs := s.rekeys[g.Group]; rs != nil && rs.rekey == r.Rekey && rs.todo != nil {
+		delete(rs.todo, g.ID)
+	}
 	s.checkGroupKeyDone(g.Group, r.Rekey, now)
 	return nil
 }
 
 // checkGroupKeyDone completes group's key attempt at rekey when P3-9's
 // two conditions hold: rekey is the group's current one and every current
-// member holds a wrap of it, and no grant still needs its re-wraps there
-// (rewrapsMissing). The store then drops the older rekeys' keys, wraps
-// and re-wraps. Anything else leaves it as it is; a store failure is
-// logged and retried at tick.
+// member holds a wrap of it, and no grant still needs its re-wraps there.
+// It is cheap while they do not (T7-2): the wrap count against the member
+// count, then the remembered todo set (rekeyState), computed by one full
+// scan the first time the wraps are complete. When the set is empty, the
+// members are checked one by one and the grants scanned afresh before the
+// key completes. Then the store drops the older rekeys' keys, wraps and
+// re-wraps, and the grants left behind are revoked (revokeOrphans). A
+// store failure is logged and retried at tick.
 func (s *Server) checkGroupKeyDone(group [16]byte, rekey uint32, now time.Time) {
 	grp, ok := s.cur.Group(group)
 	if !ok || grp.Rekey != rekey {
@@ -638,21 +769,51 @@ func (s *Server) checkGroupKeyDone(group [16]byte, rekey uint32, now time.Time) 
 	if s.st.GroupWrapCount(group, rekey) < len(grp.Members) {
 		return
 	}
+	rs := s.rekeyFor(group, rekey)
+	if rs.todo == nil {
+		if rs.todo, err = s.rewrapTodo(rs, group, rekey, now, false); err != nil {
+			s.logf("group %x: key completion: %v", group[:4], err)
+			return
+		}
+	}
+	if len(rs.todo) > 0 {
+		return
+	}
 	for m := range grp.Members {
 		if !s.st.HasGroupWrap(group, rekey, m) {
 			return
 		}
 	}
-	missing, err := s.rewrapsMissing(group, rekey, now)
-	if err != nil {
-		s.logf("group %x: key completion: %v", group[:4], err)
-		return
-	}
-	if missing {
+	if rs.todo, err = s.rewrapTodo(rs, group, rekey, now, false); err != nil || len(rs.todo) > 0 {
+		if err != nil {
+			s.logf("group %x: key completion: %v", group[:4], err)
+		}
 		return
 	}
 	if err := s.st.CompleteGroupKey(group, rekey); err != nil {
 		s.logf("group %x: key completion: %v", group[:4], err)
+		return
+	}
+	delete(s.rekeys, group)
+	s.revokeOrphans(group, rekey, now)
+}
+
+// revokeOrphans revokes, once group's key at rekey is complete, every
+// grant of the group that can no longer be opened (T7-1): one neither
+// approved at rekey nor re-wrapped to it (CompleteGroupKey dropped the
+// older keys and re-wraps). revokeGrant mails each requester. A grant that
+// expired or whose version was superseded is left as it is: it can never
+// work again either way. So a grant that was dead during the re-key (an
+// approver in the group) cannot come back once that approver leaves.
+func (s *Server) revokeOrphans(group [16]byte, rekey uint32, now time.Time) {
+	for _, g := range s.st.GroupGrants(group) {
+		if g.Revoked || g.GroupRekey == rekey || s.st.HasRewraps(g.ID, rekey) ||
+			now.Unix() >= g.NotAfter || s.st.CurrentV(g.ItemID) != g.V {
+			continue
+		}
+		if perr := s.revokeGrant(g); perr != nil {
+			s.logf("group %x: revoke orphaned grant %x: %v", group[:4], g.ID[:4], perr)
+		}
 	}
 }
 
@@ -661,13 +822,16 @@ func (s *Server) checkGroupKeyDone(group [16]byte, rekey uint32, now time.Time) 
 // with a stored key:
 //   - a deleted group: its pending grants are dropped (s.dropGrant,
 //     PF3-5), then its keys, wraps and re-wraps (store.DropGroup);
-//   - an attempt whose rekey is no longer the group's, or older than
-//     GroupKeyLife (from its stored start), is abandoned;
+//   - an attempt whose rekey is no longer the group's, older than
+//     GroupKeyLife from its stored start, or started in the future (the
+//     clock went back, T7-5), is abandoned; its generator is remembered
+//     (T7-4);
 //   - P3-19: when the current rekey has no complete key and no current
 //     member holds a wrap of the latest complete one, nobody can re-wrap:
 //     the group's live grants are revoked (revokeGrant mails each
 //     requester), and keyJobFrom offers the key job from NoRekey;
-//   - checkGroupKeyDone retries a completion.
+//   - the todo set is recomputed (grants that expired or died since), and
+//     checkGroupKeyDone retries a completion.
 //
 // Failures are logged and retried at the next tick.
 func (s *Server) tickGroups(now time.Time) {
@@ -686,6 +850,7 @@ func (s *Server) tickGroups(now time.Time) {
 	for _, gid := range order {
 		grp, live := s.cur.Group(gid)
 		if !live {
+			delete(s.rekeys, gid)
 			if pending == nil {
 				pending = s.st.PendingGrants()
 			}
@@ -706,11 +871,21 @@ func (s *Server) tickGroups(now time.Time) {
 			continue
 		}
 		for _, rec := range byGroup[gid] {
-			if rec.Complete || (rec.Rekey == grp.Rekey && now.Before(time.Unix(rec.Started, 0).Add(GroupKeyLife))) {
+			started := time.Unix(rec.Started, 0)
+			if rec.Complete || (rec.Rekey == grp.Rekey && !now.Before(started) && now.Before(started.Add(GroupKeyLife))) {
 				continue
 			}
 			if err := s.st.AbandonGroupKey(gid, rec.Rekey); err != nil {
 				s.logf("group %x: abandon rekey %d: %v", gid[:4], rec.Rekey, err)
+				continue
+			}
+			if rec.Rekey == grp.Rekey {
+				rs := s.rekeyFor(gid, rec.Rekey)
+				rs.todo = nil
+				if rs.abandoned == nil {
+					rs.abandoned = make(map[[32]byte]bool)
+				}
+				rs.abandoned[rec.Generator] = true
 			}
 		}
 		if latest, err := s.st.LatestGroupKey(gid); err == nil && latest.Rekey < grp.Rekey && !s.anyHolder(grp, latest.Rekey) {
@@ -722,6 +897,9 @@ func (s *Server) tickGroups(now time.Time) {
 					s.logf("group %x: revoke orphaned grant %x: %v", gid[:4], g.ID[:4], perr)
 				}
 			}
+		}
+		if rs := s.rekeys[gid]; rs != nil {
+			rs.todo = nil
 		}
 		s.checkGroupKeyDone(gid, grp.Rekey, now)
 	}

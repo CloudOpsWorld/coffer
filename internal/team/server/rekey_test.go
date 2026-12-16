@@ -318,6 +318,7 @@ func TestRekeyAfterRemoval(t *testing.T) {
 	if f.keyComplete(oncall, 1) {
 		t.Fatal("complete with the key alone")
 	}
+	f.wantCode(f.putWraps(f.m1, p1, f.m3), proto.CodeRefused, "a wrap to the removed member at the new rekey")
 	if perr := f.putWraps(f.m1, p1, f.m1, f.m2); perr != nil {
 		t.Fatal(perr)
 	}
@@ -343,11 +344,6 @@ func TestRekeyAfterRemoval(t *testing.T) {
 	}
 	if n := f.s.st.GroupWrapCount(oncall, 0); n != 0 {
 		t.Fatalf("%d rekey-0 wraps kept", n)
-	}
-	for _, id := range [][16]byte{a, b} {
-		if _, err := f.s.st.Rewraps(id, 0); !errors.Is(err, store.ErrNotFound) {
-			t.Fatalf("rekey-0 re-wraps: %v", err)
-		}
 	}
 	for _, m := range []*identity.Identity{f.m1, f.m2} {
 		for _, id := range [][16]byte{a, b} {
@@ -478,6 +474,11 @@ func TestRekeyRacesUse(t *testing.T) {
 	}
 	if !f.keyComplete(oncall, 2) {
 		t.Fatal("rekey 2 not complete")
+	}
+	for _, id := range [][16]byte{a, b} {
+		if _, err := f.s.st.Rewraps(id, 1); !errors.Is(err, store.ErrNotFound) || f.s.st.HasRewraps(id, 1) {
+			t.Fatalf("the rekey-1 re-wraps are kept: %v", err)
+		}
 	}
 	for _, id := range [][16]byte{a, b} {
 		if rk := f.openGrant(ver, f.m2, id); rk != 2 {
@@ -754,25 +755,38 @@ func TestRekeyDeadGrantsDoNotBlock(t *testing.T) {
 	if !f.keyComplete(oncall, 1) {
 		t.Fatal("dead grants held the re-key back")
 	}
+	if g := must(f.s.st.Grant(a)); !g.Revoked {
+		t.Fatal("a dead grant left behind by the re-key is not revoked")
+	}
 }
 
 // TestDeletedGroupDropsPending: a pending group grant, then group delete:
 // it is dropped through dropGrant (its unready mark goes), and the group's
 // keys and wraps are dropped.
 func TestDeletedGroupDropsPending(t *testing.T) {
-	f, ver, _ := groupFx(t, 2, false)
+	f, ver, _ := groupFx(t, 1, false)
 	k0, _ := f.firstKey(f.m1, oncall, f.m1, f.m2)
-	rid := f.postGroupRequest(f.m1, gItem, oncall)
-	perr, id := f.postGroupApproval(ver, f.f1, f.m1, rid, k0, 0)
-	if perr != nil {
-		t.Fatal(perr)
+	// A pending grant holding its one approval (a completion a crash
+	// interrupted), whose approver then joins the group: completeReady
+	// finds it invalid on the state and marks it unready.
+	rid := f.storeGroupRequest(f.m1, gItem, oncall)
+	sa, envs, id := f.groupApproval(ver, f.f1, f.m1, rid, k0, 0)
+	var enc wire.Enc
+	items.EncodeEnvelopes(&enc, envs)
+	meta := store.Grant{ItemID: gItem, RequestID: rid, Grantee: kid(f.m1), Group: oncall, GroupRekey: 0, V: 1, Epoch: 0, Scope: "ops",
+		NotAfter: f.clk.Now().Add(time.Hour).Unix(), Created: f.clk.Now().Unix()}
+	if _, err := f.s.st.AddApproval(id, meta, store.StoredApproval{Signed: sa.Marshal(), Envelopes: enc.Out()}); err != nil {
+		t.Fatal(err)
 	}
+	f.addMember(f.f1, "alice", "ops")
+	f.groupMembers(oncall, []*identity.Identity{f.f1}, nil)
+	f.s.tick(f.clk.Add(time.Second))
 	f.s.mu.Lock()
-	if f.s.unready == nil {
-		f.s.unready = make(map[[16]byte]unreadyMark)
-	}
-	f.s.unready[id] = unreadyMark{}
+	_, marked := f.s.unready[id]
 	f.s.mu.Unlock()
+	if !marked {
+		t.Fatal("setup: the grant is not marked unready")
+	}
 	// The delete entry's append runs tickGroups: checked before any tick,
 	// whose completeReady would also clear the mark of a dropped grant.
 	f.apply(mkEntry(teamlog.KindGroupDelete, teamlog.GroupDelete{Header: f.header(), GroupID: oncall}.Marshal(), f.f1, f.f2))
@@ -780,7 +794,7 @@ func TestDeletedGroupDropsPending(t *testing.T) {
 		t.Fatalf("kept: %v", err)
 	}
 	f.s.mu.Lock()
-	_, marked := f.s.unready[id]
+	_, marked = f.s.unready[id]
 	f.s.mu.Unlock()
 	if marked {
 		t.Fatal("the unready mark is kept: not dropped through dropGrant")
@@ -791,6 +805,184 @@ func TestDeletedGroupDropsPending(t *testing.T) {
 	}
 	if n := f.s.st.GroupWrapCount(oncall, 0); n != 0 {
 		t.Fatalf("%d wraps kept", n)
+	}
+}
+
+// TestRekeyDeadGrantNotRevived (T7-1): grants dead during a re-key (their
+// approver f1 joined the group) do not hold it back and are revoked at
+// its completion, each requester mailed; once f1 leaves, the next re-key
+// completes with the live grant's re-wraps alone, and nothing dead comes
+// back.
+func TestRekeyDeadGrantNotRevived(t *testing.T) {
+	f, ver, k0, p0, a, b := rekeyFx(t)
+	rid := f.postGroupRequest(f.m1, gItem, oncall)
+	perr, c := f.postGroupApproval(ver, f.f2, f.m1, rid, k0, 0) // f2 stays outside the group
+	if perr != nil {
+		t.Fatal(perr)
+	}
+	f.addMember(f.f1, "alice", "ops")
+	f.groupMembers(oncall, []*identity.Identity{f.f1}, nil)
+	f.groupMembers(oncall, nil, []*identity.Identity{f.m3})
+	sk1, p1 := f.newKey(f.m1, oncall)
+	if perr := f.putKey(f.m1, sk1); perr != nil {
+		t.Fatal(perr)
+	}
+	if perr := f.putWraps(f.m1, p1, f.m1, f.m2, f.f1); perr != nil {
+		t.Fatal(perr)
+	}
+	if f.keyComplete(oncall, 1) {
+		t.Fatal("complete without the live grant's re-wraps")
+	}
+	rwc := f.rewrapList(ver, f.m1, c, p0, nil, p1.Key())
+	if perr := f.putRewraps(f.m1, rwc); perr != nil {
+		t.Fatal(perr)
+	}
+	if !f.keyComplete(oncall, 1) {
+		t.Fatal("rekey 1 not complete")
+	}
+	for _, id := range [][16]byte{a, b} {
+		if !must(f.s.st.Grant(id)).Revoked {
+			t.Fatal("a grant left at rekey 0 is not revoked")
+		}
+	}
+	if must(f.s.st.Grant(c)).Revoked {
+		t.Fatal("the re-wrapped grant was revoked")
+	}
+	if n, m := len(f.mailOf(f.m1, proto.MailRevoked)), len(f.mailOf(f.m2, proto.MailRevoked)); n != 1 || m != 1 {
+		t.Fatalf("revocation notices: m1 %d, m2 %d", n, m)
+	}
+	f.groupMembers(oncall, nil, []*identity.Identity{f.f1})
+	f.mustKeyJob(f.m1, oncall, 2, 1)
+	sk2, p2 := f.newKey(f.m1, oncall)
+	if perr := f.putKey(f.m1, sk2); perr != nil {
+		t.Fatal(perr)
+	}
+	if perr := f.putWraps(f.m1, p2, f.m1, f.m2); perr != nil {
+		t.Fatal(perr)
+	}
+	if perr := f.putRewraps(f.m1, f.rewrapList(ver, f.m1, c, p1, rwc.Rewraps, p2.Key())); perr != nil {
+		t.Fatal(perr)
+	}
+	if !f.keyComplete(oncall, 2) {
+		t.Fatal("rekey 2 not complete: a revived dead grant holds it back")
+	}
+	if rk := f.openGrant(ver, f.m2, c); rk != 2 {
+		t.Fatalf("opened at rekey %d", rk)
+	}
+}
+
+// TestRekeyUploadsScanOnce (T7-2): the grants are scanned once when every
+// member is wrapped and once before completion, however many re-wrap
+// lists come in; a replayed wrap batch is CodeConflict and scans nothing.
+func TestRekeyUploadsScanOnce(t *testing.T) {
+	f, ver, k0, p0, a, b := rekeyFx(t)
+	ids := [][16]byte{a, b}
+	for range 3 {
+		ids = append(ids, f.groupGrant(ver, f.m1, k0, 0))
+	}
+	f.groupMembers(oncall, nil, []*identity.Identity{f.m3})
+	scans := 0
+	rekeyScanHook = func(g [16]byte) {
+		if g == oncall {
+			scans++
+		}
+	}
+	t.Cleanup(func() { rekeyScanHook = nil })
+	sk, p1 := f.newKey(f.m1, oncall)
+	if perr := f.putKey(f.m1, sk); perr != nil {
+		t.Fatal(perr)
+	}
+	if perr := f.putWraps(f.m1, p1, f.m1, f.m2); perr != nil {
+		t.Fatal(perr)
+	}
+	before := scans
+	f.wantCode(f.putWraps(f.m1, p1, f.m1, f.m2), proto.CodeConflict, "a replayed wrap batch")
+	if scans != before {
+		t.Fatal("a replayed batch ran a scan")
+	}
+	for _, id := range ids {
+		if perr := f.putRewraps(f.m1, f.rewrapList(ver, f.m1, id, p0, nil, p1.Key())); perr != nil {
+			t.Fatal(perr)
+		}
+	}
+	if !f.keyComplete(oncall, 1) {
+		t.Fatal("not complete")
+	}
+	if scans != 2 {
+		t.Fatalf("%d scans for %d re-wrap lists, want 2", scans, len(ids))
+	}
+}
+
+// TestRekeyAbandonedGeneratorWaits (T7-4): after its attempt is abandoned,
+// its generator gets no key job and its key is refused while another
+// member may try; once every member's attempt was abandoned, it may again.
+func TestRekeyAbandonedGeneratorWaits(t *testing.T) {
+	f, _, _ := groupFx(t, 1, false)
+	sk, _ := f.newKey(f.m1, oncall)
+	if perr := f.putKey(f.m1, sk); perr != nil {
+		t.Fatal(perr)
+	}
+	f.s.tick(f.clk.Add(GroupKeyLife))
+	f.mustNoGroupJob(f.m1, oncall)
+	f.mustKeyJob(f.m2, oncall, 0, proto.NoRekey)
+	sk1, _ := f.newKey(f.m1, oncall)
+	f.wantCode(f.putKey(f.m1, sk1), proto.CodeRefused, "the abandoned generator's next key")
+	sk2, _ := f.newKey(f.m2, oncall)
+	if perr := f.putKey(f.m2, sk2); perr != nil {
+		t.Fatal(perr)
+	}
+	f.s.tick(f.clk.Add(GroupKeyLife))
+	f.mustKeyJob(f.m1, oncall, 0, proto.NoRekey)
+	f.mustKeyJob(f.m2, oncall, 0, proto.NoRekey)
+}
+
+// TestRekeyFutureStartAbandoned (T7-5): an attempt whose start is ahead of
+// the clock (the clock went back) counts as expired.
+func TestRekeyFutureStartAbandoned(t *testing.T) {
+	f, _, _ := groupFx(t, 1, false)
+	sk, _ := f.newKey(f.m1, oncall)
+	if perr := f.putKey(f.m1, sk); perr != nil {
+		t.Fatal(perr)
+	}
+	f.s.tick(f.clk.Add(-time.Minute))
+	if _, err := f.s.st.GroupKey(oncall, 0); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("an attempt started in the future is kept: %v", err)
+	}
+}
+
+// TestGroupJobCaps (P3-13): GroupJobs carries at most groupJobsCap jobs, in
+// group id order, and a wrap job at most wrapMissingCap members, the
+// lowest ids; the caps default to the protocol's.
+func TestGroupJobCaps(t *testing.T) {
+	if groupJobsCap != proto.MaxGroupJobs || wrapMissingCap != proto.MaxWrapBatch {
+		t.Fatal("the caps are not the protocol's")
+	}
+	f, _, _ := groupFx(t, 1, false)
+	night := [16]byte{0x0c, 0xa2}
+	f.groupCreate(night, "ops", "night")
+	f.groupMembers(night, []*identity.Identity{f.m1}, nil)
+	groupJobsCap = 1
+	t.Cleanup(func() { groupJobsCap = proto.MaxGroupJobs })
+	l := f.groupJobs(f.m1)
+	if len(l.Jobs) != 1 || l.Jobs[0].Group != oncall {
+		t.Fatalf("capped jobs: %+v", l.Jobs)
+	}
+	groupJobsCap = proto.MaxGroupJobs
+	if l := f.groupJobs(f.m1); len(l.Jobs) != 2 {
+		t.Fatalf("jobs: %+v", l.Jobs)
+	}
+
+	f.firstKey(f.m1, oncall, f.m1, f.m2)
+	m4 := f.m4()
+	f.addMember(f.m3, "m3", "ops")
+	f.addMember(m4, "m4", "ops")
+	f.groupMembers(oncall, []*identity.Identity{f.m3, m4}, nil)
+	wrapMissingCap = 1
+	t.Cleanup(func() { wrapMissingCap = proto.MaxWrapBatch })
+	j, ok := f.jobOf(f.m2, oncall)
+	low := sortedKids([]*identity.Identity{f.m3, m4})[0]
+	if !ok || j.Kind != proto.GroupJobWrap || len(j.Missing) != 1 || j.Missing[0] != low {
+		t.Fatalf("capped wrap job: %+v %v", j, ok)
 	}
 }
 

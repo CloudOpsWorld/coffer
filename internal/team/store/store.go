@@ -231,6 +231,9 @@ type grantMeta struct {
 	uses     uint32
 	revoked  bool
 	editUsed bool
+	// rewraps indexes the grant's re-wrap files by rekey (groups.go:
+	// HasRewraps answers from it, with no file read).
+	rewraps map[uint32]bool
 }
 
 // mailEntry is one held mailbox item and its sender (zero: the server).

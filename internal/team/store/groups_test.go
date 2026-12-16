@@ -633,3 +633,82 @@ func TestGroupWrapChecksEntry(t *testing.T) {
 		}
 	}
 }
+
+// TestHasRewraps: the re-wrap index answers HasRewraps with no file read
+// (a file removed behind the store's back still counts until Open), it
+// survives Open, and completion, abandonment, DropGroup and DropGrant keep
+// it in step with the files.
+func TestHasRewraps(t *testing.T) {
+	dir, k := t.TempDir(), key32(t)
+	s := open(t, dir, k)
+	defer func() { s.Close() }()
+	a := groupGrant(t, s, 1, 0, true)
+	b := groupGrant(t, s, 2, 0, true)
+	if err := s.PutGroupKey(testGroup, keyRec(0, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompleteGroupKey(testGroup, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutGroupKey(testGroup, keyRec(1, 2)); err != nil {
+		t.Fatal(err)
+	}
+	if s.HasRewraps(a, 1) || s.HasRewraps([16]byte{99}, 1) {
+		t.Fatal("re-wraps before any were stored")
+	}
+	for _, g := range [][16]byte{a, b} {
+		if err := s.PutRewraps(g, 1, [][]byte{[]byte("rw")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !s.HasRewraps(a, 1) || !s.HasRewraps(b, 1) || s.HasRewraps(a, 0) {
+		t.Fatal("index after PutRewraps")
+	}
+	// No file read: b's file removed behind the store's back still counts.
+	if err := os.Remove(s.rewrapPath(b, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if !s.HasRewraps(b, 1) {
+		t.Fatal("HasRewraps read the file")
+	}
+	s.Close()
+	s = open(t, dir, k)
+	if !s.HasRewraps(a, 1) || s.HasRewraps(b, 1) {
+		t.Fatal("index after Open")
+	}
+	// Abandoning the attempt drops its re-wraps.
+	if err := s.AbandonGroupKey(testGroup, 1); err != nil {
+		t.Fatal(err)
+	}
+	if s.HasRewraps(a, 1) {
+		t.Fatal("index after abandon")
+	}
+	// Completion keeps the completed rekey's re-wraps.
+	if err := s.PutGroupKey(testGroup, keyRec(2, 3)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutRewraps(a, 2, [][]byte{[]byte("rw")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompleteGroupKey(testGroup, 2); err != nil {
+		t.Fatal(err)
+	}
+	if !s.HasRewraps(a, 2) {
+		t.Fatal("index after completion")
+	}
+	if err := s.DropGrant(a); err != nil {
+		t.Fatal(err)
+	}
+	if s.HasRewraps(a, 2) {
+		t.Fatal("index after DropGrant")
+	}
+	if err := s.PutRewraps(b, 2, [][]byte{[]byte("rw")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DropGroup(testGroup); err != nil {
+		t.Fatal(err)
+	}
+	if s.HasRewraps(b, 2) {
+		t.Fatal("index after DropGroup")
+	}
+}
