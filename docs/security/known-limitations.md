@@ -3308,9 +3308,13 @@ team.
 - **A pending change is tied to the log's position.** A proposed change
   names the log entry it follows. This includes a group addition that
   collects `k` signatures. If any other change is appended before its last
-  co-signature, the signatures collected so far no longer count. The next
-  `coffer team cosign` answers "the log moved; propose it again", and the
-  change must be proposed again and co-signed from the start.
+  co-signature, the signatures collected so far no longer count: the
+  server drops the pending change when the log moves, so the next
+  `coffer team cosign` answers that the change is not in
+  `coffer team pending` "(expired, or the log moved)". A co-sign that
+  races the move answers "the team log moved; propose the change again".
+  Either way the change must be proposed again and co-signed from the
+  start.
 - **Log replay grows with the square of the team's size (deferred to
   plan 7).** Each client and the server verify the log by applying every
   entry to a copy of the whole team state, so the cost grows with

@@ -786,9 +786,11 @@ is 3, Bob's co-sign would print
 `Co-signed: 2 of 3 signatures; 1 more admin must co-sign.` and Carol and
 Dave would join only at the third admin's co-sign. A proposed change is
 tied to the log entry it follows: if another change is appended before
-the last co-sign, the next co-sign answers "the log moved; propose it
-again", the signatures collected so far no longer count, and Alice
-proposes the change again. A group member must be a member of
+the last co-sign, the server drops the pending change, so the next
+co-sign answers that the change is not in `coffer team pending`
+"(expired, or the log moved)" (or, if it races the move, "the team log
+moved; propose the change again"). The signatures collected so far no
+longer count, and Alice proposes the change again. A group member must be a member of
 the scope: Alice and Bob are team admins, not members of `ops`, so they
 cannot join it.
 
