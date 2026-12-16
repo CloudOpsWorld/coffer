@@ -25,6 +25,8 @@ type fakeAgent struct {
 	item     agent.ItemMeta
 	putArgs  agent.PutArgs
 	putVals  map[string][]byte
+	request  string // the last unlock-once / unlock-cancel request id
+	lockSeen []byte // a copy of the lock password unlock-once got
 }
 
 func (f *fakeAgent) call(name string, secrets ...[]byte) {
@@ -116,6 +118,20 @@ func (f *fakeAgent) ItemHistory(n string, s time.Time, l int) (audit.History, er
 	return audit.History{}, f.err
 }
 func (f *fakeAgent) UICapture(ex bool) error { f.call(fmt.Sprint("UICapture:", ex)); return f.err }
+func (f *fakeAgent) SetAppUnlock(n string, on bool) error {
+	f.call(fmt.Sprint("SetAppUnlock:", n, ":", on))
+	return f.err
+}
+func (f *fakeAgent) UnlockOnce(req string, lp []byte) error {
+	f.call("UnlockOnce", lp)
+	f.request, f.lockSeen = req, bytes.Clone(lp)
+	return f.err
+}
+func (f *fakeAgent) UnlockCancel(req string) error {
+	f.call("UnlockCancel")
+	f.request = req
+	return f.err
+}
 
 type fakeHost struct {
 	copied, saved []byte
@@ -425,5 +441,72 @@ func TestCaptureBlockWithoutAudit(t *testing.T) {
 	}
 	if len(h.capture) != 1 {
 		t.Fatalf("host capture %v: allowed without the audit entry", h.capture)
+	}
+}
+
+const reqID = "0123456789abcdef0123456789abcdef"
+
+func TestBridgeUnlockOnce(t *testing.T) {
+	a := &fakeAgent{}
+	b := New(a, &fakeHost{})
+	r := do(t, b, `{"id":1,"action":"unlock-once","args":{"request":"`+reqID+`","lock":"`+b64("orchid-tandem")+`"}}`)
+	if !r.OK || len(a.calls) != 1 || a.calls[0] != "UnlockOnce" {
+		t.Fatalf("%+v calls %v", r, a.calls)
+	}
+	if a.request != reqID || string(a.lockSeen) != "orchid-tandem" {
+		t.Fatalf("agent got %q %q", a.request, a.lockSeen)
+	}
+	assertZero(t, a.got) // the bridge's copy is wiped after the call
+	for _, bad := range []string{
+		`{"request":"` + reqID + `"}`,                                              // no lock
+		`{"request":"` + reqID + `","lock":""}`,                                    // empty lock
+		`{"request":"0123456789ABCDEF0123456789ABCDEF","lock":"` + b64("x") + `"}`, // upper case
+		`{"request":"0123","lock":"` + b64("x") + `"}`,                             // short
+		`{"request":"` + reqID + `","lock":"` + b64("x") + `","item":"n"}`,         // extra key
+		`{"lock":"` + b64("x") + `"}`,                                              // no request
+	} {
+		a.calls = nil
+		if r := do(t, b, `{"id":1,"action":"unlock-once","args":`+bad+`}`); r.OK || r.Code != codeBadRequest || len(a.calls) != 0 {
+			t.Fatalf("%s: %+v calls %v", bad, r, a.calls)
+		}
+	}
+	a.err, a.calls = errors.New("coffer agent: wrong lock password"), nil
+	if r := do(t, b, `{"id":1,"action":"unlock-once","args":{"request":"`+reqID+`","lock":"`+b64("nope")+`"}}`); r.OK {
+		t.Fatalf("agent error not passed on: %+v", r)
+	}
+	assertZero(t, a.got)
+}
+
+func TestBridgeUnlockCancel(t *testing.T) {
+	a := &fakeAgent{}
+	b := New(a, &fakeHost{})
+	if r := do(t, b, `{"id":1,"action":"unlock-cancel","args":{"request":"`+reqID+`"}}`); !r.OK || a.request != reqID ||
+		len(a.calls) != 1 || a.calls[0] != "UnlockCancel" {
+		t.Fatalf("%+v calls %v req %q", r, a.calls, a.request)
+	}
+	for _, bad := range []string{`{}`, `{"request":"xyz"}`, `{"request":"` + reqID + `","lock":"` + b64("x") + `"}`} {
+		a.calls = nil
+		if r := do(t, b, `{"id":1,"action":"unlock-cancel","args":`+bad+`}`); r.OK || len(a.calls) != 0 {
+			t.Fatalf("%s: %+v calls %v", bad, r, a.calls)
+		}
+	}
+}
+
+func TestBridgeAppUnlock(t *testing.T) {
+	a := &fakeAgent{}
+	b := New(a, &fakeHost{})
+	for _, on := range []string{"true", "false"} {
+		a.calls = nil
+		if r := do(t, b, `{"id":1,"action":"app-unlock","args":{"item":"n","on":`+on+`}}`); !r.OK ||
+			len(a.calls) != 1 || a.calls[0] != "SetAppUnlock:n:"+on {
+			t.Fatalf("on=%s: %+v calls %v", on, r, a.calls)
+		}
+	}
+	for _, bad := range []string{`{"item":"n"}`, `{"item":"n","on":"true"}`, `{"item":"n","on":1}`, `{"on":true}`,
+		`{"item":"","on":true}`, `{"item":"n","on":null}`} {
+		a.calls = nil
+		if r := do(t, b, `{"id":1,"action":"app-unlock","args":`+bad+`}`); r.OK || len(a.calls) != 0 {
+			t.Fatalf("%s: %+v calls %v", bad, r, a.calls)
+		}
 	}
 }

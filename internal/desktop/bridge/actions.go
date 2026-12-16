@@ -37,6 +37,11 @@ var actions = map[string]func(b *Bridge, args json.RawMessage) Reply{
 	"backup":       (*Bridge).backup,
 	"open-url":     (*Bridge).openURL,
 	"capture":      (*Bridge).capture,
+	// One-use unlock (desktop spec §10): the agent decides; the page only
+	// passes on the user's answer to a held request.
+	"app-unlock":    (*Bridge).appUnlock,
+	"unlock-once":   (*Bridge).unlockOnce,
+	"unlock-cancel": (*Bridge).unlockCancel,
 }
 
 type noArgs struct{}
@@ -333,6 +338,56 @@ func (b *Bridge) lockRemove(args json.RawMessage) Reply {
 		return refuse("bad arguments")
 	}
 	return done(b.a.ItemLockRemove(a.Item, a.Lock))
+}
+
+func (b *Bridge) appUnlock(args json.RawMessage) Reply {
+	var a struct {
+		Item string `json:"item"`
+		On   *bool  `json:"on"`
+	}
+	if decode(args, &a) != nil || a.Item == "" || a.On == nil {
+		return refuse("bad arguments")
+	}
+	return done(b.a.SetAppUnlock(a.Item, *a.On))
+}
+
+type unlockReqArgs struct {
+	Request string `json:"request"`
+	Lock    secret `json:"lock"`
+}
+
+// requestID reports whether id is an unlock request id: 32 lowercase hex
+// characters (agent.UnlockRequest.ID).
+func requestID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	for _, c := range id {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func (b *Bridge) unlockOnce(args json.RawMessage) Reply {
+	var a unlockReqArgs
+	err := decode(args, &a)
+	defer wipe(a.Lock)
+	if err != nil || !requestID(a.Request) || a.Lock == nil {
+		return refuse("bad arguments")
+	}
+	return done(b.a.UnlockOnce(a.Request, a.Lock))
+}
+
+func (b *Bridge) unlockCancel(args json.RawMessage) Reply {
+	var a unlockReqArgs
+	err := decode(args, &a)
+	defer wipe(a.Lock)
+	if err != nil || !requestID(a.Request) || a.Lock != nil {
+		return refuse("bad arguments")
+	}
+	return done(b.a.UnlockCancel(a.Request))
 }
 
 func (b *Bridge) delete(args json.RawMessage) Reply {

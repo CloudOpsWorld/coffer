@@ -11,6 +11,7 @@ import { renderAudit } from "./screens/audit.js";
 import { renderStatus } from "./screens/status.js";
 import { renderQuick } from "./screens/quick.js";
 import { closeDialogs } from "./screens/modal.js";
+import { renderUnlockRequests } from "./screens/unlockreq.js";
 
 const routes = ["lock", "vault", "item", "edit", "history", "audit", "status", "quick"];
 const screens = new Map();
@@ -102,6 +103,9 @@ if (document.body && !document.getElementById("fixture")) {
   document.body.append(root);
   addEventListener("hashchange", route);
   onEvent("locked", () => go("lock"));
+  // One-use unlock requests: the main page only (the host posts them
+  // there alone); they outlive route changes.
+  if (parse(location.hash)[0] !== "quick") renderUnlockRequests();
   bind("ctrl+l", () => (shell ? shellNav.lock() : false));
   onEvent("unlocked", () => {
     if (parse(location.hash)[0] === "lock") go("vault");

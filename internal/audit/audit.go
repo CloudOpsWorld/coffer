@@ -137,6 +137,8 @@ const (
 	ActionLockChange            = "lock-change"
 	ActionLockRemove            = "lock-remove"
 	ActionLockFailed            = "lock-failed"
+	ActionAppUnlockOn           = "app-unlock-on"  // KindPut: one-use unlock through the desktop app allowed
+	ActionAppUnlockOff          = "app-unlock-off" // KindPut: no longer allowed
 	ActionPut                   = "put"
 	ActionDelete                = "delete"
 	ActionTypeChange            = "type-change"

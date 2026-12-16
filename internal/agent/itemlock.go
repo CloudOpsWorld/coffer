@@ -188,6 +188,9 @@ func (s *Server) revealLocked(v *vault.Vault, epoch uint64, r policy.Requester, 
 		e := event(kind, &r)
 		e.Item, e.ItemID, e.Decision, e.Method, e.Key = it.Name, it.ID, decision, q.kind, q.keyFP
 		e.Field, e.Action = name, auditAction
+		if q.appOnce {
+			e.Method += "; app-unlock-once"
+		}
 		return e
 	}
 	a := entry(q.kind, "presence-approved")
@@ -279,6 +282,9 @@ func (s *Server) revealLocked(v *vault.Vault, epoch uint64, r policy.Requester, 
 	}
 	b := entry(q.kind, "allow")
 	b.Method = "lock password ok"
+	if q.appOnce {
+		b.Method += "; app-unlock-once"
+	}
 	if err := s.appendKeyedHolding(b, val); err != nil { // a lock meanwhile wipes val
 		secmem.Wipe(val)
 		return nil, err

@@ -107,16 +107,21 @@ func DefaultLockKDF() LockKDF { return LockKDF{Memory: 262144, Time: 4, Threads:
 // Item is one vault entry: an ordered list of typed fields, each plain,
 // secret (sealed per field under the VDK) or locked (inside the item lock).
 type Item struct {
-	ID      string
-	Name    string
-	Type    ItemType
-	Tags    []string
-	Fields  []Field // ordered
-	Lock    *LockInfo
-	Policy  Policy
-	Version uint64
-	Created time.Time
-	Updated time.Time
+	ID     string
+	Name   string
+	Type   ItemType
+	Tags   []string
+	Fields []Field // ordered
+	Lock   *LockInfo
+	Policy Policy
+	// AppUnlock: the item's locked SSH key or git field may be used once
+	// per approval through the installed desktop app (desktop spec §10).
+	// Only on an ssh-key, login or api-token whose channel field is
+	// locked (AppUnlockField); a change that ends that clears it.
+	AppUnlock bool
+	Version   uint64
+	Created   time.Time
+	Updated   time.Time
 }
 
 // Field returns the field called name.

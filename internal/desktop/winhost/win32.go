@@ -21,6 +21,8 @@ var (
 	procDefWindowProcW                = user32.NewProc("DefWindowProcW")
 	procShowWindow                    = user32.NewProc("ShowWindow")
 	procSetForegroundWindow           = user32.NewProc("SetForegroundWindow")
+	procIsIconic                      = user32.NewProc("IsIconic")
+	procFlashWindowEx                 = user32.NewProc("FlashWindowEx")
 	procGetMessageW                   = user32.NewProc("GetMessageW")
 	procTranslateMessage              = user32.NewProc("TranslateMessage")
 	procDispatchMessageW              = user32.NewProc("DispatchMessageW")
@@ -80,6 +82,7 @@ const (
 	swHide                = 0
 	swShow                = 5
 	swShowNormal          = 1
+	swRestore             = 9
 	wdaNone               = 0x0
 	wdaExcludeFromCapture = 0x11
 	idiApplication        = 32512

@@ -39,6 +39,9 @@ type Agent interface {
 	AuditShow(n int) ([]audit.Event, error)
 	ItemHistory(nameOrID string, since time.Time, limit int) (audit.History, error)
 	UICapture(excluded bool) error
+	SetAppUnlock(nameOrID string, on bool) error
+	UnlockOnce(request string, lockPass []byte) error
+	UnlockCancel(request string) error
 }
 
 // Host is what the window around the page provides. Secrets passed to it

@@ -45,10 +45,27 @@ func (u *uiRing) emit(kind string, items []string) {
 	}
 }
 
+// emitUnlock appends an unlock-request or unlock-ended event (for app
+// pollers only: see since).
+func (u *uiRing) emitUnlock(kind string, r UnlockRequest) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.seq++
+	u.events = append(u.events, UIEvent{Seq: u.seq, Kind: kind, Unlock: &r})
+	if len(u.events) > uiRingSize {
+		u.events = append(u.events[:0:0], u.events[len(u.events)-uiRingSize:]...)
+	}
+	if u.wake != nil {
+		close(u.wake)
+		u.wake = nil
+	}
+}
+
 // since returns the events newer than after, or Missed when after is
 // older than the ring keeps (or ahead of this agent: a restarted agent);
-// with nothing new it returns a channel closed by the next emit.
-func (u *uiRing) since(after uint64) (UIEvents, <-chan struct{}) {
+// with nothing new it returns a channel closed by the next emit. Unless
+// app, unlock events are left out (ruling P2-6).
+func (u *uiRing) since(after uint64, app bool) (UIEvents, <-chan struct{}) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	r := UIEvents{Seq: u.seq, Events: []UIEvent{}}
@@ -57,6 +74,9 @@ func (u *uiRing) since(after uint64) (UIEvents, <-chan struct{}) {
 		return r, nil
 	}
 	for _, e := range u.events {
+		if e.Unlock != nil && !app {
+			continue
+		}
 		if e.Seq > after {
 			r.Events = append(r.Events, e)
 		}
@@ -73,7 +93,7 @@ func (u *uiRing) since(after uint64) (UIEvents, <-chan struct{}) {
 // opUIEvents answers the events after q.Args["after"], waiting up to
 // uiEventsWait for one. It takes no agent lock, is not activity (it never
 // touches the idle clock) and is not audited.
-func (s *Server) opUIEvents(ctx context.Context, q *Request) Response {
+func (s *Server) opUIEvents(ctx context.Context, cs *connState, q *Request) Response {
 	var after uint64
 	if a := q.Args["after"]; a != "" {
 		n, err := strconv.ParseUint(a, 10, 64)
@@ -82,15 +102,24 @@ func (s *Server) opUIEvents(ctx context.Context, q *Request) Response {
 		}
 		after = n
 	}
-	r, wake := s.ui.since(after)
+	app := s.isApp(cs)
+	if app {
+		s.attachApp(cs)
+	}
+	r, wake := s.ui.since(after, app)
 	if wake != nil {
 		t := time.NewTimer(uiEventsWait)
 		defer t.Stop()
-		select {
-		case <-wake:
-			r, _ = s.ui.since(after)
-		case <-t.C:
-		case <-ctx.Done():
+		for wake != nil {
+			select {
+			case <-wake:
+				r, wake = s.ui.since(after, app) // nothing new for this poller: wait on
+			case <-t.C:
+				r, _ = s.ui.since(after, app)
+				wake = nil
+			case <-ctx.Done():
+				wake = nil
+			}
 		}
 	}
 	return okData(r)
@@ -141,7 +170,7 @@ func (s *Server) opUICapture(r policy.Requester, q *Request) Response {
 // for a new item the ID in the answer.
 func (s *Server) itemsChanged(op, id string, resp Response) {
 	switch op {
-	case "put", "delete", opLockSet, opLockChange, opLockRemove:
+	case "put", "delete", opLockSet, opLockChange, opLockRemove, opAppUnlock:
 	default:
 		return
 	}
@@ -157,5 +186,6 @@ func (s *Server) itemsChanged(op, id string, resp Response) {
 		}
 		id = m.ID
 	}
+	s.endHoldsFor(id, "item-changed")
 	s.ui.emit("items-changed", []string{id})
 }

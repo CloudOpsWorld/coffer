@@ -129,14 +129,24 @@ const BodyVersion = 2
 // otherwise the same; both are read.
 const BodyVersionInternal = 3
 
+// BodyVersionAppUnlock is written while some item has AppUnlock (desktop
+// spec §11.2; ruling P2-1), so a coffer that predates the setting refuses
+// the vault as a newer format. It may also hold internal items. Bodies
+// v2, v3 and v4 are all read; app_unlock is refused below v4.
+const BodyVersionAppUnlock = 4
+
 // bodyVersionFor is the body_version to write for items.
 func bodyVersionFor(items []itemJSON) int {
+	v := BodyVersion
 	for _, it := range items {
+		if it.AppUnlock {
+			return BodyVersionAppUnlock
+		}
 		if IsInternalType(it.Type) {
-			return BodyVersionInternal
+			v = BodyVersionInternal
 		}
 	}
-	return BodyVersion
+	return v
 }
 
 // body is the plaintext of sealedBody. Secret fields inside it are sealed a
@@ -154,16 +164,18 @@ type body struct {
 
 // itemJSON is one v2 item record.
 type itemJSON struct {
-	ID      string      `json:"id"`
-	Name    string      `json:"name"`
-	Type    ItemType    `json:"type"`
-	Tags    []string    `json:"tags,omitempty"`
-	Fields  []fieldJSON `json:"fields"`
-	Lock    *lockJSON   `json:"lock,omitempty"`
-	Policy  Policy      `json:"policy"`
-	Version uint64      `json:"version"`
-	Created time.Time   `json:"created"`
-	Updated time.Time   `json:"updated"`
+	ID     string      `json:"id"`
+	Name   string      `json:"name"`
+	Type   ItemType    `json:"type"`
+	Tags   []string    `json:"tags,omitempty"`
+	Fields []fieldJSON `json:"fields"`
+	Lock   *lockJSON   `json:"lock,omitempty"`
+	Policy Policy      `json:"policy"`
+	// AppUnlock: see Item.AppUnlock; only in a v4 body.
+	AppUnlock bool      `json:"app_unlock,omitempty"`
+	Version   uint64    `json:"version"`
+	Created   time.Time `json:"created"`
+	Updated   time.Time `json:"updated"`
 }
 
 // fieldJSON is one field record: a plain field carries Value, a secret
@@ -391,7 +403,7 @@ func validDecimal(s string) bool {
 
 // validate checks the structure of a v2 body after decryption.
 func (b *body) validate() error {
-	if b.Version != BodyVersion && b.Version != BodyVersionInternal {
+	if b.Version != BodyVersion && b.Version != BodyVersionInternal && b.Version != BodyVersionAppUnlock {
 		return formatErr("body version")
 	}
 	ids := make(map[string]bool, len(b.Items))
@@ -406,6 +418,11 @@ func (b *body) validate() error {
 		}
 		if err := it.validateFields(); err != nil {
 			return err
+		}
+		if it.AppUnlock {
+			if _, ok := it.appUnlockField(); !ok || b.Version != BodyVersionAppUnlock {
+				return formatErr("item app_unlock")
+			}
 		}
 		ids[it.ID], names[it.Name] = true, true
 	}
