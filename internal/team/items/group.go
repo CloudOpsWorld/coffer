@@ -48,6 +48,8 @@ func GroupKeyClass(tier Tier) (uint8, error) {
 	return 0, fmt.Errorf("%w %d", ErrTier, tier)
 }
 
+// u32 is the big-endian encoding of v (wire.Enc.U32), for the seal infos
+// of grant.go and group.go.
 func u32(v uint32) []byte {
 	var e wire.Enc
 	e.U32(v)

@@ -552,8 +552,8 @@ func TestRewrapVerify(t *testing.T) {
 	// Another grant id.
 	other := c.g
 	other.ID[0] ^= 1
-	if _, err := VerifyRewrap(c.st1, other, c.k1, c.sr1[0]); err == nil {
-		t.Error("re-wrap of another grant accepted")
+	if _, err := VerifyRewrap(c.st1, other, c.k1, c.sr1[0]); !errors.Is(err, ErrNoGrant) {
+		t.Errorf("re-wrap of another grant: %v", err)
 	}
 	r := c.r1[0]
 	resign := func(id *identity.Identity, f func(r *Rewrap)) wire.Signed {
@@ -561,38 +561,50 @@ func TestRewrapVerify(t *testing.T) {
 		f(&x)
 		return wire.Sign(id.Sign, DomainRewrap, x.Marshal())
 	}
-	for name, s := range map[string]wire.Signed{
-		"non-approver":     resign(c.gw.m1, func(r *Rewrap) { r.Approver = kid(c.gw.sa) }),
-		"wrong key hash":   resign(c.gw.m1, func(r *Rewrap) { r.KeyHash[0] ^= 1 }),
-		"wrong rekey":      resign(c.gw.m1, func(r *Rewrap) { r.Rekey = 2 }),
-		"another group":    resign(c.gw.m1, func(r *Rewrap) { r.Group = devGroup }),
-		"another item":     resign(c.gw.m1, func(r *Rewrap) { r.ItemID[0] ^= 1 }),
-		"another version":  resign(c.gw.m1, func(r *Rewrap) { r.V = 2 }),
-		"another team":     resign(c.gw.m1, func(r *Rewrap) { r.TeamID[0] ^= 1 }),
-		"signer not named": resign(c.gw.m2, func(r *Rewrap) {}),
-		"wrong domain":     wire.Sign(c.gw.m1.Sign, DomainApproval, r.Marshal()),
+	bad := c.sr1[0]
+	bad.Sig = append([]byte(nil), bad.Sig...)
+	bad.Sig[0] ^= 1
+	for name, tc := range map[string]struct {
+		s    wire.Signed
+		want error
+	}{
+		"non-approver":     {resign(c.gw.m1, func(r *Rewrap) { r.Approver = kid(c.gw.sa) }), ErrNoGrant},
+		"wrong key hash":   {resign(c.gw.m1, func(r *Rewrap) { r.KeyHash[0] ^= 1 }), ErrNoGrant},
+		"wrong rekey":      {resign(c.gw.m1, func(r *Rewrap) { r.Rekey = 2 }), ErrNoGrant},
+		"another group":    {resign(c.gw.m1, func(r *Rewrap) { r.Group = devGroup }), ErrNoGrant},
+		"another item":     {resign(c.gw.m1, func(r *Rewrap) { r.ItemID[0] ^= 1 }), ErrNoGrant},
+		"another version":  {resign(c.gw.m1, func(r *Rewrap) { r.V = 2 }), ErrNoGrant},
+		"another team":     {resign(c.gw.m1, func(r *Rewrap) { r.TeamID[0] ^= 1 }), ErrNoGrant},
+		"signer not named": {resign(c.gw.m2, func(r *Rewrap) {}), ErrMalformed},
+		"bad signature":    {bad, ErrMalformed},
+		"wrong domain":     {wire.Sign(c.gw.m1.Sign, DomainApproval, r.Marshal()), ErrMalformed},
+		"short body":       {wire.Sign(c.gw.m1.Sign, DomainRewrap, r.Marshal()[:40]), ErrMalformed},
 	} {
-		if _, err := VerifyRewrap(c.st1, c.g, c.k1, s); err == nil {
-			t.Errorf("%s accepted", name)
+		if _, err := VerifyRewrap(c.st1, c.g, c.k1, tc.s); !errors.Is(err, tc.want) {
+			t.Errorf("%s: %v, want %v", name, err, tc.want)
 		}
 	}
 	// Another valid key at the same rekey: the re-wraps name k1's hash.
 	k1b, _ := newGroupKey(t, c.st1, testGroup, c.gw.m1)
-	if _, err := VerifyRewrap(c.st1, c.g, k1b, c.sr1[0]); err == nil {
-		t.Error("re-wrap verified against another key of the rekey")
+	if _, err := VerifyRewrap(c.st1, c.g, k1b, c.sr1[0]); !errors.Is(err, ErrNoGrant) {
+		t.Errorf("re-wrap against another key of the rekey: %v", err)
 	}
 	// A rekey the group has not reached, and the approvals' own rekey.
-	if _, err := VerifyRewrap(c.st0, c.g, c.k1, c.sr1[0]); err == nil {
-		t.Error("re-wrap to a rekey above the group's")
+	if _, err := VerifyRewrap(c.st0, c.g, c.k1, c.sr1[0]); !errors.Is(err, ErrNoGrant) {
+		t.Errorf("re-wrap to a rekey above the group's: %v", err)
 	}
-	if _, err := VerifyRewrap(c.st0, c.g, c.k0, resign(c.gw.m1, func(r *Rewrap) { r.Rekey, r.KeyHash = 0, c.k0.Hash() })); err == nil {
-		t.Error("re-wrap at the approvals' rekey")
+	if _, err := VerifyRewrap(c.st0, c.g, c.k0, resign(c.gw.m1, func(r *Rewrap) { r.Rekey, r.KeyHash = 0, c.k0.Hash() })); !errors.Is(err, ErrNoGrant) {
+		t.Errorf("re-wrap at the approvals' rekey: %v", err)
 	}
-	// A personal grant has no re-wraps.
+	// A personal grant has no re-wraps; a deleted group has none either.
 	personal := c.g
 	personal.Group = [16]byte{}
-	if _, err := VerifyRewrap(c.st1, personal, c.k1, c.sr1[0]); err == nil {
-		t.Error("re-wrap of a personal grant")
+	if _, err := VerifyRewrap(c.st1, personal, c.k1, c.sr1[0]); !errors.Is(err, ErrNoGrant) {
+		t.Errorf("re-wrap of a personal grant: %v", err)
+	}
+	gone := changeGroup(c.st1, testGroup, func(g *teamlog.Group) { g.Deleted = true })
+	if _, err := VerifyRewrap(gone, c.g, c.k1, c.sr1[0]); !errors.Is(err, ErrNoGrant) {
+		t.Errorf("re-wrap of a deleted group: %v", err)
 	}
 }
 
@@ -745,4 +757,46 @@ func TestGrantKeyUsesCombine(t *testing.T) {
 	if _, err := combine(nil); err == nil {
 		t.Fatal("combine of no shares")
 	}
+}
+
+// TestGroupNeedPolicyAboveEpoch: with the policy k (2) above the epoch's K
+// (1), CheckGroupApprovable and ValidPending agree on Need = max of both:
+// two admins outside the group are needed, one approval is pending, two
+// open.
+func TestGroupNeedPolicyAboveEpoch(t *testing.T) {
+	gw := newGroupWorld(t)
+	b := gw.versionK(t, 1, TierStandard, []byte("k above K"), 1)
+	st := withPolicy(gw.st, TierStandard, teamlog.Policy{K: 2})
+	need := max(int(st.Policy(testScope, uint8(TierStandard)).K), int(b.Def.K))
+	if need != 2 {
+		t.Fatalf("need %d", need)
+	}
+	if err := CheckGroupApprovable(st, testScope, TierStandard, testGroup, need); err != nil {
+		t.Fatalf("3 admins outside the group, need 2: %v", err)
+	}
+	// With two of the three admins in the group, it is refused for the
+	// epoch's K alone too, since the policy k counts.
+	two := changeGroup(joinOps(joinOps(st, gw.ta1), gw.ta2), testGroup, func(g *teamlog.Group) {
+		g.Members[kid(gw.ta1)], g.Members[kid(gw.ta2)] = true, true
+	})
+	if err := CheckGroupApprovable(two, testScope, TierStandard, testGroup, int(b.Def.K)); !errors.Is(err, ErrGroupNoApprovers) {
+		t.Fatalf("1 admin outside the group, policy k 2: %v", err)
+	}
+	gk, p := newGroupKey(t, st, testGroup, gw.m1)
+	one := []wire.Signed{approveGroup(t, b, gw.ta1, gw.m1, gk)}
+	g, err := ValidPending(st, b.Version, one, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.Need != need {
+		t.Fatalf("ValidPending Need %d, CheckGroupApprovable need %d", g.Need, need)
+	}
+	if _, err := ValidGrant(st, b.Version, one, now); !errors.Is(err, ErrPending) {
+		t.Fatalf("one of two approvals: %v", err)
+	}
+	g, err = ValidGrant(st, b.Version, append(one, approveGroup(t, b, gw.ta2, gw.m1, gk)), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	openGroup(t, b.Version, g, p, nil, "k above K")
 }

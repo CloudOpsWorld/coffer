@@ -285,9 +285,7 @@ func GrantIDFor(teamID, requestID, itemID [16]byte, requester [32]byte, v uint64
 // version context, the grant id, the grantee and the share's epoch:
 // label(grantInfo, ctx, grantID, grantee, U32(epoch)).
 func grantShareInfo(ver *Version, grantID [16]byte, grantee [32]byte, epoch uint32) string {
-	var e wire.Enc
-	e.U32(epoch)
-	return string(label(grantInfo, ver.context(), grantID[:], grantee[:], e.Out()))
+	return string(label(grantInfo, ver.context(), grantID[:], grantee[:], u32(epoch)))
 }
 
 // Approve opens approver's own share of ver from rec, a record of def

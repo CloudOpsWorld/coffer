@@ -1914,7 +1914,8 @@ func (c *Client) Request(ctx context.Context, item, group [16]byte, want time.Du
 	}
 	return rid, c.do(ctx, func(s *session) error {
 		req := items.Request{RequestID: rid, ItemID: item, Group: group, Want: want}
-		if st := c.State(); group != ([16]byte{}) && (st == nil || !st.InGroup(group, c.cfg.Keys.KeyID())) {
+		st := c.State() // one snapshot for the group check and the reason's recipients
+		if group != ([16]byte{}) && (st == nil || !st.InGroup(group, c.cfg.Keys.KeyID())) {
 			return fmt.Errorf("%w: group %x", items.ErrNotInGroup, group)
 		}
 		var envs []items.Envelope
@@ -1923,7 +1924,7 @@ func (c *Client) Request(ctx context.Context, item, group [16]byte, want time.Du
 			if err != nil {
 				return err
 			}
-			if envs, err = items.SealRequestReason(c.State(), c.cfg.TeamID, ver.Scope, c.cfg.Keys.KeyID(), &req, reason); err != nil {
+			if envs, err = items.SealRequestReason(st, c.cfg.TeamID, ver.Scope, c.cfg.Keys.KeyID(), &req, reason); err != nil {
 				return err
 			}
 		}
