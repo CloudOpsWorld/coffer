@@ -474,7 +474,13 @@ func TestGroupApprovalNoKey(t *testing.T) {
 func TestGroupApprovalWrongKey(t *testing.T) {
 	f, ver, gk := groupFx(t, 1, true)
 	other := gk
-	other.Generator = kid(f.m2) // another key record: another hash
+	// Another key record, so another hash: the last byte is in the X25519
+	// half, where any value is a usable public key.
+	other.Public = bytes.Clone(gk.Public)
+	other.Public[len(other.Public)-1] ^= 1
+	if other.Hash() == gk.Hash() {
+		t.Fatal("the same key hash")
+	}
 	rid := f.postGroupRequest(f.m1, gItem, oncall)
 	perr, _ := f.postGroupApproval(ver, f.f1, f.m1, rid, other, 0)
 	f.wantCode(perr, proto.CodeGroupChanged, "an approval to another key")
