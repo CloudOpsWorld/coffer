@@ -1194,3 +1194,68 @@ func TestRekeyStuckFallsBack(t *testing.T) {
 		t.Fatalf("opened through re-wraps at %d", rk)
 	}
 }
+
+// TestRekeyFallbackResumeFromNone (follow-up A1): after the fallback
+// fired, a fresh-key attempt cut short after the generator's own wrap is
+// resumed by a wrap job from NoRekey, not from the old (junk) key: the
+// fresh key re-wraps nothing, so the resume never re-plans from rekey 0.
+func TestRekeyFallbackResumeFromNone(t *testing.T) {
+	groupGrantLife = 4 * time.Hour
+	t.Cleanup(func() { groupGrantLife = time.Hour })
+	f, _, _, _, _, _ := rekeyFx(t)
+	f.groupMembers(oncall, nil, []*identity.Identity{f.m1})
+	f.mustKeyJob(f.m2, oncall, 1, 0)
+	f.clk.Add(GroupKeyLife)
+	f.mustKeyJob(f.m3, oncall, 1, proto.NoRekey)
+	sk, p1 := f.newKey(f.m3, oncall)
+	if perr := f.putKey(f.m3, sk); perr != nil {
+		t.Fatal(perr)
+	}
+	if perr := f.putWraps(f.m3, p1, f.m3); perr != nil { // cut short after its own wrap
+		t.Fatal(perr)
+	}
+	j, ok := f.jobOf(f.m3, oncall)
+	if !ok || j.Kind != proto.GroupJobWrap || j.Rekey != 1 || j.From != proto.NoRekey {
+		t.Fatalf("the resume of a fresh key: %+v (%v), want a wrap job from NoRekey", j, ok)
+	}
+	if perr := f.putWraps(f.m3, p1, f.m2); perr != nil {
+		t.Fatal(perr)
+	}
+	if !f.keyComplete(oncall, 1) {
+		t.Fatal("the resumed fresh key did not complete")
+	}
+}
+
+// TestRekeyAttemptStopsFallback (follow-up A2): an attempt stored within
+// GroupKeyLife of the first offer restarts the fallback's wait. Once it
+// is abandoned, the key job is still offered from the latest complete
+// key (not NoRekey), nothing is logged, and the wait runs again from the
+// next offer.
+func TestRekeyAttemptStopsFallback(t *testing.T) {
+	groupGrantLife = 8 * time.Hour
+	t.Cleanup(func() { groupGrantLife = time.Hour })
+	f, _, _, _, _, _ := rekeyFx(t)
+	var logged []string
+	f.s.cfg.Logf = func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) }
+	f.groupMembers(oncall, nil, []*identity.Identity{f.m1})
+	f.mustKeyJob(f.m2, oncall, 1, 0) // the first offer
+	f.clk.Add(GroupKeyLife / 2)
+	sk, _ := f.newKey(f.m2, oncall)
+	if perr := f.putKey(f.m2, sk); perr != nil { // an attempt within the hour
+		t.Fatal(perr)
+	}
+	f.clk.Add(GroupKeyLife / 2) // an hour after the first offer, the attempt still live
+	f.mustNoGroupJob(f.m3, oncall)
+	f.clk.Add(GroupKeyLife / 2) // the attempt lapses
+	f.s.tick(f.clk.Now())
+	f.mustKeyJob(f.m3, oncall, 1, 0) // not NoRekey: the wait restarts here
+	f.clk.Add(GroupKeyLife - time.Second)
+	f.mustKeyJob(f.m3, oncall, 1, 0)
+	for _, l := range logged {
+		if strings.Contains(l, "falls back to a fresh key") {
+			t.Fatalf("the fallback fired although an attempt was stored: %q", logged)
+		}
+	}
+	f.clk.Add(time.Second)
+	f.mustKeyJob(f.m3, oncall, 1, proto.NoRekey) // a full hour from the new offer
+}

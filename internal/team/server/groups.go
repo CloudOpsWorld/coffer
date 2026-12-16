@@ -513,6 +513,13 @@ func (s *Server) fallBack(grp teamlog.Group, latest uint32, now time.Time) bool 
 	return true
 }
 
+// fellBack reports whether group's key job at rekey has fallen back to a
+// fresh key (I-1), without creating its rekeyState.
+func (s *Server) fellBack(group [16]byte, rekey uint32) bool {
+	rs := s.rekeys[group]
+	return rs != nil && rs.rekey == rekey && rs.fresh
+}
+
 // waiting reports whether id's attempt at group's rekey was abandoned less
 // than GroupKeyLife ago (T7-4).
 func (s *Server) waiting(group [16]byte, rekey uint32, id [32]byte, now time.Time) bool {
@@ -533,7 +540,9 @@ func (s *Server) waiting(group [16]byte, rekey uint32, id [32]byte, now time.Tim
 //     or the caller's own attempt, when the caller holds a wrap of it and
 //     members lack one: Missing lists at most proto.MaxWrapBatch of them,
 //     ascending. From is the latest complete rekey below the current one,
-//     or NoRekey.
+//     or NoRekey when there is none or the key job fell back to a fresh
+//     key at this rekey (I-1, follow-up A1: a fresh key re-wraps nothing,
+//     so its resume has nothing to open at the old key).
 func (s *Server) groupJobs(ss *session, now time.Time) ([]byte, *proto.Error) {
 	var out proto.GroupJobList
 	for _, gid := range s.cur.GroupsOf(ss.id) {
@@ -561,7 +570,7 @@ func (s *Server) groupJobs(ss *session, now time.Time) ([]byte, *proto.Error) {
 			continue
 		}
 		j := proto.GroupJob{Kind: proto.GroupJobWrap, Group: gid, Rekey: grp.Rekey, From: proto.NoRekey}
-		if l, err := s.st.LatestGroupKey(gid); err == nil && l.Rekey < grp.Rekey {
+		if l, err := s.st.LatestGroupKey(gid); err == nil && l.Rekey < grp.Rekey && !s.fellBack(gid, grp.Rekey) {
 			j.From = l.Rekey
 		}
 		for _, m := range s.cur.GroupMembers(gid) {
