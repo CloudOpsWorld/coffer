@@ -171,7 +171,7 @@ func init() {
 		{"group create", "SCOPE/NAME", "propose a new group of members of SCOPE, to ask for grants as one (a second admin co-signs)", teamGroupPropose("group-create")},
 		{"group delete", "SCOPE/NAME", "propose deleting a group; its grants stop at once (a second admin co-signs)", teamGroupPropose("group-delete")},
 		{"group add", "SCOPE/NAME MEMBER...",
-			"propose adding members to a group; members must be in SCOPE; adding needs as many admins as the scope's highest k (a second admin co-signs)",
+			"propose adding members to a group; members must be in SCOPE; adding needs the signatures of max(2, the scope's highest k) admins of SCOPE, the proposer and as many co-signers as that needs",
 			teamGroupPropose("group-add")},
 		{"group remove", "SCOPE/NAME MEMBER...",
 			"propose removing members from a group; removing re-keys the group in the background; members must be in SCOPE (a second admin co-signs)",

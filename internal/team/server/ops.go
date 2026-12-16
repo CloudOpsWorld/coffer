@@ -1287,9 +1287,11 @@ func (s *Server) revoke(ss *session, body []byte) *proto.Error {
 		return proto.Errf(proto.CodeNotFound, "revoke: no such grant")
 	}
 	// The grantee is the requester, of a group grant too: other members
-	// of the group may not revoke it.
-	if ss.id != g.Grantee && !s.isAdminOf(ss.id, g.Scope) {
-		return proto.Errf(proto.CodeNotAdmin, "revoke: only the scope's admins or the grantee")
+	// of the group may not revoke it, and a requester who has left the
+	// group (or its scope) may not either, as it no longer holds the grant
+	// (holdsGrant; final review M-4). The scope's admins always may.
+	if (ss.id != g.Grantee || !s.holdsGrant(ss.id, g)) && !s.isAdminOf(ss.id, g.Scope) {
+		return proto.Errf(proto.CodeNotAdmin, "revoke: only the scope's admins or the grantee while it holds the grant")
 	}
 	// A pending grant was never announced: revoking it drops it.
 	if !g.Complete {

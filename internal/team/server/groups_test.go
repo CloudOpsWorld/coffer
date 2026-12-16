@@ -747,18 +747,37 @@ func TestGroupApproverJoinedGroup(t *testing.T) {
 	}
 }
 
-// TestGroupRevokeByFormerRequester: the requester may revoke its group
-// grant after leaving the group and its scope (fail-safe: revoking only
-// takes access away).
+// TestGroupRevokeByFormerRequester (final review M-4): a requester who
+// has left the group (still in the team and the scope, or gone from the
+// scope too) may no longer revoke the group's grant: only the requester
+// while it still holds the grant, or an admin of the scope, may. Another
+// member who is not the requester may not; an admin may.
 func TestGroupRevokeByFormerRequester(t *testing.T) {
 	f, ver, gk := groupFx(t, 1, true)
 	f.addMember(f.m1, "m1", "eng") // m1 stays a team member
 	id := f.groupGrant(ver, f.m1, gk, 0)
-	f.removeMember(f.m1, "ops")
-	f.ok(f.sess(f.m1), proto.TypeRevoke, proto.GrantID{ID: id}.Marshal())
+	f.refused(f.sess(f.m2), proto.TypeRevoke, proto.GrantID{ID: id}.Marshal(), proto.CodeNotAdmin)
+	f.groupMembers(oncall, nil, []*identity.Identity{f.m1}) // left the group, still in ops
+	f.refused(f.sess(f.m1), proto.TypeRevoke, proto.GrantID{ID: id}.Marshal(), proto.CodeNotAdmin)
+	f.removeMember(f.m1, "ops") // and the scope
+	f.refused(f.sess(f.m1), proto.TypeRevoke, proto.GrantID{ID: id}.Marshal(), proto.CodeNotAdmin)
+	// An admin of the scope still may (here the removal may have revoked
+	// the grant already, P3-19: revoking again is no error).
+	f.ok(f.sess(f.f1), proto.TypeRevoke, proto.GrantID{ID: id}.Marshal())
 	if g, err := f.s.st.Grant(id); err != nil || !g.Revoked {
 		t.Fatalf("not revoked: %v", err)
 	}
 	_, perr := f.fetchW(f.m2, id)
-	f.wantCode(perr, proto.CodeRevoked, "a member after the former requester revoked")
+	f.wantCode(perr, proto.CodeRevoked, "a member after an admin revoked")
+}
+
+// TestGroupRevokeByRequesterInGroup (M-4): the requester, still in the
+// group, may revoke its group grant.
+func TestGroupRevokeByRequesterInGroup(t *testing.T) {
+	f, ver, gk := groupFx(t, 1, true)
+	id := f.groupGrant(ver, f.m1, gk, 0)
+	f.ok(f.sess(f.m1), proto.TypeRevoke, proto.GrantID{ID: id}.Marshal())
+	if g, err := f.s.st.Grant(id); err != nil || !g.Revoked {
+		t.Fatalf("not revoked: %v", err)
+	}
 }

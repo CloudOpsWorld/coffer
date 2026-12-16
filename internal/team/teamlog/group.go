@@ -219,7 +219,7 @@ func (st *State) groupMembers(e Entry) error {
 			return rule("group members: %x is not in the group", k)
 		}
 	}
-	if len(b.Remove) > 0 && g.Rekey == math.MaxUint32 {
+	if len(b.Remove) > 0 && rekeyExhausted(g) {
 		return rule("group members: %s", errRekeyExhausted)
 	}
 	ms := maps.Clone(g.Members) // copy on write (P3-17)
@@ -245,12 +245,20 @@ func (st *State) groupMembers(e Entry) error {
 // numbers).
 const errRekeyExhausted = "re-key count exhausted; delete and re-create the group"
 
+// maxRekey is the highest Rekey a group may reach: MaxUint32 itself is
+// the protocol's "latest" and "none" marker (proto.LatestRekey, NoRekey),
+// so no key may ever be at that count (M-6).
+const maxRekey = math.MaxUint32 - 1
+
+// rekeyExhausted reports whether g's Rekey cannot rise again (fail closed).
+func rekeyExhausted(g Group) bool { return g.Rekey >= maxRekey }
+
 // checkLeaveGroups refuses, before memberRemove writes anything, a removal
 // that would take key out of a live group of scope whose Rekey is at its
 // maximum.
 func (st *State) checkLeaveGroups(key [32]byte, scope string) error {
 	for _, g := range st.Groups {
-		if !g.Deleted && g.Scope == scope && g.Members[key] && g.Rekey == math.MaxUint32 {
+		if !g.Deleted && g.Scope == scope && g.Members[key] && rekeyExhausted(g) {
 			return rule("member remove: group %q: %s", g.Name, errRekeyExhausted)
 		}
 	}

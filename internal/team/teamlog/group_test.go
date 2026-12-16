@@ -615,9 +615,9 @@ func rawGroupMembers(h Header, id [16]byte, add, remove [][32]byte) []byte {
 	})
 }
 
-// TestGroupRekeyExhausted: a removal that would raise a Rekey past
-// MaxUint32 is refused (fail closed), by GroupMembers and by MemberRemove;
-// adds still apply.
+// TestGroupRekeyExhausted: a removal that would raise a Rekey to
+// MaxUint32 (proto.LatestRekey and NoRekey, M-6) or past it is refused
+// (fail closed), by GroupMembers and by MemberRemove; adds still apply.
 func TestGroupRekeyExhausted(t *testing.T) {
 	g := newGroupWorld(t)
 	st := mustApply(t, g.st, gCreate(g.st, gid(1), "ops", "oncall", g.S, g.S, g.A))
@@ -625,25 +625,26 @@ func TestGroupRekeyExhausted(t *testing.T) {
 	// Hand-built: 2^32 removals are not reachable in a test.
 	hb := st.Clone()
 	grp := hb.Groups[gid(1)]
-	grp.Rekey = math.MaxUint32
-	hb.Groups[gid(1)] = grp
-
-	_, err := Apply(hb, gMembers(hb, gid(1), nil, kids(g.m[0]), g.S, g.S, g.A))
-	wantRuleText(t, err, "re-key count exhausted")
-	_, err = Apply(hb, memberRemove(hb, g.m[0], "ops", g.S, g.S, g.A))
-	wantRuleText(t, err, "re-key count exhausted")
-	if !hb.InGroup(gid(1), g.m[0].kid()) {
-		t.Fatal("a refused entry changed the state")
+	for _, top := range []uint32{math.MaxUint32, math.MaxUint32 - 1} {
+		grp.Rekey = top
+		hb.Groups[gid(1)] = grp
+		_, err := Apply(hb, gMembers(hb, gid(1), nil, kids(g.m[0]), g.S, g.S, g.A))
+		wantRuleText(t, err, "re-key count exhausted")
+		_, err = Apply(hb, memberRemove(hb, g.m[0], "ops", g.S, g.S, g.A))
+		wantRuleText(t, err, "re-key count exhausted")
+		if !hb.InGroup(gid(1), g.m[0].kid()) {
+			t.Fatal("a refused entry changed the state")
+		}
 	}
 	// A member not in the exhausted group can still leave the scope, and
 	// adds still apply.
 	mustApply(t, hb, memberRemove(hb, g.m[1], "ops", g.S, g.S, g.A))
 	mustApply(t, hb, gMembers(hb, gid(1), kids(g.m[1]), nil, g.S, g.S, g.A))
-	// One below the maximum still re-keys, to the maximum.
-	grp.Rekey = math.MaxUint32 - 1
+	// Two below the maximum still re-keys, to the last usable count.
+	grp.Rekey = math.MaxUint32 - 2
 	hb.Groups[gid(1)] = grp
 	ns := mustApply(t, hb, gMembers(hb, gid(1), nil, kids(g.m[0]), g.S, g.S, g.A))
-	if got, _ := ns.Group(gid(1)); got.Rekey != math.MaxUint32 {
+	if got, _ := ns.Group(gid(1)); got.Rekey != math.MaxUint32-1 {
 		t.Fatalf("rekey %d", got.Rekey)
 	}
 }
