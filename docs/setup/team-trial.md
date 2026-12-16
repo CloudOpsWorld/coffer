@@ -5,7 +5,8 @@ team server, a witness, two founders, scopes, shared items, requests,
 approvals, revocation, new versions and invites (steps 1-14), then
 threshold approvals: a third admin, an approval policy that needs two
 admins per grant, joined approvals, re-share, versions written while `k`
-was 1, and a stuck tier (steps 15-19). Every role runs on 127.0.0.1, each
+was 1, and a stuck tier (steps 15-19), then a group of members who share
+one grant (step 20). Every role runs on 127.0.0.1, each
 person with their own throwaway vault.
 
 **Dummy secrets only.** Team sharing has not had its independent
@@ -42,7 +43,7 @@ vault and `COFFER_HOME` are never touched.
 | BOB-AGENT | Bob's `coffer agent` (stays running) | `$T\bob` |
 | BOB | Bob's commands: second founder, team admin | `$T\bob` |
 | CAROL-AGENT | Carol's `coffer agent` (steps 14-19) | `$T\carol` |
-| CAROL | Carol's commands: a member who joins with an invite (step 14), then a scope admin (steps 15-19) | `$T\carol` |
+| CAROL | Carol's commands: a member who joins with an invite (step 14), then a scope admin (steps 15-19), then a group member (step 20) | `$T\carol` |
 
 Never run `coffer` in the SERVER or WITNESS terminal: it has no
 `COFFER_HOME` there, so it would use your real vault.
@@ -67,7 +68,7 @@ agent and is brought to the front. In this trial:
 | `team scope create`, `team scope admin add` / `remove`, `team policy set` (proposals), `team cosign` | one each ("propose: ..." / "co-sign: ...") |
 | `team add`, `team edit` | **two**: reading the personal item's secret field, then "write a new team item" (or "a new version") |
 | `team approve` | one: the item, and the start of the terms (`approve: give "bob", who claims to be that memb…`; a second admin joining a grant: `approve: joining the grant already approved by …`) |
-| `coffer lock`, then `coffer unlock` (to run a re-share now, steps 15-19) | one (the unlock) |
+| `coffer lock`, then `coffer unlock` (to run a re-share or a group key job now, steps 15-20) | one (the unlock) |
 | `team revoke` | one |
 | `team get` | one ("use team item") |
 | `team invite` | one |
@@ -531,7 +532,7 @@ Carol can now do what Bob did in step 11. She runs `coffer team list`
 Alice approves it with `coffer team approve`. Carol runs `coffer team sync`,
 and then `coffer team get ITEM-ID --reveal` prints `dummy-db-password-2`.
 
-Steps 15-19 need Carol: do step 14 first.
+Steps 15-20 need Carol: do step 14 first.
 
 ## 15. Make Carol an admin of `ops`; the re-share (ALICE, BOB, CAROL)
 
@@ -691,7 +692,7 @@ coffer team edit ops/db --from demo-db-3
 when it was written. The note is what the server reports, not checked by
 the client. After raising `k` because an admin may be compromised, edit
 every item of the scope and tier anyway
-([known limitations §57](../security/known-limitations.md#57-policy-changes-raising-k-ends-grants-weakening-needs-plan-3)).
+([known limitations §57](../security/known-limitations.md#57-policy-changes-raising-k-ends-grants-weakening-needs-plan-4)).
 
 ## 19. A stuck tier (ALICE, BOB, CAROL)
 
@@ -723,7 +724,104 @@ before she can approve: run the lock and unlock round of step 15 again,
 twice in each terminal (two old holders must each send before the new
 shares can be derived).
 
-## 20. Clean up
+## 20. A group: one grant for everyone on call (ALICE, BOB, CAROL)
+
+A grant can go to a group of a scope's members instead of one person:
+every member of the group uses it, and nobody else. The group has its own
+key pair, which only a member's agent makes, and each approver's share is
+sealed to that key. Steps 15-19 left `sensitive` stuck or at `k` = 2, so
+this step uses a `standard` item, whose `k` is 1.
+
+Alice proposes the group `ops/oncall` (one prompt). The terminal prints
+the change first, with the group's id on a line of its own
+(`group id: ...`):
+
+```powershell
+coffer team group create ops/oncall
+```
+
+Bob co-signs it as in step 10 (`coffer team sync`, `coffer team pending`,
+`coffer team cosign PROPOSAL-ID`); his terminal prints the same group id
+before his prompt. Then Alice proposes Carol as its member, and Bob
+co-signs that too:
+
+```powershell
+coffer team group add ops/oncall carol
+```
+
+The preview says `signatures needed: 2`. Adding a member needs as many
+admins as the scope's highest `k`, and at least two: in a scope whose `k`
+is 3, Bob's co-sign would print
+`Co-signed: 2 of 3 signatures; 1 more admin must co-sign.` and Carol would
+join only at the third admin's co-sign. A group member must be a member of
+the scope: Alice and Bob are team admins, not members of `ops`, so they
+cannot join it.
+
+The group's key is made in the background by a member's agent: here,
+Carol's. To run it now, in CAROL, lock and unlock (passphrase and one
+prompt), then:
+
+```powershell
+coffer team groups --keys
+```
+
+`ops/oncall (id ...), rekey 0`, `1 member: carol`, `you are in it; 2
+admins outside it` and `key ready`. If it says `re-keying`, lock and
+unlock again.
+
+Alice makes a dummy item and shares it as `ops/web` in the `standard`
+tier (one prompt for `coffer add`: type `dummy-web-password-1`, then Enter
+three times; two prompts for `team add`):
+
+```powershell
+coffer add demo-web --type token
+```
+
+```powershell
+coffer team add ops/web --tier standard --from demo-web
+```
+
+Carol finds its id with `coffer team list` and asks for it for the whole
+group (no prompt):
+
+```powershell
+coffer team request ITEM-ID --for 2h --reason "trial: on call" --group oncall
+```
+
+In ALICE, `coffer team sync` and `coffer team requests` show the request
+with `group ops/oncall`. Alice approves it (one prompt):
+
+```powershell
+coffer team approve REQUEST-ID --for 1h --reason "trial: group"
+```
+
+The terminal prints `group id: ...`, `group members now: 1`,
+`group key: rekey 0, hash ...` and `group name: "oncall"` before the
+prompt. An approver may not be in the group: Carol could not approve
+this request even as an admin of `ops` (refused before any prompt). In CAROL,
+`coffer team sync`, then `coffer team get ITEM-ID --reveal` prints
+`dummy-web-password-1`. Any other member added to the group later would
+get it the same way, at their next sync, without a request of their own.
+
+Removing a member re-keys the group. Alice proposes it, Bob co-signs (the
+preview says `effect: re-keys the group`):
+
+```powershell
+coffer team group remove ops/oncall carol
+```
+
+The server refuses Carol's next use of the group's grants at once. Her
+device may have kept the parts of an unlimited grant: they go at her next
+`coffer team sync`, after which `coffer team get ITEM-ID` answers "no
+valid grant". A removed member still holds the old group key: with the
+server host's help they could open the versions granted to the group
+while they were in it, and only a new version (`coffer team edit`) ends
+that
+([known limitations §62](../security/known-limitations.md#62-removing-a-member-from-a-group)).
+A scope with a group cannot be deleted; delete the group first
+(`coffer team group delete ops/oncall`, co-signed).
+
+## 21. Clean up
 
 1. In SERVER and WITNESS, press Ctrl+C.
 2. In each person's terminal (ALICE, BOB, CAROL), stop their agent:
@@ -785,4 +883,7 @@ for witnesses", and newcomers wait), removing a member
 cancellation, the `top` tier and weakening a policy (both refused in this
 version), and a corrupt re-share (a grant then says "shares corrupt"; see
 [known limitations §55](../security/known-limitations.md#55-re-share-is-not-verifiable)).
+For groups: a re-key with members left (their agents re-wrap the grants
+to the new key), a member added to a group with live grants, and a
+change needing three co-signers.
 `coffer team help` lists every sub-command.

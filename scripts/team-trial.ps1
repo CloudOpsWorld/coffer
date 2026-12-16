@@ -14,7 +14,8 @@
   The walkthrough covers the first slice (steps 1-14) and threshold
   approvals (steps 15-19: a third admin, a policy needing two approvals
   per grant, joined approvals, re-share, versions written while k was 1,
-  a stuck tier). Steps 14-19 need all three people: alice, bob and carol.
+  a stuck tier), then a group (step 20: one grant for every member of
+  ops/oncall). Steps 14-20 need all three people: alice, bob and carol.
 
   The trial is for dummy secrets only: no real credential goes into a
   team before the external review and penetration test (spec section 16).
