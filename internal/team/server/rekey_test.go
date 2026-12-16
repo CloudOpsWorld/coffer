@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
 	"testing"
@@ -493,7 +494,7 @@ func TestRekeyRacesUse(t *testing.T) {
 // list for another group's grant and a non-generator's re-wraps are
 // CodeRefused; nothing is stored.
 func TestRekeyRefusesForeignWraps(t *testing.T) {
-	f, ver, k0, p0, a, _ := rekeyFx(t)
+	f, ver, k0, p0, a, b := rekeyFx(t)
 	m4 := f.m4()
 	f.addMember(m4, "m4", "ops")
 	// A wrap to m4, in the scope but not in the group.
@@ -531,10 +532,29 @@ func TestRekeyRefusesForeignWraps(t *testing.T) {
 	// oncall re-keys (m3 leaves): m1 generates.
 	f.groupMembers(oncall, nil, []*identity.Identity{f.m3})
 	sk1, p1 := f.newKey(f.m1, oncall)
+	// Keys only groupkey.VerifyKey refuses, posted by m1, who may re-key:
+	// m1's key body signed by another key under m1's id, and a top-class
+	// key correctly signed by m1.
+	_, throw, _ := ed25519.GenerateKey(rand.Reader)
+	badSig := wire.Sign(throw, groupkey.DomainKey, sk1.Body)
+	badSig.Signer = kid(f.m1)
+	f.wantCode(f.putKey(f.m1, badSig), proto.CodeRefused, "a key not signed by its generator")
+	top := p1.Key()
+	top.Class = groupkey.ClassTop
+	f.wantCode(f.putKey(f.m1, wire.Sign(f.m1.Sign, groupkey.DomainKey, top.Marshal())), proto.CodeRefused, "a top-class key")
+	if _, err := f.s.st.GroupKey(oncall, 1); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("a refused key was stored: %v", err)
+	}
 	if perr := f.putKey(f.m1, sk1); perr != nil {
 		t.Fatal(perr)
 	}
 	good := f.rewrapList(ver, f.m1, a, p0, nil, p1.Key())
+	// Grant a's re-wraps sent as grant b's: same count, right re-wrapper,
+	// only VerifyRewrap's grant binding refuses them.
+	f.wantCode(f.putRewraps(f.m1, proto.RewrapList{Grant: b, Rekey: 1, Rewraps: good.Rewraps}), proto.CodeRefused, "another grant's re-wraps")
+	if _, err := f.s.st.Rewraps(b, 1); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("stored: %v", err)
+	}
 	// The re-wraps of an oncall grant, sent as night's grant's.
 	f.wantCode(f.putRewraps(f.m1, proto.RewrapList{Grant: ng, Rekey: 1, Rewraps: good.Rewraps}), proto.CodeRefused, "a re-wrap for another group's grant")
 	// Re-wraps by m2, who is not the generator.
@@ -753,8 +773,9 @@ func TestDeletedGroupDropsPending(t *testing.T) {
 	}
 	f.s.unready[id] = unreadyMark{}
 	f.s.mu.Unlock()
+	// The delete entry's append runs tickGroups: checked before any tick,
+	// whose completeReady would also clear the mark of a dropped grant.
 	f.apply(mkEntry(teamlog.KindGroupDelete, teamlog.GroupDelete{Header: f.header(), GroupID: oncall}.Marshal(), f.f1, f.f2))
-	f.s.tick(f.clk.Add(time.Second))
 	if _, err := f.s.st.Grant(id); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("kept: %v", err)
 	}
@@ -762,8 +783,9 @@ func TestDeletedGroupDropsPending(t *testing.T) {
 	_, marked := f.s.unready[id]
 	f.s.mu.Unlock()
 	if marked {
-		t.Fatal("the unready mark is kept")
+		t.Fatal("the unready mark is kept: not dropped through dropGrant")
 	}
+	f.s.tick(f.clk.Add(time.Second))
 	if _, err := f.s.st.GroupKey(oncall, 0); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("the deleted group's key is kept: %v", err)
 	}

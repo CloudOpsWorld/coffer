@@ -598,6 +598,7 @@ func TestRemovedMemberRefusedAtOnce(t *testing.T) {
 // the latest complete rekey above the grant's.
 func TestGroupGrantRewraps(t *testing.T) {
 	f, ver, gk := groupFx(t, 1, true)
+	f.holdWraps(gk, f.m1) // m1 stays a holder of the key: no P3-19 revocation
 	id := f.groupGrant(ver, f.m1, gk, 0)
 	f.groupMembers(oncall, nil, []*identity.Identity{f.m2})
 	PutGroupKeyForTest(t, f.s, oncall, 1, false)
