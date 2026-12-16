@@ -97,7 +97,7 @@ func TestLagRefreshFailsKeepsBoth(t *testing.T) {
 		t.Fatalf("m4's re-key: %+v", r)
 	}
 	tp := tm.tap("m2")
-	refusal := proto.Error{Code: proto.CodeRefused, Msg: "log unavailable"}.Marshal()
+	refusal := proto.Error{Code: proto.CodeNotFound, Msg: "log unavailable"}.Marshal() // not CodeRefused: the lag's own after error is ErrRefused
 	tp.setEdit(func(req, typ uint16, body []byte) (uint16, []byte) {
 		if req == proto.TypeGetLog || req == proto.TypeGetHead {
 			return proto.TypeError, refusal
@@ -105,16 +105,18 @@ func TestLagRefreshFailsKeepsBoth(t *testing.T) {
 		return typ, body
 	})
 	_, err := tm.cl["m2"].GroupKey(ctx(t), testGroup)
-	if !errors.Is(err, ErrGroupChanged) || !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), "log unavailable") {
+	if !errors.Is(err, ErrGroupChanged) || !errors.Is(err, ErrNotFound) || !strings.Contains(err.Error(), "log unavailable") {
 		t.Fatalf("GroupKey with a failed refresh: %v", err)
 	}
 }
 
-// TestNamesInMarks (follow-up B3): the blame names of a wrap or re-wrap
-// that does not open come from namesIn, whose callers pass only signers a
-// groupkey or items check verified on st, or checkHistSig against the key
-// history. namesIn itself still marks an id it cannot place (in neither)
-// "(unverified)", and leaves a member of st unmarked.
+// TestNamesInMarks (follow-up B3): only namesIn's own marking. The B3
+// guarantee (no blame name of an unchecked signer goes unmarked) rests on
+// the call-site audit in the follow-ups report: every namesIn caller
+// passes only signers a groupkey or items check verified on st, or
+// checkHistSig against the key history. Here: namesIn still marks an id
+// it cannot place (in neither) "(unverified)", and leaves a member of st
+// unmarked.
 func TestNamesInMarks(t *testing.T) {
 	tm, _ := groupTeam(t, "m1", "m2")
 	c := tm.cl["m2"]
@@ -146,5 +148,97 @@ func TestUseLaggingRemovalRekey(t *testing.T) {
 	o, err := tm.cl["m2"].Use(ctx(t), item)
 	if err != nil || string(o.Secret) != "s3cret" {
 		t.Fatalf("a use on a lagging state after a removal: %+v %v", o, err)
+	}
+}
+
+// TestUsePersistentLagRefused (review I2): a server that keeps serving a
+// key above the state's re-key count (m1's, signed by a member, at rekey
+// 2) to a Use: one refresh, then ErrRefused; no W fetched (no use spent).
+func TestUsePersistentLagRefused(t *testing.T) {
+	tm, item := groupTeam(t, "m1", "m2", "m3")
+	tm.groupJobs("m1")
+	id := tm.groupGrant("m1", item, 2)
+	if tm.sync("m2"); !has(tm.idsOf("m2"), id) {
+		t.Fatal("m2 does not hold the grant")
+	}
+	rec := swappedKey(t, tm.teamID, testGroup, 2, tm.ids["m1"].Sign)
+	tp := tm.tap("m2")
+	tp.setEdit(func(req, typ uint16, body []byte) (uint16, []byte) {
+		if req == proto.TypeGetGroupKey && typ == proto.Resp(proto.TypeGetGroupKey) {
+			if v, err := proto.UnmarshalGroupKeyView(body); err == nil {
+				v.Key, v.Complete = rec, true
+				return typ, v.Marshal()
+			}
+		}
+		return typ, body
+	})
+	syncs, fw := tp.count(proto.TypeSync), tp.count(proto.TypeFetchW)
+	if _, err := tm.cl["m2"].Use(ctx(t), item); !errors.Is(err, ErrRefused) {
+		t.Fatalf("a use under a persistent lag: %v, want ErrRefused", err)
+	}
+	if n := tp.count(proto.TypeSync) - syncs; n != 1 {
+		t.Fatalf("%d refreshes, want 1", n)
+	}
+	if n := tp.count(proto.TypeFetchW) - fw; n != 0 {
+		t.Fatalf("%d FetchW under a persistent lag", n)
+	}
+	if !has(tm.idsOf("m2"), id) {
+		t.Fatal("the grant was dropped from the cache")
+	}
+}
+
+// TestGroupJobsPersistentLag (review I2, M4): a server that lists a key
+// job above the state's re-key count every time: one refresh per
+// GroupJobs, the refusal audited once, nothing done.
+func TestGroupJobsPersistentLag(t *testing.T) {
+	tm, _ := groupTeam(t, "m1", "m2")
+	tm.groupJobs("m1")
+	tm.sync("m2")
+	tp := tm.tap("m2")
+	tp.setEdit(func(req, typ uint16, body []byte) (uint16, []byte) {
+		if req == proto.TypeGroupJobs && typ == proto.Resp(proto.TypeGroupJobs) {
+			return typ, proto.GroupJobList{Jobs: []proto.GroupJob{{Kind: proto.GroupJobKey, Group: testGroup, Rekey: 5, From: proto.NoRekey}}}.Marshal()
+		}
+		return typ, body
+	})
+	syncs := tp.count(proto.TypeSync)
+	r, err := tm.cl["m2"].GroupJobs(ctx(t))
+	if err != nil || len(r.Keys)+len(r.Wraps) != 0 {
+		t.Fatalf("jobs under a persistent lag: %+v %v", r, err)
+	}
+	if n := tp.count(proto.TypeSync) - syncs; n != 1 {
+		t.Fatalf("%d refreshes, want 1", n)
+	}
+	if d := tm.auditDetails("team-group-key", "refused"); len(d) != 1 || !strings.Contains(d[0], "re-key count is 0") {
+		t.Fatalf("audited refusals: %q, want one", d)
+	}
+}
+
+// TestGroupJobsLagFinalPassCut (review I1): the refresh succeeds but the
+// final pass ends with an error (a malformed listing) before it reaches
+// the job held back as a lag: that refusal is still audited, with the
+// error noted.
+func TestGroupJobsLagFinalPassCut(t *testing.T) {
+	tm, _ := groupTeam(t, "m1", "m2")
+	tm.groupJobs("m1")
+	tm.sync("m2")
+	tp := tm.tap("m2")
+	n := 0
+	tp.setEdit(func(req, typ uint16, body []byte) (uint16, []byte) {
+		if req == proto.TypeGroupJobs && typ == proto.Resp(proto.TypeGroupJobs) {
+			n++
+			if n == 1 {
+				return typ, proto.GroupJobList{Jobs: []proto.GroupJob{{Kind: proto.GroupJobKey, Group: testGroup, Rekey: 5, From: proto.NoRekey}}}.Marshal()
+			}
+			return typ, []byte{0xff, 0xff, 0xff}
+		}
+		return typ, body
+	})
+	if _, err := tm.cl["m2"].GroupJobs(ctx(t)); !errors.Is(err, ErrRefused) {
+		t.Fatalf("the cut final pass: %v", err)
+	}
+	d := tm.auditDetails("team-group-key", "refused")
+	if len(d) != 1 || !strings.Contains(d[0], "re-key count is 0") || !strings.Contains(d[0], "malformed group job list") {
+		t.Fatalf("audited refusals: %q, want the held one with the final pass's error", d)
 	}
 }

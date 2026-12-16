@@ -111,6 +111,9 @@ func TestServerSwapsGroupKey(t *testing.T) {
 		// round 2): refused, not "sync and try again" for ever.
 		"the server's own key at rekey 2": {swappedKey(t, tm.teamID, testGroup, 2, server), ErrRefused},
 		"m3's key at rekey 2":             {swappedKey(t, tm.teamID, testGroup, 2, tm.ids["m3"].Sign), ErrRefused},
+		// Above the group's rekey and signed by a member still in it
+		// (groupkey ErrStale): a refresh, then refused (review I2).
+		"m1's key at rekey 2": {swappedKey(t, tm.teamID, testGroup, 2, tm.ids["m1"].Sign), ErrRefused},
 		// An older key wearing the departed m3's id, signed by the server:
 		// its signature does not verify, so it is not P3-18's "generator
 		// left" (review round 2).

@@ -107,7 +107,9 @@ type GroupJobResult struct{ Keys, Wraps []GroupJobDone }
 // have, or a key by someone not in it) is not audited at first: after the
 // rounds the state is refreshed once and the rounds run again on the new
 // state, where what persists is audited as refused (follow-up D2). If the
-// refresh fails, each such refusal is audited with the refresh's error.
+// refresh fails, or the final pass ends with an error before it reaches a
+// held job, that refusal is audited with the error noted (plainly after a
+// lock). A job's refusal is audited at most once per GroupJobs.
 //
 // Only a connection failure or a lock ends it with an error; what it did
 // before is returned either way.
@@ -117,23 +119,28 @@ func (c *Client) GroupJobs(ctx context.Context) (GroupJobResult, error) {
 	if st == nil {
 		return res, ErrNoHead
 	}
-	moved := rewrapsDone{}
-	lagged, err := c.groupJobRounds(ctx, st, moved, &res, false)
-	if len(lagged) > 0 {
+	p := &jobPass{moved: rewrapsDone{}, audited: map[jobKey]bool{}, lagKeys: map[jobKey]bool{}}
+	err := c.groupJobRounds(ctx, st, p, &res)
+	if len(p.lagged) > 0 {
 		var rerr error
 		if err == nil && c.life.Err() == nil {
 			rerr = c.refresh(ctx)
 		}
-		switch {
-		case err == nil && rerr == nil:
-			_, err = c.groupJobRounds(ctx, c.State(), moved, &res, true)
-		default:
-			for _, l := range lagged {
-				if rerr != nil {
-					l = lagNote(l, rerr)
-				}
-				c.audit(Event{Kind: "team-group-key", Decision: "refused", Detail: l.Error()})
+		if err == nil && rerr == nil {
+			p.final, p.reached = true, map[jobKey]bool{}
+			err = c.groupJobRounds(ctx, c.State(), p, &res)
+			rerr = err // a final pass cut short: the held refusals it did not reach are audited (review I1)
+		}
+		for i, l := range p.lagged {
+			if p.reached[p.lagOrder[i]] || p.final && err == nil {
+				// The final pass ran it again (done or audited), or ran to
+				// its end without it: the server no longer lists it.
+				continue
 			}
+			if rerr != nil && !errors.Is(rerr, ErrLocked) {
+				l = lagNote(l, rerr)
+			}
+			c.audit(Event{Kind: "team-group-key", Decision: "refused", Detail: l.Error()})
 		}
 	}
 	if c.life.Err() != nil {
@@ -142,11 +149,35 @@ func (c *Client) GroupJobs(ctx context.Context) (GroupJobResult, error) {
 	return res, err
 }
 
+// jobKey names a listed job for GroupJobs' audit: its kind, group and
+// re-key count.
+type jobKey struct {
+	kind  uint8
+	group [16]byte
+	rekey uint32
+}
+
+// jobPass is the state of GroupJobs' passes: the attempts whose re-wraps
+// were uploaded (moved, B4); the refusals a lagging state could explain,
+// held back by the first pass, each job once (lagged, in the order of
+// lagOrder; review M4); the jobs whose refusal was audited (audited:
+// not audited again in the final pass, M4); and, in the final pass, the
+// jobs it ran (reached).
+type jobPass struct {
+	moved    rewrapsDone
+	final    bool
+	lagged   []error
+	lagOrder []jobKey
+	lagKeys  map[jobKey]bool
+	audited  map[jobKey]bool
+	reached  map[jobKey]bool
+}
+
 // groupJobRounds is GroupJobs' rounds on st, adding what it did to res.
-// Unless final, a refusal a lagging state could explain is returned in
-// lagged, not audited; when final, its after error is audited.
-func (c *Client) groupJobRounds(ctx context.Context, st *teamlog.State, moved rewrapsDone, res *GroupJobResult, final bool) (lagged []error, err error) {
-	err = c.do(ctx, func(s *session) error {
+// Unless p.final, a refusal a lagging state could explain is held in
+// p.lagged, not audited; in the final pass its after error is audited.
+func (c *Client) groupJobRounds(ctx context.Context, st *teamlog.State, p *jobPass, res *GroupJobResult) error {
+	return c.do(ctx, func(s *session) error {
 		for range maxGroupJobRounds {
 			b, err := s.callIO(proto.TypeGroupJobs, nil)
 			if err != nil {
@@ -161,10 +192,17 @@ func (c *Client) groupJobRounds(ctx context.Context, st *teamlog.State, moved re
 				if c.life.Err() != nil {
 					return ErrLocked
 				}
-				done, err := s.runGroupJob(st, j, moved)
+				key := jobKey{kind: j.Kind, group: j.Group, rekey: j.Rekey}
+				done, err := s.runGroupJob(st, j, p.moved)
+				if p.final {
+					p.reached[key] = true
+				}
 				if after, lag := stateLag(err); lag && !fatalIO(err) {
-					if !final {
-						lagged = append(lagged, err)
+					if !p.final {
+						if !p.lagKeys[key] {
+							p.lagKeys[key] = true
+							p.lagged, p.lagOrder = append(p.lagged, err), append(p.lagOrder, key)
+						}
 						continue
 					}
 					err = after
@@ -173,7 +211,10 @@ func (c *Client) groupJobRounds(ctx context.Context, st *teamlog.State, moved re
 				case fatalIO(err):
 					return err
 				case err != nil:
-					c.audit(Event{Kind: "team-group-key", Decision: "refused", Detail: err.Error()})
+					if !p.audited[key] {
+						p.audited[key] = true
+						c.audit(Event{Kind: "team-group-key", Decision: "refused", Detail: err.Error()})
+					}
 				case j.Kind == proto.GroupJobKey:
 					res.Keys, did = append(res.Keys, done), true
 				default:
@@ -186,7 +227,6 @@ func (c *Client) groupJobRounds(ctx context.Context, st *teamlog.State, moved re
 		}
 		return nil
 	})
-	return lagged, err
 }
 
 // attemptRef names one attempt at a group's key: the group, the re-key
@@ -201,7 +241,9 @@ type attemptRef struct {
 // in full (follow-up B4): a later round's wrap job of the same attempt
 // does not plan them again. Only grants approved at the From key can
 // need them, and no approval is taken while the group re-keys, so the
-// plan does not change within one GroupJobs; a re-wrap that is not
+// plan does not change within one GroupJobs, across its lag refresh
+// too: a removal the refresh brings raises the re-key count, and so
+// names a new attempt (another attemptRef), planned afresh; a re-wrap that is not
 // stored after all keeps the key from completing, and the attempt
 // lapses (GroupKeyLife) as any stalled one does.
 type rewrapsDone map[attemptRef]bool
