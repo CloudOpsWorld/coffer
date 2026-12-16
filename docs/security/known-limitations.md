@@ -98,7 +98,7 @@ numbers (code comments cite them); Plan 2 items start at §14.
 | 58 | The re-share gate is server-enforced only | new in threshold approvals (by design) |
 | 59 | Smaller threshold-approval limits | new in threshold approvals |
 | 60 | Groups: what the server and clients check | new in groups (team sharing plan 3) |
-| 61 | Group keys are made by members | new in groups (a malicious member's junk wraps: detection in plan 6) |
+| 61 | Group keys are made by members | new in groups (a malicious member's junk wraps: detection at upload: plan 6) |
 | 62 | Removing a member from a group | new in groups (not held against the server host for versions granted while they were in; rotation lists in plan 6) |
 | 63 | Group grant terms | new in groups (by design) |
 | 64 | Smaller group limits | new in groups (log replay cost: plan 7) |

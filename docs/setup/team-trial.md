@@ -789,19 +789,23 @@ coffer team request ITEM-ID --for 2h --reason "trial: on call" --group oncall
 ```
 
 In ALICE, `coffer team sync` and `coffer team requests` show the request
-with `group ops/oncall`. Alice approves it (one prompt):
+with `group ops/oncall`. Alice approves it with `--unlimited`, so that
+every member can use it for the hour, not just the first one (one use is
+the default, and uses are counted for the whole group). One prompt:
 
 ```powershell
-coffer team approve REQUEST-ID --for 1h --reason "trial: group"
+coffer team approve REQUEST-ID --for 1h --unlimited --reason "trial: group"
 ```
 
 The terminal prints `group id: ...`, `group members now: 1`,
 `group key: rekey 0, hash ...` and `group name: "oncall"` before the
-prompt. An approver may not be in the group: Carol could not approve
-this request even as an admin of `ops` (refused before any prompt). In CAROL,
+prompt. An approver may not be in the group: if Carol were an admin of
+`ops`, she could not approve this request (refused before any prompt). In CAROL,
 `coffer team sync`, then `coffer team get ITEM-ID --reveal` prints
 `dummy-web-password-1`. Any other member added to the group later would
 get it the same way, at their next sync, without a request of their own.
+Carol's device keeps the parts of this unlimited grant, so her next `get`
+opens without asking the server.
 
 Removing a member re-keys the group. Alice proposes it, Bob co-signs (the
 preview says `effect: re-keys the group`):
@@ -810,10 +814,12 @@ preview says `effect: re-keys the group`):
 coffer team group remove ops/oncall carol
 ```
 
-The server refuses Carol's next use of the group's grants at once. Her
-device may have kept the parts of an unlimited grant: they go at her next
+The server refuses Carol's `W_v` for the group's grants at once. Her
+device kept the parts of the unlimited grant, so a `get` before her next
+contact may still open from them; they go at her next
 `coffer team sync`, after which `coffer team get ITEM-ID` answers "no
-valid grant". A removed member still holds the old group key: with the
+valid grant" (the grant itself is still live for the group's other
+members). A removed member still holds the old group key: with the
 server host's help they could open the versions granted to the group
 while they were in it, and only a new version (`coffer team edit`) ends
 that

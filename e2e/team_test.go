@@ -1054,6 +1054,8 @@ func waitGroupKey(t *testing.T, m *machine, ref string, rekey int) {
 //     step 5 (R33, P3-12). The server refuses M2's W at once; the cached
 //     parts are dropped at M2's next contact (known limitations §49,
 //     §60, §62). M2 therefore syncs before the get that must be refused.
+//     The server's immediate refusal of a removed member's W is covered
+//     by internal/team/server TestRemovedMemberRefusedAtOnce.
 //   - Step 8: the log checks a scope's members before its groups, and a
 //     group's members are members of its scope, so `team scope delete
 //     ops` is refused with "still has members". The group rule itself
@@ -1170,7 +1172,7 @@ func TestTeamGroupE2E(t *testing.T) {
 	// cached parts go at its next contact.
 	size = govern(t, a, b, size, "group", "remove", "ops/oncall", "m2")
 	m2.waitLog(size)
-	mustRefuse(t, m2, item, "M2's get after its removal from the group and a sync")
+	mustRefuse(t, m2, item, "M2's get after its removal from the group and a sync", "no valid grant")
 	waitGroupKey(t, m1, "ops/oncall", 1)
 
 	// 7. M3 joins the group: a wrap job gives M3 the rekey-1 key, and the
