@@ -3493,8 +3493,11 @@ func (s *Server) opTeamApprove(ctx context.Context, r policy.Requester, q *Reque
 		reason = fmt.Sprintf("approve: %sgive group %q (scope %q, %d members now), requested by %q (fingerprint %s), use access %s, %s; their reason: %s",
 			joining, pr.Group.Name, pr.Group.Scope, len(pr.Group.Members), pr.Name, pr.Fingerprint, window, usesText, theirReason)
 		h := pr.GroupKey.Hash()
+		// M-5: the grant follows the group, so members added later
+		// get it too (P3-5: adding does not re-key).
 		details = []string{
 			"group id: " + hex.EncodeToString(pr.Group.ID[:]), fmt.Sprintf("group members now: %d", len(pr.Group.Members)),
+			"members added later: get it too",
 			fmt.Sprintf("group key: rekey %d, hash %x", pr.GroupKey.Rekey, h[:]), "requester's fingerprint: " + pr.Fingerprint,
 		}
 	}
@@ -3849,6 +3852,9 @@ func (s *Server) opTeamGet(ctx context.Context, r policy.Requester, q *Request) 
 		e := event(audit.KindTeamUse, &r)
 		e.Item, e.ItemID, e.Decision, e.Action = itemLabel(ts, item, o.Scope), hex.EncodeToString(item[:]), "allow", action
 		e.Method = fmt.Sprintf("%s grant %x version %d", q.Op, o.GrantID[:8], o.V)
+		if o.Group != ([16]byte{}) { // M-8: as team-request and team-approve name it
+			e.Method += fmt.Sprintf(" for group %s (%x)", groupLabel(ts.c.State(), o.Group), o.Group[:])
+		}
 		if o.Fetched {
 			e.Method += " (W fetched)"
 		}

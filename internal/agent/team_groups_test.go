@@ -413,7 +413,8 @@ func TestAgentGroupRequestApprove(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := key.Hash()
-	for _, want := range []string{"group id: " + testGroupID, "group members now: 2", "group key: rekey 0, hash " + hex.EncodeToString(h[:]),
+	for _, want := range []string{"group id: " + testGroupID, "group members now: 2", "members added later: get it too",
+		"group key: rekey 0, hash " + hex.EncodeToString(h[:]),
 		"uses: one use, shared by every member of the group, fetched from the server; a revoke takes effect at once",
 		"requester's fingerprint: " + reqs[0].Fingerprint, `group name: "oncall"`} {
 		if !slices.Contains(p.Details, want) {
@@ -437,6 +438,17 @@ func TestAgentGroupRequestApprove(t *testing.T) {
 	w.sync("dave")
 	if sec := w.do("dave", "team-get", map[string]string{"item": item}, nil, nil); string(sec) != string(tcontent("hunter2")) {
 		t.Fatalf("dave's team-get %q", sec)
+	}
+	// M-8: the use record names the group, as the request and approve
+	// records do.
+	used := false
+	for _, e := range w.eventsLocked("dave") {
+		if e.Kind == audit.KindTeamUse && strings.Contains(e.Method, "for group ops/oncall ("+testGroupID+")") {
+			used = true
+		}
+	}
+	if !used {
+		t.Fatalf("dave's team-use record does not name the group: %+v", w.eventsLocked("dave"))
 	}
 	var gl []GrantInfo
 	w.do("dave", "team-grants", nil, nil, &gl)
