@@ -258,7 +258,7 @@ func NewRewraps(ver Version, g Grant, from *groupkey.Private, fromRewraps []Rewr
 	defer wipeAll(shares)
 	out := make([]wire.Signed, 0, len(shares))
 	for i, app := range g.Approvals {
-		s, err := sealRewrap(ver, g, app.Approver, to, shares[i], me)
+		s, err := SealRewrap(ver, g, app.Approver, to, shares[i], me)
 		if err != nil {
 			return nil, err
 		}
@@ -267,12 +267,15 @@ func NewRewraps(ver Version, g Grant, from *groupkey.Private, fromRewraps []Rewr
 	return out, nil
 }
 
-// sealRewrap seals one share of the group grant g (approver's) to the
-// group key to as a re-wrap signed by me (NewRewraps' step). It checks
-// nothing about the share: a wrong one shows only when the shares are
-// combined and open the version (OpenVersion: ErrSharesCorrupt, T8-3).
-// Tests built with the testhooks tag reach it as SealRewrap.
-func sealRewrap(ver Version, g Grant, approver [32]byte, to groupkey.Key, share []byte, me *identity.Identity) (wire.Signed, error) {
+// SealRewrap seals one share of the group grant g (approver's) to the
+// group key to as a re-wrap signed by me: NewRewraps' step, and its only
+// production caller. Sealing needs no secret beyond to's public key, and
+// the result is signed with the caller's own identity, so exporting it
+// gives no one a power they lack. It checks nothing about the share: a
+// wrong one shows only when the shares are combined and open the version
+// (OpenVersion: ErrSharesCorrupt, T8-3). Tests use it to play a member
+// that re-wraps wrong shares.
+func SealRewrap(ver Version, g Grant, approver [32]byte, to groupkey.Key, share []byte, me *identity.Identity) (wire.Signed, error) {
 	if me == nil || !me.Public().Valid() {
 		return wire.Signed{}, fmt.Errorf("%w: bad identity", ErrMalformed)
 	}

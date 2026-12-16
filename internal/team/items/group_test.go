@@ -845,7 +845,7 @@ func TestVerifyOldRewrap(t *testing.T) {
 	var forged []Rewrap
 	for _, app := range c.g.Approvals {
 		share := append([]byte{1 + byte(len(forged))}, bytes.Repeat([]byte{0x5a + byte(len(forged))}, 32)...)
-		s, err := sealRewrap(ver, c.g, app.Approver, c.k1, share, c.gw.m1)
+		s, err := SealRewrap(ver, c.g, app.Approver, c.k1, share, c.gw.m1)
 		if err != nil {
 			t.Fatal(err)
 		}

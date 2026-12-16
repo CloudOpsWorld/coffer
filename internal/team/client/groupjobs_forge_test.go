@@ -1,9 +1,7 @@
-//go:build testhooks
-
 package client
 
-// Tests that play a member re-wrapping wrong shares: they need
-// items.SealRewrap, built only with the testhooks tag (T8-3).
+// Tests that play a member re-wrapping wrong shares (T8-3), with
+// items.SealRewrap.
 
 import (
 	"crypto/rand"
