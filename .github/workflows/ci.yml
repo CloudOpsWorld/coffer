@@ -13,7 +13,10 @@ name: ci
 on:
   push:
     branches: [main]
+  # A draft pull request runs no tests: the full run takes over an hour.
+  # Marking it ready for review (ready_for_review) starts the run.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
   workflow_call:
 
@@ -33,6 +36,7 @@ env:
 jobs:
   linux:
     name: linux (unit, race, e2e, swtpm, cross)
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -64,6 +68,7 @@ jobs:
 
   windows:
     name: windows (unit, e2e)
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: windows-2025
     timeout-minutes: 90
     steps:
@@ -104,6 +109,7 @@ jobs:
 
   macos:
     name: macos (unit, e2e)
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-15
     timeout-minutes: 90
     steps:
