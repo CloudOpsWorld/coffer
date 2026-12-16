@@ -98,6 +98,7 @@ func (c *Client) GroupJobs(ctx context.Context) (GroupJobResult, error) {
 	if st == nil {
 		return res, ErrNoHead
 	}
+	moved := rewrapsDone{}
 	err := c.do(ctx, func(s *session) error {
 		for range maxGroupJobRounds {
 			b, err := s.callIO(proto.TypeGroupJobs, nil)
@@ -113,7 +114,7 @@ func (c *Client) GroupJobs(ctx context.Context) (GroupJobResult, error) {
 				if c.life.Err() != nil {
 					return ErrLocked
 				}
-				done, err := s.runGroupJob(st, j)
+				done, err := s.runGroupJob(st, j, moved)
 				switch {
 				case fatalIO(err):
 					return err
@@ -137,8 +138,26 @@ func (c *Client) GroupJobs(ctx context.Context) (GroupJobResult, error) {
 	return res, err
 }
 
-// runGroupJob checks j against st and does it.
-func (s *session) runGroupJob(st *teamlog.State, j proto.GroupJob) (GroupJobDone, error) {
+// attemptRef names one attempt at a group's key: the group, the re-key
+// count and the key's hash.
+type attemptRef struct {
+	group [16]byte
+	rekey uint32
+	key   [32]byte
+}
+
+// rewrapsDone holds the attempts whose re-wraps one GroupJobs uploaded
+// in full (follow-up B4): a later round's wrap job of the same attempt
+// does not plan them again. Only grants approved at the From key can
+// need them, and no approval is taken while the group re-keys, so the
+// plan does not change within one GroupJobs; a re-wrap that is not
+// stored after all keeps the key from completing, and the attempt
+// lapses (GroupKeyLife) as any stalled one does.
+type rewrapsDone map[attemptRef]bool
+
+// runGroupJob checks j against st and does it; moved records the
+// attempts whose re-wraps this GroupJobs uploaded.
+func (s *session) runGroupJob(st *teamlog.State, j proto.GroupJob, moved rewrapsDone) (GroupJobDone, error) {
 	me := s.c.cfg.Keys.KeyID()
 	done := GroupJobDone{Group: j.Group, Rekey: j.Rekey}
 	skip := func(format string, a ...any) error {
@@ -162,12 +181,12 @@ func (s *session) runGroupJob(st *teamlog.State, j proto.GroupJob) (GroupJobDone
 				return done, skip("the job names %x, who is not in the group", m[:8])
 			}
 		}
-		return s.wrapJob(st, g, j, done)
+		return s.wrapJob(st, g, j, done, moved)
 	}
 	if j.From != proto.NoRekey && j.From >= j.Rekey {
 		return done, skip("from rekey %d", j.From)
 	}
-	return s.keyJob(st, g, j, done)
+	return s.keyJob(st, g, j, done, moved)
 }
 
 // putWraps uploads wraps in batches of wrapBatch, the lock checked
@@ -197,7 +216,9 @@ func (s *session) putWraps(group [16]byte, rekey uint32, wraps [][]byte) error {
 // it also resumes the re-wraps of the grants openable at From (the same
 // plan and checks as keyJob), sent before the wraps (the key's completion
 // comes with the last wrap); a re-wrap stored already counts as done.
-func (s *session) wrapJob(st *teamlog.State, g teamlog.Group, j proto.GroupJob, done GroupJobDone) (GroupJobDone, error) {
+// An attempt whose re-wraps this GroupJobs uploaded already (moved) is
+// not planned again.
+func (s *session) wrapJob(st *teamlog.State, g teamlog.Group, j proto.GroupJob, done GroupJobDone, moved rewrapsDone) (GroupJobDone, error) {
 	c, me := s.c, s.c.cfg.Keys.KeyID()
 	sk, err := s.groupKey(st, g.ID, g.Rekey, nil)
 	if err != nil {
@@ -209,8 +230,9 @@ func (s *session) wrapJob(st *teamlog.State, g teamlog.Group, j proto.GroupJob, 
 	if !sk.HasWrap {
 		return done, fmt.Errorf("%w: group %x rekey %d: no wrap of the key for this member", errGroupSkip, g.ID[:4], g.Rekey)
 	}
+	attempt := attemptRef{group: g.ID, rekey: g.Rekey, key: sk.Key.Hash()}
 	var plan rewrapPlan
-	if !sk.Complete && j.From != proto.NoRekey && j.From < g.Rekey {
+	if !sk.Complete && j.From != proto.NoRekey && j.From < g.Rekey && !moved[attempt] {
 		if plan, err = s.planRewraps(st, g, j.From); err != nil {
 			return done, err
 		}
@@ -249,6 +271,9 @@ func (s *session) wrapJob(st *teamlog.State, g teamlog.Group, j proto.GroupJob, 
 	// The re-wraps first: the key's completion comes with the last wrap.
 	if done.Rewrapped, err = s.putRewraps(g, plan.todo, rewraps); err != nil {
 		return done, err
+	}
+	if !sk.Complete {
+		moved[attempt] = true
 	}
 	if err := s.putWraps(g.ID, g.Rekey, wraps); err != nil {
 		return done, err
@@ -433,7 +458,7 @@ func (s *session) putRewraps(g teamlog.Group, todo []rewrapTodo, rewraps [][][]b
 // the re-wraps, and a job cut short among them waits for the attempt to
 // lapse (GroupKeyLife), as the server lists no wrap job with nobody
 // missing.
-func (s *session) keyJob(st *teamlog.State, g teamlog.Group, j proto.GroupJob, done GroupJobDone) (GroupJobDone, error) {
+func (s *session) keyJob(st *teamlog.State, g teamlog.Group, j proto.GroupJob, done GroupJobDone, moved rewrapsDone) (GroupJobDone, error) {
 	c, me := s.c, s.c.cfg.Keys.KeyID()
 	skip := func(format string, a ...any) error {
 		return fmt.Errorf("%w: group %x rekey %d: %s", errGroupSkip, g.ID[:4], g.Rekey, fmt.Sprintf(format, a...))
@@ -448,6 +473,7 @@ func (s *session) keyJob(st *teamlog.State, g teamlog.Group, j proto.GroupJob, d
 	defer plan.wipe()
 	members := st.GroupMembers(g.ID)
 	var key wire.Signed
+	var keyHash [32]byte
 	var own []byte
 	var wraps [][]byte
 	var rewraps [][][]byte
@@ -483,7 +509,7 @@ func (s *session) keyJob(st *teamlog.State, g teamlog.Group, j proto.GroupJob, d
 		if rewraps, err = plan.make(k, id); err != nil {
 			return err
 		}
-		key = sk
+		key, keyHash = sk, k.Hash()
 		return nil
 	})
 	switch {
@@ -511,14 +537,15 @@ func (s *session) keyJob(st *teamlog.State, g teamlog.Group, j proto.GroupJob, d
 	if err := s.putWraps(g.ID, g.Rekey, mid[lead:]); err != nil {
 		return done, err
 	}
-	moved, err := s.putRewraps(g, plan.todo, rewraps)
+	rewrapped, err := s.putRewraps(g, plan.todo, rewraps)
 	if err != nil {
 		return done, err
 	}
+	moved[attemptRef{group: g.ID, rekey: g.Rekey, key: keyHash}] = true
 	if err := s.putWraps(g.ID, g.Rekey, last); err != nil {
 		return done, err
 	}
-	done.Wrapped, done.Rewrapped = len(wraps)+1, moved
+	done.Wrapped, done.Rewrapped = len(wraps)+1, rewrapped
 	return done, nil
 }
 
