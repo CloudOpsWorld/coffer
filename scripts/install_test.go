@@ -106,6 +106,17 @@ func (f *fixture) runValue() string {
 
 func exists(p string) bool { _, err := os.Stat(p); return err == nil }
 
+// sameFile: a and b name the same file, whatever their spelling (a short
+// 8.3 name such as RUNNER~1 against the long one, or letter case).
+func sameFile(a, b string) bool {
+	fa, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	fb, err := os.Stat(b)
+	return err == nil && os.SameFile(fa, fb)
+}
+
 func TestInstallDesktopAndUninstall(t *testing.T) {
 	f := newFixture(t, true)
 	out, ok := f.run("-StartAtSignIn")
@@ -122,8 +133,8 @@ func TestInstallDesktopAndUninstall(t *testing.T) {
 		t.Fatalf("no Start menu shortcut %s:\n%s", lnk, out)
 	}
 	target := f.ps("(New-Object -ComObject WScript.Shell).CreateShortcut(" + psQuote(lnk) + ").TargetPath")
-	if !strings.EqualFold(target, filepath.Join(f.dest, "coffer-desktop.exe")) {
-		t.Errorf("shortcut target %q", target)
+	if !sameFile(target, filepath.Join(f.dest, "coffer-desktop.exe")) {
+		t.Errorf("shortcut target %q is not %s", target, filepath.Join(f.dest, "coffer-desktop.exe"))
 	}
 	want := `"` + filepath.Join(f.dest, "coffer-desktop.exe") + `" --hidden`
 	if got := f.runValue(); got != want {

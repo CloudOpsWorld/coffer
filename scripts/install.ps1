@@ -61,10 +61,28 @@ $App = Join-Path $Destination 'coffer-desktop.exe'
 
 # A running coffer (the agent or the app) from the install folder holds its
 # file open: replacing or deleting it would fail half-way.
+# Long form of an existing path: Windows reports process paths long
+# (C:\Users\runneradmin\...), while $Destination may come in 8.3 short form
+# (C:\Users\RUNNER~1\..., as TEMP often is): compared as given, a running
+# coffer would not be seen.
+function Get-LongPath([string]$Path) {
+    if (-not ('CofferInstall.Native' -as [type])) {
+        Add-Type -Namespace CofferInstall -Name Native -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+public static extern uint GetLongPathName(string shortPath, System.Text.StringBuilder longPath, uint size);
+'@
+    }
+    $full = [IO.Path]::GetFullPath($Path)
+    $sb = New-Object System.Text.StringBuilder 32768
+    $n = [CofferInstall.Native]::GetLongPathName($full, $sb, [uint32]$sb.Capacity)
+    if ($n -gt 0 -and $n -lt $sb.Capacity) { return $sb.ToString() }
+    return $full # not there (nothing can run from it) or not expandable
+}
+
 function Assert-NotRunning {
-    $prefix = [IO.Path]::GetFullPath($Destination).TrimEnd('\') + '\'
+    $prefix = (Get-LongPath $Destination).TrimEnd('\') + '\'
     $busy = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
-            $_.Path -and $_.Path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+            $_.Path -and (Get-LongPath $_.Path).StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
         })
     if ($busy.Count -gt 0) {
         $names = ($busy | ForEach-Object { Split-Path -Leaf $_.Path } | Sort-Object -Unique) -join ', '

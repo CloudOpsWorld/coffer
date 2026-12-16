@@ -2,6 +2,7 @@ package scripts
 
 import (
 	"bytes"
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -137,6 +138,11 @@ func TestSignPFX(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A copy of ping.exe keeps its Authenticode hash, which a Windows
+	// catalog lists: Get-AuthenticodeSignature may then report Microsoft's
+	// catalog signature, not the one embedded here (as on the windows-2025
+	// runner). A new COFF time stamp makes the hash one no catalog has.
+	pe = uncataloged(t, pe)
 	for _, n := range []string{"coffer-windows-amd64.exe", "coffer-windows-arm64.exe", "coffer-desktop-windows-amd64.exe"} {
 		if err := os.WriteFile(filepath.Join(f.dist, n), pe, 0o644); err != nil {
 			t.Fatal(err)
@@ -173,4 +179,21 @@ Remove-Item -LiteralPath ('Cert:\CurrentUser\My\' + $c.Thumbprint)
 	if b, _ := os.ReadFile(dll); !bytes.Equal(b, pe) {
 		t.Error("WebView2Loader.dll was changed")
 	}
+}
+
+// uncataloged returns a copy of the PE image pe with a new COFF header time
+// stamp, so its Authenticode hash is in no Windows catalog.
+func uncataloged(t *testing.T, pe []byte) []byte {
+	t.Helper()
+	if len(pe) < 0x40 || pe[0] != 'M' || pe[1] != 'Z' {
+		t.Fatal("not a PE image")
+	}
+	off := int(binary.LittleEndian.Uint32(pe[0x3c:]))
+	if off+12 > len(pe) || string(pe[off:off+4]) != "PE\x00\x00" {
+		t.Fatal("no PE header")
+	}
+	out := append([]byte(nil), pe...)
+	stamp := binary.LittleEndian.Uint32(out[off+8:])
+	binary.LittleEndian.PutUint32(out[off+8:], stamp^0x5a5a5a5a)
+	return out
 }
