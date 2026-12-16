@@ -111,8 +111,9 @@ var maxHolds = 4
 type hold struct {
 	item   string
 	answer chan holdAnswer // buffered: the one claim
-	ended  chan struct{}   // closed by a lock
+	ended  chan struct{}   // closed by a lock or a change of the item
 	closed bool
+	why    string // why ended was closed: "locked" | "item-changed"
 }
 
 // holdAnswer is the app's answer: its unlock-once request (whose secret
@@ -126,15 +127,28 @@ type holdAnswer struct {
 
 // endHolds fails every held request: the vault locked. Called where a
 // lock emits "locked".
-func (s *Server) endHolds() {
+func (s *Server) endHolds() { s.endHoldsFor("", "locked") }
+
+// endHoldsFor fails the held requests for item (every one if item is ""),
+// recording why. An item that changed (edited, deleted, its lock or its
+// app-unlock changed) ends its holds at once, so the app's dialog closes
+// rather than waiting for an answer that can only be refused.
+func (s *Server) endHoldsFor(item, why string) {
 	s.holdMu.Lock()
 	defer s.holdMu.Unlock()
 	for _, h := range s.holds {
-		if !h.closed {
-			h.closed = true
+		if !h.closed && (item == "" || h.item == item) {
+			h.closed, h.why = true, why
 			close(h.ended)
 		}
 	}
+}
+
+// endedWhy is why h.ended was closed.
+func (s *Server) endedWhy(h *hold) string {
+	s.holdMu.Lock()
+	defer s.holdMu.Unlock()
+	return h.why
 }
 
 // AppUnlockReady reports whether a request for an app-unlock item can be
@@ -243,7 +257,7 @@ func (s *Server) holdForApp(ctx context.Context, r policy.Requester, q *fieldReq
 	case <-ctx.Done():
 		why = "client-gone"
 	case <-h.ended:
-		why = "locked"
+		why = s.endedWhy(h)
 	}
 	t.Stop()
 	if a == nil && !s.dropHold(id) {
@@ -259,6 +273,10 @@ func (s *Server) holdForApp(ctx context.Context, r policy.Requester, q *fieldReq
 	}
 	if a != nil && (why == "client-gone" || why == "locked") {
 		a.done <- ErrItemLocked // answered, but nobody is left to use it
+		a = nil
+	}
+	if a != nil && why == "item-changed" {
+		a.done <- fmt.Errorf("%w: the item changed while the request waited", ErrConflict)
 		a = nil
 	}
 	if a != nil {
@@ -277,7 +295,7 @@ func (s *Server) holdForApp(ctx context.Context, r policy.Requester, q *fieldReq
 		return nil, nil, ErrLocked
 	}
 	texts := map[string]string{"timeout": "the app did not answer in time", "client-gone": "the requester went away",
-		"cancelled": "cancelled in the app"}
+		"cancelled": "cancelled in the app", "item-changed": "the item changed while the request waited"}
 	return nil, nil, refuse(why, texts[why])
 }
 

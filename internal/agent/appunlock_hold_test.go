@@ -350,19 +350,33 @@ func TestAppUnlockLockDuringHold(t *testing.T) {
 	}
 }
 
+// An edit of the held item ends the hold at once (the dialog closes), the
+// client is refused with no prompt, and a late answer finds nothing.
 func TestAppUnlockItemEditedDuringHold(t *testing.T) {
-	o := newOneUse(t)
-	res := o.sign(context.Background(), o.key.ID)
-	req := o.next(t, "unlock-request")
-	if _, err := o.c.Put(PutArgs{ID: o.key.ID, Name: "renamed"}, nil, nil, nil); err != nil {
-		t.Fatal(err)
-	}
-	n := o.p.count()
-	if err := o.answer.UnlockOnce(req.ID, lockPW); !errors.Is(err, ErrConflict) {
-		t.Fatalf("answer after an edit: %v", err)
-	}
-	if err := result(t, res); err == nil || o.signed.Load() != 0 || o.p.count() != n {
-		t.Fatalf("sign after an edit: %v (signed %d, prompts %d)", err, o.signed.Load(), o.p.count()-n)
+	for _, edit := range []string{"rename", "app-unlock-off"} {
+		o := newOneUse(t)
+		res := o.sign(context.Background(), o.key.ID)
+		req := o.next(t, "unlock-request")
+		n := o.p.count()
+		var err error
+		if edit == "rename" {
+			_, err = o.c.Put(PutArgs{ID: o.key.ID, Name: "renamed"}, nil, nil, nil)
+		} else {
+			err = o.c.SetAppUnlock(o.key.ID, false)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		n = o.p.count() // the edit's own prompt
+		if end := o.next(t, "unlock-ended"); end.ID != req.ID {
+			t.Fatalf("%s: unlock-ended %+v", edit, end)
+		}
+		if err := result(t, res); !errors.Is(err, ErrItemLocked) || o.signed.Load() != 0 {
+			t.Fatalf("%s: sign after an edit: %v (signed %d)", edit, err, o.signed.Load())
+		}
+		if err := o.answer.UnlockOnce(req.ID, lockPW); !errors.Is(err, ErrNotFound) || o.p.count() != n {
+			t.Fatalf("%s: late answer: %v (prompts %d)", edit, err, o.p.count()-n)
+		}
 	}
 }
 

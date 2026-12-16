@@ -186,5 +186,6 @@ func (s *Server) itemsChanged(op, id string, resp Response) {
 		}
 		id = m.ID
 	}
+	s.endHoldsFor(id, "item-changed")
 	s.ui.emit("items-changed", []string{id})
 }
