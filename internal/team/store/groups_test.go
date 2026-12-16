@@ -712,3 +712,35 @@ func TestHasRewraps(t *testing.T) {
 		t.Fatal("index after DropGroup")
 	}
 }
+
+// TestHasRewrapsKeptOnPruneError: a prune that fails part way (here an
+// unexpected file name, sorted ahead of the re-wrap files, stops the scan
+// before them) keeps the index entries of the files it did not remove, so
+// a stored re-wrap never looks absent after a filesystem error.
+func TestHasRewrapsKeptOnPruneError(t *testing.T) {
+	dir, k := t.TempDir(), key32(t)
+	s := open(t, dir, k)
+	defer func() { s.Close() }()
+	a := groupGrant(t, s, 1, 0, true)
+	if err := s.PutGroupKey(testGroup, keyRec(0, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompleteGroupKey(testGroup, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutGroupKey(testGroup, keyRec(1, 2)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutRewraps(a, 1, [][]byte{[]byte("rw")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.grantDir(a), "rw-!"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompleteGroupKey(testGroup, 1); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("complete with a bad file: %v", err)
+	}
+	if !s.HasRewraps(a, 1) {
+		t.Fatal("a failed prune dropped a stored re-wrap from the index")
+	}
+}

@@ -195,6 +195,9 @@ type Server struct {
 	// rekeys is the in-progress re-key bookkeeping of each group
 	// (groups.go, rekeyState): memory only, rebuilt from the store.
 	rekeys map[[16]byte]*rekeyState
+	// orphans marks the groups whose grants left behind by a completed
+	// key are still to be revoked (groups.go, retryOrphans).
+	orphans map[[16]byte]uint32
 
 	view atomic.Pointer[peerView]
 	keys atomic.Pointer[[][]byte]
@@ -379,6 +382,8 @@ func (s *Server) load() error {
 		for _, ref := range s.st.GroupKeys() {
 			if !ref.Rec.Complete {
 				s.checkGroupKeyDone(ref.Group, ref.Rec.Rekey, s.now())
+			} else if grp, ok := s.cur.Group(ref.Group); ok && grp.Rekey == ref.Rec.Rekey {
+				s.markOrphans(ref.Group, ref.Rec.Rekey) // the first tick revokes what a crash left
 			}
 		}
 		s.completeReady(s.now()) // a crash between storing an approval and completing its grant

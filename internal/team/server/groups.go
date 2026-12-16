@@ -307,14 +307,15 @@ func (s *Server) rewrapGrant(g store.Grant, now time.Time) (items.Grant, *proto.
 //     a grant's validity changes only with the state (or with its expiry,
 //     which liveGroupGrant checks), so a dead grant is verified once per
 //     log entry, not once per check;
-//   - abandoned holds the generators whose attempt at rekey was abandoned
-//     (T7-4). It is memory only: a restart forgets it.
+//   - abandoned holds when each generator's attempt at rekey was abandoned
+//     (T7-4): it waits one GroupKeyLife after that. It is memory only: a
+//     restart forgets it, which only shortens the wait.
 type rekeyState struct {
 	rekey     uint32
 	todo      map[[16]byte]bool
 	seq       uint64
 	verdict   map[[16]byte]bool
-	abandoned map[[32]byte]bool
+	abandoned map[[32]byte]time.Time
 }
 
 // rekeyFor is group's rekeyState at rekey, reset when it was another's.
@@ -420,9 +421,10 @@ func (s *Server) anyHolder(grp teamlog.Group, rekey uint32) bool {
 //   - otherwise only a member holding a wrap of the latest complete key.
 //
 // From is that latest complete rekey when the caller holds it, else
-// NoRekey (it has nothing to open). T7-4: a member whose attempt at this
-// rekey was abandoned may not try again while another member that may,
-// and did not fail, exists.
+// NoRekey (it has nothing to open). T7-4: for one GroupKeyLife after its
+// attempt at this rekey was abandoned, a member may not try again while
+// another member that may, and is not itself waiting, exists; after that
+// window, or with nobody else, it may.
 func (s *Server) keyJobFrom(grp teamlog.Group, id [32]byte, now time.Time) (from uint32, ok bool) {
 	if !grp.Members[id] || !s.memberOfScope(id, grp.Scope) {
 		return 0, false
@@ -439,7 +441,7 @@ func (s *Server) keyJobFrom(grp teamlog.Group, id [32]byte, now time.Time) (from
 		anyone = true
 	default:
 		l, holds = latest.Rekey, s.st.HasGroupWrap(grp.ID, latest.Rekey, id)
-		if !holds || s.abandonedBy(grp.ID, grp.Rekey, id) { // the scan only when it decides
+		if !holds || s.waiting(grp.ID, grp.Rekey, id, now) { // the scan only when it decides
 			todo, err := s.rewrapTodo(s.rekeyFor(grp.ID, grp.Rekey), grp.ID, grp.Rekey, now, true)
 			if err != nil {
 				return 0, false
@@ -450,9 +452,9 @@ func (s *Server) keyJobFrom(grp teamlog.Group, id [32]byte, now time.Time) (from
 	if !anyone && !holds {
 		return 0, false
 	}
-	if rs := s.rekeys[grp.ID]; s.abandonedBy(grp.ID, grp.Rekey, id) {
+	if s.waiting(grp.ID, grp.Rekey, id, now) {
 		for m := range grp.Members {
-			if m != id && !rs.abandoned[m] && s.memberOfScope(m, grp.Scope) && (anyone || s.st.HasGroupWrap(grp.ID, l, m)) {
+			if m != id && !s.waiting(grp.ID, grp.Rekey, m, now) && s.memberOfScope(m, grp.Scope) && (anyone || s.st.HasGroupWrap(grp.ID, l, m)) {
 				return 0, false
 			}
 		}
@@ -463,10 +465,15 @@ func (s *Server) keyJobFrom(grp teamlog.Group, id [32]byte, now time.Time) (from
 	return proto.NoRekey, true
 }
 
-// abandonedBy reports whether id's attempt at group's rekey was abandoned.
-func (s *Server) abandonedBy(group [16]byte, rekey uint32, id [32]byte) bool {
+// waiting reports whether id's attempt at group's rekey was abandoned less
+// than GroupKeyLife ago (T7-4).
+func (s *Server) waiting(group [16]byte, rekey uint32, id [32]byte, now time.Time) bool {
 	rs := s.rekeys[group]
-	return rs != nil && rs.rekey == rekey && rs.abandoned[id]
+	if rs == nil || rs.rekey != rekey {
+		return false
+	}
+	at, ok := rs.abandoned[id]
+	return ok && !now.Before(at) && now.Before(at.Add(GroupKeyLife))
 }
 
 // groupJobs lists the caller's jobs (P3-4, P3-9), in group id order, at
@@ -790,12 +797,49 @@ func (s *Server) checkGroupKeyDone(group [16]byte, rekey uint32, now time.Time) 
 		}
 		return
 	}
+	// Marked before the store's complete mark: a failure after it is
+	// retried at tick (retryOrphans).
+	s.markOrphans(group, rekey)
 	if err := s.st.CompleteGroupKey(group, rekey); err != nil {
 		s.logf("group %x: key completion: %v", group[:4], err)
 		return
 	}
 	delete(s.rekeys, group)
-	s.revokeOrphans(group, rekey, now)
+	if s.revokeOrphans(group, rekey, now) {
+		delete(s.orphans, group)
+	}
+}
+
+// markOrphans records that group's grants left behind by its key at rekey
+// are to be revoked (revokeOrphans); retryOrphans runs it until it
+// succeeds. load marks every group whose current rekey has a complete key,
+// so a crash between the complete mark and the revocations loses nothing.
+func (s *Server) markOrphans(group [16]byte, rekey uint32) {
+	if s.orphans == nil {
+		s.orphans = make(map[[16]byte]uint32)
+	}
+	s.orphans[group] = rekey
+}
+
+// retryOrphans runs a marked revokeOrphans for grp (tick): once the key at
+// the marked rekey is complete and still the group's, until it succeeds. A
+// mark for a rekey that is no longer the group's is dropped; one whose key
+// is not complete yet waits (checkGroupKeyDone marks it again).
+func (s *Server) retryOrphans(grp teamlog.Group, now time.Time) {
+	rekey, ok := s.orphans[grp.ID]
+	if !ok {
+		return
+	}
+	if rekey != grp.Rekey {
+		delete(s.orphans, grp.ID)
+		return
+	}
+	if rec, err := s.st.GroupKey(grp.ID, rekey); err != nil || !rec.Complete {
+		return
+	}
+	if s.revokeOrphans(grp.ID, rekey, now) {
+		delete(s.orphans, grp.ID)
+	}
 }
 
 // revokeOrphans revokes, once group's key at rekey is complete, every
@@ -805,7 +849,8 @@ func (s *Server) checkGroupKeyDone(group [16]byte, rekey uint32, now time.Time) 
 // expired or whose version was superseded is left as it is: it can never
 // work again either way. So a grant that was dead during the re-key (an
 // approver in the group) cannot come back once that approver leaves.
-func (s *Server) revokeOrphans(group [16]byte, rekey uint32, now time.Time) {
+func (s *Server) revokeOrphans(group [16]byte, rekey uint32, now time.Time) (ok bool) {
+	ok = true
 	for _, g := range s.st.GroupGrants(group) {
 		if g.Revoked || g.GroupRekey == rekey || s.st.HasRewraps(g.ID, rekey) ||
 			now.Unix() >= g.NotAfter || s.st.CurrentV(g.ItemID) != g.V {
@@ -813,8 +858,10 @@ func (s *Server) revokeOrphans(group [16]byte, rekey uint32, now time.Time) {
 		}
 		if perr := s.revokeGrant(g); perr != nil {
 			s.logf("group %x: revoke orphaned grant %x: %v", group[:4], g.ID[:4], perr)
+			ok = false
 		}
 	}
+	return ok
 }
 
 // tickGroups runs the group key timers and checks (tick, and after each
@@ -830,8 +877,9 @@ func (s *Server) revokeOrphans(group [16]byte, rekey uint32, now time.Time) {
 //     member holds a wrap of the latest complete one, nobody can re-wrap:
 //     the group's live grants are revoked (revokeGrant mails each
 //     requester), and keyJobFrom offers the key job from NoRekey;
-//   - the todo set is recomputed (grants that expired or died since), and
-//     checkGroupKeyDone retries a completion.
+//   - the todo set is recomputed (grants that expired or died since),
+//     checkGroupKeyDone retries a completion, and retryOrphans a marked
+//     revocation of the grants a completed key left behind.
 //
 // Failures are logged and retried at the next tick.
 func (s *Server) tickGroups(now time.Time) {
@@ -851,6 +899,7 @@ func (s *Server) tickGroups(now time.Time) {
 		grp, live := s.cur.Group(gid)
 		if !live {
 			delete(s.rekeys, gid)
+			delete(s.orphans, gid)
 			if pending == nil {
 				pending = s.st.PendingGrants()
 			}
@@ -883,9 +932,9 @@ func (s *Server) tickGroups(now time.Time) {
 				rs := s.rekeyFor(gid, rec.Rekey)
 				rs.todo = nil
 				if rs.abandoned == nil {
-					rs.abandoned = make(map[[32]byte]bool)
+					rs.abandoned = make(map[[32]byte]time.Time)
 				}
-				rs.abandoned[rec.Generator] = true
+				rs.abandoned[rec.Generator] = now
 			}
 		}
 		if latest, err := s.st.LatestGroupKey(gid); err == nil && latest.Rekey < grp.Rekey && !s.anyHolder(grp, latest.Rekey) {
@@ -902,5 +951,6 @@ func (s *Server) tickGroups(now time.Time) {
 			rs.todo = nil
 		}
 		s.checkGroupKeyDone(gid, grp.Rekey, now)
+		s.retryOrphans(grp, now)
 	}
 }

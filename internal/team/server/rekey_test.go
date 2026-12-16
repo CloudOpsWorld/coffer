@@ -915,7 +915,8 @@ func TestRekeyUploadsScanOnce(t *testing.T) {
 
 // TestRekeyAbandonedGeneratorWaits (T7-4): after its attempt is abandoned,
 // its generator gets no key job and its key is refused while another
-// member may try; once every member's attempt was abandoned, it may again.
+// member may try; when the other's attempt is abandoned in turn, the roles
+// swap.
 func TestRekeyAbandonedGeneratorWaits(t *testing.T) {
 	f, _, _ := groupFx(t, 1, false)
 	sk, _ := f.newKey(f.m1, oncall)
@@ -931,9 +932,10 @@ func TestRekeyAbandonedGeneratorWaits(t *testing.T) {
 	if perr := f.putKey(f.m2, sk2); perr != nil {
 		t.Fatal(perr)
 	}
+	// m2's attempt is abandoned as m1's window ends: now m2 waits, m1 may.
 	f.s.tick(f.clk.Add(GroupKeyLife))
 	f.mustKeyJob(f.m1, oncall, 0, proto.NoRekey)
-	f.mustKeyJob(f.m2, oncall, 0, proto.NoRekey)
+	f.mustNoGroupJob(f.m2, oncall)
 }
 
 // TestRekeyFutureStartAbandoned (T7-5): an attempt whose start is ahead of
@@ -998,6 +1000,137 @@ func TestGroupJobTypesAllowed(t *testing.T) {
 		_, perr, keep := call(t, f.s, f.sess(f.m1), typ, []byte{1, 2, 3})
 		if !keep || perr == nil || perr.Code != proto.CodeMalformed {
 			t.Fatalf("type %d: %v keep %v", typ, perr, keep)
+		}
+	}
+}
+
+// TestRekeyAbandonedGeneratorWindow (T7-4): the abandoned generator waits
+// one GroupKeyLife from the abandonment, even when the other member never
+// tries; then it gets the key job again. A restart forgets the wait, which
+// only shortens it: after the window the outcome is the same.
+func TestRekeyAbandonedGeneratorWindow(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		f, _, _ := groupFx(t, 1, false)
+		sk, _ := f.newKey(f.m1, oncall)
+		if perr := f.putKey(f.m1, sk); perr != nil {
+			t.Fatal(perr)
+		}
+		f.s.tick(f.clk.Add(GroupKeyLife)) // abandoned now
+		if restart {
+			f.reopen()
+			f.mustKeyJob(f.m1, oncall, 0, proto.NoRekey) // the wait is forgotten
+		} else {
+			f.mustNoGroupJob(f.m1, oncall)
+			f.s.tick(f.clk.Add(GroupKeyLife - time.Second))
+			f.mustNoGroupJob(f.m1, oncall)
+		}
+		f.s.tick(f.clk.Add(GroupKeyLife))
+		f.mustKeyJob(f.m1, oncall, 0, proto.NoRekey)
+		f.mustKeyJob(f.m2, oncall, 0, proto.NoRekey)
+		f.firstKey(f.m1, oncall, f.m1, f.m2)
+	}
+}
+
+// injectGrant stores a complete grant of requester to oncall at k's rekey
+// directly (no checks, no completion), as a grant the server failed to
+// revoke would be.
+func (f *fx) injectGrant(ver items.Built, requester *identity.Identity, k groupkey.Key) [16]byte {
+	f.t.Helper()
+	rid := f.storeGroupRequest(requester, gItem, oncall)
+	sa, envs, id := f.groupApproval(ver, f.f1, requester, rid, k, 0)
+	var enc wire.Enc
+	items.EncodeEnvelopes(&enc, envs)
+	meta := store.Grant{ItemID: gItem, RequestID: rid, Grantee: kid(requester), Group: oncall, GroupRekey: k.Rekey, V: 1, Epoch: 0, Scope: "ops",
+		NotAfter: f.clk.Now().Add(time.Hour).Unix(), Created: f.clk.Now().Unix()}
+	if _, err := f.s.st.AddApproval(id, meta, store.StoredApproval{Signed: sa.Marshal(), Envelopes: enc.Out()}); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := f.s.st.MarkComplete(id); err != nil {
+		f.t.Fatal(err)
+	}
+	return id
+}
+
+// rekeyOne runs rekey 1 (m3 leaves) to completion by m1, re-wrapping a and
+// b, and returns the key.
+func (f *fx) rekeyOne(ver items.Built, p0 *groupkey.Private, grants ...[16]byte) *groupkey.Private {
+	f.t.Helper()
+	f.groupMembers(oncall, nil, []*identity.Identity{f.m3})
+	sk, p1 := f.newKey(f.m1, oncall)
+	if perr := f.putKey(f.m1, sk); perr != nil {
+		f.t.Fatal(perr)
+	}
+	if perr := f.putWraps(f.m1, p1, f.m1, f.m2); perr != nil {
+		f.t.Fatal(perr)
+	}
+	for _, id := range grants {
+		if perr := f.putRewraps(f.m1, f.rewrapList(ver, f.m1, id, p0, nil, p1.Key())); perr != nil {
+			f.t.Fatal(perr)
+		}
+	}
+	if !f.keyComplete(oncall, 1) {
+		f.t.Fatal("rekey 1 not complete")
+	}
+	return p1
+}
+
+// TestRekeyUnopenableGrantDoesNotBlock (T7-1, openableAt): a live grant at
+// rekey 0, whose key is gone, with no re-wraps at rekey 1 (one whose
+// revocation failed) cannot be re-wrapped: it does not hold rekey 2 back,
+// its re-wraps are refused, and rekey 2's completion revokes it.
+func TestRekeyUnopenableGrantDoesNotBlock(t *testing.T) {
+	f, ver, k0, p0, a, b := rekeyFx(t)
+	p1 := f.rekeyOne(ver, p0, a, b)
+	d := f.injectGrant(ver, f.m2, k0)
+	m4 := f.m4()
+	f.addMember(m4, "m4", "ops")
+	f.groupMembers(oncall, []*identity.Identity{m4}, nil)
+	f.groupMembers(oncall, nil, []*identity.Identity{m4})
+	f.mustKeyJob(f.m1, oncall, 2, 1)
+	sk2, p2 := f.newKey(f.m1, oncall)
+	if perr := f.putKey(f.m1, sk2); perr != nil {
+		t.Fatal(perr)
+	}
+	if perr := f.putWraps(f.m1, p2, f.m1, f.m2); perr != nil {
+		t.Fatal(perr)
+	}
+	f.wantCode(f.putRewraps(f.m1, f.rewrapList(ver, f.m1, d, p0, nil, p2.Key())), proto.CodeRefused, "re-wraps of an unopenable grant")
+	for _, id := range [][16]byte{a, b} {
+		v, _ := f.getGrant(f.m1, id)
+		if perr := f.putRewraps(f.m1, f.rewrapList(ver, f.m1, id, p1, v.Rewraps, p2.Key())); perr != nil {
+			t.Fatal(perr)
+		}
+	}
+	if !f.keyComplete(oncall, 2) {
+		t.Fatal("an unopenable grant held rekey 2 back")
+	}
+	if !must(f.s.st.Grant(d)).Revoked {
+		t.Fatal("the unopenable grant is not revoked")
+	}
+}
+
+// TestRekeyOrphansRetried: grants a completed key left behind that were
+// not revoked (a crash after the complete mark) are revoked by the first
+// tick after a restart, each requester mailed.
+func TestRekeyOrphansRetried(t *testing.T) {
+	f, ver, k0, p0, a, b := rekeyFx(t)
+	f.rekeyOne(ver, p0, a, b)
+	d := f.injectGrant(ver, f.m2, k0)
+	f.s.tick(f.clk.Add(time.Second))
+	if must(f.s.st.Grant(d)).Revoked {
+		t.Fatal("setup: revoked with no mark")
+	}
+	f.reopen()
+	f.s.tick(f.clk.Add(time.Second))
+	if !must(f.s.st.Grant(d)).Revoked {
+		t.Fatal("the orphan is not revoked after the restart")
+	}
+	if n := len(f.mailOf(f.m2, proto.MailRevoked)); n != 1 {
+		t.Fatalf("%d revocation notices", n)
+	}
+	for _, id := range [][16]byte{a, b} {
+		if must(f.s.st.Grant(id)).Revoked {
+			t.Fatal("a re-wrapped grant was revoked")
 		}
 	}
 }

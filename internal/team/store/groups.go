@@ -338,16 +338,30 @@ func (s *Store) loadRekey(g [16]byte, rekey uint32, dir string) (*groupKeyState,
 }
 
 // pruneRewrapsLocked removes grant id's re-wrap files whose rekey keep
-// refuses, and rebuilds the grant's re-wrap index from the files kept.
-func (s *Store) pruneRewrapsLocked(id [16]byte, keep func(rekey uint32) bool) error {
+// refuses, and rebuilds the grant's re-wrap index from the files kept. On
+// an error the old index entries of every file not proven removed stay in
+// it (the scan may have stopped early), so a filesystem error never makes
+// a stored re-wrap look absent.
+func (s *Store) pruneRewrapsLocked(id [16]byte, keep func(rekey uint32) bool) (err error) {
 	dir := s.grantDir(id)
 	ns, err := names(dir)
 	if err != nil {
 		return err
 	}
 	idx := make(map[uint32]bool)
+	gone := make(map[uint32]bool)
 	if m := s.grants[id]; m != nil {
-		defer func() { m.rewraps = idx }()
+		old := m.rewraps
+		defer func() {
+			if err != nil {
+				for r := range old {
+					if !gone[r] {
+						idx[r] = true
+					}
+				}
+			}
+			m.rewraps = idx
+		}()
 	}
 	removed := false
 	for _, n := range ns {
@@ -364,6 +378,7 @@ func (s *Store) pruneRewrapsLocked(id [16]byte, keep func(rekey uint32) bool) er
 				idx[uint32(r)] = true // still there
 				return err
 			}
+			gone[uint32(r)] = true
 			removed = true
 			continue
 		}
