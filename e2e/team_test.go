@@ -959,3 +959,289 @@ func TestTeamThresholdE2E(t *testing.T) {
 	mustGet(t, m, item, val)
 	t.Logf("server log tail:\n%s", tail(srv.p.output(), 5))
 }
+
+// teamGroupWait bounds each wait for a group member's agent to finish a
+// background job (the key job, a re-key, a wrap job). A job normally
+// completes within one to three sync intervals of teamAdminSync (2-8 s
+// were seen, also under -race); the bound is generous so that a slow,
+// loaded (-race) run does not fail on timing alone.
+const teamGroupWait = 4 * time.Minute
+
+var (
+	groupIDLineRE = regexp.MustCompile(`(?m)^\s+group id: ([0-9a-f]{32})\s*$`)
+	cosignedOfRE  = regexp.MustCompile(`Co-signed: (\d+) of (\d+) signatures`)
+)
+
+// propose has a propose a change (args after `coffer team`) and returns its
+// output and proposal id; nobody co-signs yet.
+func propose(t *testing.T, a *machine, args ...string) (result, string) {
+	t.Helper()
+	r := a.ok("", true, append([]string{"team"}, args...)...)
+	m := proposedIDRE.FindStringSubmatch(r.stdout)
+	if m == nil {
+		t.Fatalf("team %s printed no proposal id:\n%s", strings.Join(args, " "), r.stdout)
+	}
+	return r, m[1]
+}
+
+// groupBlock returns the block of `coffer team groups` output for group
+// scope/name (its heading line and the indented lines under it), or "".
+func groupBlock(out, ref string) string {
+	var b strings.Builder
+	in := false
+	for _, l := range strings.Split(out, "\n") {
+		l = strings.TrimRight(l, "\r")
+		switch {
+		case strings.HasPrefix(l, ref+" "):
+			in = true
+		case in && !strings.HasPrefix(l, "    "):
+			in = false
+		}
+		if in {
+			b.WriteString(l + "\n")
+		}
+	}
+	return b.String()
+}
+
+// waitGroupKey polls `coffer team groups --keys` on m until group ref
+// shows "rekey N" and "key ready" (the members' agents make, wrap and
+// re-wrap the key in the background, P3-14).
+func waitGroupKey(t *testing.T, m *machine, ref string, rekey int) {
+	t.Helper()
+	start := time.Now()
+	for {
+		m.ok("", true, "team", "sync")
+		blk := groupBlock(m.ok("", true, "team", "groups", "--keys").stdout, ref)
+		if strings.Contains(blk, fmt.Sprintf("), rekey %d\n", rekey)) && strings.Contains(blk, "    key ready\n") {
+			t.Logf("group %s: rekey %d, key ready after %s", ref, rekey, time.Since(start).Round(time.Second))
+			return
+		}
+		if time.Since(start) > teamGroupWait {
+			t.Fatalf("group %s shows no ready key at rekey %d within %s:\n%s", ref, rekey, teamGroupWait, blk)
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+
+// TestTeamGroupE2E is plan 3 (groups) end to end (spec §6.2, §10.6, §14):
+// real agents, a real coffer-server and witness on loopback, real
+// cryptography, presence by the test hook (never Windows Hello), dummy
+// secrets only (§16).
+//
+//  1. founding (A, B); scope ops; members M1, M2 and M3 admitted to ops;
+//  2. `team group create ops/oncall` (A proposes, B co-signs; both print
+//     the preview with the group id), then `team group add ops/oncall M1
+//     M2`;
+//  3. M1's agent makes the group key: `team groups --keys` shows rekey 0
+//     and "key ready";
+//  4. A adds ops/db (sensitive); M1 requests it for the group; A approves
+//     (the preview names the group);
+//  5. M2, who never requested, syncs and gets the value;
+//  6. M2 is removed from the group: after M2's next sync its get is
+//     refused; the group re-keys (rekey 1, key ready);
+//  7. M3 is added: M3's get returns the value (the wrap catch-up and the
+//     re-wraps of the grant to rekey 1);
+//  8. a scope with a live group cannot be deleted ("still has groups");
+//  9. (PF3-1) with k = 3 in ops, adding M2 back needs three admins: after
+//     B's co-sign "Co-signed: 2 of 3 signatures" and M2 is not in the
+//     group; C's co-sign applies it.
+//
+// Deviations from the brief:
+//   - M1 requests by item id, not ops/db: a member learns an item's name
+//     only once it has opened it on its device (as TestTeamThresholdE2E).
+//   - Step 6: the grant is unlimited, so M2's device cached its parts in
+//     step 5 (R33, P3-12). The server refuses M2's W at once; the cached
+//     parts are dropped at M2's next contact (known limitations §49,
+//     §80, §82). M2 therefore syncs before the get that must be refused.
+//     The server's immediate refusal of a removed member's W is covered
+//     by internal/team/server TestRemovedMemberRefusedAtOnce.
+//   - Step 8: the log checks a scope's members before its groups, and a
+//     group's members are members of its scope, so `team scope delete
+//     ops` is refused with "still has members". The group rule itself
+//     ("still has groups") is shown on a second scope, dev, that has no
+//     members and one empty group.
+//   - Step 9: plan 2 allows k up to the scope's admins minus one, so k = 3
+//     needs four admins: C and D join ops and become team admins.
+//   - Steps 3, 6 and 7 wait up to teamGroupWait (4 min), not three sync
+//     intervals, for the members' background jobs.
+func TestTeamGroupE2E(t *testing.T) {
+	srv := newTeamServer(t)
+	wit := newWitness(t)
+
+	// 1. Founders A and B, then scope ops.
+	a, _, _ := newUnlocked(t, "a")
+	b, _, _ := newUnlocked(t, "b")
+	fc, ans := codeFile(t, "found.code"), codeFile(t, "answer.code")
+	a.ok(srv.boot+"\n", true, "team", "found", "start", "--bootstrap-file", "-", "--name", "acme", "--as", "alice",
+		"--witness", wit.pub, "--quorum", "1", "--out", fc)
+	b.ok("", true, "team", "found", "join", fc, "--as", "bob", "--out", ans)
+	a.ok("", true, "team", "found", "finish", ans)
+	wc := witnessCdRE.FindStringSubmatch(srvRun(t, "", "witness-code", "--dir", srv.dir))
+	if wc == nil {
+		t.Fatal("witness-code printed no code")
+	}
+	wit.run(t, wc[1])
+	size := 1
+	a.waitLog(size)
+	b.waitLog(size)
+	size = govern(t, a, b, size, "scope", "create", "ops")
+
+	// Members M1, M2 and M3 of ops. Their agents sync and run group jobs
+	// every teamAdminSync: only a member's agent makes, wraps and re-wraps
+	// the group key (P3-4).
+	ms := make([]*machine, 3)
+	for i := range ms {
+		name := fmt.Sprintf("m%d", i+1)
+		ms[i] = newTeamAdminMachine(t, name)
+		admitBoth(t, a, b, name, joinTeam(t, a, ms[i], name))
+		size++
+		ms[i].ok("", true, "team", "join", "--resume", "--timeout", "60s")
+	}
+	m1, m2, m3 := ms[0], ms[1], ms[2]
+	for _, x := range []*machine{a, b, m1, m2, m3} {
+		x.waitLog(size)
+	}
+
+	// 2. A proposes group ops/oncall, B co-signs: each prints the preview
+	// (stderr) with the same group id.
+	r, id := propose(t, a, "group", "create", "ops/oncall")
+	gm := groupIDLineRE.FindStringSubmatch(r.stderr)
+	if gm == nil || !strings.Contains(r.stderr, `group name: "oncall"`) {
+		t.Fatalf("group create printed no preview with the group id and name:\n%s", r.stderr)
+	}
+	gid := gm[1]
+	r = b.ok("", true, "team", "cosign", id)
+	if m := groupIDLineRE.FindStringSubmatch(r.stderr); m == nil || m[1] != gid {
+		t.Fatalf("the co-sign preview does not show group id %s:\n%s", gid, r.stderr)
+	}
+	size++
+	a.waitLog(size)
+	b.waitLog(size)
+	size = govern(t, a, b, size, "group", "add", "ops/oncall", "m1", "m2")
+	for _, x := range []*machine{m1, m2, m3} {
+		x.waitLog(size)
+	}
+	if blk := groupBlock(a.ok("", true, "team", "groups").stdout, "ops/oncall"); !strings.Contains(blk, "(id "+gid+"), rekey 0") ||
+		!strings.Contains(blk, "2 members: m1, m2") {
+		t.Fatalf("A's team groups after the add:\n%s", blk)
+	}
+
+	// 3. A member's agent makes the key (rekey 0) and wraps it to both.
+	waitGroupKey(t, m1, "ops/oncall", 0)
+
+	// 4. A adds ops/db; M1 requests it for the group; A approves.
+	const val = "e2e-group-dummy-secret"
+	a.addToken("db", val)
+	if r := a.ok("", true, "team", "add", "ops/db", "--tier", "sensitive", "--from", "db"); !strings.Contains(r.stdout, "Added ops/db") {
+		t.Fatalf("team add: %s", r.stdout)
+	}
+	r = m1.ok("", true, "team", "list")
+	idm := itemIDRE.FindStringSubmatch(r.stdout)
+	if idm == nil {
+		t.Fatalf("M1's team list shows no item:\n%s", r.stdout)
+	}
+	item := idm[1]
+	mustRefuse(t, m2, item, "M2's get before any grant", "grant")
+	r = m1.ok("", true, "team", "request", item, "--for", "1h", "--reason", "r", "--group", "oncall")
+	rm := requestIDRE.FindStringSubmatch(r.stdout)
+	if rm == nil {
+		t.Fatalf("team request --group printed no request id:\n%s", r.stdout)
+	}
+	req := rm[1]
+	a.ok("", true, "team", "sync")
+	if r := a.ok("", true, "team", "requests"); !strings.Contains(r.stdout, req) || !strings.Contains(r.stdout, "group ops/oncall") {
+		t.Fatalf("A's inbox lacks group request %s:\n%s", req, r.stdout)
+	}
+	r = a.ok("", true, "team", "approve", req, "--for", "30m", "--unlimited", "--reason", "ok")
+	if !strings.Contains(r.stderr, "group id: "+gid) || !strings.Contains(r.stderr, `group name: "oncall"`) ||
+		!strings.Contains(r.stderr, "group key: rekey 0") {
+		t.Fatalf("the approve preview does not name the group:\n%s", r.stderr)
+	}
+	if grantIDRE.FindStringSubmatch(r.stdout) == nil {
+		t.Fatalf("team approve printed no grant:\n%s", r.stdout)
+	}
+
+	// 5. M2 never requested; the grant is the group's.
+	m2.ok("", true, "team", "sync")
+	mustGet(t, m2, item, val)
+	m1.ok("", true, "team", "sync")
+	mustGet(t, m1, item, val)
+
+	// 6. M2 leaves the group. The server refuses M2's W at once; M2's
+	// cached parts go at its next contact.
+	size = govern(t, a, b, size, "group", "remove", "ops/oncall", "m2")
+	m2.waitLog(size)
+	mustRefuse(t, m2, item, "M2's get after its removal from the group and a sync", "no valid grant")
+	waitGroupKey(t, m1, "ops/oncall", 1)
+
+	// 7. M3 joins the group: a wrap job gives M3 the rekey-1 key, and the
+	// grant (approved at rekey 0) opens through its re-wraps.
+	size = govern(t, a, b, size, "group", "add", "ops/oncall", "m3")
+	m3.waitLog(size)
+	start := time.Now()
+	for {
+		m3.ok("", true, "team", "sync")
+		r := teamGet(m3, item)
+		if r.code == 0 {
+			if r.stdout != val {
+				t.Fatalf("M3's team get: the value differs from the one shared (got %d bytes, want %d)", len(r.stdout), len(val))
+			}
+			t.Logf("M3 opened the group grant through the re-wraps after %s", time.Since(start).Round(time.Second))
+			break
+		}
+		if time.Since(start) > teamGroupWait {
+			t.Fatalf("M3 cannot open the group grant %s after joining the group: exit %d\n%s", time.Since(start).Round(time.Second), r.code, r.stderr)
+		}
+		time.Sleep(2 * time.Second)
+	}
+	mustGet(t, m1, item, val) // M1 too, through the re-wraps
+
+	// 8. B (a team admin outside the group) cannot delete a scope with a
+	// live group. ops is refused (its members come first, see above); dev,
+	// with no members and one empty group, shows the group rule.
+	if r := b.run("", "team", "scope", "delete", "ops"); r.code == 0 || !strings.Contains(r.stderr, "still has") {
+		t.Fatalf("team scope delete ops: exit %d, want a refusal\nstdout:\n%s\nstderr:\n%s", r.code, r.stdout, r.stderr)
+	}
+	size = govern(t, a, b, size, "scope", "create", "dev")
+	size = govern(t, a, b, size, "group", "create", "dev/empty")
+	if r := b.run("", "team", "scope", "delete", "dev"); r.code == 0 || !strings.Contains(r.stderr, "still has groups") {
+		t.Fatalf("team scope delete dev: exit %d, want a refusal \"still has groups\"\nstdout:\n%s\nstderr:\n%s", r.code, r.stdout, r.stderr)
+	}
+
+	// 9. (PF3-1) Third and fourth admins C and D; k = 3 for ops/sensitive.
+	c, _, _ := newUnlocked(t, "c")
+	d, _, _ := newUnlocked(t, "d")
+	for _, x := range []struct {
+		m    *machine
+		name string
+	}{{c, "carol"}, {d, "dave"}} {
+		admitBoth(t, a, b, x.name, joinTeam(t, a, x.m, x.name))
+		size++
+		x.m.ok("", true, "team", "join", "--resume", "--timeout", "60s")
+		a.waitLog(size)
+		b.waitLog(size)
+		size = govern(t, a, b, size, "admin", "add", x.name)
+	}
+	size = govern(t, a, b, size, "policy", "set", "ops", "sensitive", "--k", "3")
+	c.waitLog(size)
+	_, id = propose(t, a, "group", "add", "ops/oncall", "m2")
+	b.ok("", true, "team", "sync")
+	r = b.ok("", true, "team", "cosign", id)
+	if m := cosignedOfRE.FindStringSubmatch(r.stdout); m == nil || m[1] != "2" || m[2] != "3" {
+		t.Fatalf("B's co-sign of a group add at k = 3: want \"Co-signed: 2 of 3 signatures\":\n%s", r.stdout)
+	}
+	if blk := groupBlock(a.ok("", true, "team", "groups").stdout, "ops/oncall"); !strings.Contains(blk, "2 members: m1, m3") {
+		t.Fatalf("M2 is in the group with 2 signatures of 3:\n%s", blk)
+	}
+	c.ok("", true, "team", "sync")
+	if r := c.ok("", true, "team", "cosign", id); !strings.Contains(r.stdout, "Co-signed. Applied") {
+		t.Fatalf("C's co-sign (the third signature): %s", r.stdout)
+	}
+	size++
+	a.waitLog(size)
+	if blk := groupBlock(a.ok("", true, "team", "groups").stdout, "ops/oncall"); !strings.Contains(blk, "3 members: m1, m2, m3") {
+		t.Fatalf("A's team groups after the third signature:\n%s", blk)
+	}
+	t.Logf("server log tail:\n%s", tail(srv.p.output(), 5))
+}

@@ -1,0 +1,636 @@
+package client
+
+// Group key jobs (P3-4, P3-9, P3-14): the background work of the members
+// of a group, making its keys, wrapping them to newcomers and moving the
+// shares of its grants to newer keys. The rules of trust and of secrets
+// are groups.go's.
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"coffer/internal/secmem"
+	"coffer/internal/team/groupkey"
+	"coffer/internal/team/identity"
+	"coffer/internal/team/items"
+	"coffer/internal/team/proto"
+	"coffer/internal/team/teamlog"
+	"coffer/internal/team/wire"
+)
+
+// wrapBatch is the most wraps one PutGroupWraps frame carries
+// (proto.MaxWrapBatch; a var so tests can split a job into batches).
+var wrapBatch = proto.MaxWrapBatch
+
+// maxGroupJobRounds bounds the job listings of one GroupJobs, as
+// maxReshareRounds does for Reshare.
+const maxGroupJobRounds = 16
+
+// errGroupSkip marks a group job left until the next sync: it does not
+// match the verified state, or a step of it cannot be done.
+var errGroupSkip = errors.New("team: group key job skipped")
+
+// newRewraps is items.NewRewraps (a var so tests can make a member send
+// re-wraps of wrong shares).
+var newRewraps = items.NewRewraps
+
+// checkRewrapped checks, inside Keys.With, that t's shares re-wrapped to
+// fp's key combine into a_v that opens t's version with this member's
+// cached W (sealedW): items.OpenVersion, ErrSharesCorrupt if not (T8-3).
+// Everything opened is wiped.
+func checkRewrapped(t rewrapTodo, fp *groupkey.Private, sealedW []byte, id *identity.Identity) error {
+	a, err := items.GroupGrantKey(t.ver, t.g, fp, t.rewraps)
+	if err != nil {
+		return err
+	}
+	defer wipeSeed(a)
+	w, err := id.Open(proto.InfoW, sealedW)
+	if err != nil {
+		return err
+	}
+	defer secmem.Wipe(w)
+	content, err := items.OpenVersion(t.ver, a, w)
+	secmem.Wipe(content)
+	return err
+}
+
+// ---- background jobs (P3-4, P3-9, P3-14) ----
+
+// GroupJobDone is one group job this member did, for the audit: the
+// group, the re-key count, and how many wraps and grants' re-wraps it
+// made.
+type GroupJobDone struct {
+	Group              [16]byte
+	Rekey              uint32
+	Wrapped, Rewrapped int
+}
+
+// GroupJobResult is what one GroupJobs did: the keys it made (key jobs)
+// and the keys it wrapped to newcomers (wrap jobs).
+type GroupJobResult struct{ Keys, Wraps []GroupJobDone }
+
+// GroupJobs runs this member's group key jobs (TypeGroupJobs), each
+// checked against the verified state first: a group that is not live
+// there, that does not hold this member, whose re-key count is not the
+// job's, or a wrap job naming a member who is not in the group, is
+// skipped until the next sync (audited). A key job fetches its From key
+// and this member's wrap of it, lists the group's grants (GroupGrants and
+// GetGrant) and keeps exactly those the server would still release
+// (ValidGrant on the verified state, no approver in the group, openable
+// at From); then, in one Keys.With, opens From, makes the new key
+// (groupkey.New), wraps it to every member of the verified state, checks
+// that its own wrap opens and re-wraps the kept grants (items.NewRewraps),
+// wiping both seeds; then it uploads the key, every wrap batch but the
+// last, the re-wraps, and the last batch. A wrap job opens this member's
+// wrap and wraps the key to the missing members. A replayed wrap or
+// re-wrap upload (CodeConflict) counts as stored. c.life is checked
+// between uploads: a lock ends it with ErrLocked. Only a connection
+// failure or a lock ends it with an error; what it did before is returned
+// either way.
+func (c *Client) GroupJobs(ctx context.Context) (GroupJobResult, error) {
+	var res GroupJobResult
+	st := c.State()
+	if st == nil {
+		return res, ErrNoHead
+	}
+	err := c.do(ctx, func(s *session) error {
+		for range maxGroupJobRounds {
+			b, err := s.callIO(proto.TypeGroupJobs, nil)
+			if err != nil {
+				return err
+			}
+			l, err := proto.UnmarshalGroupJobList(b)
+			if err != nil {
+				return fmt.Errorf("%w: malformed group job list: %v", ErrRefused, err)
+			}
+			did := false
+			for _, j := range l.Jobs {
+				if c.life.Err() != nil {
+					return ErrLocked
+				}
+				done, err := s.runGroupJob(st, j)
+				switch {
+				case fatalIO(err):
+					return err
+				case err != nil:
+					c.audit(Event{Kind: "team-group-key", Decision: "refused", Detail: err.Error()})
+				case j.Kind == proto.GroupJobKey:
+					res.Keys, did = append(res.Keys, done), true
+				default:
+					res.Wraps, did = append(res.Wraps, done), true
+				}
+			}
+			if !did {
+				return nil
+			}
+		}
+		return nil
+	})
+	if c.life.Err() != nil {
+		return res, ErrLocked
+	}
+	return res, err
+}
+
+// runGroupJob checks j against st and does it.
+func (s *session) runGroupJob(st *teamlog.State, j proto.GroupJob) (GroupJobDone, error) {
+	me := s.c.cfg.Keys.KeyID()
+	done := GroupJobDone{Group: j.Group, Rekey: j.Rekey}
+	skip := func(format string, a ...any) error {
+		return fmt.Errorf("%w: group %x rekey %d: %s", errGroupSkip, j.Group[:4], j.Rekey, fmt.Sprintf(format, a...))
+	}
+	g, ok := st.Group(j.Group)
+	switch {
+	case !ok:
+		return done, skip("not a live group in the verified state")
+	case !g.Members[me]:
+		return done, skip("this member is not in the group")
+	case j.Rekey != g.Rekey:
+		return done, skip("the verified state's re-key count is %d", g.Rekey)
+	}
+	if j.Kind == proto.GroupJobWrap {
+		if len(j.Missing) == 0 {
+			return done, skip("a wrap job with nobody to wrap to")
+		}
+		for _, m := range j.Missing {
+			if _, ok := st.Members[m]; !ok || !g.Members[m] {
+				return done, skip("the job names %x, who is not in the group", m[:8])
+			}
+		}
+		return s.wrapJob(st, g, j, done)
+	}
+	if j.From != proto.NoRekey && j.From >= j.Rekey {
+		return done, skip("from rekey %d", j.From)
+	}
+	return s.keyJob(st, g, j, done)
+}
+
+// putWraps uploads wraps in batches of wrapBatch, the lock checked
+// between them; a batch the server holds already (CodeConflict) counts as
+// stored.
+func (s *session) putWraps(group [16]byte, rekey uint32, wraps [][]byte) error {
+	for len(wraps) > 0 {
+		if s.c.life.Err() != nil {
+			return ErrLocked
+		}
+		n := min(len(wraps), max(wrapBatch, 1), proto.MaxWrapBatch)
+		_, err := s.callIO(proto.TypePutGroupWraps, proto.WrapList{Group: group, Rekey: rekey, Wraps: wraps[:n]}.Marshal())
+		if err != nil && !isCode(err, proto.CodeConflict) {
+			return err
+		}
+		wraps = wraps[n:]
+	}
+	return nil
+}
+
+// wrapJob wraps the group's key at its current re-key count to missing
+// (members of the verified state): the key and this member's wrap of it,
+// verified, opened inside Keys.With, the seed wiped before it returns.
+//
+// When the key is this member's own attempt, not complete, and the job
+// names a From key (a key job cut short after its own wrap was stored),
+// it also resumes the re-wraps of the grants openable at From (the same
+// plan and checks as keyJob), sent before the wraps (the key's completion
+// comes with the last wrap); a re-wrap stored already counts as done.
+func (s *session) wrapJob(st *teamlog.State, g teamlog.Group, j proto.GroupJob, done GroupJobDone) (GroupJobDone, error) {
+	c, me := s.c, s.c.cfg.Keys.KeyID()
+	sk, err := s.groupKey(st, g.ID, g.Rekey, nil)
+	if err != nil {
+		return done, err
+	}
+	if !sk.Complete && sk.Key.Generator != me {
+		return done, fmt.Errorf("%w: group %x rekey %d: the key is another member's attempt", errGroupSkip, g.ID[:4], g.Rekey)
+	}
+	if !sk.HasWrap {
+		return done, fmt.Errorf("%w: group %x rekey %d: no wrap of the key for this member", errGroupSkip, g.ID[:4], g.Rekey)
+	}
+	var plan rewrapPlan
+	if !sk.Complete && j.From != proto.NoRekey && j.From < g.Rekey {
+		if plan, err = s.planRewraps(st, g, j.From); err != nil {
+			return done, err
+		}
+	}
+	defer plan.wipe()
+	var wraps [][]byte
+	var rewraps [][][]byte
+	var openErr error
+	err = c.cfg.Keys.With(func(id *identity.Identity) error {
+		p, err := openWrap(sk.Key, sk.Wrap, id)
+		if err != nil {
+			openErr = err
+			return err
+		}
+		defer p.WipeWith(wipeSeed)
+		for _, m := range j.Missing {
+			w, err := groupkey.NewWrap(p, id, st.Members[m].Public)
+			if err != nil {
+				return err
+			}
+			wraps = append(wraps, w.Marshal())
+		}
+		rewraps, err = plan.make(sk.Key, id)
+		return err
+	})
+	switch {
+	case errors.Is(err, ErrLocked):
+		return done, err
+	case openErr != nil:
+		return done, fmt.Errorf("%w: %w", errGroupSkip, c.wrapErr(st, sk.Key, sk.Wrap, openErr))
+	case plan.failed(err):
+		return done, plan.failure(c, st, g, err)
+	case err != nil:
+		return done, fmt.Errorf("%w: wraps: %v", errGroupSkip, err)
+	}
+	// The re-wraps first: the key's completion comes with the last wrap.
+	if done.Rewrapped, err = s.putRewraps(g, plan.todo, rewraps); err != nil {
+		return done, err
+	}
+	if err := s.putWraps(g.ID, g.Rekey, wraps); err != nil {
+		return done, err
+	}
+	done.Wrapped = len(wraps)
+	return done, nil
+}
+
+// rewrapTodo is one grant a key job re-wraps: the version and the grant
+// validated on the verified state, and its verified re-wraps at From (nil
+// when it was approved at From).
+type rewrapTodo struct {
+	ver     items.Version
+	g       items.Grant
+	rewraps []items.Rewrap
+	view    proto.GrantView
+	// grace: valid only within rewrapGrace of the client's clock (T8-2);
+	// the server may hold it expired already, so its refusal is no error.
+	grace bool
+}
+
+// rewrapGrace is how long past its expiry by this computer's clock a key
+// job still re-wraps a grant (T8-2): the server, whose clock may be
+// behind, may still wait for its re-wraps before the key completes.
+const rewrapGrace = 10 * time.Minute
+
+// rewrapPlan is what a key job (or a resumed one) moves from the key at
+// From: the From key served (with this member's wrap), the grants to
+// re-wrap, and the cached W of those this member holds (T8-3).
+type rewrapPlan struct {
+	from    uint32
+	key     servedKey
+	todo    []rewrapTodo
+	sealedW [][]byte
+	// set by make on a failure: the grant, and whether its shares did
+	// not open the version (corrupt) or not open at all.
+	bad     rewrapTodo
+	corrupt bool
+	openErr bool
+}
+
+// planRewraps lists the grants of g openable at from (rewrapCandidates)
+// and, if there are any, fetches the key at from (pinned by them,
+// T8-1/T8-3), checks the grants against it (classifyRewraps) and reads
+// the cached W of the re-wrapped ones (no server call).
+func (s *session) planRewraps(st *teamlog.State, g teamlog.Group, from uint32) (rewrapPlan, error) {
+	plan := rewrapPlan{from: from}
+	cands, err := s.rewrapCandidates(st, g, from)
+	if err != nil || len(cands) == 0 {
+		return plan, err
+	}
+	// The grants approved at From pin its hash (T8-1), and so do the
+	// grants re-wrapped to it (T8-3: checked by the open where W is
+	// cached, else at the next use).
+	pins := map[[32]byte]bool{}
+	for _, t := range cands {
+		if t.g.GroupRekey == from {
+			pins[t.g.GroupKeyHash] = true
+			continue
+		}
+		for h := range rewrapKeyHashes(t.view.Rewraps) {
+			pins[h] = true
+		}
+	}
+	if plan.key, err = s.groupKey(st, g.ID, from, func(h [32]byte) bool { return pins[h] }); err != nil {
+		return plan, err
+	}
+	if !plan.key.Complete || !plan.key.HasWrap {
+		return plan, fmt.Errorf("%w: group %x rekey %d: no complete key with a wrap for this member at rekey %d",
+			errGroupSkip, g.ID[:4], g.Rekey, from)
+	}
+	if plan.todo, err = s.classifyRewraps(st, g, from, plan.key.Key, cands); err != nil {
+		return plan, err
+	}
+	plan.sealedW = make([][]byte, len(plan.todo))
+	for i, t := range plan.todo {
+		if len(t.rewraps) > 0 {
+			plan.sealedW[i] = s.c.cfg.Cache.SealedW(t.g.ID)
+		}
+	}
+	return plan, nil
+}
+
+func (p *rewrapPlan) wipe() {
+	for _, w := range p.sealedW {
+		secmem.Wipe(w)
+	}
+}
+
+// make, inside Keys.With: opens the From key, checks each re-wrapped
+// grant whose W is cached (checkRewrapped) and re-wraps every grant to
+// to (newRewraps), the From seed wiped before it returns.
+func (p *rewrapPlan) make(to groupkey.Key, id *identity.Identity) ([][][]byte, error) {
+	if len(p.todo) == 0 {
+		return nil, nil
+	}
+	fp, err := openWrap(p.key.Key, p.key.Wrap, id)
+	if err != nil {
+		p.openErr = true
+		return nil, err
+	}
+	defer fp.WipeWith(wipeSeed)
+	out := make([][][]byte, len(p.todo))
+	for i, t := range p.todo {
+		if p.sealedW[i] != nil {
+			if err := checkRewrapped(t, fp, p.sealedW[i], id); err != nil {
+				p.bad, p.corrupt = t, errors.Is(err, items.ErrSharesCorrupt)
+				return nil, err
+			}
+		}
+		rs, err := newRewraps(t.ver, t.g, fp, t.rewraps, to, id)
+		if err != nil {
+			p.bad = t
+			return nil, err
+		}
+		for _, r := range rs {
+			out[i] = append(out[i], r.Marshal())
+		}
+	}
+	return out, nil
+}
+
+// failed reports whether err came from make.
+func (p *rewrapPlan) failed(err error) bool {
+	return err != nil && (p.openErr || p.bad.g.ID != ([16]byte{}))
+}
+
+// failure is make's error for the audit, naming who made the bytes that
+// did not open (T7-3, T8-3).
+func (p *rewrapPlan) failure(c *Client, st *teamlog.State, g teamlog.Group, err error) error {
+	if p.openErr {
+		return fmt.Errorf("%w: %w", errGroupSkip, c.wrapErr(st, p.key.Key, p.key.Wrap, err))
+	}
+	var by [][32]byte
+	for _, r := range p.bad.rewraps {
+		by = append(by, r.Rewrapper)
+	}
+	if p.corrupt {
+		return fmt.Errorf("%w: group %x rekey %d: %w: the shares of grant %x re-wrapped to the group key at rekey %d "+
+			"by %s (the key made by %s) do not open the version; nothing is re-wrapped onward (remove the member who sent "+
+			"bad data from the group, then request access again)", errGroupSkip, g.ID[:4], g.Rekey, err,
+			p.bad.g.ID[:8], p.from, c.namesIn(st, by), c.namesIn(st, [][32]byte{p.key.Key.Generator}))
+	}
+	src := "the approvals by " + c.namesText(approversOf(p.bad.g))
+	if len(by) > 0 {
+		src = "the re-wraps by " + c.namesIn(st, by)
+	}
+	return fmt.Errorf("%w: group %x rekey %d: the shares of grant %x do not open with the key at rekey %d (%v); possible sources: %s",
+		errGroupSkip, g.ID[:4], g.Rekey, p.bad.g.ID[:8], p.from, err, src)
+}
+
+// putRewraps uploads each grant's re-wraps to g's current re-key count,
+// the lock checked between them: a stored one (CodeConflict) counts as
+// moved, and a grace grant the server refuses (expired there too, T8-2)
+// is skipped.
+func (s *session) putRewraps(g teamlog.Group, todo []rewrapTodo, rewraps [][][]byte) (int, error) {
+	moved := 0
+	for i, t := range todo {
+		if s.c.life.Err() != nil {
+			return moved, ErrLocked
+		}
+		_, err := s.callIO(proto.TypePutRewraps, proto.RewrapList{Grant: t.g.ID, Rekey: g.Rekey, Rewraps: rewraps[i]}.Marshal())
+		switch {
+		case err == nil || isCode(err, proto.CodeConflict):
+			moved++
+		case t.grace && !fatalIO(err):
+		default:
+			return moved, err
+		}
+	}
+	return moved, nil
+}
+
+// keyJob makes the group's key at its current re-key count (see
+// GroupJobs). The uploads: the key, a first batch led by this member's
+// own wrap (so a job cut short leaves a stored wrap, and the server lists
+// a wrap job that resumes it, wrapJob), the other wraps but the final
+// batch, the re-wraps, and the final batch (the key's completion comes
+// with it): ceil(members / batch) wrap frames in all, plus one when the
+// final batch alone holds every other wrap.
+// A group of one member has no final batch: its completion comes with
+// the re-wraps, and a job cut short among them waits for the attempt to
+// lapse (GroupKeyLife), as the server lists no wrap job with nobody
+// missing.
+func (s *session) keyJob(st *teamlog.State, g teamlog.Group, j proto.GroupJob, done GroupJobDone) (GroupJobDone, error) {
+	c, me := s.c, s.c.cfg.Keys.KeyID()
+	skip := func(format string, a ...any) error {
+		return fmt.Errorf("%w: group %x rekey %d: %s", errGroupSkip, g.ID[:4], g.Rekey, fmt.Sprintf(format, a...))
+	}
+	var plan rewrapPlan
+	if j.From != proto.NoRekey {
+		var err error
+		if plan, err = s.planRewraps(st, g, j.From); err != nil {
+			return done, err
+		}
+	}
+	defer plan.wipe()
+	members := st.GroupMembers(g.ID)
+	var key wire.Signed
+	var own []byte
+	var wraps [][]byte
+	var rewraps [][][]byte
+	err := c.cfg.Keys.With(func(id *identity.Identity) error {
+		sk, np, err := newGroupKey(st, g.ID, id, rand.Reader)
+		if err != nil {
+			return err
+		}
+		defer np.WipeWith(wipeSeed)
+		k := np.Key()
+		var mine wire.Signed
+		for _, m := range members {
+			w, err := groupkey.NewWrap(np, id, st.Members[m].Public)
+			if err != nil {
+				return err
+			}
+			if m == me {
+				mine, own = w, w.Marshal()
+				continue
+			}
+			wraps = append(wraps, w.Marshal())
+		}
+		// The generator's own wrap must open to the key it made.
+		mw, err := groupkey.UnmarshalWrap(mine.Body)
+		if err != nil {
+			return err
+		}
+		check, err := openWrap(k, mw, id)
+		if err != nil {
+			return fmt.Errorf("its own wrap does not open: %w", err)
+		}
+		check.WipeWith(wipeSeed)
+		if rewraps, err = plan.make(k, id); err != nil {
+			return err
+		}
+		key = sk
+		return nil
+	})
+	switch {
+	case errors.Is(err, ErrLocked):
+		return done, err
+	case plan.failed(err):
+		return done, plan.failure(c, st, g, err)
+	case err != nil:
+		return done, skip("%v", err)
+	}
+	// The uploads: no secret is held from here on.
+	if _, err := s.callIO(proto.TypePutGroupKey, proto.Blob{Data: key.Marshal()}.Marshal()); err != nil {
+		if isCode(err, proto.CodeConflict) {
+			return done, skip("another member's key is frozen at this re-key count")
+		}
+		return done, err
+	}
+	b := min(max(wrapBatch, 1), proto.MaxWrapBatch)
+	last := wraps[len(wraps)-min(len(wraps), b):]
+	mid := wraps[:len(wraps)-len(last)]
+	lead := min(len(mid), b-1) // wraps that share the first frame with this member's own
+	if err := s.putWraps(g.ID, g.Rekey, append([][]byte{own}, mid[:lead]...)); err != nil {
+		return done, err
+	}
+	if err := s.putWraps(g.ID, g.Rekey, mid[lead:]); err != nil {
+		return done, err
+	}
+	moved, err := s.putRewraps(g, plan.todo, rewraps)
+	if err != nil {
+		return done, err
+	}
+	if err := s.putWraps(g.ID, g.Rekey, last); err != nil {
+		return done, err
+	}
+	done.Wrapped, done.Rewrapped = len(wraps)+1, moved
+	return done, nil
+}
+
+// rewrapCandidates lists the grants of group g that a key job at g's
+// re-key count may have to re-wrap, as the server decides it (T7-1):
+// listed live (GroupGrants), valid on the verified state (ValidGrant: no
+// approver in the group, this member in it) at this computer's clock or
+// up to rewrapGrace before it (T8-2), approved below the new re-key
+// count, and approved at from or re-wrapped at from (openable there,
+// checked by classifyRewraps). A listing cut short, or a grant of the
+// group that cannot be fetched, skips the job: a key that leaves a grant
+// behind would never complete.
+func (s *session) rewrapCandidates(st *teamlog.State, g teamlog.Group, from uint32) ([]rewrapTodo, error) {
+	c, me := s.c, s.c.cfg.Keys.KeyID()
+	skip := func(format string, a ...any) error {
+		return fmt.Errorf("%w: group %x rekey %d: %s", errGroupSkip, g.ID[:4], g.Rekey, fmt.Sprintf(format, a...))
+	}
+	ids, full, err := s.groupGrantIDs()
+	if fatalIO(err) {
+		return nil, err
+	}
+	if err != nil || !full {
+		return nil, skip("the group's grants could not be listed: %v", err)
+	}
+	if len(ids) > maxRewrapFetch {
+		return nil, skip("the server lists %d grants of your groups, more than %d grants a key job fetches; it is not run "+
+			"(if no member can run it, the server falls back to a fresh key after an hour and revokes the grants it cannot carry)", len(ids), maxRewrapFetch)
+	}
+	now := c.Now()
+	versions := map[[24]byte][]byte{}
+	var out []rewrapTodo
+	for _, id := range ids {
+		if c.life.Err() != nil {
+			return nil, ErrLocked
+		}
+		view, err := s.getGrant(id)
+		if fatalIO(err) {
+			return nil, err
+		}
+		if errors.Is(err, ErrNotFound) {
+			continue // revoked or ended meanwhile
+		}
+		if err != nil {
+			return nil, skip("grant %x: %v", id[:8], err)
+		}
+		cg, ok := grantOfView(view, me, versions)
+		if !ok || cg.Group != g.ID {
+			continue // another group's, or a personal grant
+		}
+		vk := verKey(cg.ItemID, cg.V)
+		if _, ok := versions[vk]; !ok {
+			_, raw, err := s.getVersion(cg.ItemID, cg.V)
+			if fatalIO(err) {
+				return nil, err
+			}
+			if err != nil {
+				return nil, skip("grant %x: its version: %v", id[:8], err)
+			}
+			versions[vk] = raw
+			if cg, ok = grantOfView(view, me, versions); !ok {
+				continue
+			}
+		}
+		grace := false
+		ver, ig, err := c.validGrant(st, cg, now)
+		if err != nil {
+			if ver, ig, err = c.validGrant(st, cg, now.Add(-rewrapGrace)); err != nil {
+				continue // the server releases nothing for it: no re-wrap needed
+			}
+			grace = true
+		}
+		if ig.GroupRekey >= g.Rekey {
+			continue
+		}
+		if ig.GroupRekey != from && (len(view.Rewraps) == 0 || view.RewrapRekey != from) {
+			continue // not openable at from: revoked when the key completes (T7-1)
+		}
+		out = append(out, rewrapTodo{ver: ver, g: ig, view: view, grace: grace})
+	}
+	return out, nil
+}
+
+// classifyRewraps checks the candidates against fromKey, the key at from:
+// one approved at from must name it; one re-wrapped at from carries
+// re-wraps verified to it (items.VerifyRewrap). A mismatch skips the job.
+func (s *session) classifyRewraps(st *teamlog.State, g teamlog.Group, from uint32, fromKey groupkey.Key, cands []rewrapTodo) ([]rewrapTodo, error) {
+	c := s.c
+	skip := func(format string, a ...any) error {
+		return fmt.Errorf("%w: group %x rekey %d: %s", errGroupSkip, g.ID[:4], g.Rekey, fmt.Sprintf(format, a...))
+	}
+	out := make([]rewrapTodo, 0, len(cands))
+	for _, t := range cands {
+		id, ig := t.g.ID, t.g
+		if ig.GroupRekey == from {
+			if ig.GroupKeyHash != fromKey.Hash() {
+				return nil, skip("grant %x names another key at rekey %d", id[:8], from)
+			}
+		} else {
+			for _, b := range t.view.Rewraps {
+				sr, err := wire.UnmarshalSigned(b)
+				if err != nil {
+					return nil, skip("grant %x: malformed re-wrap: %v", id[:8], err)
+				}
+				r, err := c.verifyRewrapAt(st, ig, fromKey, sr)
+				if err != nil {
+					return nil, skip("grant %x: a re-wrap (by %s): %v", id[:8], c.unverified(sr.Signer), err)
+				}
+				t.rewraps = append(t.rewraps, r)
+			}
+		}
+		out = append(out, t)
+	}
+	slices.SortFunc(out, func(a, b rewrapTodo) int { return bytes.Compare(a.g.ID[:], b.g.ID[:]) })
+	return out, nil
+}

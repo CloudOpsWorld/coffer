@@ -1,8 +1,11 @@
 package proto
 
 import (
-	"coffer/internal/team/wire"
 	"crypto/ed25519"
+	"errors"
+
+	"coffer/internal/team/teamlog"
+	"coffer/internal/team/wire"
 )
 
 // Caps of the pending-entry and item-list messages.
@@ -93,6 +96,39 @@ func UnmarshalCoSignEntry(b []byte) (CoSignEntry, error) {
 	copy(r.ID[:], d.Fixed(32))
 	r.Sig = d.Bytes(ed25519.SignatureSize)
 	return r, d.Done()
+}
+
+// CoSignResult is the CoSignEntry response (PF3-1). Index 0: the entry is
+// still pending, with Have of the Need distinct signatures its rule
+// demands; non-zero: the log index it was appended at (the genesis, index
+// 0, is never co-signed). The decoder refuses Have or Need above the log's
+// signature limit, and "pending" with Have >= Need.
+type CoSignResult struct {
+	Index      uint64
+	Have, Need uint8
+}
+
+func (r CoSignResult) Marshal() []byte {
+	var e wire.Enc
+	e.U64(r.Index)
+	e.U8(r.Have)
+	e.U8(r.Need)
+	return e.Out()
+}
+
+func UnmarshalCoSignResult(b []byte) (CoSignResult, error) {
+	d := wire.NewDec(b, 10)
+	r := CoSignResult{Index: d.U64(), Have: d.U8(), Need: d.U8()}
+	if err := d.Done(); err != nil {
+		return CoSignResult{}, err
+	}
+	switch {
+	case r.Have > teamlog.MaxSigs || r.Need > teamlog.MaxSigs:
+		return CoSignResult{}, wire.ErrTooLong
+	case r.Index == 0 && r.Have >= r.Need:
+		return CoSignResult{}, errors.New("proto: co-sign result: pending with the signatures it needs")
+	}
+	return r, nil
 }
 
 // ListItems asks for the current versions of the items in the caller's

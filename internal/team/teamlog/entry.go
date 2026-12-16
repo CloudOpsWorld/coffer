@@ -9,6 +9,7 @@
 package teamlog
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"errors"
@@ -34,6 +35,9 @@ const (
 	KindNodeSet
 	KindWitnessSet
 	KindPolicySet
+	KindGroupCreate
+	KindGroupDelete
+	KindGroupMembers
 )
 
 var kindNames = map[Kind]string{
@@ -49,6 +53,9 @@ var kindNames = map[Kind]string{
 	KindNodeSet:          "node-set",
 	KindWitnessSet:       "witness-set",
 	KindPolicySet:        "policy-set",
+	KindGroupCreate:      "group-create",
+	KindGroupDelete:      "group-delete",
+	KindGroupMembers:     "group-members",
 }
 
 // Known reports whether k is a kind this version understands.
@@ -82,6 +89,11 @@ const (
 	maxAddr      = 256
 	maxNodes     = 256
 	maxWitnesses = 32
+
+	// MaxGroupBatch caps the keys of one GroupMembers entry, adds and
+	// removals together (P3-3): 32 KiB of key ids, so the entry with
+	// MaxSigs signatures fits a pending entry (64 KiB).
+	MaxGroupBatch = 1024
 )
 
 var (
@@ -555,5 +567,109 @@ func (p *PolicySet) Unmarshal(b []byte) error {
 		default:
 			d.Fail(errBool)
 		}
+	})
+}
+
+// GroupCreate creates a group in one scope (P3-3). GroupID is 16 random
+// bytes chosen by the proposer; it is never reused, even after a delete.
+type GroupCreate struct {
+	Header
+	GroupID [16]byte
+	Scope   string
+	Name    string
+}
+
+func (g GroupCreate) Marshal() []byte {
+	return encode(g.Header, func(e *wire.Enc) {
+		e.Fixed(g.GroupID[:])
+		e.String(g.Scope)
+		e.String(g.Name)
+	})
+}
+
+func (g *GroupCreate) Unmarshal(b []byte) error {
+	return decode(g, b, func(x *GroupCreate, d *wire.Dec) {
+		x.Header.dec(d)
+		copy(x.GroupID[:], d.Fixed(16))
+		x.Scope = d.String(maxScope)
+		x.Name = d.String(maxName)
+	})
+}
+
+// GroupDelete deletes a group, leaving a tombstone (P3-3, P3-11).
+type GroupDelete struct {
+	Header
+	GroupID [16]byte
+}
+
+func (g GroupDelete) Marshal() []byte {
+	return encode(g.Header, func(e *wire.Enc) { e.Fixed(g.GroupID[:]) })
+}
+
+func (g *GroupDelete) Unmarshal(b []byte) error {
+	return decode(g, b, func(x *GroupDelete, d *wire.Dec) {
+		x.Header.dec(d)
+		copy(x.GroupID[:], d.Fixed(16))
+	})
+}
+
+// GroupMembers adds and removes members of a group (P3-3). Each list is
+// strictly ascending by key id, and the two hold at most MaxGroupBatch keys
+// in all; the decoder refuses anything else. That they are disjoint and not
+// both empty is a rule (Apply).
+type GroupMembers struct {
+	Header
+	GroupID     [16]byte
+	Add, Remove [][32]byte
+}
+
+// encIDs writes a key list; GroupMembers.Marshal has checked its length.
+func encIDs(e *wire.Enc, ids [][32]byte) {
+	e.U16(uint16(len(ids)))
+	for _, id := range ids {
+		e.Fixed(id[:])
+	}
+}
+
+// errOrder is the decode error for a key list that is not strictly
+// ascending.
+var errOrder = errors.New("teamlog: key list not strictly ascending")
+
+// decIDs reads at most max key ids, which must be strictly ascending.
+func decIDs(d *wire.Dec, max int) [][32]byte {
+	n := decCount(d, max)
+	var out [][32]byte
+	for i := 0; i < n && d.Err() == nil; i++ {
+		var id [32]byte
+		copy(id[:], d.Fixed(32))
+		if i > 0 && bytes.Compare(out[i-1][:], id[:]) >= 0 {
+			d.Fail(errOrder)
+			break
+		}
+		out = append(out, id)
+	}
+	return out
+}
+
+// Marshal panics on more than MaxGroupBatch keys in all: a caller bug (a
+// U16 count would otherwise wrap), as wire.Enc.Bytes panics on an
+// over-long string.
+func (g GroupMembers) Marshal() []byte {
+	if len(g.Add)+len(g.Remove) > MaxGroupBatch {
+		panic("teamlog: more than MaxGroupBatch key ids")
+	}
+	return encode(g.Header, func(e *wire.Enc) {
+		e.Fixed(g.GroupID[:])
+		encIDs(e, g.Add)
+		encIDs(e, g.Remove)
+	})
+}
+
+func (g *GroupMembers) Unmarshal(b []byte) error {
+	return decode(g, b, func(x *GroupMembers, d *wire.Dec) {
+		x.Header.dec(d)
+		copy(x.GroupID[:], d.Fixed(16))
+		x.Add = decIDs(d, MaxGroupBatch)
+		x.Remove = decIDs(d, MaxGroupBatch-len(x.Add))
 	})
 }

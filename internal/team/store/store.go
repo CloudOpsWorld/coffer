@@ -86,8 +86,9 @@ const (
 	// approval and its reason envelopes (items.MaxEnvelopesSize, about
 	// 80 KiB).
 	maxGrantFile = 128 << 10
-	// maxGrantMeta caps a grant's metadata file.
-	maxGrantMeta = 16 + 16 + 32 + 8 + 4 + 4 + proto.MaxScope + 8 + 8
+	// maxGrantMeta caps a grant's metadata file: with the group id and
+	// rekey of a grant to a group.
+	maxGrantMeta = 16 + 16 + 32 + 8 + 4 + 4 + proto.MaxScope + 8 + 8 + 16 + 4
 	// maxRequestFile caps a stored request: its time, the signed request
 	// and every reason envelope.
 	maxRequestFile = 8 + 4 + proto.MaxBodyPostRequest + 4 + items.MaxEnvelopesSize
@@ -154,6 +155,11 @@ type Grant struct {
 	ID, ItemID [16]byte
 	RequestID  [16]byte
 	Grantee    [32]byte
+	// Group is the grantee group of a grant to a group (zero: a grant to
+	// a person), GroupRekey the group key's rekey its approvals are sealed
+	// to.
+	Group      [16]byte
+	GroupRekey uint32
 	V          uint64
 	Epoch      uint32
 	Scope      string
@@ -213,6 +219,8 @@ type grantMeta struct {
 	item     [16]byte
 	request  [16]byte
 	grantee  [32]byte
+	group    [16]byte
+	rekey    uint32
 	v        uint64
 	epoch    uint32
 	scope    string
@@ -223,6 +231,9 @@ type grantMeta struct {
 	uses     uint32
 	revoked  bool
 	editUsed bool
+	// rewraps indexes the grant's re-wrap files by rekey (groups.go:
+	// HasRewraps answers from it, with no file read).
+	rewraps map[uint32]bool
 }
 
 // mailEntry is one held mailbox item and its sender (zero: the server).
@@ -293,6 +304,7 @@ type Store struct {
 	outN   map[[32]byte]int
 	pend   map[[32]byte]PendingEntry
 	epochs map[epochKey]*epochState
+	groups map[[16]byte]*groupState
 }
 
 // Open opens (creating if needed) the store in dir, takes its lock,
@@ -320,6 +332,7 @@ func Open(dir string) (*Store, error) {
 		inv:    make(map[[32]byte]invite),
 		pend:   make(map[[32]byte]PendingEntry),
 		epochs: make(map[epochKey]*epochState),
+		groups: make(map[[16]byte]*groupState),
 	}
 	if err := s.index(); err != nil {
 		unlock()
@@ -669,6 +682,9 @@ func (s *Store) index() error {
 			return fmt.Errorf("%w: invite %s: %v", ErrCorrupt, n, err)
 		}
 		s.inv[[32]byte(h)] = iv
+	}
+	if err := s.indexGroups(); err != nil { // after the grants: it cleans their re-wraps
+		return err
 	}
 	return s.indexPending()
 }
@@ -1053,6 +1069,12 @@ func encodeGrantMeta(g Grant) []byte {
 	e.String(g.Scope)
 	e.U64(uint64(g.NotAfter))
 	e.U64(uint64(g.Created))
+	// The group and its rekey follow only for a grant to a group, so a
+	// personal grant's file is byte-for-byte what earlier versions wrote.
+	if g.Group != ([16]byte{}) {
+		e.Fixed(g.Group[:])
+		e.U32(g.GroupRekey)
+	}
 	return e.Out()
 }
 
@@ -1067,6 +1089,13 @@ func decodeGrantMeta(b []byte) (*grantMeta, error) {
 	m.scope = d.String(proto.MaxScope)
 	m.notAfter = int64(d.U64())
 	m.created = int64(d.U64())
+	if d.Err() == nil && len(b) > 16+16+32+8+4+4+len(m.scope)+8+8 {
+		copy(m.group[:], d.Fixed(16))
+		m.rekey = d.U32()
+		if d.Err() == nil && m.group == ([16]byte{}) {
+			d.Fail(wire.ErrTrailing) // a group tail names a group
+		}
+	}
 	return m, d.Done()
 }
 
@@ -1140,7 +1169,7 @@ func removeDir(dir string) error {
 
 // AddApproval stores approval a of grant id and returns the grant's
 // approval count. The first approval also writes the grant's metadata
-// from g (ItemID, RequestID, Grantee, V, Epoch, Scope, NotAfter,
+// from g (ItemID, RequestID, Grantee, Group, GroupRekey, V, Epoch, Scope, NotAfter,
 // Created); a later
 // one lowers the stored NotAfter to g.NotAfter if that is earlier. It
 // returns ErrExists for an approval by a signer the grant already holds,
@@ -1168,7 +1197,7 @@ func (s *Store) AddApproval(id [16]byte, g Grant, a StoredApproval) (n int, err 
 		if err := writeAtomic(filepath.Join(s.grantDir(id), "meta"), encodeGrantMeta(g)); err != nil {
 			return 0, err
 		}
-		s.grants[id] = &grantMeta{item: g.ItemID, request: g.RequestID, grantee: g.Grantee, v: g.V, epoch: g.Epoch, scope: g.Scope,
+		s.grants[id] = &grantMeta{item: g.ItemID, request: g.RequestID, grantee: g.Grantee, group: g.Group, rekey: g.GroupRekey, v: g.V, epoch: g.Epoch, scope: g.Scope,
 			notAfter: g.NotAfter, created: g.Created, n: 1}
 		s.pendN++
 		return 1, nil
@@ -1191,7 +1220,7 @@ func (s *Store) AddApproval(id [16]byte, g Grant, a StoredApproval) (n int, err 
 	}
 	m.n++
 	if g.NotAfter < m.notAfter {
-		cur := Grant{ItemID: m.item, RequestID: m.request, Grantee: m.grantee, V: m.v, Epoch: m.epoch, Scope: m.scope, NotAfter: g.NotAfter, Created: m.created}
+		cur := Grant{ItemID: m.item, RequestID: m.request, Grantee: m.grantee, Group: m.group, GroupRekey: m.rekey, V: m.v, Epoch: m.epoch, Scope: m.scope, NotAfter: g.NotAfter, Created: m.created}
 		if err := writeAtomic(filepath.Join(s.grantDir(id), "meta"), encodeGrantMeta(cur)); err != nil {
 			return m.n, err
 		}
@@ -1252,7 +1281,7 @@ func (s *Store) DropGrant(id [16]byte) error {
 }
 
 func (m *grantMeta) grant(id [16]byte) Grant {
-	return Grant{ID: id, ItemID: m.item, RequestID: m.request, Grantee: m.grantee, V: m.v, Epoch: m.epoch, Scope: m.scope, NotAfter: m.notAfter,
+	return Grant{ID: id, ItemID: m.item, RequestID: m.request, Grantee: m.grantee, Group: m.group, GroupRekey: m.rekey, V: m.v, Epoch: m.epoch, Scope: m.scope, NotAfter: m.notAfter,
 		Count: m.n, Complete: m.complete, Created: m.created, Uses: m.uses, Revoked: m.revoked, EditUsed: m.editUsed}
 }
 

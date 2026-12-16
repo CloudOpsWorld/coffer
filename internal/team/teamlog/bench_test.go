@@ -72,3 +72,35 @@ func TestReplayAllocs(t *testing.T) {
 		t.Fatalf("replay of 5000 member-adds allocated %d MB, ceiling %d MB", got>>20, ceiling>>20)
 	}
 }
+
+// BenchmarkApplyLargeGroup: Apply of an entry unrelated to groups on a
+// state with 10 000 scope members, with ("group": all of them in one
+// group, built in 10 entries of at most MaxGroupBatch keys) and without
+// ("no-group") a group. Clone shares the group's member map (P3-17), so
+// the difference between the two is the group's cost per entry; the rest
+// is the member directory's. An evidence row for Task 12.
+func BenchmarkApplyLargeGroup(b *testing.B) {
+	g := newGroupWorld(b)
+	base, ids := withFakeMembers(g.st, "ops", 10000)
+	st := mustApply(b, base, gCreate(base, gid(1), "ops", "big", g.S, g.S, g.A))
+	for i := 0; i < len(ids); i += MaxGroupBatch {
+		st = mustApply(b, st, gMembers(st, gid(1), ids[i:min(i+MaxGroupBatch, len(ids))], nil, g.S, g.S, g.A))
+	}
+	if n := len(st.GroupMembers(gid(1))); n != 10000 {
+		b.Fatalf("group has %d members", n)
+	}
+	for _, c := range []struct {
+		name string
+		st   *State
+	}{{"no-group", base}, {"group", st}} {
+		b.Run(c.name, func(b *testing.B) {
+			e := scopeCreate(c.st, "unrelated", g.A, g.A, g.B)
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, err := Apply(c.st, e); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

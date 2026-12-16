@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 
+	"coffer/internal/team/groupkey"
 	"coffer/internal/team/items"
 	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
@@ -72,6 +73,21 @@ const (
 	TypePostSubShares uint16 = 29
 	TypeGetSubShares  uint16 = 30
 	TypePostShare     uint16 = 31
+
+	// Groups (plan 3). TypeGroupGrants lists the ids of the complete grants
+	// to the caller's groups (GroupGrantsReq; response: GroupGrantList).
+	// TypeGetGroupKey fetches a group's key and the caller's wrap of it
+	// (GroupKeyReq; response: GroupKeyView). TypeGroupJobs lists the
+	// caller's key and wrap jobs (empty body; response: GroupJobList).
+	// TypePutGroupKey posts a signed groupkey.Key (Blob), TypePutGroupWraps
+	// a batch of signed wraps (WrapList), TypePutRewraps one grant's signed
+	// re-wraps (RewrapList).
+	TypeGroupGrants   uint16 = 32
+	TypeGetGroupKey   uint16 = 33
+	TypeGroupJobs     uint16 = 34
+	TypePutGroupKey   uint16 = 35
+	TypePutGroupWraps uint16 = 36
+	TypePutRewraps    uint16 = 37
 
 	// TypeError is the type of every refusal (body: Error).
 	TypeError uint16 = 0xffff
@@ -157,6 +173,12 @@ var maxBody = map[uint16]int{
 	TypePostSubShares: maxSubShareList,
 	TypeGetSubShares:  getSubSharesSize,
 	TypePostShare:     4 + items.MaxSignedShare,
+	TypeGroupGrants:   groupGrantsReqSize,
+	TypeGetGroupKey:   groupKeyReqSize,
+	TypeGroupJobs:     0,
+	TypePutGroupKey:   4 + groupkey.MaxSignedKey,
+	TypePutGroupWraps: maxWrapList,
+	TypePutRewraps:    maxRewrapList,
 }
 
 // MaxBody returns the size cap of request type t, and false for a type that
@@ -196,6 +218,8 @@ const (
 	CodePendingGrant    uint16 = 25 // the grant has fewer approvals than it needs yet
 	CodeEpochChanged    uint16 = 26 // retryable: the share epoch moved; rebuild the approval on the current one
 	CodeReshareFirst    uint16 = 27 // a current version's share epoch would lose its holders: re-share first (P2-9)
+	CodeGroupKeyPending uint16 = 28 // the group's key is not complete yet (P3-4)
+	CodeGroupChanged    uint16 = 29 // retryable: the group's membership or re-key count moved (P3-6)
 )
 
 // Error is the one refusal type.
@@ -210,7 +234,7 @@ func (e *Error) Error() string { return fmt.Sprintf("server refused (%d): %s", e
 // fresh state and try again.
 func (e *Error) Retryable() bool {
 	switch e.Code {
-	case CodeConflict, CodeAdminSetChanged, CodeHeadPending, CodeStale, CodeUnavailable, CodeEntryStale, CodeEpochChanged:
+	case CodeConflict, CodeAdminSetChanged, CodeHeadPending, CodeStale, CodeUnavailable, CodeEntryStale, CodeEpochChanged, CodeGroupChanged:
 		return true
 	}
 	return false
@@ -1144,7 +1168,10 @@ const (
 	maxViewApproval = 4 + MaxBodyPostApproval + maxOneEnvelope
 	// MaxGrantView is the largest encoded GrantView: MaxShares senders,
 	// a request and MaxShares approvals. It fits one frame.
-	MaxGrantView = 16 + 1 + 1 + 4 + items.MaxShares*32 + 1 + 4 + maxViewRequest + 4 + items.MaxShares*(4+maxViewApproval)
+	// It ends with the re-wraps of a group grant (RewrapRekey and up to
+	// MaxShares).
+	MaxGrantView = 16 + 1 + 1 + 4 + items.MaxShares*32 + 1 + 4 + maxViewRequest + 4 + items.MaxShares*(4+maxViewApproval) +
+		4 + 4 + items.MaxShares*(4+items.MaxSignedRewrap)
 )
 
 // GrantView is the GetGrant response: a grant as the server holds it, for
@@ -1154,14 +1181,18 @@ const (
 // and an epoch no longer kept). Request is
 // the member's signed request (Signed empty: the server no longer holds
 // it), and Approvals the signed approvals, each with only the caller's
-// envelope.
+// envelope. Rewraps are the signed items.Rewrap objects of a group grant
+// at the group key of RewrapRekey (empty for a personal grant, and for a
+// group grant the group's latest key has not moved past).
 type GrantView struct {
-	ID        [16]byte
-	Complete  bool
-	Need      uint8
-	Senders   [][32]byte
-	Request   Reasoned
-	Approvals []Reasoned
+	ID          [16]byte
+	Complete    bool
+	Need        uint8
+	Senders     [][32]byte
+	Request     Reasoned
+	Approvals   []Reasoned
+	RewrapRekey uint32
+	Rewraps     [][]byte
 }
 
 func (r GrantView) Marshal() []byte {
@@ -1182,6 +1213,11 @@ func (r GrantView) Marshal() []byte {
 	e.U32(uint32(len(r.Approvals)))
 	for _, a := range r.Approvals {
 		e.Bytes(a.Marshal())
+	}
+	e.U32(r.RewrapRekey)
+	e.U32(uint32(len(r.Rewraps)))
+	for _, w := range r.Rewraps {
+		e.Bytes(w)
 	}
 	return e.Out()
 }
@@ -1231,6 +1267,21 @@ func UnmarshalGrantView(b []byte) (GrantView, error) {
 		}
 		r.Approvals = append(r.Approvals, a)
 	}
+	r.RewrapRekey = d.U32()
+	n = d.U32()
+	if d.Err() == nil && n > items.MaxShares {
+		return GrantView{}, wire.ErrTooLong
+	}
+	if d.Err() == nil && n == 0 && r.RewrapRekey != 0 {
+		return GrantView{}, errRewrapRekey // a rekey with no re-wraps
+	}
+	for i := uint32(0); i < n && d.Err() == nil; i++ {
+		w := d.Bytes(items.MaxSignedRewrap)
+		if d.Err() == nil && len(w) == 0 {
+			d.Fail(wire.ErrTruncated)
+		}
+		r.Rewraps = append(r.Rewraps, w)
+	}
 	if err := d.Done(); err != nil {
 		return GrantView{}, err
 	}
@@ -1249,6 +1300,7 @@ type PendingGrant struct {
 	Grantee               [32]byte
 	Approvals             uint8
 	NotAfter              int64
+	Group                 [16]byte // zero for a grant to a person
 }
 
 // PendingGrantList is the PendingGrants response: at most
@@ -1256,7 +1308,7 @@ type PendingGrant struct {
 // once (canonical: the decoder refuses any other order).
 type PendingGrantList struct{ Grants []PendingGrant }
 
-const pendingGrantSize = 16 + 16 + 16 + 8 + 4 + 32 + 1 + 8
+const pendingGrantSize = 16 + 16 + 16 + 8 + 4 + 32 + 1 + 8 + 16
 
 func (r PendingGrantList) Marshal() []byte {
 	var e wire.Enc
@@ -1270,6 +1322,7 @@ func (r PendingGrantList) Marshal() []byte {
 		e.Fixed(g.Grantee[:])
 		e.U8(g.Approvals)
 		e.U64(uint64(g.NotAfter))
+		e.Fixed(g.Group[:])
 	}
 	return e.Out()
 }
@@ -1295,6 +1348,7 @@ func UnmarshalPendingGrants(b []byte) (PendingGrantList, error) {
 		copy(g.Grantee[:], d.Fixed(32))
 		g.Approvals = d.U8()
 		g.NotAfter = int64(d.U64())
+		copy(g.Group[:], d.Fixed(16))
 		if d.Err() == nil && i > 0 && bytes.Compare(r.Grants[i-1].ID[:], g.ID[:]) >= 0 {
 			return PendingGrantList{}, errPendingOrder
 		}
@@ -1326,6 +1380,9 @@ const (
 	maxSubShareList  = 4 + items.MaxShares*(4+items.MaxSignedSubShare)
 	getSubSharesSize = 16 + 8 + 4
 )
+
+// errRewrapRekey: a GrantView names a re-wrap rekey but carries no re-wraps.
+var errRewrapRekey = errors.New("proto: re-wrap rekey without re-wraps")
 
 // errSendersOrder: a Job's senders are not in strictly ascending order.
 var errSendersOrder = errors.New("proto: senders not in strictly ascending order")

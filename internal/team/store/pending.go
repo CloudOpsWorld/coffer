@@ -13,10 +13,11 @@ import (
 	"coffer/internal/team/wire"
 )
 
-// PendingEntry is a proposed log entry waiting for its co-signature (R1).
-// It lives apart from the log: the log holds only entries teamlog.Apply
-// accepted. ID is the entry's teamlog.EntryHash, Entry its encoding with
-// the proposer's signature, Created the proposal time (Unix seconds).
+// PendingEntry is a proposed log entry waiting for its co-signatures (R1,
+// PF3-1). It lives apart from the log: the log holds only entries
+// teamlog.Apply accepted. ID is the entry's teamlog.EntryHash, Entry its
+// encoding with the signatures so far (the proposer's first), Created the
+// proposal time (Unix seconds).
 type PendingEntry struct {
 	ID       [32]byte
 	Proposer [32]byte
@@ -76,6 +77,28 @@ func (s *Store) PutPending(p PendingEntry) error {
 	defer s.mu.Unlock()
 	if _, ok := s.pend[p.ID]; ok {
 		return ErrExists
+	}
+	return s.writePending(p)
+}
+
+// UpdatePending replaces the entry bytes of the pending entry id (a
+// co-signature added, PF3-1), keeping its Created and Proposer, in one
+// atomic write. ErrNotFound if the entry is gone.
+func (s *Store) UpdatePending(id [32]byte, entry []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.pend[id]
+	if !ok {
+		return ErrNotFound
+	}
+	p.Entry = entry
+	return s.writePending(p)
+}
+
+// writePending writes p's file and indexes it. Call with s.mu held.
+func (s *Store) writePending(p PendingEntry) error {
+	if len(p.Entry) == 0 || len(p.Entry) > proto.MaxPendingEntry {
+		return wire.ErrTooLong // readPending would drop it at the next Open
 	}
 	var e wire.Enc
 	e.U64(uint64(p.Created))

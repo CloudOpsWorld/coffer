@@ -1,6 +1,15 @@
 package server
 
-import "testing"
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"testing"
+
+	"coffer/internal/crypto/xwing"
+	"coffer/internal/team/groupkey"
+	"coffer/internal/team/store"
+	"coffer/internal/team/wire"
+)
 
 // SetEpochForTest makes epoch the current share epoch of version v of
 // item for the rest of the test, as currentEpoch sees it (approvals and
@@ -31,4 +40,51 @@ func SetStoreFailForTest(t testing.TB, s *Server, f func(op string) bool) {
 		storeFail = nil
 		s.mu.Unlock()
 	})
+}
+
+// PutGroupKeyForTest installs a key record of group at rekey in s's store
+// and returns its key, for tests that need no real re-key (Task 7 runs
+// those). A key stored there already is kept, and completed when complete
+// is set; otherwise a fresh X-Wing key is stored, its Generator the group's
+// first member in s's state, completed when complete is set. The record's
+// signature is by a throwaway key: the server reads the record, it does
+// not verify its signer (clients do, groupkey.VerifyKey).
+func PutGroupKeyForTest(t testing.TB, s *Server, group [16]byte, rekey uint32, complete bool) groupkey.Key {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, err := s.st.GroupKey(group, rekey)
+	if err != nil {
+		members := s.cur.GroupMembers(group)
+		if len(members) == 0 {
+			t.Fatalf("group %x: no live group with members", group[:4])
+		}
+		seed := make([]byte, xwing.SeedSize)
+		rand.Read(seed)
+		xk, err := xwing.NewKeyFromSeed(seed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		k := groupkey.Key{TeamID: s.cur.TeamID, GroupID: group, Rekey: rekey, Class: groupkey.ClassMember, Public: xk.Public(), Generator: members[0]}
+		_, priv, _ := ed25519.GenerateKey(rand.Reader)
+		rec = store.GroupKeyRec{Rekey: rekey, KeyHash: k.Hash(), Signed: wire.Sign(priv, groupkey.DomainKey, k.Marshal()).Marshal(),
+			Generator: members[0], Started: s.now().Unix()}
+		if err := s.st.PutGroupKey(group, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if complete {
+		if err := s.st.CompleteGroupKey(group, rekey); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sk, err := wire.UnmarshalSigned(rec.Signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, err := groupkey.UnmarshalKey(sk.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
 }

@@ -217,7 +217,7 @@ func content(s string) ContentSource {
 // grant: requester asks for item, approver approves for dur with uses.
 func (tm *team) grant(requester, approver string, item [16]byte, dur time.Duration, uses uint32) items.Approval {
 	tm.t.Helper()
-	if _, err := tm.cl[requester].Request(ctx(tm.t), item, dur, "deploy"); err != nil {
+	if _, err := tm.cl[requester].Request(ctx(tm.t), item, [16]byte{}, dur, "deploy"); err != nil {
 		tm.t.Fatalf("request: %v", err)
 	}
 	r := tm.sync(approver)
@@ -417,7 +417,7 @@ func TestClientSelfApproveRefused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tm.cl["alice"].Request(ctx(t), id, time.Hour, "me"); err != nil {
+	if _, err := tm.cl["alice"].Request(ctx(t), id, [16]byte{}, time.Hour, "me"); err != nil {
 		t.Fatal(err)
 	}
 	tm.sync("alice")
@@ -692,7 +692,7 @@ func TestClientMailAckAfterProcessing(t *testing.T) {
 	tm.scope("ops")
 	tm.admit("carol", "ops")
 	id, _, _ := tm.cl["alice"].PutVersion(ctx(t), "ops", "k", items.TierStandard, content("x"), nil, 0)
-	if _, err := tm.cl["carol"].Request(ctx(t), id, time.Hour, "r"); err != nil {
+	if _, err := tm.cl["carol"].Request(ctx(t), id, [16]byte{}, time.Hour, "r"); err != nil {
 		t.Fatal(err)
 	}
 	r1, err := tm.cl["alice"].Sync(ctx(t))
@@ -1106,7 +1106,7 @@ func testNotAckedOnFetchFailure(t *testing.T, typ uint16) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tm.cl["carol"].Request(ctx(t), id, time.Hour, "deploy"); err != nil {
+	if _, err := tm.cl["carol"].Request(ctx(t), id, [16]byte{}, time.Hour, "deploy"); err != nil {
 		t.Fatal(err)
 	}
 	tm.sync("alice")
@@ -1208,7 +1208,7 @@ func TestClientReasonsEncrypted(t *testing.T) {
 		t.Fatal(err)
 	}
 	const why = "incident 4711: rotate the db password"
-	if _, err := tm.cl["carol"].Request(ctx(t), id, time.Hour, why); err != nil {
+	if _, err := tm.cl["carol"].Request(ctx(t), id, [16]byte{}, time.Hour, why); err != nil {
 		t.Fatal(err)
 	}
 	tm.sync("alice")

@@ -65,7 +65,7 @@ func (tm *team) put(tier items.Tier, secret string) [16]byte {
 // ask has member request item for want; it returns the request id.
 func (tm *team) ask(member string, item [16]byte, want time.Duration) [16]byte {
 	tm.t.Helper()
-	rid, err := tm.cl[member].Request(ctx(tm.t), item, want, "deploy")
+	rid, err := tm.cl[member].Request(ctx(tm.t), item, [16]byte{}, want, "deploy")
 	if err != nil {
 		tm.t.Fatalf("request: %v", err)
 	}
