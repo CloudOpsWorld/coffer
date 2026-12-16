@@ -316,7 +316,13 @@ func (s *Server) rewrapGrant(g store.Grant, now time.Time) (items.Grant, *proto.
 //     key job then makes a fresh key with no re-wraps (From NoRekey), and
 //     the grants it cannot carry are revoked when it completes
 //     (revokeOrphans). Memory only: a restart forgets both, which
-//     restarts the wait (still bounded by GroupKeyLife after it).
+//     restarts the wait (still bounded by GroupKeyLife after it);
+//   - listed holds the From of the key job last listed to each member at
+//     rekey (review M1): a generator's own attempt is resumed from the
+//     From it was handed, so a job handed out from the latest complete
+//     key just before the fallback still re-wraps. Memory only: after a
+//     restart the resume's From is the latest complete key, or NoRekey
+//     once the fallback fired (fellBack).
 type rekeyState struct {
 	rekey     uint32
 	todo      map[[16]byte]bool
@@ -325,6 +331,7 @@ type rekeyState struct {
 	abandoned map[[32]byte]time.Time
 	offered   time.Time
 	fresh     bool
+	listed    map[[32]byte]uint32
 }
 
 // rekeyFor is group's rekeyState at rekey, reset when it was another's.
@@ -520,6 +527,17 @@ func (s *Server) fellBack(group [16]byte, rekey uint32) bool {
 	return rs != nil && rs.rekey == rekey && rs.fresh
 }
 
+// listedFrom is the From of the key job last listed to id for group at
+// rekey (ok false: none remembered), without creating its rekeyState.
+func (s *Server) listedFrom(group [16]byte, rekey uint32, id [32]byte) (uint32, bool) {
+	rs := s.rekeys[group]
+	if rs == nil || rs.rekey != rekey {
+		return 0, false
+	}
+	from, ok := rs.listed[id]
+	return from, ok
+}
+
 // waiting reports whether id's attempt at group's rekey was abandoned less
 // than GroupKeyLife ago (T7-4).
 func (s *Server) waiting(group [16]byte, rekey uint32, id [32]byte, now time.Time) bool {
@@ -542,7 +560,9 @@ func (s *Server) waiting(group [16]byte, rekey uint32, id [32]byte, now time.Tim
 //     ascending. From is the latest complete rekey below the current one,
 //     or NoRekey when there is none or the key job fell back to a fresh
 //     key at this rekey (I-1, follow-up A1: a fresh key re-wraps nothing,
-//     so its resume has nothing to open at the old key).
+//     so its resume has nothing to open at the old key). For the caller's
+//     own attempt it is the From of the key job last listed to it at this
+//     rekey, when remembered (review M1).
 func (s *Server) groupJobs(ss *session, now time.Time) ([]byte, *proto.Error) {
 	var out proto.GroupJobList
 	for _, gid := range s.cur.GroupsOf(ss.id) {
@@ -557,6 +577,11 @@ func (s *Server) groupJobs(ss *session, now time.Time) ([]byte, *proto.Error) {
 		if errors.Is(err, store.ErrNotFound) {
 			if from, ok := s.keyJobFrom(grp, ss.id, now); ok {
 				out.Jobs = append(out.Jobs, proto.GroupJob{Kind: proto.GroupJobKey, Group: gid, Rekey: grp.Rekey, From: from})
+				rs := s.rekeyFor(gid, grp.Rekey)
+				if rs.listed == nil {
+					rs.listed = make(map[[32]byte]uint32)
+				}
+				rs.listed[ss.id] = from
 			}
 			continue
 		}
@@ -570,7 +595,9 @@ func (s *Server) groupJobs(ss *session, now time.Time) ([]byte, *proto.Error) {
 			continue
 		}
 		j := proto.GroupJob{Kind: proto.GroupJobWrap, Group: gid, Rekey: grp.Rekey, From: proto.NoRekey}
-		if l, err := s.st.LatestGroupKey(gid); err == nil && l.Rekey < grp.Rekey && !s.fellBack(gid, grp.Rekey) {
+		if from, ok := s.listedFrom(gid, grp.Rekey, ss.id); ok && !rec.Complete {
+			j.From = from // the generator's own attempt: the From it was handed (M1)
+		} else if l, err := s.st.LatestGroupKey(gid); err == nil && l.Rekey < grp.Rekey && !s.fellBack(gid, grp.Rekey) {
 			j.From = l.Rekey
 		}
 		for _, m := range s.cur.GroupMembers(gid) {

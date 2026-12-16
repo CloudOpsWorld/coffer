@@ -1259,3 +1259,32 @@ func TestRekeyAttemptStopsFallback(t *testing.T) {
 	f.clk.Add(time.Second)
 	f.mustKeyJob(f.m3, oncall, 1, proto.NoRekey) // a full hour from the new offer
 }
+
+// TestRekeyFallbackRaceKeepsFrom (review M1): m2 is listed the key job
+// from rekey 0 just before the fallback fires (for m3's poll). m2's key
+// is still accepted, and its job is cut after its own wrap: the resume is
+// listed from rekey 0, the From m2 was handed, so it re-wraps the grants
+// it can carry instead of leaving them to be revoked. m3's own listing
+// stays NoRekey.
+func TestRekeyFallbackRaceKeepsFrom(t *testing.T) {
+	groupGrantLife = 4 * time.Hour
+	t.Cleanup(func() { groupGrantLife = time.Hour })
+	f, _, _, _, _, _ := rekeyFx(t)
+	f.groupMembers(oncall, nil, []*identity.Identity{f.m1})
+	f.mustKeyJob(f.m3, oncall, 1, 0) // the first offer
+	f.clk.Add(GroupKeyLife - time.Second)
+	f.mustKeyJob(f.m2, oncall, 1, 0) // m2 is handed From 0
+	f.clk.Add(time.Second)
+	f.mustKeyJob(f.m3, oncall, 1, proto.NoRekey) // the fallback fires
+	sk, p1 := f.newKey(f.m2, oncall)
+	if perr := f.putKey(f.m2, sk); perr != nil {
+		t.Fatal(perr)
+	}
+	if perr := f.putWraps(f.m2, p1, f.m2); perr != nil { // cut after its own wrap
+		t.Fatal(perr)
+	}
+	j, ok := f.jobOf(f.m2, oncall)
+	if !ok || j.Kind != proto.GroupJobWrap || j.From != 0 {
+		t.Fatalf("the resume of a key job handed out from rekey 0: %+v (%v), want a wrap job from 0", j, ok)
+	}
+}

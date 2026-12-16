@@ -3177,6 +3177,14 @@ never stored (P3-12).
     it again. It also fires when the holders are only slow, offline or
     locked for more than an hour after the first offer, and then grants
     that could have been re-wrapped are revoked too;
+  - a fresh key's attempt cut short (a lock after the generator's own
+    wrap) is resumed with no re-wraps, and a key job handed out from the
+    old key just before the fallback is resumed from that key, so it
+    still re-wraps what it can. Both are remembered in the server's
+    memory only: after a restart such a resume is listed from the old
+    key, a fresh attempt's resume then skips, the attempt lapses after
+    `GroupKeyLife`, and the fallback's wait starts again, so recovery can
+    take about one more hour;
   - the server does not detect it at upload. Detection and alerts are
     plan 6.
 - **Any holder can wrap a newcomer first.** A member is wrapped once at
