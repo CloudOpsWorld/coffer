@@ -9,10 +9,12 @@ import (
 	"coffer/internal/team/wire"
 )
 
-// TestVerifyPinnedWrapRefuses (follow-up B6): each refusal branch of
+// TestVerifyPinnedWrapRefuses (follow-up B6): the refusal branches of
 // VerifyPinnedWrap, on the state where the wrap's key is pinned and its
-// wrapper (m1) has left the group (rekey 1). The accepted case is
-// TestPinnedKey's.
+// wrapper (m1) has left the group (rekey 1). Two branches are covered in
+// TestPinnedKey instead: a wrap for another member (ErrNotMember) and a
+// key not older than the group's current one (ErrNotPinned); so is the
+// accepted case.
 func TestVerifyPinnedWrapRefuses(t *testing.T) {
 	w := newWorld(t)
 	s, p := mustNew(t, w.st, w.m1)
