@@ -391,6 +391,13 @@ func splitRef(ref string) (scope, name string, ok bool) {
 	return scope, name, ok && scope != "" && name != ""
 }
 
+// validGroupName reports whether name may name a group on the command
+// line (`team group ...` and `team request --group`): not empty and
+// without a "/" (SCOPE/NAME splits at the first one).
+func validGroupName(name string) bool {
+	return name != "" && !strings.Contains(name, "/")
+}
+
 // validRef reports whether ref is SCOPE/NAME or an item id.
 func validRef(ref string) bool {
 	_, _, ok := splitRef(ref)
@@ -1215,7 +1222,7 @@ func teamGroupPropose(kind string) func(*Env, []string) error {
 			return teamUsage(sub)
 		}
 		scope, name, ok := splitRef(pos[0])
-		if !ok || strings.Contains(name, "/") {
+		if !ok || !validGroupName(name) {
 			return teamUsage(sub)
 		}
 		a := map[string]string{"scope": scope, "group": name}
@@ -1282,7 +1289,8 @@ func teamGroups(e *Env, args []string) error {
 	return teamPrintGroups(e, l, *keys)
 }
 
-func plural(n int, one, many string) string {
+// countNoun is n with the noun that fits it: "1 member", "2 members".
+func countNoun(n int, one, many string) string {
 	if n == 1 {
 		return fmt.Sprintf("%d %s", n, one)
 	}
@@ -1300,7 +1308,7 @@ func teamPrintGroups(e *Env, l []agent.GroupInfo, keys bool) error {
 			names[i] = clean(m)
 		}
 		fmt.Fprintf(e.Stdout, "%s/%s (id %s), rekey %d\n", clean(g.Scope), clean(g.Name), clean(g.ID), g.Rekey)
-		members := plural(len(names), "member", "members")
+		members := countNoun(len(names), "member", "members")
 		if len(names) > 0 {
 			members += ": " + strings.Join(names, ", ")
 		}
@@ -1309,11 +1317,12 @@ func teamPrintGroups(e *Env, l []agent.GroupInfo, keys bool) error {
 		if g.Member {
 			in = "you are in it"
 		}
-		fmt.Fprintf(e.Stdout, "    %s; %s outside it\n", in, plural(g.Approvers, "admin", "admins"))
+		fmt.Fprintf(e.Stdout, "    %s; %s outside it\n", in, countNoun(g.Approvers, "admin", "admins"))
 		if keys {
 			switch {
 			case g.KeyError != "":
-				fmt.Fprintf(e.Stdout, "    key not checked: %s\n", clean(g.KeyError))
+				// The agent's own cap text starts "not checked:" already.
+				fmt.Fprintf(e.Stdout, "    key not checked: %s\n", strings.TrimPrefix(clean(g.KeyError), "not checked: "))
 			case g.KeyReady == nil:
 				fmt.Fprintln(e.Stdout, "    key: not shown to you")
 			case *g.KeyReady:
@@ -1322,10 +1331,12 @@ func teamPrintGroups(e *Env, l []agent.GroupInfo, keys bool) error {
 				fmt.Fprintln(e.Stdout, "    re-keying: a new grant waits for the new key")
 			}
 		}
-		if g.NeedK > 0 && g.Approvers < g.NeedK {
+		// With a key error the error stands alone (follow-up C1): no
+		// count warning next to a group this listing could not check.
+		if g.NeedK > 0 && g.Approvers < g.NeedK && !(keys && g.KeyError != "") {
 			fmt.Fprintf(e.Stdout, "    warning: %s outside it, fewer than the %d a grant to it needs "+
 				"(counted against the policy k; an older version's k may be higher)\n",
-				plural(g.Approvers, "admin", "admins"), g.NeedK)
+				countNoun(g.Approvers, "admin", "admins"), g.NeedK)
 		}
 	}
 	return nil
@@ -1651,7 +1662,9 @@ func teamRequest(e *Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(pos) != 1 || *forS == "" || !validRef(pos[0]) || strings.Contains(*group, "/") {
+	groupSet := false
+	fs.Visit(func(f *flag.Flag) { groupSet = groupSet || f.Name == "group" })
+	if len(pos) != 1 || *forS == "" || !validRef(pos[0]) || groupSet && !validGroupName(*group) {
 		return teamUsage("request")
 	}
 	d, err := teamDuration(*forS)
