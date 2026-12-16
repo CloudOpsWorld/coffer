@@ -2,12 +2,17 @@ package agent
 
 import (
 	"bytes"
+	"context"
+	"crypto"
+	"crypto/ed25519"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -409,10 +414,14 @@ func TestAgentGroupRequestApprove(t *testing.T) {
 	}
 	h := key.Hash()
 	for _, want := range []string{"group id: " + testGroupID, "group members now: 2", "group key: rekey 0, hash " + hex.EncodeToString(h[:]),
-		"uses: shared by every member of the group", "requester's fingerprint: " + reqs[0].Fingerprint, `group name: "oncall"`} {
+		"uses: one use, shared by every member of the group, fetched from the server; a revoke takes effect at once",
+		"requester's fingerprint: " + reqs[0].Fingerprint, `group name: "oncall"`} {
 		if !slices.Contains(p.Details, want) {
 			t.Fatalf("approve details %q, want the line %q", p.Details, want)
 		}
+	}
+	if n := len(slices.DeleteFunc(slices.Clone(p.Details), func(l string) bool { return !strings.HasPrefix(l, "uses: ") })); n != 1 {
+		t.Fatalf("approve details %q: %d uses lines", p.Details, n)
 	}
 	if !strings.HasPrefix(p.Details[0], "group id: ") || !strings.Contains(p.Reason, `give group "oncall" (scope "ops", 2 members now), requested by "carol"`) {
 		t.Fatalf("approve preview %+v", p)
@@ -615,5 +624,167 @@ func TestAgentGroupJobsLockMidJob(t *testing.T) {
 	}
 	if gs := w.groups("carol", map[string]string{"keys": "1"}); len(gs) != 1 || gs[0].KeyReady == nil || !*gs[0].KeyReady {
 		t.Fatalf("team-groups after the tick %+v", gs)
+	}
+}
+
+// TestAgentGroupApproveDrift (PF3-3, #7): a group approval previewed, then
+// the group changes before the real run: a member added (the count), and
+// separately a completed re-key (its rekey and key hash, same count). The
+// real run with the old digest is ErrConflict with no prompt; a fresh
+// preview's digest approves. A requester outside the group is refused
+// ("not in the group").
+func TestAgentGroupApproveDrift(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	for _, n := range []string{"carol", "dave", "erin", "frank"} {
+		w.admit(n, nil)
+	}
+	item := w.put("db", "hunter2")
+	w.makeGroup("carol", "dave")
+	w.groupJobsNow("carol", "dave")
+	if _, err := w.cl["erin"].Team("team-request", map[string]string{"item": item, "duration": "1h", "group": "oncall"}, nil, nil); !errors.Is(err, ErrTeam) ||
+		!strings.Contains(err.Error(), "not in the group") {
+		t.Fatalf("a request for a group the requester is not in: %v", err)
+	}
+	var rq map[string]string
+	w.do("carol", "team-request", map[string]string{"item": item, "duration": "1h", "group": "oncall"}, nil, &rq)
+	w.sync("alice")
+	args := map[string]string{"request": rq["request"], "duration": "1h"}
+	stale := func(p PromptPreview, what string) {
+		t.Helper()
+		before := w.prompts("alice")
+		a := maps.Clone(args)
+		a["shown"] = p.Digest
+		if _, err := w.cl["alice"].Team("team-approve", a, nil, nil); !errors.Is(err, ErrConflict) {
+			t.Fatalf("approve after %s with the old digest: %v, want ErrConflict", what, err)
+		}
+		if w.prompts("alice") != before {
+			t.Fatalf("approve after %s with the old digest prompted", what)
+		}
+	}
+	p := w.preview("alice", "team-approve", args, nil)
+	w.govern("alice", "bob", map[string]string{"change": "group-members", "scope": "ops", "group": "oncall", "add": "erin"})
+	w.groupJobsNow("carol", "dave", "erin")
+	if q := w.preview("alice", "team-approve", args, nil); !slices.Contains(q.Details, "group members now: 3") {
+		t.Fatalf("details after the add %q", q.Details)
+	}
+	stale(p, "a member was added")
+	p = w.preview("alice", "team-approve", args, nil)
+	// Same count, new key: erin out, frank in (a re-key), the key made.
+	w.govern("alice", "bob", map[string]string{"change": "group-members", "scope": "ops", "group": "oncall", "add": "frank", "remove": "erin"})
+	w.groupJobsNow("carol", "dave", "frank")
+	q := w.preview("alice", "team-approve", args, nil)
+	if !slices.Contains(q.Details, "group members now: 3") || !hasPrefix(q.Details, "group key: rekey 1, hash ") {
+		t.Fatalf("details after the re-key %q", q.Details)
+	}
+	stale(p, "a re-key completed")
+	w.shown("alice", "team-approve", args, nil, q, nil)
+}
+
+// TestTeamPreviewRequestRefused (PF3-9): team-request raises no prompt, so
+// team-preview refuses it, with or without a group.
+func TestTeamPreviewRequestRefused(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	for _, a := range []map[string]string{{"op": "team-request", "item": strings.Repeat("ab", 16), "duration": "1h", "group": "oncall"},
+		{"op": "team-request", "item": strings.Repeat("ab", 16), "duration": "1h"}} {
+		if _, err := w.cl["alice"].Team("team-preview", a, nil, nil); !errors.Is(err, ErrBadRequest) {
+			t.Fatalf("team-preview of team-request %v: %v", a, err)
+		}
+	}
+}
+
+// TestGroupErrorMappings: the group refusals are ErrTeam with a detail
+// that names them (ErrGroupChanged says to retry), and the client's
+// team-group-key refusal events are audited as KindTeamGroupKey.
+func TestGroupErrorMappings(t *testing.T) {
+	for err, detail := range map[error]string{
+		fmt.Errorf("%w: the group is at rekey 2", client.ErrGroupChanged): "group changed, retry",
+		fmt.Errorf("%w: ops has 1 admins", items.ErrGroupNoApprovers):     "too few admins outside the group",
+		fmt.Errorf("%w: requester of group 01", items.ErrNotInGroup):      "not in the group",
+		fmt.Errorf("%w: rekey 1", client.ErrGroupKeyPending):              "group key pending",
+		fmt.Errorf("%w: you are a member", items.ErrApproverInGroup):      "approver in the group",
+	} {
+		r := teamFail(err)
+		if !strings.HasPrefix(r.Err, ErrTeam.Error()+": "+detail+": ") {
+			t.Fatalf("teamFail(%v) = %q, want detail %q", err, r.Err, detail)
+		}
+	}
+	w := newTeamWorld(t)
+	w.found()
+	w.env["alice"].srv.teamAuditAsync(client.Event{Kind: "team-group-key", Decision: "refused", Detail: "team: group key job skipped: x"})
+	var got []audit.Event
+	for _, e := range w.eventsLocked("alice") {
+		if e.Kind == audit.KindTeamGroupKey {
+			got = append(got, e)
+		}
+	}
+	if len(got) != 1 || got[0].Decision != "refused" || !strings.Contains(got[0].Method, "group key job skipped") {
+		t.Fatalf("team-group-key refusal events %+v", got)
+	}
+}
+
+// corruptKeyDial serves the first GetGroupKey answer cut to one byte once
+// armed (a malformed answer for that group only).
+type corruptKeyDial struct {
+	mu    sync.Mutex
+	armed bool
+}
+
+func (d *corruptKeyDial) dial(ctx context.Context, addr string, sg crypto.Signer, node ed25519.PublicKey, knock []byte) (client.Conn, error) {
+	c, err := client.Dial(ctx, addr, sg, node, knock)
+	if err != nil {
+		return nil, err
+	}
+	return &corruptKeyConn{Conn: c, d: d}, nil
+}
+
+type corruptKeyConn struct {
+	client.Conn
+	d   *corruptKeyDial
+	cut bool
+}
+
+func (c *corruptKeyConn) WriteFrame(typ uint16, b []byte) error {
+	c.d.mu.Lock()
+	if c.d.armed && typ == proto.TypeGetGroupKey {
+		c.cut, c.d.armed = true, false
+	}
+	c.d.mu.Unlock()
+	return c.Conn.WriteFrame(typ, b)
+}
+
+func (c *corruptKeyConn) ReadFrame() (uint16, []byte, error) {
+	typ, b, err := c.Conn.ReadFrame()
+	if c.cut && err == nil && len(b) > 1 {
+		c.cut, b = false, b[:1]
+	}
+	return typ, b, err
+}
+
+// TestAgentGroupsKeyChecks: team-groups keys=1 makes at most
+// maxGroupKeyChecks GroupKey calls (a group past the cap says so on its
+// line), and a key that cannot be read shows on its group's line only.
+func TestAgentGroupsKeyChecks(t *testing.T) {
+	cd := &corruptKeyDial{}
+	w := newTeamWorld(t)
+	w.dials["alice"] = cd.dial
+	w.found()
+	w.govern("alice", "bob", map[string]string{"change": "group-create", "scope": "ops", "group": "a", "id": testGroupID})
+	w.govern("alice", "bob", map[string]string{"change": "group-create", "scope": "ops", "group": "b", "id": strings.Repeat("0b", 16)})
+	cd.mu.Lock()
+	cd.armed = true
+	cd.mu.Unlock()
+	gs := w.groups("alice", map[string]string{"keys": "1"})
+	if len(gs) != 2 || gs[0].KeyReady != nil || !strings.Contains(gs[0].KeyError, "malformed") ||
+		gs[1].KeyReady == nil || *gs[1].KeyReady || gs[1].KeyError != "" {
+		t.Fatalf("team-groups with one bad key %+v", gs)
+	}
+	old := maxGroupKeyChecks
+	maxGroupKeyChecks = 1
+	defer func() { maxGroupKeyChecks = old }()
+	gs = w.groups("alice", map[string]string{"keys": "1"})
+	if len(gs) != 2 || gs[0].KeyReady == nil || gs[1].KeyReady != nil || !strings.Contains(gs[1].KeyError, "not checked: more than 1 groups") {
+		t.Fatalf("team-groups past the cap %+v", gs)
 	}
 }

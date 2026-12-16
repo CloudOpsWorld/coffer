@@ -1054,7 +1054,10 @@ func rerequestLine(ts *teamSession, id [16]byte, g client.Grant, at time.Time) s
 // audit (nil: nothing done); that is recorded under s.mu only if no lock
 // happened since (teamCommit). A lock during run wipes the team secrets
 // and ends it with ErrLocked (the client's calls are cancelled); the next
-// tick of the new session lists the jobs again.
+// tick of the new session lists again the jobs not yet done on the server;
+// a job the server finished before the lock, whose record the lock then
+// kept from being written, is not audited again (its signed objects stay
+// on the server: the re-share sub-shares, the group key and wraps).
 func (s *Server) teamJobs(ts *teamSession, run func(ctx context.Context) (record func())) {
 	s.lockMu()
 	if s.team != ts || s.v == nil {
@@ -3447,12 +3450,18 @@ func (s *Server) opTeamApprove(ctx context.Context, r policy.Requester, q *Reque
 	if st.Policy(pr.Version.Scope, uint8(pr.Version.Tier)).ReasonRequired && q.Args["reason"] == "" {
 		return refuse(badRequest("reason: this item's tier requires one"))
 	}
-	usesText := fmt.Sprintf("%d uses, each fetched from the server; a revoke takes effect at once", uses)
+	// A group grant's uses are one count for the whole group (P3-7): the
+	// uses line says so itself, so no line reads as per member.
+	shared := ""
+	if group {
+		shared = ", shared by every member of the group"
+	}
+	usesText := fmt.Sprintf("%d uses%s, each fetched from the server; a revoke takes effect at once", uses, shared)
 	if uses == 1 {
-		usesText = "one use, fetched from the server; a revoke takes effect at once"
+		usesText = "one use" + shared + ", fetched from the server; a revoke takes effect at once"
 	}
 	if uses == 0 {
-		usesText = "unlimited uses until the grant ends; a revoke takes effect at the member's next sync"
+		usesText = "unlimited uses until the grant ends" + shared + "; a revoke takes effect at each holder's next sync"
 	}
 	// The window as the approval will hold it, with no clock reading in it
 	// (team-preview shows the same text a moment before the real run): a
@@ -3486,8 +3495,7 @@ func (s *Server) opTeamApprove(ctx context.Context, r policy.Requester, q *Reque
 		h := pr.GroupKey.Hash()
 		details = []string{
 			"group id: " + hex.EncodeToString(pr.Group.ID[:]), fmt.Sprintf("group members now: %d", len(pr.Group.Members)),
-			fmt.Sprintf("group key: rekey %d, hash %x", pr.GroupKey.Rekey, h[:]), "uses: shared by every member of the group",
-			"requester's fingerprint: " + pr.Fingerprint,
+			fmt.Sprintf("group key: rekey %d, hash %x", pr.GroupKey.Rekey, h[:]), "requester's fingerprint: " + pr.Fingerprint,
 		}
 	}
 	details = append(details,
@@ -4156,13 +4164,22 @@ type GroupInfo struct {
 	Approvers int      `json:"approvers"`
 	NeedK     int      `json:"need_k"`
 	KeyReady  *bool    `json:"key_ready,omitempty"`
+	// KeyError says why KeyReady is not known for this group (the key
+	// could not be read, or more groups than maxGroupKeyChecks were
+	// listed).
+	KeyError string `json:"key_error,omitempty"`
 }
+
+// maxGroupKeyChecks caps the GroupKey round trips of one team-groups
+// keys=1 (proto.MaxGroupJobs; a var so tests can lower it).
+var maxGroupKeyChecks = proto.MaxGroupJobs
 
 // opTeamGroups lists the live groups of every scope, or of Arg scope, on
 // the verified state. No I/O, except with Arg keys=1 one GroupKey per group
 // this member may read the key of (a member of the group, or an admin of
-// its scope): not ready is a key still pending or a group that changed;
-// any other failure fails the listing.
+// its scope), at most maxGroupKeyChecks: not ready is a key still pending
+// or a group that changed; any other failure (and a group past the cap)
+// shows in that group's KeyError, and only a lock fails the listing.
 func (s *Server) opTeamGroups(ctx context.Context, r policy.Requester, q *Request) Response {
 	ts, _, _, err := s.teamBegin(r, q)
 	if err != nil {
@@ -4181,6 +4198,7 @@ func (s *Server) opTeamGroups(ctx context.Context, r policy.Requester, q *Reques
 	}
 	keys := q.Args["keys"] == "1"
 	me := ts.c.Keys().KeyID()
+	checks := 0
 	out := []GroupInfo{}
 	for _, sc := range scopes {
 		need := 0
@@ -4201,12 +4219,21 @@ func (s *Server) opTeamGroups(ctx context.Context, r policy.Requester, q *Reques
 				}
 			}
 			if keys && (info.Member || client.IsAdminOf(st, me, sc)) {
-				_, err := ts.c.GroupKey(ctx, g.ID)
-				ready := err == nil
-				if err != nil && !errors.Is(err, client.ErrGroupKeyPending) && !errors.Is(err, client.ErrGroupChanged) {
-					return teamFail(err)
+				if checks >= maxGroupKeyChecks {
+					info.KeyError = fmt.Sprintf("not checked: more than %d groups listed; name a scope", maxGroupKeyChecks)
+				} else {
+					checks++
+					_, err := ts.c.GroupKey(ctx, g.ID)
+					ready := err == nil
+					switch {
+					case errors.Is(err, client.ErrLocked), errors.Is(err, ErrLocked):
+						return teamFail(err)
+					case err == nil, errors.Is(err, client.ErrGroupKeyPending), errors.Is(err, client.ErrGroupChanged):
+						info.KeyReady = &ready
+					default:
+						info.KeyError = hw.CleanText(teamDetail(err) + ": " + strings.TrimPrefix(err.Error(), "team: "))
+					}
 				}
-				info.KeyReady = &ready
 			}
 			out = append(out, info)
 		}
