@@ -100,9 +100,11 @@ func TestForgedRewrapCachedRefused(t *testing.T) {
 	}
 }
 
-// TestForgedRewrapUnverified (Minor 3): m1 forges re-wraps at rekey 1 and
-// then leaves the team: the use error names m1 marked unverified (its
-// signatures can no longer be checked), as re-wrapper and generator.
+// TestForgedRewrapUnverified (Minor 3, amended by final review I-2): m1
+// forges re-wraps at rekey 1 and then leaves the team: its signatures are
+// still checked, against the key history, so the use error names m1 as
+// re-wrapper and generator without an "(unverified)" mark (the bytes are
+// proven m1's).
 func TestForgedRewrapUnverified(t *testing.T) {
 	tm, item, _ := rekeyChain(t, 5, forgeRewraps, false)
 	delete(tm.cl, "m1")
@@ -112,7 +114,7 @@ func TestForgedRewrapUnverified(t *testing.T) {
 	tm.sync("m2")
 	_, err := tm.cl["m2"].Use(ctx(t), item)
 	if !errors.Is(err, ErrSharesCorrupt) ||
-		!strings.Contains(err.Error(), `re-wrapped to the group key at rekey 1 by "m1" (unverified) (the key made by "m1" (unverified))`) {
+		!strings.Contains(err.Error(), `re-wrapped to the group key at rekey 1 by "m1" (the key made by "m1")`) || strings.Contains(err.Error(), "unverified") {
 		t.Fatalf("use of forged re-wraps by a member who left the team: %v", err)
 	}
 }

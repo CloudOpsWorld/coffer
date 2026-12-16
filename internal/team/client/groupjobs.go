@@ -543,6 +543,10 @@ func (s *session) rewrapCandidates(st *teamlog.State, g teamlog.Group, from uint
 	if err != nil || !full {
 		return nil, skip("the group's grants could not be listed: %v", err)
 	}
+	if len(ids) > maxRewrapFetch {
+		return nil, skip("the server lists %d grants of your groups, more than %d grants a key job fetches; it is not run "+
+			"(if no member can run it, the server falls back to a fresh key after an hour and revokes the grants it cannot carry)", len(ids), maxRewrapFetch)
+	}
 	now := c.Now()
 	versions := map[[24]byte][]byte{}
 	var out []rewrapTodo
@@ -618,9 +622,9 @@ func (s *session) classifyRewraps(st *teamlog.State, g teamlog.Group, from uint3
 				if err != nil {
 					return nil, skip("grant %x: malformed re-wrap: %v", id[:8], err)
 				}
-				r, err := verifyRewrapAt(st, ig, fromKey, sr)
+				r, err := c.verifyRewrapAt(st, ig, fromKey, sr)
 				if err != nil {
-					return nil, skip("grant %x: a re-wrap (by %s): %v", id[:8], c.who(sr.Signer), err)
+					return nil, skip("grant %x: a re-wrap (by %s): %v", id[:8], c.unverified(sr.Signer), err)
 				}
 				t.rewraps = append(t.rewraps, r)
 			}

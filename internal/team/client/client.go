@@ -1694,9 +1694,10 @@ type Opened struct {
 	V       uint64
 	Scope   string
 	Name    string
-	Secret  []byte // the caller wipes it
-	Fetched bool   // W was fetched from the server for this use
-	Cached  bool   // the grant's parts were cached by this use (persist them)
+	Secret  []byte   // the caller wipes it
+	Fetched bool     // W was fetched from the server for this use
+	Cached  bool     // the grant's parts were cached by this use (persist them)
+	Group   [16]byte // the group of a group grant (zero: a personal grant)
 }
 
 // Use opens a team item through a grant this member holds (spec §6.4): one
@@ -1795,7 +1796,7 @@ func (c *Client) useGrant(ctx context.Context, item [16]byte, minV uint64, picke
 	if err != nil {
 		return nil, false, err
 	}
-	out := &Opened{ItemID: item, GrantID: pick.GrantID, V: pick.V, Scope: ver.Scope}
+	out := &Opened{ItemID: item, GrantID: pick.GrantID, V: pick.V, Scope: ver.Scope, Group: pick.Group}
 	var plain []byte
 	defer func() { secmem.Wipe(plain) }()
 	ok, err := c.cfg.Cache.withParts(pick.GrantID, func(a, sealedW []byte) error {
@@ -1813,15 +1814,17 @@ func (c *Client) useGrant(ctx context.Context, item [16]byte, minV uint64, picke
 		return nil, false, c.corrupt(ctx, ver, grant, err, nil)
 	}
 	if !ok {
-		// A group grant: a_v from the group key first (P3-12: the member's
-		// wrap, fetched and opened now, wiped at once), so a key that does
-		// not open costs no use.
+		// A group grant: its wrap and shares are checked first (P3-12:
+		// the member's wrap fetched and opened now, a_v rebuilt and wiped
+		// at once, M-1), so a key that does not open costs no use; a_v is
+		// rebuilt after the W fetch, inside the key store.
 		var a []byte
+		var gop *groupOpen
 		var blame *groupBlame
 		wipeA := secmem.Wipe
 		if pick.Group != ([16]byte{}) {
 			wipeA = wipeSeed
-			if a, blame, err = c.groupGrantKey(ctx, st, ver, grant); err != nil {
+			if gop, blame, err = c.groupGrantKey(ctx, st, ver, grant); err != nil {
 				return nil, false, err
 			}
 		}
@@ -1842,7 +1845,6 @@ func (c *Client) useGrant(ctx context.Context, item [16]byte, minV uint64, picke
 			return nil
 		})
 		if err != nil {
-			wipeA(a)
 			if errors.Is(err, ErrRevoked) || errors.Is(err, ErrExpired) || errors.Is(err, ErrExhausted) || errors.Is(err, ErrNewVersion) {
 				c.cfg.Cache.Remove(pick.GrantID)
 			}
@@ -1855,11 +1857,14 @@ func (c *Client) useGrant(ctx context.Context, item [16]byte, minV uint64, picke
 		}
 		out.Fetched = true
 		err = c.cfg.Keys.With(func(id *identity.Identity) error {
-			if a == nil {
-				var err error
-				if a, err = items.GrantKey(ver, grant, id); err != nil {
-					return err
-				}
+			var err error
+			if gop != nil {
+				a, err = gop.open(id)
+			} else {
+				a, err = items.GrantKey(ver, grant, id)
+			}
+			if err != nil {
+				return err
 			}
 			w, err := id.Open(proto.InfoW, sealed)
 			if err != nil {

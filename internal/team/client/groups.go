@@ -17,8 +17,10 @@ package client
 // to keys the server names. An older key whose generator (or a wrap whose
 // wrapper, or a re-wrap whose re-wrapper) left the group stands only on a
 // pin: the hash the grant's approvals or re-wraps name (T8-1, T8-3), and
-// for re-wraps the open of the version; a name whose signature could not
-// be checked is marked unverified in errors.
+// for re-wraps the open of the version. The signature of one who left the
+// team is checked against the key history (removed members included), and
+// a signer never in the team is refused (I-2); a name whose signature
+// failed or was not checked is marked unverified in errors.
 //
 // Secrets: a group private key is never persisted (P3-12). It is opened
 // inside Keys.With and wiped before With returns, on every path, through
@@ -47,11 +49,13 @@ import (
 // wipe in this package goes through it, so tests can record them (PF3-8).
 var wipeSeed = secmem.Wipe
 
-// openWrap and newGroupKey are groupkey.OpenWrap and groupkey.New; vars so
-// tests can count the seeds opened.
+// openWrap, newGroupKey and groupGrantKeyOf are groupkey.OpenWrap,
+// groupkey.New and items.GroupGrantKey; vars so tests can count the seeds
+// opened and see each a_v rebuilt.
 var (
-	openWrap    = groupkey.OpenWrap
-	newGroupKey = groupkey.New
+	openWrap        = groupkey.OpenWrap
+	newGroupKey     = groupkey.New
+	groupGrantKeyOf = items.GroupGrantKey
 )
 
 // groupPassMax is the most new group grants one Sync fetches
@@ -59,11 +63,23 @@ var (
 var groupPassMax = proto.MaxMail
 
 const (
-	// maxGroupPages bounds the GroupGrants pages of one listing.
-	maxGroupPages = 1 << 12
+	// maxGroupPages bounds the GroupGrants pages of one listing (as
+	// maxHandoverPages and ListItems bound theirs).
+	maxGroupPages = 1 << 10
 	// maxRefused bounds the memory of refused group grants.
 	maxRefused = proto.MaxGroupGrants
 )
+
+// maxGroupGrantIDs bounds the group grant ids one listing holds (16 pages
+// of proto.MaxGroupGrants; 1 MiB of ids): a server listing more is
+// refused, and the listing counts as cut short (final review I-4). A var
+// so tests can lower it.
+var maxGroupGrantIDs = 1 << 16
+
+// maxRewrapFetch bounds the grants one key job fetches (GetGrant, and the
+// version of each of its group's): a listing longer than that skips the
+// job, refused (I-4). A var so tests can lower it.
+var maxRewrapFetch = 1 << 14
 
 // ---- keys ----
 
@@ -119,22 +135,29 @@ func (s *session) groupKey(st *teamlog.State, group [16]byte, rekey uint32, pin 
 			if g, ok := st.Group(group); ok && uk.GroupID == group && uk.Rekey < g.Rekey {
 				if !pin(uk.Hash()) {
 					return servedKey{}, fmt.Errorf("%w: the server's group key at rekey %d (made by %s, who left the group) is not "+
-						"the one the grant names", ErrRefused, uk.Rekey, s.c.namesIn(st, [][32]byte{sk.Signer}))
+						"the one the grant names", ErrRefused, uk.Rekey, s.c.unverified(sk.Signer))
 				}
 				pk, perr := groupkey.VerifyPinnedKey(st, sk, uk.Hash())
 				if perr != nil {
 					return servedKey{}, fmt.Errorf("%w: the server's group key at rekey %d: %v", ErrRefused, uk.Rekey, perr)
 				}
+				// A generator who left the team: its signature checked
+				// against the key history (I-2).
+				if herr := s.c.checkHistSig(st, sk, fmt.Sprintf("the server's group key at rekey %d", uk.Rekey)); herr != nil {
+					return servedKey{}, herr
+				}
 				k, err, pinned = pk, nil, true
 			}
 		}
 	}
+	maker := s.c.unverified(sk.Signer) // until checkNonMemberKey verified the signature
 	if errors.Is(err, groupkey.ErrNotMember) {
 		if uk, uerr := groupkey.UnmarshalKey(sk.Body); uerr == nil {
 			if g, ok := st.Group(group); ok && uk.GroupID == group {
 				if err := s.c.checkNonMemberKey(st, g, uk, sk); err != nil {
 					return servedKey{}, err
 				}
+				maker = s.c.who(sk.Signer) // nil: a known signer whose signature verified
 			}
 		}
 	}
@@ -143,7 +166,7 @@ func (s *session) groupKey(st *teamlog.State, group [16]byte, rekey uint32, pin 
 		return servedKey{}, fmt.Errorf("%w: %v", ErrGroupChanged, err)
 	case errors.Is(err, groupkey.ErrNotMember):
 		return servedKey{}, fmt.Errorf("%w: the group's key was made by %s, who is no longer in the group; the group is being re-keyed (%v)",
-			ErrGroupKeyPending, s.c.who(sk.Signer), err)
+			ErrGroupKeyPending, maker, err)
 	case err != nil:
 		return servedKey{}, fmt.Errorf("%w: the server's group key: %v", ErrRefused, err)
 	}
@@ -159,11 +182,17 @@ func (s *session) groupKey(st *teamlog.State, group [16]byte, rekey uint32, pin 
 		w, err := groupkey.VerifyWrap(st, k, sw)
 		if errors.Is(err, groupkey.ErrNotMember) && pin != nil && (pinned || pin(k.Hash())) {
 			if g, ok := st.Group(group); ok && k.Rekey < g.Rekey {
-				w, err = groupkey.VerifyPinnedWrap(st, k, sw, s.c.cfg.Keys.KeyID())
+				if w, err = groupkey.VerifyPinnedWrap(st, k, sw, s.c.cfg.Keys.KeyID()); err == nil {
+					// A wrapper who left the team: checked against the
+					// key history (I-2).
+					if herr := s.c.checkHistSig(st, sw, fmt.Sprintf("your wrap of the group key at rekey %d", k.Rekey)); herr != nil {
+						return servedKey{}, herr
+					}
+				}
 			}
 		}
 		if err != nil {
-			return servedKey{}, fmt.Errorf("%w: your wrap of the group key at rekey %d (by %s): %v", ErrRefused, k.Rekey, s.c.who(sw.Signer), err)
+			return servedKey{}, fmt.Errorf("%w: your wrap of the group key at rekey %d (by %s): %v", ErrRefused, k.Rekey, s.c.unverified(sw.Signer), err)
 		}
 		if w.Member != s.c.cfg.Keys.KeyID() {
 			return servedKey{}, fmt.Errorf("%w: the server returned another member's wrap", ErrRefused)
@@ -217,7 +246,7 @@ func (c *Client) checkNonMemberKey(st *teamlog.State, g teamlog.Group, uk groupk
 	if known {
 		if err := sk.Verify(pub.Sign); err != nil {
 			return fmt.Errorf("%w: the server's group key at rekey %d does not verify as signed by %s: %v", ErrRefused, uk.Rekey,
-				c.namesIn(st, [][32]byte{sk.Signer}), err)
+				c.unverified(sk.Signer), err)
 		}
 	}
 	who := c.namesIn(st, [][32]byte{sk.Signer})
@@ -242,8 +271,33 @@ func (c *Client) checkNonMemberKey(st *teamlog.State, g teamlog.Group, uk groupk
 	return nil
 }
 
-// who names a member for an error: its directory name, quoted.
+// who names a member for an error: its directory name, quoted. Use it
+// only for an id whose signature was checked (or that signed nothing).
 func (c *Client) who(id [32]byte) string { return fmt.Sprintf("%q", c.MemberName(id)) }
+
+// unverified names the signer of bytes whose signature failed or was not
+// checked: the name is the bytes' claim, so it is marked (I-2).
+func (c *Client) unverified(id [32]byte) string { return c.who(id) + " (unverified)" }
+
+// checkHistSig checks the signature of s, a pinned key or wrap or an
+// older re-wrap that a groupkey or items check accepted (T8-1, T8-3),
+// when its signer is not in st (those checks verified a signer in st):
+// against the signer's key in the key history (c.Member, built only from
+// the verified log, removed members included). A signer never in the
+// team, or a signature that does not verify, is ErrRefused (I-2).
+func (c *Client) checkHistSig(st *teamlog.State, s wire.Signed, what string) error {
+	if _, ok := st.Members[s.Signer]; ok {
+		return nil
+	}
+	pub, _, known := c.Member(s.Signer)
+	if !known {
+		return fmt.Errorf("%w: %s is signed by %x, who was never a member of the team", ErrRefused, what, s.Signer[:6])
+	}
+	if err := s.Verify(pub.Sign); err != nil {
+		return fmt.Errorf("%w: %s does not verify as signed by %s: %v", ErrRefused, what, c.unverified(s.Signer), err)
+	}
+	return nil
+}
 
 // currentGroupKey is the latest complete key of group, which must be at the
 // group's current re-key count on st (else ErrGroupKeyPending).
@@ -298,21 +352,35 @@ func (c *Client) GroupKey(ctx context.Context, group [16]byte) (groupkey.Key, er
 	return k, err
 }
 
-// groupGrantKey rebuilds a_v of the group grant g of ver (validated on st)
-// with this member's wrap of the group key (P3-12): GetGrant for the
+// groupOpen is what a group grant's a_v is rebuilt from: the verified key
+// at the shares' re-key count with this member's wrap, and the verified
+// re-wraps (none at the grant's own count). It holds no secret.
+type groupOpen struct {
+	ver  items.Version
+	g    items.Grant
+	sk   servedKey
+	rws  []items.Rewrap
+	open func(*identity.Identity) ([]byte, error) // set by groupGrantKey
+}
+
+// groupGrantKey prepares a_v of the group grant g of ver (validated on
+// st) with this member's wrap of the group key (P3-12): GetGrant for the
 // re-wraps, the key at the shares' re-key count (the re-wraps' when there
 // are any, else the grant's own, whose hash the approvals name), then,
-// inside Keys.With, OpenWrap and items.GroupGrantKey, the group private
-// key wiped before With returns. The caller wipes a with wipeSeed. It also
-// returns who made the bytes (re-wrappers and the key's generator), for
-// corrupt. A wrap or a share that does not open names who made it (T7-3).
+// inside Keys.With, a check that OpenWrap and items.GroupGrantKey succeed,
+// a_v and the group private key wiped before With returns, so no secret
+// is held across the W fetch that follows (final review M-1). The
+// caller rebuilds a_v with op.open inside its own Keys.With, after the
+// fetch, and wipes it with wipeSeed. It also returns who made the bytes
+// (re-wrappers and the key's generator), for corrupt. A wrap or a share
+// that does not open names who made it (T7-3).
 //
 // Re-wraps at a re-key count below the group's current one are accepted
 // without their re-wrapper being a member (VerifyOldRewrap, T8-3), and the
 // key they name is trusted on that name (the pin): the use itself checks
 // them, since the combined shares must open the version (OpenVersion:
 // ErrSharesCorrupt names the re-wrappers and the generator).
-func (c *Client) groupGrantKey(ctx context.Context, st *teamlog.State, ver items.Version, g items.Grant) (a []byte, blame *groupBlame, err error) {
+func (c *Client) groupGrantKey(ctx context.Context, st *teamlog.State, ver items.Version, g items.Grant) (op *groupOpen, blame *groupBlame, err error) {
 	var sk servedKey
 	var rws []items.Rewrap
 	err = c.do(ctx, func(s *session) error {
@@ -351,9 +419,12 @@ func (c *Client) groupGrantKey(ctx context.Context, st *teamlog.State, ver items
 			if err != nil {
 				return fmt.Errorf("%w: malformed re-wrap: %v", ErrRefused, err)
 			}
-			r, err := verifyRewrapAt(st, g, sk.Key, sr)
+			r, err := c.verifyRewrapAt(st, g, sk.Key, sr)
+			if errors.Is(err, ErrRefused) {
+				return err
+			}
 			if err != nil {
-				return fmt.Errorf("%w: a re-wrap of the grant (by %s): %v", ErrRefused, c.who(sr.Signer), err)
+				return fmt.Errorf("%w: a re-wrap of the grant (by %s): %v", ErrRefused, c.unverified(sr.Signer), err)
 			}
 			rws = append(rws, r)
 		}
@@ -368,19 +439,24 @@ func (c *Client) groupGrantKey(ctx context.Context, st *teamlog.State, ver items
 	}
 	blame = &groupBlame{st: st, rekey: sk.Key.Rekey, rewrappers: rewrappers, generator: sk.Key.Generator}
 	var openErr error
-	err = c.cfg.Keys.With(func(id *identity.Identity) error {
-		p, err := openWrap(sk.Key, sk.Wrap, id)
+	op = &groupOpen{ver: ver, g: g, sk: sk, rws: rws}
+	op.open = func(id *identity.Identity) ([]byte, error) {
+		p, err := openWrap(op.sk.Key, op.sk.Wrap, id)
 		if err != nil {
 			openErr = err
-			return err
+			return nil, err
 		}
 		defer p.WipeWith(wipeSeed)
-		a, err = items.GroupGrantKey(ver, g, p, rws)
+		return groupGrantKeyOf(op.ver, op.g, p, op.rws)
+	}
+	err = c.cfg.Keys.With(func(id *identity.Identity) error {
+		a, err := op.open(id)
+		wipeSeed(a) // only a check: nothing is held across the W fetch
 		return err
 	})
 	switch {
 	case err == nil:
-		return a, blame, nil
+		return op, blame, nil
 	case errors.Is(err, ErrLocked):
 		return nil, nil, err
 	case openErr != nil:
@@ -398,12 +474,16 @@ func (c *Client) groupGrantKey(ctx context.Context, st *teamlog.State, ver items
 
 // verifyRewrapAt verifies a re-wrap of g to key: VerifyRewrap, or, at a
 // re-key count below the group's current one, VerifyOldRewrap when its
-// re-wrapper left the group (T8-3).
-func verifyRewrapAt(st *teamlog.State, g items.Grant, key groupkey.Key, sr wire.Signed) (items.Rewrap, error) {
+// re-wrapper left the group (T8-3), with the signature of one who left
+// the team checked against the key history (checkHistSig: ErrRefused).
+func (c *Client) verifyRewrapAt(st *teamlog.State, g items.Grant, key groupkey.Key, sr wire.Signed) (items.Rewrap, error) {
 	r, err := items.VerifyRewrap(st, g, key, sr)
 	if errors.Is(err, items.ErrNotInGroup) {
 		if grp, ok := st.Group(g.Group); ok && key.Rekey < grp.Rekey {
-			return items.VerifyOldRewrap(st, g, key, sr)
+			if r, err = items.VerifyOldRewrap(st, g, key, sr); err != nil {
+				return r, err
+			}
+			return r, c.checkHistSig(st, sr, fmt.Sprintf("a re-wrap of grant %x at rekey %d", g.ID[:8], key.Rekey))
 		}
 	}
 	return r, err
@@ -432,9 +512,10 @@ func (c *Client) wrapErr(st *teamlog.State, k groupkey.Key, w groupkey.Wrap, err
 		c.namesIn(st, [][32]byte{w.Wrapper}), c.namesIn(st, [][32]byte{k.Generator}))
 }
 
-// namesIn is namesText with each id whose signature st could not check
-// (it left the team: a pinned key or wrap, or an older re-wrap, T8-1,
-// T8-3) marked "(unverified)": its name is the bytes' claim, not proven.
+// namesIn is namesText for the signers of bytes that were checked: those
+// in st by the groupkey and items checks, those who left the team against
+// the key history (checkHistSig, I-2). An id in neither is marked
+// "(unverified)": its name is the bytes' claim, not proven.
 func (c *Client) namesIn(st *teamlog.State, ids [][32]byte) string {
 	seen := make(map[[32]byte]bool, len(ids))
 	var q []string
@@ -446,7 +527,9 @@ func (c *Client) namesIn(st *teamlog.State, ids [][32]byte) string {
 		n := fmt.Sprintf("%q", c.MemberName(id))
 		if st != nil {
 			if _, ok := st.Members[id]; !ok {
-				n += " (unverified)"
+				if _, _, known := c.Member(id); !known {
+					n += " (unverified)"
+				}
 			}
 		}
 		q = append(q, n)
@@ -582,7 +665,8 @@ type groupPass struct {
 
 // groupGrantIDs lists the ids of the grants of this member's groups
 // (TypeGroupGrants), page by page with After, until More is false. full is
-// true only then; ids holds what was listed before any failure.
+// true only then; ids holds what was listed before any failure. More than
+// maxGroupGrantIDs ids, or maxGroupPages pages, is refused (I-4).
 func (s *session) groupGrantIDs() (ids [][16]byte, full bool, err error) {
 	var after [16]byte
 	for range maxGroupPages {
@@ -599,6 +683,10 @@ func (s *session) groupGrantIDs() (ids [][16]byte, full bool, err error) {
 		}
 		if len(l.IDs) > 0 && bytes.Compare(l.IDs[0][:], after[:]) <= 0 {
 			return ids, false, fmt.Errorf("%w: the group grant list went back", ErrRefused)
+		}
+		if len(l.IDs) > maxGroupGrantIDs-len(ids) {
+			return ids, false, fmt.Errorf("%w: the server lists more than %d group grants; the listing is cut short "+
+				"(no group grant is dropped from this device for it)", ErrRefused, maxGroupGrantIDs)
 		}
 		ids = append(ids, l.IDs...)
 		if !l.More {
