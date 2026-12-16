@@ -469,3 +469,43 @@ func TestRewrapChainGeneratorLeft(t *testing.T) {
 	}
 	tm.use("m3", item, "s3cret")
 }
+
+// TestKeyJobWrapFrames (Task 11, P3-13): a key job uploads its wraps in
+// ceil(members / wrapBatch) frames: its own wrap leads the first frame
+// (sent before the re-wraps) instead of going alone, so a 10 000-member
+// re-key is 40 frames, not 41. With wrapBatch 2, the re-key of a group of
+// four sends the key, one frame (its own wrap and one more), the re-wraps,
+// and the last frame; m2 then opens the grant through the re-wraps.
+func TestKeyJobWrapFrames(t *testing.T) {
+	tm, item := groupTeam(t)
+	for _, n := range []string{"m4", "m5"} {
+		tm.admit(n, "ops")
+	}
+	tm.groupChange(true, []string{"m1", "m2", "m3", "m4", "m5"}, nil)
+	setWrapBatch(t, 2)
+	tp := tm.tap("m1")
+	if r := tm.groupJobs("m1"); len(r.Keys) != 1 || r.Keys[0].Wrapped != 5 || tp.count(proto.TypePutGroupWraps) != 3 {
+		t.Fatalf("key 0: %+v in %d wrap frames", r, tp.count(proto.TypePutGroupWraps))
+	}
+	tm.groupGrant("m2", item, 0)
+	tm.groupChange(true, nil, []string{"m5"})
+	tp = tm.tap("m1")
+	r := tm.groupJobs("m1")
+	if len(r.Keys) != 1 || r.Keys[0].Rekey != 1 || r.Keys[0].Wrapped != 4 || r.Keys[0].Rewrapped != 1 {
+		t.Fatalf("the re-key: %+v", r)
+	}
+	tp.mu.Lock()
+	var up []uint16
+	for _, typ := range tp.sent {
+		if typ == proto.TypePutGroupKey || typ == proto.TypePutGroupWraps || typ == proto.TypePutRewraps {
+			up = append(up, typ)
+		}
+	}
+	tp.mu.Unlock()
+	want := []uint16{proto.TypePutGroupKey, proto.TypePutGroupWraps, proto.TypePutRewraps, proto.TypePutGroupWraps}
+	if !slices.Equal(up, want) {
+		t.Fatalf("uploads %v, want %v", up, want)
+	}
+	tm.sync("m2")
+	tm.use("m2", item, "s3cret")
+}

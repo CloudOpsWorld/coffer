@@ -80,9 +80,11 @@ type servedKey struct {
 
 // groupKey fetches the key of group at rekey (proto.LatestRekey: the latest
 // complete one) and this member's wrap of it, and verifies both on st. No
-// key there is ErrGroupKeyPending; a key whose generator left the group
-// (P3-18) or above the verified state's re-key count (the state lags) is
-// ErrGroupKeyPending or ErrGroupChanged; any other failure is ErrRefused.
+// key there is ErrGroupKeyPending; a key below the group's current re-key
+// count whose generator left the group (P3-18) or above the verified
+// state's re-key count (the state lags) is ErrGroupKeyPending or
+// ErrGroupChanged; any other failure, a key at the current count by
+// someone not in the group included, is ErrRefused.
 //
 // pin (nil: none) names the key hashes that grants validated on st pin
 // (their approvals, by admins outside the group, name them). A key below
@@ -123,6 +125,17 @@ func (s *session) groupKey(st *teamlog.State, group [16]byte, rekey uint32, pin 
 					return servedKey{}, fmt.Errorf("%w: the server's group key at rekey %d: %v", ErrRefused, uk.Rekey, perr)
 				}
 				k, err, pinned = pk, nil, true
+			}
+		}
+	}
+	if errors.Is(err, groupkey.ErrNotMember) {
+		// A key at the group's current re-key count (or above it) whose
+		// generator is not in the group is never a re-key in progress: a
+		// generator leaving raises the count. It is the server's doing.
+		if uk, uerr := groupkey.UnmarshalKey(sk.Body); uerr == nil {
+			if g, ok := st.Group(group); ok && uk.GroupID == group && uk.Rekey >= g.Rekey {
+				return servedKey{}, fmt.Errorf("%w: the server's group key at rekey %d, the group's current one, is signed by %s, "+
+					"who is not in the group", ErrRefused, uk.Rekey, s.c.namesIn(st, [][32]byte{sk.Signer}))
 			}
 		}
 	}

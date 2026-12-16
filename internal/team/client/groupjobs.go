@@ -423,10 +423,12 @@ func (s *session) putRewraps(g teamlog.Group, todo []rewrapTodo, rewraps [][][]b
 }
 
 // keyJob makes the group's key at its current re-key count (see
-// GroupJobs). The uploads: the key, this member's own wrap alone first
-// (so a job cut short leaves a stored wrap, and the server lists a wrap
-// job that resumes it, wrapJob), the other wraps but the final batch,
-// the re-wraps, and the final batch (the key's completion comes with it).
+// GroupJobs). The uploads: the key, a first batch led by this member's
+// own wrap (so a job cut short leaves a stored wrap, and the server lists
+// a wrap job that resumes it, wrapJob), the other wraps but the final
+// batch, the re-wraps, and the final batch (the key's completion comes
+// with it): ceil(members / batch) wrap frames in all, plus one when the
+// final batch alone holds every other wrap.
 // A group of one member has no final batch: its completion comes with
 // the re-wraps, and a job cut short among them waits for the attempt to
 // lapse (GroupKeyLife), as the server lists no wrap job with nobody
@@ -499,18 +501,21 @@ func (s *session) keyJob(st *teamlog.State, g teamlog.Group, j proto.GroupJob, d
 		}
 		return done, err
 	}
-	if err := s.putWraps(g.ID, g.Rekey, [][]byte{own}); err != nil {
+	b := min(max(wrapBatch, 1), proto.MaxWrapBatch)
+	last := wraps[len(wraps)-min(len(wraps), b):]
+	mid := wraps[:len(wraps)-len(last)]
+	lead := min(len(mid), b-1) // wraps that share the first frame with this member's own
+	if err := s.putWraps(g.ID, g.Rekey, append([][]byte{own}, mid[:lead]...)); err != nil {
 		return done, err
 	}
-	n := len(wraps) - min(len(wraps), max(wrapBatch, 1), proto.MaxWrapBatch)
-	if err := s.putWraps(g.ID, g.Rekey, wraps[:n]); err != nil {
+	if err := s.putWraps(g.ID, g.Rekey, mid[lead:]); err != nil {
 		return done, err
 	}
 	moved, err := s.putRewraps(g, plan.todo, rewraps)
 	if err != nil {
 		return done, err
 	}
-	if err := s.putWraps(g.ID, g.Rekey, wraps[n:]); err != nil {
+	if err := s.putWraps(g.ID, g.Rekey, last); err != nil {
 		return done, err
 	}
 	done.Wrapped, done.Rewrapped = len(wraps)+1, moved

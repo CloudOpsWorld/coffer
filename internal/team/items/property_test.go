@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"maps"
 	mrand "math/rand/v2"
 	"os"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	"testing"
 
 	"coffer/internal/secmem"
+	"coffer/internal/team/groupkey"
 	"coffer/internal/team/identity"
 	"coffer/internal/team/shamir"
 	"coffer/internal/team/teamlog"
@@ -96,6 +98,7 @@ type propCase struct {
 	members []*identity.Identity // members of the scope who are not admins
 	spares  []*identity.Identity // members of the scope who may become admins
 	content []byte
+	grouped bool // the case ran groupCase
 }
 
 func (c *propCase) fatalf(format string, a ...any) {
@@ -217,14 +220,18 @@ func newPropCase(t *testing.T, seed uint64) *propCase {
 func TestAccessRuleProperty(t *testing.T) {
 	seed, cases := propEnv(t, 200)
 	propIDs(t)
-	var ran atomic.Int64
+	var ran, grouped atomic.Int64
 	t.Run("cases", func(t *testing.T) {
 		for i := range cases {
 			s := seed + uint64(i)
 			t.Run(strconv.FormatUint(s, 10), func(t *testing.T) {
 				t.Parallel()
-				if accessRuleCase(newPropCase(t, s)) {
+				c := newPropCase(t, s)
+				if accessRuleCase(c) {
 					ran.Add(1)
+				}
+				if c.grouped {
+					grouped.Add(1)
 				}
 			})
 		}
@@ -232,6 +239,15 @@ func TestAccessRuleProperty(t *testing.T) {
 	if cases >= 50 && ran.Load() < int64(cases)/2 {
 		t.Fatalf("only %d of %d cases were of an open tier", ran.Load(), cases)
 	}
+	if cases >= 50 && grouped.Load() < int64(cases)/5 {
+		t.Fatalf("only %d of %d cases had a group grantee", grouped.Load(), cases)
+	}
+	if cases >= 50 && (propSeen.removedOpened.Load() == 0 || propSeen.removedRefused.Load() == 0 || propSeen.rewrapOpened.Load() == 0) {
+		t.Fatalf("group outcomes not met: a removed member opening %d, refused %d, a member opening through re-wraps %d",
+			propSeen.removedOpened.Load(), propSeen.removedRefused.Load(), propSeen.rewrapOpened.Load())
+	}
+	t.Logf("%d group cases: a removed member opened %d (P3-16) and was refused %d times, a member opened through re-wraps %d times",
+		grouped.Load(), propSeen.removedOpened.Load(), propSeen.removedRefused.Load(), propSeen.rewrapOpened.Load())
 }
 
 // accessRuleCase runs one case; it returns false for a top-tier case
@@ -321,6 +337,11 @@ func accessRuleCase(c *propCase) bool {
 
 	// One re-share between random admin sets (P2-6).
 	c.reshareCase(b, k, old, apps, approvers, grantee)
+	// In half the cases, a group grantee on epoch 0 (plan 3).
+	if c.rng.IntN(2) == 0 {
+		c.groupCase(b, k)
+		c.grouped = true
+	}
 	return true
 }
 
@@ -620,6 +641,465 @@ func (c *propCase) reshareCase(b Built, k uint8, old map[[32]byte][]byte, apps0 
 			defer secmem.Wipe(a)
 			if !c.openA(ver, a, ver.W) {
 				c.fatalf("the epoch-0 grant no longer opens after the re-share")
+			}
+		}
+	}
+}
+
+// ---- groups (plan 3) ----
+
+var propGroup = [16]byte{0x9a, 0x0c, 1}
+
+// propSeen counts, over a run, the group outcomes the property must have
+// met for the run to mean anything: an identity out of the group now that
+// held a key and opened a complete grant (P3-16's residual risk) or was
+// refused one, and a member at the latest rekey opening through re-wraps.
+var propSeen struct{ removedOpened, removedRefused, rewrapOpened atomic.Int64 }
+
+// propWrapInfo is groupkey's wrap seal info (its wrapInfo, unexported),
+// rebuilt so the cases can try every identity on every wrap; a member's
+// own wrap opening under it checks the copy.
+func propWrapInfo(k groupkey.Key, member [32]byte) string {
+	var e wire.Enc
+	e.Fixed([]byte("coffer group wrap\x00"))
+	e.Fixed(k.TeamID[:])
+	e.Fixed(k.GroupID[:])
+	e.U32(k.Rekey)
+	h := k.Hash()
+	e.Fixed(h[:])
+	e.Fixed(member[:])
+	return string(e.Out())
+}
+
+// propGrant is one grant of a group case: its approvals, approved at
+// rekey; complete when it has k or more; then the grant (from ValidGrant
+// on the latest state) and its re-wraps by rekey.
+type propGrant struct {
+	rekey   uint32
+	apps    []wire.Signed
+	valid   bool
+	g       Grant
+	rewraps map[uint32][]Rewrap
+}
+
+// openableAt reports whether a member holding the key of rekey r can
+// rebuild the grant's shares: the approvals at its own rekey, or one full
+// set of re-wraps at r.
+func (pg *propGrant) openableAt(r uint32) bool {
+	return pg.valid && (r == pg.rekey || pg.rewraps[r] != nil)
+}
+
+// groupWorld is a group case: the group's current state, the key and the
+// signed wraps of each rekey, and the keys each identity opened (its own
+// wraps), by rekey.
+type groupWorld struct {
+	c      *propCase
+	b      Built // the version, epoch 0
+	ver    Version
+	k      uint8
+	pool   []*identity.Identity // who may be in the group: members of the scope, never admins
+	st     *teamlog.State
+	keys   []groupkey.Key
+	wraps  [][]wire.Signed
+	held   map[[32]byte]map[uint32]*groupkey.Private
+	grants []*propGrant
+}
+
+func (gw *groupWorld) rekey() uint32 {
+	g, _ := gw.st.Group(propGroup)
+	return g.Rekey
+}
+
+// in is the pool's members of the group now, in pool order.
+func (gw *groupWorld) in() []*identity.Identity {
+	var out []*identity.Identity
+	for _, id := range gw.pool {
+		if gw.st.InGroup(propGroup, kid(id)) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func (gw *groupWorld) out() []*identity.Identity {
+	var out []*identity.Identity
+	for _, id := range gw.pool {
+		if !gw.st.InGroup(propGroup, kid(id)) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// wrapTo wraps p (the key of the current rekey) as wrapper to ms, each
+// wrap checked by VerifyWrap and opened by its member (OpenWrap), as the
+// members' clients do.
+func (gw *groupWorld) wrapTo(ms []*identity.Identity, p *groupkey.Private, wrapper *identity.Identity) {
+	c := gw.c
+	c.t.Helper()
+	k := p.Key()
+	for _, m := range ms {
+		ws, err := groupkey.NewWrap(p, wrapper, gw.st.Members[kid(m)].Public)
+		if err != nil {
+			c.fatalf("NewWrap: %v", err)
+		}
+		w, err := groupkey.VerifyWrap(gw.st, k, ws)
+		if err != nil {
+			c.fatalf("VerifyWrap: %v", err)
+		}
+		mp, err := groupkey.OpenWrap(k, w, m)
+		if err != nil {
+			c.fatalf("OpenWrap by its member: %v", err)
+		}
+		c.t.Cleanup(mp.Wipe)
+		if gw.held[kid(m)] == nil {
+			gw.held[kid(m)] = map[uint32]*groupkey.Private{}
+		}
+		gw.held[kid(m)][k.Rekey] = mp
+		gw.wraps[k.Rekey] = append(gw.wraps[k.Rekey], ws)
+	}
+}
+
+// newKey has a random member make the key of the current rekey and wrap it
+// to every member (a key job).
+func (gw *groupWorld) newKey() {
+	c := gw.c
+	c.t.Helper()
+	ms := gw.in()
+	gen := ms[c.rng.IntN(len(ms))]
+	s, p, err := groupkey.New(gw.st, propGroup, gen, rand.Reader)
+	if err != nil {
+		c.fatalf("groupkey.New: %v", err)
+	}
+	defer p.Wipe()
+	k, err := groupkey.VerifyKey(gw.st, s)
+	if err != nil {
+		c.fatalf("VerifyKey: %v", err)
+	}
+	if int(k.Rekey) != len(gw.keys) {
+		c.fatalf("key at rekey %d, %d keys so far", k.Rekey, len(gw.keys))
+	}
+	gw.keys = append(gw.keys, k)
+	gw.wraps = append(gw.wraps, nil)
+	gw.wrapTo(ms, p, gen)
+}
+
+// grant has a random member request the item for the group and a random
+// subset of the admins (all outside the group) approve it at the current
+// key; a grant of no approvals is not kept.
+func (gw *groupWorld) grant() {
+	c := gw.c
+	c.t.Helper()
+	ms := gw.in()
+	requester := ms[c.rng.IntN(len(ms))]
+	approvers := c.subset(c.admins(gw.st))
+	if len(approvers) == 0 {
+		return
+	}
+	var reason []byte
+	if c.tier == TierSensitive {
+		reason = rc("on call")
+	}
+	r := gw.rekey()
+	rid := [16]byte{byte(c.seed), byte(c.seed >> 8), 0xc0, byte(len(gw.grants))}
+	nb := now.Unix() - 60
+	pg := &propGrant{rekey: r, rewraps: map[uint32][]Rewrap{}}
+	for _, id := range approvers {
+		s, err := ApproveGroup(gw.ver, gw.b.Def, recOf(gw.b, id), id, gw.keys[r],
+			Approval{RequestID: rid, Grantee: kid(requester), NotBefore: nb, NotAfter: nb + 3600, Rights: RightsUse, ReasonC: reason})
+		if err != nil {
+			c.fatalf("ApproveGroup: %v", err)
+		}
+		pg.apps = append(pg.apps, s)
+	}
+	g, err := ValidGrant(gw.st, gw.ver, pg.apps, now)
+	pg.valid = len(pg.apps) >= int(gw.k)
+	switch {
+	case pg.valid && err != nil:
+		c.fatalf("a group grant of %d approvals, k %d: %v", len(pg.apps), gw.k, err)
+	case pg.valid:
+		pg.g = g
+	case !errors.Is(err, ErrPending):
+		c.fatalf("a group grant of %d approvals, k %d: %v, want ErrPending", len(pg.apps), gw.k, err)
+	}
+	gw.grants = append(gw.grants, pg)
+}
+
+// removal takes a random non-empty set of members out of the group (and
+// may add others in the same entry): the rekey rises, a random member
+// makes the new key, and for every complete grant openable at the previous
+// rekey a random member holding that key re-wraps it (NewRewraps, checked
+// by VerifyRewrap); a grant nobody can re-wrap is left without re-wraps
+// (T7-1 revokes it).
+func (gw *groupWorld) removal() {
+	c := gw.c
+	c.t.Helper()
+	ms := gw.in()
+	rm := c.pick(ms, 1+c.rng.IntN(len(ms)))
+	add := c.subset(gw.out())
+	if len(rm) == len(ms) && len(add) == 0 {
+		rm = rm[:len(rm)-1] // keep the group non-empty: someone stays
+		if len(rm) == 0 {
+			return
+		}
+	}
+	prev := gw.rekey()
+	gw.st = changeGroup(gw.st, propGroup, func(g *teamlog.Group) {
+		for _, id := range rm {
+			delete(g.Members, kid(id))
+		}
+		for _, id := range add {
+			g.Members[kid(id)] = true
+		}
+		g.Rekey++
+	})
+	gw.newKey()
+	to := gw.keys[gw.rekey()]
+	for _, pg := range gw.grants {
+		if !pg.openableAt(prev) {
+			continue
+		}
+		var holders []*identity.Identity
+		for _, id := range gw.in() {
+			if gw.held[kid(id)][prev] != nil {
+				holders = append(holders, id)
+			}
+		}
+		if len(holders) == 0 {
+			continue // orphaned: nobody left holds the key it opens with
+		}
+		g, err := ValidGrant(gw.st, gw.ver, pg.apps, now)
+		if err != nil {
+			c.fatalf("the grant after a removal: %v", err)
+		}
+		pg.g = g
+		rw := holders[c.rng.IntN(len(holders))]
+		var from []Rewrap
+		if prev != pg.rekey {
+			from = pg.rewraps[prev]
+		}
+		ss, err := NewRewraps(gw.ver, g, gw.held[kid(rw)][prev], from, to, rw)
+		if err != nil {
+			c.fatalf("NewRewraps: %v", err)
+		}
+		var rs []Rewrap
+		for _, s := range ss {
+			r, err := VerifyRewrap(gw.st, g, to, s)
+			if err != nil {
+				c.fatalf("VerifyRewrap: %v", err)
+			}
+			rs = append(rs, r)
+		}
+		pg.rewraps[to.Rekey] = rs
+	}
+}
+
+// addition adds members to the group without a re-key: a current member
+// wraps the current key to them (a wrap job).
+func (gw *groupWorld) addition() {
+	c := gw.c
+	c.t.Helper()
+	add := c.subset(gw.out())
+	if len(add) == 0 {
+		return
+	}
+	ms := gw.in()
+	wrapper := ms[c.rng.IntN(len(ms))]
+	gw.st = changeGroup(gw.st, propGroup, func(g *teamlog.Group) {
+		for _, id := range add {
+			g.Members[kid(id)] = true
+		}
+	})
+	gw.wrapTo(add, gw.held[kid(wrapper)][gw.rekey()], wrapper)
+}
+
+// groupCase runs the access rule for a group grantee on epoch 0 (spec
+// §6.2, §10.6; plan 3): a random group of the scope's members (never
+// admins, so every approver is outside it), its key, a grant of a random
+// subset of the admins, then up to three random steps, each a removal
+// (with re-key and re-wraps, sometimes with additions in the same entry)
+// or additions (a wrap job), each maybe followed by a new grant at the
+// rekey of the time. Then, for every grant and every identity of the
+// team, with the server's whole storage (every approval, wrap and
+// re-wrap) to try:
+//   - each sealed share opens exactly under the key of its own rekey
+//     (approvals: the grant's rekey; re-wraps: theirs), and each wrap only
+//     for its member;
+//   - D_v is recoverable exactly when the opener holds W and holds the key
+//     of some rekey r at which k or more shares of the grant are sealed:
+//     the approvals at the grant's rekey, or one full set of re-wraps at
+//     r. Holding the key of r means being in the group at r. A removed
+//     member therefore keeps a grant made or re-wrapped while it was in
+//     the group (P3-16's residual risk, gated by W), and never opens one
+//     made after it left, nor a re-wrap to a later rekey;
+//   - through the client API, every member at the latest rekey opens
+//     every complete grant still re-wrapped to it (GroupGrantKey), and any
+//     older key with the latest re-wraps is ErrOpen.
+func (c *propCase) groupCase(b Built, k uint8) {
+	c.t.Helper()
+	gw := &groupWorld{c: c, b: b, ver: b.Version, k: k, held: map[[32]byte]map[uint32]*groupkey.Private{},
+		pool: append(slices.Clone(c.members), c.spares...)}
+	st := c.st.Clone()
+	init := c.pick(gw.pool, 1+c.rng.IntN(len(gw.pool)))
+	grp := teamlog.Group{ID: propGroup, Scope: testScope, Name: "oncall", Members: map[[32]byte]bool{}}
+	for _, id := range init {
+		grp.Members[kid(id)] = true
+	}
+	st.Groups = map[[16]byte]teamlog.Group{propGroup: grp}
+	gw.st = st
+	gw.newKey()
+	gw.grant()
+	for range c.rng.IntN(4) {
+		if c.rng.IntN(3) == 0 && len(gw.out()) > 0 {
+			gw.addition()
+		} else {
+			gw.removal()
+		}
+		if c.rng.IntN(2) == 0 {
+			gw.grant()
+		}
+	}
+	gw.check()
+}
+
+// check is groupCase's assertions on the final state.
+func (gw *groupWorld) check() {
+	c := gw.c
+	c.t.Helper()
+	ver := gw.ver
+	// Wraps: each opens for its member only.
+	for r, ws := range gw.wraps {
+		for _, s := range ws {
+			w, err := groupkey.UnmarshalWrap(s.Body)
+			if err != nil {
+				c.fatalf("wrap: %v", err)
+			}
+			for key, id := range c.byKey {
+				seed, err := id.Open(propWrapInfo(gw.keys[r], w.Member), w.Sealed)
+				if (err == nil) != (key == w.Member) {
+					c.fatalf("a wrap of rekey %d for %x opened by %x: %v", r, w.Member[:4], key[:4], err)
+				}
+				secmem.Wipe(seed)
+			}
+		}
+	}
+	latest := gw.rekey()
+	wrong := make([]byte, len(ver.W))
+	rand.Read(wrong)
+	for gi, pg := range gw.grants {
+		for key, id := range c.byKey {
+			mine := gw.held[key] // nil for an identity never in the group
+			byApprover := map[[32]byte][]byte{}
+			keep := func(approver [32]byte, s []byte) {
+				if _, dup := byApprover[approver]; dup {
+					secmem.Wipe(s)
+					return
+				}
+				byApprover[approver] = s
+			}
+			// Every approval's share, under every key held.
+			for _, sa := range pg.apps {
+				app, err := UnmarshalApproval(sa.Body)
+				if err != nil {
+					c.fatalf("approval: %v", err)
+				}
+				info := groupShareInfo(&ver, app.GrantID, app.Group, app.Epoch, app.GroupRekey, app.GroupKeyHash)
+				for r, p := range mine {
+					s, err := p.Open(info, app.ShareToGrantee)
+					if (err == nil) != (r == pg.rekey) {
+						c.fatalf("grant %d (rekey %d): an approval's share opened by %x with its rekey-%d key: %v", gi, pg.rekey, key[:4], r, err)
+					}
+					if err == nil {
+						keep(app.Approver, s)
+					}
+				}
+				if _, err := GranteeShare(ver, app, id); err == nil {
+					c.fatalf("a group approval's share opened as a personal one")
+				}
+			}
+			// Every re-wrap, under every key held.
+			for rr, rs := range pg.rewraps {
+				for _, rw := range rs {
+					info := rewrapInfo(&ver, rw.GrantID, rw.Approver, rw.Rekey, rw.KeyHash)
+					for r, p := range mine {
+						s, err := p.Open(info, rw.Sealed)
+						if (err == nil) != (r == rr) {
+							c.fatalf("grant %d: a rekey-%d re-wrap opened by %x with its rekey-%d key: %v", gi, rr, key[:4], r, err)
+						}
+						if err == nil {
+							keep(rw.Approver, s)
+						}
+					}
+				}
+			}
+			var shares [][]byte
+			for _, s := range byApprover {
+				shares = append(shares, s)
+			}
+			want := false
+			for r := range mine {
+				want = want || pg.openableAt(r)
+			}
+			if want && len(shares) < int(gw.k) {
+				c.fatalf("grant %d: %x holds %d shares, k %d", gi, key[:4], len(shares), gw.k)
+			}
+			if got := c.opens(ver, shares, ver.W); got != want {
+				c.fatalf("grant %d (rekey %d, %d approvals, k %d, complete %v, re-wrapped at %v; group at rekey %d): %x holding keys of rekeys %v "+
+					"and %d shares, with W: opened %v", gi, pg.rekey, len(pg.apps), gw.k, pg.valid, slices.Sorted(maps.Keys(pg.rewraps)),
+					latest, key[:4], slices.Sorted(maps.Keys(mine)), len(shares), got)
+			}
+			if len(mine) > 0 && !gw.st.InGroup(propGroup, key) && pg.valid {
+				if want {
+					propSeen.removedOpened.Add(1)
+				} else {
+					propSeen.removedRefused.Add(1)
+				}
+			}
+			if want && mine[latest] != nil && latest != pg.rekey {
+				propSeen.rewrapOpened.Add(1)
+			}
+			if c.opens(ver, shares, wrong) || c.opens(ver, shares, nil) {
+				c.fatalf("grant %d: opened without the real W", gi)
+			}
+			wipeAll(shares)
+			gw.checkAPI(pg, gi, key, id, mine, latest)
+		}
+	}
+}
+
+// checkAPI: through GroupGrantKey, a member at the latest rekey opens a
+// complete grant openable there; a key of any other rekey with the latest
+// re-wraps is ErrOpen, except the grant's own, which opens the approvals
+// and ignores re-wraps (the residual risk of P3-16, checked above).
+func (gw *groupWorld) checkAPI(pg *propGrant, gi int, key [32]byte, id *identity.Identity, mine map[uint32]*groupkey.Private, latest uint32) {
+	c := gw.c
+	c.t.Helper()
+	if !pg.valid {
+		return
+	}
+	if p := mine[latest]; p != nil && gw.st.InGroup(propGroup, key) && pg.openableAt(latest) {
+		var rs []Rewrap
+		if latest != pg.rekey {
+			rs = pg.rewraps[latest]
+		}
+		a, err := GroupGrantKey(gw.ver, pg.g, p, rs)
+		if err != nil {
+			c.fatalf("grant %d: a member at the latest rekey %d: GroupGrantKey: %v", gi, latest, err)
+		}
+		ok := c.openA(gw.ver, a, gw.ver.W)
+		secmem.Wipe(a)
+		if !ok {
+			c.fatalf("grant %d: a member at the latest rekey did not open", gi)
+		}
+	}
+	if rs := pg.rewraps[latest]; rs != nil {
+		for r, p := range mine {
+			if r == latest || r == pg.rekey {
+				continue // the grant's own key opens its approvals and ignores re-wraps (P3-16)
+			}
+			if a, err := GroupGrantKey(gw.ver, pg.g, p, rs); !errors.Is(err, ErrOpen) {
+				secmem.Wipe(a)
+				c.fatalf("grant %d: a rekey-%d key with the rekey-%d re-wraps: %v", gi, r, latest, err)
 			}
 		}
 	}
