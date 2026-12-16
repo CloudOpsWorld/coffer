@@ -10,9 +10,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -306,6 +308,9 @@ func reopenStore(t *testing.T, dir string) {
 	t.Logf("store.Open after the re-key (reads every wrap batch): %v, %d group keys", d.Round(time.Millisecond), n)
 }
 
+// rekeyTenThousandRan: TestRekeyTenThousand ran in this binary.
+var rekeyTenThousandRan atomic.Bool
+
 // TestRekeyTenThousand (spec §19, P3-13; skipped under -short): a group of
 // 10 000 members, built in 10 GroupMembers entries of a log written by
 // hand (no invites), 5 live grants at k = 2, one removal. The re-key job
@@ -313,9 +318,20 @@ func reopenStore(t *testing.T, dir string) {
 // the re-key's wrap uploads are at most 40 frames, and a sampled member
 // opens a grant through the re-wraps. The timings it logs are the
 // evidence row of the scale claim.
+//
+// It runs once per test binary (-count=3 repeats nothing for a
+// deterministic run of about 3.5 minutes) and, under -race, on Linux only:
+// on macOS CI it alone would take most of the job's time limit, and Linux
+// CI races it on every run.
 func TestRekeyTenThousand(t *testing.T) {
 	if testing.Short() {
 		t.Skip("10 000-member re-key: skipped under -short")
+	}
+	if raceEnabled && runtime.GOOS != "linux" {
+		t.Skip("10 000-member re-key: under -race it runs on Linux only")
+	}
+	if !rekeyTenThousandRan.CompareAndSwap(false, true) {
+		t.Skip("10 000-member re-key: already ran in this test binary")
 	}
 	const members, grants = 10_000, 5
 	start := time.Now()
