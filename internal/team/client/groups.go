@@ -39,6 +39,30 @@ import (
 	"coffer/internal/team/wire"
 )
 
+// newRewraps is items.NewRewraps (a var so tests can make a member send
+// re-wraps of wrong shares).
+var newRewraps = items.NewRewraps
+
+// checkRewrapped checks, inside Keys.With, that t's shares re-wrapped to
+// fp's key combine into a_v that opens t's version with this member's
+// cached W (sealedW): items.OpenVersion, ErrSharesCorrupt if not (T8-3).
+// Everything opened is wiped.
+func checkRewrapped(t rewrapTodo, fp *groupkey.Private, sealedW []byte, id *identity.Identity) error {
+	a, err := items.GroupGrantKey(t.ver, t.g, fp, t.rewraps)
+	if err != nil {
+		return err
+	}
+	defer wipeSeed(a)
+	w, err := id.Open(proto.InfoW, sealedW)
+	if err != nil {
+		return err
+	}
+	defer secmem.Wipe(w)
+	content, err := items.OpenVersion(t.ver, a, w)
+	secmem.Wipe(content)
+	return err
+}
+
 // wipeSeed zeroes a group seed or a share rebuilt from one. Every such
 // wipe in this package goes through it, so tests can record them (PF3-8).
 var wipeSeed = secmem.Wipe
@@ -197,9 +221,15 @@ func (c *Client) GroupKey(ctx context.Context, group [16]byte) (groupkey.Key, er
 // are any, else the grant's own, whose hash the approvals name), then,
 // inside Keys.With, OpenWrap and items.GroupGrantKey, the group private
 // key wiped before With returns. The caller wipes a with wipeSeed. It also
-// returns the re-wrappers, for corrupt. A wrap or a share that does not
-// open names who made it (T7-3).
-func (c *Client) groupGrantKey(ctx context.Context, st *teamlog.State, ver items.Version, g items.Grant) (a []byte, rewrappers [][32]byte, err error) {
+// returns who made the bytes (re-wrappers and the key's generator), for
+// corrupt. A wrap or a share that does not open names who made it (T7-3).
+//
+// Re-wraps at a re-key count below the group's current one are accepted
+// without their re-wrapper being a member (VerifyOldRewrap, T8-3), and the
+// key they name is trusted on that name (the pin): the use itself checks
+// them, since the combined shares must open the version (OpenVersion:
+// ErrSharesCorrupt names the re-wrappers and the generator).
+func (c *Client) groupGrantKey(ctx context.Context, st *teamlog.State, ver items.Version, g items.Grant) (a []byte, blame *groupBlame, err error) {
 	var sk servedKey
 	var rws []items.Rewrap
 	err = c.do(ctx, func(s *session) error {
@@ -214,11 +244,12 @@ func (c *Client) groupGrantKey(ctx context.Context, st *teamlog.State, ver items
 			}
 			rekey = view.RewrapRekey
 		}
-		// The grant pins the key it was approved at (T8-1); a re-wrap
-		// key is not pinned by the approvals.
-		var pin func([32]byte) bool
-		if rekey == g.GroupRekey {
-			pin = func(h [32]byte) bool { return h == g.GroupKeyHash }
+		// The grant pins the key it was approved at (T8-1), or the one its
+		// re-wraps name (T8-3, checked by the open).
+		pin := func(h [32]byte) bool { return h == g.GroupKeyHash }
+		if rekey != g.GroupRekey {
+			named := rewrapKeyHashes(view.Rewraps)
+			pin = func(h [32]byte) bool { return named[h] }
 		}
 		if sk, err = s.groupKey(st, g.Group, rekey, pin); err != nil {
 			return err
@@ -237,7 +268,7 @@ func (c *Client) groupGrantKey(ctx context.Context, st *teamlog.State, ver items
 			if err != nil {
 				return fmt.Errorf("%w: malformed re-wrap: %v", ErrRefused, err)
 			}
-			r, err := items.VerifyRewrap(st, g, sk.Key, sr)
+			r, err := verifyRewrapAt(st, g, sk.Key, sr)
 			if err != nil {
 				return fmt.Errorf("%w: a re-wrap of the grant (by %s): %v", ErrRefused, c.who(sr.Signer), err)
 			}
@@ -248,9 +279,11 @@ func (c *Client) groupGrantKey(ctx context.Context, st *teamlog.State, ver items
 	if err != nil {
 		return nil, nil, err
 	}
+	var rewrappers [][32]byte
 	for _, r := range rws {
 		rewrappers = append(rewrappers, r.Rewrapper)
 	}
+	blame = &groupBlame{rekey: sk.Key.Rekey, rewrappers: rewrappers, generator: sk.Key.Generator}
 	var openErr error
 	err = c.cfg.Keys.With(func(id *identity.Identity) error {
 		p, err := openWrap(sk.Key, sk.Wrap, id)
@@ -264,7 +297,7 @@ func (c *Client) groupGrantKey(ctx context.Context, st *teamlog.State, ver items
 	})
 	switch {
 	case err == nil:
-		return a, rewrappers, nil
+		return a, blame, nil
 	case errors.Is(err, ErrLocked):
 		return nil, nil, err
 	case openErr != nil:
@@ -278,6 +311,34 @@ func (c *Client) groupGrantKey(ctx context.Context, st *teamlog.State, ver items
 			"the approvals by %s; request access again", err, sk.Key.Rekey, c.namesText(approversOf(g)))
 	}
 	return nil, nil, err
+}
+
+// verifyRewrapAt verifies a re-wrap of g to key: VerifyRewrap, or, at a
+// re-key count below the group's current one, VerifyOldRewrap when its
+// re-wrapper left the group (T8-3).
+func verifyRewrapAt(st *teamlog.State, g items.Grant, key groupkey.Key, sr wire.Signed) (items.Rewrap, error) {
+	r, err := items.VerifyRewrap(st, g, key, sr)
+	if errors.Is(err, items.ErrNotInGroup) {
+		if grp, ok := st.Group(g.Group); ok && key.Rekey < grp.Rekey {
+			return items.VerifyOldRewrap(st, g, key, sr)
+		}
+	}
+	return r, err
+}
+
+// rewrapKeyHashes is the set of key hashes the (undecoded, unverified)
+// re-wraps name: the pin of an older key whose generator left, which only
+// the open of the combined shares confirms (T8-3).
+func rewrapKeyHashes(rws [][]byte) map[[32]byte]bool {
+	out := map[[32]byte]bool{}
+	for _, b := range rws {
+		if sr, err := wire.UnmarshalSigned(b); err == nil {
+			if r, err := items.UnmarshalRewrap(sr.Body); err == nil {
+				out[r.KeyHash] = true
+			}
+		}
+	}
+	return out
 }
 
 // wrapErr is a wrap of k that does not open for this member (T7-3): it
@@ -760,11 +821,17 @@ func (s *session) keyJob(st *teamlog.State, g teamlog.Group, j proto.GroupJob, d
 			return done, err
 		}
 		// The From key is needed only to move grants openable at it; the
-		// grants approved at it pin its hash (T8-1).
+		// grants approved at it pin its hash (T8-1), and so do the grants
+		// re-wrapped to it (T8-3: checked by the open where W is cached,
+		// else at the next use).
 		pins := map[[32]byte]bool{}
 		for _, t := range cands {
 			if t.g.GroupRekey == j.From {
 				pins[t.g.GroupKeyHash] = true
+				continue
+			}
+			for h := range rewrapKeyHashes(t.view.Rewraps) {
+				pins[h] = true
 			}
 		}
 		if len(cands) > 0 {
@@ -783,8 +850,24 @@ func (s *session) keyJob(st *teamlog.State, g teamlog.Group, j proto.GroupJob, d
 	var key wire.Signed
 	var wraps [][]byte
 	rewraps := make([][][]byte, len(todo))
-	var openErr, rewrapErr error
+	var openErr, rewrapErr, corruptErr error
 	var failed rewrapTodo
+	// The cached W of the re-wrapped grants this member holds (T8-3):
+	// their re-wrapped shares are checked against the version before
+	// they are moved on (no server call, no use counted).
+	sealedW := make([][]byte, len(todo))
+	for i, t := range todo {
+		if len(t.rewraps) > 0 {
+			var a []byte
+			a, sealedW[i] = c.cfg.Cache.Parts(t.g.ID)
+			secmem.Wipe(a)
+		}
+	}
+	defer func() {
+		for _, w := range sealedW {
+			secmem.Wipe(w)
+		}
+	}()
 	err := c.cfg.Keys.With(func(id *identity.Identity) error {
 		var fp *groupkey.Private
 		if len(todo) > 0 {
@@ -823,7 +906,18 @@ func (s *session) keyJob(st *teamlog.State, g teamlog.Group, j proto.GroupJob, d
 		}
 		check.WipeWith(wipeSeed)
 		for i, t := range todo {
-			rs, err := items.NewRewraps(t.ver, t.g, fp, t.rewraps, k, id)
+			if sealedW[i] != nil {
+				if err := checkRewrapped(t, fp, sealedW[i], id); err != nil {
+					if errors.Is(err, items.ErrSharesCorrupt) {
+						corruptErr = err
+					} else {
+						rewrapErr = err
+					}
+					failed = t
+					return err
+				}
+			}
+			rs, err := newRewraps(t.ver, t.g, fp, t.rewraps, k, id)
 			if err != nil {
 				rewrapErr, failed = err, t
 				return err
@@ -840,6 +934,15 @@ func (s *session) keyJob(st *teamlog.State, g teamlog.Group, j proto.GroupJob, d
 		return done, err
 	case openErr != nil:
 		return done, fmt.Errorf("%w: %w", errGroupSkip, c.wrapErr(from.Key, from.Wrap, openErr))
+	case corruptErr != nil:
+		var by [][32]byte
+		for _, r := range failed.rewraps {
+			by = append(by, r.Rewrapper)
+		}
+		return done, fmt.Errorf("%w: group %x rekey %d: %w: the shares of grant %x re-wrapped to the group key at rekey %d "+
+			"by %s (the key made by %s) do not open the version; nothing is re-wrapped onward (remove the member who sent "+
+			"bad data from the group, then request access again)", errGroupSkip, g.ID[:4], g.Rekey, corruptErr,
+			failed.g.ID[:8], j.From, c.namesText(by), c.namesText([][32]byte{from.Key.Generator}))
 	case rewrapErr != nil:
 		src := "the approvals by " + c.namesText(approversOf(failed.g))
 		if len(failed.rewraps) > 0 {
@@ -986,7 +1089,7 @@ func (s *session) classifyRewraps(st *teamlog.State, g teamlog.Group, from uint3
 				if err != nil {
 					return nil, skip("grant %x: malformed re-wrap: %v", id[:8], err)
 				}
-				r, err := items.VerifyRewrap(st, ig, fromKey, sr)
+				r, err := verifyRewrapAt(st, ig, fromKey, sr)
 				if err != nil {
 					return nil, skip("grant %x: a re-wrap (by %s): %v", id[:8], c.who(sr.Signer), err)
 				}

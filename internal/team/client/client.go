@@ -1817,11 +1817,11 @@ func (c *Client) useGrant(ctx context.Context, item [16]byte, minV uint64, picke
 		// wrap, fetched and opened now, wiped at once), so a key that does
 		// not open costs no use.
 		var a []byte
-		var rewrappers [][32]byte
+		var blame *groupBlame
 		wipeA := secmem.Wipe
 		if pick.Group != ([16]byte{}) {
 			wipeA = wipeSeed
-			if a, rewrappers, err = c.groupGrantKey(ctx, st, ver, grant); err != nil {
+			if a, blame, err = c.groupGrantKey(ctx, st, ver, grant); err != nil {
 				return nil, false, err
 			}
 		}
@@ -1871,7 +1871,7 @@ func (c *Client) useGrant(ctx context.Context, item [16]byte, minV uint64, picke
 		})
 		if err != nil {
 			wipeA(a)
-			return nil, false, c.corrupt(ctx, ver, grant, err, rewrappers)
+			return nil, false, c.corrupt(ctx, ver, grant, err, blame)
 		}
 		if pick.Cacheable() {
 			out.Cached = c.cfg.Cache.setParts(pick.GrantID, a, sealed)
@@ -1904,16 +1904,18 @@ func (c *Client) useGrant(ctx context.Context, item [16]byte, minV uint64, picke
 // share to the grantee (P2-20: one bad share gives the same failure).
 // Signatures attribute the bytes, not the fault, so all of them are named
 // and none is blamed (final review, T8 m-1). For a group grant opened
-// through re-wraps, the re-wrappers are named too: each moved the shares
-// to the newer group key (T7-3). Any other error is returned as it is.
-func (c *Client) corrupt(ctx context.Context, ver items.Version, grant items.Grant, err error, rewrappers [][32]byte) error {
+// through re-wraps, the re-wrappers are named too, each of whom moved the
+// shares to the newer group key (T7-3), and for any group grant the
+// generator of the group key the shares were opened with (T8-3). Any other
+// error is returned as it is.
+func (c *Client) corrupt(ctx context.Context, ver items.Version, grant items.Grant, err error, blame *groupBlame) error {
 	if !errors.Is(err, ErrSharesCorrupt) || c.life.Err() != nil {
 		return err
 	}
 	names := c.namesText
 	var moved string
-	if len(rewrappers) > 0 {
-		moved = fmt.Sprintf(", a share re-wrapped to the group key by %s", names(rewrappers))
+	if blame != nil {
+		moved = blame.text(c)
 	}
 	var made string
 	if grant.Epoch == 0 {
@@ -1931,6 +1933,23 @@ func (c *Client) corrupt(ctx context.Context, ver items.Version, grant items.Gra
 		"the grant's approvers %s (the signatures show who sent which bytes, not which bytes were wrong); an admin must write a "+
 		"fresh version from the credential's source (`coffer team edit`, rotating the credential if needed)",
 		ErrSharesCorrupt, grant.Epoch, ver.V, made, moved, names(approvers))
+}
+
+// groupBlame is who else made the bytes a group grant was opened with:
+// the re-wrappers of its shares (if any) and the generator of the group
+// key at that re-key count.
+type groupBlame struct {
+	rekey      uint32
+	rewrappers [][32]byte
+	generator  [32]byte
+}
+
+func (b *groupBlame) text(c *Client) string {
+	if len(b.rewrappers) > 0 {
+		return fmt.Sprintf(", a share re-wrapped to the group key at rekey %d by %s (the key made by %s)",
+			b.rekey, c.namesText(b.rewrappers), c.namesText([][32]byte{b.generator}))
+	}
+	return fmt.Sprintf(", the group key at rekey %d made by %s", b.rekey, c.namesText([][32]byte{b.generator}))
 }
 
 // namesText quotes the directory names of ids, sorted and joined with

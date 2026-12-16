@@ -256,18 +256,33 @@ func NewRewraps(ver Version, g Grant, from *groupkey.Private, fromRewraps []Rewr
 		return nil, err
 	}
 	defer wipeAll(shares)
-	th, mine := to.Hash(), wire.KeyID(me.Public().Sign)
 	out := make([]wire.Signed, 0, len(shares))
 	for i, app := range g.Approvals {
-		sealed, err := identity.SealTo(to.Public, rewrapInfo(&ver, g.ID, app.Approver, to.Rekey, th), shares[i])
+		s, err := SealRewrap(ver, g, app.Approver, to, shares[i], me)
 		if err != nil {
 			return nil, err
 		}
-		r := Rewrap{TeamID: ver.TeamID, GrantID: g.ID, ItemID: ver.ItemID, V: ver.V, Approver: app.Approver,
-			Group: g.Group, Rekey: to.Rekey, KeyHash: th, Rewrapper: mine, Sealed: sealed}
-		out = append(out, wire.Sign(me.Sign, DomainRewrap, r.Marshal()))
+		out = append(out, s)
 	}
 	return out, nil
+}
+
+// SealRewrap seals one share of the group grant g (approver's) to the
+// group key to as a re-wrap signed by me (NewRewraps' step). It checks
+// nothing about the share: a wrong one shows only when the shares are
+// combined and open the version (OpenVersion: ErrSharesCorrupt, T8-3).
+func SealRewrap(ver Version, g Grant, approver [32]byte, to groupkey.Key, share []byte, me *identity.Identity) (wire.Signed, error) {
+	if me == nil || !me.Public().Valid() {
+		return wire.Signed{}, fmt.Errorf("%w: bad identity", ErrMalformed)
+	}
+	th := to.Hash()
+	sealed, err := identity.SealTo(to.Public, rewrapInfo(&ver, g.ID, approver, to.Rekey, th), share)
+	if err != nil {
+		return wire.Signed{}, err
+	}
+	r := Rewrap{TeamID: ver.TeamID, GrantID: g.ID, ItemID: ver.ItemID, V: ver.V, Approver: approver,
+		Group: g.Group, Rekey: to.Rekey, KeyHash: th, Rewrapper: wire.KeyID(me.Public().Sign), Sealed: sealed}
+	return wire.Sign(me.Sign, DomainRewrap, r.Marshal()), nil
 }
 
 // VerifyRewrap checks a signed re-wrap of the group grant g to the key to
@@ -282,6 +297,22 @@ func NewRewraps(ver Version, g Grant, from *groupkey.Private, fromRewraps []Rewr
 //
 // g must come from ValidGrant and to from groupkey.VerifyKey, both on st.
 func VerifyRewrap(st *teamlog.State, g Grant, to groupkey.Key, s wire.Signed) (Rewrap, error) {
+	return verifyRewrap(st, g, to, s, false)
+}
+
+// VerifyOldRewrap is VerifyRewrap for a re-wrap to a key BELOW the group's
+// current re-key count (T8-3): every binding is checked the same (team,
+// grant, item, version, approver, group, rekey and key hash, the signer
+// the Rewrapper), but the Rewrapper need not be a current member of the
+// group (its signature is checked when it is still in the team). Nothing
+// vouches for the share: the caller checks that the combined shares open
+// the version (OpenVersion) where it holds W, and a corrupt one shows
+// there as ErrSharesCorrupt, attributed to the Rewrapper.
+func VerifyOldRewrap(st *teamlog.State, g Grant, to groupkey.Key, s wire.Signed) (Rewrap, error) {
+	return verifyRewrap(st, g, to, s, true)
+}
+
+func verifyRewrap(st *teamlog.State, g Grant, to groupkey.Key, s wire.Signed, old bool) (Rewrap, error) {
 	if st == nil || s.Domain != DomainRewrap {
 		return Rewrap{}, fmt.Errorf("%w: re-wrap domain", ErrMalformed)
 	}
@@ -306,8 +337,14 @@ func VerifyRewrap(st *teamlog.State, g Grant, to groupkey.Key, s wire.Signed) (R
 	if s.Signer != r.Rewrapper {
 		return Rewrap{}, fmt.Errorf("%w: re-wrap signed by someone other than its re-wrapper", ErrMalformed)
 	}
+	if old && to.Rekey >= grp.Rekey {
+		return Rewrap{}, fmt.Errorf("%w: a re-wrap at the group's current rekey %d must be by a current member", ErrNotInGroup, grp.Rekey)
+	}
 	m, ok := st.Members[r.Rewrapper]
-	if !ok || !grp.Members[r.Rewrapper] {
+	if old && !ok {
+		return r, nil // left the team: the bindings above and the open check vouch
+	}
+	if !ok || !old && !grp.Members[r.Rewrapper] {
 		return Rewrap{}, fmt.Errorf("%w: re-wrapper %x", ErrNotInGroup, r.Rewrapper)
 	}
 	if err := s.Verify(m.Public.Sign); err != nil {

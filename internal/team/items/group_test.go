@@ -800,3 +800,67 @@ func TestGroupNeedPolicyAboveEpoch(t *testing.T) {
 	}
 	openGroup(t, b.Version, g, p, nil, "k above K")
 }
+
+// TestVerifyOldRewrap (T8-3): a re-wrap to a key below the group's
+// current rekey passes without its re-wrapper in the group, with every
+// binding still checked (and its signature while the re-wrapper is in the
+// team); at the current rekey it is refused, and SealRewrap seals a share
+// as NewRewraps does.
+func TestVerifyOldRewrap(t *testing.T) {
+	c := newChain(t)
+	ver := c.b.Version
+	st3 := changeGroup(c.st2, testGroup, func(g *teamlog.Group) { delete(g.Members, kid(c.gw.m1)); g.Rekey = 3 })
+	if _, err := VerifyRewrap(st3, c.g, c.k1, c.sr1[0]); !errors.Is(err, ErrNotInGroup) {
+		t.Fatalf("VerifyRewrap by a re-wrapper who left: %v", err)
+	}
+	r, err := VerifyOldRewrap(st3, c.g, c.k1, c.sr1[0])
+	if err != nil || r.Rewrapper != kid(c.gw.m1) {
+		t.Fatalf("VerifyOldRewrap: %+v %v", r, err)
+	}
+	// m3, outside the group, re-wraps at rekey 1: refused while rekey 1 is
+	// current, accepted by VerifyOldRewrap once the group is past it.
+	out, err := NewRewraps(ver, c.g, c.p0m3, nil, c.k1, c.gw.m3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyOldRewrap(c.st1, c.g, c.k1, out[0]); !errors.Is(err, ErrNotInGroup) {
+		t.Errorf("an outsider's re-wrap at the current rekey: %v", err)
+	}
+	if _, err := VerifyOldRewrap(c.st2, c.g, c.k1, out[0]); err != nil {
+		t.Errorf("an outsider's re-wrap at an older rekey: %v", err)
+	}
+	x := c.r1[0]
+	x.KeyHash[0] ^= 1
+	if _, err := VerifyOldRewrap(st3, c.g, c.k1, wire.Sign(c.gw.m1.Sign, DomainRewrap, x.Marshal())); !errors.Is(err, ErrNoGrant) {
+		t.Errorf("a wrong key hash: %v", err)
+	}
+	bad := c.sr1[0]
+	bad.Sig = append([]byte(nil), bad.Sig...)
+	bad.Sig[0] ^= 1
+	if _, err := VerifyOldRewrap(st3, c.g, c.k1, bad); !errors.Is(err, ErrMalformed) {
+		t.Errorf("a bad signature by a member still in the team: %v", err)
+	}
+	// A garbage share sealed with every binding right verifies, combines,
+	// and fails only on the version: ErrSharesCorrupt.
+	var forged []Rewrap
+	for _, app := range c.g.Approvals {
+		share := append([]byte{1 + byte(len(forged))}, bytes.Repeat([]byte{0x5a + byte(len(forged))}, 32)...)
+		s, err := SealRewrap(ver, c.g, app.Approver, c.k1, share, c.gw.m1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fr, err := VerifyOldRewrap(st3, c.g, c.k1, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		forged = append(forged, fr)
+	}
+	a, err := GroupGrantKey(ver, c.g, c.p1m2, forged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer secmem.Wipe(a)
+	if _, err := OpenVersion(ver, a, c.b.Version.W); !errors.Is(err, ErrSharesCorrupt) {
+		t.Fatalf("forged shares: %v", err)
+	}
+}
