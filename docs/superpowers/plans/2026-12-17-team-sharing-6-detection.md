@@ -62,6 +62,10 @@ not committed), unless a P6 ruling replaces one.
 
 ## Rulings
 
+The pre-flight scan (`.superpowers/sdd/2026-12-17-team-sharing-6-detection/preflight.md`,
+findings F1–F28, all accepted) is folded into the tasks below; each
+change names its finding.
+
 The rulings are spec §21 (P6-1 to P6-21). The plan applies them and does
 not restate them. Two more rulings, made while writing the plan, cover
 only how the plan is carried out:
@@ -195,13 +199,15 @@ with it:
    Task 3 `TestChainCrashBetweenRecordAndResponse`.
 2. **An alert flood, then the real act.** A member who sends 10 000
    requests, or one source knocking a million times, must give each
-   admin at most one alert per (rule, scope, subject, item) per hour for
+   admin at most one alert per (rule, scope, subject, item, source) per hour for
    the rate rules, and never more than 256 waiting. An insider who fills
    the quota on purpose (for example 300 requests for a known decoy) must
    not hide what they do next: at the cap the oldest waiting alert is
-   evicted, never the new one, and the next alert carries the dropped
-   count. Requests and approvals are still delivered. Tests: Task 5
-   `TestAlertDedupeAndCap`, `TestAlertFloodThenAct`, Task 7
+   evicted, never the new one, and every later alert carries the
+   cumulative dropped count. Requests and approvals are still delivered,
+   and an alert never evicts them at a full mailbox. Tests: Task 5
+   `TestAlertDedupeAndCap`, `TestAlertFloodThenAct`,
+   `TestAlertFullMailbox`, Task 7
    `TestRefusalFloodBounded`.
 3. **A decoy tips off or leaks.** A member must not be able to tell a
    decoy from a normal item: not by listing, requesting, fetching or the
@@ -262,6 +268,12 @@ with it:
   - `func LeafHash(rec []byte) [32]byte` = `merkle.LeafHash(rec)`.
   - `type Ref struct{ Shard [32]byte; Size uint64; Root [32]byte }`,
     with `Marshal` / `UnmarshalRef` (72 bytes).
+  - `type Flag struct{ Item [16]byte; V uint64; Scope string; Reason uint8; Member [32]byte; Time int64 }`
+    with `Marshal` / `UnmarshalFlag`, and the reasons `FlagReleased` 1,
+    `FlagAdminReleased` 2, `FlagAdminK1` 3, `FlagGroupGrant` 4 (used by
+    Task 10). It lives here, not in `store` or `proto`: `store` imports
+    `proto`, so `proto` cannot name a store type (F10). Both `store` and
+    `proto` import `chain`.
   - `type Filter struct{ By uint8; Item [16]byte; Member [32]byte; Scope string; Since int64 }`,
     with `ByItem` 1, `ByMember` 2, `ByScope` 3,
     `func (f Filter) Match(r Record) bool`, and `Marshal` /
@@ -273,9 +285,13 @@ with it:
     `chain/<num(i)>`, one per record.
 
 - [ ] **Step 1: Write the failing tests**
-  - `TestRecordRoundTrip`: every kind round-trips. The encoding starts
-    with `"coffer-chain-v1"`. `LeafHash` differs from
-    `merkle.LeafHash` of the same bytes without the label.
+  - `TestRecordRoundTrip`: every kind round-trips, and the encoding
+    starts with `"coffer-chain-v1"`.
+  - `TestLeafDomainSeparation` (F20): for every log kind 1–17, the first
+    byte of `teamlog.Entry.Marshal()` (its kind) differs from the
+    label's first byte `'c'` (0x63), so no chain record encoding can
+    equal a log entry encoding and no chain leaf equals a log leaf.
+  - `TestFlagRoundTrip`, and `FuzzUnmarshalFlag`.
   - `TestRecordRefuses`: kind 0 and kind 16, a 129-byte scope, a
     16 KiB + 1 body, and one trailing byte all give an error.
   - `TestFilterMatch`: `ByItem`, `ByMember` (on `Actor` or `Subject`, so a
@@ -290,8 +306,10 @@ with it:
   - Store `TestChainAtomic`: kill points through `testHook` after the
     temp write, the fsync and the rename. A re-opened store holds either
     the whole record or none.
-  - Store `TestChainCorruptRefused`: a record file changed on disk makes
-    `Open` fail with `ErrCorrupt`. It is never skipped.
+  - Store `TestChainCorruptRefused`: a record file changed on disk so
+    that it no longer decodes makes `Open` fail with `ErrCorrupt`. It is
+    never skipped. (A change that still decodes is caught by the head
+    check of Task 2, F12.)
 - [ ] **Step 2: Run** `go test ./internal/team/chain/ ./internal/team/store/`
   and see them fail.
 - [ ] **Step 3: Implement.** The store reads `chain/` in index order at
@@ -319,9 +337,14 @@ with it:
     only in this task);
   - `internal/team/witness/witness.go`: `cosign` checks the chains;
   - `internal/team/client/client.go`: head acceptance calls
-    `CheckChainGrowth` against the last accepted head.
+    `CheckChainGrowth` against the last accepted head;
+  - `internal/team/store/store.go` and `internal/team/store/chain.go`:
+    `Open` checks the chain against the stored head (F12).
 - Test:
   - `internal/team/teamlog/head_test.go` and `fuzz_test.go`;
+  - `internal/team/server/export_test.go`: the test-only append hook
+    (F11);
+  - `internal/team/store/chain_test.go`;
   - `internal/team/proto/proto_test.go` and the new `chain_fuzz_test.go`;
   - `internal/team/witness/witness_test.go`;
   - `internal/team/client/client_test.go`;
@@ -356,17 +379,31 @@ with it:
     request with `Indices` gets `CodeRefused`. While a handover is
     pending, an outgoing witness's `Size` is capped at the chain size of
     the handover candidate, as R31 caps its log reads.
+  - Store (F12): at `Open`, when the stored published head (`Head()`)
+    has a chain ref, the store computes `merkle.Root` of its first
+    `ref.Size` records and compares it with `ref.Root`. A shorter chain or
+    a different root fails `Open` with `ErrCorrupt`, before any witness
+    can see the changed chain and raise its permanent alarm.
+  - Test hook (F11): `func (s *Server) AppendChainForTest(r chain.Record) uint64`
+    in `server/export_test.go` appends to the store and to
+    `s.chainLeaves` under `s.mu`. Task 2's server and witness tests use
+    it; Task 3's `record` replaces it in production paths.
 
 - [ ] **Step 1: Write the failing tests**
+  - store `TestChainHeadMismatchRefused` (F12): a record file rewritten
+    with another valid record (it still decodes) makes `Open` fail with
+    `ErrCorrupt` when the stored head's chain ref covers it; a record
+    past the head's size is not checked here.
   - teamlog `TestTreeHeadChains`: round trip with 0, 1 and 256 refs.
     Unsorted or duplicate refs and 257 refs are refused.
     `CheckChainGrowth` accepts growth and a new shard. It refuses a
     shrink, a different root at the same size, and a missing shard.
   - teamlog `TestHeadChainNotANode`: a head whose ref shard is not a node
     of the state is refused by `CheckHead`.
-  - `FuzzUnmarshalTreeHead` (extended seeds) and
+  - `FuzzUnmarshalTreeHead` (new in `teamlog/fuzz_test.go`, F13),
     `FuzzUnmarshalChainProofs`, `FuzzUnmarshalChainProofsReq`.
-  - witness `TestWitnessChainGrows`: the chain grows 0 → 2 → 5 between
+  - witness `TestWitnessChainGrows` (records appended with
+    `AppendChainForTest`): the chain grows 0 → 2 → 5 between
     candidates. The witness fetches a consistency proof and co-signs
     each.
   - witness `TestWitnessChainForkAlarms`: a server fixture rewrites
@@ -398,7 +435,7 @@ with it:
   format) and see them pass.
 - [ ] **Step 5: Commit**
   ```bash
-  git add internal/team/teamlog internal/team/proto internal/team/server internal/team/witness internal/team/client
+  git add internal/team/teamlog internal/team/proto internal/team/server internal/team/witness internal/team/client internal/team/store/store.go internal/team/store/chain.go internal/team/store/chain_test.go
   git commit -m "feat(team): tree heads carry the shard chain; witnesses check it only grows" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   ```
 
@@ -409,10 +446,12 @@ with it:
   - `internal/team/server/chain.go`: `record`, the indexes, inclusion
     proofs with access control;
   - `internal/team/server/ops.go`: `putVersion`, `postRequest`,
-    `postApproval`, `completeGrant`, `fetchW`, `revokeGrant`,
-    `postAudit` and `getVersion`;
-  - `internal/team/server/groups.go`: `putGroupKey`, `putGroupWraps` and
-    `putRewraps`;
+    `postApproval`, `completeGrant`, `fetchW`, `revokeGrant` (gains its
+    actor, F26), `revoke` and `postAudit`, and `getVersion`;
+  - `internal/team/server/server.go`: `handleLocked`'s dispatch returns
+    the new `PostAudit` and `PutVersion` responses (F16);
+  - `internal/team/server/groups.go`: `putGroupKey`, `putGroupWraps`,
+    `putRewraps`, and `tickGroups`' call of `revokeGrant`;
   - `internal/team/proto/proto.go`: the `GetVersion` response becomes
     `VersionResp`, and the `PostAudit` and `PutVersion` responses become
     `Index`;
@@ -445,37 +484,51 @@ with it:
 
     `fetchW` records after `RecordRelease` and before sealing. If the
     record fails, `W` is not sent. The use stays counted (fail closed).
+  - `revokeGrant(g store.Grant, actor [32]byte)` (F26): the `revoke`
+    handler passes the caller, `tickGroups` (P3-19) and every other
+    server-side revocation pass `s.nodeID`.
   - `proto.VersionResp{Signed []byte; Chain uint64}` (strict decoder),
     with `Chain` the index of that version's `KindVersion` record.
     `PostAudit` and `PutVersion` answer `proto.Index{Index}`.
   - `TypeChainProofs` with `Indices`: each index is served with its leaf
-    and proof only when the caller may read it (P6-7):
+    and proof only when the caller may read it (P6-7 as amended, F2):
     - a member: records whose `Actor` or `Subject` it is, and `KindVersion` records of
-      items of its scopes;
+      items of its scopes, **except** `KindAlert`, `KindSetting`,
+      `KindFlag` and another member's `KindBadReport`, which only admins
+      of their scope (team admins for scope "") read, even when they
+      name the member. Task 8 adds the decoy rule for `KindVersion`;
     - a scope admin: every record whose `Scope` it administers;
     - a team admin: every record;
-    - a witness: none (`CodeRefused`).
+    - a witness: none (`CodeRefused` for the whole request).
 
-    An index the caller may not read gets `CodeNotFound`, the same as an
-    index that does not exist.
+    `func (s *Server) canRead(id [32]byte, r chain.Record) bool` holds
+    this rule, for Tasks 8 and 11. An index the caller may not read, or
+    that does not exist, is **left out of `Records`**; it is never a
+    request error (F27). The answer lists the indices it holds.
 
 - [ ] **Step 1: Write the failing tests** (the `fx` fixture)
   - `TestChainRecordsActions`: one flow (version, request, approval,
     complete, release, revoke, audit event) leaves records of exactly
     these kinds, in this order. Each has its actor, item, version and
     grant. The digests match the signed objects.
-  - `TestChainRecordFailRefuses`: a store hook fails `AppendChain` during
-    `fetchW`. The caller gets `CodeInternal` and no sealed `W`. The
-    grant's `Uses` rose by one. A retry after the hook clears works.
+  - `TestChainRecordFailRefuses`: on an unlimited grant (`Uses` 0, F28),
+    a store hook fails `AppendChain` during `fetchW`. The caller gets
+    `CodeInternal` and no sealed `W`. The grant's use count rose by one.
+    A retry after the hook clears works.
+  - `TestRevokeActor` (F26): a scope admin's revocation records that
+    admin as `Actor`; a P3-19 revocation by `tickGroups` records
+    `s.nodeID`.
   - `TestChainCrashBetweenRecordAndResponse` (Review Focus 1): a hook
     stops the server after the release record. Reopened, the chain holds
     the record, `Releases` holds the release, and the next candidate
     head's chain covers it.
   - `TestChainProofsAccess`: member M reads its own event record and the
-    version record of its scope's item. It gets `CodeNotFound` for
-    another member's event, for an index past the end, and for a version
-    of another scope. A scope admin reads every record of its scope. A
-    witness gets `CodeRefused`.
+    version record of its scope's item, in one request that also asks
+    for another member's event, an index past the end and a version of
+    another scope: those three are left out of `Records` and the
+    request succeeds (F27). An alert, setting and flag record naming M
+    are left out too (F2). A scope admin reads every record of its
+    scope. A witness gets `CodeRefused`.
   - `TestVersionRespChain`: `GetVersion` returns the index of the
     version's record, and `chain.Unmarshal` of that leaf has `KindVersion`
     with the same item and version.
@@ -528,12 +581,15 @@ with it:
     actor (or item and version) and digest match, and its proof verifies
     against `ref.Root`.
   - A receipt is **missing** in either case:
-    - a covered index answers with another record, a failed proof, or
-      `CodeNotFound`;
+    - a covered index is answered with another record or a failed
+      proof, or is left out of the answer (F27);
     - it is not covered more than `ReceiptGrace` after `Made`, by a head
       the client accepted as fresh.
 
-    An offline or failed sync changes nothing (Review Focus 4).
+    An offline or failed sync changes nothing (Review Focus 4). A sync
+    that applies a log entry taking this member out of a scope drops its
+    receipts for that scope's items before checking (F27): the server
+    may no longer show them, and that is not a missing record.
   - `SyncResult` gains `Confirmed int`, `Missing []Receipt` and
     `Changes []string`. `Changes` is one line per applied log entry that
     added or removed this member's scope membership, group membership,
@@ -559,8 +615,11 @@ with it:
     so no head is accepted. Nothing is missing. The first sync after
     that confirms the receipt.
   - `TestReceiptForgedRecord`: a server fixture answers the index with
-    another member's record, or with a valid leaf and a wrong proof. The
-    receipt is missing.
+    another member's record, with a valid leaf and a wrong proof, or
+    leaves the covered index out. The receipt is missing in each case.
+  - `TestReceiptsScopeLeft` (F27): M leaves scope `ops` with a
+    pending `ops` version receipt; the sync that applies the removal
+    drops it, and nothing is missing.
   - `TestReceiptsBounded`: 4097 receipts keep the newest 4096, and the
     drop is reported once.
   - `FuzzDecodeReceipts`.
@@ -589,6 +648,8 @@ with it:
   - `internal/team/client/alerts.go`: `VerifyAlert`.
 - Modify:
   - `internal/team/proto/proto.go`: `CriticalMail` includes `MailAlert`;
+  - `internal/team/store/store.go`: `EvictOldestFrom`, and
+    `DeliverFrom`'s full-mailbox rule for `MailAlert` (F7, F8);
   - `internal/team/server/ops.go`: `appendEntry` raises `stuck-tier`;
   - `internal/team/client/client.go`: `processMail`;
   - `internal/team/client/codec.go`: `Inbox.Alerts`;
@@ -596,6 +657,7 @@ with it:
   - `internal/agent/team.go`: audit at receipt, and op `team-alerts`;
   - `internal/cli/team.go`: `team alerts [--clear]`.
 - Test: `internal/team/proto/alert_test.go` and `alert_fuzz_test.go`,
+  `internal/team/store/store_test.go`,
   `internal/team/server/alerts_test.go`,
   `internal/team/client/alerts_test.go`, `internal/agent/team_test.go`
   and `internal/cli/team_test.go`.
@@ -615,27 +677,41 @@ with it:
   - Server constants: `AlertCooldown = time.Hour`, `MaxHeldAlerts = 256`.
   - `func (s *Server) raise(a proto.Alert, cooldown bool)`, under `s.mu`:
     - With `cooldown` (the rate rules 1–5), it keys the alert on
-      (`Rule`, `Scope`, `Subject`, `Item`). Within `AlertCooldown` of the
+      (`Rule`, `Scope`, `Subject`, `Item`, `Source`): `Source` is in the
+      key so each refusing source gets its own alert (F5); the key table
+      is bounded by the 4096-source refusal table and by the members. Within `AlertCooldown` of the
       last alert with that key, it only counts the alert into
       `Suppressed`, which the next alert carries. Rules 7, 9, 10 and 11
       pass `false`: they are events, each raised once.
-    - It records a `KindAlert` record, whose `Body` is the signed alert.
-    - It signs the alert with `cfg.NodeKey` under `DomainAlert` and
+    - It records a `KindAlert` record, whose `Body` is the alert signed
+      with `Dropped` 0. If that record fails, the failure is logged and
+      the alert is still delivered: the action that triggered it is
+      already recorded (F22). `raise` returns nothing.
+    - It signs **one body per recipient** with `cfg.NodeKey` under
+      `DomainAlert` (F6), because `Dropped` differs per admin, and
       delivers it with `DeliverFrom(admin, s.nodeID, MailAlert, …,
-      critical true)` to each recipient. An admin already holding
-      `MaxHeldAlerts` from the node (`HeldFrom(admin, s.nodeID)`) first
-      loses its oldest waiting alert
+      critical true)`. An admin already holding `MaxHeldAlerts` from the
+      node (`HeldFrom(admin, s.nodeID)`) first loses its oldest waiting
+      alert
       (`func (s *Store) EvictOldestFrom(member, sender [32]byte, kind uint8) (bool, error)`),
-      never a request or approval and never the new alert. The server
-      counts the evictions per admin, and the next alert delivered to that
-      admin carries them in `Dropped` (P6-8). Every alert stays in the
-      chain, so `team report --scope` shows the dropped ones.
+      never a request or approval and never the new alert.
+    - `Dropped` is the **cumulative** number of alerts evicted or not
+      delivered for that admin since the server started (F6); it is kept
+      in memory and every later alert to that admin carries it.
+    - At a full mailbox (`MaxMailbox`), a `MailAlert` evicts only the
+      oldest `MailAlert` from the node; if the admin holds none, the
+      alert is not delivered and counts in `Dropped`. It never evicts a
+      request, approval or other mail (F7, P6-8). Other critical kinds
+      keep their existing rule.
+    - Every alert stays in the chain, so `team report --scope` shows the
+      dropped ones.
     - Recipients (`func (s *Server) alertRecipients(scope string) [][32]byte`):
       the scope's admins plus the team admins, or the team admins alone
       for `Scope` "".
     - A delivery failure is logged. The alert is not retried.
   - `stuck-tier`: `appendEntry` compares `old.Stuck()` with `ns.Stuck()`
-    and raises one alert per newly stuck (scope, tier), with
+    **after `AppendLog` succeeds** (F22: no alert for an entry that was
+    not appended) and raises one alert per newly stuck (scope, tier), with
     `Note` "tier sensitive: 1 admin, needs 2".
   - Client: `func (c *Client) VerifyAlert(body []byte) (Alert, error)`.
     The signer must be the key of a node of the verified state with role
@@ -665,7 +741,18 @@ with it:
   - server `TestAlertFloodThenAct` (Review Focus 2): 300 event alerts
     (`cooldown` false) fill the quota, then one `request-burst` alert is
     raised. Each admin holds 256 alerts, the `request-burst` one among
-    them, with `Dropped` 45. The chain holds all 301.
+    them, with `Dropped` 45 (cumulative, F6). Two admins with different
+    eviction counts get bodies with different `Dropped`, each with a
+    valid signature. The chain holds all 301, each with `Dropped` 0.
+  - store `TestAlertFullMailbox` (F7): a mailbox at `MaxMailbox` (lowered
+    in the test) of requests only: an alert is not delivered and no
+    request is evicted; with one older alert held, that alert is evicted
+    instead.
+  - server `TestAlertRecordFailStillDelivered` (F22): a store hook fails
+    the `KindAlert` record; the alert is still delivered and the
+    failure logged.
+  - server `TestStuckTierNotAlertedOnFailedAppend` (F22): a hook fails
+    `AppendLog` for a removal that would make a tier stuck; no alert.
   - server `TestAlertRecipients`: a scope alert reaches the scope's
     admins and the team admins, and never a plain member. A scope-less
     alert reaches only the team admins.
@@ -685,7 +772,7 @@ with it:
 - [ ] **Step 4: Run** the same packages and see them pass.
 - [ ] **Step 5: Commit**
   ```bash
-  git add internal/team/proto internal/team/server internal/team/client internal/audit/audit.go internal/agent/team.go internal/agent/team_test.go internal/cli/team.go internal/cli/team_test.go
+  git add internal/team/proto internal/team/server internal/team/client internal/team/store/store.go internal/team/store/store_test.go internal/audit/audit.go internal/agent/team.go internal/agent/team_test.go internal/cli/team.go internal/cli/team_test.go
   git commit -m "feat(team): signed, capped alerts to scope admins; stuck tiers alerted" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   ```
 
@@ -698,8 +785,9 @@ with it:
   - `internal/team/store/settings.go`;
   - `internal/team/server/settings.go`;
   - `internal/team/client/settings.go`.
-- Modify: `internal/team/server/server.go` (types 41–42 allowed for
-  members, and `load`), `internal/agent/team.go` and
+- Modify: `internal/team/proto/proto.go` (`maxBody` for 41–42, F16),
+  `internal/team/server/server.go` (types 41–42 in `allowed` and the
+  dispatch, and `load`), `internal/agent/team.go` and
   `internal/cli/team.go`.
 - Test: `internal/team/proto/setting_test.go` and
   `setting_fuzz_test.go`, `internal/team/store/settings_test.go`,
@@ -756,8 +844,10 @@ with it:
       (decoy) or 2 team admins (rules), checked on the server's current
       state.
     - The same body signed by another eligible admin counts toward
-      `Need`. A different body at the same `Seq` gets `CodeConflict`
-      "another change is waiting: see coffer team alerts rules".
+      `Need`. A different body at the same `Seq` gets `CodeRefused`
+      "another change is waiting: see coffer team alerts rules" (F21:
+      not `CodeConflict`, which is retryable and reads "changed during
+      confirmation").
     - A pending setting lives `PendingLife` and is kept in memory (P6-22).
     - On apply, the store keeps the body and its signatures
       (`store.PutSetting(kind uint8, target [16]byte, body []byte, sigs [][]byte) error`,
@@ -801,14 +891,16 @@ with it:
   - agent `TestAgentLooseningRefusedBeforePrompt`: 0 prompts.
   - proto `TestCheckRules`: the defaults pass. Each bound ±1 is checked.
     A missing rule, a duplicate rule, rule 6 and a non-zero field that
-    the table does not list are each refused. Plus `FuzzUnmarshalSetting`
-    and `FuzzUnmarshalSettingList`.
+    the table does not list are each refused. Plus `FuzzUnmarshalSetting`,
+    `FuzzUnmarshalSettingList`, `FuzzUnmarshalSettingsReq` and
+    `FuzzUnmarshalSettingResult` (F14).
   - server `TestSettingTwoAdmins`:
     - one team admin's rules setting is pending (1 of 2);
     - the same admin again stays at 1 of 2;
     - a second team admin applies it;
     - a scope admin who is not a team admin is refused;
-    - a different body at the same `Seq` gets `CodeConflict`;
+    - a different body at the same `Seq` gets `CodeRefused` with "another
+      change is waiting", and the client does not retry (F21);
     - an old `Seq` replayed is refused.
   - server `TestSettingPendingExpires`: after `PendingLife` the pending
     setting is gone. After a restart it is gone too (P6-22).
@@ -839,17 +931,24 @@ with it:
   - `internal/team/server/detect.go`: rules 1–5;
   - `internal/team/items/deny.go`.
 - Modify:
-  - `internal/team/proto/proto.go`: `TypeDeny` (40);
+  - `internal/team/proto/proto.go`: `TypeDeny` (40) and its `maxBody`;
+  - `internal/team/store/store.go`: `EachGrant` (moved here from Task 10,
+    F9);
   - `internal/team/server/ops.go`: `postRequest` → `noteRequest`,
     `fetchW` → `noteRelease`, and the new `deny`;
-  - `internal/team/server/server.go`: `load` builds the release history,
-    and `tickLocked` flushes refusals;
+  - `internal/team/server/server.go`: `allowed` and the dispatch for 40,
+    `RotationWindow` (moved here from Task 10, F9), `load` builds the
+    release history, and `tickLocked` flushes refusals;
   - `internal/team/transport/listen.go`: `ListenOptions.OnRefuse`;
   - `cmd/coffer-server/main.go`: `serve` passes `srv.NoteRefusal`;
   - `internal/team/client/client.go`: `Deny`;
-  - `internal/agent/team.go`: `opTeamDeny` tells the server.
+  - `internal/agent/team.go`: `opTeamDeny` tells the server;
+  - `internal/cli/team.go`: the deny output (F15).
 - Test: `internal/team/server/detect_test.go`,
-  `internal/team/items/deny_test.go`,
+  `internal/team/items/deny_test.go` and `fuzz_test.go`
+  (`FuzzSignedObjects` gains `Deny`, F14),
+  `internal/team/store/store_test.go` (`TestEachGrant`),
+  `internal/cli/team_test.go` (`TestTeamDenyNotTold`),
   `internal/team/transport/transport_test.go`,
   `internal/team/transport/silence_test.go`,
   `internal/agent/team_test.go` and `cmd/coffer-server/main_test.go`.
@@ -857,6 +956,10 @@ with it:
 **Interfaces:**
 - Consumes: Task 5's `raise` and Task 6's `s.rules`.
 - Produces:
+  - `func (s *Store) EachGrant(f func(Grant) bool)` (complete and pending,
+    from the in-memory grant index) and, in `server`,
+    `const RotationWindow = 90 * 24 * time.Hour` (F9). Task 10 consumes
+    both.
   - `type Deny struct{ TeamID, RequestID, ItemID [16]byte; Scope string; Requester [32]byte }`,
     with `const DomainDeny = "item/deny"`,
     `func NewDeny(id *identity.Identity, d Deny) (wire.Signed, error)` and
@@ -912,8 +1015,10 @@ with it:
 
 - [ ] **Step 1: Write the failing tests** (thresholds lowered through a
   rules setting, and time through `Config.Now`)
-  - `TestRequestBurst`: 3 requests in 10 minutes with `N` 3 raise one
-    alert to `ops`'s admins. 2 requests do not.
+  - `TestRequestBurst`: the rules setting lowers `N` to 3 and leaves
+    `Window` at its 1-hour default (a shorter window is a loosening,
+    refused by Task 6; F1). 3 requests in 10 minutes raise one alert to
+    `ops`'s admins. 2 requests do not.
   - `TestAfterDenial`: two admins deny M's request for `db`, then M
     requests `db` again and one `after-denial` alert names M and `db`. A
     request for another item raises nothing.
@@ -935,9 +1040,14 @@ with it:
     stage, after close. A rate-limited connection does not call it.
   - silence `TestOnRefuseStaysSilent`: with a callback set, a garbage
     knock still reads 0 bytes and closes within its deadline.
-  - `TestRefusalFloodBounded` (Review Focus 2): 100 000 refusals from
-    5000 sources keep the table at 4096. Each source over `N` raises one
-    alert to the team admins, and the tick takes under 50 ms.
+  - `TestRefusalFloodBounded` (Review Focus 2, F5): 100 000 refusals
+    from 5000 sources keep the table at 4096. Each source over `N` raises
+    its own alert (the cooldown key holds `Source`); each admin holds at
+    most 256 alerts, and `Dropped` plus the held ones account for every
+    raised alert. The tick takes under 50 ms.
+  - store `TestEachGrant`: lists complete and pending grants once each.
+  - CLI `TestTeamDenyNotTold` (F15): with Data `server` `not told`, the
+    CLI prints "Request denied (the server was not told: offline)".
   - agent `TestAgentDenyTellsServer`: with the server up, Data `server`
     is `told`. With it down, the deny still drops the request and says
     `not told`.
@@ -949,7 +1059,7 @@ with it:
 - [ ] **Step 4: Run** the same packages and see them pass.
 - [ ] **Step 5: Commit**
   ```bash
-  git add internal/team internal/agent/team.go internal/agent/team_test.go cmd/coffer-server
+  git add internal/team internal/agent/team.go internal/agent/team_test.go internal/cli/team.go internal/cli/team_test.go cmd/coffer-server
   git commit -m "feat(team): alert rules for request bursts, unusual hours, late uses, repeat requests and refused connections" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   ```
 
@@ -958,13 +1068,18 @@ with it:
 **Files:**
 - Modify:
   - `internal/team/server/settings.go`: applying a decoy setting;
-  - `internal/team/server/ops.go`: `listItems`, `postRequest`,
-    `postApproval`, `fetchW` and `getVersion` call `noteDecoy`;
+  - `internal/team/server/pending.go`: `listItems` (it lives there, F16);
+  - `internal/team/proto/pending.go`: `ItemInfo.Decoy` and its codec
+    (F16);
+  - `internal/team/server/ops.go`: `postRequest`, `postApproval`,
+    `fetchW` and `getVersion` call `noteDecoy`;
+  - `internal/team/server/chain.go`: `canRead`'s decoy rule (F2);
   - `internal/team/client/settings.go`: `Decoys`;
   - `internal/agent/team.go`: ops `team-decoy-set` and `team-decoys`;
   - `internal/cli/team.go`: `team decoy mark|unmark SCOPE/NAME` and
     `team decoys [SCOPE]`.
 - Test: `internal/team/server/decoy_test.go` (new),
+  `internal/team/proto/proto_test.go` (`ItemInfo` round trip),
   `internal/team/client/settings_test.go`, `internal/agent/team_test.go`
   and `internal/cli/team_test.go`.
 
@@ -978,6 +1093,17 @@ with it:
     "request", "approval", "release" or "version fetch") with
     `raise(a, false)`: each request and each use is raised at once,
     never suppressed.
+  - Approvals (F4): approvers are always scope admins, so `postApproval`
+    tests the **grantee** instead: it calls `noteDecoy(grantee, item,
+    "approval", now)`, which raises when the grantee is not an admin of
+    the scope (`Subject` = grantee). For a group grant the grantee is the
+    requester.
+  - Chain reads (F2): `canRead` lets a member who is not an admin of the
+    scope read a decoy's `KindVersion` record only once a `decoy` alert
+    names that member for that item (so its own fetch receipt still
+    confirms, and no decoy-only "missing" appears); otherwise the index
+    is left out as any unreadable one. `KindAlert` and `KindSetting`
+    records stay admin-only (Task 3).
   - `listItems` leaves decoys out for every caller who is not an admin
     of the item's scope. For the scope's admins it includes them with
     `ItemInfo.Decoy` true (a format change of `ItemInfo`, every caller in
@@ -1003,7 +1129,11 @@ with it:
       known.
   - CLI: `team decoy mark SCOPE/NAME` and `team decoy unmark SCOPE/NAME`
     ("a second admin of SCOPE runs the same command"), and
-    `team decoys [SCOPE]`.
+    `team decoys [SCOPE]`. `team decoy mark` warns, before its prompt,
+    when the item has a version older than its decoy setting would be
+    (members may already have listed it, and its leaving their list can
+    tell them, F23): "members may have seen this item in their list; it
+    will disappear from it".
 
 - [ ] **Step 1: Write the failing tests**
   - `TestDecoyMarkTwoAdmins`: the mark applies with 2 admins of `ops`,
@@ -1015,14 +1145,23 @@ with it:
     (Seq + 1, 2 admins) the member sees it again and the flag is false.
   - CLI `TestTeamListHidesDecoys`: `team list` on an admin leaves the
     decoy out, and `team edit ops/bait --from x` still resolves it.
-  - `TestDecoyAlerts`: a member's request, an approval of it, a release
-    and a `GetVersion` each raise one `decoy` alert at once to `ops`'s
-    admins, with no suppression. An admin of `ops` fetching the version
-    raises none.
+  - `TestDecoyAlerts` (driving the server ops directly, F24): a
+    member's request, an admin's approval of it (alert on the grantee,
+    F4), a release and a `GetVersion` each raise one `decoy` alert at
+    once to `ops`'s admins, with no suppression. An admin of `ops`
+    fetching the version, or approving a grant to another admin, raises
+    none. (Through the client, `team request` also calls `GetVersion`,
+    so it raises two.)
   - `TestDecoyNoTipOff` (Review Focus 3): the same request flow against a
     decoy and against a normal item gives the requester equal response
     types and codes, and equal mail kinds and counts. The requester's
-    mailbox never holds a `MailAlert`.
+    mailbox never holds a `MailAlert`. Chain reads (F2): before any alert
+    names it, the requester's `TypeChainProofs` for the decoy's version
+    record leaves it out exactly as for another scope's version, and its
+    reads of the request's `KindAlert` record are left out too; after the
+    alert, its own version receipt confirms.
+  - CLI `TestTeamDecoyMarkWarns` (F23): marking an item with an existing
+    version prints the warning before the prompt.
   - `TestDecoySettingsAdminsOnly` (Review Focus 3): a member's
     `TypeSettings` for `ops` decoys is empty, and the `setting-changed`
     alert reaches only `ops`'s admins.
@@ -1050,6 +1189,9 @@ with it:
     check it;
   - `internal/team/proto/report.go` (new): `BadReport` and
     `TypeReportBad` (43);
+  - `internal/team/proto/proto.go`: `maxBody` for 43 (F16);
+  - `internal/team/server/server.go`: `allowed` and the dispatch for 43
+    (F16);
   - `internal/team/server/groups.go`: `reportBad`;
   - `internal/team/client/groupjobs.go` and `client.go`: report a bad
     wrap or re-wrap; use refuses before `FetchW`.
@@ -1074,7 +1216,10 @@ with it:
     `ver.ACommit` in constant time (`subtle.ConstantTimeCompare`). They
     wipe `a` and return `ErrSharesCorrupt` on a mismatch. The client's
     use calls them **before** `FetchW`, so a bad set of shares costs no
-    use. The error names the approvers, re-wrappers and the key's
+    use. On a match, `a` is **wiped before the `FetchW` round trip**
+    (wipe before I/O) and rebuilt inside `Keys.With` after `W` arrives,
+    as the group path does today (M-1); the personal path gains the
+    same order (F17). The error names the approvers, re-wrappers and the key's
     generator, as P2-17 and T8-3a do.
   - `NewRewraps` combines the shares it opens (from the `from` key and
     `fromRewraps`), checks them against `ver.ACommit`, and wipes `a`
@@ -1139,6 +1284,9 @@ with it:
     once, naming its signer.
   - client `TestUseCorruptBeforeFetch`: a grant with wrong shares fails
     at use with `ErrSharesCorrupt`, and the server's `Uses` is unchanged.
+  - client `TestUseWipesBeforeFetch` (F17): a wipe hook shows the
+    personal and the group use wipe `a` before `FetchW` is sent, and the
+    use still opens the item.
 - [ ] **Step 2: Run** `go test ./internal/team/...` and see them fail.
 - [ ] **Step 3: Implement**, updating every fixture that builds a
   `Version` by hand.
@@ -1159,9 +1307,11 @@ with it:
   - `internal/team/server/rotation.go`;
   - `internal/team/proto/rotation.go`: `TypeRotateList` (44).
 - Modify:
+  - `internal/team/proto/proto.go`: `maxBody` for 44 (F16);
+  - `internal/team/server/server.go`: `allowed` and the dispatch for 44
+    (F16);
   - `internal/team/server/ops.go`: `appendEntry` writes the flags before
     `AppendLog`;
-  - `internal/team/store/store.go`: `EachGrant`;
   - `internal/team/teamlog/entry.go` and `state.go`: kinds 16 and 17;
   - `internal/team/client/client.go`: `RotateList`;
   - `internal/agent/team.go`: op `team-rotate-list`, and the
@@ -1175,20 +1325,18 @@ with it:
   `internal/agent/team_test.go` and `internal/cli/team_test.go`.
 
 **Interfaces:**
-- Consumes: Task 7's `s.rel`; `teamlog.State` before and after an entry;
-  the `BornK` value the item list carries (plan 2 follow-up); Task 3's
-  `record`.
+- Consumes: Task 7's `s.rel`, `store.EachGrant` and `RotationWindow`
+  (F9); Task 1's `chain.Flag` and its reasons (F10); `teamlog.State`
+  before and after an entry; the `BornK` value the item list carries
+  (plan 2 follow-up); Task 3's `record`.
 - Produces:
-  - `type Flag struct{ Item [16]byte; V uint64; Scope string; Reason uint8; Member [32]byte; Time int64 }`.
-    The reasons are `FlagReleased` 1 (the member obtained `W_v`),
-    `FlagAdminReleased` 2, `FlagAdminK1` 3 (a current version of their
-    scope with a `K` = 1 epoch) and `FlagGroupGrant` 4.
-    `const RotationWindow = 90 * 24 * time.Hour`.
-  - `func (s *Store) AddFlags(fs []Flag) error` writes one atomic file
-    per batch. `func (s *Store) Flags() []Flag`, and
-    `func (s *Store) EachGrant(f func(Grant) bool)` (complete and
-    pending).
-  - `func (s *Server) removalFlags(old, ns *teamlog.State, now time.Time) []store.Flag`
+  - The reasons, from `chain.Flag` (Task 1): `FlagReleased` 1 (the
+    member obtained `W_v`), `FlagAdminReleased` 2, `FlagAdminK1` 3 (a
+    current version of their scope with a `K` = 1 epoch) and
+    `FlagGroupGrant` 4.
+  - `func (s *Store) AddFlags(fs []chain.Flag) error` writes one atomic
+    file per batch, and `func (s *Store) Flags() []chain.Flag`.
+  - `func (s *Server) removalFlags(old, ns *teamlog.State, now time.Time) []chain.Flag`
     computes P6-16 for each key that left the team, an admin role, a
     group or a scope:
     - releases to them in `RotationWindow`, from Task 7's `s.rel` →
@@ -1210,7 +1358,8 @@ with it:
     capped at `4 + 128 + 1 + 1 + 4`, allowed for members only.
     The response is
     `RotateList{Flags []FlagView; More bool}`, where
-    `FlagView{Flag; Current uint64}` and at most 1024 flags fit a page.
+    `FlagView{chain.Flag; Current uint64}` and at most 1024 flags fit a
+    page.
     A flag is resolved when `Current > V`; `All` includes resolved ones.
     With `Released`, the server lists every (item, version, member) with
     a release in `RotationWindow`, from `s.rel`, with Reason 0. Callers see only the scopes they administer (team admins:
@@ -1231,7 +1380,7 @@ with it:
     and "re-versioned" for resolved flags.
 
 - [ ] **Step 1: Write the failing tests**
-  - store `TestFlagsAddReload`, `TestEachGrant`, and
+  - store `TestFlagsAddReload` and
     `TestCompleteGrantsNeverDropped`: revoke, group delete and scope
     delete leave a complete grant's releases readable (P6-16 retention).
   - server `TestRemovalFlagsMember`: M fetched `W` of `db` v1 and of
@@ -1252,7 +1401,8 @@ with it:
     for the caller's scopes only. A plain member gets an empty list.
   - teamlog `TestEmergencyStopNeedsKeys`: `Apply` and `CheckProposal`
     of kinds 16 and 17 give `ErrNeedsKeyCheck`.
-  - proto `FuzzUnmarshalRotateList`.
+  - proto `FuzzUnmarshalRotateList` and `FuzzUnmarshalRotateListReq`
+    (F14).
   - agent `TestEmergencyStopRefusedBeforePrompt`: the presence hook
     counts 0 prompts.
   - CLI `TestTeamRotateList`, `TestTeamEmergencyStopRefused`.
@@ -1275,8 +1425,10 @@ with it:
   - `internal/team/proto/records.go`: `TypeChainRecords` (39);
   - `internal/team/client/report.go`.
 - Modify: `internal/team/server/chain.go` (`chainRecords`),
-  `internal/agent/team.go` (ops `team-report` and `team-report-verify`)
-  and `internal/cli/team.go` (`team report`).
+  `internal/team/proto/proto.go` (`maxBody` for 39, F16),
+  `internal/team/server/server.go` (`allowed` and the dispatch for 39,
+  F16), `internal/agent/team.go` (ops `team-report` and
+  `team-report-verify`) and `internal/cli/team.go` (`team report`).
 - Test: `internal/team/server/chain_test.go`,
   `internal/team/client/report_test.go`,
   `internal/team/proto/records_fuzz_test.go`,
@@ -1293,8 +1445,9 @@ with it:
     `ChainRecordList{Head []byte; Records []proto.ChainLeaf; More bool}`.
     `Head` is the published co-signed head (`MarshalCoSigned`). Each
     leaf's proof is against its chain ref. A page holds at most 256
-    records or 512 KiB. Only records the caller may read (P6-7) and
-    that match the filter are returned, from the indexes.
+    records or 512 KiB. Only records the caller may read (`canRead`,
+    P6-7 as amended, F2) and that match the filter are returned, from
+    the indexes.
   - `type ReportBody struct{ TeamID [16]byte; Filter chain.Filter; Made int64; Head []byte; Records []proto.ChainLeaf }`
     with a strict codec, signed under `DomainReport = "team/report"`.
     `const MaxReportRecords = 65536`, `MaxReportBytes = 8 << 20`.
@@ -1316,9 +1469,12 @@ with it:
     resolved where known.
   - Agent ops:
     - `team-report`, with Args `by` (item, member or scope), `ref` and
-      `since`. It returns the report bytes (base64 in Data). There is no
-      presence prompt (it reads only what the admin may read), and it is
-      audited as `team-log` with Method "report by=… ref=… records=N";
+      `since`. It refuses a caller who is neither a team admin nor an
+      admin of some scope, before any request (F25: `VerifyReport` only
+      accepts an admin's report). It returns the report bytes (base64 in
+      Data). There is no presence prompt (it reads only what the admin
+      may read), and it is audited as `team-log` with Method
+      "report by=… ref=… records=N";
     - `team-report-verify` returns the decoded records.
   - CLI:
     - `team report (--item SCOPE/NAME | --member MEMBER | --scope SCOPE) [--since DUR] --out FILE`
@@ -1343,7 +1499,10 @@ with it:
     the client starts again and succeeds.
   - client `TestReportTooLarge`: more than `MaxReportRecords` gives the
     "narrow it" error.
-  - proto `FuzzUnmarshalChainRecordList`, `FuzzUnmarshalReportBody`.
+  - proto `FuzzUnmarshalChainRecordList`, `FuzzUnmarshalReportBody` and
+    `FuzzUnmarshalChainRecordsReq` (F14).
+  - agent `TestAgentReportNonAdminRefused` (F25): a plain member's
+    `team-report` is refused with no request sent;
   - agent `TestAgentReportAudited`; CLI `TestTeamReportFiles` (the
     output file is created new and private, and verifying it prints the
     records).
@@ -1379,11 +1538,14 @@ with it:
      shows `bait`, and `team decoys` on A shows it. A's
      `team edit ops/bait --from <item>` still works.
   4. M runs `team request <bait id> --for 1h --reason r`. The request
-     looks normal to M. Within two syncs, A's `team alerts` shows a
-     `decoy` alert naming M.
-  5. A and B each run `team alerts rules set request-burst --n 3 --window 10m`.
-     M then requests `db` three times, and A's `team alerts` shows
-     `request-burst`.
+     looks normal to M. Within two syncs, A's `team alerts` shows **at
+     least one** `decoy` alert naming M (the client's `GetVersion` and
+     the request each raise one; F24).
+  5. A runs `team alerts rules set request-burst --window 10m` and is
+     refused before any prompt (a shorter window is a loosening, P6-9;
+     F1). A and B each run `team alerts rules set request-burst --n 3`
+     (the window stays 1 hour). M then requests `db` three times, and
+     A's `team alerts` shows `request-burst`.
   6. A runs `team approve` for one `db` request, and M runs
      `team get ops/db --force`. After one more sync, M's `team status`
      shows "0 missing" and no pending receipts older than the head.
@@ -1398,7 +1560,13 @@ with it:
 - [ ] **Step 2: Run** `go test -tags e2e,testhooks ./e2e/ -run TeamDetection`
   and see it fail.
 - [ ] **Step 3: Fix what it finds** in the owning package, with a unit
-  test for each bug.
+  test for each bug. Each fix is its own commit, with its unit test,
+  staged by explicit path (F18):
+  ```bash
+  git add <the fixed file> <its test file>
+  git commit -m "fix(team): <what the e2e found>" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+  ```
+  Step 5's commit holds `e2e/team_test.go` only.
 - [ ] **Step 4: Run** `go test -tags e2e,testhooks ./e2e/ -run Team` and
   see every team e2e test pass.
 - [ ] **Step 5: Commit**
@@ -1431,10 +1599,18 @@ with it:
       - source addresses kept in memory only;
       - the witness alarm path;
       - false bad-wrap reports;
+      - alert records are chain records: a member who watches the chain
+        size in tree heads can see records appear that it cannot read,
+        for example after its own request of a decoy or a burst of
+        requests (F3);
     - §87 "Decoys" (P6-13):
       - who sees the marks;
       - the server host can tell decoys;
-      - responses do not tip off;
+      - responses do not tip off, but a decoy request adds records
+        (its alert) visible as chain size in the next tree head (F3);
+      - marking an existing item a decoy removes it from members' lists,
+        which a member who listed it before can notice; `team decoy
+        mark` warns, and new items make better decoys (F23);
       - a decoy found through the server's disk is not detected;
     - §88 "Rotation lists" (P6-16):
       - what each removal flags;
@@ -1471,7 +1647,8 @@ with it:
     - the e2e;
     - the race run.
   - `docs/superpowers/specs/2026-12-13-team-sharing-design.md`: only if
-    the build changed a ruling. Amend §21 and say so in the commit.
+    the build changed a ruling. Amend §21, add the spec path to Step 4's
+    `git add` (F19), and say so in the commit.
 - Test: none new.
 
 **Interfaces:**
@@ -1493,14 +1670,18 @@ with it:
     `FuzzUnmarshalChainProofsReq`, `FuzzUnmarshalVersionResp`,
     `FuzzDecodeReceipts`, `FuzzUnmarshalAlert`,
     `FuzzUnmarshalSetting`, `FuzzUnmarshalSettingList`,
+    `FuzzUnmarshalSettingsReq`, `FuzzUnmarshalSettingResult`,
     `FuzzUnmarshalBadReport`, `FuzzUnmarshalRotateList`,
-    `FuzzUnmarshalChainRecordList`, `FuzzUnmarshalReportBody`, and the
-    extended `FuzzUnmarshalTreeHead` and `FuzzSignedObjects`.
+    `FuzzUnmarshalRotateListReq`, `FuzzUnmarshalChainRecordsReq`,
+    `FuzzUnmarshalFlag`, `FuzzUnmarshalChainRecordList`,
+    `FuzzUnmarshalReportBody`, `FuzzUnmarshalTreeHead` (new in Task 2,
+    F13), and the extended `FuzzSignedObjects` (with `Deny`, F14).
 
   All green. Record the results in verification-status.
 - [ ] **Step 4: Commit**
   ```bash
   git add docs/security/known-limitations.md docs/security/verification-status.md
+  # plus docs/superpowers/specs/2026-12-13-team-sharing-design.md if §21 was amended (F19)
   git commit -m "docs(team): detection limits, auditor notes and verification status" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
   ```
 
@@ -1534,10 +1715,12 @@ with it:
 - **Type consistency:** these names are each defined in one task and used
   unchanged in later ones:
   - `chain.Record` (with `Actor` and `Subject`), `chain.Kind` and its constants, `chain.Ref`,
-    `chain.Filter`, `chain.MaxRefs`, `AppendChain`, `ChainLeaves` (T1);
+    `chain.Filter`, `chain.Flag` and its reasons, `chain.MaxRefs`,
+    `AppendChain`, `ChainLeaves` (T1);
   - `TreeHead.Chains`, `CheckChainGrowth`, `TypeChainProofs`,
-    `ChainProofsReq`, `ChainProofs`, `ChainLeaf`, `chainRef` (T2);
-  - `record`, `VersionResp` (T3);
+    `ChainProofsReq`, `ChainProofs`, `ChainLeaf`, `chainRef`,
+    `AppendChainForTest` (test only) (T2);
+  - `record`, `canRead`, `VersionResp`, `revokeGrant(g, actor)` (T3);
   - `Receipt`, `MaxReceipts`, `ReceiptGrace`, `SyncResult.Missing` /
     `Changes` (T4);
   - `Alert`, `MailAlert`, `DomainAlert`, the `Rule…` ids, `raise`,
@@ -1546,11 +1729,12 @@ with it:
   - `Setting`, `RuleSetting`, `DefaultRules`, `CheckRules`,
     `SettingResult`, `SettingEntry`, `MoreSensitive`, `s.rules` (T6);
   - `items.Deny`, `TypeDeny`, `noteRequest`, `noteRelease`,
-    `RefuseStage`, `OnRefuse`, `NoteRefusal`, `s.rel` / `relRec` (T7);
+    `RefuseStage`, `OnRefuse`, `NoteRefusal`, `s.rel` / `relRec`,
+    `store.EachGrant`, `RotationWindow` (T7);
   - `s.decoys`, `noteDecoy`, `ItemInfo.Decoy` (T8);
   - `Version.ACommit`, `ACommitFor`, `RewrapCorruptError`, `BadReport`,
     `TypeReportBad` (T9);
-  - `store.Flag`, `RotationWindow`, `removalFlags`, `RotateListReq`,
+  - `AddFlags`, `removalFlags`, `RotateListReq`,
     `FlagView`, `KindEmergencyStop` / `KindEmergencyResume` (T10);
   - `TypeChainRecords`, `ChainRecordList`, `ReportBody`,
     `VerifyReport` (T11).
