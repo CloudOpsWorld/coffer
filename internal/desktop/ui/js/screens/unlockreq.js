@@ -73,6 +73,7 @@ export function renderUnlockRequests(opts = {}) {
       open.delete(id);
     };
     const count = () => {
+      if (busy) return; // the answer is being checked: its result closes the dialog
       left.textContent = `${n} s`;
       if (n <= 0) {
         close();
@@ -87,6 +88,7 @@ export function renderUnlockRequests(opts = {}) {
       input.value = "";
       busy = true;
       ok.disabled = cancel.disabled = input.disabled = true;
+      clearTimeout(tick);
       call("unlock-once", { request: id, lock }).then(close, (e) => {
         clear(error);
         error.append((e && e.err) || "That did not work.");
@@ -109,7 +111,11 @@ export function renderUnlockRequests(opts = {}) {
         else refuse();
       }
     });
-    open.set(id, close);
+    // unlock-ended comes as soon as the agent stops waiting, before it has
+    // checked an answer: while one is being checked, its result decides.
+    open.set(id, (force) => {
+      if (force || !busy) close();
+    });
     count();
     const typing = document.activeElement && document.activeElement.matches("input, textarea, [contenteditable]");
     document.body.append(overlay);
@@ -136,7 +142,7 @@ export function renderUnlockRequests(opts = {}) {
   return {
     cleanup() {
       for (const u of undo.splice(0)) u();
-      for (const close of [...open.values()]) close();
+      for (const close of [...open.values()]) close(true);
     },
   };
 }

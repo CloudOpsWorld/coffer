@@ -218,3 +218,24 @@ test("unlockreq: it does not take the focus from a field being typed in", async 
     other.remove();
   }
 });
+
+test("unlockreq: after Unlock, the agent's error is shown even when unlock-ended comes first", async () => {
+  let reject;
+  const ans = { ...answers, "unlock-once": () => new Promise((_, rj) => (reject = rj)) };
+  const { ev, u } = await open({ ...req, seconds_left: 5 }, ans, { errorFor: 60, second: 10 });
+  try {
+    dlg().querySelector("input[type=password]").value = "nope";
+    btn("Unlock").click();
+    ev.fire("unlock-ended", { unlock: { id } }); // the agent ends the wait before it checks
+    await sleep(80); // and the countdown runs out meanwhile
+    assert(dlg(), "closed while the answer is being checked");
+    reject({ code: "wrong-lock-password", err: "wrong lock password" });
+    await sleep(5);
+    const e = dlg() && dlg().querySelector(".unlockreq-error");
+    assert(e && !e.hidden && e.textContent.includes("wrong lock password"), "error not shown");
+    await sleep(120);
+    eq(dlg(), null, "still open after the error");
+  } finally {
+    u.cleanup();
+  }
+});
