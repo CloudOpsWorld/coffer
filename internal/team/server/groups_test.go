@@ -330,6 +330,7 @@ func TestGroupRequesterLeftGroupBeforeApproval(t *testing.T) {
 // ends the grant for itself, not for the group.
 func TestGroupRequesterLeftScope(t *testing.T) {
 	f, ver, gk := groupFx(t, 1, true)
+	f.holdWraps(gk, f.m2)          // m2 stays a holder of the key: no P3-19 revocation
 	f.addMember(f.m1, "m1", "eng") // m1 stays a team member
 	id := f.groupGrant(ver, f.m1, gk, 0)
 	f.removeMember(f.m1, "ops")
@@ -394,6 +395,20 @@ func TestGroupUnreadyClearedByKey(t *testing.T) {
 	}
 	if n := len(f.grantMails(f.m1)); n != 1 {
 		t.Fatalf("%d grant mails", n)
+	}
+}
+
+// holdWraps stores placeholder wraps of gk (a PutGroupKeyForTest key) for
+// members directly in the store, so that they count as holders of it: a
+// removal then re-keys the group without orphaning its grants (P3-19).
+func (f *fx) holdWraps(gk groupkey.Key, members ...*identity.Identity) {
+	f.t.Helper()
+	ws := make(map[[32]byte][]byte)
+	for _, m := range members {
+		ws[kid(m)] = []byte("placeholder wrap")
+	}
+	if _, err := f.s.st.PutGroupWraps(gk.GroupID, gk.Rekey, gk.Hash(), ws); err != nil {
+		f.t.Fatal(err)
 	}
 }
 
@@ -561,6 +576,7 @@ func TestGroupDeletedPendingStale(t *testing.T) {
 // removed member gets no W and no view, before any re-key.
 func TestRemovedMemberRefusedAtOnce(t *testing.T) {
 	f, ver, gk := groupFx(t, 1, true)
+	f.holdWraps(gk, f.m1) // m1 stays a holder of the key: no P3-19 revocation
 	id := f.groupGrant(ver, f.m1, gk, 0)
 	if _, perr := f.fetchW(f.m2, id); perr != nil {
 		t.Fatal(perr)
@@ -697,16 +713,6 @@ func TestGetGroupKeyVisibility(t *testing.T) {
 	f.scopeAdmin(m4, "eng", true)
 	_, perr = f.getGroupKey(m4, oncall, proto.LatestRekey)
 	f.wantCode(perr, proto.CodeNotFound, "another scope's admin's GetGroupKey")
-}
-
-// TestGroupJobTypesNotAllowed (PF3-8): types 34 to 37 stay outside a
-// member's allowed types until their handlers exist (Task 7): the session
-// is closed with no response.
-func TestGroupJobTypesNotAllowed(t *testing.T) {
-	f, _, _ := groupFx(t, 1, true)
-	for _, typ := range []uint16{proto.TypeGroupJobs, proto.TypePutGroupKey, proto.TypePutGroupWraps, proto.TypePutRewraps} {
-		f.closed(f.sess(f.m1), typ, nil)
-	}
 }
 
 // TestGroupRequestTopTier (P3-1): a group request for a top item is

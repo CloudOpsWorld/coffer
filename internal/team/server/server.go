@@ -371,6 +371,13 @@ func (s *Server) load() error {
 	s.handovers = hs
 	s.rebuildJobs(s.now())
 	if s.cur != nil {
+		// A crash between the last upload of a group key attempt and its
+		// complete mark: re-check every attempt (P3-9).
+		for _, ref := range s.st.GroupKeys() {
+			if !ref.Rec.Complete {
+				s.checkGroupKeyDone(ref.Group, ref.Rec.Rekey, s.now())
+			}
+		}
 		s.completeReady(s.now()) // a crash between storing an approval and completing its grant
 	}
 	// A crash between an admission's append and its invite's record:
@@ -856,6 +863,7 @@ func (s *Server) tickLocked(now time.Time) {
 	s.retryOutbox()
 	s.planReshare(now) // retries a job change that failed
 	s.dropStaleGrants(now)
+	s.tickGroups(now)    // group key attempts: abandon, complete, orphaned grants (P3-9, P3-19)
 	s.completeReady(now) // a completion a crash or a full notice queue interrupted
 	cur := s.knock[len(s.knock)-1]
 	if !now.Before(time.Unix(cur.Created, 0).Add(KnockRotation)) || (!s.rotateDue.IsZero() && !now.Before(s.rotateDue)) {
@@ -939,7 +947,8 @@ var allowed = map[class]map[uint16]bool{
 		proto.TypePropose: true, proto.TypePending: true, proto.TypeCoSignEntry: true, proto.TypeListItems: true,
 		proto.TypeInviteCancel: true, proto.TypeGetShare: true, proto.TypeGetGrant: true, proto.TypePendingGrants: true,
 		proto.TypeReshareJobs: true, proto.TypePostSubShares: true, proto.TypeGetSubShares: true, proto.TypePostShare: true,
-		proto.TypeGroupGrants: true, proto.TypeGetGroupKey: true,
+		proto.TypeGroupGrants: true, proto.TypeGetGroupKey: true, proto.TypeGroupJobs: true, proto.TypePutGroupKey: true,
+		proto.TypePutGroupWraps: true, proto.TypePutRewraps: true,
 	},
 	classWitness: {
 		proto.TypeGetLog: true, proto.TypeGetHead: true, proto.TypeGetProofs: true, proto.TypeCoSign: true,
@@ -1055,6 +1064,14 @@ func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []b
 		resp, perr = s.groupGrants(ss, body, now)
 	case proto.TypeGetGroupKey:
 		resp, perr = s.getGroupKey(ss, body)
+	case proto.TypeGroupJobs:
+		resp, perr = s.groupJobs(ss, now)
+	case proto.TypePutGroupKey:
+		perr = s.putGroupKey(ss, body, now)
+	case proto.TypePutGroupWraps:
+		perr = s.putGroupWraps(ss, body, now)
+	case proto.TypePutRewraps:
+		perr = s.putRewraps(ss, body, now)
 	}
 	// A stranger session carries one attempt: a Bootstrap (which, if it
 	// succeeds, allows one AppendLog) or a JoinRequest; it ends after it

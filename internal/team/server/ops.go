@@ -197,6 +197,13 @@ func (s *Server) appendEntry(e teamlog.Entry, raw []byte, now time.Time) (uint64
 	}
 	s.noteMembers(ns)
 	s.planReshare(now) // the admins or a policy may have changed (P2-13)
+	// A removal from a group re-keys it, a deletion ends it: abandon the
+	// attempts at an old rekey, revoke orphaned grants (P3-19) and drop a
+	// deleted group's keys at once rather than at the next tick.
+	switch e.Kind {
+	case teamlog.KindGroupMembers, teamlog.KindGroupDelete, teamlog.KindMemberRemove:
+		s.tickGroups(now)
+	}
 	if old != nil {
 		admitted := false
 		for id := range ns.Members {
