@@ -108,8 +108,9 @@ with it:
   network-free (`nonet_test.go` needs no change).
 - tests never trigger a real Windows Hello, security-key or TPM prompt;
   presence goes through the existing test hook.
-- The suite is slow: no new test may run for more than 10 s on the
-  reference PC, and there are no new scale tests. Tests drive time
+- The suite is slow: no new unit or package test may run for more than
+  10 s on the reference PC, and there are no new scale tests. The one
+  new e2e test (Task 12) is exempt, with a budget of 3 minutes. Tests drive time
   through `Config.Now`, never through sleeps.
 - The detection e2e reuses `e2e/team_test.go`'s harness (`newTeamServer`,
   `newWitness`, `govern`, `joinTeam`, `admitBoth`, `requestAt`,
@@ -168,6 +169,10 @@ with it:
     | 9 | `decoy` |
     | 10 | `bad-wrap` |
     | 11 | `setting-changed` |
+  - Every new request type is registered in the same commit as its
+    handler: a cap in `proto.maxBody` (a type missing there is unknown,
+    and the server closes the session silently) and an entry in the
+    server's `allowed` class map. Each task's Produces pins both.
   - A chain record is written before the response to the action it
     records. If the write fails, the action is refused (P6-4).
   - Alert text is facts the server knows: ids, key ids, scope names,
@@ -188,11 +193,16 @@ with it:
    stops it for good (§43). The same holds for a crash between a record's
    write and its response. Tests: Task 2 `TestWitnessChainAcrossRestart`,
    Task 3 `TestChainCrashBetweenRecordAndResponse`.
-2. **An alert flood.** A member who sends 10 000 requests, or one source
-   knocking a million times, must give each admin at most one alert per
-   (rule, scope, subject, item) per hour and never more than 256 waiting.
-   Their requests and approvals must still be delivered. Tests: Task 5
-   `TestAlertDedupeAndCap`, Task 7 `TestRefusalFloodBounded`.
+2. **An alert flood, then the real act.** A member who sends 10 000
+   requests, or one source knocking a million times, must give each
+   admin at most one alert per (rule, scope, subject, item) per hour for
+   the rate rules, and never more than 256 waiting. An insider who fills
+   the quota on purpose (for example 300 requests for a known decoy) must
+   not hide what they do next: at the cap the oldest waiting alert is
+   evicted, never the new one, and the next alert carries the dropped
+   count. Requests and approvals are still delivered. Tests: Task 5
+   `TestAlertDedupeAndCap`, `TestAlertFloodThenAct`, Task 7
+   `TestRefusalFloodBounded`.
 3. **A decoy tips off or leaks.** A member must not be able to tell a
    decoy from a normal item: not by listing, requesting, fetching or the
    errors, and not by any mail or setting it can read. Tests: Task 8
@@ -235,9 +245,10 @@ with it:
     `KindSetting` 12, `KindAlert` 13, `KindFlag` 14, `KindBadReport` 15.
     `func (k Kind) String() string` gives the lower-case name
     ("version", …, "bad-report").
-  - `type Record struct{ Kind Kind; Time int64; Actor [32]byte; Scope string; Item [16]byte; V uint64; Grant [16]byte; Group [16]byte; Digest [32]byte; Body []byte }`.
+  - `type Record struct{ Kind Kind; Time int64; Actor, Subject [32]byte; Scope string; Item [16]byte; V uint64; Grant [16]byte; Group [16]byte; Digest [32]byte; Body []byte }`.
     `Actor` is the member who acted, or the server's node key id for the
-    server's own records (alerts, flags). `Digest` is the SHA-256 of the
+    server's own records (alerts, flags). `Subject` is the member the
+    action was about (the requester or grantee), or zero. `Digest` is the SHA-256 of the
     signed object the action carried. `Body` is that object itself when
     it is at most `MaxBody`, and empty otherwise.
   - `const MaxBody = 16 << 10`, `MaxRecord = MaxBody + 1024`,
@@ -267,7 +278,9 @@ with it:
     `merkle.LeafHash` of the same bytes without the label.
   - `TestRecordRefuses`: kind 0 and kind 16, a 129-byte scope, a
     16 KiB + 1 body, and one trailing byte all give an error.
-  - `TestFilterMatch`: `ByItem`, `ByMember` (on `Actor`) and `ByScope`,
+  - `TestFilterMatch`: `ByItem`, `ByMember` (on `Actor` or `Subject`, so a
+    person's report holds the approvals and revocations done to them) and
+    `ByScope`,
     each with `Since` before and after the record's `Time`.
   - `FuzzUnmarshalRecord`, `FuzzUnmarshalFilter`: no panic, and what is
     accepted re-marshals to the same bytes.
@@ -338,8 +351,11 @@ with it:
   - Server: `func (s *Server) chainRef() chain.Ref` returns
     `{Shard: s.nodeID, Size, Root}` of the current chain. A candidate
     head carries `[]chain.Ref{s.chainRef()}`.
-    `TypeChainProofs` is allowed for members and witnesses. In this
-    task, a request with `Indices` gets `CodeRefused`.
+    `TypeChainProofs` is allowed for members and witnesses, with the
+    `maxBody` cap `32 + 8 + 8 + 4 + MaxProofIndices*8`. In this task, a
+    request with `Indices` gets `CodeRefused`. While a handover is
+    pending, an outgoing witness's `Size` is capped at the chain size of
+    the handover candidate, as R31 caps its log reads.
 
 - [ ] **Step 1: Write the failing tests**
   - teamlog `TestTreeHeadChains`: round trip with 0, 1 and 256 refs.
@@ -411,18 +427,19 @@ with it:
   - `func (s *Server) record(r chain.Record) (uint64, *proto.Error)`,
     called under `s.mu`. It stamps `Time` with `s.now()`, appends to
     the store and to `s.chainLeaves`, and updates the indexes
-    (`byItem`, `byActor`, `byScope`: `map[…][]uint64`, rebuilt at
+    (`byItem`, `byMember` on `Actor` and `Subject`, `byScope`:
+    `map[…][]uint64`, rebuilt at
     load). A store error gives `CodeInternal`.
   - What each action records, written before its response (P6-4):
 
     | Action | Kind | Fields |
     |---|---|---|
     | accepted version | `KindVersion` | `Actor` = author, `Scope`, `Item`, `V`, `Digest` of the signed version (no body) |
-    | stored request | `KindRequest` | requester, scope, item, version, the signed request as `Body` |
-    | approval | `KindApproval` | approver, grant, the signed approval as `Body` (digest only if over `MaxBody`) |
-    | grant completed | `KindGrant` | grantee, grant, `Group` |
-    | `W_v` released | `KindRelease` | releasing member, grant, item, version, group |
-    | revocation | `KindRevoke` | the revoker (the node id for server revocations), grant |
+    | stored request | `KindRequest` | `Actor` and `Subject` = requester, scope, item, version, the signed request as `Body` |
+    | approval | `KindApproval` | `Actor` = approver, `Subject` = grantee, grant, the signed approval as `Body` (digest only if over `MaxBody`) |
+    | grant completed | `KindGrant` | `Actor` = node id, `Subject` = grantee, grant, `Group` |
+    | `W_v` released | `KindRelease` | `Actor` and `Subject` = releasing member, grant, item, version, group |
+    | revocation | `KindRevoke` | `Actor` = the revoker (the node id for server revocations), `Subject` = grantee, grant |
     | member audit event | `KindEvent` | member, `Body` = the signed event |
     | group key, wraps, re-wraps | `KindGroupKey` / `KindWraps` / `KindRewraps` | signer, group, scope, `Digest` of the upload |
 
@@ -433,7 +450,7 @@ with it:
     `PostAudit` and `PutVersion` answer `proto.Index{Index}`.
   - `TypeChainProofs` with `Indices`: each index is served with its leaf
     and proof only when the caller may read it (P6-7):
-    - a member: its own records (`Actor`), and `KindVersion` records of
+    - a member: records whose `Actor` or `Subject` it is, and `KindVersion` records of
       items of its scopes;
     - a scope admin: every record whose `Scope` it administers;
     - a team admin: every record;
@@ -588,7 +605,7 @@ with it:
 - Produces:
   - `const MailAlert uint8 = 8`, `const DomainAlert = "team/alert"`, and
     `MaxBodyAlert = 2 << 10`.
-  - `type Alert struct{ TeamID [16]byte; Rule uint8; Time int64; Scope string; Subject [32]byte; Item [16]byte; Grant [16]byte; Group [16]byte; Source string; Count, Suppressed uint32; Note string; Chain uint64 }`.
+  - `type Alert struct{ TeamID [16]byte; Rule uint8; Time int64; Scope string; Subject [32]byte; Item [16]byte; Grant [16]byte; Group [16]byte; Source string; Count, Suppressed, Dropped uint32; Note string; Chain uint64 }`.
     `Source` holds a source address (rule 5), at most 64 bytes. `Note` is
     at most 256 bytes and passes the `validText` rules. `Chain` is the
     alert's own `KindAlert` record. It has `Marshal` and a strict
@@ -605,8 +622,14 @@ with it:
     - It records a `KindAlert` record, whose `Body` is the signed alert.
     - It signs the alert with `cfg.NodeKey` under `DomainAlert` and
       delivers it with `DeliverFrom(admin, s.nodeID, MailAlert, …,
-      critical true)` to each recipient below `MaxHeldAlerts`
-      (`HeldFrom(admin, s.nodeID)`).
+      critical true)` to each recipient. An admin already holding
+      `MaxHeldAlerts` from the node (`HeldFrom(admin, s.nodeID)`) first
+      loses its oldest waiting alert
+      (`func (s *Store) EvictOldestFrom(member, sender [32]byte, kind uint8) (bool, error)`),
+      never a request or approval and never the new alert. The server
+      counts the evictions per admin, and the next alert delivered to that
+      admin carries them in `Dropped` (P6-8). Every alert stays in the
+      chain, so `team report --scope` shows the dropped ones.
     - Recipients (`func (s *Server) alertRecipients(scope string) [][32]byte`):
       the scope's admins plus the team admins, or the team admins alone
       for `Scope` "".
@@ -634,10 +657,15 @@ with it:
   - proto `TestAlertRoundTrip` and refusals (a 65-byte source, a 257-byte
     note, a control character in the note), plus `FuzzUnmarshalAlert`.
   - server `TestAlertDedupeAndCap` (Review Focus 2): 10 000 `raise`
-    calls with one key give one delivered alert per admin. The next one,
-    an hour later, carries `Suppressed` 9 999. With 300 distinct keys,
-    each admin holds 256 alerts. A member's request to that admin is
-    still delivered (`HeldFrom` counts per sender).
+    calls with one rate-rule key give one delivered alert per admin. The
+    next one, an hour later, carries `Suppressed` 9 999. With 300
+    distinct keys, each admin holds 256 alerts, the newest 256. A
+    member's request to that admin is still delivered (`HeldFrom` counts
+    per sender).
+  - server `TestAlertFloodThenAct` (Review Focus 2): 300 event alerts
+    (`cooldown` false) fill the quota, then one `request-burst` alert is
+    raised. Each admin holds 256 alerts, the `request-burst` one among
+    them, with `Dropped` 45. The chain holds all 301.
   - server `TestAlertRecipients`: a scope alert reaches the scope's
     admins and the team admins, and never a plain member. A scope-less
     alert reaches only the team admins.
@@ -703,12 +731,24 @@ with it:
     | 5 `refused-connections` | `N` refused connections from one source in `Window` | 50 in 10 min | `N` 10–100 000; `Window` 1 min–24 h |
 
     Rules 6–11 have no thresholds. There is no way to turn a rule off.
+  - **Tightening only (P6-9).** `func MoreSensitive(cur, next RuleSetting) bool`
+    is true when no field of `next` is less sensitive than in `cur`:
+    `N` lower or equal for every rule; `Window` longer or equal for
+    rules 1, 4 and 5; `Share` higher or equal for rule 2, lower or equal
+    for rule 3; `Part` higher or equal for rule 3. A setting with any
+    rule that is less sensitive is refused by the server
+    (`CodeNotImplemented`, "loosening an alert threshold needs security
+    keys (plan 4)") and by the agent before its prompt. Plan 4 lifts
+    this as it lifts P2-4.
   - Messages:
-    - `TypePostSetting` (41): a `Blob` of a signed `Setting`. The
-      response is `SettingResult{Applied bool; Have, Need uint8}`.
-    - `TypeSettings` (42): `SettingsReq{Kind uint8; Scope string}`. The
-      response is `SettingList{Entries []SettingEntry}`, where
+    - `TypePostSetting` (41): a `Blob` of a signed `Setting`, capped at
+      `4 + MaxBodySetting` (`MaxBodySetting = 2 << 10`). The response is
+      `SettingResult{Applied bool; Have, Need uint8}`.
+    - `TypeSettings` (42): `SettingsReq{Kind uint8; Scope string}`,
+      capped at `1 + 4 + 128`. The response is
+      `SettingList{Entries []SettingEntry}`, where
       `SettingEntry{Body []byte; Sigs []wire.Signed; Pending bool}`.
+    - Both are allowed for members only.
   - The server rule (P6-14):
     - `Seq` must be the current sequence plus one for its target (per
       item for decoys, one sequence for the rules).
@@ -753,6 +793,12 @@ with it:
       same command)" or "Applied".
 
 - [ ] **Step 1: Write the failing tests**
+  - proto `TestMoreSensitive`: for each rule, each field moved one step
+    each way gives the right answer; a change that tightens one field
+    and loosens another is refused.
+  - server `TestLooseningRefused`: a rules setting that raises `N` of
+    `request-burst` gets `CodeNotImplemented`, even with 2 team admins.
+  - agent `TestAgentLooseningRefusedBeforePrompt`: 0 prompts.
   - proto `TestCheckRules`: the defaults pass. Each bound ±1 is checked.
     A missing rule, a duplicate rule, rule 6 and a non-zero field that
     the table does not list are each refused. Plus `FuzzUnmarshalSetting`
@@ -816,9 +862,13 @@ with it:
     `func NewDeny(id *identity.Identity, d Deny) (wire.Signed, error)` and
     `func VerifyDeny(st *teamlog.State, s wire.Signed) (Deny, error)`.
     The signer must be an admin of `Scope`.
-  - `TypeDeny` (40): a `Blob` of a signed `Deny`. The server checks the
-    stored request (same id, item and requester), records `KindDeny`,
-    and counts the denial. The request stays for the other admins.
+  - `TypeDeny` (40): a `Blob` of a signed `Deny`, capped at
+    `4 + MaxBodyDeny` (`MaxBodyDeny = 1 << 10`), allowed for members
+    only. The server checks the stored request (same id, item and
+    requester), records `KindDeny`, and counts the denial once per
+    (request, admin): one admin denying twice counts once, and two admins
+    denying one request count twice. The request stays for the other
+    admins.
   - `func (c *Client) Deny(ctx context.Context, pr PendingRequest) error`.
     `opTeamDeny` calls it after the local deny. Data `server` is `told`
     or `not told`, and the CLI prints "Request denied (the server was not
@@ -836,9 +886,13 @@ with it:
       - rule 3: once the grant has at least `N` uses and `Share` % of
         them fell in the last `Part` % of [notBefore, notAfter], it
         raises `late-use`, once per grant.
-    - The history is `s.hours map[[32]byte][]int64`: release times of the
-      last 30 days, at most 512 per member. It is built at `load` from
-      every complete grant's `Releases` (P6-23).
+    - The history is `s.rel map[[32]byte][]relRec`, where
+      `relRec{Grant, Item [16]byte; V uint64; Scope string; Time int64}`:
+      every release of the last `RotationWindow` (90 days), pruned at
+      tick. It is built at `load` from every complete grant's `Releases`
+      (P6-23) and appended by `fetchW`. Rule 2 reads its last 30 days;
+      Task 10's rotation lists read all of it, so neither walks the
+      release files under `s.mu`.
   - Transport:
     - `type RefuseStage uint8`, with `RefuseKnock` 1, `RefuseTLS` 2 and
       `RefuseBind` 3;
@@ -873,7 +927,9 @@ with it:
     03:00 changes nothing. Only the server's release times count.
   - `TestLateUse`: 5 uses of a 10-hour grant, 4 of them in its last hour,
     raise `late-use` once. A sixth late use raises nothing new.
-  - `TestHistoryReload`: after a restart, `s.hours` equals the live one.
+  - `TestHistoryReload`: after a restart, `s.rel` equals the live one.
+  - `TestDenialCountedOnce`: one admin's two denials of one request
+    count 1; a second admin's denial makes 2.
   - transport `TestOnRefuseStages`: a bad knock, a TLS client with an
     unknown key, and a bad bind each call `OnRefuse` once with their
     stage, after close. A rate-limited connection does not call it.
@@ -922,12 +978,21 @@ with it:
     "request", "approval", "release" or "version fetch") with
     `raise(a, false)`: each request and each use is raised at once,
     never suppressed.
-  - `listItems` leaves decoys out for every caller (P6-13).
+  - `listItems` leaves decoys out for every caller who is not an admin
+    of the item's scope. For the scope's admins it includes them with
+    `ItemInfo.Decoy` true (a format change of `ItemInfo`, every caller in
+    this commit). A member never receives the flag, because it never
+    receives the item (P6-13).
+  - Agent and CLI: `team list` leaves out items with `Decoy` true (the
+    normal list). `resolveItem` still finds them, so `team edit`,
+    `team decoy unmark`, `team rotate-list` and request labels work for
+    the scope's admins.
   - No other response changes. The code path, the status codes and the
     bytes are those of a normal item.
   - An applied decoy setting raises `setting-changed` to
     `alertRecipients(scope)`: the scope's admins and the team admins, who
     are admins of every scope. Never to a member.
+  - Settings caps and classes are Task 6's.
   - Agent:
     - `team-decoy-set`, with Args `item` and `decoy` (true/false). It
       needs a scope admin and raises a presence prompt with the details
@@ -945,8 +1010,11 @@ with it:
     stays pending with 1, and is refused from an admin of another
     scope.
   - `TestDecoyHiddenFromLists` (Review Focus 3): after the mark,
-    `ListItems` for a member, a scope admin and a team admin leaves the
-    item out. After an unmark (Seq + 1, 2 admins) it is back.
+    `ListItems` for a member leaves the item out, and for a scope admin
+    and a team admin includes it with `Decoy` true. After an unmark
+    (Seq + 1, 2 admins) the member sees it again and the flag is false.
+  - CLI `TestTeamListHidesDecoys`: `team list` on an admin leaves the
+    decoy out, and `team edit ops/bait --from x` still resolves it.
   - `TestDecoyAlerts`: a member's request, an approval of it, a release
     and a `GetVersion` each raise one `decoy` alert at once to `ops`'s
     admins, with no suppression. An admin of `ops` fetching the version
@@ -1010,7 +1078,10 @@ with it:
     generator, as P2-17 and T8-3a do.
   - `NewRewraps` combines the shares it opens (from the `from` key and
     `fromRewraps`), checks them against `ver.ACommit`, and wipes `a`
-    before sealing anything. A mismatch returns
+    before sealing anything. This is the exposure T8-3a's open check
+    already has for cached unlimited grants: a member of the group,
+    inside `items`, wiped at once; §17's rule that no agent reconstructs
+    `a_v` is about re-share jobs. A mismatch returns
     `*RewrapCorruptError{Signers [][32]byte}` (wrapping
     `ErrSharesCorrupt`). `Signers` lists the approvers whose shares were
     used and the re-wrappers of `fromRewraps`. No re-wrap is produced.
@@ -1018,7 +1089,9 @@ with it:
     where `What` is `BadWrap` 1 or `BadRewrap` 2, `Signers` holds at most
     `items.MaxShares + 1`, and `Note` at most 256 bytes. It is signed by
     the reporter under `DomainBadReport = "team/bad-report"`.
-    `TypeReportBad` (43) carries a `Blob` of it.
+    `TypeReportBad` (43) carries a `Blob` of it, capped at
+    `4 + MaxBodyBadReport` (`MaxBodyBadReport = 4 << 10`), allowed for
+    members only.
   - The server checks that the reporter is a current member of the
     group and that each signer is in the team's key history. It records
     `KindBadReport` and raises `bad-wrap` to the scope's admins, with
@@ -1102,7 +1175,7 @@ with it:
   `internal/agent/team_test.go` and `internal/cli/team_test.go`.
 
 **Interfaces:**
-- Consumes: `store.Releases`; `teamlog.State` before and after an entry;
+- Consumes: Task 7's `s.rel`; `teamlog.State` before and after an entry;
   the `BornK` value the item list carries (plan 2 follow-up); Task 3's
   `record`.
 - Produces:
@@ -1118,26 +1191,29 @@ with it:
   - `func (s *Server) removalFlags(old, ns *teamlog.State, now time.Time) []store.Flag`
     computes P6-16 for each key that left the team, an admin role, a
     group or a scope:
-    - releases to them in `RotationWindow` → `FlagReleased`, or
-      `FlagAdminReleased` for an admin;
+    - releases to them in `RotationWindow`, from Task 7's `s.rel` →
+      `FlagReleased`, or `FlagAdminReleased` for an admin;
     - for an admin role lost, each current version of their scopes whose
       epoch-0 `K` is 1 → `FlagAdminK1`;
     - for a group left (explicitly or with its scope), each version of a
       complete grant to that group whose [created, notAfter] overlaps
-      `RotationWindow` → `FlagGroupGrant`.
+      `RotationWindow`, from the store's in-memory grant index →
+      `FlagGroupGrant`.
+
+    No release file is read under `s.mu`.
 
     Duplicates are merged. `appendEntry` stores them with `AddFlags`
     **before** `AppendLog`: a failure refuses the entry (`CodeInternal`),
     and flags for an entry that then fails to append are harmless
     over-flags. One `KindFlag` record is written per batch.
-  - `TypeRotateList` (44): `RotateListReq{Scope string; Released bool; All bool; After uint32}`.
+  - `TypeRotateList` (44): `RotateListReq{Scope string; Released bool; All bool; After uint32}`,
+    capped at `4 + 128 + 1 + 1 + 4`, allowed for members only.
     The response is
     `RotateList{Flags []FlagView; More bool}`, where
     `FlagView{Flag; Current uint64}` and at most 1024 flags fit a page.
     A flag is resolved when `Current > V`; `All` includes resolved ones.
     With `Released`, the server lists every (item, version, member) with
-    a release in `RotationWindow`, from `EachGrant` and `Releases`, with
-    Reason 0. Callers see only the scopes they administer (team admins:
+    a release in `RotationWindow`, from `s.rel`, with Reason 0. Callers see only the scopes they administer (team admins:
     all). Anyone else gets an empty list.
   - teamlog: `KindEmergencyStop` 16 ("emergency-stop") and
     `KindEmergencyResume` 17 ("emergency-resume"), with body
@@ -1210,7 +1286,9 @@ with it:
 - Consumes: Task 3's indexes and access rule; `chain.Filter`;
   the client's head acceptance and `witHist`.
 - Produces:
-  - `TypeChainRecords` (39): `ChainRecordsReq{Filter chain.Filter; After uint64}`.
+  - `TypeChainRecords` (39): `ChainRecordsReq{Filter chain.Filter; After uint64}`,
+    capped at the encoded filter's maximum plus 8, allowed for members
+    only (the access rule then filters).
     The response is
     `ChainRecordList{Head []byte; Records []proto.ChainLeaf; More bool}`.
     `Head` is the published co-signed head (`MarshalCoSigned`). Each
@@ -1298,7 +1376,8 @@ with it:
      each from a personal item.
   3. A and B each run `team decoy mark ops/bait`. A prints "Signed: 1
      of 2", and B prints "Applied". `team list` on M and on A no longer
-     shows `bait`, and `team decoys` on A shows it.
+     shows `bait`, and `team decoys` on A shows it. A's
+     `team edit ops/bait --from <item>` still works.
   4. M runs `team request <bait id> --for 1h --reason r`. The request
      looks normal to M. Within two syncs, A's `team alerts` shows a
      `decoy` alert naming M.
@@ -1454,7 +1533,7 @@ with it:
 
 - **Type consistency:** these names are each defined in one task and used
   unchanged in later ones:
-  - `chain.Record`, `chain.Kind` and its constants, `chain.Ref`,
+  - `chain.Record` (with `Actor` and `Subject`), `chain.Kind` and its constants, `chain.Ref`,
     `chain.Filter`, `chain.MaxRefs`, `AppendChain`, `ChainLeaves` (T1);
   - `TreeHead.Chains`, `CheckChainGrowth`, `TypeChainProofs`,
     `ChainProofsReq`, `ChainProofs`, `ChainLeaf`, `chainRef` (T2);
@@ -1463,12 +1542,12 @@ with it:
     `Changes` (T4);
   - `Alert`, `MailAlert`, `DomainAlert`, the `Rule…` ids, `raise`,
     `alertRecipients`, `AlertCooldown`, `MaxHeldAlerts`,
-    `KindTeamAlert` (T5);
+    `EvictOldestFrom`, `Alert.Dropped`, `KindTeamAlert` (T5);
   - `Setting`, `RuleSetting`, `DefaultRules`, `CheckRules`,
-    `SettingResult`, `SettingEntry`, `s.rules` (T6);
+    `SettingResult`, `SettingEntry`, `MoreSensitive`, `s.rules` (T6);
   - `items.Deny`, `TypeDeny`, `noteRequest`, `noteRelease`,
-    `RefuseStage`, `OnRefuse`, `NoteRefusal` (T7);
-  - `s.decoys`, `noteDecoy` (T8);
+    `RefuseStage`, `OnRefuse`, `NoteRefusal`, `s.rel` / `relRec` (T7);
+  - `s.decoys`, `noteDecoy`, `ItemInfo.Decoy` (T8);
   - `Version.ACommit`, `ACommitFor`, `RewrapCorruptError`, `BadReport`,
     `TypeReportBad` (T9);
   - `store.Flag`, `RotationWindow`, `removalFlags`, `RotateListReq`,
