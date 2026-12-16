@@ -996,7 +996,9 @@ func (gw *groupWorld) check() {
 				rs := slices.Clone(pg.rewraps[r])
 				c.rng.Shuffle(len(rs), func(i, j int) { rs[i], rs[j] = rs[j], rs[i] })
 				pg.rewraps[r] = rs[:c.rng.IntN(len(rs)+1)]
-				propSeen.partial.Add(1)
+				if len(pg.rewraps[r]) < len(rs) {
+					propSeen.partial.Add(1)
+				}
 			}
 		}
 	}

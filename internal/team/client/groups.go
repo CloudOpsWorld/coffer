@@ -132,26 +132,8 @@ func (s *session) groupKey(st *teamlog.State, group [16]byte, rekey uint32, pin 
 	if errors.Is(err, groupkey.ErrNotMember) {
 		if uk, uerr := groupkey.UnmarshalKey(sk.Body); uerr == nil {
 			if g, ok := st.Group(group); ok && uk.GroupID == group {
-				_, inTeam := st.Members[sk.Signer]
-				_, _, ever := s.c.Member(sk.Signer)
-				switch {
-				case uk.Rekey > g.Rekey:
-					// VerifyKey checks the generator before the re-key count:
-					// a key above this state's count may be by a member added
-					// since. The state lags.
-					return servedKey{}, fmt.Errorf("%w: the server's group key is at rekey %d, your team state at %d: sync and try again",
-						ErrGroupChanged, uk.Rekey, g.Rekey)
-				case uk.Rekey == g.Rekey:
-					// A key at the current count whose generator is not in the
-					// group is never a re-key in progress: a generator leaving
-					// raises the count. It is the server's doing.
-					return servedKey{}, fmt.Errorf("%w: the server's group key at rekey %d, the group's current one, is signed by %s, "+
-						"who is not in the group", ErrRefused, uk.Rekey, s.c.namesIn(st, [][32]byte{sk.Signer}))
-				case !inTeam && !ever:
-					// An older key by someone who was never in the team (P3-18
-					// covers generators who left, who are in the key history).
-					return servedKey{}, fmt.Errorf("%w: the server's group key at rekey %d is signed by %x, who was never a member of the team",
-						ErrRefused, uk.Rekey, sk.Signer[:6])
+				if err := s.c.checkNonMemberKey(st, g, uk, sk); err != nil {
+					return servedKey{}, err
 				}
 			}
 		}
@@ -191,6 +173,75 @@ func (s *session) groupKey(st *teamlog.State, group [16]byte, rekey uint32, pin 
 	return out, nil
 }
 
+// lagErr is a refusal that a verified state older than the server's could
+// explain: err is what it means on this state, after what it means if it
+// persists once the state is brought up to date. GroupKey and
+// PrepareApprove refresh the state and try once more (stateLag); other
+// callers see err.
+type lagErr struct{ err, after error }
+
+func (e *lagErr) Error() string { return e.err.Error() }
+func (e *lagErr) Unwrap() error { return e.err }
+
+// stateLag reports whether err is a lagErr, and the error it stands for
+// once the state is current.
+func stateLag(err error) (error, bool) {
+	var le *lagErr
+	if errors.As(err, &le) {
+		return le.after, true
+	}
+	return nil, false
+}
+
+// checkNonMemberKey classifies a key record of group g (uk, signed as sk)
+// whose generator is not in g on st (VerifyKey's ErrNotMember), before the
+// P3-18 reading ("the generator left; the group is being re-keyed"):
+//   - a signer known to the team now or in the key history whose signature
+//     does not verify: ErrRefused (a forgery wearing a member's id);
+//   - a key above g's re-key count: the state may lag (VerifyKey checks the
+//     generator before the count), ErrGroupChanged, and ErrRefused if it
+//     persists after a refresh;
+//   - a key at g's count: never a re-key in progress (a generator leaving
+//     raises the count), unless the generator joined after this state
+//     (a first key, or a takeover, by a newcomer): ErrRefused, after a
+//     refresh where the caller can;
+//   - an older key by someone never in the team: ErrRefused.
+//
+// nil leaves the P3-18 reading.
+func (c *Client) checkNonMemberKey(st *teamlog.State, g teamlog.Group, uk groupkey.Key, sk wire.Signed) error {
+	m, known := st.Members[sk.Signer]
+	pub := m.Public
+	if !known {
+		pub, _, known = c.Member(sk.Signer) // the key history: removed members too
+	}
+	if known {
+		if err := sk.Verify(pub.Sign); err != nil {
+			return fmt.Errorf("%w: the server's group key at rekey %d does not verify as signed by %s: %v", ErrRefused, uk.Rekey,
+				c.namesIn(st, [][32]byte{sk.Signer}), err)
+		}
+	}
+	who := c.namesIn(st, [][32]byte{sk.Signer})
+	if !known {
+		who = fmt.Sprintf("%x (not a member of the team)", sk.Signer[:6])
+	}
+	switch {
+	case uk.Rekey > g.Rekey:
+		return &lagErr{
+			err: fmt.Errorf("%w: the server's group key is at rekey %d, your team state at %d: sync and try again",
+				ErrGroupChanged, uk.Rekey, g.Rekey),
+			after: fmt.Errorf("%w: the server's group key is at rekey %d, above the group's %d in the team state just synced, and signed by %s, "+
+				"who is not in the group", ErrRefused, uk.Rekey, g.Rekey, who),
+		}
+	case uk.Rekey == g.Rekey:
+		e := fmt.Errorf("%w: the server's group key at rekey %d, the group's current one, is signed by %s, who is not in the group",
+			ErrRefused, uk.Rekey, who)
+		return &lagErr{err: e, after: e}
+	case !known:
+		return fmt.Errorf("%w: the server's group key at rekey %d is signed by %s", ErrRefused, uk.Rekey, who)
+	}
+	return nil
+}
+
 // who names a member for an error: its directory name, quoted.
 func (c *Client) who(id [32]byte) string { return fmt.Sprintf("%q", c.MemberName(id)) }
 
@@ -214,18 +265,36 @@ func (s *session) currentGroupKey(st *teamlog.State, group [16]byte) (groupkey.K
 
 // GroupKey returns the latest complete key of group, verified with
 // groupkey.VerifyKey on the verified state; its Rekey must be the group's
-// current one, else ErrGroupKeyPending.
+// current one, else ErrGroupKeyPending. A key whose generator is not in
+// the group, at or above its re-key count, may be by a member this state
+// does not have yet: the state is refreshed and the key checked once more,
+// and refused (ErrRefused) if that persists.
 func (c *Client) GroupKey(ctx context.Context, group [16]byte) (groupkey.Key, error) {
 	st := c.State()
 	if st == nil {
 		return groupkey.Key{}, ErrNoHead
 	}
 	var k groupkey.Key
-	err := c.do(ctx, func(s *session) error {
-		var err error
-		k, err = s.currentGroupKey(st, group)
-		return err
-	})
+	try := func(st *teamlog.State) error {
+		return c.do(ctx, func(s *session) error {
+			var err error
+			k, err = s.currentGroupKey(st, group)
+			return err
+		})
+	}
+	err := try(st)
+	if _, lag := stateLag(err); lag {
+		// The key may be by a member this state does not have yet: bring
+		// the state up to date and look again; what persists is refused.
+		if rerr := c.refresh(ctx); rerr != nil {
+			return groupkey.Key{}, err
+		}
+		if err = try(c.State()); err != nil {
+			if after, lag := stateLag(err); lag {
+				err = after
+			}
+		}
+	}
 	return k, err
 }
 

@@ -2455,7 +2455,10 @@ func (c *Client) DecodeRequest(b []byte) (PendingRequest, error) {
 // with need = max(policy k, the served def's K), PF3-6); and a requester
 // outside the group (items.ErrNotInGroup: DecodeRequest's VerifyRequest
 // refuses that first, before any I/O). It fills pr.Group and pr.GroupKey
-// (GroupKey: the latest complete key, at the group's current rekey).
+// (GroupKey: the latest complete key, at the group's current rekey). A key
+// whose generator this state does not have in the group may be by a newer
+// member: the state is refreshed and the request prepared once more, and
+// the key refused if that persists (as GroupKey).
 func (c *Client) PrepareApprove(ctx context.Context, b []byte) (PendingRequest, error) {
 	pr, err := c.DecodeRequest(b)
 	if err != nil {
@@ -2467,18 +2470,36 @@ func (c *Client) PrepareApprove(ctx context.Context, b []byte) (PendingRequest, 
 	if err := c.refuseInGroup(pr.Request.Group); err != nil {
 		return pr, err
 	}
-	err = c.do(ctx, func(s *session) error {
-		if err := s.prepareVersion(&pr, pr.Request.ItemID, 0, true); err != nil {
-			return err
+	decoded := pr
+	prepare := func() error {
+		pr = decoded
+		return c.do(ctx, func(s *session) error {
+			if err := s.prepareVersion(&pr, pr.Request.ItemID, 0, true); err != nil {
+				return err
+			}
+			if err := s.prepareGroup(&pr); err != nil {
+				return err
+			}
+			if err := s.pendingOf(&pr); err != nil {
+				return err
+			}
+			return c.refuseMine(&pr)
+		})
+	}
+	err = prepare()
+	if _, lag := stateLag(err); lag {
+		// The group key may be by a member this state does not have yet
+		// (checkNonMemberKey): refresh the state and prepare once more;
+		// what persists is refused.
+		if rerr := c.refresh(ctx); rerr != nil {
+			return pr, err
 		}
-		if err := s.prepareGroup(&pr); err != nil {
-			return err
+		if err = prepare(); err != nil {
+			if after, lag := stateLag(err); lag {
+				err = after
+			}
 		}
-		if err := s.pendingOf(&pr); err != nil {
-			return err
-		}
-		return c.refuseMine(&pr)
-	})
+	}
 	return pr, err
 }
 
