@@ -214,6 +214,11 @@ func TestDescribeGroups(t *testing.T) {
 			"effect: every grant of the group stops at once"}},
 		{"members", st, members, wantMembers},
 		{"add only", st, addOnly, wantAdd},
+		// Removing a key not in the group: the verified state refuses it
+		// (teamlog.SigsNeeded errs), and the line says so.
+		{"refused", st, entry(teamlog.KindGroupMembers, teamlog.GroupMembers{Header: h, GroupID: g, Remove: [][32]byte{keys["Ann"]}}.Marshal()),
+			[]string{"change: group membership", `scope: "ops"`, hexID(g), "signatures needed: (none: the verified state refuses this change)",
+				"effect: re-keys the group", "remove member fingerprint: " + fps["Ann"], `group name: "oncall"`, `remove member name: "Ann"`}},
 		{"no state", nil, entry(teamlog.KindGroupMembers, teamlog.GroupMembers{Header: h, GroupID: g, Remove: [][32]byte{keys["Carl"]}}.Marshal()),
 			[]string{"change: group membership", hexID(g) + " (not a group known here)", "signatures needed: (not checked: no verified state)",
 				"effect: re-keys the group", fmt.Sprintf("remove member key id: %x (not a member known here)", keys["Carl"])}},

@@ -86,7 +86,14 @@ type servedKey struct {
 // key there is ErrGroupKeyPending; a key whose generator left the group
 // (P3-18) or above the verified state's re-key count (the state lags) is
 // ErrGroupKeyPending or ErrGroupChanged; any other failure is ErrRefused.
-func (s *session) groupKey(st *teamlog.State, group [16]byte, rekey uint32) (servedKey, error) {
+//
+// pin (nil: none) names the key hashes that grants validated on st pin
+// (their approvals, by admins outside the group, name them). A key below
+// the group's current re-key count whose generator, or a wrap whose
+// wrapper, left the group is accepted when pin accepts its hash (T8-1:
+// groupkey.VerifyPinnedKey and VerifyPinnedWrap; OpenWrap still demands
+// that the seed derive the key). The current key always passes VerifyKey.
+func (s *session) groupKey(st *teamlog.State, group [16]byte, rekey uint32, pin func([32]byte) bool) (servedKey, error) {
 	b, err := s.callIO(proto.TypeGetGroupKey, proto.GroupKeyReq{Group: group, Rekey: rekey}.Marshal())
 	if errors.Is(err, ErrNotFound) {
 		return servedKey{}, fmt.Errorf("%w: the server holds no key of group %x at that re-key count", ErrGroupKeyPending, group[:4])
@@ -103,6 +110,14 @@ func (s *session) groupKey(st *teamlog.State, group [16]byte, rekey uint32) (ser
 		return servedKey{}, fmt.Errorf("%w: malformed group key: %v", ErrRefused, err)
 	}
 	k, err := groupkey.VerifyKey(st, sk)
+	pinned := false
+	if errors.Is(err, groupkey.ErrNotMember) && pin != nil {
+		if uk, uerr := groupkey.UnmarshalKey(sk.Body); uerr == nil && pin(uk.Hash()) {
+			if pk, perr := groupkey.VerifyPinnedKey(st, sk, uk.Hash()); perr == nil {
+				k, err, pinned = pk, nil, true
+			}
+		}
+	}
 	switch {
 	case errors.Is(err, groupkey.ErrStale):
 		return servedKey{}, fmt.Errorf("%w: %v", ErrGroupChanged, err)
@@ -122,6 +137,11 @@ func (s *session) groupKey(st *teamlog.State, group [16]byte, rekey uint32) (ser
 			return servedKey{}, fmt.Errorf("%w: malformed group key wrap: %v", ErrRefused, err)
 		}
 		w, err := groupkey.VerifyWrap(st, k, sw)
+		if errors.Is(err, groupkey.ErrNotMember) && pin != nil && (pinned || pin(k.Hash())) {
+			if g, ok := st.Group(group); ok && k.Rekey < g.Rekey {
+				w, err = groupkey.VerifyPinnedWrap(st, k, sw, s.c.cfg.Keys.KeyID())
+			}
+		}
 		if err != nil {
 			return servedKey{}, fmt.Errorf("%w: your wrap of the group key at rekey %d (by %s): %v", ErrRefused, k.Rekey, s.c.who(sw.Signer), err)
 		}
@@ -143,7 +163,7 @@ func (s *session) currentGroupKey(st *teamlog.State, group [16]byte) (groupkey.K
 	if !ok {
 		return groupkey.Key{}, fmt.Errorf("%w: no live group %x", ErrNotFound, group[:4])
 	}
-	sk, err := s.groupKey(st, group, proto.LatestRekey)
+	sk, err := s.groupKey(st, group, proto.LatestRekey, nil)
 	if err != nil {
 		return groupkey.Key{}, err
 	}
@@ -194,7 +214,13 @@ func (c *Client) groupGrantKey(ctx context.Context, st *teamlog.State, ver items
 			}
 			rekey = view.RewrapRekey
 		}
-		if sk, err = s.groupKey(st, g.Group, rekey); err != nil {
+		// The grant pins the key it was approved at (T8-1); a re-wrap
+		// key is not pinned by the approvals.
+		var pin func([32]byte) bool
+		if rekey == g.GroupRekey {
+			pin = func(h [32]byte) bool { return h == g.GroupKeyHash }
+		}
+		if sk, err = s.groupKey(st, g.Group, rekey, pin); err != nil {
 			return err
 		}
 		if !sk.HasWrap {
@@ -659,7 +685,7 @@ func (s *session) putWraps(group [16]byte, rekey uint32, wraps [][]byte) error {
 // verified, opened inside Keys.With, the seed wiped before it returns.
 func (s *session) wrapJob(st *teamlog.State, g teamlog.Group, missing [][32]byte) (int, error) {
 	c, me := s.c, s.c.cfg.Keys.KeyID()
-	sk, err := s.groupKey(st, g.ID, g.Rekey)
+	sk, err := s.groupKey(st, g.ID, g.Rekey, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -708,7 +734,16 @@ type rewrapTodo struct {
 	ver     items.Version
 	g       items.Grant
 	rewraps []items.Rewrap
+	view    proto.GrantView
+	// grace: valid only within rewrapGrace of the client's clock (T8-2);
+	// the server may hold it expired already, so its refusal is no error.
+	grace bool
 }
+
+// rewrapGrace is how long past its expiry by this computer's clock a key
+// job still re-wraps a grant (T8-2): the server, whose clock may be
+// behind, may still wait for its re-wraps before the key completes.
+const rewrapGrace = 10 * time.Minute
 
 // keyJob makes the group's key at its current re-key count (see
 // GroupJobs).
@@ -720,15 +755,28 @@ func (s *session) keyJob(st *teamlog.State, g teamlog.Group, j proto.GroupJob, d
 	var from servedKey
 	var todo []rewrapTodo
 	if j.From != proto.NoRekey {
-		var err error
-		if from, err = s.groupKey(st, g.ID, j.From); err != nil {
+		cands, err := s.rewrapCandidates(st, g, j.From)
+		if err != nil {
 			return done, err
 		}
-		if !from.Complete || !from.HasWrap {
-			return done, skip("no complete key with a wrap for this member at rekey %d", j.From)
+		// The From key is needed only to move grants openable at it; the
+		// grants approved at it pin its hash (T8-1).
+		pins := map[[32]byte]bool{}
+		for _, t := range cands {
+			if t.g.GroupRekey == j.From {
+				pins[t.g.GroupKeyHash] = true
+			}
 		}
-		if todo, err = s.rewrapTodo(st, g, j.From, from.Key); err != nil {
-			return done, err
+		if len(cands) > 0 {
+			if from, err = s.groupKey(st, g.ID, j.From, func(h [32]byte) bool { return pins[h] }); err != nil {
+				return done, err
+			}
+			if !from.Complete || !from.HasWrap {
+				return done, skip("no complete key with a wrap for this member at rekey %d", j.From)
+			}
+			if todo, err = s.classifyRewraps(st, g, j.From, from.Key, cands); err != nil {
+				return done, err
+			}
 		}
 	}
 	members := st.GroupMembers(g.ID)
@@ -739,7 +787,7 @@ func (s *session) keyJob(st *teamlog.State, g teamlog.Group, j proto.GroupJob, d
 	var failed rewrapTodo
 	err := c.cfg.Keys.With(func(id *identity.Identity) error {
 		var fp *groupkey.Private
-		if j.From != proto.NoRekey {
+		if len(todo) > 0 {
 			var err error
 			if fp, err = openWrap(from.Key, from.Wrap, id); err != nil {
 				openErr = err
@@ -813,6 +861,7 @@ func (s *session) keyJob(st *teamlog.State, g teamlog.Group, j proto.GroupJob, d
 		}
 		return done, err
 	}
+	moved := 0
 	n := len(wraps) - min(len(wraps), max(wrapBatch, 1), proto.MaxWrapBatch)
 	if err := s.putWraps(g.ID, g.Rekey, wraps[:n]); err != nil {
 		return done, err
@@ -825,26 +874,32 @@ func (s *session) keyJob(st *teamlog.State, g teamlog.Group, j proto.GroupJob, d
 			return done, ErrLocked
 		}
 		_, err := s.callIO(proto.TypePutRewraps, proto.RewrapList{Grant: t.g.ID, Rekey: g.Rekey, Rewraps: rewraps[i]}.Marshal())
-		if err != nil && !isCode(err, proto.CodeConflict) {
+		switch {
+		case err == nil || isCode(err, proto.CodeConflict):
+			moved++
+		case t.grace && !fatalIO(err):
+			// Expired on the server too: it waits for no re-wrap of it.
+		default:
 			return done, err
 		}
 	}
 	if err := s.putWraps(g.ID, g.Rekey, wraps[n:]); err != nil {
 		return done, err
 	}
-	done.Wrapped, done.Rewrapped = len(wraps), len(todo)
+	done.Wrapped, done.Rewrapped = len(wraps), moved
 	return done, nil
 }
 
-// rewrapTodo lists the grants of group g that a key job at g's re-key
-// count re-wraps, as the server decides it (T7-1): listed live
-// (GroupGrants), valid on the verified state (ValidGrant: no approver in
-// the group, this member in it), approved below the new re-key count, and
-// openable with the key at from (fromKey): approved at from, or with
-// verified re-wraps at from. A listing cut short, or a grant of the group
-// that cannot be fetched, skips the job: a key that leaves a grant behind
-// would never complete.
-func (s *session) rewrapTodo(st *teamlog.State, g teamlog.Group, from uint32, fromKey groupkey.Key) ([]rewrapTodo, error) {
+// rewrapCandidates lists the grants of group g that a key job at g's
+// re-key count may have to re-wrap, as the server decides it (T7-1):
+// listed live (GroupGrants), valid on the verified state (ValidGrant: no
+// approver in the group, this member in it) at this computer's clock or
+// up to rewrapGrace before it (T8-2), approved below the new re-key
+// count, and approved at from or re-wrapped at from (openable there,
+// checked by classifyRewraps). A listing cut short, or a grant of the
+// group that cannot be fetched, skips the job: a key that leaves a grant
+// behind would never complete.
+func (s *session) rewrapCandidates(st *teamlog.State, g teamlog.Group, from uint32) ([]rewrapTodo, error) {
 	c, me := s.c, s.c.cfg.Keys.KeyID()
 	skip := func(format string, a ...any) error {
 		return fmt.Errorf("%w: group %x rekey %d: %s", errGroupSkip, g.ID[:4], g.Rekey, fmt.Sprintf(format, a...))
@@ -891,18 +946,42 @@ func (s *session) rewrapTodo(st *teamlog.State, g teamlog.Group, from uint32, fr
 				continue
 			}
 		}
+		grace := false
 		ver, ig, err := c.validGrant(st, cg, now)
-		if err != nil || ig.GroupRekey >= g.Rekey {
-			continue // the server releases nothing for it: no re-wrap needed
+		if err != nil {
+			if ver, ig, err = c.validGrant(st, cg, now.Add(-rewrapGrace)); err != nil {
+				continue // the server releases nothing for it: no re-wrap needed
+			}
+			grace = true
 		}
-		t := rewrapTodo{ver: ver, g: ig}
-		switch {
-		case ig.GroupRekey == from:
+		if ig.GroupRekey >= g.Rekey {
+			continue
+		}
+		if ig.GroupRekey != from && (len(view.Rewraps) == 0 || view.RewrapRekey != from) {
+			continue // not openable at from: revoked when the key completes (T7-1)
+		}
+		out = append(out, rewrapTodo{ver: ver, g: ig, view: view, grace: grace})
+	}
+	return out, nil
+}
+
+// classifyRewraps checks the candidates against fromKey, the key at from:
+// one approved at from must name it; one re-wrapped at from carries
+// re-wraps verified to it (items.VerifyRewrap). A mismatch skips the job.
+func (s *session) classifyRewraps(st *teamlog.State, g teamlog.Group, from uint32, fromKey groupkey.Key, cands []rewrapTodo) ([]rewrapTodo, error) {
+	c := s.c
+	skip := func(format string, a ...any) error {
+		return fmt.Errorf("%w: group %x rekey %d: %s", errGroupSkip, g.ID[:4], g.Rekey, fmt.Sprintf(format, a...))
+	}
+	out := make([]rewrapTodo, 0, len(cands))
+	for _, t := range cands {
+		id, ig := t.g.ID, t.g
+		if ig.GroupRekey == from {
 			if ig.GroupKeyHash != fromKey.Hash() {
 				return nil, skip("grant %x names another key at rekey %d", id[:8], from)
 			}
-		case len(view.Rewraps) > 0 && view.RewrapRekey == from:
-			for _, b := range view.Rewraps {
+		} else {
+			for _, b := range t.view.Rewraps {
 				sr, err := wire.UnmarshalSigned(b)
 				if err != nil {
 					return nil, skip("grant %x: malformed re-wrap: %v", id[:8], err)
@@ -913,8 +992,6 @@ func (s *session) rewrapTodo(st *teamlog.State, g teamlog.Group, from uint32, fr
 				}
 				t.rewraps = append(t.rewraps, r)
 			}
-		default:
-			continue // not openable at from: revoked when the key completes (T7-1)
 		}
 		out = append(out, t)
 	}

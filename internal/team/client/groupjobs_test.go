@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"coffer/internal/secmem"
 	"coffer/internal/team/groupkey"
@@ -282,5 +283,133 @@ func TestGroupJobsReplayStored(t *testing.T) {
 	}
 	if tm.audited("team-group-key", "refused") {
 		t.Fatal("a replay was audited as a refusal")
+	}
+}
+
+// TestGeneratorLeftPinned (T8-1): m1 made the group's key at rekey 0 and
+// wrapped it to m2; a grant is approved at rekey 0; m1 leaves (rekey 1).
+// m2 still opens the grant at rekey 0 (the key and wrap of a member who
+// left, accepted because the grant pins the key's hash), then m2's key
+// job opens rekey 0 the same way, re-wraps the grant and completes; m3
+// opens it through the re-wraps.
+func TestGeneratorLeftPinned(t *testing.T) {
+	tm, item := groupTeam(t, "m1", "m2", "m3")
+	tm.groupJobs("m1")
+	id := tm.groupGrant("m2", item, 0)
+	tm.groupChange(true, nil, []string{"m1"})
+	tm.sync("m2")
+	tp := tm.tap("m2")
+	tm.use("m2", item, "s3cret")
+	if tp.count(proto.TypeFetchW) != 1 {
+		t.Fatalf("%d FetchW", tp.count(proto.TypeFetchW))
+	}
+	r := tm.groupJobs("m2")
+	if len(r.Keys) != 1 || r.Keys[0].Rekey != 1 || r.Keys[0].Wrapped != 2 || r.Keys[0].Rewrapped != 1 {
+		t.Fatalf("m2's re-key after the generator left: %+v", r)
+	}
+	if k, err := tm.cl["alice"].GroupKey(ctx(t), testGroup); err != nil || k.Rekey != 1 || k.Generator != tm.kid("m2") {
+		t.Fatalf("group key: %+v %v", k, err)
+	}
+	if tm.sync("m3"); !has(tm.idsOf("m3"), id) {
+		t.Fatal("m3 does not hold the grant")
+	}
+	tm.use("m3", item, "s3cret")
+}
+
+// TestPinnedKeyNotPinnedRefused (T8-1): after the generator left the
+// team (no key left to check its signature with), a key at the old re-key
+// count whose hash no grant pins (the server changed it) is refused, by
+// Use (no W fetched) and by the key job (no key made); unchanged, it is
+// accepted on its pinned hash alone.
+func TestPinnedKeyNotPinnedRefused(t *testing.T) {
+	tm, item := groupTeam(t, "m1", "m2", "m3")
+	tm.groupJobs("m1")
+	tm.groupGrant("m2", item, 0)
+	tm.groupChange(true, nil, []string{"m1"})
+	delete(tm.cl, "m1")
+	tm.govern("alice", "bob", teamlog.KindMemberRemove, func(h teamlog.Header) []byte {
+		return teamlog.MemberRemove{Header: h, Key: tm.kid("m1"), Scope: "ops"}.Marshal()
+	})
+	tm.sync("m2")
+	if _, ok := tm.cl["m2"].State().Members[tm.kid("m1")]; ok {
+		t.Fatal("m1 is still in the team")
+	}
+	tp := tm.tap("m2")
+	tp.setEdit(func(req, typ uint16, body []byte) (uint16, []byte) {
+		if req != proto.TypeGetGroupKey || typ != proto.Resp(proto.TypeGetGroupKey) {
+			return typ, body
+		}
+		v, err := proto.UnmarshalGroupKeyView(body)
+		if err != nil {
+			return typ, body
+		}
+		sk, err := wire.UnmarshalSigned(v.Key)
+		if err != nil {
+			return typ, body
+		}
+		sk.Body = append([]byte{}, sk.Body...)
+		sk.Body[60] ^= 1 // in the public key
+		v.Key = sk.Marshal()
+		return typ, v.Marshal()
+	})
+	if _, err := tm.cl["m2"].Use(ctx(t), item); !errors.Is(err, ErrGroupKeyPending) {
+		t.Fatalf("use with an unpinned old key: %v", err)
+	}
+	if tp.count(proto.TypeFetchW) != 0 {
+		t.Fatal("W fetched with an unpinned key")
+	}
+	r, err := tm.cl["m2"].GroupJobs(ctx(t))
+	if err != nil || len(r.Keys) != 0 || tp.count(proto.TypePutGroupKey) != 0 {
+		t.Fatalf("key job with an unpinned From key: %+v %v (%d keys put)", r, err, tp.count(proto.TypePutGroupKey))
+	}
+	if !tm.audited("team-group-key", "refused") {
+		t.Fatal("the refusal was not audited")
+	}
+	tp.setEdit(nil)
+	tm.use("m2", item, "s3cret")
+}
+
+// TestRewrapGrace (T8-2): a key job re-wraps a grant that expired less
+// than 10 minutes ago by its own clock (the server's may be behind), and
+// not one expired longer ago; the server's refusal of a grace grant's
+// re-wraps (expired there too) is no error.
+func TestRewrapGrace(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		skew      time.Duration
+		refuse    bool
+		rewrapped int
+		puts      int
+	}{
+		{"5m past expiry", time.Hour + 5*time.Minute, false, 1, 1},
+		{"15m past expiry", time.Hour + 15*time.Minute, false, 0, 0},
+		{"5m past, refused by the server", time.Hour + 5*time.Minute, true, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tm, item := groupTeam(t, "m1", "m2", "m3")
+			tm.groupJobs("m1")
+			tm.groupGrant("m2", item, 0)
+			tm.groupChange(true, nil, []string{"m3"})
+			tm.sync("m1")
+			c := tm.cl["m1"]
+			c.cfg.Now = func() time.Time { return tm.f.Clock.Now().Add(tc.skew) }
+			tp := tm.tap("m1")
+			if tc.refuse {
+				refused := proto.Error{Code: proto.CodeRefused, Msg: "expired"}.Marshal()
+				tp.setEdit(func(req, typ uint16, body []byte) (uint16, []byte) {
+					if req == proto.TypePutRewraps {
+						return proto.TypeError, refused
+					}
+					return typ, body
+				})
+			}
+			r, err := c.GroupJobs(ctx(t))
+			if err != nil || len(r.Keys) != 1 || r.Keys[0].Rewrapped != tc.rewrapped {
+				t.Fatalf("key job: %+v %v", r, err)
+			}
+			if n := tp.count(proto.TypePutRewraps); n != tc.puts {
+				t.Fatalf("%d re-wrap uploads, want %d", n, tc.puts)
+			}
+		})
 	}
 }

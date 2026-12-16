@@ -570,3 +570,80 @@ func TestPrivateWipeWith(t *testing.T) {
 		t.Fatal("a wiped private key opened")
 	}
 }
+
+// TestPinnedKey (T8-1): an older key whose generator left the group is
+// accepted by VerifyPinnedKey only at its pinned hash and below the
+// group's current re-key count; me's wrap of it by a wrapper who left
+// opens through VerifyPinnedWrap; a forged wrap (another seed, by anyone)
+// does not open.
+func TestPinnedKey(t *testing.T) {
+	w := newWorld(t)
+	s, p := mustNew(t, w.st, w.m1) // rekey 0, generator m1
+	k, err := VerifyKey(w.st, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws, err := NewWrap(p, w.m1, w.m2.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// m1 leaves: the group re-keys to 1.
+	left := withGroup(w.st, testGroup, func(g *teamlog.Group) { delete(g.Members, kid(w.m1)); g.Rekey = 1 })
+	if _, err := VerifyKey(left, s); !errors.Is(err, ErrNotMember) {
+		t.Fatalf("VerifyKey after the generator left: %v", err)
+	}
+	pk, err := VerifyPinnedKey(left, s, k.Hash())
+	if err != nil || pk.Hash() != k.Hash() {
+		t.Fatalf("VerifyPinnedKey: %v", err)
+	}
+	if _, err := VerifyPinnedKey(left, s, [32]byte{1}); !errors.Is(err, ErrNotPinned) {
+		t.Fatalf("another pinned hash: %v", err)
+	}
+	if _, err := VerifyPinnedKey(w.st, s, k.Hash()); !errors.Is(err, ErrNotPinned) {
+		t.Fatalf("a pinned key at the current re-key count: %v", err)
+	}
+	// A body changed under its pinned hash is refused; a key with a bad
+	// signature by a generator still in the team too.
+	bad := s
+	bad.Body = append([]byte{}, s.Body...)
+	bad.Body[len(bad.Body)-40] ^= 1
+	if _, err := VerifyPinnedKey(left, bad, k.Hash()); err == nil {
+		t.Fatal("a changed key body passed")
+	}
+	badSig := s
+	badSig.Sig = append([]byte{}, s.Sig...)
+	badSig.Sig[0] ^= 1
+	if _, err := VerifyPinnedKey(left, badSig, k.Hash()); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("a bad signature: %v", err)
+	}
+	if _, err := VerifyWrap(left, pk, ws); !errors.Is(err, ErrNotMember) {
+		t.Fatalf("VerifyWrap by a wrapper who left: %v", err)
+	}
+	wr, err := VerifyPinnedWrap(left, pk, ws, kid(w.m2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyPinnedWrap(left, pk, ws, kid(w.m3)); !errors.Is(err, ErrNotMember) {
+		t.Fatalf("another member's wrap: %v", err)
+	}
+	op, err := OpenWrap(pk, wr, w.m2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op.Wipe()
+
+	// A forged wrap: m3 (outside the group) seals another seed to m2
+	// under the pinned key.
+	fake := &Private{seed: bytes.Repeat([]byte{0x5a}, xwing.SeedSize), key: pk}
+	fs, err := NewWrap(fake, w.m3, w.m2.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fw, err := VerifyPinnedWrap(left, pk, fs, kid(w.m2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenWrap(pk, fw, w.m2); !errors.Is(err, ErrKeyMismatch) {
+		t.Fatalf("a forged wrap opened: %v", err)
+	}
+}

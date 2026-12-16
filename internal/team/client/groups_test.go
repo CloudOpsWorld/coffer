@@ -375,3 +375,55 @@ func TestBuildApprovalGroupChecks(t *testing.T) {
 		}
 	}
 }
+
+// TestJoinStalePendingRefused: checkGrantPending on its own refuses a
+// pending group grant approved at an older re-key count than the prepared
+// key (ErrGroupChanged): alice approves at rekey 0 (k = 2), m2 leaves the
+// group (rekey 1) and m1 makes the new key; bob's check of the pending
+// grant he saw at rekey 0 against the key at rekey 1 fails.
+func TestJoinStalePendingRefused(t *testing.T) {
+	tm := newOps(t, teamlog.TierStandard, 2)
+	for _, n := range []string{"m1", "m2"} {
+		tm.admit(n, "ops")
+	}
+	tm.govern("alice", "bob", teamlog.KindGroupCreate, func(h teamlog.Header) []byte {
+		return teamlog.GroupCreate{Header: h, GroupID: testGroup, Scope: "ops", Name: "oncall"}.Marshal()
+	})
+	tm.groupChange(true, []string{"m1", "m2"}, nil)
+	item := tm.put(items.TierStandard, "s3cret")
+	tm.groupJobs("m1")
+	rid := tm.groupAsk("m1", item)
+	tm.approve("alice", tm.prepare("alice", rid), 0)
+
+	tp := tm.tap("bob")
+	var view []byte
+	tp.setEdit(func(req, typ uint16, body []byte) (uint16, []byte) {
+		if req == proto.TypeGetGrant && typ == proto.Resp(proto.TypeGetGrant) {
+			view = slices.Clone(body)
+		}
+		return typ, body
+	})
+	pr := tm.prepare("bob", rid)
+	if pr.Pending == nil || pr.GroupKey == nil || pr.GroupKey.Rekey != 0 || view == nil {
+		t.Fatalf("bob's prepare at rekey 0: pending %v key %v", pr.Pending, pr.GroupKey)
+	}
+	gv, err := proto.UnmarshalGrantView(view)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr.Pending = nil
+	if err := tm.cl["bob"].checkGrantPending(&pr, gv); err != nil || pr.Pending == nil {
+		t.Fatalf("the pending grant at its own key: %v", err)
+	}
+
+	tm.groupChange(true, nil, []string{"m2"})
+	tm.groupJobs("m1")
+	k1, err := tm.cl["bob"].GroupKey(ctx(t), testGroup)
+	if err != nil || k1.Rekey != 1 {
+		t.Fatalf("key after the re-key: %+v %v", k1, err)
+	}
+	pr.Pending, pr.GroupKey = nil, &k1
+	if err := tm.cl["bob"].checkGrantPending(&pr, gv); !errors.Is(err, ErrGroupChanged) {
+		t.Fatalf("a pending grant at rekey 0 against the key at rekey 1: %v", err)
+	}
+}

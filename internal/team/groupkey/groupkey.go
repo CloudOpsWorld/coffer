@@ -329,22 +329,117 @@ func VerifyKey(st *teamlog.State, s wire.Signed) (Key, error) {
 	if k.Rekey > g.Rekey {
 		return Key{}, fmt.Errorf("%w: key at rekey %d, group at %d", ErrStale, k.Rekey, g.Rekey)
 	}
+	if err := checkPublic(k); err != nil {
+		return Key{}, err
+	}
+	return k, nil
+}
+
+// checkPublic checks a key's class (ClassMember; ClassTop:
+// ErrNotImplemented) and its public key (1216 bytes, accepts an
+// encapsulation).
+func checkPublic(k Key) error {
 	switch k.Class {
 	case ClassMember:
 	case ClassTop:
-		return Key{}, fmt.Errorf("%w: class %d (top)", ErrNotImplemented, k.Class)
+		return fmt.Errorf("%w: class %d (top)", ErrNotImplemented, k.Class)
 	default:
-		return Key{}, fmt.Errorf("%w: key class %d", ErrMalformed, k.Class)
+		return fmt.Errorf("%w: key class %d", ErrMalformed, k.Class)
 	}
 	if len(k.Public) != xwing.PublicKeySize {
-		return Key{}, fmt.Errorf("%w: public key of %d bytes", ErrMalformed, len(k.Public))
+		return fmt.Errorf("%w: public key of %d bytes", ErrMalformed, len(k.Public))
 	}
 	ss, _, err := xwing.Encapsulate(k.Public)
 	wipe(ss)
 	if err != nil {
-		return Key{}, fmt.Errorf("%w: public key refuses encapsulation", ErrMalformed)
+		return fmt.Errorf("%w: public key refuses encapsulation", ErrMalformed)
+	}
+	return nil
+}
+
+// ErrNotPinned: an older key whose hash is not the one the caller pinned.
+var ErrNotPinned = errors.New("groupkey: the key is not the one the grant names")
+
+// VerifyPinnedKey checks a signed key of a re-key count BELOW the group's
+// current one against st when its generator need not be a current member
+// (T8-1): the caller pins its hash (want) from approvals it validated on
+// st (approvers outside the group named that key). It checks the domain,
+// a strict body, the team, a live group, Rekey < the group's Rekey, the
+// signer is the Generator, Hash() == want (ErrNotPinned), the class and
+// the public key (as VerifyKey). The signature is checked when the
+// generator is still a member of the team (its key known on st);
+// otherwise the pinned hash binds the body. A key at the current re-key
+// count must come from VerifyKey: a generator leaving bumps the count.
+func VerifyPinnedKey(st *teamlog.State, s wire.Signed, want [32]byte) (Key, error) {
+	if st == nil {
+		return Key{}, fmt.Errorf("%w: no team state", ErrMalformed)
+	}
+	if s.Domain != DomainKey {
+		return Key{}, fmt.Errorf("%w: key domain %q", ErrMalformed, s.Domain)
+	}
+	k, err := UnmarshalKey(s.Body)
+	if err != nil {
+		return Key{}, err
+	}
+	if k.TeamID != st.TeamID {
+		return Key{}, fmt.Errorf("%w: key of another team", ErrMalformed)
+	}
+	g, ok := st.Group(k.GroupID)
+	if !ok {
+		return Key{}, fmt.Errorf("%w: no live group %x", ErrNotMember, k.GroupID)
+	}
+	if k.Rekey >= g.Rekey {
+		return Key{}, fmt.Errorf("%w: a pinned key must be older than the group's (key at rekey %d, group at %d)", ErrNotPinned, k.Rekey, g.Rekey)
+	}
+	if s.Signer != k.Generator {
+		return Key{}, fmt.Errorf("%w: key signed by someone other than its generator", ErrMalformed)
+	}
+	if h := k.Hash(); subtle.ConstantTimeCompare(h[:], want[:]) != 1 {
+		return Key{}, ErrNotPinned
+	}
+	if m, ok := st.Members[k.Generator]; ok {
+		if err := s.Verify(m.Public.Sign); err != nil {
+			return Key{}, fmt.Errorf("%w: key: %w", ErrMalformed, err)
+		}
+	}
+	if err := checkPublic(k); err != nil {
+		return Key{}, err
 	}
 	return k, nil
+}
+
+// VerifyPinnedWrap checks me's signed wrap of k, a key from
+// VerifyPinnedKey, when its wrapper need not be a current member (T8-1):
+// the domain, a strict body naming k, Member is me, the signer is the
+// Wrapper (its signature checked when its key is known on st). Nothing
+// here vouches for the seed: OpenWrap accepts it only if it derives k's
+// public key, which a forged wrap cannot.
+func VerifyPinnedWrap(st *teamlog.State, k Key, s wire.Signed, me [32]byte) (Wrap, error) {
+	if st == nil {
+		return Wrap{}, fmt.Errorf("%w: no team state", ErrMalformed)
+	}
+	if s.Domain != DomainWrap {
+		return Wrap{}, fmt.Errorf("%w: wrap domain %q", ErrMalformed, s.Domain)
+	}
+	w, err := UnmarshalWrap(s.Body)
+	if err != nil {
+		return Wrap{}, err
+	}
+	if err := sameKey(k, w); err != nil {
+		return Wrap{}, err
+	}
+	if w.Member != me {
+		return Wrap{}, fmt.Errorf("%w: the wrap is for another member", ErrNotMember)
+	}
+	if s.Signer != w.Wrapper {
+		return Wrap{}, fmt.Errorf("%w: wrap signed by someone other than its wrapper", ErrMalformed)
+	}
+	if m, ok := st.Members[w.Wrapper]; ok {
+		if err := s.Verify(m.Public.Sign); err != nil {
+			return Wrap{}, fmt.Errorf("%w: wrap: %w", ErrMalformed, err)
+		}
+	}
+	return w, nil
 }
 
 // VerifyWrap checks a signed wrap of k against st: the domain and a strict
@@ -406,7 +501,8 @@ func sameKey(k Key, w Wrap) error {
 // (ErrKeyMismatch), wiping the seed on every error.
 //
 // Contract: k must come from VerifyKey and w from VerifyWrap, both against
-// the caller's verified state. OpenWrap checks no state: beyond the member
+// the caller's verified state (or VerifyPinnedKey and VerifyPinnedWrap for
+// an older key a validated grant pins). OpenWrap checks no state: beyond the member
 // and that w names k, it checks only that the opened seed matches
 // k.Public.
 func OpenWrap(k Key, w Wrap, me *identity.Identity) (*Private, error) {
