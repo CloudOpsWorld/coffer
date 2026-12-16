@@ -163,7 +163,14 @@ func (s *session) groupKey(st *teamlog.State, group [16]byte, rekey uint32, pin 
 	}
 	switch {
 	case errors.Is(err, groupkey.ErrStale):
-		return servedKey{}, fmt.Errorf("%w: %v", ErrGroupChanged, err)
+		// A key above the state's re-key count: the state may lag (a
+		// removal re-keyed the group since); one that persists after a
+		// refresh is the server's doing (follow-up D2).
+		return servedKey{}, &lagErr{
+			err: fmt.Errorf("%w: %v", ErrGroupChanged, err),
+			after: fmt.Errorf("%w: the server's group key is above the group's re-key count in the team state just synced: %v",
+				ErrRefused, err),
+		}
 	case errors.Is(err, groupkey.ErrNotMember):
 		return servedKey{}, fmt.Errorf("%w: the group's key was made by %s, who is no longer in the group; the group is being re-keyed (%v)",
 			ErrGroupKeyPending, maker, err)

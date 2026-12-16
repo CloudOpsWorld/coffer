@@ -3093,7 +3093,10 @@ What each rule rests on:
   the client refreshes its state once before it refuses the key (a member
   added since its last sync may have made it). The approve path,
   `coffer team groups --keys`, a use and the background key jobs all do
-  so; the jobs also refresh once for a job at a newer re-key count, or
+  so, and so does a key above the state's re-key count (a removal
+  re-keyed the group since the last sync); one still above it after the
+  refresh is refused. The jobs also refresh once for a job at a newer
+  re-key count, or
   naming a group or member their state does not have yet. If that refresh
   fails, the refusal is reported with the refresh's error. A key signed by
   someone who was never in the team, or a

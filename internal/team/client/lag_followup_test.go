@@ -124,3 +124,27 @@ func TestNamesInMarks(t *testing.T) {
 		t.Fatalf("namesIn: %s", got)
 	}
 }
+
+// TestUseLaggingRemovalRekey (follow-up D2, the common case): m3 is
+// removed and m1, still in m2's state, re-keys and re-wraps the grant;
+// m2's state lags at rekey 0. Its Use sees a key above its state's re-key
+// count (groupkey ErrStale): it refreshes once and opens the grant.
+func TestUseLaggingRemovalRekey(t *testing.T) {
+	tm, item := groupTeam(t, "m1", "m2", "m3")
+	tm.groupJobs("m1")
+	id := tm.groupGrant("m1", item, 2)
+	if tm.sync("m2"); !has(tm.idsOf("m2"), id) {
+		t.Fatal("m2 does not hold the grant")
+	}
+	tm.groupChange(false, nil, []string{"m3"})
+	if r := tm.groupJobs("m1"); len(r.Keys) != 1 || r.Keys[0].Rewrapped != 1 {
+		t.Fatalf("m1's re-key: %+v", r)
+	}
+	if g, _ := tm.cl["m2"].State().Group(testGroup); g.Rekey != 0 {
+		t.Fatalf("m2's state does not lag: rekey %d", g.Rekey)
+	}
+	o, err := tm.cl["m2"].Use(ctx(t), item)
+	if err != nil || string(o.Secret) != "s3cret" {
+		t.Fatalf("a use on a lagging state after a removal: %+v %v", o, err)
+	}
+}

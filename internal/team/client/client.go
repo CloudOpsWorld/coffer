@@ -411,7 +411,8 @@ func (c *Client) Now() time.Time { return c.cfg.Now() }
 // callback takes the agent's s.mu, and the agent calls into this client
 // while holding s.mu, so audit must never run with c.mu or a Keys or
 // Cache mutex held (every caller, fetchVerified and processMail, runs
-// outside them). It may run with c.syncMu held (Sync, refresh): the
+// outside them). It may run with c.syncMu held (Sync, refresh, which GroupKey,
+// PrepareApprove, Use and GroupJobs call on a lagging state): the
 // agent never calls those with s.mu held, so s.mu is never taken under
 // c.syncMu by one goroutine while another waits for c.syncMu under s.mu.
 func (c *Client) audit(e Event) {
