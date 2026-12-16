@@ -174,6 +174,7 @@ func (v *View) newEnv() error {
 	if err != nil {
 		return err
 	}
+	scrubEnv() // no inherited override reaches the engine
 	r, _, _ := v.createEnv.Call(0, uintptr(unsafe.Pointer(udf)), 0, uintptr(h))
 	if err := hr("CreateCoreWebView2EnvironmentWithOptions", r); err != nil {
 		return err

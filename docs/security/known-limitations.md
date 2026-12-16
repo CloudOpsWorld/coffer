@@ -2925,6 +2925,12 @@ started by same-user malware does not receive unlock requests and cannot
 answer one (`unlock-once` from any other requester is refused and
 audited).
 
+Starting the genuine app with settings that open its page to another
+program does not work either: the app removes every `WEBVIEW2_*`
+environment variable (browser folder, extra browser arguments such as a
+debugging port, a debugger pipe) before its engine starts. WebView2
+policies set in the registry by an administrator still apply.
+
 **What it does not stop:**
 
 - code injected into the genuine running app, or a borrowed pipe handle
