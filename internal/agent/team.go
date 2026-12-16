@@ -3452,16 +3452,16 @@ func (s *Server) opTeamApprove(ctx context.Context, r policy.Requester, q *Reque
 	}
 	// A group grant's uses are one count for the whole group (P3-7): the
 	// uses line says so itself, so no line reads as per member.
-	shared := ""
+	shared, holder := "", "the member's"
 	if group {
-		shared = ", shared by every member of the group"
+		shared, holder = ", shared by every member of the group", "each member's"
 	}
 	usesText := fmt.Sprintf("%d uses%s, each fetched from the server; a revoke takes effect at once", uses, shared)
 	if uses == 1 {
 		usesText = "one use" + shared + ", fetched from the server; a revoke takes effect at once"
 	}
 	if uses == 0 {
-		usesText = "unlimited uses until the grant ends" + shared + "; a revoke takes effect at each holder's next sync"
+		usesText = "unlimited uses until the grant ends" + shared + "; a revoke takes effect at " + holder + " next sync"
 	}
 	// The window as the approval will hold it, with no clock reading in it
 	// (team-preview shows the same text a moment before the real run): a
