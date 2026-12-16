@@ -355,15 +355,18 @@ func moduleRoot(t *testing.T) string {
 	}
 }
 
-// TestCombineOnlyInGrantKey (PF-6): no code outside items.GrantKey combines
-// shares into a_v. Every non-test Go file of the module is parsed, and each
-// reference to Combine of coffer/internal/team/shamir (whatever its import
-// name) must sit in func GrantKey of internal/team/items/grant.go.
+// TestCombineOnlyInGrantKey (PF-6, PF3-8): no code outside items.GrantKey
+// and items.GroupGrantKey combines shares into a_v. Every non-test Go file
+// of the module is parsed. Each reference to Combine of
+// coffer/internal/team/shamir (whatever its import name) must sit in func
+// combine of internal/team/items/grant.go, and each reference to that
+// combine (in package items) in func GrantKey or func GroupGrantKey.
 func TestCombineOnlyInGrantKey(t *testing.T) {
 	root := moduleRoot(t)
 	const shamirPath = "coffer/internal/team/shamir"
 	want := filepath.Join("internal", "team", "items", "grant.go")
-	hits := 0
+	itemsDir := filepath.Join("internal", "team", "items")
+	hits, calls := 0, map[string]bool{}
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -400,6 +403,21 @@ func TestCombineOnlyInGrantKey(t *testing.T) {
 		rel, _ := filepath.Rel(root, path)
 		for _, decl := range f.Decls {
 			fn, _ := decl.(*ast.FuncDecl)
+			if filepath.Dir(rel) == itemsDir {
+				ast.Inspect(decl, func(n ast.Node) bool {
+					if id, ok := n.(*ast.Ident); ok && id.Name == "combine" {
+						if fn != nil && fn.Name == id && fn.Recv == nil {
+							return true // the declaration itself
+						}
+						if fn == nil || fn.Recv != nil || (fn.Name.Name != "GrantKey" && fn.Name.Name != "GroupGrantKey") {
+							t.Errorf("items.combine referenced outside GrantKey and GroupGrantKey: %s", fset.Position(n.Pos()))
+						} else {
+							calls[fn.Name.Name] = true
+						}
+					}
+					return true
+				})
+			}
 			ast.Inspect(decl, func(n ast.Node) bool {
 				x, ok := n.(*ast.SelectorExpr)
 				if !ok || x.Sel.Name != "Combine" {
@@ -409,8 +427,8 @@ func TestCombineOnlyInGrantKey(t *testing.T) {
 					return true
 				}
 				hits++
-				if rel != want || fn == nil || fn.Name.Name != "GrantKey" || fn.Recv != nil {
-					t.Errorf("shamir.Combine referenced outside items.GrantKey: %s", fset.Position(n.Pos()))
+				if rel != want || fn == nil || fn.Name.Name != "combine" || fn.Recv != nil {
+					t.Errorf("shamir.Combine referenced outside items.combine: %s", fset.Position(n.Pos()))
 				}
 				return true
 			})
@@ -422,5 +440,8 @@ func TestCombineOnlyInGrantKey(t *testing.T) {
 	}
 	if hits == 0 {
 		t.Fatal("found no shamir.Combine reference at all: the scan is not looking at the module")
+	}
+	if !calls["GrantKey"] || !calls["GroupGrantKey"] {
+		t.Fatalf("combine callers found: %v; want GrantKey and GroupGrantKey", calls)
 	}
 }

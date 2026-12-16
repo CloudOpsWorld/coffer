@@ -17,12 +17,16 @@ func grantViewSeed() GrantView {
 func FuzzUnmarshalGrantView(f *testing.F) {
 	noReq := grantViewSeed()
 	noReq.Request = Reasoned{}
-	fuzzRoundTrip(f, [][]byte{grantViewSeed().Marshal(), noReq.Marshal(), nil}, UnmarshalGrantView)
+	withRewraps := grantViewSeed()
+	withRewraps.RewrapRekey = 2
+	withRewraps.Rewraps = [][]byte{[]byte("rewrap1"), []byte("rewrap2")}
+	fuzzRoundTrip(f, [][]byte{grantViewSeed().Marshal(), noReq.Marshal(), withRewraps.Marshal(), nil}, UnmarshalGrantView)
 }
 
 func FuzzUnmarshalPendingGrants(f *testing.F) {
 	fuzzRoundTrip(f, [][]byte{
 		PendingGrantList{Grants: []PendingGrant{{ID: [16]byte{1}, RequestID: [16]byte{6}, ItemID: [16]byte{2}, V: 3, Epoch: 4, Grantee: [32]byte{5}, Approvals: 1, NotAfter: 9}}}.Marshal(),
+		PendingGrantList{Grants: []PendingGrant{{ID: [16]byte{1}, Group: [16]byte{8}, Approvals: 1}}}.Marshal(),
 		PendingGrantList{}.Marshal(), nil,
 	}, UnmarshalPendingGrants)
 }

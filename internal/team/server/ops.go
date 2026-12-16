@@ -40,6 +40,12 @@ func itemErr(err error, complete bool) *proto.Error {
 		return proto.Errf(proto.CodeNoGrant, "the policy now needs more approvals than this grant has; re-request (%v)", err)
 	case errors.Is(err, items.ErrPending):
 		code = proto.CodePendingGrant
+	case errors.Is(err, items.ErrApproverInGroup):
+		return proto.Errf(proto.CodeSelfApproval, "an approver may not be in the grantee group")
+	case errors.Is(err, items.ErrGroupNoApprovers):
+		code = proto.CodeStuck
+	case errors.Is(err, items.ErrNotInGroup):
+		code = proto.CodeNotMember
 	case errors.Is(err, items.ErrStuck):
 		code = proto.CodeStuck
 	case errors.Is(err, items.ErrDuplicateApprover):
@@ -120,31 +126,36 @@ func (s *Server) appendLog(body []byte, now time.Time) ([]byte, *proto.Error) {
 	if !bytes.Equal(e.Marshal(), r.Entry) { // N5: the stored bytes are the received ones
 		return nil, malformed("append", errors.New("entry not in canonical form"))
 	}
-	return s.appendEntry(e, r.Entry, now)
+	idx, perr := s.appendEntry(e, r.Entry, now)
+	if perr != nil {
+		return nil, perr
+	}
+	return proto.Index{Index: idx}.Marshal(), nil
 }
 
 // appendEntry appends e, whose canonical encoding is raw, if teamlog.Apply
-// accepts it (AppendLog, and a co-signed pending entry).
-func (s *Server) appendEntry(e teamlog.Entry, raw []byte, now time.Time) ([]byte, *proto.Error) {
+// accepts it (AppendLog, and a co-signed pending entry), and returns its
+// log index.
+func (s *Server) appendEntry(e teamlog.Entry, raw []byte, now time.Time) (uint64, *proto.Error) {
 	if s.cur == nil && e.Kind != teamlog.KindGenesis {
-		return nil, proto.Errf(proto.CodeRefused, "append: the first entry must be the genesis")
+		return 0, proto.Errf(proto.CodeRefused, "append: the first entry must be the genesis")
 	}
 	// A pending entry whose proposal expired is not appended, whoever
 	// gathered its signatures (R1: pending entries live 7 days).
 	if p, err := s.st.PendingByID(teamlog.EntryHash(e.Kind, e.Body)); err == nil && !now.Before(pendingExpiry(p)) {
-		return nil, proto.Errf(proto.CodeExpired, "append: the proposal expired")
+		return 0, proto.Errf(proto.CodeExpired, "append: the proposal expired")
 	}
 	// R43: a new key is admitted only through a live, used, uncancelled
 	// invite, whoever gathered the signatures (propose and co-sign, or a
 	// fully signed AppendLog). The genesis's founders are not admissions.
 	if s.cur != nil && e.Kind == teamlog.KindMemberAdd {
 		if _, perr := s.admissionInvite("append", e, now); perr != nil {
-			return nil, perr
+			return 0, perr
 		}
 	}
 	ns, err := teamlog.Apply(s.cur, e)
 	if err != nil {
-		return nil, proto.Errf(proto.CodeRefused, "append: %v", err)
+		return 0, proto.Errf(proto.CodeRefused, "append: %v", err)
 	}
 	if s.cur == nil {
 		isLog := false
@@ -152,7 +163,7 @@ func (s *Server) appendEntry(e teamlog.Entry, raw []byte, now time.Time) ([]byte
 			isLog = isLog || (n.Role == teamlog.RoleLog && wire.KeyID(n.Key) == s.nodeID)
 		}
 		if !isLog {
-			return nil, proto.Errf(proto.CodeRefused, "append: the genesis does not list this server's key as the log node")
+			return 0, proto.Errf(proto.CodeRefused, "append: the genesis does not list this server's key as the log node")
 		}
 	}
 	// R17: at most one witness change per head span, and none before the
@@ -162,16 +173,16 @@ func (s *Server) appendEntry(e teamlog.Entry, raw []byte, now time.Time) ([]byte
 		pubEpoch = s.pub.WitnessEpoch
 	}
 	if ns.WitnessEpoch > pubEpoch+1 || (s.pub == nil && ns.WitnessEpoch > 0) {
-		return nil, proto.Errf(proto.CodeHeadPending, "append: a witness change waits for the next co-signed head")
+		return 0, proto.Errf(proto.CodeHeadPending, "append: a witness change waits for the next co-signed head")
 	}
 	// P2-9: no current version may lose the holders its complete epoch
 	// needs before its re-share completes.
 	if perr := s.reshareGate(ns); perr != nil {
-		return nil, perr
+		return 0, perr
 	}
 	idx, err := s.st.AppendLog(e)
 	if err != nil {
-		return nil, internal("append", err)
+		return 0, internal("append", err)
 	}
 	old := s.cur
 	s.cur = ns
@@ -186,6 +197,13 @@ func (s *Server) appendEntry(e teamlog.Entry, raw []byte, now time.Time) ([]byte
 	}
 	s.noteMembers(ns)
 	s.planReshare(now) // the admins or a policy may have changed (P2-13)
+	// A removal from a group re-keys it, a deletion ends it: abandon the
+	// attempts at an old rekey, revoke orphaned grants (P3-19) and drop a
+	// deleted group's keys at once rather than at the next tick.
+	switch e.Kind {
+	case teamlog.KindGroupMembers, teamlog.KindGroupDelete, teamlog.KindMemberRemove:
+		s.tickGroups(now)
+	}
 	if old != nil {
 		admitted := false
 		for id := range ns.Members {
@@ -212,7 +230,7 @@ func (s *Server) appendEntry(e teamlog.Entry, raw []byte, now time.Time) ([]byte
 		s.newCandidate(now)
 	}
 	s.refreshView()
-	return proto.Index{Index: idx}.Marshal(), nil
+	return idx, nil
 }
 
 func (s *Server) getLog(ss *session, body []byte) ([]byte, *proto.Error) {
@@ -640,13 +658,19 @@ func (s *Server) currentEpoch(item [16]byte, v uint64) (uint32, error) {
 // complete, and so counts as absent (P2-10, PF-10): older than
 // PendingLife, past its earliest NotAfter, of a version that is no longer
 // the item's current one, or of an epoch that is no longer its version's
-// current one. A complete grant is never stale.
+// current one; a group grant also once its group is deleted or its rekey
+// is no longer the group's (P3-10). A complete grant is never stale.
 func (s *Server) pendingStale(g store.Grant, now time.Time) bool {
 	if g.Complete {
 		return false
 	}
 	if !now.Before(time.Unix(g.Created, 0).Add(PendingLife)) || now.Unix() >= g.NotAfter || s.st.CurrentV(g.ItemID) != g.V {
 		return true
+	}
+	if g.Group != ([16]byte{}) {
+		if grp, ok := s.cur.Group(g.Group); !ok || grp.Rekey != g.GroupRekey {
+			return true
+		}
 	}
 	e, err := s.currentEpoch(g.ItemID, g.V)
 	return err != nil || e != g.Epoch
@@ -719,6 +743,9 @@ func (s *Server) postRequest(ss *session, body []byte, now time.Time) *proto.Err
 		return malformed("request", err)
 	}
 	req, err := items.VerifyRequest(s.cur, sr)
+	if errors.Is(err, items.ErrNotInGroup) {
+		return itemErr(err, false) // CodeNotMember (PF3-8)
+	}
 	if err != nil {
 		return proto.Errf(proto.CodeRefused, "request: %v", err)
 	}
@@ -731,6 +758,16 @@ func (s *Server) postRequest(ss *session, body []byte, now time.Time) *proto.Err
 	ver, ok := s.currentVersion(req.ItemID)
 	if !ok || !s.inScope(ss.id, ver.Scope) {
 		return proto.Errf(proto.CodeNotFound, "request: no such item")
+	}
+	// A group request names a live group (VerifyRequest) of the item's
+	// scope, for a tier that has group grants (P3-1, P3-6).
+	if req.Group != ([16]byte{}) {
+		if grp, ok := s.cur.Group(req.Group); !ok || grp.Scope != ver.Scope {
+			return proto.Errf(proto.CodeRefused, "request: the group is not of the item's scope")
+		}
+		if _, err := items.GroupKeyClass(ver.Tier); err != nil {
+			return itemErr(err, false)
+		}
 	}
 	// The request is kept with every envelope (PendingLife, or until its
 	// grant completes): a grant's first approval must name it, and
@@ -794,7 +831,13 @@ func (s *Server) postRequest(ss *session, body []byte, now time.Time) *proto.Err
 //   - a grant's first approval must name a stored request of the grantee
 //     for the same item (CodeRefused);
 //   - items.ValidPending over the stored approvals and the new one, bound
-//     to the stored share definition (items.CheckGrantDef).
+//     to the stored share definition (items.CheckGrantDef);
+//   - for a group approval (groupApprovable): enough admins outside the
+//     group (items.CheckGroupApprovable: CodeStuck), the group's current
+//     rekey (CodeGroupChanged) and its complete key there
+//     (CodeGroupKeyPending; another key: CodeGroupChanged).
+//
+// A refused approval is never stored.
 func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Error {
 	b, err := proto.UnmarshalReasoned(body, proto.MaxBodyPostApproval, items.MaxEnvelopes)
 	if err != nil {
@@ -864,7 +907,7 @@ func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Er
 		return proto.Errf(proto.CodeExpired, "approval: already expired")
 	}
 	if !have {
-		if perr := s.checkRequest(app); perr != nil {
+		if perr := s.checkRequest(app, ver); perr != nil {
 			return perr
 		}
 	}
@@ -885,12 +928,17 @@ func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Er
 	if perr != nil {
 		return perr
 	}
+	if app.Group != ([16]byte{}) {
+		if perr := s.groupApprovable(ver, app, pg.Need); perr != nil {
+			return perr
+		}
+	}
 	// Every envelope (the scope's admins' too) is stored with the
 	// approval; each reader gets only its own (GetGrant).
 	var envs wire.Enc
 	items.EncodeEnvelopes(&envs, b.Envelopes)
-	meta := store.Grant{ItemID: app.ItemID, RequestID: app.RequestID, Grantee: app.Grantee, V: app.V, Epoch: app.Epoch, Scope: ver.Scope,
-		NotAfter: pg.NotAfter, Created: now.Unix()}
+	meta := store.Grant{ItemID: app.ItemID, RequestID: app.RequestID, Grantee: app.Grantee, Group: app.Group, GroupRekey: app.GroupRekey,
+		V: app.V, Epoch: app.Epoch, Scope: ver.Scope, NotAfter: pg.NotAfter, Created: now.Unix()}
 	if _, err := s.st.AddApproval(app.GrantID, meta, store.StoredApproval{Signed: b.Signed, Envelopes: envs.Out()}); err != nil {
 		switch {
 		case errors.Is(err, store.ErrExists):
@@ -941,6 +989,15 @@ func (s *Server) completeGrant(g store.Grant, now time.Time) *proto.Error {
 		}
 		return perr
 	}
+	// A group grant completes only at the group's current rekey and its
+	// complete key there, as its approvals were taken (P3-10).
+	if first.Group != ([16]byte{}) {
+		if perr := s.groupKeyCurrent(first); perr != nil {
+			return perr
+		}
+	}
+	// The requester alone is told, a group grant's too (P3-8): members
+	// find it with GroupGrants.
 	if err := s.st.QueueOut(g.Grantee, proto.MailGrant, g.ID, g.ID[:]); err != nil {
 		if errors.Is(err, store.ErrFull) {
 			return proto.Errf(proto.CodeFull, "approval: the grantee's notice queue is full")
@@ -1005,7 +1062,9 @@ func (s *Server) readyToComplete(g store.Grant, now time.Time) *proto.Error {
 // afresh whatever its fields. A re-admitted approver makes it valid
 // again, so it is never dropped for this. Internal errors, a full notice
 // queue (CodeFull) and a version that could not be read (CodeNotFound:
-// a store read, not ValidGrant) are retried at every tick.
+// a store read, not ValidGrant) are retried at every tick, and so are a
+// group key that is not complete (CodeGroupKeyPending) and a group that
+// moved (CodeGroupChanged): a key completes with no log entry (PF3-5).
 func (s *Server) completeReady(now time.Time) {
 	pending := s.st.PendingGrants()
 	live := make(map[[16]byte]bool, len(pending))
@@ -1018,7 +1077,7 @@ func (s *Server) completeReady(now time.Time) {
 		if g.Count < max(int(s.cur.Policy(m.ver.Scope, uint8(m.ver.Tier)).K), int(m.def.K)) {
 			continue
 		}
-		mark := unreadyMarkOf(s.cur.Seq, g)
+		mark := s.unreadyMarkOf(g)
 		if s.unready[g.ID] == mark {
 			continue
 		}
@@ -1036,7 +1095,8 @@ func (s *Server) completeReady(now time.Time) {
 			delete(s.unready, g.ID)
 		case perr.Code == proto.CodeInternal:
 			s.logf("grant %x: completion: %v", g.ID[:4], perr)
-		case perr.Code != proto.CodeFull && perr.Code != proto.CodeNotFound:
+		case perr.Code != proto.CodeFull && perr.Code != proto.CodeNotFound &&
+			perr.Code != proto.CodeGroupKeyPending && perr.Code != proto.CodeGroupChanged:
 			if s.unready == nil {
 				s.unready = make(map[[16]byte]unreadyMark)
 			}
@@ -1052,16 +1112,26 @@ func (s *Server) completeReady(now time.Time) {
 
 // unreadyMark is when completeReady found a pending grant invalid: the
 // log size of the state, and the grant's version, share epoch, creation
-// time and approval count then.
+// time and approval count then, and for a group grant its group's latest
+// complete rekey (proto.NoRekey when there is none; 0 for a personal
+// grant), which changes with no log entry (PF3-5).
 type unreadyMark struct {
 	seq, v  uint64
 	epoch   uint32
+	gkey    uint32
 	created int64
 	count   int
 }
 
-func unreadyMarkOf(seq uint64, g store.Grant) unreadyMark {
-	return unreadyMark{seq: seq, v: g.V, epoch: g.Epoch, created: g.Created, count: g.Count}
+func (s *Server) unreadyMarkOf(g store.Grant) unreadyMark {
+	var gkey uint32
+	if g.Group != ([16]byte{}) {
+		gkey = proto.NoRekey
+		if rec, err := s.st.LatestGroupKey(g.Group); err == nil {
+			gkey = rec.Rekey
+		}
+	}
+	return unreadyMark{seq: s.cur.Seq, v: g.V, epoch: g.Epoch, gkey: gkey, created: g.Created, count: g.Count}
 }
 
 // dropGrant drops a grant from the store and forgets its unready mark
@@ -1077,8 +1147,11 @@ var completeReadHook func(id [16]byte)
 
 // checkRequest checks the request a grant's first approval answers: stored
 // (PostRequest), still a valid request on the current state, by the
-// grantee, with the approval's request id and item (P2-10).
-func (s *Server) checkRequest(app items.Approval) *proto.Error {
+// grantee, with the approval's request id and item (P2-10). The request's
+// group is the approval's (GrantIDFor does not bind it), and a group
+// request's requester is a member of the group now (VerifyRequest:
+// CodeNotMember) and its group of ver's scope (P3-6).
+func (s *Server) checkRequest(app items.Approval, ver items.Version) *proto.Error {
 	signed, _, err := s.st.Request(app.RequestID)
 	if errors.Is(err, store.ErrNotFound) {
 		return proto.Errf(proto.CodeRefused, "approval: no such request (the member must request again)")
@@ -1091,19 +1164,33 @@ func (s *Server) checkRequest(app items.Approval) *proto.Error {
 		return internal("approval", err)
 	}
 	req, err := items.VerifyRequest(s.cur, sr)
+	if errors.Is(err, items.ErrNotInGroup) {
+		return itemErr(fmt.Errorf("approval: the request: %w", err), false) // CodeNotMember (PF3-8)
+	}
 	if err != nil {
 		return proto.Errf(proto.CodeRefused, "approval: the request: %v", err)
 	}
 	if req.Requester != app.Grantee || req.RequestID != app.RequestID || req.ItemID != app.ItemID {
 		return proto.Errf(proto.CodeRefused, "approval: the request is not the grantee's request for this item")
 	}
+	if req.Group != app.Group {
+		return proto.Errf(proto.CodeRefused, "approval: the approval's group is not the request's")
+	}
+	if req.Group != ([16]byte{}) {
+		if grp, ok := s.cur.Group(req.Group); !ok || grp.Scope != ver.Scope {
+			return proto.Errf(proto.CodeRefused, "approval: the request's group is not of the item's scope")
+		}
+	}
 	return nil
 }
 
-// getGrant serves a grant: a complete one to its grantee, and a pending or
-// complete one to the admins of its scope. Its request and approvals carry
-// only the caller's envelope. Anyone else, and a stale pending grant, get
-// CodeNotFound.
+// getGrant serves a grant: a complete one to its grantee (for a group
+// grant, to every current member of the group in its scope: holdsGrant),
+// and a pending or complete one to the admins of its scope. Its request
+// and approvals carry only the caller's envelope. Anyone else, and a stale
+// pending grant, get CodeNotFound. A group grant whose group's latest
+// complete rekey is above the grant's comes with its re-wraps at that
+// rekey (RewrapRekey).
 func (s *Server) getGrant(ss *session, body []byte, now time.Time) ([]byte, *proto.Error) {
 	r, err := proto.UnmarshalGrantID(body)
 	if err != nil {
@@ -1117,7 +1204,7 @@ func (s *Server) getGrant(ss *session, body []byte, now time.Time) ([]byte, *pro
 	if err != nil {
 		return nil, internal("get grant", err)
 	}
-	if s.pendingStale(g, now) || !(s.isAdminOf(ss.id, g.Scope) || (g.Complete && g.Grantee == ss.id)) {
+	if s.pendingStale(g, now) || !(s.isAdminOf(ss.id, g.Scope) || (g.Complete && s.holdsGrant(ss.id, g))) {
 		return nil, notFound
 	}
 	apps, err := signedApprovals(g)
@@ -1145,6 +1232,17 @@ func (s *Server) getGrant(ss *session, body []byte, now time.Time) ([]byte, *pro
 	for _, a := range g.Approvals {
 		v.Approvals = append(v.Approvals, proto.Reasoned{Signed: a.Signed, Envelopes: items.EnvelopeFor(decodeEnvelopes(a.Envelopes), ss.id)})
 	}
+	if g.Group != ([16]byte{}) {
+		if rec, err := s.st.LatestGroupKey(g.Group); err == nil && rec.Rekey > g.GroupRekey {
+			rws, err := s.st.Rewraps(g.ID, rec.Rekey)
+			switch {
+			case err == nil && len(rws) > 0:
+				v.RewrapRekey, v.Rewraps = rec.Rekey, rws
+			case err != nil && !errors.Is(err, store.ErrNotFound):
+				return nil, internal("get grant", err)
+			}
+		}
+	}
 	return v.Marshal(), nil
 }
 
@@ -1160,7 +1258,7 @@ func (s *Server) pendingGrants(ss *session, now time.Time) []byte {
 			continue
 		}
 		out.Grants = append(out.Grants, proto.PendingGrant{ID: g.ID, RequestID: g.RequestID, ItemID: g.ItemID, V: g.V, Epoch: g.Epoch, Grantee: g.Grantee,
-			Approvals: uint8(min(g.Count, 255)), NotAfter: g.NotAfter})
+			Approvals: uint8(min(g.Count, 255)), NotAfter: g.NotAfter, Group: g.Group})
 	}
 	// The oldest are kept; the list is sent in grant id order (canonical).
 	slices.SortFunc(out.Grants, func(a, b proto.PendingGrant) int { return bytes.Compare(a.ID[:], b.ID[:]) })
@@ -1188,8 +1286,12 @@ func (s *Server) revoke(ss *session, body []byte) *proto.Error {
 	if err != nil {
 		return proto.Errf(proto.CodeNotFound, "revoke: no such grant")
 	}
-	if ss.id != g.Grantee && !s.isAdminOf(ss.id, g.Scope) {
-		return proto.Errf(proto.CodeNotAdmin, "revoke: only the scope's admins or the grantee")
+	// The grantee is the requester, of a group grant too: other members
+	// of the group may not revoke it, and a requester who has left the
+	// group (or its scope) may not either, as it no longer holds the grant
+	// (holdsGrant; final review M-4). The scope's admins always may.
+	if (ss.id != g.Grantee || !s.holdsGrant(ss.id, g)) && !s.isAdminOf(ss.id, g.Scope) {
+		return proto.Errf(proto.CodeNotAdmin, "revoke: only the scope's admins or the grantee while it holds the grant")
 	}
 	// A pending grant was never announced: revoking it drops it.
 	if !g.Complete {
@@ -1198,27 +1300,37 @@ func (s *Server) revoke(ss *session, body []byte) *proto.Error {
 		}
 		return nil
 	}
-	// One notice per grant, however often it is revoked. It is queued
-	// before the revocation is stored, so a crash cannot lose it; tick
-	// drops a queued notice whose grant is not revoked.
+	return s.revokeGrant(g)
+}
+
+// revokeGrant revokes the complete grant g and tells its grantee (the
+// requester of a group grant) with one MailRevoked. One notice per grant,
+// however often it is revoked. It is queued before the revocation is
+// stored, so a crash cannot lose it; tick drops a queued notice whose
+// grant is not revoked.
+func (s *Server) revokeGrant(g store.Grant) *proto.Error {
 	if !g.Revoked {
-		if err := s.st.QueueOut(g.Grantee, proto.MailRevoked, r.ID, r.ID[:]); err != nil && !errors.Is(err, store.ErrFull) {
+		if err := s.st.QueueOut(g.Grantee, proto.MailRevoked, g.ID, g.ID[:]); err != nil && !errors.Is(err, store.ErrFull) {
 			return internal("revoke", err)
 		}
 	}
-	changed, err := s.st.Revoke(r.ID)
+	changed, err := s.st.Revoke(g.ID)
 	if err != nil {
 		return internal("revoke", err)
 	}
-	if changed && s.deliver(g.Grantee, proto.MailRevoked, r.ID[:]) == nil {
-		s.st.DropOut(g.Grantee, proto.MailRevoked, r.ID) // else tick retries
+	if changed && s.deliver(g.Grantee, proto.MailRevoked, g.ID[:]) == nil {
+		s.st.DropOut(g.Grantee, proto.MailRevoked, g.ID) // else tick retries
 	}
 	return nil
 }
 
-// fetchW releases W of a grant's version, sealed to the grantee (spec
-// §6.3). The use count and the release are recorded durably before the
-// response exists, so a crash cannot leave an unrecorded release.
+// fetchW releases W of a grant's version, sealed to the caller (spec
+// §6.3): the grantee of a personal grant, or a current member of a group
+// grant's group and scope (holdsGrant, PF3-4: the releasing member is
+// checked, not the requester). The use count (the group's one counter,
+// P3-7) and the release, which records the caller, are written durably
+// before the response exists, so a crash cannot leave an unrecorded
+// release.
 func (s *Server) fetchW(ss *session, body []byte, now time.Time) ([]byte, *proto.Error) {
 	r, err := proto.UnmarshalGrantID(body)
 	if err != nil {
@@ -1226,7 +1338,7 @@ func (s *Server) fetchW(ss *session, body []byte, now time.Time) ([]byte, *proto
 	}
 	noGrant := proto.Errf(proto.CodeNoGrant, "fetch: no such grant")
 	g, err := s.st.Grant(r.ID)
-	if err != nil || g.Grantee != ss.id {
+	if err != nil || !s.holdsGrant(ss.id, g) {
 		return nil, noGrant // another member's grant looks like none
 	}
 	if g.Revoked {
@@ -1240,7 +1352,7 @@ func (s *Server) fetchW(ss *session, body []byte, now time.Time) ([]byte, *proto
 		return nil, internal("fetch", err)
 	}
 	app, err := items.UnmarshalApproval(apps[0].Body)
-	if err != nil || app.Grantee != ss.id || app.GrantID != r.ID {
+	if err != nil || app.Grantee != g.Grantee || app.Group != g.Group || app.GrantID != r.ID {
 		return nil, noGrant
 	}
 	// A grant covers one version: once a newer version is current, W of
@@ -1262,13 +1374,18 @@ func (s *Server) fetchW(ss *session, body []byte, now time.Time) ([]byte, *proto
 	if err != nil {
 		return nil, internal("fetch", err)
 	}
+	// An approver who joined the group since ends the grant for everyone
+	// (P3-6): said plainly, so the member knows to request again.
+	if g.Group != ([16]byte{}) && s.approverInGroup(apps, g.Group) {
+		return nil, proto.Errf(proto.CodeNoGrant, "fetch: the grant no longer applies: one of its approvers joined the group; request again")
+	}
 	if perr := s.validGrantOn(ver, apps, now, g.Complete); perr != nil {
 		return nil, perr
 	}
 	if app.Uses != 0 && g.Uses >= app.Uses { // 0: unlimited within the window (R33)
 		return nil, proto.Errf(proto.CodeExhausted, "fetch: no uses left")
 	}
-	m := s.cur.Members[ss.id] // a member: ValidGrant checked the grantee
+	m := s.cur.Members[ss.id] // a member: ValidGrant checked the grantee, holdsGrant a group's
 	sealed, err := identity.SealTo(m.Public.Enc, proto.InfoW, sv.W)
 	if err != nil {
 		return nil, internal("fetch", err)

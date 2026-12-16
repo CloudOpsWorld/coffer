@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+
 	"log"
 	"os"
 	"slices"
@@ -60,7 +61,8 @@ func argsBounded(q *Request) bool {
 // agent's locks in the box, and vault.OpenFrom copies it for the key
 // derivation only (a lock zeroing the box never tears that copy, so it is
 // never counted as a wrong passphrase).
-func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Response {
+func (s *Server) handle(ctx context.Context, cs *connState, q *Request) Response {
+	r := cs.r
 	if !argsBounded(q) || len(q.Secret) > maxRequestSecret {
 		return fail(ErrBadRequest)
 	}
@@ -76,6 +78,12 @@ func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Res
 	switch q.Op {
 	case "status":
 		return s.opStatus()
+	case "ui-events": // like status: not activity
+		return s.opUIEvents(ctx, cs, q)
+	case "ui-capture":
+		return s.opUICapture(r, q)
+	case opUnlockOnce, opUnlockCancel:
+		return s.opUnlockOnce(cs, q)
 	case "unlock":
 		return s.opUnlock(r, q)
 	case "lock":
@@ -102,7 +110,7 @@ func (s *Server) handle(ctx context.Context, r policy.Requester, q *Request) Res
 	case "item-history":
 		return s.withLogRead(r, q, s.opItemHistory)
 	case "put", "delete", "backup", "passwd", "rotate-recovery", "rekey", "enroll-approve", "device-upgrade", "device-pin",
-		opLockSet, opLockChange, opLockRemove:
+		opLockSet, opLockChange, opLockRemove, opAppUnlock:
 		return s.mutate(ctx, r, q)
 	}
 	if resp, ok := s.handleTeam(ctx, r, q); ok {
@@ -168,6 +176,10 @@ func (s *Server) opStatus() Response {
 	}
 	defer s.mu.Unlock()
 	st := Status{Unlocked: s.v != nil, Vault: s.Vault, IdleTimeout: s.IdleTimeout.String(), PID: os.Getpid()}
+	if s.v == nil {
+		_, err := os.Stat(s.Vault) // opens nothing (a FIFO cannot stall it)
+		st.NoVault = errors.Is(err, os.ErrNotExist)
+	}
 	if s.v != nil {
 		st.Weak = s.v.Weak()
 		items := s.v.Items()
@@ -396,6 +408,7 @@ func (s *Server) opUnlock(r policy.Requester, q *Request) Response {
 	if quarantined == "" && len(earlier) > 0 {
 		quarantined, earlier = earlier[len(earlier)-1], earlier[:len(earlier)-1]
 	}
+	s.ui.emit("unlocked", nil)
 	return okData(UnlockInfo{Weak: v.Weak(), LogQuarantined: quarantined, EarlierQuarantined: earlier})
 }
 

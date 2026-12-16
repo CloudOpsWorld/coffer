@@ -295,7 +295,8 @@ func (s *Server) SSHKeys(_ policy.Requester) ([]vault.Item, error) {
 // Method records the binding after "grace"/"presence".
 func (s *Server) UseSSHKey(ctx context.Context, id, fingerprint string, r policy.Requester, b sshagent.Binding, sign func(secret []byte) (string, error)) error {
 	spec := fieldReq{nameOrID: id, field: vault.FieldPrivateKey, kind: audit.KindSSHSign, action: audit.ActionSSHSign,
-		keyFP: fingerprint, use: policy.Use{Action: policy.ActionSign, Graceable: b.Graceable(), Destination: b.HostKey}}
+		keyFP: fingerprint, use: policy.Use{Action: policy.ActionSign, Graceable: b.Graceable(), Destination: b.HostKey},
+		host: b.HostKey, forwarded: b.Forwarded}
 	switch {
 	case b.Forwarded:
 		spec.use.Reason = "FORWARDED ssh sign to"

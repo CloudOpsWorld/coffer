@@ -205,6 +205,8 @@ func validOtherArgs(q *Request) bool {
 		return ok && len(pass) > 0 && len(pin) >= MinPINLen && len(pin) <= MaxPINLen
 	case "rekey":
 		return true
+	case opAppUnlock:
+		return a["name"] != "" && (a["on"] == "true" || a["on"] == "false") && len(q.Secret) == 0 && len(a) == 2
 	case "enroll-approve":
 		if _, _, err := transfer.DecodeCode(a["code"]); err != nil {
 			return false
@@ -301,6 +303,8 @@ func (s *Server) plan(v *vault.Vault, q *Request) (change, error) {
 		return ch, nil
 	case opLockSet, opLockChange, opLockRemove:
 		return s.planLockOp(v, q)
+	case opAppUnlock:
+		return planAppUnlock(v, a)
 	case "delete":
 		cur, err := getUser(v, a["name"])
 		if err != nil {
@@ -650,7 +654,7 @@ func sameFieldList(cur, fin []vault.Field) bool {
 	})
 }
 
-func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Response {
+func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) (resp Response) {
 	if err := q.withSecret(func() error { return validArgs(q) }); err != nil {
 		return fail(err)
 	}
@@ -666,6 +670,7 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 		return fail(ErrLocked)
 	}
 	var ch change
+	defer func() { s.itemsChanged(q.Op, ch.id, resp) }() // runs after s.mu is released
 	err := q.withSecret(func() error {
 		var err error
 		ch, err = s.plan(s.v, q)
@@ -779,6 +784,8 @@ func (s *Server) mutate(ctx context.Context, r policy.Requester, q *Request) Res
 		return s.opDeviceUpgrade(s.v, &r, ch, dc)
 	case "device-pin":
 		return s.opDevicePIN(&r, q, ch, closes)
+	case opAppUnlock:
+		return s.opSetAppUnlock(s.v, &r, ch)
 	}
 	if s.beforeKeyOp != nil {
 		s.beforeKeyOp(ctx)
@@ -1229,6 +1236,8 @@ func opAction(op string) string {
 		return audit.ActionLockChange
 	case opLockRemove:
 		return audit.ActionLockRemove
+	case opAppUnlock:
+		return audit.ActionAppUnlockOn
 	}
 	return ""
 }

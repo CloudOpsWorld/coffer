@@ -11,6 +11,10 @@
 // Ops and their Args:
 //
 //	status                        Data: Status (does not count as activity)
+//	ui-events       [after]       Data: UIEvents: the events after seq "after", waiting
+//	                              up to 25 s for one (not activity, not audited)
+//	ui-capture      excluded      "true"|"false": audits the desktop app's capture
+//	                              exclusion change (kind ui-capture); no prompt
 //	unlock          Secret=pass   Data: UnlockInfo
 //	lock
 //	shutdown                      lock, then stop the agent (after answering)
@@ -33,6 +37,14 @@
 //	                              Secret: part new-lock; lock the named fields
 //	item-lock-change name         Secret: parts lock, new-lock
 //	item-lock-remove name         Secret: part lock; the locked fields become secret
+//	item-app-unlock name, on      "true"|"false": allow (or stop) one-use unlock of the
+//	                              item's locked SSH key or git field through the desktop
+//	                              app (desktop spec §10); presence; Data: ItemMeta
+//	unlock-once     request       Secret: part lock; the verified desktop app answers a
+//	                              held unlock-request (UnlockRequest.ID) with the item's
+//	                              lock password: the held request uses it once. Refused
+//	                              (denied) for any other requester
+//	unlock-cancel   request       the verified desktop app ends a held request unanswered
 //	delete          name
 //	backup          out           (Save, then signed backup to out)
 //	audit-verify                  Data: audit.Report
@@ -163,9 +175,45 @@ var detailCodes = []error{ErrAuditTampered, ErrLockedOut, ErrDeviceUnavailable, 
 	ErrExpired, ErrNoGrant, ErrTeam}
 
 // Status describes the agent.
+// UIEvent is one change the desktop app shows: "locked", "unlocked", or
+// "items-changed" with the item IDs. It never carries a name or a value.
+//
+// unlock-request and unlock-ended (desktop spec §10) carry Unlock and reach
+// only connections that pass the app identity check; other pollers skip
+// them (their Seq still advances).
+type UIEvent struct {
+	Seq    uint64         `json:"seq"`
+	Kind   string         `json:"kind"`             // "locked" | "unlocked" | "items-changed" | "unlock-request" | "unlock-ended"
+	Items  []string       `json:"items,omitempty"`  // item IDs, for items-changed
+	Unlock *UnlockRequest `json:"unlock,omitempty"` // unlock-request; unlock-ended carries only its ID
+}
+
+// UnlockRequest is a held SSH or git request for an item with app-unlock
+// (desktop spec §10.3; ruling P2-10): IDs and display metadata, never a
+// secret or a reason text. The app answers with unlock-once or
+// unlock-cancel naming ID.
+type UnlockRequest struct {
+	ID          string   `json:"id"`                     // 32 hex characters
+	Item        string   `json:"item,omitempty"`         // item ID
+	Field       string   `json:"field,omitempty"`        // the locked field
+	Channel     string   `json:"channel,omitempty"`      // "ssh" | "git"
+	Chain       []string `json:"chain,omitempty"`        // the requester, then its parents (display names)
+	Host        string   `json:"host,omitempty"`         // ssh: the destination host key fingerprint ("" = unbound)
+	Forwarded   bool     `json:"forwarded,omitempty"`    // ssh: a forwarded agent connection
+	SecondsLeft int      `json:"seconds_left,omitempty"` // until the hold ends
+}
+
+// UIEvents answers ui-events.
+type UIEvents struct {
+	Seq    uint64    `json:"seq"` // the newest seq; pass it as after next time
+	Events []UIEvent `json:"events"`
+	Missed bool      `json:"missed,omitempty"` // after fell out of the ring: refresh everything
+}
+
 type Status struct {
 	Unlocked    bool   `json:"unlocked"`
 	Vault       string `json:"vault"`
+	NoVault     bool   `json:"no_vault,omitempty"` // nothing at Vault yet (`coffer init` makes one)
 	Weak        bool   `json:"weak,omitempty"`
 	Items       int    `json:"items,omitempty"`
 	IdleTimeout string `json:"idle_timeout"`
@@ -250,9 +298,12 @@ type ItemMeta struct {
 	Unavailable  []string    `json:"unavailable,omitempty"` // "ssh: private key is locked", "git: password is locked"
 	Policy       string      `json:"policy"`
 	GraceMinutes int         `json:"grace_minutes,omitempty"`
-	Version      uint64      `json:"version"`
-	Created      time.Time   `json:"created"`
-	Updated      time.Time   `json:"updated"`
+	// AppUnlock: the item's locked SSH key or git field may be used once
+	// per approval through the desktop app (item-app-unlock).
+	AppUnlock bool      `json:"app_unlock,omitempty"`
+	Version   uint64    `json:"version"`
+	Created   time.Time `json:"created"`
+	Updated   time.Time `json:"updated"`
 	// AuditError (put only): the change is saved, but an audit entry for
 	// it could not be written (as Data.audit_error of other changes).
 	AuditError string `json:"audit_error,omitempty"`
@@ -292,7 +343,7 @@ func fieldMeta(it vault.Item, f vault.Field, value bool) FieldMeta {
 
 func metaOf(it vault.Item) ItemMeta {
 	m := ItemMeta{ID: it.ID, Name: it.Name, Type: string(it.Type), Tags: it.Tags,
-		Policy: it.Policy.Mode, GraceMinutes: it.Policy.GraceMinutes, Version: it.Version,
+		Policy: it.Policy.Mode, GraceMinutes: it.Policy.GraceMinutes, AppUnlock: it.AppUnlock, Version: it.Version,
 		Created: it.Created, Updated: it.Updated}
 	for _, f := range it.Fields {
 		m.Fields = append(m.Fields, fieldMeta(it, f, true))

@@ -24,7 +24,8 @@ type Member struct {
 }
 
 // State is the team's governance state after a prefix of the log. Apply
-// never modifies a State; use Clone before changing one by hand. The zero
+// never modifies a State; use Clone before changing one by hand, and never
+// write into a Group.Members map (clones share them; see Clone). The zero
 // State is the state before genesis.
 type State struct {
 	TeamID    [16]byte
@@ -47,19 +48,29 @@ type State struct {
 	// tombstone): a scope re-created under its name inherits them.
 	Policies map[PolicyKey]Policy
 
+	// Groups holds every group ever created, the deleted ones as
+	// tombstones (Group.Deleted); the lookups (Group, ScopeGroups, ...)
+	// return live groups only.
+	Groups map[[16]byte]Group
+
 	Nodes     []Node
 	Witnesses []ed25519.PublicKey
 	Quorum    uint8
 
 	// trial is set on CheckProposal's copy only: sigs checks the
-	// proposer's eligibility instead of the signatures.
-	trial bool
+	// proposer's eligibility instead of the signatures, and records in
+	// trialNeed the signers the rule demands (SigsNeeded).
+	trial     bool
+	trialNeed int
 }
 
-// Clone returns a copy that shares no mutable data with st. Member.Public
-// key slices are shared: they come from a decoded body, are never written
-// by this package, and must not be written by callers either. Sharing them
-// keeps Apply cheap (an X-Wing public key is 1216 bytes per member).
+// Clone returns a copy that shares no mutable data with st, with two
+// exceptions that keep Apply cheap. Member.Public key slices are shared:
+// they come from a decoded body, are never written by this package, and
+// must not be written by callers either (an X-Wing public key is 1216 bytes
+// per member). Each Group.Members map is shared (P3-17): every rule that
+// changes a group's members replaces the map with a changed copy, and a
+// caller changing a clone by hand must do the same, never write into it.
 func (st *State) Clone() *State {
 	n := *st
 	n.Members = make(map[[32]byte]Member, len(st.Members))
@@ -80,6 +91,8 @@ func (st *State) Clone() *State {
 	}
 	n.Policies = make(map[PolicyKey]Policy, len(st.Policies))
 	maps.Copy(n.Policies, st.Policies)
+	n.Groups = make(map[[16]byte]Group, len(st.Groups))
+	maps.Copy(n.Groups, st.Groups) // member maps shared: see above
 	n.Nodes = make([]Node, len(st.Nodes))
 	for i, nd := range st.Nodes {
 		n.Nodes[i] = Node{Key: bytes.Clone(nd.Key), Role: nd.Role, Addr: nd.Addr}
@@ -129,15 +142,36 @@ func Replay(entries []Entry) (*State, error) {
 // a policy out of range) is refused without a prompt, without an audit
 // record of an allowed proposal, and is never sent (final review I-3).
 func CheckProposal(st *State, kind Kind, body []byte) error {
+	_, err := trialApply(st, kind, body)
+	return err
+}
+
+// SigsNeeded is the number of distinct signers an entry of kind with body
+// (built on st, as for CheckProposal) needs on st: the count Apply would
+// demand. It runs the same trial as CheckProposal, so it fails where
+// CheckProposal does (an entry the rules refuse needs no count).
+func SigsNeeded(st *State, kind Kind, body []byte) (int, error) {
+	return trialApply(st, kind, body)
+}
+
+// trialApply runs every rule of kind on a trial copy of st (see
+// CheckProposal) and returns the signers the rule demanded.
+func trialApply(st *State, kind Kind, body []byte) (int, error) {
 	if st == nil || st.Seq == 0 {
-		return rule("no verified state to check a proposal against")
+		return 0, rule("no verified state to check a proposal against")
 	}
 	if kind == KindGenesis {
-		return rule("genesis: exactly once")
+		return 0, rule("genesis: exactly once")
 	}
 	ns := st.Clone()
-	ns.trial = true
-	return ns.apply(Entry{Kind: kind, Body: body})
+	ns.trial, ns.trialNeed = true, 0
+	if err := ns.apply(Entry{Kind: kind, Body: body}); err != nil {
+		return 0, err
+	}
+	if ns.trialNeed == 0 { // every rule of a non-genesis kind calls sigs
+		return 0, rule("%s: no signature rule ran", kind)
+	}
+	return ns.trialNeed, nil
 }
 
 // Apply checks e against the §9.1 rules in force in st (nil or zero before
@@ -184,6 +218,12 @@ func (st *State) apply(e Entry) error {
 		err = st.witnessSet(e)
 	case e.Kind == KindPolicySet:
 		err = st.policySet(e)
+	case e.Kind == KindGroupCreate:
+		err = st.groupCreate(e)
+	case e.Kind == KindGroupDelete:
+		err = st.groupDelete(e)
+	case e.Kind == KindGroupMembers:
+		err = st.groupMembers(e)
 	default:
 		// Unreachable today (every known kind has a case), but it stays so
 		// that a kind added to kindNames without a rule is refused, never
@@ -227,6 +267,22 @@ func openBody(st *State, e Entry, b body, what string) error {
 	return checkHeader(st, b.hdr())
 }
 
+// SigsError is checkSigs's refusal of an entry whose signatures are all in
+// order, eligible and valid, the proposer's among them, but too few: Have
+// distinct signers of the Need the rule demands. It is the one refusal a
+// pending entry outgrows by collecting co-signatures (PF3-1); every other
+// fault is final. It unwraps to ErrRule.
+type SigsError struct {
+	What       string
+	Have, Need int
+}
+
+func (e *SigsError) Error() string {
+	return fmt.Sprintf("%s: needs %d distinct signers, has %d", e.What, e.Need, e.Have)
+}
+
+func (e *SigsError) Unwrap() error { return ErrRule }
+
 // checkSigs enforces the multi-signature rule. The signature list must be
 // canonical, so that an entry has one encoding (and one Merkle leaf) per
 // signer set:
@@ -237,7 +293,8 @@ func openBody(st *State, e Entry, b body, what string) error {
 //   - every signer in eligible, and every signature verifies against it;
 //   - at least need signers, and the proposer is one of them.
 //
-// Any violation rejects the whole entry.
+// Any violation rejects the whole entry. A shortfall alone (every other
+// check passed) is a *SigsError.
 func checkSigs(e Entry, eligible map[[32]byte]ed25519.PublicKey, proposer [32]byte, need int, what string) error {
 	if len(e.Sigs) == 0 || len(e.Sigs) > MaxSigs {
 		return rule("%s: %d signatures", what, len(e.Sigs))
@@ -269,18 +326,19 @@ func checkSigs(e Entry, eligible map[[32]byte]ed25519.PublicKey, proposer [32]by
 		return rule("%s: the proposer has not signed", what)
 	}
 	if len(e.Sigs) < need {
-		return rule("%s: needs %d distinct signers, has %d", what, need, len(e.Sigs))
+		return &SigsError{What: what, Have: len(e.Sigs), Need: need}
 	}
 	return nil
 }
 
 // sigs is checkSigs for a rule applied to st; on CheckProposal's trial
-// copy it checks only that the proposer is eligible.
+// copy it checks only that the proposer is eligible, and records need.
 func (st *State) sigs(e Entry, eligible map[[32]byte]ed25519.PublicKey, proposer [32]byte, need int, what string) error {
 	if st.trial {
 		if _, ok := eligible[proposer]; !ok {
 			return rule("%s: the proposer is not eligible for this rule", what)
 		}
+		st.trialNeed = need
 		return nil
 	}
 	return checkSigs(e, eligible, proposer, need, what)
@@ -441,6 +499,7 @@ func (st *State) genesis(e Entry) error {
 		Scopes:      make(map[string]map[[32]byte]bool),
 		names:       make(map[string][32]byte),
 		Policies:    make(map[PolicyKey]Policy),
+		Groups:      make(map[[16]byte]Group),
 		Nodes:       g.Nodes,
 		Witnesses:   g.Witnesses,
 		Quorum:      g.Quorum,
@@ -510,8 +569,9 @@ func (st *State) memberAdd(e Entry) error {
 }
 
 // memberRemove: 2 distinct admins of the scope; refused for admin-role
-// holders (R8). With an empty scope (R15): 2 distinct team admins remove a
-// member who is in no scope and holds no admin role.
+// holders (R8). The member leaves every group of the scope, which re-keys
+// each (P3-5). With an empty scope (R15): 2 distinct team admins remove a
+// member who is in no scope (so in no group) and holds no admin role.
 func (st *State) memberRemove(e Entry) error {
 	var b MemberRemove
 	if err := openBody(st, e, &b, "member remove"); err != nil {
@@ -538,6 +598,12 @@ func (st *State) memberRemove(e Entry) error {
 	}
 	if st.isAdmin(b.Key) {
 		return rule("member remove: member holds an admin role; remove the role first")
+	}
+	if b.Scope != "" {
+		if err := st.checkLeaveGroups(b.Key, b.Scope); err != nil {
+			return err
+		}
+		st.leaveGroups(b.Key, b.Scope)
 	}
 	m.Scopes = slices.DeleteFunc(m.Scopes, func(s string) bool { return s == b.Scope })
 	if len(m.Scopes) == 0 {
@@ -624,8 +690,8 @@ func (st *State) teamAdmin(e Entry) error {
 }
 
 // scope: create or delete, 2 distinct team admins. Delete needs an empty
-// scope (no members, no scope admins). Deleting a scope keeps its
-// policies in Policies (a tombstone, final review I-1, overturning P2-18's
+// scope (no members, no scope admins, no live groups: P3-11). Deleting a
+// scope keeps its policies in Policies (a tombstone, final review I-1, overturning P2-18's
 // "deleting a scope drops its policies"): its items stay on the server,
 // and team admins are admins of every scope, so a scope re-created under
 // the same name must never start looser than the deleted one, or two team
@@ -669,6 +735,9 @@ func (st *State) scope(e Entry) error {
 		if slices.Contains(m.Scopes, b.Scope) {
 			return rule("scope delete: %q still has members", b.Scope)
 		}
+	}
+	if len(st.ScopeGroups(b.Scope)) != 0 {
+		return rule("scope delete: %q still has groups; delete them first", b.Scope)
 	}
 	delete(st.Scopes, b.Scope) // its policies stay (see above)
 	return nil

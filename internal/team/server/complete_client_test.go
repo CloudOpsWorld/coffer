@@ -216,7 +216,7 @@ func TestClientGrantCompletedAfterCrash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rid, err := tm.cl["carol"].Request(cctx(t), item, time.Hour, "deploy")
+	rid, err := tm.cl["carol"].Request(cctx(t), item, [16]byte{}, time.Hour, "deploy")
 	if err != nil {
 		t.Fatal(err)
 	}

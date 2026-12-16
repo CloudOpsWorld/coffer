@@ -15,6 +15,8 @@ import (
 	"coffer/internal/team/knock"
 	"coffer/internal/team/proto"
 	"coffer/internal/team/server"
+	"coffer/internal/team/store"
+	"coffer/internal/team/teamlog"
 	"coffer/internal/team/transport"
 	"coffer/internal/team/witness"
 )
@@ -52,13 +54,81 @@ type Fixture struct {
 	Witnesses []ed25519.PrivateKey
 	Dir       string // the server's store directory
 
-	nodeKey ed25519.PrivateKey
-	wits    map[string]*witness.Witness
+	nodeKey     ed25519.PrivateKey
+	wits        map[string]*witness.Witness
+	stepTimeout time.Duration // one witness round (30 s; FromEntries: longer)
 }
 
 // New starts a server with n witness keys (not yet in any log: the genesis
 // names them) on a fresh directory, serving until the test ends.
 func New(t testing.TB, clk *Clock, n int) *Fixture {
+	t.Helper()
+	f := newKeys(t, clk, n)
+	var err error
+	dir := t.TempDir()
+	skey := make([]byte, 32)
+	rand.Read(skey)
+	if f.Token, f.BootKnock, err = server.Init(dir, skey, clk.Now()); err != nil {
+		t.Fatal(err)
+	}
+	f.start(dir, skey)
+	return f
+}
+
+// FromEntries starts a server whose log is entries, written straight to a
+// fresh store with store.AppendLog (no bootstrap, no invites: a test that
+// needs a large team builds its log itself), with one witness. The node
+// and witness keys are made first and passed to entries, whose genesis
+// must name them (the address of the node is not known yet: any valid
+// one will do, clients dial Fixture.Addr). The bootstrap knock key is
+// recorded as made at the log's last entry, so no rotation (a seal to
+// every member) is due at the first tick. The head is co-signed by the
+// witness and published before FromEntries returns. Token is unused.
+func FromEntries(t testing.TB, clk *Clock, entries func(node ed25519.PublicKey, witnesses []ed25519.PublicKey) []teamlog.Entry) *Fixture {
+	t.Helper()
+	f := newKeys(t, clk, 1)
+	es := entries(f.Node, f.WitnessKeys())
+	dir := t.TempDir()
+	skey := make([]byte, 32)
+	rand.Read(skey)
+	var err error
+	if f.Token, f.BootKnock, err = server.Init(dir, skey, clk.Now()); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Now()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetStorageKey(skey); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range es {
+		if _, err := st.AppendLog(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.PutKnockKeys([]store.KnockKey{{Key: f.BootKnock, Created: clk.Now().Unix(), LogSize: uint64(len(es))}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	t1 := time.Now()
+	f.start(dir, skey)
+	t2 := time.Now()
+	t.Logf("servertest.FromEntries: %d entries stored in %v, server.New (replay) %v",
+		len(es), t1.Sub(t0).Round(time.Millisecond), t2.Sub(t1).Round(time.Millisecond))
+	f.Tick()                         // the first candidate head
+	f.stepTimeout = 30 * time.Minute // a new witness walks the whole log
+	f.CoSign()
+	f.stepTimeout = 0
+	t.Logf("servertest.FromEntries: first head co-signed (a new witness walks the whole log) in %v", time.Since(t2).Round(time.Millisecond))
+	return f
+}
+
+// newKeys is a Fixture with its node key and n witness keys, not started.
+func newKeys(t testing.TB, clk *Clock, n int) *Fixture {
 	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -72,14 +142,16 @@ func New(t testing.TB, clk *Clock, n int) *Fixture {
 		}
 		f.Witnesses = append(f.Witnesses, wk)
 	}
-	dir := t.TempDir()
+	return f
+}
+
+// start opens the server on dir (initialised, with storage key skey) and
+// serves it on loopback until the test ends.
+func (f *Fixture) start(dir string, skey []byte) {
+	t := f.T
+	t.Helper()
 	f.Dir = dir
-	skey := make([]byte, 32)
-	rand.Read(skey)
-	if f.Token, f.BootKnock, err = server.Init(dir, skey, clk.Now()); err != nil {
-		t.Fatal(err)
-	}
-	s, err := server.New(server.Config{Dir: dir, NodeKey: priv, StorageKey: skey, Now: clk.Now})
+	s, err := server.New(server.Config{Dir: dir, NodeKey: f.nodeKey, StorageKey: skey, Now: f.Clock.Now})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +182,6 @@ func New(t testing.TB, clk *Clock, n int) *Fixture {
 		}
 		s.Close()
 	})
-	return f
 }
 
 // WitnessKeys returns the witnesses' public keys.
@@ -147,7 +218,11 @@ func (f *Fixture) CoSign() {
 }
 
 func (f *Fixture) step(wk ed25519.PrivateKey) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	d := f.stepTimeout
+	if d == 0 {
+		d = 30 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), d)
 	defer cancel()
 	info := witness.ServerInfo{Addr: f.Addr, Node: f.Node, Knock: f.Server.KnockKeys()[0]}
 	c, err := witness.DialServer(ctx, info, wk)

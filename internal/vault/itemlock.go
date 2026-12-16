@@ -55,9 +55,11 @@ var (
 	ErrItemChanged = errors.New("vault: the item changed meanwhile")
 
 	errItemHasLock = errors.New("vault: the item already has a lock; use change to change its password")
-	errNoLock      = errors.New("vault: the item has no lock")
-	errNotLocked   = errors.New("vault: the field is not locked")
-	errLockKDF     = errors.New("vault: item lock parameters out of range")
+	// errAppUnlockNotLocked: app-unlock needs the SSH key or git field inside an item lock.
+	errAppUnlockNotLocked = errors.New("vault: one-use unlock needs the item's SSH private key, password or token to be locked")
+	errNoLock             = errors.New("vault: the item has no lock")
+	errNotLocked          = errors.New("vault: the field is not locked")
+	errLockKDF            = errors.New("vault: item lock parameters out of range")
 )
 
 // lockDeriveHook (tests) runs in every Prepare* and RevealLocked that
@@ -393,6 +395,9 @@ func (v *Vault) ApplyChange(c *Change) error {
 	}
 	rec := c.rec
 	rec.Fields = slices.Clone(c.rec.Fields)
+	if _, ok := rec.appUnlockField(); !ok {
+		rec.AppUnlock = false // ruling P2-2: the change ended what it applies to
+	}
 	for _, p := range c.pending {
 		f := &rec.Fields[p.field]
 		val, opened := p.val, false
@@ -652,7 +657,7 @@ func (v *Vault) checkPutLocked(it Item, values map[string][]byte, lockPass, newL
 	t := now().UTC()
 	c := &Change{isNew: idx < 0, rec: itemJSON{
 		ID: it.ID, Name: it.Name, Type: it.Type, Tags: slices.Clone(it.Tags),
-		Policy: it.Policy, Version: 1, Created: t, Updated: t,
+		Policy: it.Policy, AppUnlock: it.AppUnlock, Version: 1, Created: t, Updated: t,
 	}}
 	var old *itemJSON
 	var cur Item

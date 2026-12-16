@@ -38,6 +38,21 @@ type Backend interface {
 	// RefusedBadBind, RefusedItemLocked). The backend may rate-limit these.
 	// itemID is the item the request matched ("" when none did).
 	SSHRefused(r policy.Requester, itemID, fingerprint, reason string)
+	// AppUnlockReady reports whether a one-use unlock can be asked for now
+	// (the verified desktop app is attached; desktop spec §10). Keys of
+	// items with app-unlock are offered and passed to UseSSHKey only then.
+	AppUnlockReady() bool
+}
+
+// appUnlockable reports whether it is an ssh-key item whose only obstacle
+// is its locked private key and which allows a one-use unlock through the
+// app: the agent holds such a request until the app answers.
+func appUnlockable(it vault.Item) bool {
+	if !it.AppUnlock {
+		return false
+	}
+	_, why := vault.SSHUsable(it)
+	return why == "private key is locked"
 }
 
 // Binding summarises the session-bind@openssh.com requests one agent
@@ -143,9 +158,13 @@ func (a *sshAgent) List() ([]*xagent.Key, error) {
 		return nil, err
 	}
 	out := []*xagent.Key{}
+	appReady := false
 	for _, it := range items {
-		if ok, _ := vault.SSHUsable(it); !ok {
-			continue // e.g. a locked private key: never offered
+		if appUnlockable(it) && !appReady {
+			appReady = a.b.AppUnlockReady()
+		}
+		if ok, _ := vault.SSHUsable(it); !ok && !(appReady && appUnlockable(it)) {
+			continue // e.g. a locked private key: not offered (unless the app can unlock it once)
 		}
 		pk, err := ParsePublic(it.Plain(vault.FieldPublicKey))
 		if err != nil {
@@ -199,8 +218,8 @@ func (a *sshAgent) SignWithFlags(key ssh.PublicKey, data []byte, flags xagent.Si
 		if err != nil || !bytes.Equal(pk.Marshal(), want) {
 			continue
 		}
-		if ok, _ := vault.SSHUsable(it); ok {
-			ids = append(ids, it.ID)
+		if ok, _ := vault.SSHUsable(it); ok || appUnlockable(it) && a.b.AppUnlockReady() {
+			ids = append(ids, it.ID) // an app-unlock item: the agent holds it for the app
 		} else if f, has := it.Field(vault.FieldPrivateKey); has && f.Level == vault.LevelLocked && lockedID == "" {
 			lockedID = it.ID
 		}

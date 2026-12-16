@@ -27,6 +27,9 @@ type fieldReq struct {
 	req             *Request        // the request, whose secret holds that password (withSecret)
 	purpose         string          // "" | purposeGit
 	wantKind        vault.FieldKind // "": any; else the field must be of this kind (refused before the prompt) and field "" is the first one of it
+	host            string          // ssh-sign: the bound destination host key ("" = unbound), for an unlock request
+	forwarded       bool            // ssh-sign: a forwarded connection
+	appOnce         bool            // a one-use unlock through the app (desktop spec §10): its entries say so
 }
 
 // purposeGit is the reveal-field purpose of the git credential helper: the
@@ -125,7 +128,7 @@ func releaseAction(q fieldReq, it vault.Item, name string) (polAction, auditActi
 // allow entry is written only if check succeeds, a denied entry with
 // check's decision otherwise. Nothing is released if the audit entry
 // cannot be written.
-func (s *Server) useField(ctx context.Context, r policy.Requester, q fieldReq, check SecretCheck) (vault.Item, []byte, error) {
+func (s *Server) useField(ctx context.Context, r policy.Requester, q fieldReq, check SecretCheck) (_ vault.Item, _ []byte, retErr error) {
 	s.lockMu()
 	s.expireIdleLocked()
 	// The attempted action, for refusals before the item is resolved (the
@@ -208,8 +211,34 @@ func (s *Server) useField(ctx context.Context, r policy.Requester, q fieldReq, c
 		return vault.Item{}, nil, err
 	}
 	locked := f.Level == vault.LevelLocked
+	channel := q.kind == audit.KindSSHSign || q.purpose == purposeGit
 	switch {
-	case locked && (q.kind == audit.KindSSHSign || q.purpose == purposeGit):
+	case locked && channel && it.AppUnlock:
+		// One-use unlock through the app (desktop spec §10): hold the
+		// request for the app's answer, whose request then carries the
+		// lock password; the release below runs as for any locked field.
+		if err := s.lockGateLocked(it.ID); err != nil {
+			s.refusedUnpromptedItem(r, lockDecision(err), q.kind+"; app-unlock-once", it.Name, it.ID, name, auditAction, err)
+			s.mu.Unlock()
+			return vault.Item{}, nil, err
+		}
+		app, finish, err := s.holdForApp(ctx, r, &q, it, name, auditAction, v)
+		if err != nil {
+			s.mu.Unlock()
+			return vault.Item{}, nil, err
+		}
+		defer func() { retErr = finish(retErr) }()
+		if s.v != v || s.epoch != epoch || v.Wiped() {
+			s.mu.Unlock()
+			return vault.Item{}, nil, ErrLocked
+		}
+		if cur, err := v.Get(it.ID); err != nil || cur.ID != it.ID || cur.Version != it.Version {
+			s.refusedUnpromptedItem(r, "revoked", q.kind+"; app-unlock-once", it.Name, it.ID, name, auditAction, nil)
+			s.mu.Unlock()
+			return vault.Item{}, nil, ErrConflict // edited while held (B-07): no prompt
+		}
+		q.req, q.hasLock = app, true
+	case locked && channel:
 		// Channels that cannot carry a lock password (the SSH agent, git)
 		// never release a locked field: refused before any prompt, on
 		// record, whatever the caller did before.
@@ -268,6 +297,9 @@ func (s *Server) useField(ctx context.Context, r policy.Requester, q fieldReq, c
 		e := event(audit.KindDenied, &r)
 		e.Item, e.ItemID, e.Decision, e.Method, e.Key = it.Name, it.ID, decision, q.kind, q.keyFP
 		e.Field, e.Action = name, auditAction
+		if q.appOnce {
+			e.Method += "; app-unlock-once"
+		}
 		return e
 	}
 	if s.v == nil || s.epoch != epoch || errors.Is(aerr, policy.ErrLocked) {

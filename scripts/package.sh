@@ -10,7 +10,9 @@
 #   SHA256SUMS
 #
 # Each client archive holds the binary, the installer for that OS, the
-# matching setup guide and the security notes. Archives are reproducible:
+# matching setup guide and the security notes; the windows/amd64 zip also
+# holds the desktop app (coffer-desktop.exe), Microsoft's WebView2Loader.dll
+# (hash-checked against the value the app pins) and the DLL's licence. Archives are reproducible:
 # fixed file order, owner and timestamp (the commit time).
 set -euo pipefail
 
@@ -40,7 +42,26 @@ zipball() { # dir name
 		find "$1" -type f | LC_ALL=C sort | zip -q -X -@ "$root/$out/$2.zip")
 }
 
-for bin in dist/coffer-*; do
+# The WebView2 loader shipped with the desktop app: exactly the file the app
+# pins (LoaderSHA256 in internal/desktop/webview2/loader.go); the app refuses
+# any other, so a mismatch fails here, before an archive is made.
+loader=third_party/webview2/x64/WebView2Loader.dll
+want=$(tr -d '\r' < internal/desktop/webview2/loader.go |
+	sed -n 's/^const LoaderSHA256 = "\([0-9a-f]\{64\}\)"$/\1/p')
+if [ -z "$want" ]; then
+	echo "package.sh: no LoaderSHA256 in internal/desktop/webview2/loader.go" >&2
+	exit 1
+fi
+got=$(sha256sum "$loader" | cut -d' ' -f1)
+if [ "$got" != "$want" ]; then
+	echo "package.sh: $loader has SHA-256 $got, the app pins $want" >&2
+	exit 1
+fi
+
+# The CLI binary of each platform (dist/ also holds coffer-server-* and
+# coffer-desktop-*, which are not platforms of their own).
+for bin in dist/coffer-windows-* dist/coffer-linux-* dist/coffer-darwin-*; do
+	[ -e "$bin" ] || { echo "package.sh: no $bin (run make cross first)" >&2; exit 1; }
 	base=$(basename "$bin")          # coffer-<os>-<arch>[.exe]
 	plat=${base#coffer-}; plat=${plat%.exe}
 	os=${plat%-*}; arch=${plat#*-}
@@ -51,6 +72,14 @@ for bin in dist/coffer-*; do
 	windows)
 		install -m 0755 "$bin" "$dir/coffer.exe"
 		install -m 0644 scripts/install.ps1 "$dir/"
+		# The desktop app: windows/amd64 only, with Microsoft's loader DLL
+		# (unchanged, never re-signed) and its licence.
+		if [ "$arch" = amd64 ]; then
+			install -m 0755 dist/coffer-desktop-windows-amd64.exe "$dir/coffer-desktop.exe"
+			install -m 0644 "$loader" "$dir/WebView2Loader.dll"
+			install -m 0644 third_party/webview2/LICENSE.txt "$dir/WebView2Loader-LICENSE.txt"
+			install -m 0644 third_party/webview2/NOTICE.txt "$dir/WebView2Loader-NOTICE.txt"
+		fi
 		;;
 	*)
 		install -m 0755 "$bin" "$dir/coffer"

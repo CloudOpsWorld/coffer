@@ -18,6 +18,66 @@ real-hardware tests and the manual lock checks below are **still pending**
 
 To try team sharing on one PC with dummy secrets, see [team-trial.md](team-trial.md).
 
+## 0. Install
+
+1. Download `coffer_<version>_windows_amd64.zip` (`windows_arm64` on an
+   ARM PC; that one has no desktop app) and `SHA256SUMS` from the
+   release page. **Check the zip first:** see
+   [checking a download](verifying-a-release.md).
+2. Unpack it. From the unpacked folder, run the installer in PowerShell:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\install.ps1
+   ```
+
+   Windows' default execution policy runs no scripts at all.
+   `-ExecutionPolicy Bypass` allows this one run only and changes no
+   setting.
+
+   It installs for your account only (no administrator rights) into
+   `%LOCALAPPDATA%\Programs\coffer`: `coffer.exe` (the CLI and the agent)
+   and, on x64, the desktop app `coffer-desktop.exe` with Microsoft's
+   `WebView2Loader.dll`. It adds that folder to your user PATH and adds
+   **coffer** to the Start menu. Options:
+
+   | Option | Effect |
+   |---|---|
+   | `-StartAtSignIn` | Starts the desktop app in the tray when you sign in |
+   | `-Destination <folder>` | Installs somewhere else |
+   | `-NoPath` | Leaves your PATH alone |
+   | `-Uninstall` | Removes the programs, the Start menu entry, the sign-in entry and the PATH entry. Your vault, backups and audit log stay (in `%APPDATA%\coffer` and wherever you put backups). |
+
+   The installer copies itself into the install folder, so you can
+   uninstall without the archive:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\coffer\install.ps1" -Uninstall
+   ```
+
+   To update, quit the desktop app (tray icon, then Quit), stop the
+   agent, and run the new archive's `install.ps1`. The installer stops
+   with a message while coffer runs from the install folder.
+3. The desktop app needs the **Microsoft Edge WebView2 Runtime**. Windows
+   11 includes it. If it is missing, the installer says so and names
+   Microsoft's download page; the CLI works without it.
+4. **Unsigned builds:** the release notes say whether the Windows programs
+   are signed
+   ([known limitations §64](../security/known-limitations.md#64-alpha-builds-may-be-unsigned)).
+   - The installer removes the download mark from the files it installs, so
+     programs started from the install folder or the Start menu show no
+     SmartScreen warning. Starting `coffer.exe` or `coffer-desktop.exe`
+     straight from the unpacked download does show "Windows protected your
+     PC". After checking the zip, choose **More info**, then **Run anyway**.
+   - **Smart App Control** (Windows 11, **Windows Security**, **App & browser
+     control**) blocks unsigned programs when it is **On**, with no way to
+     allow one program. An unsigned coffer does not run there. Wait for a
+     signed release, or use a PC where Smart App Control is Off or in
+     Evaluation. Turning it off cannot easily be undone.
+
+The install folder belongs to your account. Any program running as you
+can change the files in it
+([known limitations §65](../security/known-limitations.md#65-the-alpha-installs-per-user)).
+
 ## 1. Windows Hello is required for hardware protection
 
 Set up Windows Hello for your account: **Settings → Accounts → Sign-in
@@ -125,6 +185,69 @@ says `state:  locked`; the audit log has a `lock` entry with
 Standby, connected standby without a lock may not be reported
 ([known limitations §20](../security/known-limitations.md#20-gaps-in-re-lock-on-screen-lock-and-sleep));
 the idle timeout still applies.
+
+## 5. Desktop app
+
+`coffer-desktop.exe` is the desktop app. It works with the same vault and
+the same agent as the CLI, and it holds no key: every secret comes from
+the agent, which still asks Windows Hello for each use. Details are in
+[the desktop app spec](../superpowers/specs/2026-12-15-desktop-app-design.md);
+its limits are in [known limitations §60–§63](../security/known-limitations.md#60-desktop-app-what-the-page-holds-in-memory).
+
+**Install.** `install.ps1` installs it with the CLI ([§0](#0-install)) and
+adds it to the Start menu. By hand, put `coffer-desktop.exe` and
+`WebView2Loader.dll` in the same folder as `coffer.exe`. The app needs the
+Microsoft Edge WebView2 Runtime. Windows 11 includes it. On Windows 10,
+install the Evergreen runtime from Microsoft if the app says it is
+missing.
+
+**First run.**
+
+1. Start `coffer-desktop.exe`. With `--hidden` it starts in the tray.
+2. If there is no vault yet, the app says so. Make one with `coffer init`
+   in a terminal.
+3. Otherwise it shows the lock screen with your vault's file name. Enter
+   the passphrase. Windows Hello then asks as it does for `coffer unlock`.
+4. The app starts the agent (`coffer.exe`, next to it) if it is not
+   running.
+
+**Using it.**
+
+- **Search** as you type. Use ↑/↓ to select and Enter (or Ctrl+C) to copy
+  the main field. Ctrl+Shift+C copies the password, Ctrl+F jumps to
+  search, Esc clears it.
+- **Copied values** are cleared from the clipboard after 30 s, on lock and
+  when the app quits. They stay out of clipboard history and Cloud
+  Clipboard.
+- **Revealed values** hide after 30 s, when the window loses focus, and
+  on a lock.
+- **Quick access:** Ctrl+Shift+Space opens a small window over the one you
+  are in. Type, then press Enter to copy the main field. Tab chooses
+  another field, Ctrl+T shows the one-time code, and Esc closes it. The
+  window also closes after a copy and when you click elsewhere. Use
+  `--hotkey` to choose another shortcut. If another program holds the
+  shortcut, quick access is in the tray menu, and Status says so.
+- **Tray icon:** Open, Quick access, Lock now, Quit. Closing the window
+  leaves the app in the tray.
+- **Lock:** Win+L, sleep, the idle timeout, `coffer lock` and Lock now
+  all lock the vault. The page restarts at the lock screen, and a copied
+  value is cleared.
+- **Screen capture:** the app's windows are excluded from screenshots,
+  recordings and screen sharing. Status → "Allow screen capture…" turns
+  that off until the app restarts. The change is written to the audit
+  log.
+
+**What the app does not do.** It does not create, restore or move a
+vault, change the passphrase or recovery key, set up the presence PIN or a
+device upgrade, or found or join a team. Use the CLI for those (the lock
+screen names `coffer init` when there is no vault): `coffer init`, `coffer restore`,
+`coffer enroll-request` / `enroll-approve` / `enroll-complete`,
+`coffer passwd`, `coffer rotate-recovery`, `coffer rekey`,
+`coffer device pin`, `coffer device upgrade`, `coffer team ...`. It has no
+browser autofill.
+
+A log of the app's own errors (never a secret) is in
+`%LOCALAPPDATA%\coffer\desktop.log`.
 
 ## Checking a machine by hand
 

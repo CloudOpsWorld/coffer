@@ -20,6 +20,7 @@ import (
 	"coffer/internal/agent"
 	"coffer/internal/store"
 	"coffer/internal/team/items"
+	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
 )
 
@@ -1134,15 +1135,34 @@ func TestTeamUsageListsPolicy(t *testing.T) {
 func TestTeamCosignShowsChange(t *testing.T) {
 	f := newFakeTeam()
 	f.data["team-pending"] = []agent.PendingInfo{{ID: "ab12", Change: "policy of ops, tier sensitive: k 1 -> 2 (ceiling 7 days -> 1 day)", Proposer: "alice"}}
-	f.data["team-cosign"] = map[string]any{"log_entry": 9}
+	f.data["team-cosign"] = map[string]any{"applied": true, "have": 2, "need": 2, "log_entry": 9}
 	code, out, errOut := teamRun(t, f, false, "cosign", "ab12")
-	if code != ExitOK || !strings.Contains(out, "ceiling 7 days -> 1 day") || !strings.Contains(out, "Co-signed: appended as log entry 9") ||
+	if code != ExitOK || !strings.Contains(out, "ceiling 7 days -> 1 day") || !strings.Contains(out, "Applied at log index 9") ||
 		strings.Index(out, "ceiling 7 days") > strings.Index(out, "Co-signed") {
 		t.Fatalf("exit %d %q %s", code, out, errOut)
 	}
 	got, _ := f.last("team-cosign")
 	if !reflect.DeepEqual(got.args, map[string]string{"id": "ab12"}) {
 		t.Errorf("args %v", got.args)
+	}
+}
+
+// TestTeamCosignPartial (PF3-1): a co-signature short of the entry's
+// count says how many signatures it has and how many admins must still
+// co-sign; team pending shows each change's signatures.
+func TestTeamCosignPartial(t *testing.T) {
+	f := newFakeTeam()
+	f.data["team-pending"] = []agent.PendingInfo{{ID: "ab12", Change: "add to group", Proposer: "alice", Signed: []string{"alice", "bob"},
+		Have: 2, Need: 3}}
+	f.data["team-cosign"] = map[string]any{"applied": false, "have": 2, "need": 3}
+	code, out, errOut := teamRun(t, f, false, "cosign", "ab12")
+	if code != ExitOK || !strings.Contains(out, "Co-signed: 2 of 3 signatures; 1 more admin must co-sign") ||
+		strings.Contains(out, "Applied") || len(f.previews) != 1 {
+		t.Fatalf("exit %d %q %s", code, out, errOut)
+	}
+	code, out, errOut = teamRun(t, f, false, "pending")
+	if code != ExitOK || !strings.Contains(out, "signatures 2/3") || !strings.Contains(out, "alice, bob") {
+		t.Fatalf("pending: exit %d %q %s", code, out, errOut)
 	}
 }
 
@@ -1256,5 +1276,175 @@ func TestTeamPreviewShownFirst(t *testing.T) {
 	teamRun(t, f, false, "get", "ops/k", "--force")
 	if len(f.previews) != 0 || !slices.ContainsFunc(f.calls, func(c teamCall) bool { return c.op == "team-get" }) {
 		t.Fatalf("team get: previews %+v, calls %+v", f.previews, f.calls)
+	}
+}
+
+// TestTeamGroupArgs: group create/delete/add/remove parse SCOPE/NAME and
+// send the right args; create draws one id for the preview and the run.
+func TestTeamGroupArgs(t *testing.T) {
+	f := newFakeTeam()
+	if code, _, errOut := teamRun(t, f, true, "group", "create", "ops/oncall"); code != ExitOK {
+		t.Fatalf("create: %d %s", code, errOut)
+	}
+	c, _ := f.last("team-propose")
+	id := c.args["id"]
+	if c.args["change"] != "group-create" || c.args["scope"] != "ops" || c.args["group"] != "oncall" || len(id) != 32 {
+		t.Fatalf("create args %+v", c.args)
+	}
+	if _, err := hex.DecodeString(id); err != nil {
+		t.Fatalf("id %q not hex", id)
+	}
+	if len(f.previews) != 1 || f.previews[0].args["id"] != id || f.previews[0].args["change"] != "group-create" {
+		t.Fatalf("preview %+v does not carry the run's id %s", f.previews, id)
+	}
+	f2 := newFakeTeam()
+	teamRun(t, f2, true, "group", "create", "ops/oncall")
+	if c2, _ := f2.last("team-propose"); c2.args["id"] == id {
+		t.Errorf("two creates drew the same id")
+	}
+
+	f = newFakeTeam()
+	if code, _, _ := teamRun(t, f, true, "group", "delete", "ops/oncall"); code != ExitOK {
+		t.Fatalf("delete: %d", code)
+	}
+	if c, _ := f.last("team-propose"); c.args["change"] != "group-delete" || c.args["scope"] != "ops" || c.args["group"] != "oncall" {
+		t.Errorf("delete args %+v", c.args)
+	}
+	f = newFakeTeam()
+	teamRun(t, f, true, "group", "add", "ops/oncall", "ann", "bob")
+	if c, _ := f.last("team-propose"); c.args["change"] != "group-members" || c.args["add"] != "ann,bob" || c.args["remove"] != "" ||
+		c.args["scope"] != "ops" || c.args["group"] != "oncall" {
+		t.Errorf("add args %+v", c.args)
+	}
+	f = newFakeTeam()
+	teamRun(t, f, true, "group", "remove", "ops/oncall", "ann")
+	if c, _ := f.last("team-propose"); c.args["remove"] != "ann" || c.args["add"] != "" {
+		t.Errorf("remove args %+v", c.args)
+	}
+
+	many := make([]string, teamlog.MaxGroupBatch+1)
+	for i := range many {
+		many[i] = fmt.Sprintf("m%d", i)
+	}
+	for _, args := range [][]string{
+		{"group", "add", "ops/oncall"}, {"group", "remove", "ops/oncall"}, {"group", "add", "ops"}, {"group", "add", "/x", "ann"},
+		{"group", "create"}, {"group", "create", "ops"}, {"group", "create", "ops/a", "extra"}, {"group", "delete", "ops/a", "x"},
+		{"group", "add", "ops/oncall", "a,b"}, {"group", "add", "ops/oncall", ""},
+		append([]string{"group", "add", "ops/oncall"}, many...),
+	} {
+		f = newFakeTeam()
+		if code, _, _ := teamRun(t, f, true, args...); code != ExitUsage || len(f.calls) != 0 || len(f.previews) != 0 {
+			t.Errorf("%.60v: exit %d, calls %d", args, code, len(f.calls))
+		}
+	}
+}
+
+// TestTeamGroupsOutput: team groups prints each group, cleaned.
+func TestTeamGroupsOutput(t *testing.T) {
+	yes, no := true, false
+	f := newFakeTeam()
+	f.data["team-groups"] = []agent.GroupInfo{
+		{ID: "01", Scope: "ops", Name: "on\x1bcall", Rekey: 1, Members: []string{"ann", "bob"}, Member: true, Approvers: 1, NeedK: 1, KeyReady: &yes},
+		{ID: "02", Scope: "ops", Name: "late", Rekey: 0, Members: []string{"carl"}, Approvers: 1, NeedK: 2, KeyReady: &no},
+		{ID: "03", Scope: "ops", Name: "odd", Members: []string{"dan"}, Approvers: 2, NeedK: 1, KeyError: "no\x1bpe"},
+	}
+	code, out, errOut := teamRun(t, f, true, "groups", "ops", "--keys")
+	if code != ExitOK || strings.ContainsRune(out, 0x1b) {
+		t.Fatalf("exit %d %q %s", code, out, errOut)
+	}
+	if c, _ := f.last("team-groups"); c.args["scope"] != "ops" || c.args["keys"] != "1" {
+		t.Errorf("args %+v", c.args)
+	}
+	for _, w := range []string{"ops/on?call", "rekey 1", "2 members: ann, bob", "you are in it", "1 admin outside it", "key ready",
+		"ops/late", "re-keying", "1 member: carl", "counted against the policy k; an older version's k may be higher", "no?pe"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("groups lacks %q:\n%s", w, out)
+		}
+	}
+	if n := strings.Count(out, "counted against"); n != 1 {
+		t.Errorf("warning printed %d times, want 1 (second group only):\n%s", n, out)
+	}
+	f = newFakeTeam()
+	f.data["team-groups"] = []agent.GroupInfo{{Scope: "ops", Name: "g", Members: []string{"a"}, Approvers: 1, NeedK: 1}}
+	teamRun(t, f, true, "groups")
+	if c, _ := f.last("team-groups"); c.args["keys"] != "" || c.args["scope"] != "" {
+		t.Errorf("plain args %+v", c.args)
+	}
+	if _, out, _ = teamRun(t, f, true, "groups"); strings.Contains(out, "key ready") || strings.Contains(out, "re-keying") {
+		t.Errorf("no --keys but key text: %s", out)
+	}
+	if code, _, _ := teamRun(t, f, true, "groups", "a", "b"); code != ExitUsage {
+		t.Errorf("two scopes: %d", code)
+	}
+}
+
+// TestTeamRequestGroup: --group sends Arg group and raises no preview.
+func TestTeamRequestGroup(t *testing.T) {
+	f := withItems(newFakeTeam())
+	f.data["team-request"] = map[string]string{"request": "r1"}
+	code, _, errOut := teamRun(t, f, true, "request", "ops/k", "--for", "2h", "--group", "oncall")
+	if code != ExitOK {
+		t.Fatalf("exit %d %s", code, errOut)
+	}
+	c, _ := f.last("team-request")
+	if c.args["group"] != "oncall" || len(f.previews) != 0 {
+		t.Fatalf("args %+v, previews %d", c.args, len(f.previews))
+	}
+	f = withItems(newFakeTeam())
+	teamRun(t, f, true, "request", "ops/k", "--for", "2h")
+	if c, _ := f.last("team-request"); c.args["group"] != "" {
+		t.Errorf("group sent without --group: %+v", c.args)
+	}
+}
+
+// TestTeamGrantsGroupColumn: a group grant or request shows its group.
+func TestTeamGrantsGroupColumn(t *testing.T) {
+	f := newFakeTeam()
+	f.data["team-grants"] = []agent.GrantInfo{
+		{ID: "g1", Scope: "ops", Name: "k", V: 1, NotAfter: time.Now().Add(time.Hour), Group: "ops/oncall"},
+		{ID: "g2", Scope: "ops", Name: "s", V: 1, NotAfter: time.Now().Add(time.Hour)},
+	}
+	_, out, _ := teamRun(t, f, true, "grants")
+	var l1, l2 string
+	for _, l := range strings.Split(out, "\n") {
+		switch {
+		case strings.HasPrefix(l, "g1"):
+			l1 = l
+		case strings.HasPrefix(l, "g2"):
+			l2 = l
+		}
+	}
+	if !strings.Contains(l1, "group ops/oncall") || strings.Contains(l2, "group") {
+		t.Errorf("grants:\n%s", out)
+	}
+	f.data["team-requests"] = []agent.RequestInfo{
+		{ID: "r1", Item: "i", Name: "k", Requester: "carol", Want: "1h", Group: "ops/on\x1bcall"},
+		{ID: "r2", Item: "i", Name: "k", Requester: "carol", Want: "1h"},
+	}
+	_, out, _ = teamRun(t, f, true, "requests")
+	if !strings.Contains(out, "group ops/on?call") || strings.Count(out, "group ") != 1 {
+		t.Errorf("requests:\n%s", out)
+	}
+}
+
+// TestTeamUsageListsGroups: the usage lists the group sub-commands.
+func TestTeamUsageListsGroups(t *testing.T) {
+	u := teamUsageText()
+	for _, w := range []string{"coffer team group create", "coffer team group delete", "coffer team group add",
+		"coffer team group remove", "coffer team groups", "its grants stop at once", "--group NAME"} {
+		if !strings.Contains(u, w) {
+			t.Errorf("usage lacks %q", w)
+		}
+	}
+}
+
+// TestPrintRerequestWording: the new line, exactly.
+func TestPrintRerequestWording(t *testing.T) {
+	var out bytes.Buffer
+	printRerequest(&Env{Stdout: &out}, []string{"grant g1"})
+	want := "Grants that no longer hold (a stricter policy needs more approvals, or an approver joined the grantee group); " +
+		"request access again (`coffer team request`):\n  grant g1\n"
+	if out.String() != want {
+		t.Errorf("got %q", out.String())
 	}
 }

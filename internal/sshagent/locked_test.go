@@ -1,7 +1,10 @@
 package sshagent_test
 
 import (
+	"errors"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -126,5 +129,139 @@ func TestSSHListsMigratedKey(t *testing.T) {
 	}
 	if _, err := e.sshClient(t).Sign(pub, []byte("x")); err != nil {
 		t.Fatalf("sign with the migrated key: %v", err)
+	}
+}
+
+// appSwitch passes the identity check only while on (the app's dial).
+type appSwitch struct{ on atomic.Bool }
+
+func withApp(sw *appSwitch) func(*agent.Server) {
+	return func(s *agent.Server) {
+		s.AppVerifier = func(string) error {
+			if sw.on.Load() {
+				return nil
+			}
+			return errors.New("not the app")
+		}
+	}
+}
+
+// attachApp dials a control connection that passes the identity check and
+// attaches it as the app (one ui-events call). It returns the client and
+// the newest event seq.
+func attachApp(t *testing.T, e *env, sw *appSwitch) (*agent.Client, uint64) {
+	t.Helper()
+	sw.on.Store(true)
+	defer sw.on.Store(false)
+	c, err := agent.Dial(e.ctrl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	r, err := c.UIEvents(^uint64(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c, r.Seq
+}
+
+// appUnlockKey stores the locked key "vaulted" with one-use unlock on.
+func appUnlockKey(t *testing.T, e *env) ssh.PublicKey {
+	t.Helper()
+	pub, _ := putLockedKey(t, e)
+	c, err := agent.Dial(e.ctrl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.SetAppUnlock("vaulted", true); err != nil {
+		t.Fatalf("set app-unlock: %v", err)
+	}
+	return pub
+}
+
+func listed(t *testing.T, e *env, pub ssh.PublicKey) bool {
+	t.Helper()
+	keys, err := e.sshClient(t).List()
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	for _, k := range keys {
+		if string(k.Marshal()) == string(pub.Marshal()) {
+			return true
+		}
+	}
+	return false
+}
+
+// A locked key with one-use unlock is offered only while the app is
+// attached (else ssh would try a key nobody can approve).
+func TestListOffersAppUnlockKey(t *testing.T) {
+	sw := &appSwitch{}
+	e := newEnv(t, &countingPresence{}, nil, cheapLockKDF, withApp(sw))
+	e.unlock(t)
+	pub := appUnlockKey(t, e)
+	if listed(t, e, pub) {
+		t.Fatal("app-unlock key offered with no app attached")
+	}
+	app, _ := attachApp(t, e, sw)
+	if !listed(t, e, pub) {
+		t.Fatal("app-unlock key not offered while the app is attached")
+	}
+	app.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for listed(t, e, pub) {
+		if time.Now().After(deadline) {
+			t.Fatal("app-unlock key still offered after the app left")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// End to end over the SSH socket: the signature waits for the app, the
+// app answers with the lock password, and the signature verifies.
+func TestSignAppUnlockKeyThroughApp(t *testing.T) {
+	sw := &appSwitch{}
+	e := newEnv(t, &countingPresence{}, nil, cheapLockKDF, withApp(sw))
+	e.unlock(t)
+	pub := appUnlockKey(t, e)
+	app, after := attachApp(t, e, sw)
+	type result struct {
+		sig *ssh.Signature
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		sig, err := e.sshClient(t).Sign(pub, []byte("data"))
+		done <- result{sig, err}
+	}()
+	var req *agent.UnlockRequest
+	for deadline := time.Now().Add(10 * time.Second); req == nil && time.Now().Before(deadline); {
+		r, err := app.UIEvents(after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ev := range r.Events {
+			if ev.Kind == "unlock-request" && ev.Unlock != nil {
+				req = ev.Unlock
+			}
+		}
+		after = r.Seq
+	}
+	if req == nil {
+		t.Fatal("no unlock-request event")
+	}
+	if req.Channel != "ssh" || req.Field != "private-key" {
+		t.Fatalf("request wrong: %+v", req)
+	}
+	if err := app.UnlockOnce(req.ID, []byte("orchid-tandem-42!")); err != nil {
+		t.Fatalf("unlock-once: %v", err)
+	}
+	res := <-done
+	if res.err != nil {
+		t.Fatalf("sign: %v", res.err)
+	}
+	if err := pub.Verify([]byte("data"), res.sig); err != nil {
+		t.Fatalf("signature does not verify: %v", err)
 	}
 }

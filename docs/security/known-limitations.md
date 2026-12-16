@@ -21,7 +21,8 @@ today, and whether a later plan fixes it.
 - **Team sharing** (core slice: `coffer team`, `coffer-server`) adds the
   first network code; its limits are §42 to §53. Threshold approvals
   (team sharing plan 2: `k` ≥ 2, Shamir shares, re-share, approval
-  policies) add §54 to §59.
+  policies) add §54 to §59. The desktop app (part 1, Windows) adds §60
+  to §63.
 
 The OS programs and libraries coffer relies on at run time are listed in
 [runtime-os-components.md](runtime-os-components.md). Per-OS setup:
@@ -94,9 +95,14 @@ numbers (code comments cite them); Plan 2 items start at §14.
 | 54 | Threshold approvals: what the server and clients check | new in threshold approvals |
 | 55 | Re-share is not verifiable | new in threshold approvals (by design of the re-share scheme) |
 | 56 | A removed admin keeps the shares they held | new in threshold approvals |
-| 57 | Policy changes: raising `k` ends grants; weakening needs plan 3 | new in threshold approvals (weakening: plan 3) |
+| 57 | Policy changes: raising `k` ends grants; weakening needs plan 4 | new in threshold approvals (weakening: plan 4, security keys) |
 | 58 | The re-share gate is server-enforced only | new in threshold approvals (by design) |
 | 59 | Smaller threshold-approval limits | new in threshold approvals |
+| 80 | Groups: what the server and clients check | new in groups (team sharing plan 3) |
+| 81 | Group keys are made by members | new in groups (a malicious member's junk wraps: detection at upload: plan 6) |
+| 82 | Removing a member from a group | new in groups (not held against the server host for versions granted while they were in; rotation lists in plan 6) |
+| 83 | Group grant terms | new in groups (by design) |
+| 84 | Smaller group limits | new in groups (log replay cost: plan 7) |
 
 ## 1. Presence prompts need an open terminal
 
@@ -1997,9 +2003,11 @@ has not been built; it is not a claim that the risk is covered.
 | An approved person copies or photographs a secret during their grant | Grants are short: `sensitive` at most 7 days (refused above it by the CLI, the agent and the server); `approve` gives one use by default (ruling R34), and `--unlimited` needs an explicit flag and prints a warning. `sensitive` approvals must carry a reason (refused without one by the client and the server; the reason is encrypted, so the server checks only that one is present, §53). Every use raises a presence prompt and is audited on the member's device and, best effort, on the server. `coffer team copy` puts the value on the clipboard and clears it after 30 s (§28 applies). | Use without display (SSH, git, TOTP from a team item), alerts (spec §11.2), the `top` tier and its rotation flag |
 | Malware on an approved person's computer during use | Items are decrypted only for a use, after the presence prompt; a lock wipes the team secrets the agent holds (§52). | Screen-capture exclusion (project 3). Malware that can read the screen or the agent's memory sees the secret. |
 | A modified coffer keeps `D_v` past expiry | Every edit creates a new version with new `D` and `a` (spec §6.3), and the server releases `W_v` only against a valid grant for that version, so a kept `D_v` opens only the versions that were current during the grant. | — |
-| An admin plus the server host | With `k` = 1 (the default for `standard` and `sensitive`): not held (§45). The admins can set `k` ≥ 2 per scope and tier (`coffer team policy set SCOPE TIER --k N`). For a version **written after** that (shares of `K` ≥ 2), one admin holds one Shamir share, useless alone, and the server releases `W_v` only after `k` admins approved (§45, §54). A version written while `k` was 1 stays exposed to anyone who was an admin then until it is edited (`coffer team edit`): raising `k` and re-share do not change its `a_v` (§45, §57). | Lowering `k` again (needs the security-key check of plan 3, §57); re-versioning existing items automatically |
+| An admin plus the server host | With `k` = 1 (the default for `standard` and `sensitive`): not held (§45). The admins can set `k` ≥ 2 per scope and tier (`coffer team policy set SCOPE TIER --k N`). For a version **written after** that (shares of `K` ≥ 2), one admin holds one Shamir share, useless alone, and the server releases `W_v` only after `k` admins approved (§45, §54). A version written while `k` was 1 stays exposed to anyone who was an admin then until it is edited (`coffer team edit`): raising `k` and re-share do not change its `a_v` (§45, §57). | Lowering `k` again (needs the security-key check of plan 4, §57); re-versioning existing items automatically |
 | `k` admins collude, or an admin approves an accomplice | With `k` = 1 one admin approves alone; with `k` ≥ 2, `k` distinct admins must each approve (none of them the grantee). Every request, approval, revocation and log entry is signed by its author and attributed; each admin's fingerprint comparison at an admission is audited locally and sent to the server as a signed event. A new member needs two admins (spec §9.1). | Alerts and audit reports |
 | A removed admin keeps an old share | The admins' agents re-share every current version to the admins in the verified state (§55), and the server then deletes the old epoch's shares. With `k` = 1 a share is `a_v` itself, so a removed admin who kept it still holds `a_v`, also after a re-share to `K` ≥ 2 (re-share keeps `a_v`); a kept share of an epoch with `K` ≥ 2 is useless without `K` − 1 other shares of the same epoch (§56). Only an edit makes a new version whose `a` is new and split to the current admins only: edit each affected item after removing an admin for compromise. | Bulk rotation (spec §6.5): until an item is edited, a version that ever had a `K` = 1 epoch stays openable by an admin of that time who kept `a_v` and obtains its `W_v` (for example from a colluding grantee or the server host) |
+| A member removed from a group keeps the group key | The server refuses their `W_v` at once, and the remaining members re-key the group and re-wrap its live grants (§82). With the server host, a removed member can still open every version granted to the group while they were in it (not held, ruling P3-16); a new version (`coffer team edit`) ends that. | Rotation lists that flag those versions (plan 6) |
+| A malicious group member uploads wraps or re-wraps that do not open | Every wrap and re-wrap is signed by its maker; a member checks its own wrap, and a grant that does not open is reported at use naming the wrapper or re-wrapper and the key's generator. A denial of service only: nothing is disclosed (§81, ruling T7-3). Remove the member and request again. | Detection at upload and alerts (plan 6) |
 | Someone is coerced into unlocking | Per-use audit; short grants. | The emergency stop (spec §11.3; ruling R12) |
 | A recipient copies a team item with a modified coffer | A member gets only what was granted to them, and every grant is audited. | Must-lock and no-reshare (spec §8) are not in this release |
 | A witness operator, or the server colluding with witnesses | A witness sees the team log in the clear (names, roles, public keys) and the current knock key, never item data (§43). A split view needs the server and a quorum of witnesses together; each client's anchor refuses a log that does not extend the one it accepted. | Client gossip of heads (so split views are detected without one client seeing both branches) |
@@ -2076,7 +2084,7 @@ older versions is a server check only.
 
 `k` admins who collude can always open an item: that is what `k` means.
 Existing grants with fewer approvals than a raised `k` stop working
-(§57). Lowering `k` needs plan 3 (§57).
+(§57). Lowering `k` needs plan 4 (§57).
 
 ## 46. One server process holds every server role
 
@@ -2609,7 +2617,7 @@ elsewhere:
   other admins approved, including any to the removed admin as a member,
   do not. Revoke and edit as in §54 when the removal was for compromise.
 
-## 57. Policy changes: raising `k` ends grants; weakening needs plan 3
+## 57. Policy changes: raising `k` ends grants; weakening needs plan 4
 
 **Status: new in threshold approvals (rulings P2-4, P2-15).**
 
@@ -2617,7 +2625,7 @@ elsewhere:
   shorter ceiling, or a reason required. Any weakening (a lower `k`, a
   longer ceiling, dropping the reason) is refused
   (`teamlog.ErrNeedsKeyCheck`): it needs the security-key check of
-  plan 3. The `top` tier is refused (`teamlog.ErrNotImplemented`). A
+  plan 4. The `top` tier is refused (`teamlog.ErrNotImplemented`). A
   policy is a team-log entry signed by two team admins; `k` is 1 to the
   scope's admins minus one at that entry, and an entry that changes
   nothing is refused.
@@ -2767,3 +2775,554 @@ again. The admins wait for the re-share, then remove.
   told about it.
 - **The re-share audit record can be lost** when the vault locks while a
   job is committed (§55).
+
+## 60. Desktop app: what the page holds in memory
+
+**Status: new in the desktop app (spec §8.4).**
+
+The desktop app never holds a key and decides no access: every secret
+comes from the agent, request by request. Some of them do reach the page,
+which runs in the WebView2 engine's renderer process:
+
+- a revealed value, while it is shown (it hides after 30 s, when the
+  window loses focus and on a lock);
+- a TOTP code, until it expires;
+- what the person types: the vault passphrase, a lock password, new field
+  values. Each field is emptied as soon as the request is sent.
+
+Copying a field, quick-access copy and saving a file field never reach
+the page: the value goes from the agent to the host and on to the
+clipboard or the file.
+
+**Residual:** JavaScript strings cannot be wiped. A revealed value or a
+typed password may stay in the renderer's memory until it is reused or the
+process ends. The limits:
+
+- values are shown briefly;
+- a lock ends the renderer: the host closes the page's engine controller
+  and opens a new one, and the old renderer process exits (spike ruling W4;
+  tested: `TestLockWhileRevealed`);
+- when the event connection to the agent was down or lost events, the
+  next sync drops the page as if locked (`TestEventsResyncDropsUsedPage`);
+- same-user malware can already read the screen and the process
+  (team spec §13).
+
+The host's own copies are wiped where it holds them as byte slices: the
+page's message, a copied or saved value, and the reply bytes once posted.
+Two copies cannot be wiped: a revealed value and a TOTP code are turned
+into Go strings to build the JSON reply, and the JSON encoder keeps its
+own buffer. They stay in the host's memory until the garbage collector
+reuses it, as the page's do in the renderer.
+
+## 61. Desktop app: the engine's own network traffic
+
+**Status: new in the desktop app (spec §8.3; spike ruling W6).**
+
+The app has no network code. The guard of ruling R16 covers
+`internal/desktop/...` and `cmd/coffer-desktop` (`TestDesktopNoNet`). The
+page can reach nothing either:
+
+- its CSP sets `connect-src 'none'`;
+- the host refuses every request that is not to `https://app.coffer.invalid/`;
+- every navigation elsewhere, new window, download and permission request
+  is cancelled;
+- SmartScreen, autofill, password saving and the other engine services
+  that can be turned off are off, and read back after start.
+
+The WebView2 engine is still Microsoft's browser engine. What was measured
+(ruling W6): with the page loaded for 22 s, neither the app nor any of its
+`msedgewebview2.exe` processes had a remote TCP connection open (sampled
+every 2 s).
+
+**Residual:**
+
+- UDP and DNS were not measured.
+- The Evergreen WebView2 Runtime updates itself through Microsoft's update
+  service, a system service outside the app. Its traffic is the
+  runtime's, not coffer's, and coffer cannot turn it off.
+- A future runtime version may add background services that the settings
+  do not cover. Each WebView2 runtime update is outside coffer's release
+  process.
+
+## 62. Desktop app: screen-capture exclusion depends on the OS
+
+**Status: new in the desktop app (spec §8.5; spike ruling W3).**
+
+On Windows 10 2004 and later, the main and quick-access windows are
+excluded from capture (`SetWindowDisplayAffinity`,
+`WDA_EXCLUDEFROMCAPTURE`, read back after setting; tested:
+`TestCaptureAffinity`). A GDI capture of the window's area shows what is
+behind it (ruling W3).
+
+**Residual:**
+
+- The Windows Graphics Capture path (Snipping Tool, Xbox Game Bar, a Teams
+  share) is not yet checked by hand
+  ([verification status](verification-status.md)).
+- Exclusion does not stop a camera, or capture by a driver or by malware
+  running at kernel level.
+- The person can turn exclusion off, for example for a screen-sharing
+  support session.
+  - Turning it off or on is recorded in the audit log (kind `ui-capture`,
+    action `capture-off` or `capture-on`), keyed while the vault is
+    unlocked and unkeyed while it is locked.
+  - Repeats from one program within a minute are counted, not written one
+    by one, as refusals are.
+  - Exclusion turns back on when the app restarts.
+- macOS (`NSWindow.sharingType = .none`) is best effort: ScreenCaptureKit
+  on macOS 15 and later is reported to ignore it. Linux has no known
+  mechanism. Both come with the later macOS and Linux parts of the
+  desktop app, so the team spec §13 mitigation holds on Windows only.
+
+## 63. The desktop app is Windows-only, and does not manage the vault
+
+**Status: new in the desktop app (spec §2.1, §3).**
+
+This release of `coffer-desktop` runs on Windows only. On macOS and Linux
+it exits with a message, and the CLI remains the way in (parts 5–6 of the
+plan bring the other platforms).
+
+The app also does not do the rare, high-stakes vault operations. It shows
+the CLI command instead:
+
+| Operation | CLI command |
+|---|---|
+| Create a vault | `coffer init` |
+| Restore from a backup | `coffer restore` |
+| Move to another machine | `coffer enroll-request`, `coffer enroll-approve`, `coffer enroll-complete` |
+| Change the passphrase or the recovery key | `coffer passwd`, `coffer rotate-recovery`, `coffer rekey` |
+| Presence PIN, device upgrade | `coffer device pin`, `coffer device upgrade` |
+| Team founding, invites and joining | `coffer team ...` |
+
+The app does not offer browser autofill. Use quick access and the
+clipboard.
+
+Each window runs its own WebView2 engine profile: one for the main window,
+one for quick access. Each is wiped at start. Two profiles mean two engine
+browser processes, so memory use is roughly that of two small Edge tabs.
+
+## 64. Alpha builds may be unsigned
+
+**Status: the first alpha (`v0.1.0-alpha.1`); release stream, plan
+2026-12-16, ruling A7.**
+
+The release workflow Authenticode-signs the Windows programs only when the
+project's signing secrets are configured
+([releasing](../setup/releasing.md)). Until then, alpha releases ship
+**unsigned** Windows programs, and the release notes say so. The macOS
+binaries are unsigned in every release so far (no Apple Developer ID).
+
+What that means:
+
+- Nothing in the file itself says who built it. The checks that remain are
+  `SHA256SUMS` and the Sigstore build-provenance attestation for each
+  archive ([checking a download](../setup/verifying-a-release.md)). They
+  hold only if you run them before unpacking. Once installed, an unsigned
+  binary that something has replaced looks the same as the real one.
+- On Windows, SmartScreen warns when a program from the download is
+  started directly. `install.ps1` removes the download mark from what it
+  installs, so the installed copies start without that warning or any
+  other check of who built them. Where Smart App Control is On (Windows
+  11), unsigned programs do not run at all.
+- On macOS, Gatekeeper refuses to start the binary until the quarantine
+  flag is cleared.
+- The desktop spec's rule "no Windows release of the app ships unsigned"
+  (spec §13.1) is relaxed for alpha pre-releases only. It binds the first
+  non-alpha release.
+
+`WebView2Loader.dll` is always Microsoft-signed, and the app checks both
+its hash and its signature before loading it.
+
+## 65. The alpha installs per user
+
+**Status: the first alpha; release stream ruling A6.**
+
+`install.ps1` installs into `%LOCALAPPDATA%\Programs\coffer`, which your
+account can write, instead of the per-machine, admin-only `Program Files`
+folder of desktop spec §13.1. No administrator rights are needed, but any
+program running as you can replace `coffer.exe`, `coffer-desktop.exe` or
+the loader DLL there. The app's loader check still refuses a replaced DLL.
+Such a program can already read what you type and drive your session
+([§7](#7-requester-identity-pid-reuse-and-borrowed-sockets)), so this adds a quieter way to
+persist rather than a new kind of access. The Start menu shortcut and the
+sign-in entry point into the same folder.
+
+The signed per-machine installer of spec §13.1 replaces this.
+
+## 66. No MSI or MSIX installer yet
+
+**Status: the first alpha; release stream ruling A5.**
+
+The alpha's Windows installer is the zip plus `install.ps1`. There is no
+MSI or MSIX package, so coffer does not appear under **Installed apps**.
+Uninstall it with `install.ps1 -Uninstall`. Building an MSI with WiX
+would add a third-party build tool to the release pipeline. An MSIX
+package needs a signature to install and raises the data-folder
+virtualisation question of spec §13.1. The planned route is a small Go
+builder that drives Windows' own `msi.dll` (no cgo, no third-party tool),
+once signing is in place.
+
+## 70. One-use unlock: app identity and look-alike dialogs
+
+**Status: new in the desktop app, part 2 (spec §10.8).**
+
+A locked SSH key or git credential (see
+[§36](#36-locked-items-are-not-usable-by-ssh-or-git)) can be used once,
+with the person's approval through the desktop app, when its item allows
+it ("Allow one-use unlock" on the item). The agent sends the request to
+the app only if the app passes an identity check. On Windows the check
+is:
+
+- the executable is `coffer-desktop.exe` in the same folder as the
+  agent's own `coffer.exe` (final paths, links resolved);
+- that folder and both files can be written only by Administrators,
+  SYSTEM or TrustedInstaller;
+- both files carry a valid Authenticode signature (no user interface, no
+  network revocation check) from the same leaf certificate.
+
+A development build (not installed, or unsigned) fails the check, so
+one-use unlock is off there: requests are refused as before (`item
+locked`). So does an install in a folder the user can write, such as a
+per-user install under `%LOCALAPPDATA%`, and an unsigned release: same-user
+malware could replace the app there. One-use unlock needs a signed build
+installed for all users (for example under `C:\Program Files`). On macOS
+and Linux the check always fails in this release.
+
+**What the check stops:** a copied, replaced or look-alike program
+started by same-user malware does not receive unlock requests and cannot
+answer one (`unlock-once` from any other requester is refused and
+audited).
+
+Starting the genuine app with settings that open its page to another
+program does not work either: the app removes every `WEBVIEW2_*`
+environment variable (browser folder, extra browser arguments such as a
+debugging port, a debugger pipe) before its engine starts. WebView2
+policies set in the registry by an administrator still apply.
+
+**What it does not stop:**
+
+- code injected into the genuine running app, or a borrowed pipe handle
+  ([§7](#7-requester-identity-pid-reuse-and-borrowed-sockets)); such
+  malware can already read the screen and the process;
+- a look-alike dialog drawn by any program that asks for a lock password.
+  It gets nothing from the agent by itself, but a person who types the
+  password into it has given the password away.
+
+The agent's own presence prompt, which names the item and the requester,
+stays the last word: no one-use unlock happens without it. The lock
+password is still checked by the agent, and wrong ones count toward the
+item's backoff as for any locked field.
+
+## 71. One-use unlock: vaults with it cannot be opened by older builds
+
+**Status: new in the desktop app, part 2 (spec §10.2).**
+
+The item flag that allows a one-use unlock is stored in the vault body.
+While at least one item has it on, the body is written as version 4;
+with none, it is written as before (version 2, or 3 with internal team
+data), so a vault that never uses the feature stays readable by older
+builds.
+
+A build from before part 2 refuses a version 4 body ("unknown body
+version"). This is the rule of
+[§38](#38-no-downgrade-to-an-older-coffer): there is no downgrade. To
+open such a vault with an older build, turn the flag off on every item
+first (the vault is rewritten at the older version), or restore a backup
+made before it was turned on.
+
+The flag needs the item's SSH key or git field to be locked: removing the
+lock, or changing the item so the field is no longer locked, clears it.
+
+## 72. One-use unlock: holds and the SSH client's own timeout
+
+**Status: new in the desktop app, part 2 (spec §10.3).**
+
+A request for an item with one-use unlock is held while the app asks the
+person, then refused if no answer comes:
+
+- the hold lasts at most 60 s;
+- at most one request per item is held at a time, and at most 4 in all;
+  a further request is refused at once (`item locked`), as is any request
+  while the app is not attached;
+- a lock of the vault, the agent stopping, or the SSH or git client going
+  away ends the hold.
+
+SSH clients and git have their own timeouts. A client may give up before
+the person answers; the answer then finds nothing to unlock, and the
+dialog closes when the agent ends the request. Answer the dialog
+promptly, or cancel it so the client can move on.
+
+Each approval is good for one signature or one credential, with no grace
+window: every new SSH connection or git credential request asks again.
+
+Forwarded and unbound SSH requests (`ssh -A`, older clients) are held
+like any other: the dialog says FORWARDED, or that the host is unknown,
+before anything else, and the audit entry records it. Refuse a request
+you did not expect.
+## 80. Groups: what the server and clients check
+
+**Status: new in groups (team sharing plan 3; spec §20).**
+
+A grant can go to a group of a scope instead of one person (spec §6.2).
+The group has one key pair, made by a member (§81), whose private half is
+wrapped to each member's identity key. Each approver seals their share
+once, to the group key. A member opens a group grant with their wrap of
+the key, the approvals' shares (or their re-wraps after a re-key) and
+`W_v`, which the server releases to that member, sealed to their identity
+key. `coffer team groups [--keys]` lists the groups, their members, the
+re-key count, the admins outside each, and whether the key is ready.
+
+What each rule rests on:
+
+| Rule | Server | Clients and witnesses | Class |
+|---|---|---|---|
+| Only a member of the group opens a group grant | Releases `W_v` only to a caller who is, in its current state, a member of the item's scope and of the group (PF3-4) | The member's own client checks its membership on its verified state before it uses a grant | Cryptographic against anyone who never held the group key: the shares are sealed to it, and it is wrapped only to members. Against a removed member plus the server host: **not held** for the versions granted while they were in the group (§82, P3-16) |
+| No approver is a member of the grantee group (spec §6.3) | Refuses such an approval (`ErrApproverInGroup`), and refuses `W_v` for a grant one of whose approvers has joined the group since | The approving agent refuses before its presence prompt; `ValidPending` and every member's client re-check it at each use, on the verified state; a grant whose approver joined the group stops for everyone, and members are told to request again | Server-enforced and client-checked. Cryptographically, an approver in the group holds the group key and so reads every share sealed to it: they count as one of the `k`, and the other `k` − 1 shares still had to be sealed by other admins |
+| Removing a member from the group | Refuses that member's `FetchW` on every group grant at once (`CodeNoGrant`) | The member's client drops its cached parts of the group's grants at its next contact (sync); until then cached unlimited parts still open, as for personal grants (§49) | See the first row: **not held** against the server host for versions granted while they were in (§82) |
+| Adding members needs `k` admins (P3-20) | Keeps the pending change and collects co-signatures until the count is met (PF3-1): `coffer team cosign` prints "Co-signed: H of N signatures" until the last one | Every client and witness checks the signatures in the log rules (`teamlog.Apply`): max(2, the highest `k` of the scope's `standard` and `sensitive` policies) distinct admins of the scope for an entry with any addition, 2 for a removal-only entry | Cryptographic: the server cannot sign log entries. A scope whose `k` is above 16 cannot add group members at all (§84) |
+| A requester who leaves the scope or the group does not end a group grant (PF3-4) | Checks the requester at the first approval (`checkRequest`), and at each release checks the **releasing** member, not the requester | The approving client checks the requester at the first approval (`PrepareApprove`) | Server-enforced and client-checked, by design: the grant is the group's (P3-6) |
+| Who may revoke a group grant | The requester, only while still a member of the group and its scope; otherwise only the scope's admins (`CodeNotAdmin`). Other members may not | — | Server-enforced. Revoking only takes access away |
+| The group key is a member's | Stores the key record and wraps; freezes the first key uploaded for a re-key count (P3-9) | A client accepts a key only if a current member signed it and it names the group's current re-key count, on its verified state (P3-4). An older key is accepted only when its hash is pinned by the grant's approvals (T8-1) or named by re-wraps whose combined shares open the item (T8-3). For an older key, wrap or re-wrap whose signer has left the team, the signature is checked against the key history of the verified log, which keeps removed members' keys; a signer who was never in the team is refused | Cryptographic: the server cannot forge a member's signature. It can show different member-made keys to different approvers, which costs availability, never secrecy |
+| A grant needs `k` admins outside the group | Refuses an approval when fewer than max(policy `k`, the epoch's `K`) admins of the scope are outside the group (`ErrGroupNoApprovers`) | `coffer team groups` shows the count and warns (against the policy `k`; an older version's `K` may be higher, PF3-6) | Reported, not prevented: the log does not refuse a membership change that leaves too few (P3-15) |
+| The item's scope is the group's scope | Refuses a request or approval for an item of another scope | Checked by the approving client and in `ValidGrant` | Server-enforced and client-checked |
+| A pending group grant is tied to the re-key count | Drops a pending grant once its re-key count is not the group's (`CodeGroupChanged`, retryable); while the current count has no complete key, approvals get `CodeGroupKeyPending` (P3-10) | The approving client reads the re-key count from its verified state | Availability only: approvers approve again after a removal |
+| `top` | Refused for groups (`ErrNotImplemented`, P3-1) | Refused | — |
+
+- **A lagging client is not told it was attacked.** When a group key is
+  signed by someone who is not a member in the client's verified state,
+  the client refreshes its state once before it refuses the key (a member
+  added since its last sync may have made it). The approve path and
+  `coffer team groups --keys` refresh; a use, a wrap job and a re-wrap
+  plan do not, so a member whose state predates a newcomer's first key
+  can get one spurious refusal until its next sync (the agent syncs before
+  its jobs). A key signed by someone who was never in the team, or a
+  departed member's id with a bad signature, is always refused. The same
+  holds for an older wrap or re-wrap: when its signer has left the team,
+  the signature is checked against the key history of the verified log,
+  and a signer never in the team is refused. In such refusals, a name
+  whose signature failed or was not checked is marked "(unverified)".
+- **Deleting a scope.** `coffer team scope delete` is refused while the
+  scope has a live group ("still has groups; delete them first"). The log
+  checks the scope's admins and members first, so a scope whose group has
+  members reports "still has members". Deleting a group
+  (`coffer team group delete`) stops every grant of the group at once; its
+  id is kept as a tombstone and is never used again (P3-11).
+
+## 81. Group keys are made by members
+
+**Status: new in groups (rulings P3-4, P3-9, P3-14, P3-18, T7-3, T7-4,
+T7-5, T8-1, T8-3, T8-3a).**
+
+Only an agent of a current member of a group generates the group's key
+pair, wraps it to the members and re-wraps grant shares to it. An admin
+outside the group never holds the private half: if one did, they could
+open every share sealed to the group, which would void "approvers are not
+in the grantee group". The private half is a 32-byte seed, opened only
+inside the agent's key store for one operation and wiped after it; it is
+never stored (P3-12).
+
+- **A member can leak the key, as they can leak the secret.** A member who
+  gives the key away gives away the shares sealed to it; with `W_v` (from
+  the server host, or a member who fetches it) that opens the group's
+  versions. This is the same trust as giving the member the secret. A
+  removed member keeps the old key (§82).
+- **A re-key waits for a member's agent.** The jobs run in the background
+  after each sync, only while that member's vault is unlocked, without a
+  presence prompt, and are audited as `team-group-key` (P3-14). Until one
+  member's agent has made the new key, wrapped it to every member and
+  re-wrapped every live grant, the group is "re-keying": new approvals get
+  "group key pending", and existing grants open through the latest
+  complete key. If the vault locks right after a job finished on the
+  server, the local audit record of that job can be missing.
+- **An abandoned attempt.** An attempt not complete within `GroupKeyLife`
+  (1 hour) is abandoned at the server's tick, with its wraps and
+  re-wraps, and another member may try (P3-9). The member whose attempt was
+  abandoned is not offered the next attempt at that re-key count for one
+  `GroupKeyLife` while another eligible member exists (T7-4), so one
+  fast-polling member cannot hold the group "not ready". An attempt whose
+  start lies in the future (a clock set back) counts as expired (T7-5).
+- **Stall windows of up to an hour.** If the generator's vault locks
+  right after its key upload, before its own wrap, the attempt has nothing
+  to resume from and waits out `GroupKeyLife`. A group of one member whose
+  job is cut short during the re-wraps also waits out `GroupKeyLife`: no
+  member is missing a wrap, so the server lists no wrap job to resume it.
+- **A malicious member can disrupt the group, not read more than a
+  member (T7-3).** A member acting as generator can upload wraps or
+  re-wraps that do not open. This is an insider denial of service:
+  - it is attributable: every wrap and re-wrap is signed by the member who
+    made it;
+  - each member checks its own wrap (the seed's public key must equal the
+    key record's), and a grant whose re-wraps do not open fails at use with
+    "shares corrupt", naming the wrapper or re-wrapper and the key's
+    generator;
+  - the remedy is to remove that member from the group. If its wraps of
+    the latest complete key do not open for anyone left, no member can
+    re-wrap and the group stalls. The server then falls back: once a key
+    job from that key has been offered for `GroupKeyLife` (1 hour) with no
+    key stored, any member's agent makes a fresh key with no re-wraps.
+    When it completes, the grants it could not re-wrap are revoked, each
+    requester is mailed, and the requesters request again. Admins can
+    also delete the group and create it again. Items stay with their
+    owners, and nothing is disclosed (a forger cannot make valid shares).
+    The server logs the fallback;
+  - the fallback wait is kept in the server's memory: a restart starts
+    it again. It also fires when the holders are only slow, offline or
+    locked for more than an hour after the first offer, and then grants
+    that could have been re-wrapped are revoked too;
+  - the server does not detect it at upload. Detection and alerts are
+    plan 6.
+- **Any holder can wrap a newcomer first.** A member is wrapped once at
+  each re-key count: the server keeps the first wrap it receives for that
+  member. So any member holding the complete key, not only its generator,
+  can upload a wrap for a newcomer that does not open, and the newcomer
+  cannot use the group's grants until the next re-key. This is
+  attributable: the wrap is signed by the member who made it, and the
+  newcomer's error names them. The remedy is the same: remove that
+  member, which re-keys the group.
+- **Older keys and re-wraps after a member leaves (T8-1, T8-3, T8-3a).** A
+  key at an older re-key count whose generator has since left is accepted
+  for opening and re-wrapping a grant when the grant's approvals pin its
+  hash, or when re-wraps of that grant name it and their combined shares
+  open the item. A re-wrap at an older count made by a member who has left
+  is accepted when it binds to the grant (team, grant, item, version,
+  approver, group, re-key count and key hash). Where the item's `W_v` is
+  at hand (a use, or a cached unlimited grant in a key job) the client
+  checks that the combined shares actually open the version and refuses,
+  naming the re-wrapper, if not. Elsewhere such re-wraps are accepted
+  unchecked and re-wrapped onward: garbage then spreads to the next re-key
+  and is **detected at use, not prevented**, and only the last hop is
+  named. Without this a generator who left would stall the group for good.
+  A commitment to `a_v` that lets re-wraps be checked without `W_v`, and
+  an audit record of unchecked onward re-wraps, are plan 6 follow-ups.
+- **Re-wraps near an expiry.** A key job re-wraps grants that expired up
+  to 10 minutes ago by this computer's clock as well (T8-2), so a member
+  whose clock runs slow does not leave a grant the server still counts as
+  live without re-wraps.
+
+## 82. Removing a member from a group
+
+**Status: new in groups (rulings P3-16, P3-19, T7-1).**
+
+Removing a member (`coffer team group remove SCOPE/NAME MEMBER`, or
+removing them from the scope or the team) raises the group's re-key
+count. The server refuses that member's `W_v` for every group grant at
+once, and the remaining members' agents make a new key and re-wrap the
+live grants to it. What the removed member keeps:
+
+- `D_v` of every version they opened, as any grantee does (§49);
+- cached parts of the group's unlimited grants, until their client's next
+  sync drops them (a modified coffer can keep them);
+- the old group key, and with it every share that was sealed to it.
+
+**With the server host, they can open every version granted to the group
+while they were in it** (P3-16): the host holds `W_v`, and the old key
+opens the approvals' shares. This rule is therefore server-enforced only.
+Re-wraps do not change it: they serve the members who stay and newcomers.
+The remedy is a new version of each such item (`coffer team edit`),
+rotating the credential where it may have been read. A removal flags
+nothing for rotation, and there is no rotation list until plan 6
+(releases already record the member, so that list will include group
+releases). The knock key is not rotated: the person is still in the
+team.
+
+- **A whole-group rotation revokes the live grants (P3-19).** An entry
+  that removes every member holding the latest complete key (an on-call
+  rotation that removes everyone and adds the new people) leaves nobody
+  who can re-wrap. The server then revokes the group's live grants,
+  mailing each requester, and offers the key job to any member. The new
+  members request again.
+- **Grants that cannot follow a re-key are revoked (T7-1).** When a new
+  key completes, every group grant that was neither approved at that
+  re-key count nor re-wrapped to it is revoked as orphaned, and its
+  requester is told. A grant whose approver joined the group during a
+  re-key (so no member may re-wrap it) is lost this way and must be
+  requested again.
+- **Pending grants.** A pending group grant is dropped by the removal
+  (P3-10); approvers approve again once the new key is ready.
+- **Until the new key completes** (P3-18), members can still use grants
+  whose parts they cached, and grants whose key the approvals pin (§81);
+  new approvals wait for the key.
+
+## 83. Group grant terms
+
+**Status: new in groups (rulings P3-7, P3-8).**
+
+- **Use only.** A group grant gives use rights; `--edit` for a group is
+  refused.
+- **Uses are counted for the whole group.** The grant has one counter, as
+  a personal grant does: "one use for whoever is on call". Each release
+  records the member who fetched `W_v`.
+- **Reasons.** The approval's reason is sealed to the requester and the
+  scope's admins. Other members see that a reason exists but cannot read
+  it.
+- **Delivery.** Only the requester is mailed when the grant completes.
+  The other members learn of it at their next sync, when their client
+  pulls the list of the group's complete, unrevoked, unexpired grants
+  (paged, at most 4096 ids a page, and at most 65 536 ids in all: a
+  longer list is refused and drops nothing). A grant missing from a
+  complete list is dropped from the member's cache. A revocation mails only the requester;
+  the others drop the grant at their next sync.
+- **First use.** The first use of each group grant on a device fetches
+  the member's wrap of the group key (one more round trip); the key is
+  never stored (P3-12).
+- **No prompt for a group request.** `coffer team request --group` raises
+  no presence prompt and prints no preview, like any request (PF3-9): the
+  approval is the gate.
+
+## 84. Smaller group limits
+
+**Status: new in groups.**
+
+- **Sizes (P3-3, P3-13).** One `GroupMembers` log entry adds or removes at
+  most 1024 members (`teamlog.MaxGroupBatch`; the CLI refuses more), so a
+  10 000-member group takes 10 entries. A wrap upload carries at most 256
+  wraps (`proto.MaxWrapBatch`), a job list at most 64 jobs
+  (`proto.MaxGroupJobs`), and a group-grant list page at most 4096 ids
+  (`proto.MaxGroupGrants`). `coffer team groups --keys` checks at most 64
+  groups' keys.
+- **Measured re-key (Task 11, `TestRekeyTenThousand`).** A re-key of a
+  10 000-member group (9 999 members, 5 live grants) took 3.03 s on the
+  reference PC, through 40 wrap frames; the largest frame was 402 KB, under
+  the 1 MiB frame limit. The server stores about 15 MB of wraps for one
+  re-key count of such a group and drops the older count's at completion.
+- **More than 16 signatures (fails closed).** A log entry carries at most
+  16 signatures (`teamlog.MaxSigs`). Adding group members needs as many
+  admins as the scope's highest `k` (P3-20), so in a scope whose `k` is
+  above 16 adding to a group is refused ("needs N signatures, more than
+  16"). Such scopes cannot add group members; removals still work.
+- **`GroupKeyLife` (1 hour).** A re-key attempt that stalls holds new
+  approvals for the group for up to an hour (§81). A re-key that no
+  member can start (no remaining holder's wrap opens) falls back to a
+  fresh key one hour after the first offer, revoking the grants it cannot
+  carry (§81).
+- **Bounds against the server (final review I-4).** A member's agent
+  holds at most 65 536 group grant ids from one listing, in at most 1024
+  pages. A server that lists more is refused, and that listing drops
+  nothing from the cache. A key job fetches at most 16 384 grants. When
+  the member's groups list more, the job is skipped and audited. If no
+  member can run it, the group falls back to a fresh key as above.
+- **Re-key count.** A group's re-key count stops at 4 294 967 294:
+  0xffffffff is the protocol's "latest" and "none" marker. A removal that
+  would reach it is refused ("re-key count exhausted; delete and re-create
+  the group"). That is far beyond any real group's life.
+- **A pending change is tied to the log's position.** A proposed change
+  names the log entry it follows. This includes a group addition that
+  collects `k` signatures. If any other change is appended before its last
+  co-signature, the signatures collected so far no longer count. The next
+  `coffer team cosign` answers "the log moved; propose it again", and the
+  change must be proposed again and co-signed from the start.
+- **Log replay grows with the square of the team's size (deferred to
+  plan 7).** Each client and the server verify the log by applying every
+  entry to a copy of the whole team state, so the cost grows with
+  entries × members. Measured with a 10 000-member team (Task 11): server
+  start about 17 s, each client's first sync about 16 s, a new witness's
+  first co-signature about 45 s. Writing 10 000 entries in bulk takes about
+  25 s (one durable file per entry). This is not specific to groups, and
+  plan 7 (scale-out) addresses it.
+- **One scope per group (P3-3).** A group belongs to exactly one scope,
+  and its members must be members of that scope (an admin role alone is
+  not enough). People who need items of two scopes need two groups.
+- **Long previews.** A group change's preview lists every added or removed
+  member's fingerprint and name, so a change of 1024 members prints more
+  than 2000 lines before its prompt; the prompt itself and its audit
+  record name at most 8 members, then "+N more" (PF3-3).

@@ -59,6 +59,19 @@ type Server struct {
 	Backend  hw.Backend   // device backend for unlock
 	Presence hw.Presence  // presence prompts (policy gate, key-management ops)
 	Counter  hw.Counter   // rollback counter
+	// AppVerifier (optional, tests) replaces the desktop app identity check
+	// of desktop spec §10.8 (verifyApp): nil for the real check. It gets a
+	// peer's executable path and returns nil only for the installed app.
+	AppVerifier func(exe string) error
+
+	// attachMu guards attachedApps: the connections that passed the app
+	// identity check and made a ui-events call (ruling P2-5).
+	attachMu     sync.Mutex
+	attachedApps int
+	// holdMu guards holds: SSH and git requests held for the app, by
+	// request id (appunlock.go). Never taken before s.mu.
+	holdMu sync.Mutex
+	holds  map[string]*hold
 	// Events (optional) delivers OS lock events: on hw.EventScreenLock or
 	// hw.EventSleep the vault is locked (keyed lock event, Method = the
 	// event). Notes and PresenceName describe the hardware selection for
@@ -228,6 +241,7 @@ type Server struct {
 
 	stop        context.CancelFunc // ends Serve (shutdown op); set before the first Accept
 	sshEndpoint string             // address of the SSH agent listener; "" when SSH is off
+	ui          uiRing             // UI events for the desktop app's long poll (own mutex)
 	stopping    bool               // shutdown requested: the audit log stays closed (s.mu)
 }
 
@@ -736,6 +750,8 @@ func (s *Server) lockLocked(reason string, r *policy.Requester) {
 	sums := s.takeRefusalSummaries()
 	run, err := s.sealLockRun(sums, e)
 	s.closeVault()
+	s.endHolds()
+	s.ui.emit("locked", nil)
 	if err != nil {
 		// Written by the settler once s.mu is free, not now: the lock
 		// answers without waiting for a write (M-1).

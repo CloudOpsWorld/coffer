@@ -108,10 +108,10 @@ type lockEnv struct {
 	errs []string
 }
 
-func newLockEnv(t *testing.T, p hw.Presence) *lockEnv {
+func newLockEnv(t *testing.T, p hw.Presence, opts ...func(*Server)) *lockEnv {
 	t.Helper()
 	le := &lockEnv{h: &lockHarness{now: time.Unix(1_800_000_000, 0)}}
-	le.env = newEnv(t, p, 0, func(s *Server) {
+	le.env = newEnv(t, p, 0, append([]func(*Server){func(s *Server) {
 		s.LockKDF = testLockKDF
 		s.lockNow = le.h.clock
 		s.lockDeriveHook = le.h.onDerive
@@ -121,7 +121,7 @@ func newLockEnv(t *testing.T, p hw.Presence) *lockEnv {
 			le.errs = append(le.errs, r.Err)
 			le.mu.Unlock()
 		}
-	})
+	}}, opts...)...)
 	le.c = le.client(t)
 	if _, err := le.c.Unlock(pass); err != nil {
 		t.Fatal(err)

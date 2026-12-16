@@ -381,3 +381,101 @@ func maliciousK(t *testing.T, k uint8) {
 		t.Fatalf("%d new shares: %v", k, err)
 	}
 }
+
+// TestMaliciousClientGroup (k = 2): a scope admin outside the group holds
+// its own share, W and every approval of a group grant (GetGrant shows
+// them to admins), and cannot open the version; a member removed before
+// the grant holds its old wrap's key and the current re-wraps, and cannot
+// open it either.
+func TestMaliciousClientGroup(t *testing.T) {
+	gw := newGroupWorld(t)
+	st0 := changeGroup(gw.st, testGroup, func(g *teamlog.Group) { g.Members[kid(gw.m3)] = true })
+	st1 := changeGroup(st0, testGroup, func(g *teamlog.Group) { delete(g.Members, kid(gw.m3)); g.Rekey = 1 })
+	st2 := changeGroup(st1, testGroup, func(g *teamlog.Group) { delete(g.Members, kid(gw.m2)); g.Rekey = 2 })
+	b := gw.versionK(t, 1, TierStandard, []byte("group secret"), 2)
+	ver := b.Version
+
+	k0, p0 := newGroupKey(t, st0, testGroup, gw.m1)
+	oldM3 := wrapFor(t, st0, k0, p0, gw.m1, gw.m3)
+	// m3 is removed; the grant is made at rekey 1.
+	k1, p1 := newGroupKey(t, st1, testGroup, gw.m1)
+	apps := []wire.Signed{approveGroup(t, b, gw.ta1, gw.m1, k1), approveGroup(t, b, gw.ta2, gw.m1, k1)}
+	g, err := ValidGrant(st1, ver, apps, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// m2 is removed; m1 re-wraps to rekey 2.
+	k2, p2 := newGroupKey(t, st2, testGroup, gw.m1)
+	sr, err := NewRewraps(ver, g, p1, nil, k2, gw.m1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewraps := verifyRewraps(t, st2, g, k2, sr)
+	openGroup(t, ver, g, p2, rewraps, "group secret")
+
+	// The scope admin sa, outside the group and not an approver.
+	own, err := shareOf(b, gw.sa)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer secmem.Wipe(own)
+	if a, err := shamir.Combine([][]byte{own}); err == nil {
+		if _, err := OpenVersion(ver, a, ver.W); err == nil {
+			t.Fatal("admin opened with its own share and W")
+		}
+	}
+	for _, app := range g.Approvals {
+		info := groupShareInfo(&ver, g.ID, g.Group, app.Epoch, g.GroupRekey, g.GroupKeyHash)
+		if s, err := gw.sa.Open(info, app.ShareToGrantee); err == nil {
+			secmem.Wipe(s)
+			t.Fatal("admin opened a share sealed to the group")
+		}
+		if s, err := GranteeShare(ver, app, gw.sa); err == nil {
+			secmem.Wipe(s)
+			t.Fatal("admin opened a group approval as grantee")
+		}
+		if s, err := GranteeShare(ver, app, gw.m1); err == nil {
+			secmem.Wipe(s)
+			t.Fatal("the requester's identity key opened a group share")
+		}
+	}
+	if _, err := GrantKey(ver, g, gw.sa); err == nil {
+		t.Fatal("admin rebuilt a_v of a group grant")
+	}
+	for _, r := range rewraps {
+		if s, err := gw.sa.Open(rewrapInfo(&ver, g.ID, r.Approver, r.Rekey, r.KeyHash), r.Sealed); err == nil {
+			secmem.Wipe(s)
+			t.Fatal("admin opened a re-wrap")
+		}
+	}
+
+	// The removed m3, with its rekey-0 key, the approvals and the current
+	// re-wraps.
+	if _, err := GroupGrantKey(ver, g, oldM3, nil); !errors.Is(err, ErrOpen) {
+		t.Fatalf("removed member with the approvals: %v", err)
+	}
+	if _, err := GroupGrantKey(ver, g, oldM3, rewraps); !errors.Is(err, ErrOpen) {
+		t.Fatalf("removed member with the re-wraps: %v", err)
+	}
+	for _, app := range g.Approvals {
+		for _, info := range []string{
+			groupShareInfo(&ver, g.ID, g.Group, app.Epoch, g.GroupRekey, g.GroupKeyHash),
+			groupShareInfo(&ver, g.ID, g.Group, app.Epoch, 0, k0.Hash()),
+		} {
+			if s, err := oldM3.Open(info, app.ShareToGrantee); err == nil {
+				secmem.Wipe(s)
+				t.Fatal("removed member opened a share sealed after its removal")
+			}
+		}
+	}
+	for _, r := range rewraps {
+		if s, err := oldM3.Open(rewrapInfo(&ver, g.ID, r.Approver, r.Rekey, r.KeyHash), r.Sealed); err == nil {
+			secmem.Wipe(s)
+			t.Fatal("removed member opened a current re-wrap")
+		}
+	}
+	// Nor can it re-wrap them to itself.
+	if _, err := NewRewraps(ver, g, oldM3, rewraps, k2, gw.m3); err == nil {
+		t.Fatal("removed member re-wrapped the grant")
+	}
+}

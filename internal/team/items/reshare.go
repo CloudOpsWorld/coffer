@@ -156,7 +156,7 @@ func checkPair(from, to ShareDef) error {
 	// with a lower K the sub-shares carry more of a_v than the old
 	// threshold allowed (with K 1, each is its sender's whole share), so
 	// fewer admins than the old K, or one, would hold a_v. Lowering a
-	// threshold is a weakening, which needs security keys (plan 3).
+	// threshold is a weakening, which needs security keys (plan 4).
 	if to.K < from.K {
 		return fmt.Errorf("%w: a re-share from K %d down to K %d", teamlog.ErrNeedsKeyCheck, from.K, to.K)
 	}

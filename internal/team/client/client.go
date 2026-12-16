@@ -41,6 +41,7 @@ import (
 	"time"
 
 	"coffer/internal/secmem"
+	"coffer/internal/team/groupkey"
 	"coffer/internal/team/identity"
 	"coffer/internal/team/items"
 	"coffer/internal/team/merkle"
@@ -106,6 +107,13 @@ var (
 	// ErrDuplicateApprover: this admin has approved the pending grant
 	// already. It is the items error.
 	ErrDuplicateApprover = items.ErrDuplicateApprover
+	// ErrGroupKeyPending: the group's key at its current re-key count is
+	// not complete yet (CodeGroupKeyPending, P3-10): its members' agents
+	// make it in the background (GroupJobs). Not retryable at once.
+	ErrGroupKeyPending = errors.New("team: the group's key is not complete yet (its members' agents make it in the background); try again later")
+	// ErrGroupChanged: the group re-keyed or changed meanwhile
+	// (CodeGroupChanged, retryable): sync and approve again.
+	ErrGroupChanged = errors.New("team: the group changed meanwhile (a member was removed and it re-keys); sync and try again")
 )
 
 // serverErr maps a server refusal to the client's errors.
@@ -142,6 +150,10 @@ func serverErr(e *proto.Error) error {
 		s = ErrPending
 	case proto.CodeEpochChanged:
 		s = ErrEpochChanged
+	case proto.CodeGroupKeyPending:
+		s = ErrGroupKeyPending
+	case proto.CodeGroupChanged:
+		s = ErrGroupChanged
 	}
 	return &ServerError{sentinel: s, E: e}
 }
@@ -249,6 +261,10 @@ type Client struct {
 	// seenHead/seenAt: the newest head the server served and this
 	// computer's clock when it arrived (ClockOffset), accepted or not.
 	seenHead, seenAt time.Time
+	// refused: group grants listed to this member that failed their check
+	// (processGroupPass), with the log size they failed at: not fetched
+	// again until the verified state moves (bounded by maxRefused).
+	refused map[[16]byte]uint64
 }
 
 // New returns a client. It takes ownership of cfg.Keys and cfg.Cache
@@ -880,8 +896,9 @@ type SyncResult struct {
 	// own claim (not verified); it is shown, never acted on.
 	Waiting uint64
 	// Rerequest lists the grants of Removed dropped because the policy now
-	// needs more approvals than they carry (k raised, P2-15): the member
-	// must request access again.
+	// needs more approvals than they carry (k raised, P2-15), or an
+	// approver joined the grantee group (P3-6): the member must request
+	// access again. It is a subset of Removed.
 	Rerequest [][16]byte
 	// Stuck lists the stuck tiers (fewer than k+1 admins: no new
 	// approvals, P2-7) of the scopes this member administers (P2-19).
@@ -905,6 +922,7 @@ func (c *Client) Sync(ctx context.Context) (*SyncResult, error) {
 	var r proto.SyncResp
 	versions := map[[24]byte][]byte{}
 	views := map[[16]byte]proto.GrantView{}
+	var gp groupPass
 	err := c.do(ctx, func(s *session) error {
 		var err error
 		if v, r, err = c.fetchVerified(s, b, b.cursor); err != nil {
@@ -956,6 +974,13 @@ func (c *Client) Sync(ctx context.Context) (*SyncResult, error) {
 				break
 			}
 		}
+		// The grants of this member's groups (P3-8): listed, not mailed.
+		if len(v.st.GroupsOf(me)) > 0 {
+			gp = s.groupPass(v.st.Seq, v.keys, views, versions)
+			if errors.Is(gp.err, ErrLocked) {
+				return gp.err
+			}
+		}
 		return nil
 	})
 	if err != nil {
@@ -979,6 +1004,7 @@ func (c *Client) Sync(ctx context.Context) (*SyncResult, error) {
 	}
 	c.waiting.Store(res.Waiting)
 	c.processMail(r.Mail, versions, views, res, now)
+	c.processGroupPass(gp, versions, views, res, now)
 	c.pruneJoins(res)
 	c.revalidate(res, now)
 	res.Stuck = stuckOf(v.st, c.cfg.Keys.KeyID())
@@ -1124,12 +1150,18 @@ func grantOfView(v proto.GrantView, me [32]byte, versions map[[24]byte][]byte) (
 	var g Grant
 	for i, r := range v.Approvals {
 		app, _, err := decodeApproval(r.Signed)
-		if err != nil || app.GrantID != v.ID || app.Grantee != me {
+		if err != nil || app.GrantID != v.ID {
+			return Grant{}, false
+		}
+		// A personal grant is to me; a group grant names the requester
+		// as its grantee and is held by every member of the group, one
+		// group for every approval (validGrant checks that I am in it).
+		if app.Group == ([16]byte{}) && app.Grantee != me || i > 0 && app.Group != g.Group {
 			return Grant{}, false
 		}
 		if i == 0 {
 			g = Grant{GrantID: app.GrantID, ItemID: app.ItemID, V: app.V, Scope: app.Scope, Tier: uint8(app.Tier),
-				Rights: app.Rights, Uses: app.Uses, NotAfter: app.NotAfter, Version: versions[verKey(app.ItemID, app.V)]}
+				Rights: app.Rights, Uses: app.Uses, Group: app.Group, NotAfter: app.NotAfter, Version: versions[verKey(app.ItemID, app.V)]}
 		}
 		g.NotAfter = min(g.NotAfter, app.NotAfter)
 		var envs wire.Enc
@@ -1160,7 +1192,10 @@ func (c *Client) addInbox(list func(*Inbox) *[][]byte, x []byte, max int) bool {
 
 // revalidate drops the grants that are no longer valid on the verified
 // state at now: expired by the wall clock, or no longer allowed (the
-// approver or the grantee left the scope).
+// approver or the grantee left the scope; for a group grant, the group is
+// gone or no longer holds this member). A grant that needs more approvals
+// now (P2-15), or one of whose approvers joined the grantee group (P3-6),
+// is also listed in Rerequest.
 func (c *Client) revalidate(res *SyncResult, now time.Time) {
 	st := c.State()
 	for _, g := range c.cfg.Cache.List() {
@@ -1170,7 +1205,7 @@ func (c *Client) revalidate(res *SyncResult, now time.Time) {
 		}
 		if c.cfg.Cache.Remove(g.GrantID) {
 			res.Removed = append(res.Removed, g.GrantID)
-			if errors.Is(err, ErrPending) {
+			if errors.Is(err, ErrPending) || errors.Is(err, items.ErrApproverInGroup) {
 				res.Rerequest = append(res.Rerequest, g.GrantID)
 			}
 		}
@@ -1217,10 +1252,16 @@ func (c *Client) validGrant(st *teamlog.State, g Grant, now time.Time) (items.Ve
 		if err != nil {
 			return items.Version{}, items.Grant{}, err
 		}
-		if app.GrantID != g.GrantID {
+		if app.GrantID != g.GrantID || app.Group != g.Group {
 			return items.Version{}, items.Grant{}, ErrNoGrant
 		}
 		sas[i] = sa
+	}
+	// A group grant is held by the members of its live group (PF3-4: the
+	// releasing member is checked, on the verified state): a member who
+	// left it, or a group deleted, ends it here.
+	if g.Group != ([16]byte{}) && !st.InGroup(g.Group, c.cfg.Keys.KeyID()) {
+		return items.Version{}, items.Grant{}, fmt.Errorf("%w: not a member of the grant's group %x", ErrNoGrant, g.Group[:4])
 	}
 	at := now
 	if nb := approvalNotBefore(g); nb > now.Unix() {
@@ -1653,9 +1694,10 @@ type Opened struct {
 	V       uint64
 	Scope   string
 	Name    string
-	Secret  []byte // the caller wipes it
-	Fetched bool   // W was fetched from the server for this use
-	Cached  bool   // the grant's parts were cached by this use (persist them)
+	Secret  []byte   // the caller wipes it
+	Fetched bool     // W was fetched from the server for this use
+	Cached  bool     // the grant's parts were cached by this use (persist them)
+	Group   [16]byte // the group of a group grant (zero: a personal grant)
 }
 
 // Use opens a team item through a grant this member holds (spec §6.4): one
@@ -1754,7 +1796,7 @@ func (c *Client) useGrant(ctx context.Context, item [16]byte, minV uint64, picke
 	if err != nil {
 		return nil, false, err
 	}
-	out := &Opened{ItemID: item, GrantID: pick.GrantID, V: pick.V, Scope: ver.Scope}
+	out := &Opened{ItemID: item, GrantID: pick.GrantID, V: pick.V, Scope: ver.Scope, Group: pick.Group}
 	var plain []byte
 	defer func() { secmem.Wipe(plain) }()
 	ok, err := c.cfg.Cache.withParts(pick.GrantID, func(a, sealedW []byte) error {
@@ -1769,9 +1811,23 @@ func (c *Client) useGrant(ctx context.Context, item [16]byte, minV uint64, picke
 		})
 	})
 	if err != nil {
-		return nil, false, c.corrupt(ctx, ver, grant, err)
+		return nil, false, c.corrupt(ctx, ver, grant, err, nil)
 	}
 	if !ok {
+		// A group grant: its wrap and shares are checked first (P3-12:
+		// the member's wrap fetched and opened now, a_v rebuilt and wiped
+		// at once, M-1), so a key that does not open costs no use; a_v is
+		// rebuilt after the W fetch, inside the key store.
+		var a []byte
+		var gop *groupOpen
+		var blame *groupBlame
+		wipeA := secmem.Wipe
+		if pick.Group != ([16]byte{}) {
+			wipeA = wipeSeed
+			if gop, blame, err = c.groupGrantKey(ctx, st, ver, grant); err != nil {
+				return nil, false, err
+			}
+		}
 		var sealed []byte
 		err := c.do(ctx, func(s *session) error {
 			b, err := s.call(proto.TypeFetchW, proto.GrantID{ID: pick.GrantID}.Marshal())
@@ -1800,10 +1856,14 @@ func (c *Client) useGrant(ctx context.Context, item [16]byte, minV uint64, picke
 				errors.Is(err, ErrExhausted)), err
 		}
 		out.Fetched = true
-		var a []byte
 		err = c.cfg.Keys.With(func(id *identity.Identity) error {
 			var err error
-			if a, err = items.GrantKey(ver, grant, id); err != nil {
+			if gop != nil {
+				a, err = gop.open(id)
+			} else {
+				a, err = items.GrantKey(ver, grant, id)
+			}
+			if err != nil {
 				return err
 			}
 			w, err := id.Open(proto.InfoW, sealed)
@@ -1815,13 +1875,13 @@ func (c *Client) useGrant(ctx context.Context, item [16]byte, minV uint64, picke
 			return err
 		})
 		if err != nil {
-			secmem.Wipe(a)
-			return nil, false, c.corrupt(ctx, ver, grant, err)
+			wipeA(a)
+			return nil, false, c.corrupt(ctx, ver, grant, err, blame)
 		}
 		if pick.Cacheable() {
 			out.Cached = c.cfg.Cache.setParts(pick.GrantID, a, sealed)
 		} else {
-			secmem.Wipe(a)
+			wipeA(a)
 		}
 	}
 	name, secret, err := DecodeContent(plain)
@@ -1848,22 +1908,19 @@ func (c *Client) useGrant(ctx context.Context, item [16]byte, minV uint64, picke
 // key or cache lock), and the grant's approvers, each of whom sealed a
 // share to the grantee (P2-20: one bad share gives the same failure).
 // Signatures attribute the bytes, not the fault, so all of them are named
-// and none is blamed (final review, T8 m-1). Any other error is returned
-// as it is.
-func (c *Client) corrupt(ctx context.Context, ver items.Version, grant items.Grant, err error) error {
+// and none is blamed (final review, T8 m-1). For a group grant opened
+// through re-wraps, the re-wrappers are named too, each of whom moved the
+// shares to the newer group key (T7-3), and for any group grant the
+// generator of the group key the shares were opened with (T8-3). Any other
+// error is returned as it is.
+func (c *Client) corrupt(ctx context.Context, ver items.Version, grant items.Grant, err error, blame *groupBlame) error {
 	if !errors.Is(err, ErrSharesCorrupt) || c.life.Err() != nil {
 		return err
 	}
-	names := func(ids [][32]byte) string {
-		q := make([]string, len(ids))
-		for i, id := range ids {
-			q[i] = fmt.Sprintf("%q", c.MemberName(id))
-		}
-		slices.Sort(q)
-		if len(q) < 2 {
-			return strings.Join(q, "")
-		}
-		return strings.Join(q[:len(q)-1], ", ") + " and " + q[len(q)-1]
+	names := c.namesText
+	var moved string
+	if blame != nil {
+		moved = blame.text(c)
 	}
 	var made string
 	if grant.Epoch == 0 {
@@ -1877,10 +1934,46 @@ func (c *Client) corrupt(ctx context.Context, ver items.Version, grant items.Gra
 	for i, a := range grant.Approvals {
 		approvers[i] = a.Approver
 	}
-	return fmt.Errorf("%w: share epoch %d of version %d; possible sources: its shares, %s, or a share sealed to you by one of "+
+	return fmt.Errorf("%w: share epoch %d of version %d; possible sources: its shares, %s%s, or a share sealed to you by one of "+
 		"the grant's approvers %s (the signatures show who sent which bytes, not which bytes were wrong); an admin must write a "+
 		"fresh version from the credential's source (`coffer team edit`, rotating the credential if needed)",
-		ErrSharesCorrupt, grant.Epoch, ver.V, made, names(approvers))
+		ErrSharesCorrupt, grant.Epoch, ver.V, made, moved, names(approvers))
+}
+
+// groupBlame is who else made the bytes a group grant was opened with:
+// the re-wrappers of its shares (if any) and the generator of the group
+// key at that re-key count.
+type groupBlame struct {
+	st         *teamlog.State // the state the names were checked on
+	rekey      uint32
+	rewrappers [][32]byte
+	generator  [32]byte
+}
+
+func (b *groupBlame) text(c *Client) string {
+	if len(b.rewrappers) > 0 {
+		return fmt.Sprintf(", a share re-wrapped to the group key at rekey %d by %s (the key made by %s)",
+			b.rekey, c.namesIn(b.st, b.rewrappers), c.namesIn(b.st, [][32]byte{b.generator}))
+	}
+	return fmt.Sprintf(", the group key at rekey %d made by %s", b.rekey, c.namesIn(b.st, [][32]byte{b.generator}))
+}
+
+// namesText quotes the directory names of ids, sorted and joined with
+// commas and a final "and" (each id once).
+func (c *Client) namesText(ids [][32]byte) string {
+	seen := make(map[[32]byte]bool, len(ids))
+	var q []string
+	for _, id := range ids {
+		if !seen[id] {
+			seen[id] = true
+			q = append(q, fmt.Sprintf("%q", c.MemberName(id)))
+		}
+	}
+	slices.Sort(q)
+	if len(q) < 2 {
+		return strings.Join(q, "")
+	}
+	return strings.Join(q[:len(q)-1], ", ") + " and " + q[len(q)-1]
 }
 
 // approvalNotBefore is the grant's NotBefore (its approvals agree on it):
@@ -1898,11 +1991,12 @@ func approvalNotBefore(g Grant) int64 {
 
 // ---- requests and grants ----
 
-// Request asks the scope's admins for access to item for want (spec §6.4).
-// A reason is encrypted to the admins who may approve (the scope's admins
-// and the team admins on the verified state now; R40a): the server cannot
-// read it.
-func (c *Client) Request(ctx context.Context, item [16]byte, want time.Duration, reason string) ([16]byte, error) {
+// Request asks the scope's admins for access to item for want (spec §6.4),
+// for this member (the zero group) or for group, a group this member is in
+// (P3-6). A reason is encrypted to the admins who may approve (the scope's
+// admins and the team admins on the verified state now; R40a): the server
+// cannot read it.
+func (c *Client) Request(ctx context.Context, item, group [16]byte, want time.Duration, reason string) ([16]byte, error) {
 	var rid [16]byte
 	rand.Read(rid[:])
 	if _, _, err := items.SealReason(reason, nil, nil); err != nil { // the reason's text, before any I/O
@@ -1912,14 +2006,18 @@ func (c *Client) Request(ctx context.Context, item [16]byte, want time.Duration,
 		return rid, fmt.Errorf("%w: request fields", items.ErrMalformed)
 	}
 	return rid, c.do(ctx, func(s *session) error {
-		req := items.Request{RequestID: rid, ItemID: item, Want: want}
+		req := items.Request{RequestID: rid, ItemID: item, Group: group, Want: want}
+		st := c.State() // one snapshot for the group check and the reason's recipients
+		if group != ([16]byte{}) && (st == nil || !st.InGroup(group, c.cfg.Keys.KeyID())) {
+			return fmt.Errorf("%w: group %x", items.ErrNotInGroup, group)
+		}
 		var envs []items.Envelope
 		if reason != "" {
 			ver, _, err := s.getVersion(item, 0)
 			if err != nil {
 				return err
 			}
-			if envs, err = items.SealRequestReason(c.State(), c.cfg.TeamID, ver.Scope, c.cfg.Keys.KeyID(), &req, reason); err != nil {
+			if envs, err = items.SealRequestReason(st, c.cfg.TeamID, ver.Scope, c.cfg.Keys.KeyID(), &req, reason); err != nil {
 				return err
 			}
 		}
@@ -2010,6 +2108,13 @@ type PendingRequest struct {
 	// pending is Pending's signed approvals (BuildApproval checks its own
 	// with them).
 	pending []wire.Signed
+	// Group and GroupKey are set for a request for a group (P3-6): the
+	// group on the verified state, and its latest complete key, checked
+	// with groupkey.VerifyKey and at the group's current re-key count
+	// (GroupKey). The approval seals this admin's share to that key
+	// (items.ApproveGroup).
+	Group    *teamlog.Group
+	GroupKey *groupkey.Key
 }
 
 // pendingSummaries lists the server's pending grants of the scopes this
@@ -2067,6 +2172,15 @@ func (c *Client) PendingGrants(ctx context.Context) ([]PendingGrant, error) {
 			if err != nil {
 				continue
 			}
+			// A pending group grant PrepareJoin would refuse is not
+			// listed: this admin is in the group (P3-6), or the grant is at
+			// another re-key count than the group's (stale, P3-10).
+			if app.Group != ([16]byte{}) {
+				grp, ok := c.State().Group(app.Group)
+				if !ok || app.GroupRekey != grp.Rekey || c.refuseInGroup(app.Group) != nil {
+					continue
+				}
+			}
 			k := verKey(app.ItemID, app.V)
 			h, ok := vers[k]
 			if !ok {
@@ -2080,7 +2194,7 @@ func (c *Client) PendingGrants(ctx context.Context) ([]PendingGrant, error) {
 				continue
 			}
 			pr := h.pr
-			pr.Request = items.Request{RequestID: app.RequestID, ItemID: app.ItemID, Requester: app.Grantee}
+			pr.Request = items.Request{RequestID: app.RequestID, ItemID: app.ItemID, Requester: app.Grantee, Group: app.Group}
 			if err := c.checkGrantPending(&pr, view); err == nil && pr.Pending != nil {
 				out = append(out, PendingGrant{Grant: *pr.Pending, Mine: approvedBy(pr.Pending, me)})
 			}
@@ -2183,17 +2297,23 @@ func (c *Client) PrepareJoin(ctx context.Context, requestID [16]byte) (PendingRe
 		if pr.Request.Requester == c.cfg.Keys.KeyID() {
 			return ErrSelfApproval
 		}
+		if err := c.refuseInGroup(pr.Request.Group); err != nil {
+			return err
+		}
 		// The version the grant is on: the approvals name it, and the
 		// grant id binds it to this request (checkGrantPending).
 		app, _, err := decodeApproval(view.Approvals[0].Signed)
 		if err != nil {
 			return err
 		}
-		if app.ItemID != pr.Request.ItemID || app.Grantee != pr.Request.Requester ||
+		if app.ItemID != pr.Request.ItemID || app.Grantee != pr.Request.Requester || app.Group != pr.Request.Group ||
 			view.ID != items.GrantIDFor(c.cfg.TeamID, pr.Request.RequestID, pr.Request.ItemID, pr.Request.Requester, app.V) {
 			return fmt.Errorf("%w: the pending grant does not answer this request", ErrRefused)
 		}
 		if err := s.prepareVersion(&pr, pr.Request.ItemID, app.V, true); err != nil {
+			return err
+		}
+		if err := s.prepareGroup(&pr); err != nil {
 			return err
 		}
 		if err := c.checkGrantPending(&pr, view); err != nil {
@@ -2279,8 +2399,15 @@ func (c *Client) checkGrantPending(pr *PendingRequest, view proto.GrantView) err
 	if err := items.CheckGrantDef(pr.Version, def, g); err != nil {
 		return err
 	}
-	if g.Grantee != req.Requester || g.RequestID != req.RequestID || g.ItemID != req.ItemID {
+	if g.Grantee != req.Requester || g.RequestID != req.RequestID || g.ItemID != req.ItemID || g.Group != req.Group {
 		return fmt.Errorf("%w: the pending grant does not answer this request", ErrRefused)
+	}
+	// A pending group grant at a stale re-key count, or sealed to another
+	// key than the group's current one, cannot be joined (P3-10): the
+	// server drops it, and approving starts it afresh.
+	if k := pr.GroupKey; k != nil && (g.GroupRekey != k.Rekey || g.GroupKeyHash != k.Hash()) {
+		return fmt.Errorf("%w: the pending grant was approved at rekey %d of the group, its current key is at rekey %d",
+			ErrGroupChanged, g.GroupRekey, k.Rekey)
 	}
 	if len(g.Approvals) >= g.Need {
 		return fmt.Errorf("%w: the request is granted already (%d of %d approvals)", ErrRefused, len(g.Approvals), g.Need)
@@ -2326,6 +2453,17 @@ func (c *Client) DecodeRequest(b []byte) (PendingRequest, error) {
 // make (GetGrant of GrantIDFor the request, P2-10): a pending one at this
 // epoch is verified into pr.Pending (checkGrantPending), and one already
 // complete is refused.
+//
+// For a request for a group (P3-6) it refuses, before any prompt: an
+// approver in the group (items.ErrApproverInGroup, before any I/O); too
+// few admins of the scope outside the group (items.CheckGroupApprovable
+// with need = max(policy k, the served def's K), PF3-6); and a requester
+// outside the group (items.ErrNotInGroup: DecodeRequest's VerifyRequest
+// refuses that first, before any I/O). It fills pr.Group and pr.GroupKey
+// (GroupKey: the latest complete key, at the group's current rekey). A key
+// whose generator this state does not have in the group may be by a newer
+// member: the state is refreshed and the request prepared once more, and
+// the key refused if that persists (as GroupKey).
 func (c *Client) PrepareApprove(ctx context.Context, b []byte) (PendingRequest, error) {
 	pr, err := c.DecodeRequest(b)
 	if err != nil {
@@ -2334,15 +2472,39 @@ func (c *Client) PrepareApprove(ctx context.Context, b []byte) (PendingRequest, 
 	if pr.Request.Requester == c.cfg.Keys.KeyID() {
 		return pr, ErrSelfApproval
 	}
-	err = c.do(ctx, func(s *session) error {
-		if err := s.prepareVersion(&pr, pr.Request.ItemID, 0, true); err != nil {
-			return err
+	if err := c.refuseInGroup(pr.Request.Group); err != nil {
+		return pr, err
+	}
+	decoded := pr
+	prepare := func() error {
+		pr = decoded
+		return c.do(ctx, func(s *session) error {
+			if err := s.prepareVersion(&pr, pr.Request.ItemID, 0, true); err != nil {
+				return err
+			}
+			if err := s.prepareGroup(&pr); err != nil {
+				return err
+			}
+			if err := s.pendingOf(&pr); err != nil {
+				return err
+			}
+			return c.refuseMine(&pr)
+		})
+	}
+	err = prepare()
+	if _, lag := stateLag(err); lag {
+		// The group key may be by a member this state does not have yet
+		// (checkNonMemberKey): refresh the state and prepare once more;
+		// what persists is refused.
+		if rerr := c.refresh(ctx); rerr != nil {
+			return pr, err
 		}
-		if err := s.pendingOf(&pr); err != nil {
-			return err
+		if err = prepare(); err != nil {
+			if after, lag := stateLag(err); lag {
+				err = after
+			}
 		}
-		return c.refuseMine(&pr)
-	})
+	}
 	return pr, err
 }
 
@@ -2428,6 +2590,10 @@ type BuiltApproval struct {
 // NotAfter (R33).
 //
 // It first refuses a stuck tier (items.CheckApprovable: ErrStuck, P2-7).
+// For a group request (pr.GroupKey set by PrepareApprove or PrepareJoin)
+// it checks the group again on the verified state now
+// (checkGroupApproval) and seals the share to the group key
+// (items.ApproveGroup).
 // With pr.Pending set the approval joins that grant: it must be of the
 // same share epoch as pr.Share (ErrEpochChanged), and uses and rights
 // must be the pending grant's (ErrMismatch); its NotBefore is copied, and
@@ -2449,6 +2615,9 @@ func (c *Client) BuildApproval(pr PendingRequest, dur time.Duration, uses uint32
 		return items.Approval{}, BuiltApproval{}, err
 	}
 	now := c.Now()
+	if err := c.checkGroupApproval(st, pr, def, rights); err != nil {
+		return items.Approval{}, BuiltApproval{}, err
+	}
 	// The grant id is GrantIDFor the request (P2-10): every approver of
 	// it computes the same.
 	app := items.Approval{RequestID: pr.Request.RequestID, NotBefore: now.Unix(), NotAfter: now.Add(dur).Unix(), Uses: uses, Rights: rights}
@@ -2483,7 +2652,11 @@ func (c *Client) BuildApproval(pr PendingRequest, dur time.Duration, uses uint32
 	var sa wire.Signed
 	err = c.cfg.Keys.With(func(id *identity.Identity) error {
 		var err error
-		sa, err = items.Approve(pr.Version, def, rec, id, pr.Requester, app)
+		if pr.GroupKey != nil {
+			sa, err = items.ApproveGroup(pr.Version, def, rec, id, *pr.GroupKey, app)
+		} else {
+			sa, err = items.Approve(pr.Version, def, rec, id, pr.Requester, app)
+		}
 		return err
 	})
 	ba := BuiltApproval{Signed: sa, Envelopes: envs}

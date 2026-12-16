@@ -5,7 +5,10 @@ import (
 	"testing"
 	"time"
 
+	"coffer/internal/secmem"
+	"coffer/internal/team/groupkey"
 	"coffer/internal/team/identity"
+	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
 )
 
@@ -14,7 +17,8 @@ import (
 // objects must re-encode to exactly the input (one encoding per value), and
 // nothing may panic.
 func FuzzSignedObjects(f *testing.F) {
-	w := newWorld(f)
+	gw := newGroupWorld(f)
+	w := gw.world
 	bb := w.version(f, 1, TierSensitive, []byte("seed"))
 	ver, vs := bb.Version, bb.Signed
 	nb, na := now.Unix()-60, now.Unix()+3600
@@ -42,6 +46,17 @@ func FuzzSignedObjects(f *testing.F) {
 	}
 	f.Add(append([]byte{9}, subs[0].Body...))
 	f.Add(append([]byte{10}, subs[0].Marshal()...))
+	// A group approval and a group request (plan 3).
+	gk, _ := newGroupKey(f, w.st, testGroup, w.m1)
+	gas := approveGroup(f, bb, w.sa, w.m1, gk)
+	grs, err := NewRequest(w.m1, Request{ItemID: testItem, Group: testGroup, Want: time.Hour})
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(append([]byte{1}, gas.Body...))
+	f.Add(append([]byte{2}, grs.Body...))
+	f.Add(append([]byte{4}, gas.Marshal()...))
+	f.Add(append([]byte{5}, grs.Marshal()...))
 	f.Add([]byte{})
 	f.Add([]byte{0, 0, 0, 0})
 
@@ -103,6 +118,56 @@ func FuzzSignedObjects(f *testing.F) {
 							_, _ = DeriveShare(ver, def, to, []SubShare{ss}, id)
 						}
 					}
+				}
+			}
+		}
+	})
+}
+
+// FuzzUnmarshalRewrap feeds hostile bytes to the re-wrap decoder (first
+// byte even) and to VerifyRewrap and GroupGrantKey (odd). A decoded
+// re-wrap must re-encode to exactly the input, and nothing may panic.
+func FuzzUnmarshalRewrap(f *testing.F) {
+	c := newChain(f)
+	for _, s := range c.sr1 {
+		f.Add(append([]byte{0}, s.Body...))
+		f.Add(append([]byte{1}, s.Marshal()...))
+	}
+	for _, s := range c.sr2 {
+		f.Add(append([]byte{1}, s.Marshal()...))
+	}
+	f.Add([]byte{0})
+	f.Add([]byte{1, 0, 0, 0})
+
+	f.Fuzz(func(t *testing.T, in []byte) {
+		if len(in) == 0 {
+			return
+		}
+		b := in[1:]
+		if in[0]%2 == 0 {
+			if r, err := UnmarshalRewrap(b); err == nil && !bytes.Equal(r.Marshal(), b) {
+				t.Fatalf("re-wrap not canonical")
+			}
+			return
+		}
+		s, err := wire.UnmarshalSigned(b)
+		if err != nil {
+			return
+		}
+		for _, step := range []struct {
+			st   *teamlog.State
+			to   groupkey.Key
+			p    *groupkey.Private
+			good []Rewrap
+		}{{c.st1, c.k1, c.p1m1, c.r1}, {c.st2, c.k2, c.p2m1, c.r2}} {
+			r, err := VerifyRewrap(step.st, c.g, step.to, s)
+			if err != nil {
+				continue
+			}
+			rs := append([]Rewrap{r}, step.good...)
+			for i := range rs {
+				if a, err := GroupGrantKey(c.b.Version, c.g, step.p, rs[i:min(i+2, len(rs))]); err == nil {
+					secmem.Wipe(a)
 				}
 			}
 		}

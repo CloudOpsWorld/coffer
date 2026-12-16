@@ -267,6 +267,7 @@ Which rules hold against whom:
 | An admin cannot open without other admins | `k` = 1: **server-enforced** (the admin holds `a_v`; the server refuses `W_v` without another admin's approval). `k` ≥ 2: cryptographic for `k`−1 other admins, and the server enforces the full `k` | cryptographic | `k` = 1: **not held**. `k` ≥ 2: cryptographic for `k`−1 other admins |
 | `top` needs the security keys | cryptographic: shares and deliveries are under top-tier keys | cryptographic | cryptographic |
 | Expiry and revocation | server-enforced for anything not yet delivered; see §6.4 for what a delivered version means | — | not held |
+| Only the group's members open a group grant (§20, P3-4; decided 2026-12-15) | A member outside the group: cryptographic (the approvers' shares are sealed to the group key, which a member makes and wraps only to members). An admin outside the group: as the admin rows above (they hold their own share, never the group key) | cryptographic: the server never holds the group key or `a_v` | An admin outside the group: as the admin rows above. A member removed from the group: **not held** for the versions granted to the group while they were in it (they kept the old key and the host holds `W_v`; P3-16, known limitations §82) |
 | One admin cannot create a member to grant to | cryptographic: membership needs 2 admins' signatures, checked by every client | cryptographic (the server cannot sign log entries) | cryptographic |
 
 This is why the default for `top` is `k` = 2. No single admin, even one who
@@ -365,7 +366,7 @@ Rules that keep this safe as teams change:
   - Raising `k`, shortening a ceiling or adding a requirement takes 2 team
     admins.
   - Lowering any of them takes 2 team admins with their security keys, and
-    every admin is notified. Until security keys exist (plan 3), every
+    every admin is notified. Until security keys exist (plan 4), every
     weakening is refused.
   - `top`'s `k` can never go below 2.
   - Deleting a scope keeps its policies, and a scope re-created under the
@@ -576,10 +577,10 @@ write to it. "Admins of the scope" includes team admins.
 |---|---|
 | Create the team (first entry) | **2 founding team admins**, who first compare each other's identity fingerprints in person *(builder check Q2)* |
 | Add or remove a member | 2 admins of the member's scope, each having compared the newcomer's fingerprint themselves (§9.2) |
-| Add or remove a group member; create or delete a group | 2 admins of the group's scope |
+| Add or remove a group member; create or delete a group | 2 admins of the group's scope. Adding members needs max(2, the scope's highest `standard` or `sensitive` `k`) of them (§20, P3-20) |
 | Add or remove a scope admin | 2 team admins |
 | Add or remove a team admin | 2 team admins. A team can never have fewer than 2. |
-| Create, rename, split or delete a scope | 2 team admins |
+| Create, rename, split or delete a scope | 2 team admins. A scope with a live group cannot be deleted (§20, P3-11) |
 | Approval-policy changes (§6.5) | 2 team admins (with security keys when weakening) |
 | The node set and shard map (§10.6) | 2 team admins |
 | Witness keys and the witness quorum (§9.3) | 2 team admins (with security keys when lowering the quorum); the quorum is never below 1 |
@@ -867,7 +868,8 @@ per-use step whose cost grows with the team's size *(designer's call)*:
   co-signed tree heads. Sync fetches only what changed since the client's
   last tree head and mailbox cursor.
 - **Groups** have one X-Wing key pair each, whose private half is wrapped
-  to every member.
+  to every member. Only a member's agent makes the key, wraps it and
+  re-wraps shares to it (§20, P3-4).
   - A grant to a group delivers each approver's share once, to the group
     key. So a grant to 50 000 people costs the same as a grant to one.
   - Removing a member makes a new group key, with one wrap per remaining
@@ -1060,7 +1062,9 @@ auditor pack.
    `k` = 1, expiry, revocation, rotation lists.
 5. Shamir with `k` ≥ 2, redistribution, policy settings.
 6. Security keys and the `top` tier.
-7. Groups.
+7. Groups. *Shipped before item 6 (plan 3, ruling P3-1, §20): the
+   security-key spike is blocked until the owner has a key, so groups came
+   first, without `top`.*
 8. Lock sets, sharing and must-lock, opt-in and admin opening.
 9. Detection: alerts, decoys, shard chains, emergency stop.
 10. Scale test, docs, auditor pack.
@@ -1087,7 +1091,7 @@ fixed or documented as rulings.
 | # | Question | Resolution |
 |---|---|---|
 | 1 | Two-person rule: cryptographic or server? | §6.3 states the class of every rule. `k` is a flexible setting (§6.5): `top` defaults to 2 (cryptographic against an admin plus the server); other tiers default to 1 (the owner's rule), and a team may raise them. |
-| 2 | One person acting as two admins | Two founders with mutual fingerprint checks; both join signers check the newcomer themselves; groups need 2 admins; approvers may not be in the grantee group. |
+| 2 | One person acting as two admins | Two founders with mutual fingerprint checks; both join signers check the newcomer themselves; groups need 2 admins; approvers may not be in the grantee group. Amended by plan 3 (§20, P3-20): adding group members needs as many admins as the scope's highest `k`, at least 2. |
 | 3 | `s` fixed per item, so "never cached" did not hold | Every edit or rotation is a new version with new keys; the claim is restated in §6.4 and §13. |
 | 4 | Who creates keys for new versions | The creator or editor generates `D` and `a`; the server only stores `W`; uploads need a valid `use+edit` grant or §9.1 rights. |
 | 5 | Opt-in did not fit the items-v2 lock format | The lock-set format (§8.1); escrow copy on the shard; the opener combines the shares and the set is re-keyed afterwards; re-split after admin changes. |
@@ -1119,3 +1123,68 @@ follow this section.
 | `K` = 1-era versions (Task 12 ruling, amended by the final review) | Re-share moves shares but never changes `a_v`. A version written while `k` was 1 gave every admin of that time `a_v` itself, and raising `k` later does not take that away: such a version keeps that exposure (one such admin plus the server host can open it) until an admin writes a new version with `coffer team edit`. There is no automatic re-key. The policy change's description says so where it is shown in full (printed by `team cosign` before its prompt and by `team policy set` after the proposal is sent, listed by `team pending`, kept in the audit record); the OS presence prompt cuts its reason at 48 characters, keeping the scope and tier, so the warning is not in that prompt (known limitations §57). Which current versions are affected is shown by `team list` (a mark per item) and `team status` (a list): the server's item list carries each current version's epoch-0 `K` (follow-up to plan 2; the lowest `K` it ever had, as `K` never goes down). That value is the server's claim, not verified; 0 is unknown and is shown as unknown, never as unaffected (known limitations §57). §9.4 and §18 row 8 are amended accordingly. |
 | Re-share never lowers `K` (final review I-1) | Every admin's agent refuses a re-share job whose new `K` is below the old epoch's (it sends no sub-share and derives no share), whatever the server lists. With a lower `K`, the sub-shares would carry more of `a_v` than the old threshold allowed (at `K` = 1, each is its sender's whole share). |
 | P2-18 as overturned by the final review (I-1) | Deleting a scope keeps its policies in the team state (a tombstone that every client and witness replays), and a scope re-created under the same name inherits them, so two team admins cannot weaken a policy by deleting and re-creating its scope. The re-creation is refused if the team then has fewer admins than an inherited `k` (P2-7). A name that differs only in case is another scope, with the defaults; the deleted scope's items do not belong to it. |
+
+## 20. Plan 3 resolutions: groups (2026-12-16)
+
+Plan 3 (`docs/superpowers/plans/2026-12-15-team-sharing-3-groups.md`)
+built groups (§6.2, §10.6) and made the rulings below. Where one changes a
+promise made above, the passage above points here. The code and
+[known limitations §80-§84](../../security/known-limitations.md#80-groups-what-the-server-and-clients-check)
+follow this section. The plan series was renumbered (P3-1): 1 core slice,
+2 threshold approvals, 3 groups, 4 security keys and `top`, 5 lock sets
+and admin opening, 6 detection, 7 scale-out.
+
+| Ruling | Resolution |
+|---|---|
+| P3-1 | Groups come before security keys (§16): the FIDO2 spike is blocked until the owner has a key. Groups refuse `top` everywhere (`ErrNotImplemented`). The seam for plan 4 is the group key's class: `ClassMember` is wrapped to identity keys, `ClassTop` is reserved and refused, and `items.GroupKeyClass(tier)` alone chooses it. |
+| P3-2 | `items.Approval`, `items.Request`, store grant metadata, `proto.GrantView` and `proto.PendingGrant` changed in place, with no migration; a cached grant that does not decode is dropped. Testers re-create their test teams. |
+| P3-3 | Three log kinds: group create, delete and members, each needing 2 distinct admins of the group's scope (more for an addition, P3-20). A group belongs to one scope, its name is unique there (case-insensitively), its id is 16 random bytes, and a deleted group is a tombstone. A group member must be a member of the scope; an admin role is not enough. One entry adds or removes at most 1024 members. |
+| P3-4 (decided 2026-12-15) | Only an agent of a current member generates the group key, wraps it and re-wraps shares to it. The key record is signed by that member; a client accepts it only if the signer is a current member and it names the group's current re-key count in the client's verified state. A member checks its wrap by deriving the public key from the seed. An admin outside the group never holds the private half, so "approvers are not in the grantee group" holds (§6.3 has the group row). Cost: a re-key waits for a member's agent. |
+| P3-5 | A group's re-key count starts at 0 and rises by one with every log entry that takes a member out of it (a group removal, or a removal from its scope). Adding members does not re-key: a holder of the current key wraps it to the newcomers. |
+| P3-6 | A group grant answers a request a group member signed for that group. The approval binds the group, its re-key count and the key's hash. No approver may be a member of the group, checked at approval, release and use on the state of the time; an approver who joins later ends the grant, and members are told to request again. The requester must be a member at the first approval and need not stay one. The item's scope is the group's scope. |
+| P3-7 | Group grants are use only; uses are counted for the whole group; each release records the member; the reason is sealed to the requester and the scope's admins only. |
+| P3-8 | Only the requester is mailed. Every member pulls the ids of the group's live grants at each sync, paged at 4096; a cached group grant missing from the list is dropped. A revocation mails the requester only. |
+| P3-9 | The first key uploaded for a (group, re-key count) freezes its generator and hash. An attempt not complete within `GroupKeyLife` (1 hour) is abandoned. A key completes when every current member has a wrap and every live grant not approved at that count has re-wraps for each approval; the older counts' keys, wraps and re-wraps are then deleted. A key job is offered to a holder of the latest complete key, or to anyone when there is none. |
+| P3-10 | A pending group grant is dropped once its re-key count is no longer the group's, or the group is deleted (`CodeGroupChanged`, retryable). While the current count has no complete key, approvals get `CodeGroupKeyPending`. Complete grants survive a re-key through the re-wraps. |
+| P3-11 | A scope with a live group cannot be deleted. A group can be deleted with members, and its grants stop at once. A re-created scope has no groups. |
+| P3-12 | Group private keys are never stored: a member fetches its wrap when it needs the key and wipes the key after use. Cached grant parts and offline use work as for personal grants. |
+| P3-13 | At most 256 wraps per upload, one grant's re-wraps per list, 64 jobs per list; one store file per wrap batch, never rewritten. A 10 000-member re-key is about 40 frames (measured: 40 frames, 3.03 s). |
+| P3-14 | Key and wrap jobs run from the agent's background sync after the re-share jobs, only while the vault is unlocked, with no presence prompt, audited as `team-group-key`. |
+| P3-15 | A group grant needs max(policy `k`, epoch `K`) admins of the scope outside the group. Fewer is reported (`team groups`), not prevented by the log. |
+| P3-16 | A removal flags nothing for rotation (rotation lists are plan 6) and does not rotate the knock key. **Residual risk:** a removed member kept the old key, so with the server host they can open every version granted to the group while they were in it; this rule is server-enforced only. The remedy is a new version (`coffer team edit`). |
+| P3-17 | `State.Clone` shares each group's member map; writes copy the one map they change. |
+| P3-18 | An older key whose generator left the group: until the new key completes, members cannot use uncached grants that depend on it, and the client says the group is being re-keyed. Narrowed by T8-1 below. |
+| P3-19 (decided 2026-12-15) | When no current member holds a wrap of the latest complete key (everyone who held it was removed), the server revokes the group's live grants, mails each requester, and offers the key job to any member. A whole-group rotation costs a re-request. |
+| P3-20 (decided 2026-12-15) | A group entry with any addition needs max(2, the scope's highest `standard` or `sensitive` `k`) distinct admin signatures of the scope; a removal-only entry needs 2. Every client and witness enforces it. Without it, 2 admins could add an accomplice to a group and open an item whose policy needs 3 approvals. |
+| PF3-1 | A pending log entry collects co-signatures until its signature rule passes, and only then is appended. `teamlog` reports a shortfall as `SigsError{Have, Need}`; each co-sign raises its own prompt naming the signatures so far and the count needed; `team cosign` prints "Co-signed: H of N signatures". Kinds that need 2 behave as before. |
+| PF3-2 | The CLI draws a new group's id once and sends it to both the preview and the real run, so they agree. |
+| PF3-3 | Prompts and previews for group changes show each checked value on its own line (change, scope, group id, signatures needed, "re-keys the group" for a removal, each member's fingerprint), ahead of quoted names. A prompt names at most 8 members, then "+N more". A group approval's preview shows the group id, member count, re-key count, key hash and the group name. |
+| PF3-4 | A group approval does not check that the requester is still in the scope; each release checks the releasing member instead (scope and group, in the server's current state). A requester who leaves does not end the grant for the group. |
+| PF3-5 | The server's completion cache includes the group's latest complete re-key count, so a key completion (which adds no log entry) is seen; the two group codes are never cached; group drops go through the one grant-drop path. |
+| PF3-6 | Approvability uses Need = max(policy `k`, epoch `K`); `team groups` has no epoch, counts against the policy `k`, and says so. |
+| PF3-7 | The agent persists a grant's group with the field, in the same change. |
+| PF3-8 | Pre-flight pins (codes, message types, output wording, fixtures, fuzz targets). |
+| PF3-9 | `team request --group` raises no prompt and prints no preview, like any request: the approval is the gate. |
+
+**Rulings made during the build.** These were made while plan 3 was
+built, and bind as the ones above do.
+
+| Ruling | Resolution |
+|---|---|
+| More than 16 signatures | A log entry carries at most 16 signatures, so a group addition in a scope whose `k` is above 16 is refused (fails closed): such scopes cannot add group members. Removals still work. |
+| T7-1: orphaned grants | A group grant needs re-wraps at a new re-key count only if it opens from the latest complete key. When a new key completes, every group grant neither approved at that count nor re-wrapped to it is revoked as orphaned (its requester is mailed), so no dead grant can block a later re-key. Cost: a grant frozen by an approver who joined the group during a re-key is lost and must be requested again. |
+| T7-2: bounded completion check | The completion check is bounded (a store index, dead grants revoked once, an upload that stores nothing refused without a scan), so the work under the server's lock stays small; measured about 35 ms on the last batch of a 10 000-member re-key. |
+| T7-3: a malicious generator | A group member acting as generator can upload wraps or re-wraps that do not open. This is an accepted limit of plan 3: an insider denial of service, attributable (each wrap and re-wrap is signed by its maker), detected by the recipients (a member checks its own wrap; a grant that does not open names the wrapper or re-wrapper and the key's generator). Remedy: remove the member. If the group then stalls (no remaining holder's wrap opens, so nobody can re-wrap), the server falls back after `GroupKeyLife`: the key job makes a fresh key with no re-wraps, and the grants it cannot re-wrap are revoked when it completes, each requester mailed; requesters request again (final review I-1 below). Admins can also delete the group and create it again. Items stay with their owners and nothing is disclosed. Any holder of a complete key, not only the generator, can likewise upload a newcomer's wrap first (the server keeps the first), locking the newcomer out until the next re-key; also attributable, since the wrap is signed. Detection at upload is a plan 6 follow-up (known limitations §81). |
+| T7-4: abandoned generator | After an attempt is abandoned, its generator is not offered the next attempt at that re-key count for one `GroupKeyLife` while another eligible member exists, so one fast-polling member cannot hold the group not ready. Cost: slower recovery when only that member is online. |
+| T7-5: a start in the future | An attempt whose start is in the future (a clock set back) counts as expired and is abandoned: fail safe. |
+| T8-1: older keys | A key at a re-key count below the group's current one is accepted for opening and re-wrapping a grant when that grant's approvals pin its hash; its generator need not be a current member. A member's own wrap of it is accepted when it opens to the pinned public key. The current count's key still needs a current-member generator (a generator leaving always raises the count). Without this a generator who left would stall the group for good; the removed generator already held the seed, which is why the re-key happens. |
+| T8-2: clock-skew grace | A key job re-wraps grants that expired up to 10 minutes ago by the member's clock, so a slow clock does not leave a grant the server still counts as live without re-wraps. Cost: a few extra re-wraps. |
+| T8-3: older re-wraps | At a re-key count below the current one, a re-wrap is accepted without its re-wrapper being a member when it binds to the grant (team, grant, item, version, approver, group, count, key hash) and to the key at that count. A key at that count is trusted if the grant's approvals pin it (T8-1) or the grant's re-wraps name it and their combined shares open the item. Integrity comes from the item's authenticated encryption: a forger cannot make valid shares. |
+| T8-3a (amends T8-3) | The open check runs only where `W_v` is at hand (a use; a key job for a cached unlimited grant); fetching `W_v` would count a use. Elsewhere bound older re-wraps, including those of members who have left, are accepted unchecked and re-wrapped onward; garbage is **detected at use, not prevented**, and the use names the re-wrappers and the key's generator. Confidentiality is unchanged. Follow-ups for plan 6: a commitment to `a_v` so re-wraps can be checked without `W_v`, provenance beyond one hop, and an audit record of unchecked onward re-wraps. |
+| Lagging state is not tampering (Task 11) | A group key signed by someone who is not a member in the client's verified state may come from a member added since its last sync. The approve path and `team groups --keys` refresh the state once before refusing; a key above the state's re-key count reads "group changed, sync and try again". A key signed by someone never in the team, or under a departed member's id with a bad signature, is refused; so is an older key, wrap or re-wrap accepted on a pin (T8-1, T8-3) whose signer has left the team and whose signature does not verify against the key history of the verified log, or whose signer was never in the team (final review I-2). Other paths (use, jobs) do not refresh and can see one spurious refusal until the next sync. |
+| I-1: a stalled re-key falls back (final review) | When a key job from the latest complete key has been offered for `GroupKeyLife` with no key stored (every remaining holder fails to open its wrap, e.g. after a malicious generator was removed), the server offers the key job from no earlier key to any member: a fresh key with no re-wraps. When it completes, the grants it did not carry are revoked as orphans (T7-1) and their requesters mailed. The server logs the fallback. The wait is kept in memory: a restart starts it again. Cost: holders who are only slow for more than an hour after the first offer also trigger it, and grants that could have been re-wrapped are revoked. |
+| I-2: departed signers checked (final review) | An older key, wrap or re-wrap whose signer has left the team is checked against the key history of the verified log (removed members' keys included). A bad signature, or a signer never in the team, is refused. A name whose signature failed or was not checked is marked "(unverified)" in errors and audit records. |
+| I-4: bounds against the server (final review) | One group grant listing holds at most 65 536 ids in at most 1024 pages (more is refused, and drops nothing from the cache); one key job fetches at most 16 384 grants (more skips the job, audited). |
+| M-4: revoking a group grant (final review) | The requester may revoke a group grant only while it still holds it (a member of the group and its scope); the scope's admins always may. |
+| M-6: re-key count limit (final review) | A removal that would raise a group's re-key count to 0xffffffff, the protocol's "latest" and "none" marker, is refused (fail closed): delete and re-create the group. |
+| Log replay cost (Task 11) | Verifying the log applies each entry to a copy of the whole state, so the cost grows with entries × members. Measured at 10 000 members: server start about 17 s, a client's first sync about 16 s, a new witness about 45 s. Not a groups regression and not a local fix: deferred to plan 7 (scale-out). |

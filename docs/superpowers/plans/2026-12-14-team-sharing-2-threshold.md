@@ -36,16 +36,18 @@ read plan 1 (`docs/superpowers/plans/2026-12-13-team-sharing-1-core-slice.md`)
 and its rulings in `team-sharing-rulings.md` (R1–R43); they still bind
 unless a P2 ruling below replaces one.
 
-**The plan series:**
+**The plan series** (as renumbered by plan 3, ruling P3-1; this plan was
+written when groups came after security keys):
 
 | Plan | Scope |
 |---|---|
 | 1 (merged) | Core slice with `k` = 1 |
-| **2 (this)** | `k` ≥ 2: Shamir, redistribution, the §6.5 policy settings, stuck-tier reporting |
-| 3 | Security keys, top-tier keys, the `top` tier; weakening a policy |
-| 4 | Groups; lock sets; sharing and must-lock; opt-in escrow and admin opening (lock-opening approvers) |
-| 5 | Detection: shard chains, alerts, decoys, emergency stop, rotation lists |
-| 6 | Scale-out |
+| **2 (this, merged)** | `k` ≥ 2: Shamir, re-share, policies, stuck tiers |
+| 3 | Groups (spec §16 item 7), without `top` |
+| 4 | Security keys, top-tier keys, the `top` tier (with group `top` keys), weakening a policy |
+| 5 | Lock sets; sharing and must-lock; opt-in escrow and admin opening |
+| 6 | Detection: shard chains, alerts, decoys, emergency stop, rotation lists |
+| 7 | Scale-out, and the §14 scale test as the design's tested target |
 
 ## Rulings
 
@@ -88,11 +90,12 @@ P2-8 were made before planning; P2-9 onward are the planner's.
     `teamlog.ErrNotImplemented`.
   - Allowed `k` is 1..N−1, where N is the scope's admin count at the
     entry.
-  - "Security key required" and "lock-opening approvers" are plans 3 and 4.
+  - "Security key required" and "lock-opening approvers" are plans 4 and 5
+    (numbered as renumbered by plan 3, P3-1).
 
   `items` reads the policy from the state. The `ceiling` map arguments are
-  removed. — §6.5, and plan 3 lifts weakening. — Cost if wrong: admins
-  cannot lower a setting until plan 3.
+  removed. — §6.5, and plan 4 lifts weakening. — Cost if wrong: admins
+  cannot lower a setting until plan 4.
 - **Ruling P2-5:** a grant is a set of approvals under one GrantID, signed
   by distinct admins of the scope, none of whom is the grantee.
   - The approvals agree on every field except Approver, ShareToGrantee,
@@ -1465,7 +1468,7 @@ type ShareRecord struct {
     - a removed admin keeps old shares (`k` = 1: `a_v`; `k` ≥ 2: useless
       alone);
     - raising `k` invalidates existing grants;
-    - weakening needs plan 3;
+    - weakening needs plan 4;
     - the P2-9 gate is server-enforced only.
   - `docs/security/verification-status.md`, with rows for Shamir KATs,
     the property test, the harnesses and the fuzz targets.
@@ -1521,7 +1524,7 @@ type ShareRecord struct {
   | Spec | Where |
   |---|---|
   | §5.5 / §6.5 `k` and ceiling and reason settings | T2, T4, T9, T10 |
-  | §6.5 security-key and lock-opening settings | out of scope (plans 3 and 4, P2-4) |
+  | §6.5 security-key and lock-opening settings | out of scope (plans 4 and 5, P2-4) |
   | §6.5 "always someone to approve" and stuck | T2, T5, T8–T10 |
   | §6.5 weakening needs keys | T2 (refused with `ErrNeedsKeyCheck`) |
   | §6.5 re-share (DJ), `k` = 1 case, non-verifiability | T1, T6–T9 (P2-17) |

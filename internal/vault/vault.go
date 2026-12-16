@@ -891,7 +891,7 @@ func decodeBody(vdk, vaultID, pt []byte) (b *body, migrated bool, err error) {
 			return nil, false, err
 		}
 		migrated = true
-	case BodyVersion, BodyVersionInternal:
+	case BodyVersion, BodyVersionInternal, BodyVersionAppUnlock:
 		b = &body{}
 		if err := decodeStrict(pt, b); err != nil {
 			return nil, false, formatErr("body: " + err.Error())
@@ -1380,7 +1380,7 @@ func (v *Vault) SaveNew(dest string) (err error) {
 func (it *itemJSON) public() Item {
 	out := Item{
 		ID: it.ID, Name: it.Name, Type: it.Type, Tags: slices.Clone(it.Tags),
-		Policy: it.Policy, Version: it.Version, Created: it.Created, Updated: it.Updated,
+		Policy: it.Policy, AppUnlock: it.AppUnlock, Version: it.Version, Created: it.Created, Updated: it.Updated,
 	}
 	if len(it.Fields) > 0 {
 		out.Fields = make([]Field, len(it.Fields))

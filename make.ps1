@@ -4,7 +4,8 @@
 .EXAMPLE
   .\make.ps1 test    # vet + unit tests; -race only if cgo and a C compiler are available
   .\make.ps1 e2e     # end-to-end tests against a testhooks build of the binary
-  .\make.ps1 cross   # release builds for every platform (dist\): CGO_ENABLED=0, vendor/ only, version from git
+  .\make.ps1 cross   # release builds for every platform (dist\): CGO_ENABLED=0, vendor/ only, version from git;
+                     # plus the desktop app for windows/amd64 (dist\coffer-desktop-windows-amd64.exe)
   .\make.ps1 build   # release binaries for this machine (coffer and coffer-server; .exe on Windows)
   .\make.ps1 testhooks-cross   # TEST-HOOK builds, NOT for release (dist-testhooks\coffer-TESTHOOKS-<os>-<arch>)
 .EXAMPLE
@@ -66,6 +67,13 @@ function Get-CofferVersion {
 # inside Invoke-WithGoEnv).
 function Invoke-ReleaseBuild([string]$Out) {
     Invoke-Go build -trimpath -ldflags "-X main.Version=$(Get-CofferVersion)" -o $Out ./cmd/coffer
+}
+
+# A release build of the desktop app (./cmd/coffer-desktop) to $Out: a
+# GUI-subsystem program (no console window), version-stamped (run it inside
+# Invoke-WithGoEnv; windows/amd64 only, the one vendored loader DLL).
+function Invoke-DesktopBuild([string]$Out) {
+    Invoke-Go build -trimpath -ldflags "-H windowsgui -X main.Version=$(Get-CofferVersion)" -o $Out ./cmd/coffer-desktop
 }
 
 # A release build of ./cmd/coffer-server (the team server and witness) to
@@ -196,6 +204,8 @@ switch ($Target) {
             Invoke-WithGoEnv $os $arch {
                 Invoke-ReleaseBuild "dist/coffer-$os-$arch$ext"
                 Invoke-ServerBuild "dist/coffer-server-$os-$arch$ext"
+                # The desktop app: windows/amd64 only (only the x64 loader DLL is vendored).
+                if ($p -eq 'windows/amd64') { Invoke-DesktopBuild 'dist/coffer-desktop-windows-amd64.exe' }
                 Invoke-Go vet ./...
             }
         }
@@ -216,7 +226,8 @@ switch ($Target) {
         Invoke-WithGoEnv $hostOs (& go env GOHOSTARCH).Trim() {
             Invoke-ReleaseBuild "coffer$ext"
             Invoke-ServerBuild "coffer-server$ext"
+            if ($hostOs -eq 'windows' -and (& go env GOHOSTARCH).Trim() -eq 'amd64') { Invoke-DesktopBuild 'coffer-desktop.exe' }
         }
     }
-    'clean' { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue dist, dist-testhooks, coffer.exe, coffer, coffer-server.exe, coffer-server }
+    'clean' { Remove-Item -Recurse -Force -ErrorAction SilentlyContinue dist, dist-testhooks, coffer.exe, coffer, coffer-server.exe, coffer-server, coffer-desktop.exe }
 }
