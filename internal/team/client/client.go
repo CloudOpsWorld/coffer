@@ -1898,11 +1898,12 @@ func approvalNotBefore(g Grant) int64 {
 
 // ---- requests and grants ----
 
-// Request asks the scope's admins for access to item for want (spec §6.4).
-// A reason is encrypted to the admins who may approve (the scope's admins
-// and the team admins on the verified state now; R40a): the server cannot
-// read it.
-func (c *Client) Request(ctx context.Context, item [16]byte, want time.Duration, reason string) ([16]byte, error) {
+// Request asks the scope's admins for access to item for want (spec §6.4),
+// for this member (the zero group) or for group, a group this member is in
+// (P3-6). A reason is encrypted to the admins who may approve (the scope's
+// admins and the team admins on the verified state now; R40a): the server
+// cannot read it.
+func (c *Client) Request(ctx context.Context, item, group [16]byte, want time.Duration, reason string) ([16]byte, error) {
 	var rid [16]byte
 	rand.Read(rid[:])
 	if _, _, err := items.SealReason(reason, nil, nil); err != nil { // the reason's text, before any I/O
@@ -1912,7 +1913,10 @@ func (c *Client) Request(ctx context.Context, item [16]byte, want time.Duration,
 		return rid, fmt.Errorf("%w: request fields", items.ErrMalformed)
 	}
 	return rid, c.do(ctx, func(s *session) error {
-		req := items.Request{RequestID: rid, ItemID: item, Want: want}
+		req := items.Request{RequestID: rid, ItemID: item, Group: group, Want: want}
+		if st := c.State(); group != ([16]byte{}) && (st == nil || !st.InGroup(group, c.cfg.Keys.KeyID())) {
+			return fmt.Errorf("%w: group %x", items.ErrNotInGroup, group)
+		}
 		var envs []items.Envelope
 		if reason != "" {
 			ver, _, err := s.getVersion(item, 0)

@@ -39,14 +39,24 @@ var (
 	// the version's current complete one; rebuild it on the current epoch
 	// (a pending grant of an older epoch counts as absent, PF-10).
 	ErrEpochChanged = errors.New("items: the share epoch changed; approve again on the current one")
+	// ErrApproverInGroup: an approver of a group grant is a member of the
+	// group, on the state of the check (P3-6). An approver who joins the
+	// group later ends the grant.
+	ErrApproverInGroup = errors.New("items: an approver of a group grant may not be in the group")
+	// ErrGroupNoApprovers: the scope has fewer admins outside the group
+	// than a group grant needs (P3-15).
+	ErrGroupNoApprovers = errors.New("items: too few admins outside the group to approve")
+	// ErrNotInGroup: the requester or re-wrapper is not a current member
+	// of a live group.
+	ErrNotInGroup = errors.New("items: not a member of the group")
 )
 
 // grantIDLabel prefixes the GrantID derivation (P2-10).
 const grantIDLabel = "coffer team grant id\x00"
 
 const (
-	approvalSize = 16 + 16 + 16 + 16 + 8 + 1 + 4 + maxScope + 32 + 4 + 1 + 32 + 8 + 8 + 4 + 1 + 4 + maxReasonC + 32 + 4 + shareSize
-	requestSize  = 16 + 16 + 32 + 8 + 4 + maxReasonC
+	approvalSize = 16 + 16 + 16 + 16 + 8 + 1 + 4 + maxScope + 32 + 4 + 1 + 32 + 8 + 8 + 4 + 1 + 16 + 4 + 32 + 4 + maxReasonC + 32 + 4 + shareSize
+	requestSize  = 16 + 16 + 16 + 32 + 8 + 4 + maxReasonC
 
 	// MaxSignedRequest and MaxSignedApproval are the largest encoded
 	// wire.Signed of a request and an approval body (their reason at
@@ -66,6 +76,12 @@ const (
 // GrantIDFor(TeamID, RequestID, ItemID, Grantee, V) (P2-10). Epoch, K and
 // DefHash name the share definition the share is of (P2-15). ReasonC is
 // the reason encrypted to the grantee and the scope's admins (reason.go).
+//
+// A group approval (plan 3) has a non-zero Group: the grant is to every
+// member of that group, Grantee is still the requester's key id, and
+// ShareToGrantee is sealed to the group key of re-key count GroupRekey
+// whose groupkey.Key.Hash is GroupKeyHash (ApproveGroup). A personal
+// approval has the zero Group, GroupRekey and GroupKeyHash.
 type Approval struct {
 	GrantID             [16]byte
 	RequestID           [16]byte
@@ -81,6 +97,9 @@ type Approval struct {
 	NotBefore, NotAfter int64
 	Uses                uint32 // 0: unlimited until NotAfter (R33); else the server counts them
 	Rights              uint8  /*1 use, 2 use+edit*/
+	Group               [16]byte
+	GroupRekey          uint32
+	GroupKeyHash        [32]byte
 	ReasonC             []byte // SealReason output under ReasonContext(); empty: no reason
 	Approver            [32]byte
 	ShareToGrantee      []byte
@@ -88,10 +107,12 @@ type Approval struct {
 
 // Request is a member's signed request for access, signed under
 // DomainRequest. ReasonC is the reason encrypted to the admins who may
-// approve it (reason.go).
+// approve it (reason.go). Group is the zero id for a personal request, or
+// the group the request is for (P3-6): the requester must be in it.
 type Request struct {
 	RequestID [16]byte
 	ItemID    [16]byte
+	Group     [16]byte
 	Requester [32]byte
 	Want      time.Duration
 	ReasonC   []byte // SealReason output under ReasonContext(team); empty: no reason
@@ -127,6 +148,9 @@ func (a Approval) Marshal() []byte {
 	e.U64(uint64(a.NotAfter))
 	e.U32(a.Uses)
 	e.U8(a.Rights)
+	e.Fixed(a.Group[:])
+	e.U32(a.GroupRekey)
+	e.Fixed(a.GroupKeyHash[:])
 	e.Bytes(a.ReasonC)
 	e.Fixed(a.Approver[:])
 	e.Bytes(a.ShareToGrantee)
@@ -153,6 +177,9 @@ func UnmarshalApproval(b []byte) (Approval, error) {
 	a.NotAfter = int64(d.U64())
 	a.Uses = d.U32()
 	a.Rights = d.U8()
+	copy(a.Group[:], d.Fixed(16))
+	a.GroupRekey = d.U32()
+	copy(a.GroupKeyHash[:], d.Fixed(32))
 	a.ReasonC = d.Bytes(maxReasonC)
 	copy(a.Approver[:], d.Fixed(32))
 	a.ShareToGrantee = d.Bytes(shareSize)
@@ -170,6 +197,7 @@ func (r Request) Marshal() []byte {
 	var e wire.Enc
 	e.Fixed(r.RequestID[:])
 	e.Fixed(r.ItemID[:])
+	e.Fixed(r.Group[:])
 	e.Fixed(r.Requester[:])
 	e.U64(uint64(r.Want))
 	e.Bytes(r.ReasonC)
@@ -182,6 +210,7 @@ func UnmarshalRequest(b []byte) (Request, error) {
 	var r Request
 	copy(r.RequestID[:], d.Fixed(16))
 	copy(r.ItemID[:], d.Fixed(16))
+	copy(r.Group[:], d.Fixed(16))
 	copy(r.Requester[:], d.Fixed(32))
 	r.Want = time.Duration(d.U64())
 	r.ReasonC = d.Bytes(maxReasonC)
@@ -211,7 +240,9 @@ func NewRequest(id *identity.Identity, req Request) (wire.Signed, error) {
 
 // VerifyRequest checks a signed request against st (the state at the time
 // of checking): the domain, the body, that the signer is the requester and
-// a member, and the signature. Whether the requester may hold the item is
+// a member, and the signature; for a non-zero Group, that the group is live
+// and the requester a member of it (ErrNotInGroup). Whether the requester
+// may hold the item, and whether the group's scope is the item's, are
 // decided when a grant is checked (ValidGrant).
 func VerifyRequest(st *teamlog.State, s wire.Signed) (Request, error) {
 	if st == nil || s.Domain != DomainRequest {
@@ -227,6 +258,9 @@ func VerifyRequest(st *teamlog.State, s wire.Signed) (Request, error) {
 	}
 	if err := s.Verify(m.Public.Sign); err != nil {
 		return Request{}, fmt.Errorf("%w: request: %w", ErrMalformed, err)
+	}
+	if r.Group != ([16]byte{}) && !st.InGroup(r.Group, r.Requester) {
+		return Request{}, fmt.Errorf("%w: requester of group %x", ErrNotInGroup, r.Group)
 	}
 	return r, nil
 }
@@ -283,6 +317,7 @@ func Approve(ver Version, def ShareDef, rec ShareRecord, approver *identity.Iden
 	app.Approver = wire.KeyID(approver.Public().Sign)
 	app.GrantID = GrantIDFor(ver.TeamID, app.RequestID, ver.ItemID, app.Grantee, ver.V)
 	app.Epoch, app.K, app.DefHash = def.Epoch, def.K, def.Hash()
+	app.Group, app.GroupRekey, app.GroupKeyHash = [16]byte{}, 0, [32]byte{} // personal (ApproveGroup for a group)
 	if app.ShareToGrantee, err = identity.SealTo(grantee.Enc, grantShareInfo(&ver, app.GrantID, app.Grantee, app.Epoch), share); err != nil {
 		return wire.Signed{}, err
 	}
@@ -290,12 +325,13 @@ func Approve(ver Version, def ShareDef, rec ShareRecord, approver *identity.Iden
 }
 
 // GranteeShare opens the 33-byte share (x ‖ y) an approver sealed to the
-// grantee in a validated approval. The caller wipes it.
+// grantee in a validated personal approval (a group approval: ErrOpen).
+// The caller wipes it.
 func GranteeShare(ver Version, app Approval, id *identity.Identity) ([]byte, error) {
 	if err := checkTier(ver.Tier); err != nil {
 		return nil, err
 	}
-	if id == nil || !id.Public().Valid() || wire.KeyID(id.Public().Sign) != app.Grantee ||
+	if id == nil || !id.Public().Valid() || wire.KeyID(id.Public().Sign) != app.Grantee || app.Group != ([16]byte{}) ||
 		app.TeamID != ver.TeamID || app.ItemID != ver.ItemID || app.V != ver.V {
 		return nil, ErrOpen
 	}
@@ -314,7 +350,9 @@ func GranteeShare(ver Version, app Approval, id *identity.Identity) ([]byte, err
 // ValidPending accepted (P2-5). Every field but NotAfter, Need and
 // Approvals is the approvals' common value. NotAfter is the earliest of
 // their NotAfters. Need is the number of approvals the grant needs:
-// max(policy k now, K).
+// max(policy k now, K). A group grant has a non-zero Group (GroupGrantKey
+// opens it); a personal one the zero Group, GroupRekey and GroupKeyHash
+// (GrantKey opens it).
 type Grant struct {
 	ID, RequestID, ItemID [16]byte
 	V                     uint64
@@ -327,23 +365,30 @@ type Grant struct {
 	NotBefore, NotAfter   int64
 	Uses                  uint32
 	Rights                uint8
+	Group                 [16]byte
+	GroupRekey            uint32
+	GroupKeyHash          [32]byte
 	Need                  int
 	Approvals             []Approval
 }
 
-// GrantKey rebuilds a_v for the grantee id from a validated grant: it
-// opens every approval's share (GranteeShare) and combines them all
-// (shamir.Combine, P2-20), wiping the shares. It is the only code that
-// combines shares into a_v. A grant with fewer approvals than its K or
-// Need, or more than MaxShares, is refused (ErrOpen) before anything is
-// opened. A wrong share shows as ErrSharesCorrupt: here when two shares
-// have one x, otherwise in OpenVersion. The caller wipes the result.
+// GrantKey rebuilds a_v for the grantee id from a validated personal
+// grant: it opens every approval's share (GranteeShare) and combines them
+// all (combine, P2-20), wiping the shares. It and GroupGrantKey are the
+// only code that combines shares into a_v. A group grant (non-zero Group)
+// is refused (ErrOpen): GroupGrantKey opens those. A grant with fewer
+// approvals than its K or Need, or more than MaxShares, is refused
+// (ErrOpen) before anything is opened. A wrong share shows as
+// ErrSharesCorrupt: here when two shares have one x, otherwise in
+// OpenVersion. The caller wipes the result.
 func GrantKey(ver Version, g Grant, id *identity.Identity) ([]byte, error) {
-	n := len(g.Approvals)
-	if g.K == 0 || n < int(g.K) || n < g.Need || n > MaxShares {
-		return nil, fmt.Errorf("%w: %d approvals of a grant that needs %d", ErrOpen, n, max(int(g.K), g.Need))
+	if g.Group != ([16]byte{}) {
+		return nil, fmt.Errorf("%w: a group grant", ErrOpen)
 	}
-	shares := make([][]byte, 0, n)
+	if err := checkCount(g); err != nil {
+		return nil, err
+	}
+	shares := make([][]byte, 0, len(g.Approvals))
 	defer func() {
 		for _, s := range shares {
 			secmem.Wipe(s)
@@ -359,6 +404,24 @@ func GrantKey(ver Version, g Grant, id *identity.Identity) ([]byte, error) {
 		}
 		shares = append(shares, s)
 	}
+	return combine(shares)
+}
+
+// checkCount refuses (ErrOpen) a grant with fewer approvals than its K or
+// Need, or more than MaxShares.
+func checkCount(g Grant) error {
+	n := len(g.Approvals)
+	if g.K == 0 || n < int(g.K) || n < g.Need || n > MaxShares {
+		return fmt.Errorf("%w: %d approvals of a grant that needs %d", ErrOpen, n, max(int(g.K), g.Need))
+	}
+	return nil
+}
+
+// combine rebuilds a_v from shares (shamir.Combine), reporting a failure
+// as ErrSharesCorrupt (P2-20: two shares of one x mean a wrong share). Its
+// only callers are GrantKey and GroupGrantKey (PF3-8); the caller wipes
+// the shares and the result.
+func combine(shares [][]byte) ([]byte, error) {
 	a, err := shamir.Combine(shares)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrSharesCorrupt, err)
@@ -429,7 +492,15 @@ func ValidGrant(st *teamlog.State, ver Version, apps []wire.Signed, now time.Tim
 //   - the approver is not the grantee (ErrSelfApproval);
 //   - the approver is an admin of ver.Scope: a scope admin or a team admin
 //     (ErrNotAdmin);
-//   - the grantee is a member of ver.Scope or an admin of it (ErrNotMember);
+//   - a personal approval (zero Group): the grantee is a member of
+//     ver.Scope or an admin of it (ErrNotMember), and GroupRekey and
+//     GroupKeyHash are zero (ErrNoGrant);
+//   - a group approval: the group is live and of ver.Scope, the tier has a
+//     group key class (GroupKeyClass), the rights are use only, the key
+//     hash is non-zero and GroupRekey is at most the group's (ErrNoGrant);
+//     and the approver is not in the group (ErrApproverInGroup). The
+//     grantee (the requester) is not checked: it was a member of the group
+//     at the first approval and need not stay one (P3-6, PF3-4);
 //   - GrantID = GrantIDFor(team, RequestID, item, grantee, V), and
 //     1 ≤ K ≤ MaxShares (ErrNoGrant);
 //   - NotBefore < NotAfter (ErrExpired);
@@ -444,7 +515,8 @@ func ValidGrant(st *teamlog.State, ver Version, apps []wire.Signed, now time.Tim
 //
 //   - distinct approvers (ErrDuplicateApprover);
 //   - every field but Approver, ShareToGrantee, ReasonC and NotAfter equal
-//     to the first approval's (ErrMismatch);
+//     to the first approval's (ErrMismatch), Group, GroupRekey and
+//     GroupKeyHash included;
 //   - NotBefore ≤ now < the earliest NotAfter (ErrExpired). Uses 0 is
 //     unlimited within the window (R33), else the server counts the
 //     releases.
@@ -478,7 +550,8 @@ func ValidPending(st *teamlog.State, ver Version, apps []wire.Signed, now time.T
 	f := list[0]
 	g := Grant{ID: f.GrantID, RequestID: f.RequestID, ItemID: f.ItemID, V: f.V, Tier: f.Tier, Scope: f.Scope,
 		Grantee: f.Grantee, Epoch: f.Epoch, K: f.K, DefHash: f.DefHash, NotBefore: f.NotBefore, NotAfter: f.NotAfter,
-		Uses: f.Uses, Rights: f.Rights, Need: max(int(pol.K), int(f.K)), Approvals: list}
+		Uses: f.Uses, Rights: f.Rights, Group: f.Group, GroupRekey: f.GroupRekey, GroupKeyHash: f.GroupKeyHash,
+		Need: max(int(pol.K), int(f.K)), Approvals: list}
 	common := commonPart(f)
 	seen := make(map[[32]byte]bool, len(list))
 	for _, app := range list {
@@ -559,8 +632,15 @@ func checkApproval(st *teamlog.State, ver Version, s wire.Signed, pol teamlog.Po
 	if !isScopeAdmin(st, ver.Scope, app.Approver) {
 		return Approval{}, fmt.Errorf("%w: approver", ErrNotAdmin)
 	}
-	if !inScope(st, ver.Scope, app.Grantee) {
-		return Approval{}, ErrNotMember
+	if app.Group == ([16]byte{}) {
+		if app.GroupRekey != 0 || app.GroupKeyHash != ([32]byte{}) {
+			return Approval{}, fmt.Errorf("%w: a personal approval names a group key", ErrNoGrant)
+		}
+		if !inScope(st, ver.Scope, app.Grantee) {
+			return Approval{}, ErrNotMember
+		}
+	} else if err := checkGroupApproval(st, ver, app); err != nil {
+		return Approval{}, err
 	}
 	if app.GrantID != GrantIDFor(app.TeamID, app.RequestID, app.ItemID, app.Grantee, app.V) {
 		return Approval{}, fmt.Errorf("%w: grant id is not the request's", ErrNoGrant)

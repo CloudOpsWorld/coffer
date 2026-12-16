@@ -2901,7 +2901,7 @@ func (s *Server) opTeamRequest(ctx context.Context, r policy.Requester, q *Reque
 	if err != nil || want <= 0 {
 		return fail(badRequest("duration: e.g. 1h"))
 	}
-	rid, err := ts.c.Request(ctx, item, want, q.Args["reason"])
+	rid, err := ts.c.Request(ctx, item, [16]byte{}, want, q.Args["reason"]) // the zero group until Task 9
 	if err != nil {
 		return s.teamRefuse(ts, closes, r, "team-request", "", hex.EncodeToString(item[:]), err)
 	}
