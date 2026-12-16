@@ -58,8 +58,10 @@ type State struct {
 	Quorum    uint8
 
 	// trial is set on CheckProposal's copy only: sigs checks the
-	// proposer's eligibility instead of the signatures.
-	trial bool
+	// proposer's eligibility instead of the signatures, and records in
+	// trialNeed the signers the rule demands (SigsNeeded).
+	trial     bool
+	trialNeed int
 }
 
 // Clone returns a copy that shares no mutable data with st, with two
@@ -140,15 +142,36 @@ func Replay(entries []Entry) (*State, error) {
 // a policy out of range) is refused without a prompt, without an audit
 // record of an allowed proposal, and is never sent (final review I-3).
 func CheckProposal(st *State, kind Kind, body []byte) error {
+	_, err := trialApply(st, kind, body)
+	return err
+}
+
+// SigsNeeded is the number of distinct signers an entry of kind with body
+// (built on st, as for CheckProposal) needs on st: the count Apply would
+// demand. It runs the same trial as CheckProposal, so it fails where
+// CheckProposal does (an entry the rules refuse needs no count).
+func SigsNeeded(st *State, kind Kind, body []byte) (int, error) {
+	return trialApply(st, kind, body)
+}
+
+// trialApply runs every rule of kind on a trial copy of st (see
+// CheckProposal) and returns the signers the rule demanded.
+func trialApply(st *State, kind Kind, body []byte) (int, error) {
 	if st == nil || st.Seq == 0 {
-		return rule("no verified state to check a proposal against")
+		return 0, rule("no verified state to check a proposal against")
 	}
 	if kind == KindGenesis {
-		return rule("genesis: exactly once")
+		return 0, rule("genesis: exactly once")
 	}
 	ns := st.Clone()
-	ns.trial = true
-	return ns.apply(Entry{Kind: kind, Body: body})
+	ns.trial, ns.trialNeed = true, 0
+	if err := ns.apply(Entry{Kind: kind, Body: body}); err != nil {
+		return 0, err
+	}
+	if ns.trialNeed == 0 { // every rule of a non-genesis kind calls sigs
+		return 0, rule("%s: no signature rule ran", kind)
+	}
+	return ns.trialNeed, nil
 }
 
 // Apply checks e against the §9.1 rules in force in st (nil or zero before
@@ -244,6 +267,22 @@ func openBody(st *State, e Entry, b body, what string) error {
 	return checkHeader(st, b.hdr())
 }
 
+// SigsError is checkSigs's refusal of an entry whose signatures are all in
+// order, eligible and valid, the proposer's among them, but too few: Have
+// distinct signers of the Need the rule demands. It is the one refusal a
+// pending entry outgrows by collecting co-signatures (PF3-1); every other
+// fault is final. It unwraps to ErrRule.
+type SigsError struct {
+	What       string
+	Have, Need int
+}
+
+func (e *SigsError) Error() string {
+	return fmt.Sprintf("%s: needs %d distinct signers, has %d", e.What, e.Need, e.Have)
+}
+
+func (e *SigsError) Unwrap() error { return ErrRule }
+
 // checkSigs enforces the multi-signature rule. The signature list must be
 // canonical, so that an entry has one encoding (and one Merkle leaf) per
 // signer set:
@@ -254,7 +293,8 @@ func openBody(st *State, e Entry, b body, what string) error {
 //   - every signer in eligible, and every signature verifies against it;
 //   - at least need signers, and the proposer is one of them.
 //
-// Any violation rejects the whole entry.
+// Any violation rejects the whole entry. A shortfall alone (every other
+// check passed) is a *SigsError.
 func checkSigs(e Entry, eligible map[[32]byte]ed25519.PublicKey, proposer [32]byte, need int, what string) error {
 	if len(e.Sigs) == 0 || len(e.Sigs) > MaxSigs {
 		return rule("%s: %d signatures", what, len(e.Sigs))
@@ -286,18 +326,19 @@ func checkSigs(e Entry, eligible map[[32]byte]ed25519.PublicKey, proposer [32]by
 		return rule("%s: the proposer has not signed", what)
 	}
 	if len(e.Sigs) < need {
-		return rule("%s: needs %d distinct signers, has %d", what, need, len(e.Sigs))
+		return &SigsError{What: what, Have: len(e.Sigs), Need: need}
 	}
 	return nil
 }
 
 // sigs is checkSigs for a rule applied to st; on CheckProposal's trial
-// copy it checks only that the proposer is eligible.
+// copy it checks only that the proposer is eligible, and records need.
 func (st *State) sigs(e Entry, eligible map[[32]byte]ed25519.PublicKey, proposer [32]byte, need int, what string) error {
 	if st.trial {
 		if _, ok := eligible[proposer]; !ok {
 			return rule("%s: the proposer is not eligible for this rule", what)
 		}
+		st.trialNeed = need
 		return nil
 	}
 	return checkSigs(e, eligible, proposer, need, what)

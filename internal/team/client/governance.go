@@ -18,20 +18,27 @@ import (
 	"coffer/internal/team/wire"
 )
 
-// Governance: every change after the genesis needs two admins' signatures
-// (teamlog rules). One admin proposes it (Propose: the entry signed by it
-// alone, kept by the server apart from the log for 7 days, R1); a second
-// admin lists it (Pending), is shown it decoded, and co-signs it (CoSign);
-// the server appends it once teamlog.Apply accepts it.
+// Governance: every change after the genesis needs at least two admins'
+// signatures (teamlog rules; a group add in a scope whose k is higher
+// needs k, P3-20). One admin proposes it (Propose: the entry signed by it
+// alone, kept by the server apart from the log for 7 days, R1); other
+// admins list it (Pending), are shown it decoded, and co-sign it (CoSign),
+// one at a time; the server appends it once teamlog.Apply accepts it, and
+// until then keeps it pending with the signatures so far (PF3-1).
 
-// PendingChange is a proposed log entry waiting for its second signature.
+// PendingChange is a proposed log entry waiting for co-signatures.
 type PendingChange struct {
 	ID       [32]byte // teamlog.EntryHash
 	Entry    teamlog.Entry
 	Proposer [32]byte
-	Created  int64
-	Expires  int64
-	Desc     string // what the change does, for the presence prompt
+	Signers  [][32]byte // who signed so far, sorted by key id, the proposer included
+	// Need is the distinct signers the entry needs, from the verified
+	// state (teamlog.SigsNeeded), never the server's word; 0 if the rules
+	// refuse the entry on the verified state (CheckCoSign refuses it too).
+	Need    int
+	Created int64
+	Expires int64
+	Desc    string // what the change does, for the presence prompt
 }
 
 // Propose builds an entry of kind on the verified state with build (given
@@ -62,7 +69,8 @@ func (c *Client) proposeOnce(ctx context.Context, kind teamlog.Kind, build func(
 		return PendingChange{}, err
 	}
 	e := teamlog.Entry{Kind: kind, Body: body, Sigs: []wire.Signed{sig}}
-	pc := PendingChange{ID: teamlog.EntryHash(kind, body), Entry: e, Proposer: me, Desc: c.Describe(st, e)}
+	pc := PendingChange{ID: teamlog.EntryHash(kind, body), Entry: e, Proposer: me, Signers: [][32]byte{me}, Desc: c.Describe(st, e)}
+	pc.Need, _ = teamlog.SigsNeeded(st, kind, body)
 	err = c.do(ctx, func(s *session) error {
 		b, err := s.call(proto.TypePropose, proto.Blob{Data: e.Marshal()}.Marshal())
 		if err != nil {
@@ -81,8 +89,9 @@ func (c *Client) proposeOnce(ctx context.Context, kind teamlog.Kind, build func(
 }
 
 // Pending lists the proposals waiting, each checked: an entry of a known
-// kind, signed by its proposer alone, a member of the verified state.
-// Entries that fail are left out.
+// kind, signed by its proposer and by at most teamlog.MaxSigs-1 others in
+// key-id order, each a member of the verified state whose signature
+// verifies. Entries that fail are left out.
 func (c *Client) Pending(ctx context.Context) ([]PendingChange, error) {
 	var pl proto.PendingList
 	err := c.do(ctx, func(s *session) error {
@@ -119,51 +128,82 @@ func (c *Client) checkPending(st *teamlog.State, p proto.Pending) (PendingChange
 	if err != nil {
 		return PendingChange{}, err
 	}
-	if e.Kind == teamlog.KindGenesis || !e.Kind.Known() || h.TeamID != st.TeamID || len(e.Sigs) != 1 || e.Sigs[0].Signer != h.Proposer {
+	if e.Kind == teamlog.KindGenesis || !e.Kind.Known() || h.TeamID != st.TeamID || len(e.Sigs) == 0 || len(e.Sigs) > teamlog.MaxSigs {
 		return PendingChange{}, fmt.Errorf("%w: malformed proposal", ErrRefused)
 	}
-	m, ok := st.Members[h.Proposer]
-	if !ok || e.Sigs[0].Verify(m.Public.Sign) != nil {
-		return PendingChange{}, fmt.Errorf("%w: proposal not signed by a member", ErrRefused)
+	signers := make([][32]byte, 0, len(e.Sigs))
+	for i, s := range e.Sigs {
+		if i > 0 && bytes.Compare(e.Sigs[i-1].Signer[:], s.Signer[:]) >= 0 {
+			return PendingChange{}, fmt.Errorf("%w: proposal signers not distinct and sorted", ErrRefused)
+		}
+		m, ok := st.Members[s.Signer]
+		if !ok || s.Verify(m.Public.Sign) != nil {
+			return PendingChange{}, fmt.Errorf("%w: proposal not signed by members", ErrRefused)
+		}
+		signers = append(signers, s.Signer)
 	}
-	return PendingChange{ID: teamlog.EntryHash(e.Kind, e.Body), Entry: e, Proposer: h.Proposer,
+	if !slices.Contains(signers, h.Proposer) {
+		return PendingChange{}, fmt.Errorf("%w: proposal not signed by its proposer", ErrRefused)
+	}
+	need, _ := teamlog.SigsNeeded(st, e.Kind, e.Body)
+	return PendingChange{ID: teamlog.EntryHash(e.Kind, e.Body), Entry: e, Proposer: h.Proposer, Signers: signers, Need: need,
 		Created: p.Created, Expires: p.Expires, Desc: c.Describe(st, e)}, nil
 }
 
-// CheckCoSign checks, without I/O, that this member may co-sign pc: it is
-// not the proposer, the proposal has not expired by the wall clock, and
-// the entry with both signatures is accepted by teamlog.Apply on the
-// verified state (so nobody signs what the rules refuse, or a change
-// built on a log state it has not verified).
+// CheckCoSign checks, without I/O, that this member may co-sign pc: it has
+// not signed it already (the proposer included), the proposal has not
+// expired by the wall clock, and the entry with this member's signature
+// added is accepted by teamlog.Apply on the verified state, or refused for
+// too few signers alone (a *teamlog.SigsError: it stays pending, PF3-1)
+// while every other rule of the entry passes (teamlog.CheckProposal). So
+// nobody signs what the rules refuse, or a change built on a log state it
+// has not verified.
 func (c *Client) CheckCoSign(pc PendingChange) error {
+	_, err := c.checkCoSign(pc)
+	return err
+}
+
+// checkCoSign is CheckCoSign; it also returns the signers the entry needs
+// on the verified state.
+func (c *Client) checkCoSign(pc PendingChange) (int, error) {
 	me := c.cfg.Keys.KeyID()
-	if pc.Proposer == me {
-		return ErrSameAdmin
+	if pc.Proposer == me || slices.ContainsFunc(pc.Entry.Sigs, func(s wire.Signed) bool { return s.Signer == me }) {
+		return 0, ErrSameAdmin
 	}
 	if pc.Expires != 0 && c.Now().Unix() >= pc.Expires {
-		return fmt.Errorf("%w: the proposal expired", ErrExpired)
+		return 0, fmt.Errorf("%w: the proposal expired", ErrExpired)
 	}
 	st := c.State()
 	if st == nil {
-		return ErrNoHead
+		return 0, ErrNoHead
 	}
 	h, err := teamlog.BodyHeader(pc.Entry.Body)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if h.Seq != st.Seq || h.Prev != st.LastHash {
-		return ErrStale
+		return 0, ErrStale
 	}
 	// Apply checks the signer set (eligibility, count, the signatures), so
 	// the trial carries this member's real signature (CPU only, not sent).
 	sig, err := c.cfg.Keys.Sign(pc.Entry.Kind.Domain(), pc.Entry.Body)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if _, err := teamlog.Apply(st, merged(pc.Entry, sig)); err != nil {
-		return fmt.Errorf("%w: %v", ErrRefused, err)
+	m := merged(pc.Entry, sig)
+	_, err = teamlog.Apply(st, m)
+	var se *teamlog.SigsError
+	switch {
+	case err == nil:
+		return teamlog.SigsNeeded(st, pc.Entry.Kind, pc.Entry.Body)
+	case !errors.As(err, &se) || se.Have != len(m.Sigs) || se.Have >= se.Need:
+		return 0, fmt.Errorf("%w: %v", ErrRefused, err)
 	}
-	return nil
+	// Short of signers only: the rest of the rules must pass as well.
+	if err := teamlog.CheckProposal(st, pc.Entry.Kind, pc.Entry.Body); err != nil {
+		return 0, fmt.Errorf("%w: %v", ErrRefused, err)
+	}
+	return se.Need, nil
 }
 
 func merged(e teamlog.Entry, sig wire.Signed) teamlog.Entry {
@@ -173,26 +213,39 @@ func merged(e teamlog.Entry, sig wire.Signed) teamlog.Entry {
 }
 
 // CoSign adds this member's signature to a pending change (after
-// CheckCoSign) and returns the log index the server appended it at.
-func (c *Client) CoSign(ctx context.Context, pc PendingChange) (uint64, error) {
-	if err := c.CheckCoSign(pc); err != nil {
-		return 0, err
+// CheckCoSign) and returns the server's answer: the log index it appended
+// the entry at, or (Index 0) that the entry is still pending with Have of
+// Need signatures. A pending answer whose Need is not the verified
+// state's, or whose Have does not count this signature, is refused
+// (ErrRefused); the signature has been sent by then. An appended entry is
+// checked by the sync that brings it, like any other.
+func (c *Client) CoSign(ctx context.Context, pc PendingChange) (proto.CoSignResult, error) {
+	need, err := c.checkCoSign(pc)
+	if err != nil {
+		return proto.CoSignResult{}, err
 	}
 	sig, err := c.cfg.Keys.Sign(pc.Entry.Kind.Domain(), pc.Entry.Body)
 	if err != nil {
-		return 0, err
+		return proto.CoSignResult{}, err
 	}
-	var idx uint64
+	var r proto.CoSignResult
 	err = c.do(ctx, func(s *session) error {
 		b, err := s.call(proto.TypeCoSignEntry, proto.CoSignEntry{ID: pc.ID, Sig: sig.Sig}.Marshal())
 		if err != nil {
 			return err
 		}
-		r, err := proto.UnmarshalIndex(b)
-		idx = r.Index
+		r, err = proto.UnmarshalCoSignResult(b)
 		return err
 	})
-	return idx, err
+	if err != nil {
+		return proto.CoSignResult{}, err
+	}
+	// Others may co-sign concurrently, so Have may be above ours.
+	if r.Index == 0 && (int(r.Need) != need || int(r.Have) <= len(pc.Entry.Sigs)) {
+		return r, fmt.Errorf("%w: the server says the change is pending with %d of %d signatures; the verified state needs %d "+
+			"and it had %d before yours (your co-signature was sent)", ErrRefused, r.Have, r.Need, need, len(pc.Entry.Sigs))
+	}
+	return r, nil
 }
 
 // Describe says what an entry does, in the terms a presence prompt shows

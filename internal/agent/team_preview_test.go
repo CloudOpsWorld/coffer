@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"maps"
@@ -10,6 +11,8 @@ import (
 
 	"coffer/internal/hw"
 	"coffer/internal/team/client"
+	"coffer/internal/team/identity"
+	"coffer/internal/team/teamlog"
 )
 
 // preview runs team-preview of op as name and checks it raised no prompt.
@@ -273,5 +276,112 @@ func TestTeamPreviewNotCut(t *testing.T) {
 	}
 	if c := promptPreview("i", "r", []string{"x\ny: fake\u202e"}); c.Details[0] != "x?y: fake?" {
 		t.Fatalf("a newline or bidi override kept: %q", c.Details[0])
+	}
+}
+
+// TestCosignPreviewSignatures (PF3-1): a co-sign's preview names the
+// signatures so far and the count needed, with each signer's fingerprint
+// on a line of its own and the names at the end; a co-signature that
+// lands between the preview and the run changes the digest, so the run
+// is refused (ErrConflict) before its prompt and signs nothing. A
+// co-sign short of the count answers pending, the last one applies.
+func TestCosignPreviewSignatures(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	w.admit("carol", nil)
+	w.admit("dave", nil)
+	w.govern("alice", "bob", map[string]string{"change": "scope-admin-add", "scope": "ops", "member": "carol"})
+	w.govern("alice", "bob", map[string]string{"change": "scope-admin-add", "scope": "ops", "member": "dave"})
+	w.govern("alice", "bob", map[string]string{"change": "policy-set", "scope": "ops", "tier": "sensitive", "k": "3"})
+	// The agent proposes no group change yet: alice's client does.
+	g := [16]byte{0xa0, 1}
+	propose := func(kind teamlog.Kind, build func(h teamlog.Header) []byte) string {
+		t.Helper()
+		pc, err := w.session("alice").c.Propose(context.Background(), kind, build)
+		if err != nil {
+			t.Fatalf("propose %v: %v", kind, err)
+		}
+		return hex.EncodeToString(pc.ID[:])
+	}
+	id := propose(teamlog.KindGroupCreate, func(h teamlog.Header) []byte {
+		return teamlog.GroupCreate{Header: h, GroupID: g, Scope: "ops", Name: "oncall"}.Marshal()
+	})
+	w.sync("bob")
+	var out struct {
+		Applied  bool   `json:"applied"`
+		Have     int    `json:"have"`
+		Need     int    `json:"need"`
+		LogEntry uint64 `json:"log_entry"`
+	}
+	w.do("bob", "team-cosign", map[string]string{"id": id}, nil, &out)
+	if !out.Applied || out.Have != 2 || out.Need != 2 || out.LogEntry == 0 {
+		t.Fatalf("group create co-sign: %+v", out)
+	}
+	w.f.CoSign()
+	w.sync("alice", "bob", "carol", "dave")
+	st := w.session("alice").c.State()
+	var carol [32]byte
+	for k, m := range st.Members {
+		if m.Name == "carol" {
+			carol = k
+		}
+	}
+	id = propose(teamlog.KindGroupMembers, func(h teamlog.Header) []byte {
+		return teamlog.GroupMembers{Header: h, GroupID: g, Add: [][32]byte{carol}}.Marshal()
+	})
+	alice := w.session("alice").c.Keys().KeyID()
+	afp := identity.Fingerprint(st.TeamID, st.Members[alice].Public)
+	w.sync("bob", "dave")
+	if ps := w.pending("bob"); len(ps) != 1 || ps[0].Have != 1 || ps[0].Need != 3 || !slices.Equal(ps[0].Signed, []string{"alice"}) {
+		t.Fatalf("pending %+v", ps)
+	}
+	args := map[string]string{"id": id}
+	p := w.preview("bob", "team-cosign", args, nil)
+	if len(p.Details) < 2 || p.Details[0] != "signatures: 2 of 3 with yours" || p.Details[1] != "signed by: "+afp ||
+		!strings.HasSuffix(p.Details[len(p.Details)-1], `"alice"`) {
+		t.Fatalf("bob's cosign details %q", p.Details)
+	}
+	dp := w.preview("dave", "team-cosign", args, nil)
+	if dp.Details[0] != "signatures: 2 of 3 with yours" {
+		t.Fatalf("dave's cosign details %q", dp.Details)
+	}
+	out = struct {
+		Applied  bool   `json:"applied"`
+		Have     int    `json:"have"`
+		Need     int    `json:"need"`
+		LogEntry uint64 `json:"log_entry"`
+	}{}
+	w.shown("bob", "team-cosign", args, nil, p, &out)
+	if out.Applied || out.Have != 2 || out.Need != 3 {
+		t.Fatalf("bob's co-sign: %+v", out)
+	}
+	// bob's co-signature landed after dave's preview: dave's run with the
+	// digest he was shown is refused before any prompt, and signs nothing.
+	w.sync("dave")
+	n := w.prompts("dave")
+	a := map[string]string{"shown": dp.Digest, "id": id}
+	if _, err := w.cl["dave"].Team("team-cosign", a, nil, nil); !errors.Is(err, ErrConflict) {
+		t.Fatalf("dave's stale co-sign: %v, want ErrConflict", err)
+	}
+	if w.prompts("dave") != n {
+		t.Fatal("dave was prompted")
+	}
+	if ps := w.pending("dave"); len(ps) != 1 || ps[0].Have != 2 || !slices.Equal(ps[0].Signed, []string{"alice", "bob"}) &&
+		!slices.Equal(ps[0].Signed, []string{"bob", "alice"}) {
+		t.Fatalf("after the refused run: %+v", ps)
+	}
+	// Shown again, dave's co-sign is the third and applies the add.
+	dp = w.preview("dave", "team-cosign", args, nil)
+	if dp.Details[0] != "signatures: 3 of 3 with yours" || !hasPrefix(dp.Details, "signed by: "+afp) {
+		t.Fatalf("dave's second preview %q", dp.Details)
+	}
+	w.shown("dave", "team-cosign", args, nil, dp, &out)
+	if !out.Applied || out.Have != 3 || out.Need != 3 || out.LogEntry == 0 {
+		t.Fatalf("dave's co-sign: %+v", out)
+	}
+	w.f.CoSign()
+	w.sync("alice")
+	if !w.session("alice").c.State().InGroup(g, carol) {
+		t.Fatal("carol not added")
 	}
 }

@@ -14,9 +14,11 @@ import (
 
 // Pending log entries (R1, spec §9.1). An admin proposes an entry signed
 // by itself alone; the server keeps it apart from the log for PendingLife;
-// a second admin co-signs it, and the server appends the entry with both
-// signatures once teamlog.Apply accepts it. The server decides nothing
-// itself: Apply's rules do, at co-sign time, against the state then.
+// other admins co-sign it, one at a time, and the server appends the entry
+// with their signatures once teamlog.Apply accepts it (PF3-1: an entry
+// whose rule needs more than 2 signers stays pending, collecting them).
+// The server decides nothing itself: Apply's rules do, at each co-sign,
+// against the state then.
 const (
 	// PendingLife is how long a proposal waits for its co-signature.
 	PendingLife = 7 * 24 * time.Hour
@@ -177,8 +179,12 @@ func (s *Server) pending(ss *session, now time.Time) ([]byte, *proto.Error) {
 	return out.Marshal(), nil
 }
 
-// coSignEntry adds the caller's signature to a pending entry and appends
-// it if teamlog.Apply accepts it.
+// coSignEntry adds the caller's signature to a pending entry (PF3-1). If
+// teamlog.Apply then accepts it, the entry is appended; if Apply's only
+// objection is too few signers (a *teamlog.SigsError) and every other
+// rule of the entry passes (teamlog.CheckProposal), the entry is kept
+// pending with the new signature and the answer says how many it has of
+// how many it needs. Any other refusal is final, as before.
 func (s *Server) coSignEntry(ss *session, body []byte, now time.Time) ([]byte, *proto.Error) {
 	r, err := proto.UnmarshalCoSignEntry(body)
 	if err != nil {
@@ -199,6 +205,11 @@ func (s *Server) coSignEntry(ss *session, body []byte, now time.Time) ([]byte, *
 	switch {
 	case ss.id == p.Proposer:
 		return nil, proto.Errf(proto.CodeSameSigner, "co-sign entry: the proposer cannot co-sign its own entry")
+	case slices.ContainsFunc(e.Sigs, func(x wire.Signed) bool { return x.Signer == ss.id }):
+		return nil, proto.Errf(proto.CodeSameSigner, "co-sign entry: you have co-signed this entry already")
+	case len(e.Sigs) >= teamlog.MaxSigs:
+		return nil, proto.Errf(proto.CodeRefused, "co-sign entry: the entry holds %d signatures, the most an entry can carry, "+
+			"and its rule still refuses it", len(e.Sigs))
 	case sig.Verify(ss.pub) != nil:
 		return nil, proto.Errf(proto.CodeRefused, "co-sign entry: bad signature")
 	}
@@ -208,7 +219,29 @@ func (s *Server) coSignEntry(ss *session, body []byte, now time.Time) ([]byte, *
 	}
 	e.Sigs = append(e.Sigs, sig)
 	slices.SortFunc(e.Sigs, func(a, b wire.Signed) int { return bytes.Compare(a.Signer[:], b.Signer[:]) })
-	return s.appendEntry(e, e.Marshal(), now)
+	raw := e.Marshal()
+	var se *teamlog.SigsError
+	if _, err := teamlog.Apply(s.cur, e); errors.As(err, &se) && se.Have < se.Need {
+		// Too few signers so far, and nothing else wrong with them: the
+		// rest of the entry's rules must pass too, or it is refused now
+		// rather than collecting signatures it can never use.
+		if err := teamlog.CheckProposal(s.cur, e.Kind, e.Body); err != nil {
+			return nil, proto.Errf(proto.CodeRefused, "co-sign entry: %v", err)
+		}
+		if len(raw) > proto.MaxPendingEntry {
+			return nil, proto.Errf(proto.CodeRefused, "co-sign entry: the entry with your signature is over %d bytes", proto.MaxPendingEntry)
+		}
+		if err := s.st.UpdatePending(p.ID, raw); err != nil {
+			return nil, internal("co-sign entry", err)
+		}
+		return proto.CoSignResult{Have: uint8(se.Have), Need: uint8(se.Need)}.Marshal(), nil
+	}
+	idx, perr := s.appendEntry(e, raw, now)
+	if perr != nil {
+		return nil, perr
+	}
+	n := uint8(len(e.Sigs))
+	return proto.CoSignResult{Index: idx, Have: n, Need: n}.Marshal(), nil
 }
 
 // listItems answers ListItems: the current version of every item in a

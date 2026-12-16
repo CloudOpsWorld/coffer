@@ -56,6 +56,8 @@ func TestRoundTrips(t *testing.T) {
 		{Hash{H: [32]byte{9}}, func(b []byte) (any, error) { return UnmarshalHash(b) }},
 		{PendingList{Entries: []Pending{{Entry: []byte("e"), Created: 1, Expires: 2}}}, func(b []byte) (any, error) { return UnmarshalPendingList(b) }},
 		{CoSignEntry{ID: [32]byte{3}, Sig: []byte("sig")}, func(b []byte) (any, error) { return UnmarshalCoSignEntry(b) }},
+		{CoSignResult{Have: 2, Need: 3}, func(b []byte) (any, error) { return UnmarshalCoSignResult(b) }},
+		{CoSignResult{Index: 9, Have: 3, Need: 3}, func(b []byte) (any, error) { return UnmarshalCoSignResult(b) }},
 		{ListItems{After: [16]byte{4}}, func(b []byte) (any, error) { return UnmarshalListItems(b) }},
 		{ItemList{Items: []ItemInfo{{ItemID: [16]byte{1}, Scope: "ops", V: 2, Tier: 1, Author: [32]byte{7}, BornK: 2}, {ItemID: [16]byte{2}, Scope: "ops", V: 1, Tier: 1}}, More: true},
 			func(b []byte) (any, error) { return UnmarshalItemList(b) }},
@@ -81,6 +83,25 @@ func TestRoundTrips(t *testing.T) {
 				t.Fatalf("%T: truncation to %d accepted", c.in, i)
 			}
 		}
+	}
+}
+
+// TestCoSignResultStrict (PF3-1): the co-sign answer is refused above the
+// log's signature limit, and as "pending" with the signatures it needs.
+func TestCoSignResultStrict(t *testing.T) {
+	for _, r := range []CoSignResult{
+		{Have: teamlog.MaxSigs + 1, Need: teamlog.MaxSigs + 2},
+		{Index: 3, Have: 2, Need: teamlog.MaxSigs + 1},
+		{Index: 3, Have: teamlog.MaxSigs + 1, Need: 2},
+		{Have: 3, Need: 3},
+		{Have: 4, Need: 3},
+	} {
+		if _, err := UnmarshalCoSignResult(r.Marshal()); err == nil {
+			t.Fatalf("accepted %+v", r)
+		}
+	}
+	if len(CoSignResult{}.Marshal()) != 10 {
+		t.Fatal("not a 10-byte body")
 	}
 }
 

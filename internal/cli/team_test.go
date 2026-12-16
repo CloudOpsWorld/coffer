@@ -1134,15 +1134,34 @@ func TestTeamUsageListsPolicy(t *testing.T) {
 func TestTeamCosignShowsChange(t *testing.T) {
 	f := newFakeTeam()
 	f.data["team-pending"] = []agent.PendingInfo{{ID: "ab12", Change: "policy of ops, tier sensitive: k 1 -> 2 (ceiling 7 days -> 1 day)", Proposer: "alice"}}
-	f.data["team-cosign"] = map[string]any{"log_entry": 9}
+	f.data["team-cosign"] = map[string]any{"applied": true, "have": 2, "need": 2, "log_entry": 9}
 	code, out, errOut := teamRun(t, f, false, "cosign", "ab12")
-	if code != ExitOK || !strings.Contains(out, "ceiling 7 days -> 1 day") || !strings.Contains(out, "Co-signed: appended as log entry 9") ||
+	if code != ExitOK || !strings.Contains(out, "ceiling 7 days -> 1 day") || !strings.Contains(out, "Applied at log index 9") ||
 		strings.Index(out, "ceiling 7 days") > strings.Index(out, "Co-signed") {
 		t.Fatalf("exit %d %q %s", code, out, errOut)
 	}
 	got, _ := f.last("team-cosign")
 	if !reflect.DeepEqual(got.args, map[string]string{"id": "ab12"}) {
 		t.Errorf("args %v", got.args)
+	}
+}
+
+// TestTeamCosignPartial (PF3-1): a co-signature short of the entry's
+// count says how many signatures it has and how many admins must still
+// co-sign; team pending shows each change's signatures.
+func TestTeamCosignPartial(t *testing.T) {
+	f := newFakeTeam()
+	f.data["team-pending"] = []agent.PendingInfo{{ID: "ab12", Change: "add to group", Proposer: "alice", Signed: []string{"alice", "bob"},
+		Have: 2, Need: 3}}
+	f.data["team-cosign"] = map[string]any{"applied": false, "have": 2, "need": 3}
+	code, out, errOut := teamRun(t, f, false, "cosign", "ab12")
+	if code != ExitOK || !strings.Contains(out, "Co-signed: 2 of 3 signatures; 1 more admin must co-sign") ||
+		strings.Contains(out, "Applied") || len(f.previews) != 1 {
+		t.Fatalf("exit %d %q %s", code, out, errOut)
+	}
+	code, out, errOut = teamRun(t, f, false, "pending")
+	if code != ExitOK || !strings.Contains(out, "signatures 2/3") || !strings.Contains(out, "alice, bob") {
+		t.Fatalf("pending: exit %d %q %s", code, out, errOut)
 	}
 }
 

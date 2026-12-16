@@ -2497,11 +2497,15 @@ func (s *Server) opTeamAdmit(ctx context.Context, r policy.Requester, q *Request
 		return s.teamRefuse(ts, closes, r, "team-admit", name, "", fmt.Errorf("the comparison could not be recorded on the server; nothing was signed: %w", err))
 	}
 	if pc != nil {
-		idx, err := ts.c.CoSign(ctx, *pc)
+		res, err := ts.c.CoSign(ctx, *pc)
 		if err != nil {
 			return s.teamRefuse(ts, closes, r, "team-admit", name, "", fmt.Errorf("co-signature not appended: %w", err))
 		}
-		return okData(map[string]any{"step": "admitted", "log_entry": idx, "fingerprint": fp})
+		if res.Index == 0 { // an admission needs 2 signatures: never pending after a co-sign
+			return s.teamRefuse(ts, closes, r, "team-admit", name, "", fmt.Errorf("%w: the server kept the admission pending "+
+				"(%d of %d signatures)", client.ErrRefused, res.Have, res.Need))
+		}
+		return okData(map[string]any{"step": "admitted", "log_entry": res.Index, "fingerprint": fp})
 	}
 	pub := ji.Public
 	nc, err := ts.c.Propose(ctx, teamlog.KindMemberAdd, func(h teamlog.Header) []byte {
@@ -2515,12 +2519,18 @@ func (s *Server) opTeamAdmit(ctx context.Context, r policy.Requester, q *Request
 
 // ---- governance ----
 
-// PendingInfo describes a proposed change waiting for a second admin.
+// PendingInfo describes a proposed change waiting for co-signatures:
+// Signed names who signed so far (in key-id order, the proposer
+// included), Have how many, and Need how many the change needs on the
+// verified state (0: the rules refuse it there; PF3-1).
 type PendingInfo struct {
 	ID       string    `json:"id"`
 	Change   string    `json:"change"`
 	Proposer string    `json:"proposer,omitempty"`
 	Expires  time.Time `json:"expires,omitempty"`
+	Signed   []string  `json:"signed,omitempty"`
+	Have     int       `json:"have,omitempty"`
+	Need     int       `json:"need,omitempty"`
 }
 
 // memberKey resolves a member argument: a name in the directory or a hex
@@ -2625,7 +2635,8 @@ func (s *Server) opTeamPropose(ctx context.Context, r policy.Requester, q *Reque
 	if err != nil {
 		return teamFail(err)
 	}
-	return okData(PendingInfo{ID: hex.EncodeToString(pc.ID[:]), Change: pc.Desc})
+	return okData(PendingInfo{ID: hex.EncodeToString(pc.ID[:]), Change: pc.Desc, Signed: []string{hw.CleanText(ts.c.MemberName(pc.Proposer))},
+		Have: 1, Need: pc.Need})
 }
 
 // opTeamPending lists the proposals waiting.
@@ -2640,16 +2651,43 @@ func (s *Server) opTeamPending(ctx context.Context, r policy.Requester, q *Reque
 	}
 	out := []PendingInfo{}
 	for _, p := range ps {
+		var signed []string
+		for _, id := range p.Signers {
+			signed = append(signed, hw.CleanText(ts.c.MemberName(id)))
+		}
 		out = append(out, PendingInfo{ID: hex.EncodeToString(p.ID[:]), Change: hw.CleanText(p.Desc), Proposer: hw.CleanText(ts.c.MemberName(p.Proposer)),
-			Expires: time.Unix(p.Expires, 0).UTC()})
+			Expires: time.Unix(p.Expires, 0).UTC(), Signed: signed, Have: len(p.Signers), Need: p.Need})
 	}
 	return okData(out)
 }
 
-// opTeamCosign (a second admin): Arg id. The decoded change is the presence
+// signatureLines are a co-sign's details on the signatures (PF3-1): how
+// many there will be with this admin's of how many the change needs (on
+// the verified state), then each signer's fingerprint on a line of its
+// own, in key-id order. names are the signers' names, quoted, for the end
+// of the details (chosen text after every checked value).
+func signatureLines(ts *teamSession, st *teamlog.State, pc client.PendingChange) (lines, names []string) {
+	lines = []string{fmt.Sprintf("signatures: %d of %d with yours", len(pc.Signers)+1, pc.Need)}
+	for _, id := range pc.Signers {
+		fp := fmt.Sprintf("key id %x (not a member known here)", id[:])
+		if m, ok := st.Members[id]; ok {
+			fp = identity.Fingerprint(st.TeamID, m.Public)
+		}
+		lines = append(lines, "signed by: "+fp)
+		names = append(names, fmt.Sprintf("name of signer %s: %q", fp, ts.c.MemberName(id)))
+	}
+	return lines, names
+}
+
+// opTeamCosign (another admin): Arg id. The decoded change is the presence
 // prompt's reason (the OS prompt shows its first hw.PromptReasonMax
 // characters; team cosign prints it whole first); the client refuses its
-// own proposal, an expired one, and one teamlog.Apply refuses.
+// own proposal, one this admin signed already, an expired one, and one
+// teamlog.Apply refuses for anything but too few signers. The details
+// start with the signatures so far and the count needed (PF3-1), so a
+// co-signature that lands between team-preview and the run changes the
+// digest (ErrConflict). Data: applied (the entry is in the log, at
+// log_entry), have and need (the signatures now, of those needed).
 func (s *Server) opTeamCosign(ctx context.Context, r policy.Requester, q *Request) Response {
 	ts, v, closes, err := s.teamBegin(r, q)
 	if err != nil {
@@ -2681,8 +2719,12 @@ func (s *Server) opTeamCosign(ctx context.Context, r policy.Requester, q *Reques
 		return s.teamRefuse(ts, closes, r, "team-cosign", pc.Desc, "", err)
 	}
 	reason := fmt.Sprintf("co-sign: %s (proposed by %q)", pc.Desc, ts.c.MemberName(pc.Proposer))
-	fields := append(ts.c.DescribeFields(ts.c.State(), pc.Entry), "expires: "+time.Unix(pc.Expires, 0).UTC().Format(time.RFC3339),
+	st := ts.c.State()
+	fields, names := signatureLines(ts, st, *pc)
+	fields = append(fields, ts.c.DescribeFields(st, pc.Entry)...)
+	fields = append(fields, "expires: "+time.Unix(pc.Expires, 0).UTC().Format(time.RFC3339),
 		fmt.Sprintf("proposed by: %q", ts.c.MemberName(pc.Proposer)), "in words: "+pc.Desc)
+	fields = append(fields, names...)
 	if err := s.teamConfirm(ctx, v, r, "team change", reason, fields...); err != nil {
 		return s.teamRefuse(ts, closes, r, "team-cosign", pc.Desc, "", err)
 	}
@@ -2695,11 +2737,11 @@ func (s *Server) opTeamCosign(ctx context.Context, r policy.Requester, q *Reques
 	if err != nil {
 		return teamFail(err)
 	}
-	idx, err := ts.c.CoSign(ctx, *pc)
+	res, err := ts.c.CoSign(ctx, *pc)
 	if err != nil {
 		return s.teamRefuse(ts, closes, r, "team-cosign", pc.Desc, "", fmt.Errorf("co-signature not appended: %w", err))
 	}
-	return okData(map[string]uint64{"log_entry": idx})
+	return okData(map[string]any{"applied": res.Index != 0, "have": res.Have, "need": res.Need, "log_entry": res.Index})
 }
 
 // ---- approval policy (§6.5) ----

@@ -120,31 +120,36 @@ func (s *Server) appendLog(body []byte, now time.Time) ([]byte, *proto.Error) {
 	if !bytes.Equal(e.Marshal(), r.Entry) { // N5: the stored bytes are the received ones
 		return nil, malformed("append", errors.New("entry not in canonical form"))
 	}
-	return s.appendEntry(e, r.Entry, now)
+	idx, perr := s.appendEntry(e, r.Entry, now)
+	if perr != nil {
+		return nil, perr
+	}
+	return proto.Index{Index: idx}.Marshal(), nil
 }
 
 // appendEntry appends e, whose canonical encoding is raw, if teamlog.Apply
-// accepts it (AppendLog, and a co-signed pending entry).
-func (s *Server) appendEntry(e teamlog.Entry, raw []byte, now time.Time) ([]byte, *proto.Error) {
+// accepts it (AppendLog, and a co-signed pending entry), and returns its
+// log index.
+func (s *Server) appendEntry(e teamlog.Entry, raw []byte, now time.Time) (uint64, *proto.Error) {
 	if s.cur == nil && e.Kind != teamlog.KindGenesis {
-		return nil, proto.Errf(proto.CodeRefused, "append: the first entry must be the genesis")
+		return 0, proto.Errf(proto.CodeRefused, "append: the first entry must be the genesis")
 	}
 	// A pending entry whose proposal expired is not appended, whoever
 	// gathered its signatures (R1: pending entries live 7 days).
 	if p, err := s.st.PendingByID(teamlog.EntryHash(e.Kind, e.Body)); err == nil && !now.Before(pendingExpiry(p)) {
-		return nil, proto.Errf(proto.CodeExpired, "append: the proposal expired")
+		return 0, proto.Errf(proto.CodeExpired, "append: the proposal expired")
 	}
 	// R43: a new key is admitted only through a live, used, uncancelled
 	// invite, whoever gathered the signatures (propose and co-sign, or a
 	// fully signed AppendLog). The genesis's founders are not admissions.
 	if s.cur != nil && e.Kind == teamlog.KindMemberAdd {
 		if _, perr := s.admissionInvite("append", e, now); perr != nil {
-			return nil, perr
+			return 0, perr
 		}
 	}
 	ns, err := teamlog.Apply(s.cur, e)
 	if err != nil {
-		return nil, proto.Errf(proto.CodeRefused, "append: %v", err)
+		return 0, proto.Errf(proto.CodeRefused, "append: %v", err)
 	}
 	if s.cur == nil {
 		isLog := false
@@ -152,7 +157,7 @@ func (s *Server) appendEntry(e teamlog.Entry, raw []byte, now time.Time) ([]byte
 			isLog = isLog || (n.Role == teamlog.RoleLog && wire.KeyID(n.Key) == s.nodeID)
 		}
 		if !isLog {
-			return nil, proto.Errf(proto.CodeRefused, "append: the genesis does not list this server's key as the log node")
+			return 0, proto.Errf(proto.CodeRefused, "append: the genesis does not list this server's key as the log node")
 		}
 	}
 	// R17: at most one witness change per head span, and none before the
@@ -162,16 +167,16 @@ func (s *Server) appendEntry(e teamlog.Entry, raw []byte, now time.Time) ([]byte
 		pubEpoch = s.pub.WitnessEpoch
 	}
 	if ns.WitnessEpoch > pubEpoch+1 || (s.pub == nil && ns.WitnessEpoch > 0) {
-		return nil, proto.Errf(proto.CodeHeadPending, "append: a witness change waits for the next co-signed head")
+		return 0, proto.Errf(proto.CodeHeadPending, "append: a witness change waits for the next co-signed head")
 	}
 	// P2-9: no current version may lose the holders its complete epoch
 	// needs before its re-share completes.
 	if perr := s.reshareGate(ns); perr != nil {
-		return nil, perr
+		return 0, perr
 	}
 	idx, err := s.st.AppendLog(e)
 	if err != nil {
-		return nil, internal("append", err)
+		return 0, internal("append", err)
 	}
 	old := s.cur
 	s.cur = ns
@@ -212,7 +217,7 @@ func (s *Server) appendEntry(e teamlog.Entry, raw []byte, now time.Time) ([]byte
 		s.newCandidate(now)
 	}
 	s.refreshView()
-	return proto.Index{Index: idx}.Marshal(), nil
+	return idx, nil
 }
 
 func (s *Server) getLog(ss *session, body []byte) ([]byte, *proto.Error) {

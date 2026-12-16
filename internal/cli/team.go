@@ -1298,10 +1298,24 @@ func teamPrintPending(e *Env, c teamAgent) error {
 		return err
 	}
 	for _, p := range l {
-		fmt.Fprintf(e.Stdout, "%s\n    %s\n    proposed by %s, expires %s\n", clean(p.ID), clean(p.Change), clean(p.Proposer),
-			p.Expires.Local().Format(time.RFC3339))
+		fmt.Fprintf(e.Stdout, "%s\n    %s\n    proposed by %s, expires %s\n    signatures %s\n", clean(p.ID), clean(p.Change), clean(p.Proposer),
+			p.Expires.Local().Format(time.RFC3339), signaturesText(p))
 	}
 	return nil
+}
+
+// signaturesText is a pending change's "H/N (signers)"; N is "?" when the
+// agent could not count it on its verified state (the rules refuse it).
+func signaturesText(p agent.PendingInfo) string {
+	need := "?"
+	if p.Need > 0 {
+		need = strconv.Itoa(p.Need)
+	}
+	names := make([]string, len(p.Signed))
+	for i, n := range p.Signed {
+		names[i] = clean(n)
+	}
+	return fmt.Sprintf("%d/%s (%s)", p.Have, need, strings.Join(names, ", "))
 }
 
 func teamCosign(e *Env, args []string) error {
@@ -1338,12 +1352,23 @@ func teamCosign(e *Env, args []string) error {
 			"(expired, or the log moved)", clean(pos[0]))
 	}
 	var r struct {
+		Applied  bool   `json:"applied"`
+		Have     int    `json:"have"`
+		Need     int    `json:"need"`
 		LogEntry uint64 `json:"log_entry"`
 	}
 	if _, err := c.Team("team-cosign", map[string]string{"id": pos[0]}, nil, &r); err != nil {
 		return err
 	}
-	fmt.Fprintf(e.Stdout, "Co-signed: appended as log entry %d.\n", r.LogEntry)
+	if r.Applied {
+		fmt.Fprintf(e.Stdout, "Co-signed. Applied at log index %d.\n", r.LogEntry)
+		return nil
+	}
+	more, admins := r.Need-r.Have, "admins"
+	if more == 1 {
+		admins = "admin"
+	}
+	fmt.Fprintf(e.Stdout, "Co-signed: %d of %d signatures; %d more %s must co-sign.\n", r.Have, r.Need, more, admins)
 	return nil
 }
 

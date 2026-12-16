@@ -3,6 +3,8 @@ package proto
 import (
 	"bytes"
 	"testing"
+
+	"coffer/internal/team/teamlog"
 )
 
 // The decoders of the pending-entry messages never panic, and what they
@@ -31,6 +33,28 @@ func FuzzUnmarshalPendingList(f *testing.F) {
 
 func FuzzUnmarshalCoSignEntry(f *testing.F) {
 	fuzzRoundTrip(f, [][]byte{CoSignEntry{ID: [32]byte{1}, Sig: make([]byte, 64)}.Marshal(), {0}}, UnmarshalCoSignEntry)
+}
+
+// FuzzUnmarshalCoSignResult: what the decoder accepts is exactly its
+// fixed 10 bytes, within the signature limit, and never "pending" with
+// the signatures it needs.
+func FuzzUnmarshalCoSignResult(f *testing.F) {
+	for _, s := range [][]byte{CoSignResult{Have: 2, Need: 3}.Marshal(), CoSignResult{Index: 5, Have: 2, Need: 2}.Marshal(),
+		CoSignResult{Have: 3, Need: 3}.Marshal(), nil} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, b []byte) {
+		r, err := UnmarshalCoSignResult(b)
+		if err != nil {
+			return
+		}
+		if !bytes.Equal(r.Marshal(), b) {
+			t.Fatalf("%+v does not re-encode to its bytes", r)
+		}
+		if r.Have > teamlog.MaxSigs || r.Need > teamlog.MaxSigs || (r.Index == 0 && r.Have >= r.Need) {
+			t.Fatalf("accepted %+v", r)
+		}
+	})
 }
 
 func FuzzUnmarshalItemList(f *testing.F) {
