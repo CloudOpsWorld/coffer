@@ -69,7 +69,8 @@ func TestCoSignPartial(t *testing.T) {
 		}
 	}
 
-	// 1. A server that claims 2 signatures are needed is not believed.
+	// 1. A server that claims another count (4: the Have check passes,
+	// only Need is wrong) is not believed.
 	add("carol")
 	pc := tm.pendingOne("bob")
 	if pc.Need != 3 || !slices.Equal(pc.Signers, tm.kids("alice")) {
@@ -78,7 +79,7 @@ func TestCoSignPartial(t *testing.T) {
 	tp := tm.tap("bob")
 	tp.setEdit(func(req, typ uint16, body []byte) (uint16, []byte) {
 		if req == proto.TypeCoSignEntry && typ == proto.Resp(proto.TypeCoSignEntry) {
-			return typ, proto.CoSignResult{Have: 1, Need: 2}.Marshal()
+			return typ, proto.CoSignResult{Have: 2, Need: 4}.Marshal()
 		}
 		return typ, body
 	})

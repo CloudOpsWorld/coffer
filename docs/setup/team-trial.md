@@ -312,8 +312,13 @@ of `PROPOSAL-ID`:
 coffer team cosign PROPOSAL-ID
 ```
 
-`Co-signed: appended as log entry 1.` Wait a few seconds for the witness,
+`Co-signed. Applied at log index 1.` Wait a few seconds for the witness,
 then in ALICE and in BOB run `coffer team sync`. It shows `log size 2`.
+(`coffer team pending` also shows `signatures 1/2 (alice)` for the change
+before BOB co-signs. A change that needs more than two admins, such as a
+group add in a scope whose `k` is 3, prints
+`Co-signed: 2 of 3 signatures; 1 more admin must co-sign.` instead, until
+the last admin co-signs.)
 
 ## 11. Share a dummy item, request it, approve it, use it (ALICE, BOB)
 

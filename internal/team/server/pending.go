@@ -221,6 +221,7 @@ func (s *Server) coSignEntry(ss *session, body []byte, now time.Time) ([]byte, *
 	slices.SortFunc(e.Sigs, func(a, b wire.Signed) int { return bytes.Compare(a.Signer[:], b.Signer[:]) })
 	raw := e.Marshal()
 	var se *teamlog.SigsError
+	// Deliberate double Apply: this one only tells a shortfall from a final refusal; appendEntry re-runs every gate (R43, witness epoch, reshareGate).
 	if _, err := teamlog.Apply(s.cur, e); errors.As(err, &se) && se.Have < se.Need {
 		// Too few signers so far, and nothing else wrong with them: the
 		// rest of the entry's rules must pass too, or it is refused now
