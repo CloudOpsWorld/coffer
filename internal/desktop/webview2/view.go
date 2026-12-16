@@ -132,6 +132,15 @@ func (v *View) start() error {
 		return err
 	}
 	if !pumpUntil(func() bool { return done }, readyTimeout) {
+		// The engine answers even when we stop waiting (the thread is
+		// quitting). An answer never taken leaves the engine's client
+		// library holding the user data folder until the process exits, so
+		// it is taken here and the controller it brings closed.
+		settle(func() bool { return done })
+		if got != 0 {
+			call(ptr(got), ctlClose)
+			release(ptr(got))
+		}
 		return errors.New("webview2: the controller was not created in time")
 	}
 	if ctlErr != nil {
@@ -180,6 +189,7 @@ func (v *View) newEnv() error {
 		return err
 	}
 	if !pumpUntil(func() bool { return done }, readyTimeout) {
+		settle(func() bool { return done }) // as in start
 		return errors.New("webview2: the environment was not created in time")
 	}
 	return envErr
@@ -263,7 +273,8 @@ func (v *View) closeController() {
 	v.wv, v.ctl = nil, nil
 }
 
-// Close ends the view.
+// Close ends the view. The engine's processes let go of the user data
+// folder shortly after, not by the time Close returns.
 func (v *View) Close() {
 	if v.closed {
 		return
@@ -443,4 +454,32 @@ func pumpUntil(done func() bool, timeout time.Duration) bool {
 		procMsgWaitForMultipleObjectsEx.Call(0, 0, uintptr(wait/time.Millisecond), qsAllInput, mwmoInputAvailable)
 	}
 	return true
+}
+
+// settleTimeout bounds settle.
+const settleTimeout = 5 * time.Second
+
+// settle pumps messages until done or settleTimeout: it lets the engine
+// finish an operation whose waiter gave up. A quit it meets (PeekMessage
+// returns WM_QUIT whatever its filter) is put back when it ends.
+func settle(done func() bool) {
+	const pmRemove, wmQuit = 1, 0x0012
+	deadline := time.Now().Add(settleTimeout)
+	var msg [48]byte
+	quit, code := false, uintptr(0)
+	for !done() && time.Now().Before(deadline) {
+		if r, _, _ := procPeekMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0, pmRemove); r != 0 {
+			if *(*uint32)(unsafe.Pointer(&msg[8])) == wmQuit {
+				quit, code = true, *(*uintptr)(unsafe.Pointer(&msg[16]))
+				continue
+			}
+			procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
+			procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
+			continue
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if quit {
+		procPostQuitMessage.Call(code)
+	}
 }

@@ -68,7 +68,7 @@ func open(t *testing.T, content fstest.MapFS, rec *recorder, f func(v *View)) {
 	runOnUI(t, func(hwnd windows.HWND) {
 		v, err := New(hwnd, Options{
 			LoaderPath:  loader,
-			UserDataDir: t.TempDir(),
+			UserDataDir: engineDir(t),
 			Content:     content,
 			StartPath:   "index.html",
 			OnMessage:   rec.on,
@@ -193,7 +193,7 @@ post('{"a":1}');
 }
 
 func TestUserDataDirWipedAtStart(t *testing.T) {
-	dir := t.TempDir()
+	dir := engineDir(t)
 	stale := dir + `\stale.txt`
 	if err := os.WriteFile(stale, []byte("old"), 0o600); err != nil {
 		t.Fatal(err)

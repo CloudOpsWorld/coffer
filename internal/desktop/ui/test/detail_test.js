@@ -1,7 +1,7 @@
 import { test, assert, eq, sleep } from "./harness.js";
 import { clear } from "../js/dom.js";
 import { renderDetail } from "../js/screens/detail.js";
-import { fakeBridge, fakeEvents, frames } from "./fake.js";
+import { fakeBridge, fakeEvents } from "./fake.js";
 
 const item = {
   id: "i1",
@@ -33,10 +33,12 @@ function button(row, label) {
   return [...row.querySelectorAll("button")].find((b) => b.textContent === label);
 }
 
+// reveal clicks Reveal and waits for the value: it is shown when the bridge
+// call's promise settles, which a zero timer follows. An animation frame
+// can come later than a test's short hide timer on a slow machine (CI).
 async function reveal(f, name) {
   button(field(f, name), "Reveal").click();
-  await sleep(5);
-  await frames(1);
+  await sleep(0);
 }
 
 const answers = { reveal: { value: "hunter2" }, copy: { clearsIn: 30 } };

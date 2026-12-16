@@ -96,7 +96,7 @@ func runUITests(t *testing.T) []uiResult {
 			uiResults = append(uiResults, m.uiResult)
 		}
 		runOnUI(t, func(hwnd windows.HWND) {
-			v, err = New(hwnd, Options{LoaderPath: repoLoader(t), UserDataDir: t.TempDir(), Content: content,
+			v, err = New(hwnd, Options{LoaderPath: repoLoader(t), UserDataDir: engineDir(t), Content: content,
 				StartPath: "test/test.html", OnMessage: onMessage})
 			if err != nil {
 				uiFailure = err.Error()

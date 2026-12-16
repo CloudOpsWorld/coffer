@@ -34,7 +34,7 @@ func testConfig(t *testing.T) Config {
 		Connect:     func() (bridge.Agent, error) { return nil, errors.New("no agent in this test") },
 		Events:      func() (EventSource, error) { return nil, errors.New("no agent in this test") },
 		LoaderPath:  loader,
-		UserDataDir: t.TempDir(),
+		UserDataDir: engineDir(t),
 		ShowError:   func(text string) { t.Errorf("error shown: %s", text) },
 	}
 }
@@ -55,7 +55,7 @@ func start(t *testing.T, cfg Config) *App {
 }
 
 func eventually(cond func() bool) bool {
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 		if cond() {
 			return true
 		}
@@ -67,7 +67,7 @@ func TestSingleInstance(t *testing.T) {
 	cfg := testConfig(t)
 	a := start(t, cfg)
 	cfg2 := cfg
-	cfg2.UserDataDir = t.TempDir()
+	cfg2.UserDataDir = engineDir(t)
 	if b, err := Start(cfg2); !errors.Is(err, ErrAlreadyRunning) {
 		if b != nil {
 			b.Quit()
