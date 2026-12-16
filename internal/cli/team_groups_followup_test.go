@@ -7,30 +7,29 @@ import (
 	"coffer/internal/agent"
 )
 
-// TestTeamGroupsKeyErrorNoCount (follow-up C1): a group whose key check
-// failed shows the error once, without a doubled "not checked", and no
-// admin-count warning next to it.
+// TestTeamGroupsKeyErrorNoCount (follow-up C1, review M3): a group whose
+// key check failed shows "key check failed" and no admin-count warning
+// next to it; a group past the check cap (KeyCapped) shows "key not
+// checked" and keeps the warning, which comes from the verified state.
 func TestTeamGroupsKeyErrorNoCount(t *testing.T) {
 	f := newFakeTeam()
 	f.data["team-groups"] = []agent.GroupInfo{
 		{ID: "01", Scope: "ops", Name: "capped", Members: []string{"ann"}, Approvers: 0, NeedK: 2,
-			KeyError: "not checked: more than 64 groups listed; name a scope"},
+			KeyError: "more than 64 groups listed; name a scope", KeyCapped: true},
 		{ID: "02", Scope: "ops", Name: "broken", Members: []string{"bob"}, Approvers: 1, NeedK: 2, KeyError: "refused: bad key"},
 	}
 	code, out, errOut := teamRun(t, f, true, "groups", "--keys")
 	if code != ExitOK {
 		t.Fatalf("exit %d %s", code, errOut)
 	}
-	for _, w := range []string{"key not checked: more than 64 groups listed; name a scope", "key not checked: refused: bad key"} {
+	for _, w := range []string{"key not checked: more than 64 groups listed; name a scope", "key check failed: refused: bad key",
+		"warning: 0 admins outside it, fewer than the 2"} {
 		if !strings.Contains(out, w) {
 			t.Errorf("groups lacks %q:\n%s", w, out)
 		}
 	}
-	if strings.Contains(out, "not checked: not checked") {
-		t.Errorf("the key error says \"not checked\" twice:\n%s", out)
-	}
-	if strings.Contains(out, "fewer than the") {
-		t.Errorf("a count warning next to a key error:\n%s", out)
+	if strings.Contains(out, "key not checked: refused") || strings.Count(out, "fewer than the") != 1 {
+		t.Errorf("a failed check read as not checked, or a count warning next to it:\n%s", out)
 	}
 }
 

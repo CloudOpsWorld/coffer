@@ -4171,10 +4171,11 @@ type GroupInfo struct {
 	Approvers int      `json:"approvers"`
 	NeedK     int      `json:"need_k"`
 	KeyReady  *bool    `json:"key_ready,omitempty"`
-	// KeyError says why KeyReady is not known for this group (the key
-	// could not be read, or more groups than maxGroupKeyChecks were
-	// listed).
-	KeyError string `json:"key_error,omitempty"`
+	// KeyError says why KeyReady is not known for this group: the key
+	// check failed, or (KeyCapped) it was not run because more groups
+	// than maxGroupKeyChecks were listed.
+	KeyError  string `json:"key_error,omitempty"`
+	KeyCapped bool   `json:"key_capped,omitempty"`
 }
 
 // maxGroupKeyChecks caps the GroupKey round trips of one team-groups
@@ -4227,7 +4228,7 @@ func (s *Server) opTeamGroups(ctx context.Context, r policy.Requester, q *Reques
 			}
 			if keys && (info.Member || client.IsAdminOf(st, me, sc)) {
 				if checks >= maxGroupKeyChecks {
-					info.KeyError = fmt.Sprintf("not checked: more than %d groups listed; name a scope", maxGroupKeyChecks)
+					info.KeyError, info.KeyCapped = fmt.Sprintf("more than %d groups listed; name a scope", maxGroupKeyChecks), true
 				} else {
 					checks++
 					_, err := ts.c.GroupKey(ctx, g.ID)

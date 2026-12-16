@@ -1320,9 +1320,10 @@ func teamPrintGroups(e *Env, l []agent.GroupInfo, keys bool) error {
 		fmt.Fprintf(e.Stdout, "    %s; %s outside it\n", in, countNoun(g.Approvers, "admin", "admins"))
 		if keys {
 			switch {
+			case g.KeyCapped:
+				fmt.Fprintf(e.Stdout, "    key not checked: %s\n", clean(g.KeyError))
 			case g.KeyError != "":
-				// The agent's own cap text starts "not checked:" already.
-				fmt.Fprintf(e.Stdout, "    key not checked: %s\n", strings.TrimPrefix(clean(g.KeyError), "not checked: "))
+				fmt.Fprintf(e.Stdout, "    key check failed: %s\n", clean(g.KeyError))
 			case g.KeyReady == nil:
 				fmt.Fprintln(e.Stdout, "    key: not shown to you")
 			case *g.KeyReady:
@@ -1331,9 +1332,10 @@ func teamPrintGroups(e *Env, l []agent.GroupInfo, keys bool) error {
 				fmt.Fprintln(e.Stdout, "    re-keying: a new grant waits for the new key")
 			}
 		}
-		// With a key error the error stands alone (follow-up C1): no
-		// count warning next to a group this listing could not check.
-		if g.NeedK > 0 && g.Approvers < g.NeedK && !(keys && g.KeyError != "") {
+		// A failed key check stands alone (follow-up C1): no count warning
+		// next to it. The cap (KeyCapped) keeps it: the count comes from
+		// the verified state, not the key check (review M3).
+		if g.NeedK > 0 && g.Approvers < g.NeedK && !(keys && g.KeyError != "" && !g.KeyCapped) {
 			fmt.Fprintf(e.Stdout, "    warning: %s outside it, fewer than the %d a grant to it needs "+
 				"(counted against the policy k; an older version's k may be higher)\n",
 				countNoun(g.Approvers, "admin", "admins"), g.NeedK)
