@@ -939,6 +939,7 @@ var allowed = map[class]map[uint16]bool{
 		proto.TypePropose: true, proto.TypePending: true, proto.TypeCoSignEntry: true, proto.TypeListItems: true,
 		proto.TypeInviteCancel: true, proto.TypeGetShare: true, proto.TypeGetGrant: true, proto.TypePendingGrants: true,
 		proto.TypeReshareJobs: true, proto.TypePostSubShares: true, proto.TypeGetSubShares: true, proto.TypePostShare: true,
+		proto.TypeGroupGrants: true, proto.TypeGetGroupKey: true,
 	},
 	classWitness: {
 		proto.TypeGetLog: true, proto.TypeGetHead: true, proto.TypeGetProofs: true, proto.TypeCoSign: true,
@@ -1050,6 +1051,10 @@ func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []b
 		resp, perr = s.getSubShares(ss, body)
 	case proto.TypePostShare:
 		perr = s.postShare(ss, body, now)
+	case proto.TypeGroupGrants:
+		resp, perr = s.groupGrants(ss, body, now)
+	case proto.TypeGetGroupKey:
+		resp, perr = s.getGroupKey(ss, body)
 	}
 	// A stranger session carries one attempt: a Bootstrap (which, if it
 	// succeeds, allows one AppendLog) or a JoinRequest; it ends after it
