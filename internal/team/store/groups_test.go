@@ -132,6 +132,16 @@ func TestGroupKeyLifecycle(t *testing.T) {
 	if gg := s.GroupGrants(testGroup); len(gg) != 2 || gg[0].ID != g1 || gg[1].ID != g2 || gg[0].Group != testGroup || !gg[0].Complete {
 		t.Fatalf("group grants: %+v", gg)
 	}
+	in := map[[16]byte]bool{testGroup: true}
+	if gg := s.GroupGrantsIn(in, [16]byte{}); len(gg) != 2 || gg[0].ID != g1 || gg[1].ID != g2 {
+		t.Fatalf("group grants in: %+v", gg)
+	}
+	if gg := s.GroupGrantsIn(in, g1); len(gg) != 1 || gg[0].ID != g2 {
+		t.Fatalf("group grants in after g1: %+v", gg)
+	}
+	if gg := s.GroupGrantsIn(map[[16]byte]bool{{0x77}: true}, [16]byte{}); len(gg) != 0 {
+		t.Fatalf("another group's grants: %+v", gg)
+	}
 	if err := s.CompleteGroupKey(testGroup, 0); err != nil {
 		t.Fatal(err)
 	}

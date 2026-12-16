@@ -1365,6 +1365,11 @@ func (s *Server) fetchW(ss *session, body []byte, now time.Time) ([]byte, *proto
 	if err != nil {
 		return nil, internal("fetch", err)
 	}
+	// An approver who joined the group since ends the grant for everyone
+	// (P3-6): said plainly, so the member knows to request again.
+	if g.Group != ([16]byte{}) && s.approverInGroup(apps, g.Group) {
+		return nil, proto.Errf(proto.CodeNoGrant, "fetch: the grant no longer applies: one of its approvers joined the group; request again")
+	}
 	if perr := s.validGrantOn(ver, apps, now, g.Complete); perr != nil {
 		return nil, perr
 	}

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -292,6 +293,9 @@ func TestGroupRequestOtherScope(t *testing.T) {
 	rid := f.storeGroupRequest(f.m1, gItem, devG)
 	perr, id := f.postGroupApproval(ver, f.f1, f.m1, rid, dk, 0)
 	f.wantCode(perr, proto.CodeRefused, "an approval of another scope's group request")
+	if perr.Msg != "approval: the request's group is not of the item's scope" {
+		t.Fatalf("message %q", perr.Msg)
+	}
 	if _, err := f.s.st.Grant(id); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("a refused approval was stored: %v", err)
 	}
@@ -687,4 +691,67 @@ func TestGetGroupKeyVisibility(t *testing.T) {
 	}
 	_, perr = f.getGroupKey(f.m2, oncall, proto.LatestRekey)
 	f.wantCode(perr, proto.CodeNotFound, "a removed member's GetGroupKey")
+	// An admin of another scope only is not an admin of the group's.
+	m4 := f.m4()
+	f.addMember(m4, "m4", "eng")
+	f.scopeAdmin(m4, "eng", true)
+	_, perr = f.getGroupKey(m4, oncall, proto.LatestRekey)
+	f.wantCode(perr, proto.CodeNotFound, "another scope's admin's GetGroupKey")
+}
+
+// TestGroupJobTypesNotAllowed (PF3-8): types 34 to 37 stay outside a
+// member's allowed types until their handlers exist (Task 7): the session
+// is closed with no response.
+func TestGroupJobTypesNotAllowed(t *testing.T) {
+	f, _, _ := groupFx(t, 1, true)
+	for _, typ := range []uint16{proto.TypeGroupJobs, proto.TypePutGroupKey, proto.TypePutGroupWraps, proto.TypePutRewraps} {
+		f.closed(f.sess(f.m1), typ, nil)
+	}
+}
+
+// TestGroupRequestTopTier (P3-1): a group request for a top item is
+// CodeNotImplemented. A top version cannot be put (AcceptVersion), so one
+// is stored directly.
+func TestGroupRequestTopTier(t *testing.T) {
+	f, ver, _ := groupFx(t, 1, true)
+	topItem := [16]byte{0x72}
+	tv := ver.Version
+	tv.ItemID, tv.Tier = topItem, items.TierTop
+	signed := wire.Sign(f.f1.Sign, items.DomainVersion, tv.Marshal())
+	if err := f.s.st.PutVersion(store.Version{TeamID: testTeam, ItemID: topItem, V: 1, Signed: signed.Marshal(), W: tv.W,
+		Def: ver.Def.Marshal()}, 0); err != nil {
+		t.Fatal(err)
+	}
+	s, _ := f.groupRequestSigned(f.m1, topItem, oncall)
+	f.refused(f.sess(f.m1), proto.TypePostRequest, proto.Reasoned{Signed: s.Marshal()}.Marshal(), proto.CodeNotImplemented)
+}
+
+// TestGroupApproverJoinedGroup (P3-6): an approver who joins the group
+// after approving ends the grant for every member, and FetchW says why.
+func TestGroupApproverJoinedGroup(t *testing.T) {
+	f, ver, gk := groupFx(t, 1, true)
+	id := f.groupGrant(ver, f.m1, gk, 0)
+	f.addMember(f.f1, "alice", "ops")
+	f.groupMembers(oncall, []*identity.Identity{f.f1}, nil)
+	_, perr := f.fetchW(f.m2, id)
+	f.wantCode(perr, proto.CodeNoGrant, "a grant whose approver joined the group")
+	if !strings.Contains(perr.Msg, "no longer applies") || !strings.Contains(perr.Msg, "approvers joined the group") {
+		t.Fatalf("message %q", perr.Msg)
+	}
+}
+
+// TestGroupRevokeByFormerRequester: the requester may revoke its group
+// grant after leaving the group and its scope (fail-safe: revoking only
+// takes access away).
+func TestGroupRevokeByFormerRequester(t *testing.T) {
+	f, ver, gk := groupFx(t, 1, true)
+	f.addMember(f.m1, "m1", "eng") // m1 stays a team member
+	id := f.groupGrant(ver, f.m1, gk, 0)
+	f.removeMember(f.m1, "ops")
+	f.ok(f.sess(f.m1), proto.TypeRevoke, proto.GrantID{ID: id}.Marshal())
+	if g, err := f.s.st.Grant(id); err != nil || !g.Revoked {
+		t.Fatalf("not revoked: %v", err)
+	}
+	_, perr := f.fetchW(f.m2, id)
+	f.wantCode(perr, proto.CodeRevoked, "a member after the former requester revoked")
 }

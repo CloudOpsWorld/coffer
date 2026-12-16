@@ -723,3 +723,22 @@ func (s *Store) GroupGrants(group [16]byte) []Grant {
 	slices.SortFunc(out, func(a, b Grant) int { return bytes.Compare(a.ID[:], b.ID[:]) })
 	return out
 }
+
+// GroupGrantsIn returns the metadata of the complete grants (revoked ones
+// included) to any group in groups whose id is above after, ascending by
+// id: one pass over the grants, and a sort of the ones it keeps.
+func (s *Store) GroupGrantsIn(groups map[[16]byte]bool, after [16]byte) []Grant {
+	if len(groups) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Grant
+	for id, m := range s.grants {
+		if m.complete && m.group != ([16]byte{}) && groups[m.group] && bytes.Compare(id[:], after[:]) > 0 {
+			out = append(out, m.grant(id))
+		}
+	}
+	slices.SortFunc(out, func(a, b Grant) int { return bytes.Compare(a.ID[:], b.ID[:]) })
+	return out
+}

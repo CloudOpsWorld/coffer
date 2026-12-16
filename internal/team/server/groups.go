@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"errors"
 	"slices"
 	"time"
@@ -50,7 +49,8 @@ func (s *Server) holdsGrant(id [32]byte, g store.Grant) bool {
 // s.cur, with its record: CodeGroupKeyPending when that rekey has no
 // complete key yet (P3-10), CodeNoGrant for a group that is not live. The
 // record is the one the store froze at that rekey (P3-9); it is decoded
-// and bound to the group, rekey and stored hash, not re-verified: any
+// and bound to the team, group, rekey, class (ClassMember: top is not
+// implemented, P3-1) and stored hash, not re-verified: any
 // removal of its generator raised the group's Rekey.
 func (s *Server) currentGroupKey(group [16]byte) (store.GroupKeyRec, groupkey.Key, *proto.Error) {
 	grp, ok := s.cur.Group(group)
@@ -70,7 +70,7 @@ func (s *Server) currentGroupKey(group [16]byte) (store.GroupKeyRec, groupkey.Ke
 		return store.GroupKeyRec{}, groupkey.Key{}, internal("group key", err)
 	}
 	k, err := groupkey.UnmarshalKey(sk.Body)
-	if err != nil || k.TeamID != s.cur.TeamID || k.GroupID != group || k.Rekey != grp.Rekey || k.Hash() != rec.KeyHash {
+	if err != nil || k.TeamID != s.cur.TeamID || k.GroupID != group || k.Rekey != grp.Rekey || k.Class != groupkey.ClassMember || k.Hash() != rec.KeyHash {
 		return store.GroupKeyRec{}, groupkey.Key{}, internal("group key", errors.New("a stored key that is not the record's"))
 	}
 	return rec, k, nil
@@ -120,25 +120,25 @@ func (s *Server) groupGrants(ss *session, body []byte, now time.Time) ([]byte, *
 		return nil, malformed("group grants", err)
 	}
 	limit := min(max(GroupGrantsPage, 1), proto.MaxGroupGrants)
-	var ids [][16]byte
+	mine := make(map[[16]byte]bool)
 	for _, gid := range s.cur.GroupsOf(ss.id) {
-		grp, ok := s.cur.Group(gid)
-		if !ok || !s.memberOfScope(ss.id, grp.Scope) {
-			continue
-		}
-		for _, g := range s.st.GroupGrants(gid) { // complete ones, revoked included
-			if g.Revoked || !g.Complete || now.Unix() >= g.NotAfter || bytes.Compare(g.ID[:], r.After[:]) <= 0 ||
-				s.st.CurrentV(g.ItemID) != g.V {
-				continue
-			}
-			ids = append(ids, g.ID)
+		if grp, ok := s.cur.Group(gid); ok && s.memberOfScope(ss.id, grp.Scope) {
+			mine[gid] = true
 		}
 	}
-	slices.SortFunc(ids, func(a, b [16]byte) int { return bytes.Compare(a[:], b[:]) })
-	ids = slices.Compact(ids) // one group per grant; kept strictly ascending regardless
-	out := proto.GroupGrantList{IDs: ids}
-	if len(ids) > limit {
-		out.IDs, out.More = ids[:limit], true
+	// One pass over the grants above After, ascending (revoked ones
+	// included: filtered here); it stops once one id past the page shows
+	// that more remain.
+	var out proto.GroupGrantList
+	for _, g := range s.st.GroupGrantsIn(mine, r.After) {
+		if g.Revoked || !g.Complete || now.Unix() >= g.NotAfter || s.st.CurrentV(g.ItemID) != g.V {
+			continue
+		}
+		if len(out.IDs) == limit {
+			out.More = true
+			break
+		}
+		out.IDs = append(out.IDs, g.ID)
 	}
 	return out.Marshal(), nil
 }
@@ -185,4 +185,16 @@ func (s *Server) getGroupKey(ss *session, body []byte) ([]byte, *proto.Error) {
 		}
 	}
 	return v.Marshal(), nil
+}
+
+// approverInGroup reports whether any of apps' approvers is a member of
+// the live group now (P3-6: such a grant no longer applies). An approval
+// that does not decode counts as no approver here: ValidGrant refuses it.
+func (s *Server) approverInGroup(apps []wire.Signed, group [16]byte) bool {
+	for _, sa := range apps {
+		if a, err := items.UnmarshalApproval(sa.Body); err == nil && s.cur.InGroup(group, a.Approver) {
+			return true
+		}
+	}
+	return false
 }
