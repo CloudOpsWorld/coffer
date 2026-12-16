@@ -74,24 +74,43 @@ type GroupJobDone struct {
 // and the keys it wrapped to newcomers (wrap jobs).
 type GroupJobResult struct{ Keys, Wraps []GroupJobDone }
 
-// GroupJobs runs this member's group key jobs (TypeGroupJobs), each
-// checked against the verified state first: a group that is not live
-// there, that does not hold this member, whose re-key count is not the
-// job's, or a wrap job naming a member who is not in the group, is
-// skipped until the next sync (audited). A key job fetches its From key
-// and this member's wrap of it, lists the group's grants (GroupGrants and
-// GetGrant) and keeps exactly those the server would still release
-// (ValidGrant on the verified state, no approver in the group, openable
-// at From); then, in one Keys.With, opens From, makes the new key
-// (groupkey.New), wraps it to every member of the verified state, checks
-// that its own wrap opens and re-wraps the kept grants (items.NewRewraps),
-// wiping both seeds; then it uploads the key, every wrap batch but the
-// last, the re-wraps, and the last batch. A wrap job opens this member's
-// wrap and wraps the key to the missing members. A replayed wrap or
-// re-wrap upload (CodeConflict) counts as stored. c.life is checked
-// between uploads: a lock ends it with ErrLocked. Only a connection
-// failure or a lock ends it with an error; what it did before is returned
-// either way.
+// GroupJobs runs this member's group key jobs (TypeGroupJobs), in rounds
+// on one connection: each round lists the jobs and runs them, until a
+// round does none or after maxGroupJobRounds. Each job is checked against
+// the verified state first (runGroupJob): a group that is not live there,
+// that does not hold this member, whose re-key count is not the job's, or
+// a wrap job naming a member who is not in the group, is skipped
+// (audited), as is a key job from a re-key count not below its own.
+//
+// A key job (keyJob) fetches its From key and this member's wrap of it,
+// lists the group's grants (GroupGrants and GetGrant) and keeps exactly
+// those the server would still release (ValidGrant on the verified state,
+// no approver in the group, openable at From); then, in one Keys.With,
+// opens From, makes the new key (groupkey.New), wraps it to every member
+// of the verified state, checks that its own wrap opens and re-wraps the
+// kept grants (items.NewRewraps), wiping both seeds. Then it uploads the
+// key, a first wrap batch led by this member's own wrap, the middle
+// batches, the re-wraps, and the last batch (the key completes with it).
+//
+// A wrap job (wrapJob) opens this member's wrap of the key at the job's
+// re-key count and wraps the key to the missing members. When the key is
+// this member's own attempt, not complete, and the job names a From key
+// (a key job cut short), it first resumes the re-wraps from From, planned
+// as keyJob plans them; an attempt whose re-wraps this GroupJobs uploaded
+// already is not planned again (rewrapsDone).
+//
+// A replayed wrap or re-wrap upload (CodeConflict) counts as stored.
+// c.life is checked between uploads: a lock ends it with ErrLocked.
+//
+// A refusal a lagging verified state could explain (stateLag: a job at a
+// newer re-key count, or naming a member or group the state does not
+// have, or a key by someone not in it) is not audited at first: after the
+// rounds the state is refreshed once and the rounds run again on the new
+// state, where what persists is audited as refused (follow-up D2). If the
+// refresh fails, each such refusal is audited with the refresh's error.
+//
+// Only a connection failure or a lock ends it with an error; what it did
+// before is returned either way.
 func (c *Client) GroupJobs(ctx context.Context) (GroupJobResult, error) {
 	var res GroupJobResult
 	st := c.State()
@@ -99,7 +118,35 @@ func (c *Client) GroupJobs(ctx context.Context) (GroupJobResult, error) {
 		return res, ErrNoHead
 	}
 	moved := rewrapsDone{}
-	err := c.do(ctx, func(s *session) error {
+	lagged, err := c.groupJobRounds(ctx, st, moved, &res, false)
+	if len(lagged) > 0 {
+		var rerr error
+		if err == nil && c.life.Err() == nil {
+			rerr = c.refresh(ctx)
+		}
+		switch {
+		case err == nil && rerr == nil:
+			_, err = c.groupJobRounds(ctx, c.State(), moved, &res, true)
+		default:
+			for _, l := range lagged {
+				if rerr != nil {
+					l = lagNote(l, rerr)
+				}
+				c.audit(Event{Kind: "team-group-key", Decision: "refused", Detail: l.Error()})
+			}
+		}
+	}
+	if c.life.Err() != nil {
+		return res, ErrLocked
+	}
+	return res, err
+}
+
+// groupJobRounds is GroupJobs' rounds on st, adding what it did to res.
+// Unless final, a refusal a lagging state could explain is returned in
+// lagged, not audited; when final, its after error is audited.
+func (c *Client) groupJobRounds(ctx context.Context, st *teamlog.State, moved rewrapsDone, res *GroupJobResult, final bool) (lagged []error, err error) {
+	err = c.do(ctx, func(s *session) error {
 		for range maxGroupJobRounds {
 			b, err := s.callIO(proto.TypeGroupJobs, nil)
 			if err != nil {
@@ -115,6 +162,13 @@ func (c *Client) GroupJobs(ctx context.Context) (GroupJobResult, error) {
 					return ErrLocked
 				}
 				done, err := s.runGroupJob(st, j, moved)
+				if after, lag := stateLag(err); lag && !fatalIO(err) {
+					if !final {
+						lagged = append(lagged, err)
+						continue
+					}
+					err = after
+				}
 				switch {
 				case fatalIO(err):
 					return err
@@ -132,10 +186,7 @@ func (c *Client) GroupJobs(ctx context.Context) (GroupJobResult, error) {
 		}
 		return nil
 	})
-	if c.life.Err() != nil {
-		return res, ErrLocked
-	}
-	return res, err
+	return lagged, err
 }
 
 // attemptRef names one attempt at a group's key: the group, the re-key
@@ -163,12 +214,20 @@ func (s *session) runGroupJob(st *teamlog.State, j proto.GroupJob, moved rewraps
 	skip := func(format string, a ...any) error {
 		return fmt.Errorf("%w: group %x rekey %d: %s", errGroupSkip, j.Group[:4], j.Rekey, fmt.Sprintf(format, a...))
 	}
+	// A mismatch a state older than the server's could explain: GroupJobs
+	// refreshes the state and looks again (D2); what persists is skipped.
+	lag := func(format string, a ...any) error {
+		e := skip(format, a...)
+		return &lagErr{err: e, after: e}
+	}
 	g, ok := st.Group(j.Group)
 	switch {
 	case !ok:
-		return done, skip("not a live group in the verified state")
+		return done, lag("not a live group in the verified state")
 	case !g.Members[me]:
-		return done, skip("this member is not in the group")
+		return done, lag("this member is not in the group")
+	case j.Rekey > g.Rekey:
+		return done, lag("the verified state's re-key count is %d", g.Rekey)
 	case j.Rekey != g.Rekey:
 		return done, skip("the verified state's re-key count is %d", g.Rekey)
 	}
@@ -178,7 +237,7 @@ func (s *session) runGroupJob(st *teamlog.State, j proto.GroupJob, moved rewraps
 		}
 		for _, m := range j.Missing {
 			if _, ok := st.Members[m]; !ok || !g.Members[m] {
-				return done, skip("the job names %x, who is not in the group", m[:8])
+				return done, lag("the job names %x, who is not in the group", m[:8])
 			}
 		}
 		return s.wrapJob(st, g, j, done, moved)

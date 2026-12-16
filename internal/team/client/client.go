@@ -1725,9 +1725,10 @@ func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
 	var minV uint64
 	// Each round that goes on drops one grant from the cache: at most one
 	// round per grant held, and one more.
+	refreshed := false
 	for n := len(c.cfg.Cache.List()); ; n-- {
 		var v uint64
-		out, gone, err := c.useGrant(ctx, item, minV, &v)
+		out, gone, err := c.useGrant(ctx, item, minV, &v, &refreshed)
 		switch {
 		case err == nil:
 			return out, nil
@@ -1747,8 +1748,10 @@ func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
 // useGrant is one attempt of Use with the grant it picks among those of
 // version minV or later; it sets *picked to the picked grant's version.
 // gone reports that the server refused that grant for good and it was
-// dropped from the cache.
-func (c *Client) useGrant(ctx context.Context, item [16]byte, minV uint64, picked *uint64) (*Opened, bool, error) {
+// dropped from the cache. A group key refusal a lagging state could
+// explain (stateLag) refreshes the state once per Use (*refreshed) and
+// picks again on the new state, before any W is fetched (follow-up D2).
+func (c *Client) useGrant(ctx context.Context, item [16]byte, minV uint64, picked *uint64, refreshed *bool) (*Opened, bool, error) {
 	st := c.State()
 	if st == nil {
 		return nil, false, ErrNoHead
@@ -1825,6 +1828,17 @@ func (c *Client) useGrant(ctx context.Context, item [16]byte, minV uint64, picke
 		if pick.Group != ([16]byte{}) {
 			wipeA = wipeSeed
 			if gop, blame, err = c.groupGrantKey(ctx, st, ver, grant); err != nil {
+				after, lag := stateLag(err)
+				switch {
+				case lag && *refreshed:
+					return nil, false, after
+				case lag:
+					*refreshed = true
+					if rerr := c.refreshForLag(ctx, err); rerr != nil {
+						return nil, false, rerr
+					}
+					return c.useGrant(ctx, item, minV, picked, refreshed)
+				}
 				return nil, false, err
 			}
 		}
@@ -2491,20 +2505,10 @@ func (c *Client) PrepareApprove(ctx context.Context, b []byte) (PendingRequest, 
 			return c.refuseMine(&pr)
 		})
 	}
-	err = prepare()
-	if _, lag := stateLag(err); lag {
-		// The group key may be by a member this state does not have yet
-		// (checkNonMemberKey): refresh the state and prepare once more;
-		// what persists is refused.
-		if rerr := c.refresh(ctx); rerr != nil {
-			return pr, err
-		}
-		if err = prepare(); err != nil {
-			if after, lag := stateLag(err); lag {
-				err = after
-			}
-		}
-	}
+	// The group key may be by a member this state does not have yet
+	// (checkNonMemberKey): refresh the state and prepare once more; what
+	// persists is refused. prepare reads the state itself.
+	err = c.lagOnce(ctx, func(*teamlog.State) error { return prepare() })
 	return pr, err
 }
 

@@ -204,9 +204,9 @@ func (s *session) groupKey(st *teamlog.State, group [16]byte, rekey uint32, pin 
 
 // lagErr is a refusal that a verified state older than the server's could
 // explain: err is what it means on this state, after what it means if it
-// persists once the state is brought up to date. GroupKey and
-// PrepareApprove refresh the state and try once more (stateLag); other
-// callers see err.
+// persists once the state is brought up to date. GroupKey, PrepareApprove,
+// Use and GroupJobs refresh the state and try once more (stateLag,
+// lagOnce; follow-up D2).
 type lagErr struct{ err, after error }
 
 func (e *lagErr) Error() string { return e.err.Error() }
@@ -220,6 +220,46 @@ func stateLag(err error) (error, bool) {
 		return le.after, true
 	}
 	return nil, false
+}
+
+// refreshForLag brings the verified state up to date after lagged, a
+// refusal a lagging state could explain (stateLag). A refresh that fails
+// keeps lagged, with the refresh's error noted; both stay matchable with
+// errors.Is (follow-up D1).
+func (c *Client) refreshForLag(ctx context.Context, lagged error) error {
+	if rerr := c.refresh(ctx); rerr != nil {
+		return lagNote(lagged, rerr)
+	}
+	return nil
+}
+
+// lagNote is lagged with the failure of the refresh that was to check it
+// again (rerr) noted; both match with errors.Is.
+func lagNote(lagged, rerr error) error {
+	return fmt.Errorf("%w (bringing the team state up to date to check again failed: %w)", lagged, rerr)
+}
+
+// lagOnce runs try on the verified state. When it fails with a refusal a
+// lagging state could explain (stateLag), the state is refreshed and try
+// runs once more on the new one, where a lag that persists is its after
+// error (refused).
+func (c *Client) lagOnce(ctx context.Context, try func(st *teamlog.State) error) error {
+	st := c.State()
+	if st == nil {
+		return ErrNoHead
+	}
+	err := try(st)
+	if _, lag := stateLag(err); !lag {
+		return err
+	}
+	if rerr := c.refreshForLag(ctx, err); rerr != nil {
+		return rerr
+	}
+	err = try(c.State())
+	if after, lag := stateLag(err); lag {
+		return after
+	}
+	return err
 }
 
 // checkNonMemberKey classifies a key record of group g (uk, signed as sk)
@@ -324,32 +364,20 @@ func (s *session) currentGroupKey(st *teamlog.State, group [16]byte) (groupkey.K
 // does not have yet: the state is refreshed and the key checked once more,
 // and refused (ErrRefused) if that persists.
 func (c *Client) GroupKey(ctx context.Context, group [16]byte) (groupkey.Key, error) {
-	st := c.State()
-	if st == nil {
-		return groupkey.Key{}, ErrNoHead
-	}
 	var k groupkey.Key
-	try := func(st *teamlog.State) error {
+	// The key may be by a member this state does not have yet: bring the
+	// state up to date and look again; what persists is refused.
+	err := c.lagOnce(ctx, func(st *teamlog.State) error {
 		return c.do(ctx, func(s *session) error {
 			var err error
 			k, err = s.currentGroupKey(st, group)
 			return err
 		})
+	})
+	if err != nil {
+		return groupkey.Key{}, err
 	}
-	err := try(st)
-	if _, lag := stateLag(err); lag {
-		// The key may be by a member this state does not have yet: bring
-		// the state up to date and look again; what persists is refused.
-		if rerr := c.refresh(ctx); rerr != nil {
-			return groupkey.Key{}, err
-		}
-		if err = try(c.State()); err != nil {
-			if after, lag := stateLag(err); lag {
-				err = after
-			}
-		}
-	}
-	return k, err
+	return k, nil
 }
 
 // groupOpen is what a group grant's a_v is rebuilt from: the verified key
