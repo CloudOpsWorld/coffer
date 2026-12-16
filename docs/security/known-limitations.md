@@ -3091,11 +3091,12 @@ What each rule rests on:
 - **A lagging client is not told it was attacked.** When a group key is
   signed by someone who is not a member in the client's verified state,
   the client refreshes its state once before it refuses the key (a member
-  added since its last sync may have made it). The approve path and
-  `coffer team groups --keys` refresh; a use, a wrap job and a re-wrap
-  plan do not, so a member whose state predates a newcomer's first key
-  can get one spurious refusal until its next sync (the agent syncs before
-  its jobs). A key signed by someone who was never in the team, or a
+  added since its last sync may have made it). The approve path,
+  `coffer team groups --keys`, a use and the background key jobs all do
+  so; the jobs also refresh once for a job at a newer re-key count, or
+  naming a group or member their state does not have yet. If that refresh
+  fails, the refusal is reported with the refresh's error. A key signed by
+  someone who was never in the team, or a
   departed member's id with a bad signature, is always refused. The same
   holds for an older wrap or re-wrap: when its signer has left the team,
   the signature is checked against the key history of the verified log,
@@ -3143,7 +3144,11 @@ never stored (P3-12).
   start lies in the future (a clock set back) counts as expired (T7-5).
 - **Stall windows of up to an hour.** If the generator's vault locks
   right after its key upload, before its own wrap, the attempt has nothing
-  to resume from and waits out `GroupKeyLife`. A group of one member whose
+  to resume from and waits out `GroupKeyLife`: the new private half was
+  never stored (P3-12), the lock closes the connection, and the server
+  cannot tell a lost attempt from one whose uploads are still on the way
+  (from another device of the same member, say), so it does not abandon
+  it early. A group of one member whose
   job is cut short during the re-wraps also waits out `GroupKeyLife`: no
   member is missing a wrap, so the server lists no wrap job to resume it.
 - **A malicious member can disrupt the group, not read more than a
