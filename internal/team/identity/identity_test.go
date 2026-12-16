@@ -3,6 +3,7 @@ package identity
 import (
 	"bytes"
 	"crypto/ed25519"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -170,5 +171,30 @@ func TestUnmarshalPublicRefusesWeakSignKey(t *testing.T) {
 		if _, err := UnmarshalPublic(q.Marshal()); err == nil {
 			t.Errorf("UnmarshalPublic accepted weak key %x", k)
 		}
+	}
+}
+
+// TestOpenSeed: OpenSeed with an identity's seed is Open; another seed
+// cannot open it.
+func TestOpenSeed(t *testing.T) {
+	id := newID(t, 1)
+	sealed, err := SealTo(id.Public().Enc, "info-s", []byte("seeded"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := id.Open("info-s", sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := OpenSeed(id.EncSeed, "info-s", sealed)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("OpenSeed: %q %v, want %q", got, err, want)
+	}
+	other := newID(t, 2)
+	if _, err := OpenSeed(other.EncSeed, "info-s", sealed); !errors.Is(err, ErrOpen) {
+		t.Fatalf("wrong seed: %v, want ErrOpen", err)
+	}
+	if _, err := OpenSeed(id.EncSeed, "info-s", sealed[:10]); !errors.Is(err, ErrOpen) {
+		t.Fatalf("short: %v, want ErrOpen", err)
 	}
 }

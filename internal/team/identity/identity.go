@@ -166,10 +166,17 @@ func SealTo(recipientEnc []byte, info string, plain []byte) ([]byte, error) {
 
 // Open decrypts a SealTo output addressed to this identity.
 func (id *Identity) Open(info string, sealed []byte) ([]byte, error) {
+	return OpenSeed(id.EncSeed, info, sealed)
+}
+
+// OpenSeed decrypts a SealTo output addressed to the X-Wing key of seed (an
+// identity's EncSeed or a group key's seed). A seal it cannot open is
+// ErrOpen; a seed that is not 32 bytes is xwing's error.
+func OpenSeed(seed []byte, info string, sealed []byte) ([]byte, error) {
 	if len(sealed) < xwing.CiphertextSize+nonceSize+16 {
 		return nil, ErrOpen
 	}
-	k, err := xwing.NewKeyFromSeed(id.EncSeed)
+	k, err := xwing.NewKeyFromSeed(seed)
 	if err != nil {
 		return nil, err
 	}
