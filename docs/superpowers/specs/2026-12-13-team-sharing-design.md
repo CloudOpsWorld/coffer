@@ -577,10 +577,10 @@ write to it. "Admins of the scope" includes team admins.
 |---|---|
 | Create the team (first entry) | **2 founding team admins**, who first compare each other's identity fingerprints in person *(builder check Q2)* |
 | Add or remove a member | 2 admins of the member's scope, each having compared the newcomer's fingerprint themselves (§9.2) |
-| Add or remove a group member; create or delete a group | 2 admins of the group's scope |
+| Add or remove a group member; create or delete a group | 2 admins of the group's scope. Adding members needs max(2, the scope's highest `standard` or `sensitive` `k`) of them (§20, P3-20) |
 | Add or remove a scope admin | 2 team admins |
 | Add or remove a team admin | 2 team admins. A team can never have fewer than 2. |
-| Create, rename, split or delete a scope | 2 team admins |
+| Create, rename, split or delete a scope | 2 team admins. A scope with a live group cannot be deleted (§20, P3-11) |
 | Approval-policy changes (§6.5) | 2 team admins (with security keys when weakening) |
 | The node set and shard map (§10.6) | 2 team admins |
 | Witness keys and the witness quorum (§9.3) | 2 team admins (with security keys when lowering the quorum); the quorum is never below 1 |
@@ -868,7 +868,8 @@ per-use step whose cost grows with the team's size *(designer's call)*:
   co-signed tree heads. Sync fetches only what changed since the client's
   last tree head and mailbox cursor.
 - **Groups** have one X-Wing key pair each, whose private half is wrapped
-  to every member.
+  to every member. Only a member's agent makes the key, wraps it and
+  re-wraps shares to it (§20, P3-4).
   - A grant to a group delivers each approver's share once, to the group
     key. So a grant to 50 000 people costs the same as a grant to one.
   - Removing a member makes a new group key, with one wrap per remaining
@@ -1090,7 +1091,7 @@ fixed or documented as rulings.
 | # | Question | Resolution |
 |---|---|---|
 | 1 | Two-person rule: cryptographic or server? | §6.3 states the class of every rule. `k` is a flexible setting (§6.5): `top` defaults to 2 (cryptographic against an admin plus the server); other tiers default to 1 (the owner's rule), and a team may raise them. |
-| 2 | One person acting as two admins | Two founders with mutual fingerprint checks; both join signers check the newcomer themselves; groups need 2 admins; approvers may not be in the grantee group. |
+| 2 | One person acting as two admins | Two founders with mutual fingerprint checks; both join signers check the newcomer themselves; groups need 2 admins; approvers may not be in the grantee group. Amended by plan 3 (§20, P3-20): adding group members needs as many admins as the scope's highest `k`, at least 2. |
 | 3 | `s` fixed per item, so "never cached" did not hold | Every edit or rotation is a new version with new keys; the claim is restated in §6.4 and §13. |
 | 4 | Who creates keys for new versions | The creator or editor generates `D` and `a`; the server only stores `W`; uploads need a valid `use+edit` grant or §9.1 rights. |
 | 5 | Opt-in did not fit the items-v2 lock format | The lock-set format (§8.1); escrow copy on the shard; the opener combines the shares and the set is re-keyed afterwards; re-split after admin changes. |

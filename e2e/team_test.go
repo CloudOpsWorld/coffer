@@ -961,8 +961,10 @@ func TestTeamThresholdE2E(t *testing.T) {
 }
 
 // teamGroupWait bounds each wait for a group member's agent to finish a
-// background job (the key job, a re-key, a wrap job): about three sync
-// intervals of teamAdminSync, with room for a slow (-race) run.
+// background job (the key job, a re-key, a wrap job). A job normally
+// completes within one to three sync intervals of teamAdminSync (2-8 s
+// were seen, also under -race); the bound is generous so that a slow,
+// loaded (-race) run does not fail on timing alone.
 const teamGroupWait = 4 * time.Minute
 
 var (
@@ -1059,6 +1061,8 @@ func waitGroupKey(t *testing.T, m *machine, ref string, rekey int) {
 //     members and one empty group.
 //   - Step 9: plan 2 allows k up to the scope's admins minus one, so k = 3
 //     needs four admins: C and D join ops and become team admins.
+//   - Steps 3, 6 and 7 wait up to teamGroupWait (4 min), not three sync
+//     intervals, for the members' background jobs.
 func TestTeamGroupE2E(t *testing.T) {
 	srv := newTeamServer(t)
 	wit := newWitness(t)
