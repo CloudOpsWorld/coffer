@@ -378,6 +378,18 @@ func TestCompleteGroupKeyCrash(t *testing.T) {
 	if !errors.Is(err, errCrash) {
 		t.Fatalf("hook not reached: %v", err)
 	}
+	if err := s.AbandonGroupKey(testGroup, 9); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("abandoning a missing rekey: %v", err)
+	}
+	if err := s.CompleteGroupKey(testGroup, 9); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("completing a missing rekey: %v", err)
+	}
+	if _, err := s.AddApproval([16]byte{77}, grantMeta0(2000), StoredApproval{Signed: signedBy(t, "a")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutRewraps([16]byte{77}, 1, [][]byte{[]byte("x")}); !errors.Is(err, ErrNotFound) { // a personal grant
+		t.Fatalf("re-wraps of a personal grant: %v", err)
+	}
 	s.Close()
 	s = open(t, dir, k)
 	defer s.Close()
@@ -485,5 +497,82 @@ func TestGroupFileCaps(t *testing.T) {
 	defer s2.Close()
 	if len(s2.GroupWrapped(testGroup, 0)) != 256 {
 		t.Fatal("a full batch did not reload")
+	}
+}
+
+// TestGroupWritesAfterRename: a write that fails after its rename left the
+// file in place; the store indexes it, so a retry never overwrites a batch,
+// a key or a mark.
+func TestGroupWritesAfterRename(t *testing.T) {
+	dir, k := t.TempDir(), key32(t)
+	s := open(t, dir, k)
+	defer func() { s.Close() }()
+	crashAtRename := func() {
+		testHook = func(p string, _ *os.File, _ string) error {
+			if p == pointRename {
+				return errCrash
+			}
+			return nil
+		}
+	}
+	crashAtRename()
+	err := s.PutGroupKey(testGroup, keyRec(0, 1))
+	testHook = nil
+	if !errors.Is(err, errCrash) {
+		t.Fatalf("hook not reached: %v", err)
+	}
+	if err := s.PutGroupKey(testGroup, keyRec(0, 2)); !errors.Is(err, ErrExists) {
+		t.Fatalf("a retry over a key in place: %v", err)
+	}
+	if got, err := s.GroupKey(testGroup, 0); err != nil || got.KeyHash != [32]byte{1} {
+		t.Fatalf("key: %+v %v", got, err)
+	}
+	crashAtRename()
+	n, err := s.PutGroupWraps(testGroup, 0, [32]byte{1}, wrapsOf(1, 2))
+	testHook = nil
+	if !errors.Is(err, errCrash) || n != 2 {
+		t.Fatalf("batch: %d %v", n, err)
+	}
+	if n, err := s.PutGroupWraps(testGroup, 0, [32]byte{1}, wrapsOf(1, 2, 3)); err != nil || n != 1 {
+		t.Fatalf("retry: %d %v", n, err)
+	}
+	for m := byte(1); m <= 3; m++ {
+		if w, err := s.GroupWrap(testGroup, 0, [32]byte{m}); err != nil || !bytes.Equal(w, []byte{m, 0xaa}) {
+			t.Fatalf("wrap %d: %q %v", m, w, err)
+		}
+	}
+	if c := s.GroupWrapCount(testGroup, 0); c != 3 || !s.HasGroupWrap(testGroup, 0, [32]byte{3}) || s.HasGroupWrap(testGroup, 0, [32]byte{4}) {
+		t.Fatalf("count %d", c)
+	}
+	crashAtRename()
+	err = s.CompleteGroupKey(testGroup, 0)
+	testHook = nil
+	if !errors.Is(err, errCrash) {
+		t.Fatalf("complete: %v", err)
+	}
+	if lk, err := s.LatestGroupKey(testGroup); err != nil || !lk.Complete {
+		t.Fatalf("mark in place but not indexed: %+v %v", lk, err)
+	}
+}
+
+// TestGroupUnknownFileCorrupt: a stray file in a rekey directory, or the
+// reserved rekey, is ErrCorrupt at Open.
+func TestGroupUnknownFileCorrupt(t *testing.T) {
+	for name, mut := range map[string]func(s *Store){
+		"stray file": func(s *Store) { os.WriteFile(filepath.Join(s.rekeyDir(testGroup, 0), "junk"), []byte{1}, 0o600) },
+		"reserved rekey": func(s *Store) {
+			os.Rename(s.rekeyDir(testGroup, 0), filepath.Join(s.groupDir(testGroup), num(0xffffffff)))
+		},
+	} {
+		dir, k := t.TempDir(), key32(t)
+		s := open(t, dir, k)
+		if err := s.PutGroupKey(testGroup, keyRec(0, 1)); err != nil {
+			t.Fatal(err)
+		}
+		mut(s)
+		s.Close()
+		if _, err := Open(dir); !errors.Is(err, ErrCorrupt) {
+			t.Errorf("%s: Open: %v", name, err)
+		}
 	}
 }

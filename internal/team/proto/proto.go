@@ -1272,6 +1272,9 @@ func UnmarshalGrantView(b []byte) (GrantView, error) {
 	if d.Err() == nil && n > items.MaxShares {
 		return GrantView{}, wire.ErrTooLong
 	}
+	if d.Err() == nil && n == 0 && r.RewrapRekey != 0 {
+		return GrantView{}, errRewrapRekey // a rekey with no re-wraps
+	}
 	for i := uint32(0); i < n && d.Err() == nil; i++ {
 		w := d.Bytes(items.MaxSignedRewrap)
 		if d.Err() == nil && len(w) == 0 {
@@ -1377,6 +1380,9 @@ const (
 	maxSubShareList  = 4 + items.MaxShares*(4+items.MaxSignedSubShare)
 	getSubSharesSize = 16 + 8 + 4
 )
+
+// errRewrapRekey: a GrantView names a re-wrap rekey but carries no re-wraps.
+var errRewrapRekey = errors.New("proto: re-wrap rekey without re-wraps")
 
 // errSendersOrder: a Job's senders are not in strictly ascending order.
 var errSendersOrder = errors.New("proto: senders not in strictly ascending order")

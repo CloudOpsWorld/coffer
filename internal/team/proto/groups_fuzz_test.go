@@ -114,13 +114,21 @@ func TestGroupMessagesStrict(t *testing.T) {
 			t.Errorf("job kind %d accepted", k)
 		}
 	}
-	l := GroupJobList{Jobs: []GroupJob{{Kind: GroupJobWrap, Missing: make([][32]byte, MaxWrapBatch+1)}}}
+	l := GroupJobList{Jobs: []GroupJob{{Kind: GroupJobWrap, Missing: ascending(MaxWrapBatch + 1)}}}
 	if _, err := UnmarshalGroupJobList(l.Marshal()); err == nil {
 		t.Error("a Missing list over MaxWrapBatch accepted")
 	}
-	l = GroupJobList{Jobs: []GroupJob{{Kind: GroupJobWrap, Missing: make([][32]byte, MaxWrapBatch)}}}
+	l = GroupJobList{Jobs: []GroupJob{{Kind: GroupJobWrap, Missing: ascending(MaxWrapBatch)}}}
 	if _, err := UnmarshalGroupJobList(l.Marshal()); err != nil {
 		t.Errorf("a Missing list at MaxWrapBatch: %v", err)
+	}
+	for name, miss := range map[string][][32]byte{"unsorted": {{2}, {1}}, "duplicate": {{1}, {1}}} {
+		if _, err := UnmarshalGroupJobList(GroupJobList{Jobs: []GroupJob{{Kind: GroupJobWrap, Missing: miss}}}.Marshal()); err == nil {
+			t.Errorf("%s missing members accepted", name)
+		}
+	}
+	if _, err := UnmarshalGroupJobList(GroupJobList{Jobs: []GroupJob{{Kind: GroupJobKey, Missing: [][32]byte{{1}}}}}.Marshal()); err == nil {
+		t.Error("a key job with missing members accepted")
 	}
 	over2 := GroupJobList{}
 	for range MaxGroupJobs + 1 {
@@ -158,6 +166,12 @@ func TestGroupMessagesStrict(t *testing.T) {
 		}
 	}
 	// A key view needs a key, and its flag is 0 or 1.
+	if _, err := UnmarshalGroupKeyView(GroupKeyView{Key: make([]byte, groupkey.MaxSignedKey+1)}.Marshal()); err == nil {
+		t.Error("an oversized key accepted")
+	}
+	if _, err := UnmarshalGroupKeyView(GroupKeyView{Key: []byte("k"), Wrap: make([]byte, groupkey.MaxSignedWrap+1)}.Marshal()); err == nil {
+		t.Error("an oversized wrap accepted")
+	}
 	if _, err := UnmarshalGroupKeyView(GroupKeyView{}.Marshal()); err == nil {
 		t.Error("a key view without a key accepted")
 	}
@@ -185,6 +199,10 @@ func TestGrantViewRewraps(t *testing.T) {
 	if err != nil || got.RewrapRekey != 3 || len(got.Rewraps) != 2 {
 		t.Fatalf("round trip: %+v %v", got, err)
 	}
+	v.Rewraps = nil // a rekey with no re-wraps
+	if _, err := UnmarshalGrantView(v.Marshal()); err == nil {
+		t.Error("a re-wrap rekey without re-wraps accepted")
+	}
 	for name, rw := range map[string][][]byte{
 		"too many":  make([][]byte, items.MaxShares+1),
 		"oversized": {make([]byte, items.MaxSignedRewrap+1)},
@@ -200,4 +218,13 @@ func TestGrantViewRewraps(t *testing.T) {
 			t.Errorf("%s re-wraps accepted", name)
 		}
 	}
+}
+
+// ascending returns n distinct member ids in ascending order.
+func ascending(n int) [][32]byte {
+	out := make([][32]byte, n)
+	for i := range out {
+		out[i] = [32]byte{byte(i >> 8), byte(i)}
+	}
+	return out
 }

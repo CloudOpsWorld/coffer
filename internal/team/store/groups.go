@@ -69,8 +69,15 @@ type GroupKeyRef struct {
 // groupKeyState is the in-memory index of one rekey of a group.
 type groupKeyState struct {
 	rec   GroupKeyRec
-	wraps map[[32]byte]int // member -> batch number
-	next  int              // lowest unused batch number
+	wraps map[[32]byte]wrapLoc // member -> where its wrap is stored
+	next  int                  // lowest unused batch number
+}
+
+// wrapLoc is where a member's signed wrap lies: batch file number, and the
+// offset and length of the wrap bytes in it, so GroupWrap reads only them.
+type wrapLoc struct {
+	batch    int
+	off, len int
 }
 
 type groupState struct{ keys map[uint32]*groupKeyState }
@@ -129,14 +136,28 @@ func encodeWrapBatch(wraps map[[32]byte][]byte) []byte {
 	return e.Out()
 }
 
-// decodeWrapBatch reads a batch file: 1 to MaxWrapBatch members, strictly
-// ascending, each with a non-empty wrap.
-func decodeWrapBatch(b []byte) (members [][32]byte, wraps [][]byte, err error) {
+// wrapLocs is where encodeWrapBatch puts each member's wrap.
+func wrapLocs(batch int, wraps map[[32]byte][]byte) map[[32]byte]wrapLoc {
+	out := make(map[[32]byte]wrapLoc, len(wraps))
+	off := 4
+	for _, m := range sortedKeys(wraps) {
+		off += 32 + 4
+		out[m] = wrapLoc{batch: batch, off: off, len: len(wraps[m])}
+		off += len(wraps[m])
+	}
+	return out
+}
+
+// decodeWrapBatch reads batch file number batch: 1 to MaxWrapBatch
+// members, strictly ascending, each with a non-empty wrap; it returns where
+// each wrap lies.
+func decodeWrapBatch(batch int, b []byte) (members [][32]byte, locs []wrapLoc, err error) {
 	d := wire.NewDec(b, maxWrapBatchFile)
 	n := d.U32()
 	if n == 0 || n > proto.MaxWrapBatch {
 		return nil, nil, ErrCorrupt
 	}
+	off := 4
 	for i := uint32(0); i < n && d.Err() == nil; i++ {
 		var m [32]byte
 		copy(m[:], d.Fixed(32))
@@ -145,12 +166,13 @@ func decodeWrapBatch(b []byte) (members [][32]byte, wraps [][]byte, err error) {
 			return nil, nil, ErrCorrupt
 		}
 		members = append(members, m)
-		wraps = append(wraps, w)
+		locs = append(locs, wrapLoc{batch: batch, off: off + 32 + 4, len: len(w)})
+		off += 32 + 4 + len(w)
 	}
 	if err := d.Done(); err != nil {
 		return nil, nil, ErrCorrupt
 	}
-	return members, wraps, nil
+	return members, locs, nil
 }
 
 func encodeRewraps(signed [][]byte) []byte {
@@ -182,7 +204,7 @@ func decodeRewraps(b []byte) ([][]byte, error) {
 	return out, nil
 }
 
-// latestCompleteLocked is the highest complete rekey of g.
+// latestComplete is the highest complete rekey of g.
 func (gs *groupState) latestComplete() (uint32, bool) {
 	var best uint32
 	ok := false
@@ -206,7 +228,7 @@ func (s *Store) indexGroups() error {
 		gs := &groupState{keys: make(map[uint32]*groupKeyState)}
 		for _, n := range ns {
 			rk, ok := parseNum(n)
-			if !ok || rk > uint64(^uint32(0)) {
+			if !ok || rk >= uint64(proto.LatestRekey) {
 				return fmt.Errorf("%w: unexpected entry %s in group %x", ErrCorrupt, n, id)
 			}
 			k, err := s.loadRekey(g, uint32(rk), filepath.Join(dir, n))
@@ -274,16 +296,19 @@ func (s *Store) loadRekey(g [16]byte, rekey uint32, dir string) (*groupKeyState,
 	if _, err := os.Stat(filepath.Join(dir, "complete")); err == nil {
 		rec.Complete = true
 	}
-	k := &groupKeyState{rec: rec, wraps: make(map[[32]byte]int)}
+	k := &groupKeyState{rec: rec, wraps: make(map[[32]byte]wrapLoc)}
 	ns, err := names(dir)
 	if err != nil {
 		return nil, err
 	}
 	var batches []int
 	for _, n := range ns {
+		if n == "key" || n == "complete" {
+			continue
+		}
 		rest, ok := strings.CutPrefix(n, "w-")
 		if !ok {
-			continue
+			return nil, fmt.Errorf("%w: unexpected file %s in group %x", ErrCorrupt, n, g)
 		}
 		i, err := strconv.Atoi(rest)
 		if err != nil || i < 0 || fmt.Sprintf("%06d", i) != rest {
@@ -297,13 +322,13 @@ func (s *Store) loadRekey(g [16]byte, rekey uint32, dir string) (*groupKeyState,
 		if err != nil {
 			return nil, fmt.Errorf("%w: group %x wrap batch %d: %v", ErrCorrupt, g, i, err)
 		}
-		members, _, err := decodeWrapBatch(bb)
+		members, locs, err := decodeWrapBatch(i, bb)
 		if err != nil {
 			return nil, fmt.Errorf("%w: group %x wrap batch %d", ErrCorrupt, g, i)
 		}
-		for _, m := range members {
+		for j, m := range members {
 			if _, dup := k.wraps[m]; !dup { // the first wrap per member wins
-				k.wraps[m] = i
+				k.wraps[m] = locs[j]
 			}
 		}
 		k.next = i + 1
@@ -378,15 +403,18 @@ func (s *Store) PutGroupKey(group [16]byte, rec GroupKeyRec) error {
 			return fmt.Errorf("%w: rekey %d is below the complete rekey %d", ErrConflict, rec.Rekey, latest)
 		}
 	}
-	if err := writeAtomic(filepath.Join(s.rekeyDir(group, rec.Rekey), "key"), encodeGroupKey(rec)); err != nil {
-		return err
+	// A write that failed after the rename left the key in place: index
+	// it, so a retry meets ErrExists and never overwrites it.
+	renamed, werr := writeAtomicR(filepath.Join(s.rekeyDir(group, rec.Rekey), "key"), encodeGroupKey(rec))
+	if werr != nil && !renamed {
+		return werr
 	}
 	if gs == nil {
 		gs = &groupState{keys: make(map[uint32]*groupKeyState)}
 		s.groups[group] = gs
 	}
-	gs.keys[rec.Rekey] = &groupKeyState{rec: rec, wraps: make(map[[32]byte]int)}
-	return nil
+	gs.keys[rec.Rekey] = &groupKeyState{rec: rec, wraps: make(map[[32]byte]wrapLoc)}
+	return werr
 }
 
 // GroupKey returns the key stored at rekey (ErrNotFound if none).
@@ -450,18 +478,24 @@ func (s *Store) PutGroupWraps(group [16]byte, rekey uint32, keyHash [32]byte, wr
 	if len(fresh) == 0 {
 		return 0, nil
 	}
-	if err := writeAtomic(s.batchPath(group, rekey, k.next), encodeWrapBatch(fresh)); err != nil {
-		return 0, err
+	// A batch file is never overwritten: one that failed after the rename
+	// is in place, so it is indexed and the next batch gets a new number.
+	renamed, werr := writeAtomicR(s.batchPath(group, rekey, k.next), encodeWrapBatch(fresh))
+	if werr != nil && !renamed {
+		return 0, werr
 	}
-	for m := range fresh {
-		k.wraps[m] = k.next
+	for m, loc := range wrapLocs(k.next, fresh) {
+		k.wraps[m] = loc
 	}
 	k.next++
+	if werr != nil {
+		return len(fresh), werr
+	}
 	return len(fresh), nil
 }
 
 // GroupWrap returns member's signed wrap of the key at rekey (ErrNotFound
-// if none).
+// if none). It reads only that wrap's bytes from its batch file.
 func (s *Store) GroupWrap(group [16]byte, rekey uint32, member [32]byte) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -469,27 +503,46 @@ func (s *Store) GroupWrap(group [16]byte, rekey uint32, member [32]byte) ([]byte
 	if k == nil {
 		return nil, ErrNotFound
 	}
-	n, ok := k.wraps[member]
+	loc, ok := k.wraps[member]
 	if !ok {
 		return nil, ErrNotFound
 	}
-	b, err := readFile(s.batchPath(group, rekey, n), maxWrapBatchFile)
+	f, err := fsx.OpenRegular(s.batchPath(group, rekey, loc.batch))
 	if err != nil {
-		return nil, fmt.Errorf("%w: group %x wrap batch %d: %v", ErrCorrupt, group, n, err)
+		return nil, fmt.Errorf("%w: group %x wrap batch %d: %v", ErrCorrupt, group, loc.batch, err)
 	}
-	members, wraps, err := decodeWrapBatch(b)
-	if err != nil {
-		return nil, fmt.Errorf("%w: group %x wrap batch %d", ErrCorrupt, group, n)
+	defer f.Close()
+	buf := make([]byte, loc.len)
+	if _, err := f.ReadAt(buf, int64(loc.off)); err != nil {
+		return nil, fmt.Errorf("%w: group %x wrap batch %d: %v", ErrCorrupt, group, loc.batch, err)
 	}
-	for i, m := range members {
-		if m == member {
-			return wraps[i], nil
-		}
-	}
-	return nil, fmt.Errorf("%w: group %x wrap batch %d lacks a member it indexes", ErrCorrupt, group, n)
+	return buf, nil
 }
 
-// GroupWrapped returns the members that have a wrap of the key at rekey.
+// GroupWrapCount is how many members have a wrap of the key at rekey.
+func (s *Store) GroupWrapCount(group [16]byte, rekey uint32) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if k := s.groupKeyLocked(group, rekey); k != nil {
+		return len(k.wraps)
+	}
+	return 0
+}
+
+// HasGroupWrap reports whether member has a wrap of the key at rekey.
+func (s *Store) HasGroupWrap(group [16]byte, rekey uint32, member [32]byte) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if k := s.groupKeyLocked(group, rekey); k != nil {
+		_, ok := k.wraps[member]
+		return ok
+	}
+	return false
+}
+
+// GroupWrapped returns a copy of the set of members that have a wrap of the
+// key at rekey: O(members) per call, so a caller that needs one member or a
+// count uses HasGroupWrap or GroupWrapCount.
 func (s *Store) GroupWrapped(group [16]byte, rekey uint32) map[[32]byte]bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -562,10 +615,15 @@ func (s *Store) CompleteGroupKey(group [16]byte, rekey uint32) error {
 		return fmt.Errorf("%w: rekey %d is below the complete rekey %d", ErrConflict, rekey, latest)
 	}
 	if !k.rec.Complete {
-		if err := writeAtomic(filepath.Join(s.rekeyDir(group, rekey), "complete"), []byte{1}); err != nil {
+		// A failure after the rename left the mark in place: take it.
+		renamed, err := writeAtomicR(filepath.Join(s.rekeyDir(group, rekey), "complete"), []byte{1})
+		if err != nil && !renamed {
 			return err
 		}
 		k.rec.Complete = true
+		if err != nil {
+			return err
+		}
 	}
 	for r := range gs.keys {
 		if r < rekey {
@@ -591,6 +649,11 @@ func (s *Store) AbandonGroupKey(group [16]byte, rekey uint32) error {
 	if k.rec.Complete {
 		return fmt.Errorf("%w: rekey %d is complete", ErrConflict, rekey)
 	}
+	// The re-wraps first: a crash between the two steps leaves the attempt
+	// without them, never re-wraps with no attempt to explain them.
+	if err := s.pruneGroupRewrapsLocked(group, func(r uint32) bool { return r != rekey }); err != nil {
+		return err
+	}
 	if err := removeDir(s.rekeyDir(group, rekey)); err != nil {
 		return err
 	}
@@ -600,7 +663,7 @@ func (s *Store) AbandonGroupKey(group [16]byte, rekey uint32) error {
 		delete(s.groups, group)
 		_ = os.Remove(s.groupDir(group)) // empty; Open removes it otherwise
 	}
-	return s.pruneGroupRewrapsLocked(group, func(r uint32) bool { return r != rekey })
+	return nil
 }
 
 // DropGroup drops the group's keys, wraps and re-wraps, never a grant (the

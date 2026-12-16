@@ -45,6 +45,8 @@ const (
 var (
 	errGroupIDsOrder = errors.New("proto: group grant ids not in strictly ascending order")
 	errGroupJobKind  = errors.New("proto: unknown group job kind")
+	errMissingOrder  = errors.New("proto: missing members not in strictly ascending order")
+	errKeyJobMissing = errors.New("proto: a key job lists missing members")
 )
 
 // GroupGrantsReq (TypeGroupGrants) asks for the ids of the complete grants
@@ -190,7 +192,7 @@ func (r GroupJobList) Marshal() []byte {
 
 // UnmarshalGroupJobList strictly decodes a GroupJobList: at most
 // MaxGroupJobs jobs of kind 1 or 2, each with at most MaxWrapBatch missing
-// members.
+// members in strictly ascending order (none for a key job).
 func UnmarshalGroupJobList(b []byte) (GroupJobList, error) {
 	d := wire.NewDec(b, maxGroupJobList)
 	n := d.U32()
@@ -213,7 +215,13 @@ func UnmarshalGroupJobList(b []byte) (GroupJobList, error) {
 		for k := uint32(0); k < m && d.Err() == nil; k++ {
 			var id [32]byte
 			copy(id[:], d.Fixed(32))
+			if d.Err() == nil && k > 0 && bytes.Compare(j.Missing[k-1][:], id[:]) >= 0 {
+				return GroupJobList{}, errMissingOrder
+			}
 			j.Missing = append(j.Missing, id)
+		}
+		if d.Err() == nil && j.Kind == GroupJobKey && len(j.Missing) != 0 {
+			return GroupJobList{}, errKeyJobMissing
 		}
 		r.Jobs = append(r.Jobs, j)
 	}

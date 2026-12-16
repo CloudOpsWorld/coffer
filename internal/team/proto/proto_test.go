@@ -353,7 +353,7 @@ func TestGroupListsFitFrame(t *testing.T) {
 	gb := gl.Marshal()
 	var jl GroupJobList
 	for range MaxGroupJobs {
-		jl.Jobs = append(jl.Jobs, GroupJob{Kind: GroupJobWrap, Missing: make([][32]byte, MaxWrapBatch)})
+		jl.Jobs = append(jl.Jobs, GroupJob{Kind: GroupJobWrap, Missing: ascending(MaxWrapBatch)})
 	}
 	jb := jl.Marshal()
 	env := []items.Envelope{{To: [32]byte{7}, Box: make([]byte, items.EnvelopeBoxSize)}}
@@ -394,7 +394,7 @@ func TestGroupListsFitFrame(t *testing.T) {
 	if n, _ := MaxBody(TypePutRewraps); len(rl) > n {
 		t.Errorf("RewrapList %d over its request cap %d", len(rl), n)
 	}
-	if MaxGrantView > MaxFrame-1024 {
-		t.Errorf("MaxGrantView %d", MaxGrantView)
+	if MaxGrantView > room {
+		t.Errorf("MaxGrantView %d over %d", MaxGrantView, room)
 	}
 }
