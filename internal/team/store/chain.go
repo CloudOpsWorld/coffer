@@ -1,0 +1,76 @@
+package store
+
+import (
+	"fmt"
+	"path/filepath"
+	"slices"
+
+	"coffer/internal/team/chain"
+)
+
+func (s *Store) chainPath(i uint64) string { return filepath.Join(s.dir, "chain", num(i)) }
+
+// indexChain reads chain/ in index order, refusing a gap and any record that
+// no longer decodes (ErrCorrupt; nothing is skipped).
+func (s *Store) indexChain() error {
+	n, err := countSeq(filepath.Join(s.dir, "chain"), "")
+	if err != nil {
+		return err
+	}
+	leaves := make([][32]byte, 0, n)
+	for i := uint64(0); i < n; i++ {
+		b, err := readFile(s.chainPath(i), chain.MaxRecord)
+		if err != nil {
+			return fmt.Errorf("%w: chain record %d: %v", ErrCorrupt, i, err)
+		}
+		if _, err := chain.Unmarshal(b); err != nil {
+			return fmt.Errorf("%w: chain record %d: %v", ErrCorrupt, i, err)
+		}
+		leaves = append(leaves, chain.LeafHash(b))
+	}
+	s.chainLeaves = leaves
+	return nil
+}
+
+// AppendChain stores an encoded chain record as the next one and returns its
+// index. A record that does not decode is refused, so no append can make the
+// next Open fail.
+func (s *Store) AppendChain(rec []byte) (uint64, error) {
+	if _, err := chain.Unmarshal(rec); err != nil {
+		return 0, fmt.Errorf("store: chain record: %w", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i := uint64(len(s.chainLeaves))
+	if err := writeAtomic(s.chainPath(i), rec); err != nil {
+		return 0, err
+	}
+	s.chainLeaves = append(s.chainLeaves, chain.LeafHash(rec))
+	return i, nil
+}
+
+// ChainLen is the number of chain records.
+func (s *Store) ChainLen() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return uint64(len(s.chainLeaves))
+}
+
+// ChainRecord returns the encoded record i (ErrNotFound past the end).
+func (s *Store) ChainRecord(i uint64) ([]byte, error) {
+	if i >= s.ChainLen() {
+		return nil, ErrNotFound
+	}
+	b, err := readFile(s.chainPath(i), chain.MaxRecord)
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+// ChainLeaves returns a copy of the Merkle leaf of every chain record.
+func (s *Store) ChainLeaves() [][32]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.chainLeaves)
+}

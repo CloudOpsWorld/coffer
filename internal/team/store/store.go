@@ -305,6 +305,8 @@ type Store struct {
 	pend   map[[32]byte]PendingEntry
 	epochs map[epochKey]*epochState
 	groups map[[16]byte]*groupState
+
+	chainLeaves [][32]byte // the Merkle leaf of each chain record, in order
 }
 
 // Open opens (creating if needed) the store in dir, takes its lock,
@@ -595,6 +597,9 @@ func (s *Store) index() error {
 		return err
 	}
 	if s.logN, err = countSeq(filepath.Join(s.dir, "log"), ""); err != nil {
+		return err
+	}
+	if err := s.indexChain(); err != nil {
 		return err
 	}
 	if err := s.eachHexDir("items", 16, func(id []byte, dir string) error {
