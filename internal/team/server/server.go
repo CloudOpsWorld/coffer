@@ -241,9 +241,9 @@ type Server struct {
 	// The behaviour rules' state (detect.go), memory only (P6-23):
 	// reqTimes each member's counted requests within rule 1's Window;
 	// denials each member's counted denials (rule 4); rel each member's
-	// releases of the last RotationWindow, rebuilt at load (rule 2, and
-	// the rotation lists); use each grant's uses until its window ends,
-	// rebuilt at load (rule 3).
+	// releases of the last RotationWindow, rebuilt at load (rule 2 only:
+	// the rotation lists read rot); use each grant's uses until its window
+	// ends, rebuilt at load (rule 3).
 	reqTimes map[[32]byte][]reqRec
 	denials  map[[32]byte][]denialRec
 	rel      map[[32]byte][]relRec
@@ -287,8 +287,11 @@ type Server struct {
 	closing          bool
 	// refOver is rule 5's sources over the threshold not yet alerted on
 	// one by one (no key left, or lost by the full table): the next
-	// aggregate alert's Count (flushRefusals). Under s.mu.
-	refOver uint32
+	// aggregate alert's Count (flushRefusals). refOverAt is when that
+	// aggregate was last raised: it has its own cooldown (one per
+	// AlertCooldown, the count carried to the next). Under s.mu.
+	refOver   uint32
+	refOverAt time.Time
 }
 
 // Init prepares a new server directory: the bootstrap token (only its

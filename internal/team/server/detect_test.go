@@ -578,6 +578,20 @@ func TestRequestIDReused(t *testing.T) {
 	if n != MaxHeldRequests+2 {
 		t.Fatalf("rule 1 counted a repeat: %d", n)
 	}
+	// The denied request itself posted again, byte for byte (a retry: it
+	// is stored, and out of rule 1's Window), the cooldown over: its own
+	// denials are left out, so it raises nothing. A new request for db
+	// then raises: the cooldown did not hide the retry.
+	f.clk.Add(AlertCooldown + time.Minute)
+	f.wantCode(f.postRequest(f.m2, dbItem, rid), proto.CodeFull, "the denied request again")
+	if l := f.ruleAlerts(f.f2, proto.RuleAfterDenial); len(l) != 2 {
+		t.Fatalf("after-denial on a retry of the denied request: %+v", l)
+	}
+	rand.Read(r[:])
+	f.wantCode(f.postRequest(f.m2, dbItem, r), proto.CodeFull, "a new request for db")
+	if l := f.ruleAlerts(f.f2, proto.RuleAfterDenial); len(l) != 3 {
+		t.Fatalf("after-denial on a new request: %+v", l)
+	}
 }
 
 // TestRequestsAgeOut (rule 1): requests older than the Window are not
@@ -892,9 +906,10 @@ func TestRefusalPutBackLost(t *testing.T) {
 	}
 }
 
-// TestRefusalAggregate (rule 5, T7-5): once the rule's key share is full,
-// the sources with no key are summed into one alert a tick: "N sources
-// over threshold".
+// TestRefusalAggregate (rule 5, T7-5, T7-7): once the rule's key share is
+// full, the sources with no key are summed into one alert: "N sources
+// over threshold", at most one per AlertCooldown (its own cooldown), the
+// sources summed meanwhile carried to the next one.
 func TestRefusalAggregate(t *testing.T) {
 	f := settingsFx(t)
 	f.tighten(func(rs []proto.RuleSetting) { rs[4].N = 10 })
@@ -915,11 +930,23 @@ func TestRefusalAggregate(t *testing.T) {
 		f.refuse(fmt.Sprintf("198.51.100.%d", i+1), 10)
 	}
 	f.s.tick(f.clk.Add(TickInterval))
-	if l := f.refusalAlerts(from); len(l) != 1 || l[0].Source != "" || l[0].Count != 4 {
-		t.Fatalf("second tick: %+v", l)
+	if l := f.refusalAlerts(from); len(l) != 0 {
+		t.Fatalf("second tick, within the aggregate's cooldown: %+v", l)
+	}
+	for i := range 2 {
+		f.refuse(fmt.Sprintf("203.0.113.%d", i+1), 10)
+	}
+	f.s.tick(f.clk.Add(AlertCooldown - 2*TickInterval))
+	if l := f.refusalAlerts(from); len(l) != 0 {
+		t.Fatalf("just before the cooldown ends: %+v", l)
+	}
+	f.s.tick(f.clk.Add(TickInterval))
+	l = f.refusalAlerts(from)
+	if len(l) != 1 || l[0].Source != "" || l[0].Count != 6 || !strings.HasPrefix(l[0].Note, "6 sources over threshold") {
+		t.Fatalf("once the cooldown is over, the count carried: %+v", l)
 	}
 	from = f.s.ChainLen()
-	f.s.tick(f.clk.Add(TickInterval))
+	f.s.tick(f.clk.Add(AlertCooldown))
 	if l := f.refusalAlerts(from); len(l) != 0 {
 		t.Fatalf("a quiet tick: %+v", l)
 	}

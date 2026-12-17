@@ -817,8 +817,12 @@ func (s *Server) postRequest(ss *session, body []byte, now time.Time) *proto.Err
 	}
 	// Rules 1 and 4 count the verified request before any capacity
 	// refusal: a burst while the admins' mailboxes are full is still seen.
-	// A repeat of the same request id is counted once (noteRequest).
-	s.noteRequest(ss.id, ver.Scope, req.ItemID, req.RequestID, sha256.Sum256(b.Signed), now)
+	// A repeat of the same request (id and digest) is counted once, and a
+	// repeat of a stored one is no request after its own denials
+	// (noteRequest).
+	stored, _, serr := s.st.Request(req.RequestID)
+	repeat := serr == nil && bytes.Equal(stored, b.Signed)
+	s.noteRequest(ss.id, ver.Scope, req.ItemID, req.RequestID, sha256.Sum256(b.Signed), repeat, now)
 	// At most maxHeldRequests of one member's requests wait in one
 	// admin's mailbox (M4), and a full mailbox takes no request. The
 	// admins who can take it are found before anything is stored or

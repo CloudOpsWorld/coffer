@@ -257,17 +257,22 @@ func keepFrom(l []reqRec, from int64) []reqRec {
 // too. Rule 1 does not count again a request (id and digest) it counted
 // within its Window (a repeat post of the same bytes); a reused id with
 // other bytes is a new request. Rule 4 judges every post (its cooldown
-// bounds the repeats). Call with s.mu held.
+// bounds the repeats), but an identical repeat (stored: the store holds
+// these very bytes under the id; or one rule 1 counted within its
+// Window) is a retry, not a request after a denial: the denials of that
+// request itself are left out. Call with s.mu held.
 //
 // Rule 1 (request-burst): the member's requests over the rule's Window
 // are counted, sliding; at N or more it raises (scope, subject, count).
 // Rule 4 (after-denial): a request for an item the member's requests for
 // which were denied N times or more within the rule's Window (each
 // (request, admin) once) raises (scope, subject, item, count).
-func (s *Server) noteRequest(member [32]byte, scope string, item, request [16]byte, digest [32]byte, now time.Time) {
+func (s *Server) noteRequest(member [32]byte, scope string, item, request [16]byte, digest [32]byte, stored bool, now time.Time) {
 	r1 := s.rules[proto.RuleRequestBurst]
 	l := keepFrom(s.reqTimes[member], now.Unix()-int64(r1.Window))
+	repeat := stored
 	if slices.ContainsFunc(l, func(r reqRec) bool { return r.ID == request && r.Digest == digest }) {
+		repeat = true
 		s.reqTimes[member] = l
 	} else {
 		l = append(l, reqRec{ID: request, Digest: digest, Time: now.Unix()})
@@ -284,7 +289,7 @@ func (s *Server) noteRequest(member [32]byte, scope string, item, request [16]by
 	from := now.Unix() - int64(r4.Window)
 	n := 0
 	for _, d := range s.denials[member] {
-		if d.Item == item && d.Time >= from {
+		if d.Item == item && d.Time >= from && !(repeat && d.Request == request) {
 			n++
 		}
 	}
@@ -697,7 +702,9 @@ func (s *Server) returnRefusals(left []refDue) {
 // (the rule's key share full) and a source the full table lost are summed
 // (s.refOver) into one alert, Source "", Count the sources, at most one a
 // tick and within the budget: raised first when a tick starts with some,
-// else after the sources if budget is left. Before genesis there is no
+// else after the sources if budget is left. The aggregate has its own
+// cooldown (T7-7, s.refOverAt): at most one per AlertCooldown; the
+// sources summed meanwhile are carried to the next one's Count. Before genesis there is no
 // one to tell: the sources are dropped, and logged. Call with s.mu held.
 func (s *Server) flushRefusals(now time.Time, due []refDue, lost uint32) (left []refDue) {
 	if s.cur == nil {
@@ -712,13 +719,13 @@ func (s *Server) flushRefusals(now time.Time, due []refDue, lost uint32) (left [
 	budget := s.maxRefusalAlerts
 	summed := false
 	sum := func() {
-		if summed || s.refOver == 0 || budget == 0 {
+		if summed || s.refOver == 0 || budget == 0 || !s.refOverAt.IsZero() && now.Sub(s.refOverAt) < AlertCooldown {
 			return
 		}
 		budget--
 		summed = true
 		n := s.refOver
-		s.refOver = 0
+		s.refOver, s.refOverAt = 0, now
 		s.raise(proto.Alert{Rule: proto.RuleRefusedConnections, Count: n,
 			Note: fmt.Sprintf("%d sources over threshold (%d refused connections within %v), not alerted on one by one", n, r.N, window)}, false)
 	}
