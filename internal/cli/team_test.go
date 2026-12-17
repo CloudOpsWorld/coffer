@@ -1509,3 +1509,69 @@ func TestTeamAlertsPrint(t *testing.T) {
 		t.Errorf("extra argument: exit %d", code)
 	}
 }
+
+// TestTeamAlertRules: `team alerts rules` prints every rule with its
+// values, "(default)" where nothing was set, who signed them and any
+// change waiting ("signed 1 of 2"); `team alerts rules set` sends only
+// the flags given (a window as seconds), shows the prompt's details
+// first, and says whether the change waits or applied.
+func TestTeamAlertRules(t *testing.T) {
+	f := newFakeTeam()
+	f.data["team-alert-rules"] = agent.AlertRulesInfo{Seq: 3, Signers: []string{"alice", "bob"},
+		Rules: []agent.RuleInfo{
+			{Rule: "request-burst", N: 10, Window: 3600},
+			{Rule: "off-hours", N: 20, Share: 2, Default: true},
+			{Rule: "late-use", N: 5, Share: 80, Part: 10, Default: true},
+			{Rule: "after-denial", N: 2, Window: 604800, Default: true},
+			{Rule: "refused-connections", N: 50, Window: 600, Default: true},
+		},
+		Pending: []agent.PendingRulesInfo{{Seq: 4, Have: 1, Need: 2, Signers: []string{"al\x1bice"}, Changes: []string{"late-use share: 80 % → 70 %"}}}}
+	code, out, errOut := teamRun(t, f, true, "alerts", "rules")
+	if code != ExitOK || strings.ContainsRune(out, 0x1b) {
+		t.Fatalf("exit %d %q %s", code, out, errOut)
+	}
+	for _, w := range []string{"seq 3", "signed by alice, bob", "request-burst", "n 10, window 1h0m0s (3600 s)",
+		"off-hours", "n 20, share 2 % (default)", "late-use", "n 5, share 80 %, part 10 % (default)",
+		"refused-connections", "n 50, window 10m0s (600 s) (default)",
+		"waiting: seq 4, signed 1 of 2 (al?ice)", "late-use share: 80 % → 70 %"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("rules lack %q:\n%s", w, out)
+		}
+	}
+	f.data["team-alert-rules"] = agent.AlertRulesInfo{Seq: 2, Rules: []agent.RuleInfo{{Rule: "request-burst", N: 20, Window: 3600, Default: true}},
+		Unverified: "signed by carol, not a team admin"}
+	if _, out, _ := teamRun(t, f, true, "alerts", "rules"); !strings.Contains(out, "(seq 2) do not verify: signed by carol, not a team admin") {
+		t.Errorf("unverified:\n%s", out)
+	}
+	f.data["team-alert-rules"] = agent.AlertRulesInfo{Rules: []agent.RuleInfo{{Rule: "request-burst", N: 20, Window: 3600, Default: true}}}
+	if _, out, _ := teamRun(t, f, true, "alerts", "rules"); !strings.Contains(out, "defaults: no change applied") {
+		t.Errorf("defaults:\n%s", out)
+	}
+
+	f = newFakeTeam()
+	f.data["team-alert-rules-set"] = map[string]any{"applied": false, "have": 1, "need": 2, "seq": 1}
+	code, out, errOut = teamRun(t, f, true, "alerts", "rules", "set", "request-burst", "--n", "10", "--window", "2h")
+	if code != ExitOK || !strings.Contains(out, "Signed: 1 of 2 signatures (a second team admin runs the same command)") {
+		t.Fatalf("exit %d %q %s", code, out, errOut)
+	}
+	c, _ := f.last("team-alert-rules-set")
+	if c.args["rule"] != "request-burst" || c.args["n"] != "10" || c.args["window"] != "7200" || len(c.args) != 3 {
+		t.Fatalf("args %+v", c.args)
+	}
+	if len(f.previews) != 1 || f.shown[len(f.shown)-1] == "" || !strings.Contains(f.errAt["team-alert-rules-set"], "Confirm in the prompt") {
+		t.Fatalf("no preview before the prompt: %+v", f.previews)
+	}
+	f.data["team-alert-rules-set"] = map[string]any{"applied": true, "have": 2, "need": 2, "seq": 1}
+	if _, out, _ := teamRun(t, f, true, "alerts", "rules", "set", "late-use", "--share", "70", "--part", "20"); !strings.Contains(out, "Applied") {
+		t.Fatalf("applied: %q", out)
+	}
+	if c, _ := f.last("team-alert-rules-set"); c.args["share"] != "70" || c.args["part"] != "20" || c.args["n"] != "" {
+		t.Fatalf("args %+v", c.args)
+	}
+	for _, bad := range [][]string{{"alerts", "rules", "set"}, {"alerts", "rules", "set", "request-burst", "--window", "1.5s"},
+		{"alerts", "rules", "set", "request-burst", "--window", "-1h"}, {"alerts", "rules", "x"}} {
+		if code, _, _ := teamRun(t, f, true, bad...); code != ExitUsage {
+			t.Errorf("%v: exit %d", bad, code)
+		}
+	}
+}

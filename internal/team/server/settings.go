@@ -1,0 +1,410 @@
+package server
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"time"
+
+	"coffer/internal/team/chain"
+	"coffer/internal/team/proto"
+	"coffer/internal/team/store"
+	"coffer/internal/team/teamlog"
+	"coffer/internal/team/wire"
+)
+
+// Settings (P6-14): decoy marks (P6-13) and alert thresholds (P6-9) are
+// held by the server, outside the team log. Each is a proto.Setting that
+// two distinct eligible admins sign (proto.DomainSetting): two admins of
+// the item's scope for a decoy mark (a team admin is one), two team
+// admins for the thresholds. Its Seq is one above the current one of its
+// target (per item for decoys, one sequence for the thresholds), so a
+// signature binds the team, the target's next sequence and the exact
+// bytes; a replay into another team or sequence is refused.
+//
+// A setting with one signature waits in memory for PendingLife (P6-22: a
+// restart drops it, the admins sign again). Once two eligible admins
+// signed the same body it is recorded (KindSetting, before anything
+// changes), stored with its signatures (store.PutSetting), applied, and,
+// for the thresholds, alerted to every team admin (setting-changed).
+//
+// Until plan 4 the thresholds only tighten (P6-9): a setting with any
+// rule less sensitive than the current one is refused whatever its
+// signatures (CodeNotImplemented), on its first signature, so it never
+// waits.
+const (
+	// MaxPendingSettings caps the decoy marks waiting for a signature;
+	// MaxPendingSettingsPerSigner caps those one admin started. Each
+	// target has at most one waiting, so the thresholds (one target) have
+	// at most one, outside these caps: decoy marks never crowd them out.
+	MaxPendingSettings          = 64
+	MaxPendingSettingsPerSigner = 8
+)
+
+// settingTarget is what a setting changes: an item's decoy mark, or the
+// thresholds (kind SettingAlertRules, zero target).
+type settingTarget struct {
+	kind   uint8
+	target [16]byte
+}
+
+// pendingSetting is a setting waiting for its second signature: its
+// signed body, decoded, the signatures so far by signer, who started it
+// and when.
+type pendingSetting struct {
+	body    []byte
+	set     proto.Setting
+	sigs    map[[32]byte]wire.Signed
+	starter [32]byte
+	created time.Time
+}
+
+func targetOf(set proto.Setting) settingTarget {
+	if set.Kind == proto.SettingDecoy {
+		return settingTarget{set.Kind, set.Item}
+	}
+	return settingTarget{kind: set.Kind}
+}
+
+// loadSettings rebuilds the thresholds and every target's sequence from
+// the stored settings (P6-23). A stored setting that does not decode is
+// corrupt: the server refuses to start rather than run on the defaults.
+// Call before the server is shared.
+func (s *Server) loadSettings() error {
+	s.rules = make(map[uint8]proto.RuleSetting)
+	for _, r := range proto.DefaultRules() {
+		s.rules[r.Rule] = r
+	}
+	s.settingSeq = make(map[settingTarget]uint64)
+	s.settingPend = make(map[settingTarget]*pendingSetting)
+	for _, kind := range []uint8{proto.SettingDecoy, proto.SettingAlertRules} {
+		for _, ss := range s.st.Settings(kind) {
+			set, err := decodeStored(ss)
+			if err != nil {
+				return err
+			}
+			s.settingSeq[targetOf(set)] = set.Seq
+			if kind == proto.SettingAlertRules {
+				for _, r := range set.Rules {
+					s.rules[r.Rule] = r
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// decodeStored decodes a stored setting's body and checks it is of the
+// kind and target it is stored under.
+func decodeStored(ss store.StoredSetting) (proto.Setting, error) {
+	sg, err := wire.UnmarshalSigned(ss.Sigs[0])
+	if err != nil {
+		return proto.Setting{}, fmt.Errorf("%w: setting signature: %v", store.ErrCorrupt, err)
+	}
+	set, err := proto.UnmarshalSetting(ss.Body)
+	if err != nil || !bytes.Equal(sg.Body, ss.Body) || set.Kind != ss.Kind || targetOf(set).target != ss.Target {
+		return proto.Setting{}, fmt.Errorf("%w: stored setting of kind %d: %v", store.ErrCorrupt, ss.Kind, err)
+	}
+	return set, nil
+}
+
+// settingAdmin reports whether id may sign (and read) settings of kind
+// for scope: a member who is a team admin (thresholds) or an admin of the
+// scope (decoys), both at the state of the latest co-signed head (s.pub)
+// and at the current one (s.cur), so a demotion counts at once and a
+// promotion only once co-signed, as clients verify settings against their
+// co-signed state. No head published: nobody. Call with s.mu held.
+func (s *Server) settingAdmin(kind uint8, scope string, id [32]byte) bool {
+	if s.pub == nil || s.cur == nil {
+		return false
+	}
+	for _, st := range []*teamlog.State{s.pub, s.cur} {
+		if _, ok := st.Members[id]; !ok {
+			return false
+		}
+		switch kind {
+		case proto.SettingAlertRules:
+			if !st.TeamAdmins[id] {
+				return false
+			}
+		case proto.SettingDecoy:
+			if !slices.Contains(st.ScopeAdmins(scope), id) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// prunePendingSettings drops the settings that waited PendingLife. Call
+// with s.mu held.
+func (s *Server) prunePendingSettings(now time.Time) {
+	for t, p := range s.settingPend {
+		if !now.Before(p.created.Add(PendingLife)) {
+			delete(s.settingPend, t)
+		}
+	}
+}
+
+// eligibleSigs is the signatures of p that count now: their signers are
+// still eligible (settingAdmin). Call with s.mu held.
+func (s *Server) eligibleSigs(p *pendingSetting) map[[32]byte]wire.Signed {
+	out := make(map[[32]byte]wire.Signed, len(p.sigs))
+	for id, sg := range p.sigs {
+		if s.settingAdmin(p.set.Kind, p.set.Scope, id) {
+			out[id] = sg
+		}
+	}
+	return out
+}
+
+// sortedSigs is m's signatures sorted by signer.
+func sortedSigs(m map[[32]byte]wire.Signed) []wire.Signed {
+	ids := slices.SortedFunc(maps.Keys(m), func(a, b [32]byte) int { return bytes.Compare(a[:], b[:]) })
+	out := make([]wire.Signed, len(ids))
+	for i, id := range ids {
+		out[i] = m[id]
+	}
+	return out
+}
+
+// waitingMsg is the refusal of a different body at a sequence that has
+// one waiting (F21: CodeRefused, not the retryable CodeConflict).
+func waitingMsg(kind uint8) string {
+	if kind == proto.SettingDecoy {
+		return "setting: another change is waiting: see coffer team decoys"
+	}
+	return "setting: another change is waiting: see coffer team alerts rules"
+}
+
+// postSetting takes an admin's signature of a setting (TypePostSetting):
+// every check first (a refused one leaves nothing behind), then, with two
+// eligible signers, the record, the store and the change; with one, the
+// setting waits in memory. The same admin signing again changes nothing.
+func (s *Server) postSetting(ss *session, body []byte, now time.Time) ([]byte, *proto.Error) {
+	b, err := proto.UnmarshalBlob(body, proto.MaxBodySetting)
+	if err != nil {
+		return nil, malformed("setting", err)
+	}
+	sg, err := wire.UnmarshalSigned(b.Data)
+	if err != nil {
+		return nil, malformed("setting", err)
+	}
+	if sg.Domain != proto.DomainSetting || sg.Signer != ss.id || sg.Verify(ss.pub) != nil {
+		return nil, proto.Errf(proto.CodeRefused, "setting: not a setting signed by this member")
+	}
+	set, err := proto.UnmarshalSetting(sg.Body)
+	if err != nil {
+		return nil, malformed("setting", err)
+	}
+	if set.TeamID != s.cur.TeamID {
+		return nil, proto.Errf(proto.CodeRefused, "setting: for another team")
+	}
+	if s.pub == nil {
+		return nil, proto.Errf(proto.CodeHeadPending, "setting: wait for the first co-signed head")
+	}
+	if !s.settingAdmin(set.Kind, set.Scope, ss.id) {
+		if set.Kind == proto.SettingDecoy {
+			return nil, proto.Errf(proto.CodeNotAdmin, "setting: a decoy mark needs admins of its scope")
+		}
+		return nil, proto.Errf(proto.CodeNotAdmin, "setting: alert thresholds need team admins")
+	}
+	if set.Kind == proto.SettingDecoy {
+		// Its admins are the scope's: the scope must be the item's own.
+		if ver, ok := s.currentVersion(set.Item); !ok || ver.Scope != set.Scope {
+			return nil, proto.Errf(proto.CodeNotFound, "setting: no such item in scope %q", set.Scope)
+		}
+	}
+	t := targetOf(set)
+	if next := s.settingSeq[t] + 1; set.Seq != next {
+		return nil, proto.Errf(proto.CodeRefused, "setting: sequence %d, the next one is %d (an applied or skipped sequence is refused)", set.Seq, next)
+	}
+	if perr := s.checkChange(set); perr != nil {
+		return nil, perr
+	}
+	s.prunePendingSettings(now)
+	p := s.settingPend[t]
+	if p != nil && len(s.eligibleSigs(p)) == 0 {
+		delete(s.settingPend, t) // every signer lost the right to sign it
+		p = nil
+	}
+	if p != nil && !bytes.Equal(p.body, sg.Body) {
+		return nil, proto.Errf(proto.CodeRefused, "%s", waitingMsg(set.Kind))
+	}
+	if p == nil && set.Kind == proto.SettingDecoy {
+		all, mine := 0, 0
+		for _, q := range s.settingPend {
+			if q.set.Kind != proto.SettingDecoy {
+				continue
+			}
+			all++
+			if q.starter == ss.id {
+				mine++
+			}
+		}
+		if all >= MaxPendingSettings || mine >= MaxPendingSettingsPerSigner {
+			return nil, proto.Errf(proto.CodeFull, "setting: too many settings waiting for a second admin")
+		}
+	}
+	if p == nil {
+		p = &pendingSetting{body: bytes.Clone(sg.Body), set: set, sigs: map[[32]byte]wire.Signed{}, starter: ss.id, created: now}
+	}
+	sigs := s.eligibleSigs(p)
+	sigs[ss.id] = sg
+	if len(sigs) < proto.SettingSigners {
+		p.sigs = sigs
+		s.settingPend[t] = p
+		return proto.SettingResult{Have: uint8(len(sigs)), Need: proto.SettingSigners}.Marshal(), nil
+	}
+	if perr := s.applySetting(ss.id, set, p.body, sortedSigs(sigs)); perr != nil {
+		return nil, perr
+	}
+	delete(s.settingPend, t)
+	return proto.SettingResult{Applied: true, Have: uint8(len(sigs)), Need: proto.SettingSigners}.Marshal(), nil
+}
+
+// checkChange refuses a setting that changes nothing, and (P6-9) a rules
+// setting with any rule less sensitive than the current one. Call with
+// s.mu held.
+func (s *Server) checkChange(set proto.Setting) *proto.Error {
+	nothing := proto.Errf(proto.CodeRefused, "setting: it changes nothing")
+	if set.Kind == proto.SettingDecoy {
+		if set.Decoy == s.isDecoy(set.Item) {
+			return nothing
+		}
+		return nil
+	}
+	same := true
+	for _, r := range set.Rules {
+		if !proto.MoreSensitive(s.rules[r.Rule], r) {
+			return proto.Errf(proto.CodeNotImplemented, "setting: loosening an alert threshold needs security keys (plan 4)")
+		}
+		same = same && r == s.rules[r.Rule]
+	}
+	if same {
+		return nothing
+	}
+	return nil
+}
+
+// isDecoy reports whether item's latest applied decoy setting marks it.
+// Call with s.mu held.
+func (s *Server) isDecoy(item [16]byte) bool {
+	ss, err := s.st.Setting(proto.SettingDecoy, item)
+	if err != nil {
+		return false
+	}
+	set, err := decodeStored(ss)
+	return err == nil && set.Decoy
+}
+
+// applySetting records, stores and applies set (signed body, sigs sorted
+// by signer), completed by actor. The record comes first: a failed one
+// changes nothing; a store write that fails after it leaves the record
+// and refuses the request, and the next signature records again (as
+// record's other callers). Call with s.mu held.
+func (s *Server) applySetting(actor [32]byte, set proto.Setting, body []byte, sigs []wire.Signed) *proto.Error {
+	entry := proto.SettingEntry{Body: body, Sigs: sigs}.Marshal()
+	if _, perr := s.record(chain.Record{Kind: chain.KindSetting, Actor: actor, Scope: set.Scope, Item: set.Item, V: set.Seq,
+		Digest: sha256.Sum256(body), Body: recordBody(entry)}); perr != nil {
+		return perr
+	}
+	stored := make([][]byte, len(sigs))
+	for i, sg := range sigs {
+		stored[i] = sg.Marshal()
+	}
+	t := targetOf(set)
+	if err := s.st.PutSetting(t.kind, t.target, body, stored); err != nil {
+		return internal("setting", err)
+	}
+	s.settingSeq[t] = set.Seq
+	if set.Kind != proto.SettingAlertRules {
+		return nil // decoy marks take effect in Task 8
+	}
+	old := maps.Clone(s.rules)
+	var before []proto.RuleSetting
+	for _, r := range set.Rules {
+		before = append(before, old[r.Rule])
+		s.rules[r.Rule] = r
+	}
+	s.raise(proto.Alert{Rule: proto.RuleSettingChanged, Note: rulesNote(set.Seq, before, set.Rules)}, false)
+	return nil
+}
+
+// rulesNote is a setting-changed alert's note: the sequence, then each
+// changed field of each rule, old→new ("seq 2: request-burst n 20→10
+// window 3600→7200; late-use share 80→70"). cur and next are parallel
+// (CheckRules order). Its largest form fits proto.MaxAlertNote.
+func rulesNote(seq uint64, cur, next []proto.RuleSetting) string {
+	var parts []string
+	for i, n := range next {
+		c := cur[i]
+		var ch []string
+		for _, f := range []struct {
+			name string
+			a, b uint32
+		}{{"n", c.N, n.N}, {"window", c.Window, n.Window}, {"share", uint32(c.Share), uint32(n.Share)}, {"part", uint32(c.Part), uint32(n.Part)}} {
+			if f.a != f.b {
+				ch = append(ch, fmt.Sprintf("%s %d→%d", f.name, f.a, f.b))
+			}
+		}
+		if len(ch) > 0 {
+			parts = append(parts, proto.RuleName(n.Rule)+" "+strings.Join(ch, " "))
+		}
+	}
+	return fmt.Sprintf("seq %d: %s", seq, strings.Join(parts, "; "))
+}
+
+// settings answers TypeSettings: to an eligible admin (settingAdmin), the
+// applied settings of the kind (the thresholds; the decoy marks of the
+// scope's items), then the waiting ones with their signatures that still
+// count; to anyone else an empty list, never CodeNotAdmin (which would
+// tell that settings exist). At most proto.MaxSettingList entries.
+func (s *Server) settings(ss *session, body []byte, now time.Time) ([]byte, *proto.Error) {
+	q, err := proto.UnmarshalSettingsReq(body)
+	if err != nil {
+		return nil, malformed("settings", err)
+	}
+	var l proto.SettingList
+	if !s.settingAdmin(q.Kind, q.Scope, ss.id) {
+		return l.Marshal(), nil
+	}
+	s.prunePendingSettings(now)
+	for _, st := range s.st.Settings(q.Kind) {
+		set, err := decodeStored(st)
+		if err != nil {
+			return nil, internal("settings", err)
+		}
+		if set.Scope != q.Scope {
+			continue
+		}
+		e := proto.SettingEntry{Body: st.Body}
+		for _, b := range st.Sigs {
+			sg, err := wire.UnmarshalSigned(b)
+			if err != nil {
+				return nil, internal("settings", err)
+			}
+			e.Sigs = append(e.Sigs, sg)
+		}
+		l.Entries = append(l.Entries, e)
+	}
+	ts := slices.SortedFunc(maps.Keys(s.settingPend), func(a, b settingTarget) int { return bytes.Compare(a.target[:], b.target[:]) })
+	for _, t := range ts {
+		p := s.settingPend[t]
+		if p.set.Kind != q.Kind || p.set.Scope != q.Scope {
+			continue
+		}
+		if sigs := s.eligibleSigs(p); len(sigs) > 0 {
+			l.Entries = append(l.Entries, proto.SettingEntry{Body: p.body, Sigs: sortedSigs(sigs), Pending: true})
+		}
+	}
+	if len(l.Entries) > proto.MaxSettingList {
+		l.Entries = l.Entries[:proto.MaxSettingList]
+	}
+	return l.Marshal(), nil
+}

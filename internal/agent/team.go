@@ -540,6 +540,7 @@ var previewOps = map[string]bool{
 	"team-found-start": true, "team-found-join": true, "team-found-finish": true, "team-invite": true,
 	"team-invite-cancel": true, "team-join": true, "team-reset": true, "team-admit": true, "team-propose": true,
 	"team-cosign": true, "team-approve": true, "team-revoke": true, "team-put": true, "team-get": true, "team-copy": true,
+	"team-alert-rules-set": true,
 }
 
 type (
@@ -4393,6 +4394,7 @@ func (s *Server) teamOps() map[string]func(context.Context, policy.Requester, *R
 		"team-grants": s.opTeamGrants, "team-put": s.opTeamPut, "team-get": s.opTeamGet, "team-copy": s.opTeamGet,
 		"team-list": s.opTeamList, "team-reset": s.opTeamReset, "team-requests": s.opTeamRequests,
 		"team-policy": s.opTeamPolicy, "team-groups": s.opTeamGroups, "team-alerts": s.opTeamAlerts,
+		"team-alert-rules": s.opTeamAlertRules, "team-alert-rules-set": s.opTeamAlertRulesSet,
 	}
 }
 
@@ -4499,4 +4501,305 @@ func (s *Server) opTeamGroups(ctx context.Context, r policy.Requester, q *Reques
 		}
 	}
 	return okData(out)
+}
+
+// ---- alert thresholds (P6-9, P6-14) ----
+
+// RuleInfo is one tunable alert rule's thresholds (team-alert-rules):
+// Window in seconds, Share and Part in percent (0: the rule has none);
+// Default when they are the defaults.
+type RuleInfo struct {
+	Rule    string `json:"rule"`
+	N       uint32 `json:"n"`
+	Window  uint32 `json:"window,omitempty"`
+	Share   uint8  `json:"share,omitempty"`
+	Part    uint8  `json:"part,omitempty"`
+	Default bool   `json:"default,omitempty"`
+}
+
+// PendingRulesInfo is a thresholds change waiting for a second team
+// admin: its sequence, each changed field ("rule field: old → new", on
+// the thresholds in force), and the signatures it has (Have of Need, by
+// Signers). Unverified says why it failed the checks (then nothing else
+// in it is checked).
+type PendingRulesInfo struct {
+	Seq        uint64   `json:"seq"`
+	Changes    []string `json:"changes,omitempty"`
+	Have       int      `json:"have"`
+	Need       int      `json:"need"`
+	Signers    []string `json:"signers,omitempty"`
+	Unverified string   `json:"unverified,omitempty"`
+}
+
+// AlertRulesInfo is team-alert-rules' Data: the thresholds in force (the
+// defaults at Seq 0 when no setting applied), who signed them, why they
+// do not verify (Unverified: then they are only what the server
+// claims), and the changes waiting.
+type AlertRulesInfo struct {
+	Seq        uint64             `json:"seq"`
+	Rules      []RuleInfo         `json:"rules"`
+	Signers    []string           `json:"signers,omitempty"`
+	Unverified string             `json:"unverified,omitempty"`
+	Pending    []PendingRulesInfo `json:"pending,omitempty"`
+}
+
+// alertRules is the verified thresholds settings the server holds: the
+// applied one (nil: none, the defaults are in force) and those waiting.
+// Only a team admin on the verified state reads them (client.ErrNotAdmin).
+func alertRules(ctx context.Context, ts *teamSession) (applied *client.VerifiedSetting, pending []client.VerifiedSetting, err error) {
+	st := ts.c.State()
+	if st == nil {
+		return nil, nil, client.ErrNoHead
+	}
+	if !st.TeamAdmins[ts.c.Keys().KeyID()] {
+		return nil, nil, fmt.Errorf("%w: the alert thresholds are for team admins", client.ErrNotAdmin)
+	}
+	l, err := ts.c.Settings(ctx, proto.SettingAlertRules, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	for i := range l {
+		switch {
+		case l[i].Pending:
+			pending = append(pending, l[i])
+		case applied == nil || l[i].Setting.Seq > applied.Setting.Seq:
+			applied = &l[i]
+		}
+	}
+	return applied, pending, nil
+}
+
+// currentRules is the thresholds in force and their sequence: applied's,
+// or the defaults at 0.
+func currentRules(applied *client.VerifiedSetting) ([]proto.RuleSetting, uint64) {
+	if applied == nil {
+		return proto.DefaultRules(), 0
+	}
+	return applied.Setting.Rules, applied.Setting.Seq
+}
+
+// ruleField is field f of r (n, window, share or part).
+func ruleField(r proto.RuleSetting, f string) uint32 {
+	switch f {
+	case "window":
+		return r.Window
+	case "share":
+		return uint32(r.Share)
+	case "part":
+		return uint32(r.Part)
+	}
+	return r.N
+}
+
+// fieldText is a field's value with its unit: "3600 s", "80 %", "20".
+func fieldText(f string, v uint32) string {
+	switch f {
+	case "window":
+		return fmt.Sprintf("%d s", v)
+	case "share", "part":
+		return fmt.Sprintf("%d %%", v)
+	}
+	return strconv.FormatUint(uint64(v), 10)
+}
+
+// ruleLines are rule next's fields, one per line: "n: 20 → 10" where it
+// changes from cur, "window: 3600 s" where it does not.
+func ruleLines(cur, next proto.RuleSetting) []string {
+	var out []string
+	for _, f := range proto.RuleFields(next.Rule) {
+		a, b := ruleField(cur, f), ruleField(next, f)
+		if a == b {
+			out = append(out, f+": "+fieldText(f, b))
+		} else {
+			out = append(out, f+": "+fieldText(f, a)+" → "+fieldText(f, b))
+		}
+	}
+	return out
+}
+
+// ruleChanges are the changed fields of next against cur (parallel,
+// CheckRules order): "late-use share: 80 % → 70 %".
+func ruleChanges(cur, next []proto.RuleSetting) []string {
+	var out []string
+	for i, n := range next {
+		if i >= len(cur) {
+			break
+		}
+		for _, f := range proto.RuleFields(n.Rule) {
+			if a, b := ruleField(cur[i], f), ruleField(n, f); a != b {
+				out = append(out, proto.RuleName(n.Rule)+" "+f+": "+fieldText(f, a)+" → "+fieldText(f, b))
+			}
+		}
+	}
+	return out
+}
+
+func memberNames(ts *teamSession, ids [][32]byte) []string {
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		out[i] = hw.CleanText(ts.c.MemberName(id))
+	}
+	return out
+}
+
+// opTeamAlertRules lists the alert thresholds in force, each rule with
+// its values, and the changes waiting, each verified (a team admin's op).
+func (s *Server) opTeamAlertRules(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, _, _, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	applied, pending, err := alertRules(ctx, ts)
+	if err != nil {
+		return teamFail(err)
+	}
+	rules, seq := currentRules(applied)
+	out := AlertRulesInfo{Seq: seq}
+	if applied != nil {
+		out.Signers = memberNames(ts, applied.Signers)
+		if applied.Unverified {
+			out.Unverified = hw.CleanText(applied.Reason)
+		}
+	}
+	defs := proto.DefaultRules()
+	for i, x := range rules {
+		out.Rules = append(out.Rules, RuleInfo{Rule: proto.RuleName(x.Rule), N: x.N, Window: x.Window, Share: x.Share, Part: x.Part,
+			Default: i < len(defs) && x == defs[i]})
+	}
+	for _, p := range pending {
+		pi := PendingRulesInfo{Seq: p.Setting.Seq, Have: len(p.Signers), Need: proto.SettingSigners, Signers: memberNames(ts, p.Signers)}
+		if p.Unverified {
+			pi.Unverified = hw.CleanText(p.Reason)
+		} else {
+			pi.Changes = ruleChanges(rules, p.Setting.Rules)
+		}
+		out.Pending = append(out.Pending, pi)
+	}
+	return okData(out)
+}
+
+// opTeamAlertRulesSet: Arg rule (a tunable rule's name) and at least one
+// of n, window (seconds), share and part (percent), each a field of that
+// rule. It builds the next thresholds setting from the verified one in
+// force (the defaults at sequence 0 when none applied), changing only
+// what the Args name, so two team admins who run the same command sign
+// the same bytes. Refused before the prompt: a caller who is not a team
+// admin, a field the rule lacks or out of its bounds, a change of
+// nothing, a looser threshold (P6-9: until plan 4), thresholds in force
+// that do not verify (they are not built on), another change waiting at
+// that sequence, and one this member signed already. The prompt's
+// details are the change, the rule, each of its fields and the sequence.
+// Data: applied, have, need, seq and body (the SHA-256 of the signed
+// body, hex).
+func (s *Server) opTeamAlertRulesSet(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, v, closes, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	var rule uint8
+	for id := proto.RuleRequestBurst; id <= proto.RuleSettingChanged; id++ {
+		if proto.Tunable(id) && proto.RuleName(id) == q.Args["rule"] {
+			rule = id
+		}
+	}
+	if rule == 0 {
+		return fail(badRequest("rule: request-burst, off-hours, late-use, after-denial or refused-connections"))
+	}
+	fields := proto.RuleFields(rule)
+	given := map[string]uint32{}
+	for _, f := range []string{"n", "window", "share", "part"} {
+		a, ok := q.Args[f]
+		if !ok || a == "" {
+			continue
+		}
+		if !slices.Contains(fields, f) {
+			return fail(badRequest("%s: %s has no %s (its fields: %s)", f, proto.RuleName(rule), f, strings.Join(fields, ", ")))
+		}
+		n, err := strconv.ParseUint(a, 10, 32)
+		if err != nil {
+			return fail(badRequest("%s: a whole number", f))
+		}
+		given[f] = uint32(n)
+	}
+	if len(given) == 0 {
+		return fail(badRequest("give a field to change: %s", strings.Join(fields, ", ")))
+	}
+	applied, pending, err := alertRules(ctx, ts)
+	if err != nil {
+		return teamFail(err)
+	}
+	if applied != nil && applied.Unverified {
+		return teamFail(fmt.Errorf("%w: the alert thresholds in force do not verify (%s); not building a change on them", client.ErrRefused, applied.Reason))
+	}
+	cur, seq := currentRules(applied)
+	next := proto.Setting{TeamID: ts.c.TeamID(), Kind: proto.SettingAlertRules, Seq: seq + 1, Rules: slices.Clone(cur)}
+	i := slices.IndexFunc(next.Rules, func(x proto.RuleSetting) bool { return x.Rule == rule })
+	if i < 0 {
+		return teamFail(fmt.Errorf("%w: the thresholds in force lack %s", client.ErrRefused, proto.RuleName(rule)))
+	}
+	for f, n := range given {
+		switch f {
+		case "n":
+			next.Rules[i].N = n
+		case "window":
+			next.Rules[i].Window = n
+		case "share", "part":
+			if n > 255 {
+				return fail(badRequest("%s: a percentage", f))
+			}
+			if f == "share" {
+				next.Rules[i].Share = uint8(n)
+			} else {
+				next.Rules[i].Part = uint8(n)
+			}
+		}
+	}
+	switch {
+	case next.Rules[i] == cur[i]:
+		return teamFail(fmt.Errorf("%w: the setting changes nothing", client.ErrRefused))
+	case !proto.MoreSensitive(cur[i], next.Rules[i]):
+		return teamFail(fmt.Errorf("%w: loosening an alert threshold needs security keys (plan 4)", client.ErrRefused))
+	}
+	if err := proto.CheckRules(next.Rules); err != nil {
+		return teamFail(fmt.Errorf("%w: %v", client.ErrRefused, err))
+	}
+	body := next.Marshal()
+	me := ts.c.Keys().KeyID()
+	for _, p := range pending {
+		if p.Unverified || p.Setting.Seq != next.Seq {
+			continue
+		}
+		if !bytes.Equal(p.Body, body) {
+			return teamFail(fmt.Errorf("%w: another change is waiting: see coffer team alerts rules", client.ErrRefused))
+		}
+		if slices.Contains(p.Signers, me) {
+			return teamFail(fmt.Errorf("%w: you signed this change already; a second team admin runs the same command", client.ErrSameAdmin))
+		}
+	}
+	label := "team alert thresholds"
+	details := append([]string{"change: alert thresholds", "rule: " + proto.RuleName(rule)}, ruleLines(cur[i], next.Rules[i])...)
+	details = append(details, fmt.Sprintf("seq: %d", next.Seq))
+	reason := "tighten the team's alert thresholds of " + proto.RuleName(rule)
+	if err := s.teamConfirm(ctx, v, r, label, reason, details...); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-alert-rules-set", label, "", err)
+	}
+	res, err := ts.c.SignSetting(ctx, next)
+	if err != nil {
+		return s.teamRefuse(ts, closes, r, "team-alert-rules-set", label, "", err)
+	}
+	sum := sha256.Sum256(body)
+	err = s.teamCommit(ts, closes, func(v *vault.Vault) error {
+		if err := s.teamPersistLocked(v, ts); err != nil {
+			return err
+		}
+		e := event(audit.KindTeamLog, &r)
+		e.Item, e.Decision = label, "allow"
+		e.Method = hw.CleanText(fmt.Sprintf("team-alert-rules-set seq %d: %s; signed %d of %d (applied %v)", next.Seq,
+			strings.Join(ruleChanges(cur, next.Rules), "; "), res.Have, res.Need, res.Applied))
+		return s.appendKeyed(e)
+	})
+	if err != nil {
+		return teamFail(err)
+	}
+	return okData(map[string]any{"applied": res.Applied, "have": res.Have, "need": res.Need, "seq": next.Seq, "body": hex.EncodeToString(sum[:])})
 }

@@ -74,7 +74,7 @@ func teamConnect(e *Env) (teamAgent, error) {
 var shownOps = map[string]bool{
 	"team-found-start": true, "team-found-join": true, "team-found-finish": true, "team-invite": true,
 	"team-invite-cancel": true, "team-join": true, "team-reset": true, "team-admit": true, "team-propose": true,
-	"team-cosign": true, "team-approve": true, "team-revoke": true,
+	"team-cosign": true, "team-approve": true, "team-revoke": true, "team-alert-rules-set": true,
 }
 
 // shownAgent runs each shownOps op in two steps: team-preview, whose
@@ -198,6 +198,12 @@ func init() {
 		{"alerts", "[--clear]",
 			"list the alerts the team server raised to you as an admin, newest first; --clear removes the ones shown from this vault (the server's chain keeps every alert)",
 			teamAlerts},
+		{"alerts rules", "",
+			"list the alert thresholds in force (team admins), marking defaults, and the changes waiting for a second team admin", teamAlertRules},
+		{"alerts rules set", "RULE [--n N] [--window DUR] [--share P] [--part P]",
+			"tighten an alert rule's thresholds (request-burst, off-hours, late-use, after-denial, refused-connections): " +
+				"a lower N, a longer window, a share or part in the stricter direction; loosening needs security keys and is not possible " +
+				"in this version; a second team admin runs the same command", teamAlertRulesSet},
 		{"get", "SCOPE/NAME [FIELD] [--force|--reveal]",
 			"write a field (default: the main one) of a team item you hold a grant for to stdout: --force to a pipe or file, --reveal to a terminal", teamGet},
 		{"copy", "SCOPE/NAME [FIELD] [--no-clear]", "copy a field of a team item to the clipboard (cleared after 30 s)", teamCopy},
@@ -2148,5 +2154,127 @@ func teamReset(e *Env, args []string) error {
 		return nil
 	}
 	fmt.Fprintln(e.Stdout, "Unfinished team identity deleted.")
+	return nil
+}
+
+// teamAlertRules prints the alert thresholds in force (team-alert-rules):
+// each rule with its values, "(default)" where they are the defaults, who
+// signed them, and each change waiting with its signatures.
+func teamAlertRules(e *Env, args []string) error {
+	pos, err := parse(teamFlags(e, "alerts rules"), args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return teamUsage("alerts rules")
+	}
+	var r agent.AlertRulesInfo
+	if _, err := teamDo(e, "team-alert-rules", nil, nil, &r); err != nil {
+		return err
+	}
+	switch {
+	case r.Unverified != "":
+		fmt.Fprintf(e.Stdout, "WARNING: the thresholds the server holds (seq %d) do not verify: %s\n", r.Seq, clean(r.Unverified))
+	case r.Seq == 0:
+		fmt.Fprintln(e.Stdout, "Alert thresholds (defaults: no change applied):")
+	default:
+		fmt.Fprintf(e.Stdout, "Alert thresholds (seq %d, signed by %s):\n", r.Seq, clean(strings.Join(r.Signers, ", ")))
+	}
+	tw := tabwriter.NewWriter(e.Stdout, 0, 4, 2, ' ', 0)
+	for _, x := range r.Rules {
+		vals := []string{fmt.Sprintf("n %d", x.N)}
+		if x.Window > 0 {
+			vals = append(vals, fmt.Sprintf("window %s (%d s)", time.Duration(x.Window)*time.Second, x.Window))
+		}
+		if x.Share > 0 {
+			vals = append(vals, fmt.Sprintf("share %d %%", x.Share))
+		}
+		if x.Part > 0 {
+			vals = append(vals, fmt.Sprintf("part %d %%", x.Part))
+		}
+		line := strings.Join(vals, ", ")
+		if x.Default {
+			line += " (default)"
+		}
+		fmt.Fprintf(tw, "  %s\t%s\n", clean(x.Rule), line)
+	}
+	tw.Flush()
+	for _, p := range r.Pending {
+		fmt.Fprintf(e.Stdout, "Change waiting: seq %d, signed %d of %d (%s)\n", p.Seq, p.Have, p.Need, clean(strings.Join(p.Signers, ", ")))
+		if p.Unverified != "" {
+			fmt.Fprintf(e.Stdout, "  does not verify: %s\n", clean(p.Unverified))
+		}
+		for _, c := range p.Changes {
+			fmt.Fprintf(e.Stdout, "  %s\n", clean(c))
+		}
+	}
+	return nil
+}
+
+// teamWindow parses an alert window: a Go duration (90m, 2h) or a whole
+// number of days (7d), positive and whole seconds; it returns seconds.
+func teamWindow(s string) (uint32, error) {
+	bad := usagef("--window wants a positive whole number of seconds as a duration like 10m, 2h or 7d, got %q", s)
+	var d time.Duration
+	if n, ok := strings.CutSuffix(s, "d"); ok {
+		days, err := strconv.ParseUint(n, 10, 16)
+		if err != nil || days == 0 {
+			return 0, bad
+		}
+		d = time.Duration(days) * 24 * time.Hour
+	} else {
+		var err error
+		if d, err = time.ParseDuration(s); err != nil {
+			return 0, bad
+		}
+	}
+	if d <= 0 || d%time.Second != 0 || d/time.Second > math.MaxUint32 {
+		return 0, bad
+	}
+	return uint32(d / time.Second), nil
+}
+
+// teamAlertRulesSet signs a tightening of one rule's thresholds
+// (team-alert-rules-set): only the flags given are sent, and the agent
+// builds the same change for each team admin who runs it.
+func teamAlertRulesSet(e *Env, args []string) error {
+	fs := teamFlags(e, "alerts rules set")
+	n := fs.String("n", "", "the rule's count N (lower is stricter)")
+	window := fs.String("window", "", "the rule's window, like 10m, 2h or 7d (longer is stricter)")
+	share := fs.String("share", "", "the rule's share, in percent")
+	part := fs.String("part", "", "late-use's part of the grant's window, in percent (higher is stricter)")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 || pos[0] == "" {
+		return teamUsage("alerts rules set")
+	}
+	a := map[string]string{"rule": pos[0]}
+	for k, v := range map[string]string{"n": *n, "share": *share, "part": *part} {
+		if v != "" {
+			a[k] = v
+		}
+	}
+	if *window != "" {
+		w, err := teamWindow(*window)
+		if err != nil {
+			return err
+		}
+		a["window"] = strconv.FormatUint(uint64(w), 10)
+	}
+	var r struct {
+		Applied bool `json:"applied"`
+		Have    int  `json:"have"`
+		Need    int  `json:"need"`
+	}
+	if _, err := teamDo(e, "team-alert-rules-set", a, nil, &r); err != nil {
+		return err
+	}
+	if r.Applied {
+		fmt.Fprintln(e.Stdout, "Applied")
+		return nil
+	}
+	fmt.Fprintf(e.Stdout, "Signed: %d of %d signatures (a second team admin runs the same command)\n", r.Have, r.Need)
 	return nil
 }

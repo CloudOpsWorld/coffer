@@ -219,6 +219,13 @@ type Server struct {
 	alertSweepAt  time.Time
 	alertDropped  map[[32]byte]uint32
 	alertUnsent   uint32
+	// rules are the alert thresholds in force: the defaults until a rules
+	// setting applies; settingSeq each setting target's applied sequence;
+	// settingPend the settings waiting for a second signature, in memory
+	// only (settings.go; P6-22, P6-23: rebuilt from the store at load).
+	rules       map[uint8]proto.RuleSetting
+	settingSeq  map[settingTarget]uint64
+	settingPend map[settingTarget]*pendingSetting
 
 	view atomic.Pointer[peerView]
 	keys atomic.Pointer[[][]byte]
@@ -332,6 +339,9 @@ func (s *Server) load() error {
 	}
 	s.knock = ks
 	if err := s.loadChain(); err != nil {
+		return err
+	}
+	if err := s.loadSettings(); err != nil {
 		return err
 	}
 	n := s.st.LogLen()
@@ -993,6 +1003,7 @@ var allowed = map[class]map[uint16]bool{
 		proto.TypeReshareJobs: true, proto.TypePostSubShares: true, proto.TypeGetSubShares: true, proto.TypePostShare: true,
 		proto.TypeGroupGrants: true, proto.TypeGetGroupKey: true, proto.TypeGroupJobs: true, proto.TypePutGroupKey: true,
 		proto.TypePutGroupWraps: true, proto.TypePutRewraps: true, proto.TypeChainProofs: true,
+		proto.TypePostSetting: true, proto.TypeSettings: true,
 	},
 	classWitness: {
 		proto.TypeGetLog: true, proto.TypeGetHead: true, proto.TypeGetProofs: true, proto.TypeCoSign: true,
@@ -1118,6 +1129,10 @@ func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []b
 		perr = s.putGroupWraps(ss, body, now)
 	case proto.TypePutRewraps:
 		perr = s.putRewraps(ss, body, now)
+	case proto.TypePostSetting:
+		resp, perr = s.postSetting(ss, body, now)
+	case proto.TypeSettings:
+		resp, perr = s.settings(ss, body, now)
 	}
 	// A stranger session carries one attempt: a Bootstrap (which, if it
 	// succeeds, allows one AppendLog) or a JoinRequest; it ends after it

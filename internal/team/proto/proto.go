@@ -95,6 +95,13 @@ const (
 	// proofs (ChainProofsReq; response: ChainProofs).
 	TypeChainProofs uint16 = 38
 
+	// Settings held by the server (P6-14, setting.go). TypePostSetting posts
+	// an admin's signed Setting (Blob; response: SettingResult);
+	// TypeSettings lists the settings of a kind (SettingsReq; response:
+	// SettingList). Types 39 and 40 are Tasks 11 and 7's.
+	TypePostSetting uint16 = 41
+	TypeSettings    uint16 = 42
+
 	// TypeError is the type of every refusal (body: Error).
 	TypeError uint16 = 0xffff
 	respBit   uint16 = 0x8000
@@ -188,6 +195,8 @@ var maxBody = map[uint16]int{
 	TypePutGroupWraps: maxWrapList,
 	TypePutRewraps:    maxRewrapList,
 	TypeChainProofs:   chainProofsReqSize,
+	TypePostSetting:   4 + MaxBodySetting,
+	TypeSettings:      1 + 4 + chain.MaxScope,
 }
 
 // MaxBody returns the size cap of request type t, and false for a type that

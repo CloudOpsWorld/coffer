@@ -2,8 +2,8 @@
 // heads, item versions (W encrypted under the storage key), their
 // re-share epochs (sub-shares, frozen senders and share records), access
 // requests, grants (pending and complete) and their releases, mailboxes,
-// invites, audit events, the knock keys, the knock rotation due time and
-// the outbox of undelivered notices.
+// invites, audit events, the knock keys, the knock rotation due time,
+// the outbox of undelivered notices and the applied settings (settings.go).
 //
 // Every write is atomic and durable: the data goes to a new user-only temp
 // file in the target's directory, is fsynced, renamed over the target, and
@@ -307,6 +307,8 @@ type Store struct {
 	pend   map[[32]byte]PendingEntry
 	epochs map[epochKey]*epochState
 	groups map[[16]byte]*groupState
+	// settings indexes the latest applied setting of each target (settings.go).
+	settings map[settingKey]*settingState
 
 	chainLeaves [][32]byte // the Merkle leaf of each chain record, in order
 }
@@ -337,6 +339,8 @@ func Open(dir string) (*Store, error) {
 		pend:   make(map[[32]byte]PendingEntry),
 		epochs: make(map[epochKey]*epochState),
 		groups: make(map[[16]byte]*groupState),
+
+		settings: make(map[settingKey]*settingState),
 	}
 	if err := s.index(); err != nil {
 		unlock()
@@ -694,6 +698,9 @@ func (s *Store) index() error {
 		s.inv[[32]byte(h)] = iv
 	}
 	if err := s.indexGroups(); err != nil { // after the grants: it cleans their re-wraps
+		return err
+	}
+	if err := s.indexSettings(); err != nil {
 		return err
 	}
 	return s.indexPending()

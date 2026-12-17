@@ -395,3 +395,93 @@ func otherFirst(s string) string {
 	}
 	return string(c) + s[1:]
 }
+
+// TestAgentAlertRulesSetPrompt (P6-9, P6-14): team-alert-rules-set raises
+// one prompt whose details are the change, the rule, each of its fields
+// (old → new where it changes) and the sequence, one per line; the two
+// team admins who run the same command build byte-equal bodies, and the
+// second applies it. team-alert-rules then lists it, verified.
+func TestAgentAlertRulesSetPrompt(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	args := map[string]string{"rule": "request-burst", "n": "10"}
+	p := w.preview("alice", "team-alert-rules-set", args, nil)
+	want := []string{"change: alert thresholds", "rule: request-burst", "n: 20 → 10", "window: 3600 s", "seq: 1"}
+	if !slices.Equal(p.Details, want) {
+		t.Fatalf("details %q, want %q", p.Details, want)
+	}
+	before := len(w.gates["alice"].prompted())
+	var a, b map[string]any
+	w.shown("alice", "team-alert-rules-set", args, nil, p, &a)
+	if n := len(w.gates["alice"].prompted()) - before; n != 1 {
+		t.Fatalf("%d prompts, want 1", n)
+	}
+	if a["applied"] != false || a["have"] != float64(1) || a["need"] != float64(2) {
+		t.Fatalf("alice's answer %+v", a)
+	}
+	w.sync("bob")
+	pb := w.preview("bob", "team-alert-rules-set", args, nil)
+	if !slices.Equal(pb.Details, want) {
+		t.Fatalf("bob's details %q", pb.Details)
+	}
+	w.shown("bob", "team-alert-rules-set", args, nil, pb, &b)
+	if b["applied"] != true || a["body"] == "" || a["body"] != b["body"] {
+		t.Fatalf("bob's answer %+v; alice's body %v", b, a["body"])
+	}
+	var info AlertRulesInfo
+	w.do("alice", "team-alert-rules", nil, nil, &info)
+	if info.Seq != 1 || info.Unverified != "" || len(info.Rules) != 5 || info.Rules[0].Rule != "request-burst" || info.Rules[0].N != 10 ||
+		info.Rules[0].Default || !info.Rules[1].Default || len(info.Signers) != 2 || len(info.Pending) != 0 {
+		t.Fatalf("rules %+v", info)
+	}
+	// The next change waits with alice's signature.
+	w.do("alice", "team-alert-rules-set", map[string]string{"rule": "late-use", "share": "70"}, nil, nil)
+	w.do("bob", "team-alert-rules", nil, nil, &info)
+	if len(info.Pending) != 1 || info.Pending[0].Seq != 2 || info.Pending[0].Have != 1 || info.Pending[0].Need != 2 ||
+		!slices.Equal(info.Pending[0].Changes, []string{"late-use share: 80 % → 70 %"}) || !slices.Equal(info.Pending[0].Signers, []string{"alice"}) {
+		t.Fatalf("pending %+v", info.Pending)
+	}
+	// Once applied, every team admin is alerted.
+	w.do("bob", "team-alert-rules-set", map[string]string{"rule": "late-use", "share": "70"}, nil, nil)
+	w.sync("alice")
+	var al struct {
+		Alerts []AlertInfo `json:"alerts"`
+	}
+	w.do("alice", "team-alerts", nil, nil, &al)
+	if len(al.Alerts) != 2 || al.Alerts[0].Rule != "setting-changed" || al.Alerts[0].Note != "seq 2: late-use share 80→70" {
+		t.Fatalf("alerts %+v", al.Alerts)
+	}
+}
+
+// TestAgentLooseningRefusedBeforePrompt (P6-9): a looser threshold, a
+// field the rule lacks, a value out of bounds, a change of nothing and a
+// different change while one waits are each refused before any prompt.
+func TestAgentLooseningRefusedBeforePrompt(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	before := len(w.gates["alice"].prompted())
+	for _, c := range []struct {
+		args map[string]string
+		want string
+	}{
+		{map[string]string{"rule": "request-burst", "n": "21"}, "loosening an alert threshold needs security keys (plan 4)"},
+		{map[string]string{"rule": "request-burst", "window": "600"}, "loosening"},
+		{map[string]string{"rule": "off-hours", "window": "600"}, "window"},
+		{map[string]string{"rule": "request-burst", "n": "2"}, "outside"},
+		{map[string]string{"rule": "request-burst", "n": "20"}, "changes nothing"},
+		{map[string]string{"rule": "stuck-tier", "n": "2"}, "rule"},
+		{map[string]string{"rule": "request-burst"}, "a field"},
+	} {
+		if _, err := w.cl["alice"].Team("team-alert-rules-set", c.args, nil, nil); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%v: %v, want %q", c.args, err, c.want)
+		}
+	}
+	w.do("bob", "team-alert-rules-set", map[string]string{"rule": "request-burst", "n": "10"}, nil, nil)
+	if _, err := w.cl["alice"].Team("team-alert-rules-set", map[string]string{"rule": "request-burst", "n": "12"}, nil, nil); err == nil ||
+		!strings.Contains(err.Error(), "another change is waiting") {
+		t.Errorf("a different change while one waits: %v", err)
+	}
+	if n := len(w.gates["alice"].prompted()) - before; n != 0 {
+		t.Fatalf("%d prompts, want 0", n)
+	}
+}
