@@ -186,11 +186,12 @@ switch ($Target) {
         # -count=3 and -race need more (as in the Makefile; 30m for
         # internal/team/client under the whole ./..., T12-4).
         Invoke-Go test -timeout 30m ./...
-        Invoke-Go test -timeout 45m -count=3 @ConcurrentPkgs
+        # -short (T12-10): the scale tests run once, in the plain pass.
+        Invoke-Go test -timeout 45m -short -count=3 @ConcurrentPkgs
         $cgo = (& go env CGO_ENABLED).Trim()
         $cc = (& go env CC).Trim()
         if ($cgo -eq '1' -and $cc -and (Get-Command $cc -ErrorAction SilentlyContinue)) {
-            Invoke-Go test -timeout 60m -race ./...
+            Invoke-Go test -timeout 60m -short -race ./...
         } else {
             Write-Host "skipping -race: it needs cgo and a C compiler (CGO_ENABLED=$cgo, CC=$cc)"
         }

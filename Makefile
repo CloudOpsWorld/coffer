@@ -70,11 +70,15 @@ vet:
 	$(GO) vet ./...
 	$(GO) vet -tags e2e,testhooks ./...
 
+# The -count=3 and -race passes run with -short (T12-10): the scale tests
+# (TestRekeyTenThousand, ~5 min; TestReplayAllocs) are deterministic and
+# run once, in the plain pass; repeating or racing them buys nothing (the
+# re-key's concurrency is raced by the smaller re-key tests).
 test: vet
 	$(GO) test -timeout $(TEST_TIMEOUT) ./...
-	$(GO) test -timeout $(COUNT_TIMEOUT) -count=3 $(CONCURRENT_PKGS)
+	$(GO) test -timeout $(COUNT_TIMEOUT) -short -count=3 $(CONCURRENT_PKGS)
 	@if [ "$$($(GO) env CGO_ENABLED)" = "1" ] && command -v "$$($(GO) env CC)" >/dev/null 2>&1; then \
-		echo "$(GO) test -timeout $(RACE_TIMEOUT) -race $(RACE_PKGS)"; $(GO) test -timeout $(RACE_TIMEOUT) -race $(RACE_PKGS); \
+		echo "$(GO) test -timeout $(RACE_TIMEOUT) -short -race $(RACE_PKGS)"; $(GO) test -timeout $(RACE_TIMEOUT) -short -race $(RACE_PKGS); \
 	else \
 		echo "skipping -race: it needs cgo and a C compiler (CGO_ENABLED=$$($(GO) env CGO_ENABLED), CC=$$($(GO) env CC))"; \
 	fi
