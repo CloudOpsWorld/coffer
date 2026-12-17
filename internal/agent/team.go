@@ -247,6 +247,10 @@ func (s *Server) loadTeamLocked() (*teamSession, error) {
 		cfg.Inbox, _ = client.UnmarshalInbox(in)
 		secmem.Wipe(in)
 	}
+	if al := reveal(v, it, "alerts"); al != nil {
+		cfg.Inbox.Alerts, _ = client.UnmarshalAlerts(al)
+		secmem.Wipe(al)
+	}
 	if nb := reveal(v, it, "names"); nb != nil {
 		cfg.Names, _ = client.UnmarshalNames(nb)
 		secmem.Wipe(nb)
@@ -468,6 +472,8 @@ func (s *Server) teamAuditAsync(ce client.Event) {
 	switch ce.Kind {
 	case "team-alarm":
 		e.Kind = audit.KindTeamAlarm
+	case "team-alert":
+		e.Kind = audit.KindTeamAlert
 	case "team-reshare":
 		e.Kind = audit.KindTeamReshare
 	case "team-group-key":
@@ -843,7 +849,9 @@ func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 		return err
 	}
 	defer secmem.Wipe(knock)
-	inbox := c.Inbox().Marshal()
+	in := c.Inbox()
+	inbox := in.Marshal()
+	alerts := client.MarshalAlerts(in.Alerts)
 	names := client.EncodeNames(c.Names())
 	receipts := c.Receipts()
 	defer secmem.Wipe(names)
@@ -855,6 +863,13 @@ func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 	var clear []string
 	if len(inbox) > 0 {
 		vals["inbox"] = inbox
+	}
+	// The alerts have their own field: with the inbox's lists full they
+	// would not fit its one (vault.MaxFileValue).
+	if len(alerts) > 0 {
+		vals["alerts"] = alerts
+	} else if _, ok := cur.Field("alerts"); ok {
+		clear = append(clear, "alerts")
 	}
 	if len(names) > 0 {
 		vals["names"] = names
@@ -868,7 +883,7 @@ func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 		delete(vals, "anchor")
 	}
 	h := sha256.New()
-	for _, k := range []string{"anchor", "knock-key", "knock-created", "inbox", "names", "receipts"} {
+	for _, k := range []string{"anchor", "knock-key", "knock-created", "inbox", "alerts", "names", "receipts"} {
 		h.Write([]byte(k))
 		h.Write([]byte{0})
 		h.Write([]byte(strconv.Itoa(len(vals[k]))))
@@ -1035,6 +1050,11 @@ func (s *Server) teamSyncNow(ctx context.Context, ts *teamSession, r *policy.Req
 				}
 			}
 			if res != nil {
+				for _, a := range res.Alerts {
+					if err := s.appendKeyed(alertEvent(r, a)); err != nil {
+						return err
+					}
+				}
 				for _, a := range res.Alarms {
 					e := event(audit.KindTeamAlarm, r)
 					e.Decision, e.Method = "alarm", hw.CleanText(fmt.Sprintf("witness %x: %s; %s", a.Witness[:8], a.Reason, strings.Join(a.Evidence, "; ")))
@@ -4209,6 +4229,111 @@ func kOneEra(st *teamlog.State, names map[[16]byte]string, l map[[16]byte]proto.
 	return era, unknown
 }
 
+// AlertInfo is one server alert (team-alerts), verified: its time (UTC),
+// rule name, scope, subject (name, fingerprint and key id), item (id, and
+// name where this vault knows it), grant, group, source, counts and note.
+// Chain is the index of the alert's record in the server's chain (nil:
+// the server could not record it).
+type AlertInfo struct {
+	Time        time.Time `json:"time"`
+	Rule        string    `json:"rule"`
+	Scope       string    `json:"scope,omitempty"`
+	Subject     string    `json:"subject,omitempty"`
+	Fingerprint string    `json:"fingerprint,omitempty"`
+	SubjectID   string    `json:"subject_id,omitempty"`
+	Item        string    `json:"item,omitempty"`
+	ItemName    string    `json:"item_name,omitempty"`
+	Grant       string    `json:"grant,omitempty"`
+	Group       string    `json:"group,omitempty"`
+	Source      string    `json:"source,omitempty"`
+	Count       uint32    `json:"count"`
+	Suppressed  uint32    `json:"suppressed"`
+	Dropped     uint32    `json:"dropped"`
+	Note        string    `json:"note,omitempty"`
+	Chain       *uint64   `json:"chain,omitempty"`
+}
+
+// alertInfo is a's AlertInfo, its texts cleaned for a terminal.
+func alertInfo(a client.Alert) AlertInfo {
+	hexOr := func(b []byte) string {
+		for _, x := range b {
+			if x != 0 {
+				return hex.EncodeToString(b)
+			}
+		}
+		return ""
+	}
+	out := AlertInfo{Time: time.Unix(a.Time, 0).UTC(), Rule: proto.RuleName(a.Rule), Scope: hw.CleanText(a.Scope),
+		Subject: hw.CleanText(a.SubjectName), Fingerprint: a.SubjectFingerprint, SubjectID: hexOr(a.Subject[:]),
+		Item: hexOr(a.Item[:]), ItemName: hw.CleanText(a.ItemName), Grant: hexOr(a.Grant[:]), Group: hexOr(a.Group[:]),
+		Source: hw.CleanText(a.Source), Count: a.Count, Suppressed: a.Suppressed, Dropped: a.Dropped, Note: hw.CleanText(a.Note)}
+	if a.Chain != proto.NoChain {
+		out.Chain = &a.Chain
+	}
+	return out
+}
+
+// alertEvent is the audit event of a verified alert at receipt
+// (KindTeamAlert): rule, scope, subject fingerprint, item id, counts.
+func alertEvent(r *policy.Requester, a client.Alert) audit.Event {
+	e := event(audit.KindTeamAlert, r)
+	subject, item := "none", "none"
+	if a.Subject != ([32]byte{}) {
+		subject = a.SubjectFingerprint
+		if subject == "" {
+			subject = fmt.Sprintf("key %x", a.Subject[:8])
+		}
+	}
+	if a.Item != ([16]byte{}) {
+		item = hex.EncodeToString(a.Item[:])
+		e.ItemID = item
+	}
+	e.Decision = "alert"
+	e.Method = hw.CleanText(fmt.Sprintf("rule %s, scope %q, subject %s, item %s, count %d, suppressed %d, dropped %d; %s",
+		proto.RuleName(a.Rule), a.Scope, subject, item, a.Count, a.Suppressed, a.Dropped, a.Note))
+	return e
+}
+
+// opTeamAlerts lists the server alerts in the inbox, newest first (Data
+// {"alerts": [...]}), each verified again on the verified state (none
+// before the first sync since the unlock: ErrNoHead). With Arg clear it
+// then drops the alerts it read from the inbox (one that no longer
+// verifies too), and persists it; one received meanwhile stays.
+func (s *Server) opTeamAlerts(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, _, closes, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	if ts.c.State() == nil {
+		return teamFail(client.ErrNoHead)
+	}
+	in := ts.c.Inbox().Alerts
+	out := []AlertInfo{}
+	for i := len(in) - 1; i >= 0; i-- {
+		a, err := ts.c.VerifyAlert(in[i])
+		if err != nil {
+			continue // verified at receipt; a later state may not hold its node
+		}
+		out = append(out, alertInfo(a))
+	}
+	slices.SortStableFunc(out, func(a, b AlertInfo) int { return b.Time.Compare(a.Time) })
+	if q.Args["clear"] != "" && len(in) > 0 {
+		for _, b := range in {
+			ts.c.DropAlert(b)
+		}
+		err := s.teamCommit(ts, closes, func(v *vault.Vault) error {
+			if err := s.teamPersistLocked(v, ts); err != nil {
+				return err
+			}
+			return teamSaveLocked(v, ts)
+		})
+		if err != nil {
+			return teamFail(err)
+		}
+	}
+	return okData(map[string]any{"alerts": out})
+}
+
 // opTeamSync syncs now.
 func (s *Server) opTeamSync(ctx context.Context, r policy.Requester, q *Request) Response {
 	ts, _, _, err := s.teamBegin(r, q)
@@ -4220,7 +4345,7 @@ func (s *Server) opTeamSync(ctx context.Context, r policy.Requester, q *Request)
 		return teamFail(err)
 	}
 	out := map[string]any{"log_size": res.Head.Size, "granted": len(res.Granted), "removed": len(res.Removed),
-		"requests": res.Requests, "joins": res.Joins, "alarms": len(res.Alarms)}
+		"requests": res.Requests, "joins": res.Joins, "alarms": len(res.Alarms), "alerts": len(res.Alerts)}
 	if res.Waiting > 0 {
 		out["waiting"] = res.Waiting
 	}
@@ -4267,7 +4392,7 @@ func (s *Server) teamOps() map[string]func(context.Context, policy.Requester, *R
 		"team-approve": s.opTeamApprove, "team-deny": s.opTeamDeny, "team-revoke": s.opTeamRevoke,
 		"team-grants": s.opTeamGrants, "team-put": s.opTeamPut, "team-get": s.opTeamGet, "team-copy": s.opTeamGet,
 		"team-list": s.opTeamList, "team-reset": s.opTeamReset, "team-requests": s.opTeamRequests,
-		"team-policy": s.opTeamPolicy, "team-groups": s.opTeamGroups,
+		"team-policy": s.opTeamPolicy, "team-groups": s.opTeamGroups, "team-alerts": s.opTeamAlerts,
 	}
 }
 

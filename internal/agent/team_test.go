@@ -1332,3 +1332,54 @@ func TestAgentMembershipChangeAudited(t *testing.T) {
 		t.Fatalf("applied events %+v (%d team-log before)", applied, before)
 	}
 }
+
+// TestAgentAlerts: a stuck-tier alert in the mail (an admin removal that
+// leaves ops's sensitive tier short) is audited at receipt and kept in
+// the inbox across a lock; team-alerts lists it, and team-alerts clear
+// returns it and empties the list, which stays empty after a lock. A
+// member who is not an admin of the scope gets none.
+func TestAgentAlerts(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	w.admit("carol", nil)
+	w.govern("alice", "bob", map[string]string{"change": "scope-admin-add", "scope": "ops", "member": "carol"})
+	w.govern("alice", "bob", map[string]string{"change": "policy-set", "scope": "ops", "tier": "sensitive", "k": "2"})
+	w.govern("alice", "bob", map[string]string{"change": "scope-admin-remove", "scope": "ops", "member": "carol"})
+	alerts := func(name string, args map[string]string) []AlertInfo {
+		var out struct {
+			Alerts []AlertInfo `json:"alerts"`
+		}
+		w.do(name, "team-alerts", args, nil, &out)
+		return out.Alerts
+	}
+	evs := eventsOf(w.env["alice"].events(t), audit.KindTeamAlert, "alert")
+	if len(evs) != 1 || !strings.Contains(evs[0].Method, "rule stuck-tier") || !strings.Contains(evs[0].Method, `scope "ops"`) {
+		t.Fatalf("alert events %+v", evs)
+	}
+	if l := alerts("alice", nil); len(l) != 1 {
+		t.Fatalf("before the lock: %+v", l)
+	}
+	w.relock("alice")
+	w.sync("alice")
+	l := alerts("alice", nil)
+	if len(l) != 1 || l[0].Rule != "stuck-tier" || l[0].Scope != "ops" || l[0].Note != "tier sensitive: 2 admins, needs 3" || l[0].Chain == nil {
+		t.Fatalf("alerts %+v", l)
+	}
+	if l := alerts("carol", nil); len(l) != 0 {
+		t.Fatalf("carol, no longer an admin of ops, has alerts %+v", l)
+	}
+	if l := alerts("alice", map[string]string{"clear": "1"}); len(l) != 1 {
+		t.Fatalf("clear returned %+v", l)
+	}
+	if l := alerts("alice", nil); len(l) != 0 {
+		t.Fatalf("after clear: %+v", l)
+	}
+	w.relock("alice")
+	w.sync("alice")
+	if l := alerts("alice", nil); len(l) != 0 {
+		t.Fatalf("after clear and a lock: %+v", l)
+	}
+	if n := len(eventsOf(w.env["alice"].events(t), audit.KindTeamAlert, "alert")); n != 1 {
+		t.Fatalf("%d alert events, want 1 (not audited again after the lock)", n)
+	}
+}

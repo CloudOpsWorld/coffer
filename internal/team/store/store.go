@@ -240,6 +240,7 @@ type grantMeta struct {
 type mailEntry struct {
 	seq  uint64
 	crit bool
+	kind uint8
 	from [32]byte
 }
 
@@ -1599,7 +1600,10 @@ func (s *Store) UnmarkEditUsed(id [16]byte) error {
 // non-critical item is refused (ErrFull) when the mailbox is full. A
 // critical item is never refused: it evicts the oldest non-critical item,
 // or, if every held item is critical, goes over the cap (critical items
-// are bounded by their triggers). Ack deletes the member's items below a
+// are bounded by their triggers). An alert (proto.MailAlert) is the
+// exception (F7): at a full mailbox it evicts only the oldest alert from
+// the same sender, and is refused (ErrFull) when there is none; it never
+// evicts a request, an approval or other mail. Ack deletes the member's items below a
 // cursor. Sequence numbers only grow: the next one is kept in a "next"
 // file when acks empty the mailbox.
 
@@ -1637,7 +1641,7 @@ func (s *Store) indexMailbox(id []byte, dir string) error {
 		if err != nil {
 			return err
 		}
-		mb.add(mailEntry{seq: seq, crit: h[0] == 1, from: [32]byte(h[2:])})
+		mb.add(mailEntry{seq: seq, crit: h[0] == 1, kind: h[1], from: [32]byte(h[2:])})
 		mb.next = max(mb.next, seq+1)
 	}
 	slices.SortFunc(mb.entries, func(a, b mailEntry) int {
@@ -1691,22 +1695,30 @@ func (s *Store) HeldFrom(member, sender [32]byte) int {
 	return 0
 }
 
-// DeliverFrom is Deliver for an item sent by a member (counted by
-// HeldFrom).
+// DeliverFrom is Deliver for an item sent by a member, or an alert sent
+// by the server's node key (counted by HeldFrom).
 func (s *Store) DeliverFrom(member, sender [32]byte, kind uint8, body []byte, limit uint64, critical bool) (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	mb := s.box(member)
 	if limit > 0 && uint64(len(mb.entries)) >= limit {
-		if !critical {
+		var evict func(mailEntry) bool
+		switch {
+		case kind == proto.MailAlert:
+			evict = func(e mailEntry) bool { return e.kind == proto.MailAlert && e.from == sender }
+		case critical:
+			evict = func(e mailEntry) bool { return !e.crit }
+		default:
 			return 0, ErrFull
 		}
-		if i := slices.IndexFunc(mb.entries, func(e mailEntry) bool { return !e.crit }); i >= 0 {
-			if err := s.removeMail(member, mb.entries[i].seq); err != nil {
+		i := slices.IndexFunc(mb.entries, evict)
+		if i < 0 && kind == proto.MailAlert {
+			return 0, ErrFull
+		}
+		if i >= 0 {
+			if err := s.evictLocked(member, mb, i); err != nil {
 				return 0, err
 			}
-			mb.forget(mb.entries[i])
-			mb.entries = slices.Delete(mb.entries, i, i+1)
 		}
 	}
 	var e wire.Enc
@@ -1723,8 +1735,39 @@ func (s *Store) DeliverFrom(member, sender [32]byte, kind uint8, body []byte, li
 		return 0, err
 	}
 	mb.next++
-	mb.add(mailEntry{seq: seq, crit: critical, from: sender})
+	mb.add(mailEntry{seq: seq, crit: critical, kind: kind, from: sender})
 	return seq, nil
+}
+
+// EvictOldestFrom deletes the oldest item of kind that member's mailbox
+// holds from sender, and reports whether there was one: the server makes
+// room for a new alert at its MaxHeldAlerts (never a request or an
+// approval, which come from members).
+func (s *Store) EvictOldestFrom(member, sender [32]byte, kind uint8) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	mb := s.mail[member]
+	if mb == nil {
+		return false, nil
+	}
+	i := slices.IndexFunc(mb.entries, func(e mailEntry) bool { return e.kind == kind && e.from == sender })
+	if i < 0 {
+		return false, nil
+	}
+	if err := s.evictLocked(member, mb, i); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// evictLocked deletes member's held item i. s.mu held.
+func (s *Store) evictLocked(member [32]byte, mb *mailbox, i int) error {
+	if err := s.removeMail(member, mb.entries[i].seq); err != nil {
+		return err
+	}
+	mb.forget(mb.entries[i])
+	mb.entries = slices.Delete(mb.entries, i, i+1)
+	return nil
 }
 
 func (s *Store) removeMail(member [32]byte, seq uint64) error {

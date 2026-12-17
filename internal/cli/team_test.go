@@ -1464,3 +1464,48 @@ func TestTeamStatusChain(t *testing.T) {
 		t.Fatalf("nothing missing: %q", out)
 	}
 }
+
+// TestTeamAlertsPrint: team alerts prints one block per alert (time in
+// UTC, rule, scope, subject name and fingerprint, item, count and
+// suppressed, dropped, note), with control characters made safe;
+// --clear sends Arg clear. No alerts says so; an extra argument is a
+// usage error.
+func TestTeamAlertsPrint(t *testing.T) {
+	chain := uint64(41)
+	f := newFakeTeam()
+	f.data["team-alerts"] = map[string]any{"alerts": []agent.AlertInfo{
+		{Time: time.Date(2026, 12, 17, 9, 30, 0, 0, time.FixedZone("X", 3600)), Rule: "request-burst", Scope: "ops", Subject: "car\x1bol",
+			Fingerprint: "FP-CAROL", SubjectID: strings.Repeat("ab", 32), Item: strings.Repeat("11", 16), ItemName: "db-root", Count: 12, Suppressed: 3,
+			Dropped: 2, Note: "12 requests in 10 minutes", Chain: &chain},
+		{Time: time.Date(2026, 12, 17, 8, 0, 0, 0, time.UTC), Rule: "stuck-tier", Scope: "ops", Note: "tier sensitive: 1 admin, needs 2"},
+	}}
+	code, out, errOut := teamRun(t, f, true, "alerts")
+	if code != ExitOK || strings.ContainsRune(out, 0x1b) {
+		t.Fatalf("exit %d %q %s", code, out, errOut)
+	}
+	for _, w := range []string{"2026-12-17T08:30:00Z  request-burst", "scope: ops", "subject: car?ol (fingerprint FP-CAROL)",
+		"item: db-root (" + strings.Repeat("11", 16) + ")", "count 12, suppressed 3", "2 earlier alerts to you were dropped",
+		"note: 12 requests in 10 minutes", "chain record 41", "2026-12-17T08:00:00Z  stuck-tier", "note: tier sensitive: 1 admin, needs 2",
+		"not recorded"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("alerts lack %q:\n%s", w, out)
+		}
+	}
+	if c, _ := f.last("team-alerts"); c.args["clear"] != "" {
+		t.Errorf("clear sent without --clear: %+v", c.args)
+	}
+	if code, _, _ := teamRun(t, f, true, "alerts", "--clear"); code != ExitOK {
+		t.Fatalf("--clear: exit %d", code)
+	}
+	if c, _ := f.last("team-alerts"); c.args["clear"] != "1" {
+		t.Errorf("--clear args %+v", c.args)
+	}
+	f = newFakeTeam()
+	f.data["team-alerts"] = map[string]any{"alerts": []agent.AlertInfo{}}
+	if _, out, _ := teamRun(t, f, true, "alerts"); !strings.Contains(out, "No alerts.") {
+		t.Errorf("empty: %q", out)
+	}
+	if code, _, _ := teamRun(t, f, true, "alerts", "x"); code != ExitUsage {
+		t.Errorf("extra argument: exit %d", code)
+	}
+}

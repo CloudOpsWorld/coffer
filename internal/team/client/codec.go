@@ -86,13 +86,16 @@ func UnmarshalAnchor(b []byte) (Anchor, error) {
 }
 
 // Inbox is what an admin's mailbox delivered and is still to be decided:
-// access requests and join requests, and witness alarms (kept until
-// acknowledged by the user). It is persisted before the mail is
-// acknowledged on the server (R27).
+// access requests and join requests, witness alarms (kept until
+// acknowledged by the user) and server alerts (kept until cleared). It is
+// persisted before the mail is acknowledged on the server (R27). Marshal
+// covers the requests, joins and alarms; the alerts are saved apart
+// (MarshalAlerts), so each fits its vault field.
 type Inbox struct {
 	Requests [][]byte // signed items.Request
 	Joins    [][]byte // proto.Join
 	Alarms   [][]byte // signed proto.Alarm
+	Alerts   [][]byte // signed proto.Alert, oldest first
 }
 
 // Inbox caps: what does not fit is dropped oldest first (and reported).
@@ -100,7 +103,51 @@ const (
 	MaxInboxRequests = 256
 	MaxInboxJoins    = 64
 	MaxInboxAlarms   = 32
+	MaxInboxAlerts   = 256
 )
+
+// maxAlertMail caps one signed alert: proto.MaxBodyAlert and the
+// envelope.
+const maxAlertMail = proto.MaxBodyAlert + 1024
+
+// MarshalAlerts encodes the inbox's alerts (U8 version ‖ U32 n ‖ n ×
+// Bytes(alert)); none encodes to nothing.
+func MarshalAlerts(l [][]byte) []byte {
+	if len(l) == 0 {
+		return nil
+	}
+	var e wire.Enc
+	e.U8(1)
+	e.U32(uint32(len(l)))
+	for _, x := range l {
+		e.Bytes(x)
+	}
+	return e.Out()
+}
+
+// UnmarshalAlerts strictly decodes MarshalAlerts: at most MaxInboxAlerts
+// alerts of at most maxAlertMail bytes each.
+func UnmarshalAlerts(b []byte) ([][]byte, error) {
+	if len(b) == 0 {
+		return nil, nil
+	}
+	d := wire.NewDec(b, 1+4+MaxInboxAlerts*(4+maxAlertMail))
+	if d.U8() != 1 {
+		return nil, ErrContent
+	}
+	n := d.U32()
+	if n > MaxInboxAlerts {
+		return nil, wire.ErrTooLong
+	}
+	var out [][]byte
+	for i := uint32(0); i < n && d.Err() == nil; i++ {
+		out = append(out, d.Bytes(maxAlertMail))
+	}
+	if err := d.Done(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
 
 func (in Inbox) Marshal() []byte {
 	var e wire.Enc

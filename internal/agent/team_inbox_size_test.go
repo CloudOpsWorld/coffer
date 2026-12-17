@@ -19,6 +19,9 @@ import (
 //     items.MaxSignedRequest) and one envelope;
 //   - a join: proto.UnmarshalJoin with a valid identity.Public;
 //   - an alarm: a witness-signed proto.Alarm at its decoder's caps.
+//
+// The alerts (server-signed proto.Alert, at most proto.MaxBodyAlert) have
+// a field of their own, which a full list fits too.
 func TestTeamInboxFitsItsField(t *testing.T) {
 	const signedOverhead = 1 + 32 + 4 + 4 + 4 + 64 // alg, signer, domain/body/sig prefixes, sig
 	request := 4 + items.MaxSignedRequest + 4 + (32 + 4 + items.EnvelopeBoxSize)
@@ -42,5 +45,9 @@ func TestTeamInboxFitsItsField(t *testing.T) {
 		client.MaxInboxRequests, request, client.MaxInboxJoins, join, client.MaxInboxAlarms, alarm, vault.MaxFileValue)
 	if n > vault.MaxFileValue {
 		t.Fatalf("worst-case inbox %d bytes > the field's %d", n, vault.MaxFileValue)
+	}
+	alert := signedOverhead + len(proto.DomainAlert) + proto.MaxBodyAlert
+	if n := len(client.MarshalAlerts(fill(client.MaxInboxAlerts, alert))); n > vault.MaxFileValue {
+		t.Fatalf("worst-case alerts %d bytes > the field's %d", n, vault.MaxFileValue)
 	}
 }

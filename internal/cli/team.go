@@ -195,6 +195,9 @@ func init() {
 		{"deny", "REQID", "deny a request (the requester is not told)", teamOneArg("team-deny", "request", "Request denied.")},
 		{"revoke", "GRANTID", "revoke a grant (one you requested and still hold, or one on an item of a scope you administer)", teamOneArg("team-revoke", "grant", "Grant revoked.")},
 		{"grants", "", "list the grants this vault holds", teamSimple("team-grants", teamPrintGrants)},
+		{"alerts", "[--clear]",
+			"list the alerts the team server raised to you as an admin, newest first; --clear removes the ones shown from this vault (the server's chain keeps every alert)",
+			teamAlerts},
 		{"get", "SCOPE/NAME [FIELD] [--force|--reveal]",
 			"write a field (default: the main one) of a team item you hold a grant for to stdout: --force to a pipe or file, --reveal to a terminal", teamGet},
 		{"copy", "SCOPE/NAME [FIELD] [--no-clear]", "copy a field of a team item to the clipboard (cleared after 30 s)", teamCopy},
@@ -922,6 +925,7 @@ func teamPrintSync(e *Env, c teamAgent) error {
 		Requests  int      `json:"requests"`
 		Joins     int      `json:"joins"`
 		Alarms    int      `json:"alarms"`
+		Alerts    int      `json:"alerts"`
 		Waiting   uint64   `json:"waiting"`
 		Stuck     []string `json:"stuck"`
 		Rerequest []string `json:"rerequest"`
@@ -937,10 +941,89 @@ func teamPrintSync(e *Env, c teamAgent) error {
 	if r.Alarms > 0 {
 		fmt.Fprintf(e.Stdout, "ALARM: %d witness alarms: see `coffer team status`\n", r.Alarms)
 	}
+	if r.Alerts > 0 {
+		fmt.Fprintf(e.Stdout, "%d new alerts: see `coffer team alerts`\n", r.Alerts)
+	}
 	if len(r.Stuck) > 0 {
 		fmt.Fprintf(e.Stdout, "%d tier(s) stuck: see `coffer team status`\n", len(r.Stuck))
 	}
 	printRerequest(e, r.Rerequest)
+	return nil
+}
+
+// teamAlerts lists the server alerts (team-alerts); --clear then removes
+// the ones shown from this vault.
+func teamAlerts(e *Env, args []string) error {
+	fs := teamFlags(e, "alerts")
+	clr := fs.Bool("clear", false, "remove the alerts shown from this vault's list")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return teamUsage("alerts")
+	}
+	a := map[string]string{}
+	if *clr {
+		a["clear"] = "1"
+	}
+	var r struct {
+		Alerts []agent.AlertInfo `json:"alerts"`
+	}
+	if _, err := teamDo(e, "team-alerts", a, nil, &r); err != nil {
+		return err
+	}
+	return teamPrintAlerts(e, r.Alerts)
+}
+
+// teamPrintAlerts prints one block per alert: its time (UTC) and rule,
+// then its scope, subject, item, grant, group and source where it has
+// them, its counts, the alerts to this admin dropped before it, its note
+// and its chain record.
+func teamPrintAlerts(e *Env, l []agent.AlertInfo) error {
+	if len(l) == 0 {
+		fmt.Fprintln(e.Stdout, "No alerts.")
+		return nil
+	}
+	for i, a := range l {
+		if i > 0 {
+			fmt.Fprintln(e.Stdout)
+		}
+		fmt.Fprintf(e.Stdout, "%s  %s\n", a.Time.UTC().Format(time.RFC3339), clean(a.Rule))
+		if a.Scope != "" {
+			fmt.Fprintf(e.Stdout, "  scope: %s\n", clean(a.Scope))
+		}
+		switch {
+		case a.Subject != "":
+			fmt.Fprintf(e.Stdout, "  subject: %s (fingerprint %s)\n", clean(a.Subject), clean(a.Fingerprint))
+		case a.SubjectID != "":
+			fmt.Fprintf(e.Stdout, "  subject: key %s (not a member this vault knows)\n", clean(a.SubjectID))
+		}
+		switch {
+		case a.ItemName != "":
+			fmt.Fprintf(e.Stdout, "  item: %s (%s)\n", clean(a.ItemName), clean(a.Item))
+		case a.Item != "":
+			fmt.Fprintf(e.Stdout, "  item: %s\n", clean(a.Item))
+		}
+		for _, kv := range [][2]string{{"grant", a.Grant}, {"group", a.Group}, {"source", a.Source}} {
+			if kv[1] != "" {
+				fmt.Fprintf(e.Stdout, "  %s: %s\n", kv[0], clean(kv[1]))
+			}
+		}
+		fmt.Fprintf(e.Stdout, "  count %d, suppressed %d\n", a.Count, a.Suppressed)
+		if a.Dropped > 0 {
+			fmt.Fprintf(e.Stdout, "  %d earlier alerts to you were dropped (too many waiting, or a full mailbox); the server's chain keeps every alert\n",
+				a.Dropped)
+		}
+		if a.Note != "" {
+			fmt.Fprintf(e.Stdout, "  note: %s\n", clean(a.Note))
+		}
+		if a.Chain != nil {
+			fmt.Fprintf(e.Stdout, "  chain record %d\n", *a.Chain)
+		} else {
+			fmt.Fprintln(e.Stdout, "  not recorded in the server's chain (its record failed)")
+		}
+	}
 	return nil
 }
 

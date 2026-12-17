@@ -91,7 +91,9 @@ const (
 	// notices, join requests: proto.CriticalMail) are never refused: they
 	// evict the oldest non-critical item, or go over the cap if every held
 	// item is critical (they are bounded by their triggers: rotations,
-	// one notice per grant, one per invite and admin).
+	// one notice per grant, one per invite and admin). An alert
+	// (proto.MailAlert) evicts only the oldest alert from this server, and
+	// is not delivered if the mailbox holds none (F7, alerts.go).
 	MaxMailbox = 1 << 16
 	// MaxAuditBytes caps one member's stored audit events, in bytes:
 	// 16 MiB is about 4096 events of the largest size (proto.MaxAuditEvent)
@@ -204,6 +206,11 @@ type Server struct {
 	chainLeaves [][32]byte
 	// chainIdx indexes the chain's records (chain.go), rebuilt at load.
 	chainIdx chainIndex
+	// alertCools are the rate rules' alert cooldowns and alertDropped
+	// each admin's count of alerts evicted or not delivered (alerts.go):
+	// memory only (P6-23).
+	alertCools   map[alertKey]*alertCool
+	alertDropped map[[32]byte]uint32
 
 	view atomic.Pointer[peerView]
 	keys atomic.Pointer[[][]byte]
@@ -269,11 +276,13 @@ func New(cfg Config) (*Server, error) {
 	}
 	s := &Server{
 		cfg: cfg, now: cfg.Now,
-		nodeID:     wire.KeyID(cfg.NodeKey.Public().(ed25519.PublicKey)),
-		everMember: make(map[[32]byte]bool),
-		idx:        make(map[[16]byte]*jobItem),
-		sessions:   make(map[*transport.Conn]*sessInfo),
-		perPeer:    make(map[[32]byte]int),
+		nodeID:       wire.KeyID(cfg.NodeKey.Public().(ed25519.PublicKey)),
+		everMember:   make(map[[32]byte]bool),
+		idx:          make(map[[16]byte]*jobItem),
+		sessions:     make(map[*transport.Conn]*sessInfo),
+		perPeer:      make(map[[32]byte]int),
+		alertCools:   make(map[alertKey]*alertCool),
+		alertDropped: make(map[[32]byte]uint32),
 
 		maxStrangers:     MaxStrangerSessions,
 		strangerLifetime: StrangerLifetime,

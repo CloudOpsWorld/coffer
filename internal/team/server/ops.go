@@ -181,6 +181,9 @@ func (s *Server) appendEntry(e teamlog.Entry, raw []byte, now time.Time) (uint64
 	if perr := s.reshareGate(ns); perr != nil {
 		return 0, perr
 	}
+	if storeFail != nil && storeFail("append-log") {
+		return 0, internal("append", errors.New("injected"))
+	}
 	idx, err := s.st.AppendLog(e)
 	if err != nil {
 		return 0, internal("append", err)
@@ -191,6 +194,11 @@ func (s *Server) appendEntry(e teamlog.Entry, raw []byte, now time.Time) (uint64
 		s.hand = ns // the handover head covers exactly this (R31)
 	}
 	s.leaves = append(s.leaves, merkle.LeafHash(raw))
+	if old != nil {
+		// Only now that the entry is appended (F22): a tier it made stuck
+		// is alerted to the scope's admins of the new state.
+		s.alertStuck(old, ns)
+	}
 	// Every pending entry was built on the previous log head (its Header
 	// binds Seq and Prev, R7): none can apply any more.
 	for _, p := range s.st.Pending() {
@@ -542,10 +550,11 @@ func (s *Server) storeVersion(ss *session, body []byte, now time.Time) (uint64, 
 	return ri, nil
 }
 
-// storeFail, when set and true for op, makes a store write of putVersion
-// fail (tests): "mark-edit" the edit mark, "put-version" the version write
-// before anything is written, "put-version-written" after the version is
-// in place.
+// storeFail, when set and true for op, makes a store write fail (tests):
+// of putVersion, "mark-edit" the edit mark, "put-version" the version
+// write before anything is written, "put-version-written" after the
+// version is in place; "append-log" appendEntry's AppendLog; and the
+// chain records (record).
 var storeFail func(op string) bool
 
 func (s *Server) isAdminOf(id [32]byte, scope string) bool { return s.scopeAdmins(scope)[id] }

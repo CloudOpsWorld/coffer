@@ -479,14 +479,17 @@ const (
 	MailRevoked  uint8 = 5 // a grant id (16 bytes)
 	MailAlarm    uint8 = 6 // a witness's signed Alarm (wire.Signed, DomainAlarm)
 	MailGrant    uint8 = 7 // a grant id (16 bytes): the grant is complete; fetch it with GetGrant
+	// 8 is MailAlert (alert.go).
 )
 
-// CriticalMail reports whether mail of this kind is never refused at the
-// mailbox cap: knock keys, revocation notices, join requests (R27) and
-// witness alarms.
-// Delivering one to a full mailbox evicts the oldest non-critical item.
+// CriticalMail reports whether mail of this kind is never refused for a
+// non-critical reason at the mailbox cap: knock keys, revocation notices,
+// join requests (R27), witness alarms and server alerts.
+// Delivering one to a full mailbox evicts the oldest non-critical item,
+// except an alert (MailAlert), which evicts only the oldest alert from
+// the same node and is otherwise not delivered (F7).
 func CriticalMail(kind uint8) bool {
-	return kind == MailKnockKey || kind == MailRevoked || kind == MailJoin || kind == MailAlarm
+	return kind == MailKnockKey || kind == MailRevoked || kind == MailJoin || kind == MailAlarm || kind == MailAlert
 }
 
 // Mail is one mailbox item.

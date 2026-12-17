@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"coffer/internal/team/proto"
 	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
 )
@@ -1203,5 +1204,70 @@ func TestOutboxSkipsUnreadable(t *testing.T) {
 	}
 	if len(out) != 1 || out[0].Member != m1 || string(out[0].Body) != "revoked" {
 		t.Fatalf("readable entries: %+v", out)
+	}
+}
+
+// TestAlertFullMailbox (F7): at a full mailbox of requests only, an alert
+// is not delivered (ErrFull) and no request is evicted; with an older
+// alert from the same node held, that alert is evicted instead, never a
+// request, an alert from another sender or the new alert. EvictOldestFrom
+// evicts the oldest alert of a sender only, and reports none when there
+// is none. The kinds survive a reopen.
+func TestAlertFullMailbox(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir, nil)
+	m, node, member, other := [32]byte{1}, [32]byte{0xee}, [32]byte{0xa}, [32]byte{0xb}
+	const limit = 4
+	for i := range limit {
+		if _, err := s.DeliverFrom(m, member, proto.MailRequest, []byte{byte(i)}, limit, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.DeliverFrom(m, node, proto.MailAlert, []byte("a1"), limit, true); !errors.Is(err, ErrFull) {
+		t.Fatalf("an alert to a mailbox of requests: %v, want ErrFull", err)
+	}
+	if s.MailCount(m) != limit || s.HeldFrom(m, member) != limit || s.HeldFrom(m, node) != 0 {
+		t.Fatalf("after the refused alert: %d held, %d requests", s.MailCount(m), s.HeldFrom(m, member))
+	}
+	// Room for one older alert (and one from another sender), then full
+	// again.
+	if err := s.Ack(m, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DeliverFrom(m, node, proto.MailAlert, []byte("old"), limit, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DeliverFrom(m, other, proto.MailAlert, []byte("other"), limit, true); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s = open(t, dir, nil)
+	defer s.Close()
+	if _, err := s.DeliverFrom(m, node, proto.MailAlert, []byte("new"), limit, true); err != nil {
+		t.Fatalf("an alert with an older one held: %v", err)
+	}
+	ms, err := s.Mailbox(m, 0, 10, 1<<20)
+	if err != nil || len(ms) != limit {
+		t.Fatalf("mailbox %+v %v", ms, err)
+	}
+	var bodies []string
+	for _, x := range ms {
+		bodies = append(bodies, string(x.Body))
+	}
+	if want := []string{"\x02", "\x03", "other", "new"}; !reflect.DeepEqual(bodies, want) {
+		t.Fatalf("held %q, want %q", bodies, want)
+	}
+	// EvictOldestFrom: the node's only alert, then none.
+	if ok, err := s.EvictOldestFrom(m, node, proto.MailAlert); !ok || err != nil {
+		t.Fatalf("evict: %v %v", ok, err)
+	}
+	if ok, err := s.EvictOldestFrom(m, node, proto.MailAlert); ok || err != nil {
+		t.Fatalf("evict with none held: %v %v", ok, err)
+	}
+	if ok, _ := s.EvictOldestFrom(m, member, proto.MailAlert); ok {
+		t.Fatal("a request evicted as an alert")
+	}
+	if s.HeldFrom(m, member) != 2 || s.HeldFrom(m, other) != 1 || s.MailCount(m) != 3 {
+		t.Fatalf("after evictions: %d held", s.MailCount(m))
 	}
 }

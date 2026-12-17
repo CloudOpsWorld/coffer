@@ -288,6 +288,12 @@ func (f *Fixture) Advance(d time.Duration) {
 	f.CoSign()
 }
 
+// SignAlert signs a with the server's node key under proto.DomainAlert,
+// as the server's raise does: for tests of a client facing such an alert.
+func (f *Fixture) SignAlert(a proto.Alert) []byte {
+	return wire.Sign(f.nodeKey, proto.DomainAlert, a.Marshal()).Marshal()
+}
+
 // SignHead signs h with the server's node key and every witness key, as
 // a server and witnesses that agreed to publish it would: for tests of a
 // client facing such a head.

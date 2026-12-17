@@ -357,7 +357,8 @@ func (c *Client) Anchor() Anchor {
 func (c *Client) Inbox() Inbox {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return Inbox{Requests: slices.Clone(c.inbox.Requests), Joins: slices.Clone(c.inbox.Joins), Alarms: slices.Clone(c.inbox.Alarms)}
+	return Inbox{Requests: slices.Clone(c.inbox.Requests), Joins: slices.Clone(c.inbox.Joins), Alarms: slices.Clone(c.inbox.Alarms),
+		Alerts: slices.Clone(c.inbox.Alerts)}
 }
 
 // SetInbox replaces the inbox.
@@ -937,6 +938,7 @@ type SyncResult struct {
 	Requests   int        // access requests added to the inbox
 	Joins      int        // join requests added to the inbox
 	Alarms     []Alarm    // witness alarms, verified (N15)
+	Alerts     []Alert    // server alerts, verified (P6-8); kept in Inbox.Alerts
 	Knock      bool       // a newer knock key was installed (persist Keys.Knock)
 	InboxDirty bool
 	Next       uint64 // acknowledge up to here once persisted
@@ -1235,6 +1237,16 @@ func (c *Client) processMail(mail []proto.Mail, versions map[[24]byte][]byte, vi
 			}
 			res.Alarms = append(res.Alarms, a)
 			if c.addInbox(func(in *Inbox) *[][]byte { return &in.Alarms }, m.Body, MaxInboxAlarms) {
+				res.InboxDirty = true
+			}
+		case proto.MailAlert:
+			a, err := c.VerifyAlert(m.Body)
+			if err != nil {
+				c.audit(Event{Kind: "team-alert", Decision: "refused", Detail: err.Error()})
+				continue
+			}
+			res.Alerts = append(res.Alerts, a)
+			if c.addInbox(func(in *Inbox) *[][]byte { return &in.Alerts }, m.Body, MaxInboxAlerts) {
 				res.InboxDirty = true
 			}
 		case proto.MailKnockKey:
