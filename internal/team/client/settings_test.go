@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"coffer/internal/team/items"
 	"coffer/internal/team/proto"
 	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
@@ -282,4 +283,71 @@ func TestSettingsSurviveTurnover(t *testing.T) {
 func sortedSigs(sigs ...wire.Signed) []wire.Signed {
 	slices.SortFunc(sigs, func(a, b wire.Signed) int { return bytes.Compare(a.Signer[:], b.Signer[:]) })
 	return sigs
+}
+
+// TestDecoys (P6-13): two admins of ops mark an item a decoy; an admin's
+// Decoys lists the mark verified and its ListItems shows the item with
+// Decoy, while a member's Decoys is empty and its ListItems leaves the
+// item out. A server whose decoy pages are out of order, or that says
+// more follow after an empty page, is refused.
+func TestDecoys(t *testing.T) {
+	tm := newTeam(t)
+	tm.scope("ops")
+	carol := tm.admit("carol", "ops")
+	var edit func(l *proto.SettingList)
+	var posts atomic.Int32
+	tm.dial = func(c context.Context, addr string, s crypto.Signer, node ed25519.PublicKey, knock []byte) (Conn, error) {
+		cn, err := Dial(c, addr, s, node, knock)
+		if err != nil {
+			return nil, err
+		}
+		return &settingsConn{Conn: cn, posts: &posts, edit: &edit}, nil
+	}
+	bait, other := tm.put(items.TierStandard, "bait"), tm.put(items.TierStandard, "real")
+	alice, bob := tm.extra("alice", Anchor{}), tm.extra("bob", Anchor{})
+	for _, c := range []*Client{alice, bob, carol} {
+		if _, err := c.Sync(ctx(t)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, item := range [][16]byte{bait, other} {
+		st := proto.Setting{Kind: proto.SettingDecoy, Seq: 1, Scope: "ops", Item: item, Decoy: true}
+		if r, err := alice.SignSetting(ctx(t), st); err != nil || r.Have != 1 {
+			t.Fatalf("alice: %+v %v", r, err)
+		}
+		st.LogSize = alice.State().Seq // as the second signer copies it
+		if r, err := bob.SignSetting(ctx(t), st); err != nil || !r.Applied {
+			t.Fatalf("bob: %+v %v", r, err)
+		}
+	}
+	l, err := alice.Decoys(ctx(t), "ops")
+	if err != nil || len(l) != 2 {
+		t.Fatalf("decoys: %+v %v", l, err)
+	}
+	for _, v := range l {
+		if v.Unverified || v.Pending || !v.Setting.Decoy || len(v.Signers) != 2 {
+			t.Fatalf("decoy setting %+v", v)
+		}
+	}
+	listed, err := alice.ListItems(ctx(t))
+	if err != nil || len(listed) != 2 || !listed[0].Decoy || !listed[1].Decoy {
+		t.Fatalf("admin's list: %+v %v", listed, err)
+	}
+	if l, err := carol.Decoys(ctx(t), "ops"); err != nil || len(l) != 0 {
+		t.Fatalf("member's decoys: %+v %v", l, err)
+	}
+	if listed, err := carol.ListItems(ctx(t)); err != nil || len(listed) != 0 {
+		t.Fatalf("member's list: %+v %v", listed, err)
+	}
+	for name, e := range map[string]func(l *proto.SettingList){
+		"out of order":        func(l *proto.SettingList) { slices.Reverse(l.Entries) },
+		"more after an empty": func(l *proto.SettingList) { l.More = true },
+		"a repeated item":     func(l *proto.SettingList) { l.Entries = append(l.Entries, l.Entries[len(l.Entries)-1]) },
+	} {
+		edit = e
+		if _, err := alice.Decoys(ctx(t), "ops"); !errors.Is(err, ErrRefused) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	edit = nil
 }

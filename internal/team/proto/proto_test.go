@@ -62,7 +62,7 @@ func TestRoundTrips(t *testing.T) {
 		{CoSignResult{Have: 2, Need: 3}, func(b []byte) (any, error) { return UnmarshalCoSignResult(b) }},
 		{CoSignResult{Index: 9, Have: 3, Need: 3}, func(b []byte) (any, error) { return UnmarshalCoSignResult(b) }},
 		{ListItems{After: [16]byte{4}}, func(b []byte) (any, error) { return UnmarshalListItems(b) }},
-		{ItemList{Items: []ItemInfo{{ItemID: [16]byte{1}, Scope: "ops", V: 2, Tier: 1, Author: [32]byte{7}, BornK: 2}, {ItemID: [16]byte{2}, Scope: "ops", V: 1, Tier: 1}}, More: true},
+		{ItemList{Items: []ItemInfo{{ItemID: [16]byte{1}, Scope: "ops", V: 2, Tier: 1, Author: [32]byte{7}, BornK: 2}, {ItemID: [16]byte{2}, Scope: "ops", V: 1, Tier: 1, Decoy: true}}, More: true},
 			func(b []byte) (any, error) { return UnmarshalItemList(b) }},
 		{jobListSeed(), func(b []byte) (any, error) { return UnmarshalJobList(b) }},
 		{SubShareList{Signed: [][]byte{[]byte("s1"), []byte("s2")}}, func(b []byte) (any, error) { return UnmarshalSubShareList(b) }},
@@ -491,4 +491,19 @@ func TestVersionRespStrict(t *testing.T) {
 
 func FuzzUnmarshalVersionResp(f *testing.F) {
 	fuzzRoundTrip(f, [][]byte{VersionResp{Signed: []byte("signed version"), Chain: 7}.Marshal(), nil}, UnmarshalVersionResp)
+}
+
+// TestItemInfoDecoy: an ItemInfo's Decoy flag round-trips, and a flag
+// other than 0 or 1 is refused.
+func TestItemInfoDecoy(t *testing.T) {
+	l := ItemList{Items: []ItemInfo{{ItemID: [16]byte{1}, Scope: "ops", V: 1, Tier: 1, Decoy: true}}}
+	b := l.Marshal()
+	got, err := UnmarshalItemList(b)
+	if err != nil || len(got.Items) != 1 || !got.Items[0].Decoy {
+		t.Fatalf("%+v %v", got, err)
+	}
+	b[len(b)-2] = 2 // the item's flag, before More
+	if _, err := UnmarshalItemList(b); err == nil {
+		t.Fatal("decoy flag 2 accepted")
+	}
 }

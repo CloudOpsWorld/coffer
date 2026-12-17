@@ -204,7 +204,7 @@ var maxBody = map[uint16]int{
 	TypePutRewraps:    maxRewrapList,
 	TypeChainProofs:   chainProofsReqSize,
 	TypePostSetting:   4 + MaxBodySetting,
-	TypeSettings:      1 + 4 + chain.MaxScope,
+	TypeSettings:      settingsReqSize,
 	TypeDeny:          4 + MaxBodyDeny,
 }
 

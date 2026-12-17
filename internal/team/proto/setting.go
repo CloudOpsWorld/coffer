@@ -326,31 +326,39 @@ func UnmarshalSettingResult(b []byte) (SettingResult, error) {
 }
 
 // SettingsReq is TypeSettings: the settings of Kind, the decoys of Scope
-// (Scope is "" for the alert rules).
+// (Scope is "" for the alert rules). After pages the decoys: only the
+// settings of items above it (by id) are listed; zero for the first page,
+// and always zero for the alert rules (one target).
 type SettingsReq struct {
 	Kind  uint8
 	Scope string
+	After [16]byte
 }
 
-// Marshal is U8 kind ‖ Bytes(scope).
+// settingsReqSize is the largest encoded SettingsReq.
+const settingsReqSize = 1 + 4 + chain.MaxScope + 16
+
+// Marshal is U8 kind ‖ Bytes(scope) ‖ after[16].
 func (r SettingsReq) Marshal() []byte {
 	var e wire.Enc
 	e.U8(r.Kind)
 	e.String(r.Scope)
+	e.Fixed(r.After[:])
 	return e.Out()
 }
 
 // UnmarshalSettingsReq strictly decodes a SettingsReq: a known kind, a
 // scope of at most chain.MaxScope bytes, empty for the alert rules and not
-// for decoys.
+// for decoys, and a zero After for the alert rules.
 func UnmarshalSettingsReq(b []byte) (SettingsReq, error) {
-	d := wire.NewDec(b, 1+4+chain.MaxScope)
+	d := wire.NewDec(b, settingsReqSize)
 	r := SettingsReq{Kind: d.U8(), Scope: d.String(chain.MaxScope)}
+	copy(r.After[:], d.Fixed(16))
 	if err := d.Done(); err != nil {
 		return SettingsReq{}, err
 	}
 	switch {
-	case r.Kind == SettingAlertRules && r.Scope == "", r.Kind == SettingDecoy && r.Scope != "":
+	case r.Kind == SettingAlertRules && r.Scope == "" && r.After == [16]byte{}, r.Kind == SettingDecoy && r.Scope != "":
 		return r, nil
 	}
 	return SettingsReq{}, fmt.Errorf("%w: settings request of kind %d for scope %q", errSetting, r.Kind, r.Scope)
@@ -426,23 +434,29 @@ func UnmarshalSettingEntry(b []byte) (SettingEntry, error) {
 	return e, nil
 }
 
-// SettingList answers TypeSettings.
-type SettingList struct{ Entries []SettingEntry }
+// SettingList answers TypeSettings. More means settings of items above
+// the last entry's remain (the next page's SettingsReq.After).
+type SettingList struct {
+	Entries []SettingEntry
+	More    bool
+}
 
-// Marshal is U16 n ‖ n × SettingEntry.
+// Marshal is U16 n ‖ n × SettingEntry ‖ U8 more.
 func (l SettingList) Marshal() []byte {
 	var w wire.Enc
 	w.U16(uint16(len(l.Entries)))
 	for _, e := range l.Entries {
 		e.encode(&w)
 	}
+	w.U8(boolByte(l.More))
 	return w.Out()
 }
 
 // UnmarshalSettingList strictly decodes a SettingList of at most
-// MaxSettingList entries (UnmarshalSettingEntry's rules for each).
+// MaxSettingList entries (UnmarshalSettingEntry's rules for each) and its
+// More flag (0 or 1).
 func UnmarshalSettingList(b []byte) (SettingList, error) {
-	d := wire.NewDec(b, 2+MaxSettingList*maxSettingEntry)
+	d := wire.NewDec(b, 2+MaxSettingList*maxSettingEntry+1)
 	n := d.U16()
 	if n > MaxSettingList {
 		return SettingList{}, fmt.Errorf("%w: %d entries", errSetting, n)
@@ -455,6 +469,7 @@ func UnmarshalSettingList(b []byte) (SettingList, error) {
 		}
 		l.Entries = append(l.Entries, e)
 	}
+	l.More = readBool(d, "setting list more flag")
 	if err := d.Done(); err != nil {
 		return SettingList{}, err
 	}

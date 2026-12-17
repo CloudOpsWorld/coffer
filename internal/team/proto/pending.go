@@ -150,7 +150,9 @@ func UnmarshalListItems(b []byte) (ListItems, error) {
 // when it was written: 1 means every admin of that time held a_v, and a
 // later re-share does not take that away (known limitations §57). 0 means
 // unknown (the server could not read it), never "safe". It is the server's
-// claim: the client does not verify it.
+// claim: the client does not verify it. Decoy marks a decoy item (P6-13):
+// the server lists a decoy only to the admins of its scope, always with
+// Decoy set; anyone else never receives the item at all.
 type ItemInfo struct {
 	ItemID [16]byte
 	Scope  string
@@ -158,6 +160,7 @@ type ItemInfo struct {
 	Tier   uint8
 	Author [32]byte
 	BornK  uint8
+	Decoy  bool
 }
 
 // ItemList is the ListItems response; More means items above the last one
@@ -177,6 +180,7 @@ func (r ItemList) Marshal() []byte {
 		e.U8(it.Tier)
 		e.Fixed(it.Author[:])
 		e.U8(it.BornK)
+		e.U8(boolByte(it.Decoy))
 	}
 	if r.More {
 		e.U8(1)
@@ -201,6 +205,7 @@ func UnmarshalItemList(b []byte) (ItemList, error) {
 		it.Tier = d.U8()
 		copy(it.Author[:], d.Fixed(32))
 		it.BornK = d.U8()
+		it.Decoy = readBool(d, "item decoy flag")
 		r.Items = append(r.Items, it)
 	}
 	switch d.U8() {

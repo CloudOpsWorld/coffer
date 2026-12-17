@@ -1449,3 +1449,76 @@ func TestAgentAlerts(t *testing.T) {
 		t.Fatalf("%d alert events, want 1 (not audited again after the lock)", n)
 	}
 }
+
+// TestAgentDecoySetPrompt (P6-13, P6-14): team-decoy-set raises one
+// prompt whose details are the change, the scope, the item and the
+// sequence, one per line; the two admins who run the same command sign
+// the same bytes and the second applies it. team-decoys then lists it,
+// verified and named, team-list marks it for an admin, and a member's
+// team-list leaves it out. A member who is not an admin is refused before
+// any prompt. Unmarking is the next sequence.
+func TestAgentDecoySetPrompt(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	w.admit("carol", nil)
+	item := w.put("bait", "x")
+	w.sync("bob", "carol")
+	args := map[string]string{"item": item, "decoy": "true"}
+	want := []string{"change: mark as decoy", "scope: ops", "item: " + item, "seq: 1"}
+	p := w.preview("alice", "team-decoy-set", args, nil)
+	if !slices.Equal(p.Details, want) {
+		t.Fatalf("details %q, want %q", p.Details, want)
+	}
+	before := w.prompts("alice")
+	var a, b map[string]any
+	w.shown("alice", "team-decoy-set", args, nil, p, &a)
+	if n := w.prompts("alice") - before; n != 1 || a["applied"] != false || a["have"] != float64(1) {
+		t.Fatalf("%d prompts; alice's answer %+v", n, a)
+	}
+	if pb := w.preview("bob", "team-decoy-set", args, nil); !slices.Equal(pb.Details, want) {
+		t.Fatalf("bob's details %q", pb.Details)
+	} else {
+		w.shown("bob", "team-decoy-set", args, nil, pb, &b)
+	}
+	if b["applied"] != true || b["seq"] != float64(1) {
+		t.Fatalf("bob's answer %+v", b)
+	}
+	var ds []DecoyInfo
+	w.do("alice", "team-decoys", map[string]string{"scope": "ops"}, nil, &ds)
+	if len(ds) != 1 || ds[0].Item != item || ds[0].Name != "bait" || !ds[0].Decoy || ds[0].Pending || ds[0].Unverified != "" || ds[0].Have != 2 {
+		t.Fatalf("decoys %+v", ds)
+	}
+	var l []TeamItemInfo
+	w.do("alice", "team-list", nil, nil, &l)
+	if len(l) != 1 || !l[0].Decoy {
+		t.Fatalf("admin's list %+v", l)
+	}
+	w.do("carol", "team-list", nil, nil, &l)
+	if len(l) != 0 {
+		t.Fatalf("member's list %+v", l)
+	}
+	n := w.prompts("carol")
+	for _, op := range []string{"team-decoy-set", "team-preview"} {
+		a := map[string]string{"item": item, "decoy": "false"}
+		if op == "team-preview" {
+			a["op"] = "team-decoy-set"
+		}
+		if _, err := w.cl["carol"].Team(op, a, nil, nil); err == nil || !strings.Contains(err.Error(), "admin") {
+			t.Fatalf("a member's %s: %v", op, err)
+		}
+	}
+	if _, err := w.cl["carol"].Team("team-decoys", nil, nil, &ds); err != nil || len(ds) != 0 {
+		t.Fatalf("a member's team-decoys: %+v %v", ds, err)
+	}
+	if w.prompts("carol") != n {
+		t.Fatal("a member was prompted")
+	}
+	// Unmarking: the next sequence.
+	un := map[string]string{"item": item, "decoy": "false"}
+	if p := w.preview("bob", "team-decoy-set", un, nil); !slices.Equal(p.Details, []string{"change: unmark decoy", "scope: ops", "item: " + item, "seq: 2"}) {
+		t.Fatalf("unmark details %q", p.Details)
+	}
+	if _, err := w.cl["bob"].Team("team-decoy-set", args, nil, nil); err == nil || !strings.Contains(err.Error(), "changes nothing") {
+		t.Fatalf("marking a decoy again: %v", err)
+	}
+}

@@ -28,12 +28,12 @@ func FuzzUnmarshalSetting(f *testing.F) {
 func FuzzUnmarshalSettingList(f *testing.F) {
 	body := testRulesSetting().Marshal()
 	sig := wire.Signed{Alg: wire.AlgEd25519, Signer: [32]byte{1}, Sig: make([]byte, 64)}
-	l := SettingList{Entries: []SettingEntry{{Body: body, Sigs: []wire.Signed{sig}, Pending: true}}}
+	l := SettingList{Entries: []SettingEntry{{Body: body, Sigs: []wire.Signed{sig}, Pending: true}}, More: true}
 	fuzzRoundTrip(f, [][]byte{l.Marshal(), SettingList{}.Marshal(), nil}, UnmarshalSettingList)
 }
 
 func FuzzUnmarshalSettingsReq(f *testing.F) {
-	fuzzRoundTrip(f, [][]byte{SettingsReq{Kind: SettingAlertRules}.Marshal(), SettingsReq{Kind: SettingDecoy, Scope: "ops"}.Marshal(), nil},
+	fuzzRoundTrip(f, [][]byte{SettingsReq{Kind: SettingAlertRules}.Marshal(), SettingsReq{Kind: SettingDecoy, Scope: "ops", After: [16]byte{9}}.Marshal(), nil},
 		UnmarshalSettingsReq)
 }
 

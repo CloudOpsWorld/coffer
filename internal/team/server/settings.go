@@ -44,8 +44,9 @@ import (
 // admins (setting-changed, its subject the signer: never alerted to, nor
 // read by, the signer; no item, the item's id in the note), with the
 // alert's chain record, at most one per signer per AlertCooldown (the
-// cooldown is keyed on the signer alone). Unmarking a decoy is alerted
-// to the team admins.
+// cooldown is keyed on the signer alone). An applied decoy mark or unmark
+// is alerted to the admins of the item's scope and the team admins
+// (setting-changed; unmarking weakens detection, T6-3), never to a member.
 //
 // A setting's LogSize is at least the one of the last setting applied to
 // its target: a signature cannot be backdated past it.
@@ -106,6 +107,9 @@ func (s *Server) loadSettings() error {
 	s.settingSeq = make(map[settingTarget]uint64)
 	s.settingLogSize = make(map[settingTarget]uint64)
 	s.settingPend = make(map[settingTarget]*pendingSetting)
+	s.decoys = make(map[[16]byte]bool)
+	s.decoyScope = make(map[[16]byte]string)
+	s.decoyIdx = make(map[string][][16]byte)
 	for _, kind := range []uint8{proto.SettingDecoy, proto.SettingAlertRules} {
 		for _, ss := range s.st.Settings(kind) {
 			set, err := decodeStored(ss)
@@ -114,6 +118,9 @@ func (s *Server) loadSettings() error {
 			}
 			s.settingSeq[targetOf(set)] = set.Seq
 			s.settingLogSize[targetOf(set)] = set.LogSize
+			if kind == proto.SettingDecoy {
+				s.indexDecoy(set)
+			}
 			if kind == proto.SettingAlertRules {
 				for _, r := range set.Rules {
 					s.rules[r.Rule] = r
@@ -418,16 +425,9 @@ func (s *Server) checkChange(set proto.Setting) *proto.Error {
 	return nil
 }
 
-// isDecoy reports whether item's latest applied decoy setting marks it.
-// Call with s.mu held.
-func (s *Server) isDecoy(item [16]byte) bool {
-	ss, err := s.st.Setting(proto.SettingDecoy, item)
-	if err != nil {
-		return false
-	}
-	set, err := decodeStored(ss)
-	return err == nil && set.Decoy
-}
+// isDecoy reports whether item's latest applied decoy setting marks it
+// (s.decoys). Call with s.mu held.
+func (s *Server) isDecoy(item [16]byte) bool { return s.decoys[item] }
 
 // applySetting records, stores and applies set (signed body, sigs sorted
 // by signer), completed by actor. The record comes first: a failed one
@@ -451,13 +451,18 @@ func (s *Server) applySetting(actor [32]byte, set proto.Setting, body []byte, si
 	s.settingSeq[t] = set.Seq
 	s.settingLogSize[t] = set.LogSize
 	if set.Kind != proto.SettingAlertRules {
-		// Decoy marks take effect in Task 8. Unmarking one weakens
-		// detection: the team admins are told (scope "": not the
-		// scope's admins; no subject: signers who are team admins too).
+		// A decoy mark takes effect at once (decoy.go). Marking and
+		// unmarking (which weakens detection, T6-3) are told to the
+		// admins of the item's current scope and the team admins
+		// (alertRecipients), never to a member; no subject, so a signer
+		// who is an admin gets it too.
+		scope := s.indexDecoy(set)
+		verb := "marked"
 		if !set.Decoy {
-			s.raise(proto.Alert{Rule: proto.RuleSettingChanged, Item: set.Item,
-				Note: fmt.Sprintf("seq %d: decoy unmarked in scope %q", set.Seq, set.Scope)}, false)
+			verb = "unmarked"
 		}
+		s.raise(proto.Alert{Rule: proto.RuleSettingChanged, Scope: scope, Item: set.Item,
+			Note: fmt.Sprintf("seq %d: decoy %s in scope %q", set.Seq, verb, scope)}, false)
 		return nil
 	}
 	old := maps.Clone(s.rules)
@@ -496,10 +501,12 @@ func rulesNote(seq uint64, cur, next []proto.RuleSetting) string {
 }
 
 // settings answers TypeSettings: to an eligible admin (settingAdmin), the
-// applied settings of the kind (the thresholds; the decoy marks of the
-// scope's items), then the waiting ones with their signatures that still
-// count; to anyone else an empty list, never CodeNotAdmin (which would
-// tell that settings exist). At most proto.MaxSettingList entries.
+// applied settings of the kind, then the waiting ones with their
+// signatures that still count; to anyone else an empty list, never
+// CodeNotAdmin (which would tell that settings exist). At most
+// proto.MaxSettingList entries. The decoy marks are those of the items
+// whose current scope is the one asked for (T6-5: a mark follows its
+// item), paged by item id (decoySettings).
 func (s *Server) settings(ss *session, body []byte, now time.Time) ([]byte, *proto.Error) {
 	q, err := proto.UnmarshalSettingsReq(body)
 	if err != nil {
@@ -510,6 +517,9 @@ func (s *Server) settings(ss *session, body []byte, now time.Time) ([]byte, *pro
 		return l.Marshal(), nil
 	}
 	s.prunePendingSettings(now)
+	if q.Kind == proto.SettingDecoy {
+		return s.decoySettings(q)
+	}
 	for _, st := range s.st.Settings(q.Kind) {
 		set, err := decodeStored(st)
 		if err != nil {

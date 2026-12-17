@@ -234,6 +234,17 @@ type Server struct {
 	// of the next one's).
 	settingLogSize map[settingTarget]uint64
 	settingPend    map[settingTarget]*pendingSetting
+	// Decoys (P6-13, decoy.go), rebuilt at load from the stored settings:
+	// decoys the items an applied setting marks; decoyScope the current
+	// scope (its current version's) of every item with an applied decoy
+	// setting, marked or not; decoyIdx those items by that scope, sorted
+	// by id (TypeSettings pages one scope without decoding the others).
+	// decoyLate is the decoy alerts noteDecoy queued during a request,
+	// raised once its response is written (handleFrame).
+	decoys     map[[16]byte]bool
+	decoyScope map[[16]byte]string
+	decoyIdx   map[string][][16]byte
+	decoyLate  []proto.Alert
 	// roles is when each key held each admin role, from the genesis
 	// (fed by the replay at load and by appendEntry): a setting's
 	// signers are judged at its LogSize on it.
@@ -962,8 +973,12 @@ func (s *Server) tick(now time.Time) {
 	left := s.flushRefusals(now, due, lost)
 	post := s.post
 	s.post = nil
+	late := s.takeLate() // none: only requests queue them
 	s.mu.Unlock()
 	runPost(post)
+	if late != nil {
+		late()
+	}
 	s.returnRefusals(left)
 }
 
@@ -1073,26 +1088,42 @@ var allowed = map[class]map[uint16]bool{
 // handle runs one request frame. It returns the response (type 0: none)
 // and whether the session continues. A frame of an unknown type, over its
 // size cap, or not allowed for the peer's class closes the session with no
-// response.
+// response. The work handleFrame leaves for after the response runs
+// before handle returns.
 func (s *Server) handle(ss *session, typ uint16, body []byte) (uint16, []byte, bool) {
+	rt, rb, keep, late := s.handleFrame(ss, typ, body)
+	if late != nil {
+		late()
+	}
+	return rt, rb, keep
+}
+
+// handleFrame is handle, but returns the work to run once the response
+// is written (late, nil for none): the decoy alerts the request raised
+// (noteDecoy), so their chain record and mail writes never lengthen a
+// decoy's response (P6-13: its timing is a normal item's). serveConn runs
+// it after it writes the response; a crash in between loses the alert
+// (the request's own record, written before the response, remains).
+func (s *Server) handleFrame(ss *session, typ uint16, body []byte) (uint16, []byte, bool, func()) {
 	max, ok := proto.MaxBody(typ)
 	if !ok || len(body) > max {
-		return 0, nil, false
+		return 0, nil, false, nil
 	}
 	s.mu.Lock()
 	rt, rb, keep := s.handleLocked(ss, typ, body)
 	post, job := s.post, s.job
 	s.post, s.job = nil, nil
+	late := s.takeLate()
 	s.mu.Unlock()
 	runPost(post)
 	if job != nil { // a response computed without s.mu (GetProofs, ChainProofs)
 		resp, perr := job()
 		if perr != nil {
-			return proto.TypeError, perr.Marshal(), keep
+			return proto.TypeError, perr.Marshal(), keep, late
 		}
-		return proto.Resp(typ), resp, keep
+		return proto.Resp(typ), resp, keep, late
 	}
-	return rt, rb, keep
+	return rt, rb, keep, late
 }
 
 func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []byte, bool) {
@@ -1366,11 +1397,12 @@ func (s *Server) serveConn(c *transport.Conn, stranger bool) {
 		if err != nil {
 			return
 		}
-		rt, rb, keep := s.handle(ss, typ, body)
-		if rt != 0 {
-			if c.WriteFrame(rt, rb) != nil {
-				return
-			}
+		rt, rb, keep, late := s.handleFrame(ss, typ, body)
+		if rt != 0 && c.WriteFrame(rt, rb) != nil {
+			keep = false
+		}
+		if late != nil {
+			late() // after the response: a decoy's alerts (handleFrame)
 		}
 		if !keep {
 			return

@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"slices"
@@ -78,10 +79,15 @@ func (c *Client) SignSetting(ctx context.Context, st proto.Setting) (proto.Setti
 	return r, nil
 }
 
+// maxSettingPages caps the pages of one Settings listing: a scope's
+// decoy marks, MaxSettingList entries a page (at least MaxSettingList/2
+// items), so about 2^17 items.
+const maxSettingPages = 1024
+
 // Settings lists the settings of kind the server holds (the decoy marks
-// of scope, or the thresholds with scope ""), each checked against the
-// verified state (verifySetting). The server answers an empty list to
-// anyone not entitled to read them.
+// of scope, page by page, or the thresholds with scope ""), each checked
+// against the verified state (verifySetting). The server answers an empty
+// list to anyone not entitled to read them.
 func (c *Client) Settings(ctx context.Context, kind uint8, scope string) ([]VerifiedSetting, error) {
 	q := proto.SettingsReq{Kind: kind, Scope: scope}
 	if _, err := proto.UnmarshalSettingsReq(q.Marshal()); err != nil {
@@ -90,13 +96,11 @@ func (c *Client) Settings(ctx context.Context, kind uint8, scope string) ([]Veri
 	if c.State() == nil {
 		return nil, ErrNoHead
 	}
-	var l proto.SettingList
+	var entries []proto.SettingEntry
 	err := c.do(ctx, func(s *session) error {
-		b, err := s.call(proto.TypeSettings, q.Marshal())
-		if err != nil {
-			return err
-		}
-		l, err = proto.UnmarshalSettingList(b)
+		entries = nil
+		var err error
+		entries, err = settingPages(s, q)
 		return err
 	})
 	if err != nil {
@@ -105,11 +109,66 @@ func (c *Client) Settings(ctx context.Context, kind uint8, scope string) ([]Veri
 	c.mu.Lock()
 	st, roles := c.st, c.roles.Clip()
 	c.mu.Unlock()
-	out := make([]VerifiedSetting, 0, len(l.Entries))
-	for _, e := range l.Entries {
+	out := make([]VerifiedSetting, 0, len(entries))
+	for _, e := range entries {
 		out = append(out, c.verifySetting(st, &roles, q, e))
 	}
 	return out, nil
+}
+
+// Decoys lists the decoy marks of scope the server holds, applied and
+// waiting, each verified (Settings): to an admin of scope; anyone else
+// gets none.
+func (c *Client) Decoys(ctx context.Context, scope string) ([]VerifiedSetting, error) {
+	return c.Settings(ctx, proto.SettingDecoy, scope)
+}
+
+// settingPages reads every page of q's settings. The thresholds have one
+// page. A decoy page's entries name items in ascending order (an item's
+// applied entry, then its waiting one), all above the page's cursor, and
+// the next page starts after its last item; a server that breaks this,
+// or pages past maxSettingPages, is refused (it could make the listing
+// loop or repeat).
+func settingPages(s *session, q proto.SettingsReq) ([]proto.SettingEntry, error) {
+	var out []proto.SettingEntry
+	for range maxSettingPages {
+		b, err := s.call(proto.TypeSettings, q.Marshal())
+		if err != nil {
+			return nil, err
+		}
+		l, err := proto.UnmarshalSettingList(b)
+		if err != nil {
+			return nil, err
+		}
+		if q.Kind != proto.SettingDecoy {
+			if l.More {
+				return nil, fmt.Errorf("%w: the server pages the alert thresholds", ErrRefused)
+			}
+			return l.Entries, nil
+		}
+		last, lastPending := q.After, true
+		for i, e := range l.Entries {
+			set, err := proto.UnmarshalSetting(e.Body)
+			if err != nil {
+				return nil, fmt.Errorf("%w: a decoy setting that does not decode: %v", ErrRefused, err)
+			}
+			// Ascending; the same item twice only as its applied entry,
+			// then its waiting one.
+			if c := bytes.Compare(set.Item[:], last[:]); c < 0 || c == 0 && (i == 0 || lastPending || !e.Pending) {
+				return nil, fmt.Errorf("%w: the server's decoy settings are out of order", ErrRefused)
+			}
+			last, lastPending = set.Item, e.Pending
+		}
+		out = append(out, l.Entries...)
+		if !l.More {
+			return out, nil
+		}
+		if len(l.Entries) == 0 {
+			return nil, fmt.Errorf("%w: the server's decoy settings page is empty but says more follow", ErrRefused)
+		}
+		q.After = last
+	}
+	return nil, fmt.Errorf("%w: the server's decoy settings run past %d pages", ErrRefused, maxSettingPages)
 }
 
 // verifySetting checks a served entry on st, the verified state, and

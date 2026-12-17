@@ -558,7 +558,7 @@ var previewOps = map[string]bool{
 	"team-found-start": true, "team-found-join": true, "team-found-finish": true, "team-invite": true,
 	"team-invite-cancel": true, "team-join": true, "team-reset": true, "team-admit": true, "team-propose": true,
 	"team-cosign": true, "team-approve": true, "team-revoke": true, "team-put": true, "team-get": true, "team-copy": true,
-	"team-alert-rules-set": true,
+	"team-alert-rules-set": true, "team-decoy-set": true,
 }
 
 type (
@@ -4095,6 +4095,9 @@ type TeamItemInfo struct {
 	// away (known limitations §57: edit the item). 0, or absent (an older
 	// agent or server), is unknown, never safe.
 	BornK int `json:"born_k,omitempty"`
+	// Decoy marks a decoy (P6-13): the server lists one only to the
+	// admins of its scope. team list leaves it out; edits by name find it.
+	Decoy bool `json:"decoy,omitempty"`
 }
 
 // KOneEra reports whether it is a version written while its tier's k was
@@ -4135,7 +4138,7 @@ func (s *Server) opTeamList(ctx context.Context, r policy.Requester, q *Request)
 	out := []TeamItemInfo{}
 	for _, it := range l {
 		info := TeamItemInfo{ID: hex.EncodeToString(it.ItemID[:]), Name: hw.CleanText(names[it.ItemID]), Scope: hw.CleanText(it.Scope), V: it.V,
-			Tier: tierName(items.Tier(it.Tier)), Author: hw.CleanText(ts.c.MemberName(it.Author)), BornK: int(it.BornK)}
+			Tier: tierName(items.Tier(it.Tier)), Author: hw.CleanText(ts.c.MemberName(it.Author)), BornK: int(it.BornK), Decoy: it.Decoy}
 		if st != nil {
 			p := st.Policy(it.Scope, it.Tier)
 			info.K, info.CeilingS, info.ReasonRequired = int(p.K), int64(effectiveCeiling(st, it.Scope, items.Tier(it.Tier))), p.ReasonRequired
@@ -4450,6 +4453,7 @@ func (s *Server) teamOps() map[string]func(context.Context, policy.Requester, *R
 		"team-list": s.opTeamList, "team-reset": s.opTeamReset, "team-requests": s.opTeamRequests,
 		"team-policy": s.opTeamPolicy, "team-groups": s.opTeamGroups, "team-alerts": s.opTeamAlerts,
 		"team-alert-rules": s.opTeamAlertRules, "team-alert-rules-set": s.opTeamAlertRulesSet,
+		"team-decoys": s.opTeamDecoys, "team-decoy-set": s.opTeamDecoySet,
 	}
 }
 
@@ -5032,4 +5036,200 @@ func (s *Server) opTeamAlertRulesSet(ctx context.Context, r policy.Requester, q 
 		return teamFail(err)
 	}
 	return okData(map[string]any{"applied": res.Applied, "have": res.Have, "need": res.Need, "seq": next.Seq, "body": hex.EncodeToString(sum[:])})
+}
+
+// ---- decoys (P6-13, P6-14) ----
+
+// DecoyInfo is one decoy setting of a scope (team-decoys), verified: the
+// item (its name where known here), the sequence, whether it marks or
+// unmarks, whether it waits for a second admin, its signatures (Have of
+// Need, by Signers), and why it does not verify (Unverified: then the
+// rest is only what the server claims).
+type DecoyInfo struct {
+	Scope      string   `json:"scope"`
+	Item       string   `json:"item"`
+	Name       string   `json:"name,omitempty"`
+	Seq        uint64   `json:"seq"`
+	Decoy      bool     `json:"decoy"`
+	Pending    bool     `json:"pending,omitempty"`
+	Have       int      `json:"have"`
+	Need       int      `json:"need"`
+	Signers    []string `json:"signers,omitempty"`
+	Unverified string   `json:"unverified,omitempty"`
+}
+
+// adminScopes is the scopes me administers on st (a team admin: every
+// one), sorted.
+func adminScopes(st *teamlog.State, me [32]byte) []string {
+	var out []string
+	for sc := range st.Scopes {
+		if slices.Contains(st.ScopeAdmins(sc), me) {
+			out = append(out, sc)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// opTeamDecoys lists the verified decoy settings, applied and waiting, of
+// the scopes the caller administers on its verified state (Arg scope: that
+// one only, which it must administer), each with its item's name where
+// known here.
+func (s *Server) opTeamDecoys(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, _, _, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	st := ts.c.State()
+	if st == nil {
+		return teamFail(client.ErrNoHead)
+	}
+	scopes := adminScopes(st, ts.c.Keys().KeyID())
+	if sc := q.Args["scope"]; sc != "" {
+		if !slices.Contains(scopes, sc) {
+			return teamFail(fmt.Errorf("%w: decoys are listed to the admins of their scope", client.ErrNotAdmin))
+		}
+		scopes = []string{sc}
+	}
+	names := ts.c.Names()
+	out := []DecoyInfo{}
+	for _, sc := range scopes {
+		l, err := ts.c.Decoys(ctx, sc)
+		if err != nil {
+			return teamFail(err)
+		}
+		for _, d := range l {
+			info := DecoyInfo{Scope: hw.CleanText(sc), Item: hex.EncodeToString(d.Setting.Item[:]), Name: hw.CleanText(names[d.Setting.Item]),
+				Seq: d.Setting.Seq, Decoy: d.Setting.Decoy, Pending: d.Pending, Have: len(d.Signers), Need: proto.SettingSigners,
+				Signers: memberNames(ts, d.Signers)}
+			if d.Unverified {
+				info.Unverified = hw.CleanText(d.Reason)
+			}
+			out = append(out, info)
+		}
+	}
+	return okData(out)
+}
+
+// opTeamDecoySet: Args item (a team item id) and decoy (true: mark it a
+// decoy; false: unmark it). The caller must be an admin of the item's
+// scope on its verified state; the item's scope is the one the server
+// lists it under (an admin's list holds its decoys). The setting is the
+// next one of the item's verified decoy settings (sequence 1 when none
+// applied): its LogSize this member's verified log size, or the one of
+// the verified change waiting at that sequence, so both admins sign the
+// same bytes. Refused before the prompt: a caller who is not an admin of
+// the scope, a change of nothing, an applied setting that does not verify
+// (not built on; one failing only for the roles at its log size is), a
+// different change waiting (an unmark waiting when marking, or the
+// reverse), and one this member signed already. The prompt's details are
+// the change, the scope, the item and the sequence.
+// Data: applied, have, need and seq.
+func (s *Server) opTeamDecoySet(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, v, closes, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	item, err := parseItemID(q.Args["item"])
+	if err != nil {
+		return fail(err)
+	}
+	var mark bool
+	switch q.Args["decoy"] {
+	case "true":
+		mark = true
+	case "false":
+	default:
+		return fail(badRequest("decoy: true (mark) or false (unmark)"))
+	}
+	st := ts.c.State()
+	if st == nil {
+		return teamFail(client.ErrNoHead)
+	}
+	me := ts.c.Keys().KeyID()
+	if len(adminScopes(st, me)) == 0 {
+		return teamFail(fmt.Errorf("%w: marking a decoy needs two admins of its scope", client.ErrNotAdmin))
+	}
+	l, err := ts.c.ListItems(ctx)
+	if err != nil {
+		return teamFail(err)
+	}
+	i := slices.IndexFunc(l, func(it proto.ItemInfo) bool { return it.ItemID == item })
+	if i < 0 {
+		return teamFail(fmt.Errorf("%w: no team item %x in your scopes", client.ErrNotFound, item[:8]))
+	}
+	scope := l[i].Scope
+	if !slices.Contains(st.ScopeAdmins(scope), me) {
+		return teamFail(fmt.Errorf("%w: marking a decoy needs two admins of its scope", client.ErrNotAdmin))
+	}
+	ds, err := ts.c.Decoys(ctx, scope)
+	if err != nil {
+		return teamFail(err)
+	}
+	var applied *client.VerifiedSetting
+	var pending []client.VerifiedSetting
+	for j := range ds {
+		switch {
+		case ds[j].Setting.Item != item:
+		case ds[j].Pending:
+			pending = append(pending, ds[j])
+		default:
+			applied = &ds[j]
+		}
+	}
+	seq, cur := uint64(0), false
+	if applied != nil {
+		if applied.Unverified && !applied.NoHistory {
+			return teamFail(fmt.Errorf("%w: the item's decoy setting does not verify (%s); not building a change on it", client.ErrRefused, applied.Reason))
+		}
+		seq, cur = applied.Setting.Seq, applied.Setting.Decoy
+	}
+	if cur == mark {
+		return teamFail(fmt.Errorf("%w: the setting changes nothing", client.ErrRefused))
+	}
+	next := proto.Setting{TeamID: ts.c.TeamID(), Kind: proto.SettingDecoy, Seq: seq + 1, LogSize: st.Seq, Scope: scope, Item: item, Decoy: mark}
+	for _, p := range pending {
+		if !p.Unverified && p.Setting.Seq == next.Seq {
+			next.LogSize = p.Setting.LogSize // verified: at most this member's log size
+		}
+	}
+	body := next.Marshal()
+	for _, p := range pending {
+		if p.Unverified || p.Setting.Seq != next.Seq {
+			continue
+		}
+		if !bytes.Equal(p.Body, body) {
+			return teamFail(fmt.Errorf("%w: another change is waiting: see coffer team decoys", client.ErrRefused))
+		}
+		if slices.Contains(p.Signers, me) {
+			return teamFail(fmt.Errorf("%w: you signed this change already; a second admin of %s runs the same command", client.ErrSameAdmin, scope))
+		}
+	}
+	label := itemLabel(ts, item, scope)
+	change, reason := "change: mark as decoy", "mark a team item as a decoy: any use by a non-admin alerts the admins"
+	if !mark {
+		change, reason = "change: unmark decoy", "unmark a decoy team item (the team admins are alerted)"
+	}
+	details := []string{change, "scope: " + scope, "item: " + hex.EncodeToString(item[:]), fmt.Sprintf("seq: %d", next.Seq)}
+	if applied != nil && applied.NoHistory {
+		details = append(details, "base: not verified ("+applied.Reason+")")
+	}
+	if err := s.teamConfirm(ctx, v, r, label, reason, details...); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-decoy-set", label, hex.EncodeToString(item[:]), err)
+	}
+	res, err := ts.c.SignSetting(ctx, next)
+	if err != nil {
+		return s.teamRefuse(ts, closes, r, "team-decoy-set", label, hex.EncodeToString(item[:]), err)
+	}
+	err = s.teamCommit(ts, closes, func(v *vault.Vault) error {
+		e := event(audit.KindTeamLog, &r)
+		e.Item, e.ItemID, e.Decision = label, hex.EncodeToString(item[:]), "allow"
+		e.Method = hw.CleanText(fmt.Sprintf("team-decoy-set seq %d: %s; signed %d of %d (applied %v)", next.Seq,
+			strings.TrimPrefix(change, "change: "), res.Have, res.Need, res.Applied))
+		return s.appendKeyed(e)
+	})
+	if err != nil {
+		return teamFail(err)
+	}
+	return okData(map[string]any{"applied": res.Applied, "have": res.Have, "need": res.Need, "seq": next.Seq})
 }

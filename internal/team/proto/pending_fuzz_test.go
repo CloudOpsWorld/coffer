@@ -58,7 +58,7 @@ func FuzzUnmarshalCoSignResult(f *testing.F) {
 }
 
 func FuzzUnmarshalItemList(f *testing.F) {
-	fuzzRoundTrip(f, [][]byte{ItemList{Items: []ItemInfo{{ItemID: [16]byte{1}, Scope: "ops", V: 1, Tier: 1, BornK: 1}}}.Marshal(), nil},
+	fuzzRoundTrip(f, [][]byte{ItemList{Items: []ItemInfo{{ItemID: [16]byte{1}, Scope: "ops", V: 1, Tier: 1, BornK: 1, Decoy: true}}}.Marshal(), nil},
 		UnmarshalItemList)
 }
 

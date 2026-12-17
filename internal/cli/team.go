@@ -74,7 +74,7 @@ func teamConnect(e *Env) (teamAgent, error) {
 var shownOps = map[string]bool{
 	"team-found-start": true, "team-found-join": true, "team-found-finish": true, "team-invite": true,
 	"team-invite-cancel": true, "team-join": true, "team-reset": true, "team-admit": true, "team-propose": true,
-	"team-cosign": true, "team-approve": true, "team-revoke": true, "team-alert-rules-set": true,
+	"team-cosign": true, "team-approve": true, "team-revoke": true, "team-alert-rules-set": true, "team-decoy-set": true,
 }
 
 // shownAgent runs each shownOps op in two steps: team-preview, whose
@@ -204,6 +204,13 @@ func init() {
 			"tighten an alert rule's thresholds (request-burst, off-hours, late-use, after-denial, refused-connections): " +
 				"a lower N, a longer window, a share or part in the stricter direction; loosening needs security keys and is not possible " +
 				"in this version; a second team admin runs the same command", teamAlertRulesSet},
+		{"decoy mark", "SCOPE/NAME",
+			"mark a team item of a scope you administer as a decoy: hidden from members' lists, and any request, approval, " +
+				"use or fetch of it by a non-admin alerts the scope's admins (the member is not told); " +
+				"a second admin of SCOPE runs the same command", teamDecoySet(true)},
+		{"decoy unmark", "SCOPE/NAME",
+			"unmark a decoy (the team admins are alerted); a second admin of SCOPE runs the same command", teamDecoySet(false)},
+		{"decoys", "[SCOPE]", "list the decoys of the scopes you administer, and the changes waiting for a second admin", teamDecoys},
 		{"get", "SCOPE/NAME [FIELD] [--force|--reveal]",
 			"write a field (default: the main one) of a team item you hold a grant for to stdout: --force to a pipe or file, --reveal to a terminal", teamGet},
 		{"copy", "SCOPE/NAME [FIELD] [--no-clear]", "copy a field of a team item to the clipboard (cleared after 30 s)", teamCopy},
@@ -1741,7 +1748,7 @@ func teamList(e *Env, args []string) error {
 	tw := tabwriter.NewWriter(e.Stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "ITEM\tID\tTIER\tVERSION\tAUTHOR\tNOTE")
 	for _, it := range l {
-		if len(pos) == 1 && it.Scope != pos[0] {
+		if len(pos) == 1 && it.Scope != pos[0] || it.Decoy { // decoys: team decoys
 			continue
 		}
 		name := it.Name
@@ -2299,4 +2306,103 @@ func teamAlertRulesSet(e *Env, args []string) error {
 	}
 	fmt.Fprintf(e.Stdout, "Signed: %d of %d signatures (a second team admin runs the same command)\n", r.Have, r.Need)
 	return nil
+}
+
+// decoyWarning is printed before a mark's prompt (F23): the item existed
+// before its mark, so its scope's members may have listed it, and seeing
+// it leave their list can tell them.
+const decoyWarning = "members may have seen this item in their list; it will disappear from it"
+
+// teamDecoySet marks (or unmarks) a team item as a decoy
+// (team-decoy-set): the agent builds the same setting for each admin of
+// the scope who runs it.
+func teamDecoySet(mark bool) func(e *Env, args []string) error {
+	name := "decoy unmark"
+	if mark {
+		name = "decoy mark"
+	}
+	return func(e *Env, args []string) error {
+		pos, err := parse(teamFlags(e, name), args)
+		if err != nil {
+			return err
+		}
+		if len(pos) != 1 || !validRef(pos[0]) {
+			return teamUsage(name)
+		}
+		c, err := teamConnect(e)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		it, found, err := resolveItem(c, pos[0])
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("no team item %s in your scopes", clean(pos[0]))
+		}
+		if mark && it.V > 0 && !it.Decoy {
+			fmt.Fprintf(e.Stderr, "Warning: %s/%s has a version from before this mark: %s.\n", clean(it.Scope), clean(it.Name), decoyWarning)
+		}
+		var r struct {
+			Applied bool `json:"applied"`
+			Have    int  `json:"have"`
+			Need    int  `json:"need"`
+		}
+		if _, err := c.Team("team-decoy-set", map[string]string{"item": it.ID, "decoy": strconv.FormatBool(mark)}, nil, &r); err != nil {
+			return err
+		}
+		if r.Applied {
+			fmt.Fprintln(e.Stdout, "Applied")
+			return nil
+		}
+		fmt.Fprintf(e.Stdout, "Signed: %d of %d signatures (a second admin of %s runs the same command)\n", r.Have, r.Need, clean(it.Scope))
+		return nil
+	}
+}
+
+// teamDecoys lists the decoys of the scopes the caller administers
+// (team-decoys), and the changes waiting.
+func teamDecoys(e *Env, args []string) error {
+	pos, err := parse(teamFlags(e, "decoys"), args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 1 {
+		return teamUsage("decoys")
+	}
+	a := map[string]string{}
+	if len(pos) == 1 {
+		a["scope"] = pos[0]
+	}
+	var l []agent.DecoyInfo
+	if _, err := teamDo(e, "team-decoys", a, nil, &l); err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(e.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "ITEM\tID\tSTATE\tSEQ\tSIGNED BY\tNOTE")
+	for _, d := range l {
+		name := d.Name
+		if name == "" {
+			name = "(name not known here)"
+		}
+		state := "decoy"
+		if !d.Decoy {
+			state = "not a decoy"
+		}
+		if d.Pending {
+			state = "waiting: mark"
+			if !d.Decoy {
+				state = "waiting: unmark"
+			}
+			state += fmt.Sprintf(" (%d of %d)", d.Have, d.Need)
+		}
+		note := ""
+		if d.Unverified != "" {
+			note = "does not verify: " + d.Unverified
+		}
+		fmt.Fprintf(tw, "%s/%s\t%s\t%s\t%d\t%s\t%s\n", clean(d.Scope), clean(name), clean(d.Item), state, d.Seq,
+			clean(strings.Join(d.Signers, ", ")), clean(note))
+	}
+	return tw.Flush()
 }

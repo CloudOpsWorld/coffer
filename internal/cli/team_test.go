@@ -1590,3 +1590,87 @@ func TestTeamDenyNotTold(t *testing.T) {
 		t.Fatalf("told: %d %q %q", code, out, errs)
 	}
 }
+
+// baitItem is a decoy in a team-list answer (an admin's list).
+var baitItem = agent.TeamItemInfo{ID: strings.Repeat("ba", 16), Name: "bait", Scope: "ops", V: 1, Tier: "standard", Author: "alice", Decoy: true}
+
+// TestTeamListHidesDecoys (P6-13): team list on an admin leaves the decoy
+// out, and team edit ops/bait still resolves it.
+func TestTeamListHidesDecoys(t *testing.T) {
+	f := newFakeTeam()
+	f.data["team-list"] = append(slices.Clone(teamItems), baitItem)
+	code, out, errs := teamRun(t, f, false, "list")
+	if code != 0 || strings.Contains(out, "bait") || !strings.Contains(out, "ops/k") {
+		t.Fatalf("list: %d %q %s", code, out, errs)
+	}
+	f.meta["x"] = agent.ItemMeta{ID: "p1", Name: "x", Type: "login", Fields: []agent.FieldMeta{{Name: "url", Kind: "text", Level: "plain", Value: "u"}}}
+	if code, _, errs := teamRun(t, f, false, "edit", "ops/bait", "--from", "x"); code != 0 {
+		t.Fatalf("edit: %d %s", code, errs)
+	}
+	if c, ok := f.last("team-put"); !ok || c.args["item"] != baitItem.ID {
+		t.Fatalf("team-put %+v", c)
+	}
+}
+
+// TestTeamDecoyMarkWarns (F23): marking an item with an existing version
+// prints the warning before the prompt (before the preview is asked for
+// and the op is sent); unmarking does not warn. Each sends the item's id.
+func TestTeamDecoyMarkWarns(t *testing.T) {
+	f := withItems(newFakeTeam())
+	f.data["team-decoy-set"] = map[string]any{"applied": false, "have": 1, "need": 2}
+	code, out, errs := teamRun(t, f, false, "decoy", "mark", "ops/k")
+	if code != 0 || !strings.Contains(out, "Signed: 1 of 2 signatures (a second admin of ops runs the same command)") {
+		t.Fatalf("mark: %d %q %s", code, out, errs)
+	}
+	before := f.errAt["team-decoy-set"]
+	w := strings.Index(before, decoyWarning)
+	if w < 0 || w > strings.Index(before, "Confirm in the prompt that follows") {
+		t.Fatalf("stderr before the op: %q", before)
+	}
+	if c, ok := f.last("team-decoy-set"); !ok || c.args["item"] != teamItems[0].ID || c.args["decoy"] != "true" ||
+		len(f.previews) != 1 || f.previews[0].args["op"] != "team-decoy-set" {
+		t.Fatalf("calls %+v previews %+v", f.calls, f.previews)
+	}
+	f = newFakeTeam()
+	f.data["team-list"] = []agent.TeamItemInfo{baitItem}
+	f.data["team-decoy-set"] = map[string]any{"applied": true, "have": 2, "need": 2}
+	code, out, errs = teamRun(t, f, false, "decoy", "unmark", "ops/bait")
+	if code != 0 || out != "Applied\n" || strings.Contains(errs, decoyWarning) {
+		t.Fatalf("unmark: %d %q %s", code, out, errs)
+	}
+	if c, _ := f.last("team-decoy-set"); c.args["decoy"] != "false" || c.args["item"] != baitItem.ID {
+		t.Fatalf("unmark args %+v", c.args)
+	}
+	if code, _, _ := teamRun(t, f, false, "decoy", "mark"); code == 0 {
+		t.Fatal("mark with no item accepted")
+	}
+}
+
+// TestTeamDecoys: team decoys [SCOPE] sends the scope and prints each
+// setting: applied, waiting with its signatures, and unverified.
+func TestTeamDecoys(t *testing.T) {
+	f := newFakeTeam()
+	f.data["team-decoys"] = []agent.DecoyInfo{
+		{Scope: "ops", Item: baitItem.ID, Name: "bait", Seq: 1, Decoy: true, Have: 2, Need: 2, Signers: []string{"alice", "bob"}},
+		{Scope: "ops", Item: strings.Repeat("cc", 16), Seq: 2, Pending: true, Have: 1, Need: 2, Signers: []string{"alice"}},
+		{Scope: "ops", Item: strings.Repeat("dd", 16), Name: "x", Seq: 1, Decoy: true, Have: 2, Need: 2, Unverified: "signed by \x1bmallory"},
+	}
+	code, out, errs := teamRun(t, f, false, "decoys", "ops")
+	if code != 0 {
+		t.Fatalf("%d %s", code, errs)
+	}
+	for _, want := range []string{"ops/bait", "decoy", "alice, bob", "ops/(name not known here)", "waiting: unmark (1 of 2)", "does not verify: signed by ?mallory"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output %q lacks %q", out, want)
+		}
+	}
+	if c, _ := f.last("team-decoys"); c.args["scope"] != "ops" {
+		t.Fatalf("args %+v", c.args)
+	}
+	if code, _, _ := teamRun(t, f, false, "decoys"); code != 0 {
+		t.Fatal("decoys with no scope")
+	}
+	if c, _ := f.last("team-decoys"); len(c.args) != 0 {
+		t.Fatalf("args %+v", c.args)
+	}
+}

@@ -248,7 +248,9 @@ func (s *Server) coSignEntry(ss *session, body []byte, now time.Time) ([]byte, *
 // listItems answers ListItems: the current version of every item in a
 // scope the caller is in or administers, by ascending id, with the K of
 // the version's epoch 0 from the job index (BornK; 0, unknown, if the
-// index lacks the version).
+// index lacks the version). A decoy (P6-13) is listed only to the admins
+// of its scope, with Decoy set; for anyone else it is left out as an item
+// of another scope is, so the flag never reaches a member.
 func (s *Server) listItems(ss *session, body []byte) ([]byte, *proto.Error) {
 	r, err := proto.UnmarshalListItems(body)
 	if err != nil {
@@ -263,11 +265,15 @@ func (s *Server) listItems(ss *session, body []byte) ([]byte, *proto.Error) {
 		if !ok || !s.inScope(ss.id, ver.Scope) {
 			continue
 		}
+		decoy := s.isDecoy(id)
+		if decoy && !s.isAdminOf(ss.id, ver.Scope) {
+			continue
+		}
 		if len(out.Items) >= proto.MaxItemList {
 			out.More = true
 			break
 		}
-		info := proto.ItemInfo{ItemID: id, Scope: ver.Scope, V: ver.V, Tier: uint8(ver.Tier), Author: ver.Author}
+		info := proto.ItemInfo{ItemID: id, Scope: ver.Scope, V: ver.V, Tier: uint8(ver.Tier), Author: ver.Author, Decoy: decoy}
 		if m := s.idx[id]; m != nil && m.ver.V == ver.V {
 			info.BornK = m.bornK
 		}

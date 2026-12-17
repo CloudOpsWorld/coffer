@@ -11,18 +11,27 @@ import (
 	"coffer/internal/team/proto"
 	"coffer/internal/team/store"
 	"coffer/internal/team/teamlog"
+	"coffer/internal/team/wire"
 )
 
 // chainIndex is the in-memory index of the server's chain records, rebuilt
 // from the store at load and extended by record: the indices of the
 // records about each item, each member (as Actor or Subject) and each
 // scope ("" for team-wide records), in chain order, and the index and
-// digest of the latest KindVersion record of each item version.
+// digest of the latest KindVersion record of each item version; and each
+// (member, item) a decoy alert names (decoyNamed: canRead's decoy rule).
 type chainIndex struct {
-	byItem    map[[16]byte][]uint64
-	byMember  map[[32]byte][]uint64
-	byScope   map[string][]uint64
-	byVersion map[itemV]versionRec
+	byItem     map[[16]byte][]uint64
+	byMember   map[[32]byte][]uint64
+	byScope    map[string][]uint64
+	byVersion  map[itemV]versionRec
+	decoyNamed map[decoyKey]bool
+}
+
+// decoyKey is a member a decoy alert names, and the decoy item.
+type decoyKey struct {
+	member [32]byte
+	item   [16]byte
 }
 
 // versionRec is the latest KindVersion record of an item version: its
@@ -40,7 +49,7 @@ type itemV struct {
 
 func newChainIndex() chainIndex {
 	return chainIndex{byItem: make(map[[16]byte][]uint64), byMember: make(map[[32]byte][]uint64),
-		byScope: make(map[string][]uint64), byVersion: make(map[itemV]versionRec)}
+		byScope: make(map[string][]uint64), byVersion: make(map[itemV]versionRec), decoyNamed: make(map[decoyKey]bool)}
 }
 
 // add indexes record i: under its item (none for a zero item), its Actor
@@ -58,6 +67,14 @@ func (x chainIndex) add(i uint64, r chain.Record) {
 	x.byScope[r.Scope] = append(x.byScope[r.Scope], i)
 	if r.Kind == chain.KindVersion {
 		x.byVersion[itemV{r.Item, r.V}] = versionRec{i, r.Digest}
+	}
+	// The rule is in the signed alert only, not in the record's header.
+	if r.Kind == chain.KindAlert && r.Subject != ([32]byte{}) && r.Item != ([16]byte{}) {
+		if sg, err := wire.UnmarshalSigned(r.Body); err == nil {
+			if a, err := proto.UnmarshalAlert(sg.Body); err == nil && a.Rule == proto.RuleDecoy {
+				x.decoyNamed[decoyKey{r.Subject, r.Item}] = true
+			}
+		}
 	}
 }
 
@@ -160,8 +177,12 @@ func (s *Server) versionRecord(item [16]byte, v uint64, signed []byte) (uint64, 
 // only the admins of their scope (team admins for scope "") read; an
 // alert record is never read by its own subject, an admin included
 // (ruling a of the Task 5 review: no alert tips off its subject). A
-// witness or a non-member reads none. Task 8 adds the decoy rule for
-// KindVersion. Call with s.mu held, after genesis.
+// witness or a non-member reads none. A decoy's KindVersion record is
+// read by a member who is not an admin of its scope (nor its author) only
+// once a decoy alert names that member for the item (F2): its own fetch
+// receipt then confirms, and before, the record is left out as any
+// unreadable one is, so the chain does not tell a decoy from another
+// scope's item. Call with s.mu held, after genesis.
 //
 // The rights are those of the team state at the latest co-signed head
 // (s.pub), not of s.cur: a member checks its receipts against the state
@@ -198,6 +219,9 @@ func (s *Server) canRead(id [32]byte, r chain.Record) bool {
 	}
 	if r.Actor == id || r.Subject == id {
 		return true
+	}
+	if r.Kind == chain.KindVersion && s.decoys[r.Item] && !s.decoyNamed(id, r.Item) {
+		return false
 	}
 	return r.Kind == chain.KindVersion && (scopeAdmin(r.Scope) || slices.Contains(m.Scopes, r.Scope))
 }

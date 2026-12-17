@@ -551,6 +551,7 @@ func (s *Server) storeVersion(ss *session, body []byte, now time.Time) (uint64, 
 	if err := s.indexItem(acc.ItemID); err != nil {
 		s.logf("put version: job index: %v", err)
 	}
+	s.moveDecoy(acc.ItemID, acc.Scope) // a decoy mark follows its item's scope (T6-5)
 	s.planReshare(now)
 	s.dropStalePending(acc.ItemID, now)
 	return ri, nil
@@ -598,6 +599,7 @@ func (s *Server) getVersion(ss *session, body []byte) ([]byte, *proto.Error) {
 	if perr != nil {
 		return nil, perr
 	}
+	s.noteDecoy(ss.id, body2.ItemID, "version fetch", s.now())
 	return proto.VersionResp{Signed: ver.Signed, Chain: i}.Marshal(), nil
 }
 
@@ -823,6 +825,8 @@ func (s *Server) postRequest(ss *session, body []byte, now time.Time) *proto.Err
 	stored, _, serr := s.st.Request(req.RequestID)
 	repeat := serr == nil && bytes.Equal(stored, b.Signed)
 	s.noteRequest(ss.id, ver.Scope, req.ItemID, req.RequestID, sha256.Sum256(b.Signed), repeat, now)
+	// A decoy's request is alerted, however it is then answered (P6-13).
+	s.noteDecoy(ss.id, req.ItemID, "request", now)
 	// At most maxHeldRequests of one member's requests wait in one
 	// admin's mailbox (M4), and a full mailbox takes no request. The
 	// admins who can take it are found before anything is stored or
@@ -1042,6 +1046,9 @@ func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Er
 		}
 		return internal("approval", err)
 	}
+	// Approvers are admins of the scope: what a decoy alerts on is the
+	// grantee (F4; a group grant's is its requester), when it is not one.
+	s.noteDecoy(app.Grantee, app.ItemID, "approval", now)
 	if storeFail != nil && storeFail("approval-stored") {
 		return internal("approval", errors.New("injected after the approval was stored"))
 	}
@@ -1525,9 +1532,11 @@ func (s *Server) fetchW(ss *session, body []byte, now time.Time) ([]byte, *proto
 		V: app.V, Grant: r.ID, Group: g.Group}); perr != nil {
 		return nil, perr
 	}
-	// Rules 2 and 3, and the release history (detect.go).
+	// Rules 2 and 3, and the release history (detect.go); a decoy's
+	// release is alerted (P6-13).
 	nb, na := grantWindow(apps)
 	s.noteRelease(ss.id, g, app.V, nb, na, now)
+	s.noteDecoy(ss.id, app.ItemID, "release", now)
 	m := s.cur.Members[ss.id] // a member: ValidGrant checked the grantee, holdsGrant a group's
 	sealed, err := identity.SealTo(m.Public.Enc, proto.InfoW, sv.W)
 	if err != nil {

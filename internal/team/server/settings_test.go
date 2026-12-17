@@ -589,35 +589,32 @@ func TestSettingRefusedAlerted(t *testing.T) {
 	}
 }
 
-// TestDecoyUnmarkAlerted (T6-3): unmarking a decoy takes two admins of
-// its scope, as marking does, and is alerted to the team admins (the
-// signers among them included), not to the scope's other admins;
-// marking alerts no one.
+// TestDecoyUnmarkAlerted (T6-3, Task 8): marking and unmarking a decoy
+// take two admins of its scope, and each applied change is alerted to the
+// admins of the item's scope and the team admins (the signers among them
+// included), never to a member.
 func TestDecoyUnmarkAlerted(t *testing.T) {
 	f := settingsFx(t)
 	item := f.putItem([16]byte{0xbe}, "ops", items.TierStandard).Version.ItemID
 	f.wantResult(f.m1, f.decoyAt(1, "ops", item, true), false, 1)
 	f.wantResult(f.f1, f.decoyAt(1, "ops", item, true), true, 2)
-	for _, id := range []*identity.Identity{f.f1, f.f2, f.m1, f.m2} {
-		if l := f.alertsOf(id); len(l) != 0 {
-			t.Fatalf("a mark alerted %x: %+v", kid(id), l)
-		}
-	}
 	unmark := f.decoyAt(2, "ops", item, false)
 	f.wantResult(f.m1, unmark, false, 1)
 	f.wantRefused(f.m2, unmark, proto.CodeNotAdmin) // a plain member of ops
 	f.wantResult(f.f1, unmark, true, 2)
-	for _, id := range []*identity.Identity{f.f1, f.f2} {
+	for _, id := range []*identity.Identity{f.f1, f.f2, f.m1} {
 		l := f.alertsOf(id)
-		if len(l) != 1 || l[0].Rule != proto.RuleSettingChanged || l[0].Item != item || l[0].Scope != "" ||
-			l[0].Note != `seq 2: decoy unmarked in scope "ops"` {
-			t.Fatalf("team admin %x's alerts %+v", kid(id), l)
+		if len(l) != 2 || l[0].Note != `seq 1: decoy marked in scope "ops"` || l[1].Note != `seq 2: decoy unmarked in scope "ops"` {
+			t.Fatalf("admin %x's alerts %+v", kid(id), l)
+		}
+		for _, a := range l {
+			if a.Rule != proto.RuleSettingChanged || a.Item != item || a.Scope != "ops" || a.Subject != ([32]byte{}) {
+				t.Fatalf("admin %x's alert %+v", kid(id), a)
+			}
 		}
 	}
-	for _, id := range []*identity.Identity{f.m1, f.m2} {
-		if l := f.alertsOf(id); len(l) != 0 {
-			t.Fatalf("an unmark alerted %x: %+v", kid(id), l)
-		}
+	if l := f.alertsOf(f.m2); len(l) != 0 {
+		t.Fatalf("a member was alerted: %+v", l)
 	}
 }
 

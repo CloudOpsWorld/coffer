@@ -243,13 +243,14 @@ func TestSettingMessages(t *testing.T) {
 	if _, err := UnmarshalSettingResult([]byte{0, 1, 2, 0}); err == nil {
 		t.Error("result trailing byte accepted")
 	}
-	for _, q := range []SettingsReq{{Kind: SettingAlertRules}, {Kind: SettingDecoy, Scope: "ops"}} {
+	for _, q := range []SettingsReq{{Kind: SettingAlertRules}, {Kind: SettingDecoy, Scope: "ops"}, {Kind: SettingDecoy, Scope: "ops", After: [16]byte{1, 2}}} {
 		if got, err := UnmarshalSettingsReq(q.Marshal()); err != nil || got != q {
 			t.Fatalf("req %+v: %+v %v", q, got, err)
 		}
 	}
 	for name, q := range map[string]SettingsReq{
 		"rules with a scope": {Kind: SettingAlertRules, Scope: "ops"},
+		"rules with a page":  {Kind: SettingAlertRules, After: [16]byte{1}},
 		"unknown kind":       {Kind: 9},
 		"decoys no scope":    {Kind: SettingDecoy},
 		"long scope":         {Kind: SettingDecoy, Scope: strings.Repeat("s", 129)},
@@ -258,7 +259,7 @@ func TestSettingMessages(t *testing.T) {
 			t.Errorf("req %s: accepted", name)
 		}
 	}
-	if n, _ := MaxBody(TypeSettings); n != 1+4+128 {
+	if n, _ := MaxBody(TypeSettings); n != 1+4+128+16 || len(SettingsReq{Kind: SettingDecoy, Scope: strings.Repeat("s", 128), After: [16]byte{1}}.Marshal()) != n {
 		t.Errorf("TypeSettings cap %d", n)
 	}
 	if n, _ := MaxBody(TypePostSetting); n != 4+MaxBodySetting {
@@ -272,9 +273,9 @@ func TestSettingMessages(t *testing.T) {
 	if bytes.Compare(s1.Signer[:], s2.Signer[:]) > 0 {
 		s1, s2 = s2, s1
 	}
-	l := SettingList{Entries: []SettingEntry{{Body: body, Sigs: []wire.Signed{s1, s2}}, {Body: body, Sigs: []wire.Signed{s1}, Pending: true}}}
+	l := SettingList{Entries: []SettingEntry{{Body: body, Sigs: []wire.Signed{s1, s2}}, {Body: body, Sigs: []wire.Signed{s1}, Pending: true}}, More: true}
 	got, err := UnmarshalSettingList(l.Marshal())
-	if err != nil || len(got.Entries) != 2 || !got.Entries[1].Pending || got.Entries[0].Pending {
+	if err != nil || len(got.Entries) != 2 || !got.Entries[1].Pending || got.Entries[0].Pending || !got.More {
 		t.Fatalf("list %+v %v", got, err)
 	}
 	for _, e := range got.Entries {
@@ -307,6 +308,12 @@ func TestSettingMessages(t *testing.T) {
 			t.Errorf("list %s: accepted", name)
 		}
 	}
+	if bad := (SettingList{}).Marshal(); true {
+		bad[len(bad)-1] = 2
+		if _, err := UnmarshalSettingList(bad); err == nil {
+			t.Error("list more flag 2 accepted")
+		}
+	}
 	full := SettingList{}
 	big := SettingEntry{Body: make([]byte, MaxBodySetting), Pending: true}
 	for range MaxSettingSigs {
@@ -317,6 +324,7 @@ func TestSettingMessages(t *testing.T) {
 	for range MaxSettingList {
 		full.Entries = append(full.Entries, big)
 	}
+	full.More = true
 	if n := len(full.Marshal()); n > MaxFrame {
 		t.Fatalf("a full SettingList is %d bytes, over MaxFrame", n)
 	}
