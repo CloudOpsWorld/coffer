@@ -493,8 +493,8 @@ func TestChainProofsAccess(t *testing.T) {
 
 // TestVersionRespChain (P6-6): GetVersion answers the chain index of the
 // version's record, whose leaf is a KindVersion record of the same item
-// and version with the digest of the signed version. A version stored
-// while its record could not be written is recorded when it is read.
+// and version with the digest of the signed version. A version whose
+// record fails is not stored, and reading never writes a record.
 func TestVersionRespChain(t *testing.T) {
 	f := newFx(t)
 	f.team()
@@ -517,22 +517,18 @@ func TestVersionRespChain(t *testing.T) {
 		}
 		return vr.Chain
 	}
+	n := f.s.ChainLen()
 	check(1, 1)
 	check(0, 2)
-	// Version 3 is stored but its record fails: the put is refused, and
-	// the first read records it.
+	if f.s.ChainLen() != n {
+		t.Fatal("a read wrote a record")
+	}
+	// Version 3's record fails: the put is refused and nothing is stored.
 	storeFail = func(op string) bool { return op == "chain" }
 	f.refused(f.sess(f.f1), proto.TypePutVersion, f.putReq(f.newVersion(item, "ops", 3, items.TierStandard, []byte("three"), f.f1), nil), proto.CodeInternal)
 	storeFail = nil
-	if f.s.st.CurrentV(item) != 3 {
-		t.Fatal("version 3 not stored")
-	}
-	n := f.s.ChainLen()
-	if i := check(0, 3); i != n {
-		t.Fatalf("version 3 read as record %d, want a new record %d", i, n)
-	}
-	if i := check(3, 3); i != n || f.s.ChainLen() != n+1 {
-		t.Fatal("the second read recorded it again")
+	if f.s.st.CurrentV(item) != 2 || f.s.ChainLen() != n {
+		t.Fatal("a refused version left state")
 	}
 }
 
@@ -553,5 +549,315 @@ func TestChainIndexesReload(t *testing.T) {
 	f.reopen()
 	if !reflect.DeepEqual(live, f.s.chainIdx) {
 		t.Fatalf("reloaded indexes differ:\n%+v\n%+v", live, f.s.chainIdx)
+	}
+}
+
+// failCase is one recording action for TestChainRecordFailLeavesNoState:
+// setup prepares f and returns the action, a check that the refused action
+// left no state, and the kind the retry records.
+type failCase struct {
+	name  string
+	setup func(t *testing.T) (f *fx, act func() *proto.Error, noState func() bool, kind chain.Kind)
+}
+
+// callp is the error of one request (nil on success).
+func (f *fx) callp(id *identity.Identity, typ uint16, body []byte) *proto.Error {
+	f.t.Helper()
+	_, perr, _ := call(f.t, f.s, f.sess(id), typ, body)
+	return perr
+}
+
+// TestChainRecordFailLeavesNoState (review minor 7): every recording
+// handler whose record cannot be written is refused with CodeInternal,
+// adds no record and leaves no state the next request takes as done; the
+// same request succeeds once the store recovers and adds its record.
+// (fetchW, whose use stays counted by design, is TestChainRecordFailRefuses.)
+func TestChainRecordFailLeavesNoState(t *testing.T) {
+	sensitive := func(f *fx, item [16]byte) items.Built {
+		f.team()
+		return f.putItem(item, "ops", items.TierSensitive)
+	}
+	for _, c := range []failCase{
+		{"version", func(t *testing.T) (*fx, func() *proto.Error, func() bool, chain.Kind) {
+			f := newFx(t)
+			f.team()
+			body := f.putReq(f.newVersion([16]byte{0x70}, "ops", 1, items.TierStandard, []byte("x"), f.f1), nil)
+			return f, func() *proto.Error { return f.callp(f.f1, proto.TypePutVersion, body) },
+				func() bool { return f.s.st.CurrentV([16]byte{0x70}) == 0 }, chain.KindVersion
+		}},
+		{"edit", func(t *testing.T) (*fx, func() *proto.Error, func() bool, chain.Kind) {
+			f := newFx(t)
+			f.team()
+			v1 := f.putItem([16]byte{0x71}, "ops", items.TierStandard)
+			_, g := f.approve(v1, f.f2, f.m1, 1, items.RightsEdit, time.Hour)
+			body := f.putReq(f.newVersion([16]byte{0x71}, "ops", 2, items.TierStandard, []byte("y"), f.m1), &g)
+			return f, func() *proto.Error { return f.callp(f.m1, proto.TypePutVersion, body) },
+				func() bool { return f.s.st.CurrentV([16]byte{0x71}) == 1 && !must(f.s.st.Grant(g)).EditUsed }, chain.KindVersion
+		}},
+		{"request", func(t *testing.T) (*fx, func() *proto.Error, func() bool, chain.Kind) {
+			f := newFx(t)
+			item := [16]byte{0x72}
+			sensitive(f, item)
+			r := items.Request{RequestID: [16]byte{0x72}, ItemID: item, Want: time.Hour}
+			envs, err := items.SealRequestReason(f.s.cur, testTeam, "ops", kid(f.m1), &r, "deploy")
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := must(items.NewRequest(f.m1, r))
+			body := proto.Reasoned{Signed: req.Marshal(), Envelopes: envs}.Marshal()
+			mail := f.s.st.MailCount(kid(f.f1))
+			return f, func() *proto.Error { return f.callp(f.m1, proto.TypePostRequest, body) },
+				func() bool {
+					_, _, err := f.s.st.Request(r.RequestID)
+					return err != nil && f.s.st.MailCount(kid(f.f1)) == mail
+				}, chain.KindRequest
+		}},
+		{"approval", func(t *testing.T) (*fx, func() *proto.Error, func() bool, chain.Kind) {
+			f := newFx(t)
+			ver := sensitive(f, [16]byte{0x73})
+			app, envs, g := f.mkApprovalEnv(ver, f.f2, f.m1, 0, items.RightsUse, time.Hour)
+			return f, func() *proto.Error { return f.callp(f.f2, proto.TypePostApproval, postBody(app, envs)) },
+				func() bool { _, err := f.s.st.Grant(g); return err != nil }, chain.KindApproval
+		}},
+		{"revoke", func(t *testing.T) (*fx, func() *proto.Error, func() bool, chain.Kind) {
+			f := newFx(t)
+			ver := sensitive(f, [16]byte{0x74})
+			_, g := f.approve(ver, f.f2, f.m1, 0, items.RightsUse, time.Hour)
+			return f, func() *proto.Error { return f.callp(f.f2, proto.TypeRevoke, proto.GrantID{ID: g}.Marshal()) },
+				func() bool {
+					gr := must(f.s.st.Grant(g))
+					return !gr.Revoked && len(f.mailOf(f.m1, proto.MailRevoked)) == 0
+				}, chain.KindRevoke
+		}},
+		{"drop pending", func(t *testing.T) (*fx, func() *proto.Error, func() bool, chain.Kind) {
+			f := newFx(t)
+			f.team()
+			f.addMember(f.m3, "m3", "ops")
+			f.scopeAdmin(f.m3, "ops", true) // k 2 needs 3 admins
+			f.setPolicy("ops", items.TierSensitive, 2)
+			ver := f.putItem([16]byte{0x75}, "ops", items.TierSensitive)
+			_, g := f.approve(ver, f.f2, f.m1, 0, items.RightsUse, time.Hour)
+			return f, func() *proto.Error { return f.callp(f.f2, proto.TypeRevoke, proto.GrantID{ID: g}.Marshal()) },
+				func() bool { gr, err := f.s.st.Grant(g); return err == nil && !gr.Complete }, chain.KindRevoke
+		}},
+		{"audit", func(t *testing.T) (*fx, func() *proto.Error, func() bool, chain.Kind) {
+			f := newFx(t)
+			f.team()
+			ev := wire.Sign(f.m1.Sign, proto.DomainAudit, []byte("event")).Marshal()
+			f.s.maxAuditBytes = uint64(len(ev)) // one event fits: a stored failed attempt would fill it
+			return f, func() *proto.Error { return f.callp(f.m1, proto.TypePostAudit, proto.Blob{Data: ev}.Marshal()) },
+				func() bool { return f.s.st.AuditFits(kid(f.m1), len(ev), f.s.maxAuditBytes) }, chain.KindEvent
+		}},
+		{"group key", func(t *testing.T) (*fx, func() *proto.Error, func() bool, chain.Kind) {
+			f, _, _ := groupFx(t, 1, false)
+			sk, _ := f.newKey(f.m1, oncall)
+			return f, func() *proto.Error { return f.putKey(f.m1, sk) },
+				func() bool { _, err := f.s.st.GroupKey(oncall, 0); return err != nil }, chain.KindGroupKey
+		}},
+		{"wraps", func(t *testing.T) (*fx, func() *proto.Error, func() bool, chain.Kind) {
+			f, _, _ := groupFx(t, 1, false)
+			sk, p := f.newKey(f.m1, oncall)
+			if perr := f.putKey(f.m1, sk); perr != nil {
+				t.Fatal(perr)
+			}
+			return f, func() *proto.Error { return f.putWraps(f.m1, p, f.m1, f.m2) },
+				func() bool { return !f.s.st.HasGroupWrap(oncall, 0, kid(f.m1)) }, chain.KindWraps
+		}},
+		{"rewraps", func(t *testing.T) (*fx, func() *proto.Error, func() bool, chain.Kind) {
+			f, ver, _, p0, a, _ := rekeyFx(t)
+			f.groupMembers(oncall, nil, []*identity.Identity{f.m3})
+			sk, p1 := f.newKey(f.m1, oncall)
+			if perr := f.putKey(f.m1, sk); perr != nil {
+				t.Fatal(perr)
+			}
+			if perr := f.putWraps(f.m1, p1, f.m1, f.m2); perr != nil {
+				t.Fatal(perr)
+			}
+			l := f.rewrapList(ver, f.m1, a, p0, nil, p1.Key())
+			return f, func() *proto.Error { return f.putRewraps(f.m1, l) },
+				func() bool { return !f.s.st.HasRewraps(a, 1) }, chain.KindRewraps
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f, act, noState, kind := c.setup(t)
+			defer func() { storeFail = nil }()
+			srv := f.s
+			n := srv.ChainLen()
+			storeFail = func(op string) bool { return op == "chain" }
+			if perr := act(); perr == nil || perr.Code != proto.CodeInternal {
+				t.Fatalf("with the chain failing: %v", perr)
+			}
+			storeFail = nil
+			if srv.ChainLen() != n {
+				t.Fatal("a failed record was added")
+			}
+			if !noState() {
+				t.Fatal("the refused action left state")
+			}
+			if perr := act(); perr != nil {
+				t.Fatalf("retry: %v", perr)
+			}
+			found := 0
+			for i := n; i < srv.ChainLen(); i++ {
+				if r := must(chain.Unmarshal(must(srv.st.ChainRecord(i)))); r.Kind == kind {
+					found++
+				}
+			}
+			if found != 1 {
+				t.Fatalf("%d %v records after the retry", found, kind)
+			}
+		})
+	}
+}
+
+// TestChainNoRecordForRefusedOrRepeats: a repeat of a request already
+// stored, a revoke of a revoked grant, a second approval by an approver
+// the grant holds, and a request no admin mailbox can take append no
+// record.
+func TestChainNoRecordForRefusedOrRepeats(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	f.addMember(f.m3, "m3", "ops")
+	f.scopeAdmin(f.m3, "ops", true) // k 2 needs 3 admins
+	f.setPolicy("ops", items.TierSensitive, 2)
+	item := [16]byte{0x80}
+	ver := f.putItem(item, "ops", items.TierSensitive)
+	r := items.Request{RequestID: [16]byte{0x80}, ItemID: item, Want: time.Hour}
+	envs, err := items.SealRequestReason(f.s.cur, testTeam, "ops", kid(f.m1), &r, "deploy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := proto.Reasoned{Signed: must(items.NewRequest(f.m1, r)).Marshal(), Envelopes: envs}.Marshal()
+	f.ok(f.sess(f.m1), proto.TypePostRequest, post)
+	n := f.s.ChainLen()
+	f.ok(f.sess(f.m1), proto.TypePostRequest, post)
+	if f.s.ChainLen() != n {
+		t.Fatal("a repeated request was recorded again")
+	}
+	// A pending grant (k 2) approved by f2, then a second, different
+	// approval by f2.
+	a1, e1, g := f.mkApprovalFor(ver, f.f2, f.m1, r.RequestID, f.clk.Now().Add(-time.Minute).Unix(), 0, items.RightsUse, time.Hour)
+	f.ok(f.sess(f.f2), proto.TypePostApproval, postBody(a1, e1))
+	n = f.s.ChainLen()
+	a2, e2, g2 := f.mkApprovalFor(ver, f.f2, f.m1, r.RequestID, f.clk.Now().Add(-time.Minute).Unix(), 0, items.RightsUse, 2*time.Hour)
+	if g2 != g {
+		t.Fatal("not the same grant")
+	}
+	f.refused(f.sess(f.f2), proto.TypePostApproval, postBody(a2, e2), proto.CodeConflict)
+	if f.s.ChainLen() != n {
+		t.Fatal("a refused approval was recorded")
+	}
+	// The grant completes with f1's approval; a revoke of it twice
+	// records once.
+	a3, e3, _ := f.mkApprovalFor(ver, f.f1, f.m1, r.RequestID, f.clk.Now().Add(-time.Minute).Unix(), 0, items.RightsUse, time.Hour)
+	f.ok(f.sess(f.f1), proto.TypePostApproval, postBody(a3, e3))
+	f.ok(f.sess(f.f2), proto.TypeRevoke, proto.GrantID{ID: g}.Marshal())
+	n = f.s.ChainLen()
+	f.ok(f.sess(f.f2), proto.TypeRevoke, proto.GrantID{ID: g}.Marshal())
+	if f.s.ChainLen() != n {
+		t.Fatal("a repeated revoke was recorded again")
+	}
+	// No admin mailbox takes another of m2's requests.
+	f.s.maxHeldRequests = 0
+	r2 := items.Request{RequestID: [16]byte{0x81}, ItemID: item, Want: time.Hour}
+	envs2, err := items.SealRequestReason(f.s.cur, testTeam, "ops", kid(f.m2), &r2, "deploy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.refused(f.sess(f.m2), proto.TypePostRequest, proto.Reasoned{Signed: must(items.NewRequest(f.m2, r2)).Marshal(), Envelopes: envs2}.Marshal(), proto.CodeFull)
+	if f.s.ChainLen() != n {
+		t.Fatal("a refused request was recorded")
+	}
+	if _, _, err := f.s.st.Request(r2.RequestID); err == nil {
+		t.Fatal("a refused request was stored")
+	}
+}
+
+// TestChainGrantRecordFails: when the completion's record fails, the
+// approval that completes the grant is refused with the approval stored
+// and recorded and the grant still pending; the next tick completes it
+// and records the completion.
+func TestChainGrantRecordFails(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	ver := f.putItem([16]byte{0x82}, "ops", items.TierSensitive)
+	app, envs, g := f.mkApprovalEnv(ver, f.f2, f.m1, 0, items.RightsUse, time.Hour)
+	n := f.s.ChainLen()
+	storeFail = func(op string) bool { return op == "chain-grant" }
+	f.refused(f.sess(f.f2), proto.TypePostApproval, postBody(app, envs), proto.CodeInternal)
+	storeFail = nil
+	if gr := must(f.s.st.Grant(g)); gr.Complete {
+		t.Fatal("complete without its record")
+	}
+	if !slices.Equal(kinds(f.chainRecs(n)), []chain.Kind{chain.KindApproval}) {
+		t.Fatalf("records %v", kinds(f.chainRecs(n)))
+	}
+	f.s.tick(f.clk.Add(time.Second))
+	if gr := must(f.s.st.Grant(g)); !gr.Complete {
+		t.Fatal("tick did not complete the grant")
+	}
+	if !slices.Equal(kinds(f.chainRecs(n)), []chain.Kind{chain.KindApproval, chain.KindGrant}) {
+		t.Fatalf("records %v", kinds(f.chainRecs(n)))
+	}
+}
+
+// TestRevokeRecordFailRetried (P3-19): when a server revocation's record
+// fails, the grant stays unrevoked; the next tick revokes and records it.
+func TestRevokeRecordFailRetried(t *testing.T) {
+	f, ver, _ := groupFx(t, 1, false)
+	k0, _ := f.firstKey(f.m1, oncall, f.m1, f.m2)
+	a := f.groupGrant(ver, f.m1, k0, 0)
+	m5, m6 := f.m5(), f.m6()
+	f.addMember(m5, "m5", "ops")
+	f.addMember(m6, "m6", "ops")
+	n := f.s.ChainLen()
+	storeFail = func(op string) bool { return op == "chain-revoke" }
+	f.groupMembers(oncall, []*identity.Identity{m5, m6}, []*identity.Identity{f.m1, f.m2})
+	f.s.tick(f.clk.Add(time.Second))
+	storeFail = nil
+	if must(f.s.st.Grant(a)).Revoked {
+		t.Fatal("revoked without its record")
+	}
+	f.s.tick(f.clk.Add(time.Second))
+	if !must(f.s.st.Grant(a)).Revoked {
+		t.Fatal("the next tick did not revoke the grant")
+	}
+	var revokes []chain.Record
+	for _, r := range f.chainRecs(n) {
+		if r.Kind == chain.KindRevoke {
+			revokes = append(revokes, r)
+		}
+	}
+	if len(revokes) != 1 || revokes[0].Grant != a || revokes[0].Actor != f.s.nodeID {
+		t.Fatalf("revocation records %+v", revokes)
+	}
+}
+
+// TestChainProofsBudget (review minor 6): a team admin asking for 64
+// records of the largest body gets an answer within MaxFrame; the records
+// past the budget are left out (the first ones are served, in order).
+func TestChainProofsBudget(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	var idx []uint64
+	for range proto.MaxProofIndices {
+		idx = append(idx, f.s.AppendChainForTest(chain.Record{Kind: chain.KindEvent, Time: f.clk.Now().Unix(), Actor: kid(f.m1),
+			Body: bytes.Repeat([]byte{7}, chain.MaxBody)}))
+	}
+	resp := f.ok(f.sess(f.f1), proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.logChain(), Size: f.s.ChainLen(), Indices: idx}.Marshal())
+	if len(resp) > proto.MaxFrame {
+		t.Fatalf("answer of %d bytes", len(resp))
+	}
+	pr, err := proto.UnmarshalChainProofs(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pr.Records) == 0 || len(pr.Records) == len(idx) {
+		t.Fatalf("%d of %d records served", len(pr.Records), len(idx))
+	}
+	for i, l := range pr.Records {
+		if l.Index != idx[i] {
+			t.Fatalf("record %d is index %d", i, l.Index)
+		}
 	}
 }

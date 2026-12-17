@@ -15,13 +15,20 @@ import (
 // chainIndex is the in-memory index of the server's chain records, rebuilt
 // from the store at load and extended by record: the indices of the
 // records about each item, each member (as Actor or Subject) and each
-// scope ("" for team-wide records), in chain order, and the index of the
-// latest KindVersion record of each item version.
+// scope ("" for team-wide records), in chain order, and the index and
+// digest of the latest KindVersion record of each item version.
 type chainIndex struct {
 	byItem    map[[16]byte][]uint64
 	byMember  map[[32]byte][]uint64
 	byScope   map[string][]uint64
-	byVersion map[itemV]uint64
+	byVersion map[itemV]versionRec
+}
+
+// versionRec is the latest KindVersion record of an item version: its
+// index and the digest of the signed version it names.
+type versionRec struct {
+	index  uint64
+	digest [32]byte
 }
 
 // itemV names one version of an item.
@@ -32,7 +39,7 @@ type itemV struct {
 
 func newChainIndex() chainIndex {
 	return chainIndex{byItem: make(map[[16]byte][]uint64), byMember: make(map[[32]byte][]uint64),
-		byScope: make(map[string][]uint64), byVersion: make(map[itemV]uint64)}
+		byScope: make(map[string][]uint64), byVersion: make(map[itemV]versionRec)}
 }
 
 // add indexes record i: under its item (none for a zero item), its Actor
@@ -49,7 +56,7 @@ func (x chainIndex) add(i uint64, r chain.Record) {
 	}
 	x.byScope[r.Scope] = append(x.byScope[r.Scope], i)
 	if r.Kind == chain.KindVersion {
-		x.byVersion[itemV{r.Item, r.V}] = i
+		x.byVersion[itemV{r.Item, r.V}] = versionRec{i, r.Digest}
 	}
 }
 
@@ -78,13 +85,36 @@ func (s *Server) chainRecord(i uint64) (chain.Record, error) {
 }
 
 // record appends r to the server's chain (P6-4), stamped with the time
-// now, and indexes it; it returns the record's index. Every authenticated
-// action records itself after its durable state change and before its
-// response: a record that cannot be written refuses the action
-// (CodeInternal; fail closed). Call with s.mu held.
+// now, and indexes it; it returns the record's index. Call with s.mu held.
+//
+// Every authenticated action records itself before its response, and a
+// record that cannot be written refuses the action (CodeInternal) leaving
+// no state the next request takes as done; a repeat of an action already
+// done records nothing. Each action records after all its checks,
+// including the store's own refusals, and:
+//
+//   - before its state change: a version (storeVersion), a new request
+//     (after PutRequest, which is dropped again if the record fails),
+//     an approval, a grant's completion (before MarkComplete), a
+//     revocation and a dropped pending grant (before the store change),
+//     an audit event, a group key, wraps and re-wraps;
+//   - after it: a release (fetchW), whose use is counted and recorded
+//     first and whose W is sealed only after the record (fail closed: a
+//     failed record costs the use, never releases W unrecorded).
+//
+// Digest is the SHA-256 of the signed object the action carried: the
+// signed version, request, approval, audit event or group key; for a
+// batch of signed objects (wraps, re-wraps) the request body that carries
+// the batch. Body is that object for requests, approvals and events (at
+// most chain.MaxBody, recordBody), never their envelopes. Grants,
+// releases and revocations carry no object (zero digest).
+//
+// The test hook storeFail fails a record with op "chain" (any record) or
+// "chain-" and the kind's name (that kind only), before the write, and
+// with "chain-written" after it (a crash before the response).
 func (s *Server) record(r chain.Record) (uint64, *proto.Error) {
 	r.Time = s.now().Unix()
-	if storeFail != nil && storeFail("chain") {
+	if storeFail != nil && (storeFail("chain") || storeFail("chain-"+r.Kind.String())) {
 		return 0, internal("chain", errors.New("injected"))
 	}
 	rec := r.Marshal()
@@ -110,23 +140,15 @@ func recordBody(b []byte) []byte {
 }
 
 // versionRecord returns the index of the KindVersion record of version v
-// of item whose digest is that of signed, the stored signed version. A
-// version stored while its record could not be written (putVersion
-// refused it after the store write) has none: it is recorded now, with
-// author as Actor, so every version a member reads has its record (P6-6).
-// Call with s.mu held.
-func (s *Server) versionRecord(item [16]byte, v uint64, scope string, author [32]byte, signed []byte) (uint64, *proto.Error) {
-	digest := sha256.Sum256(signed)
-	if i, ok := s.chainIdx.byVersion[itemV{item, v}]; ok {
-		r, err := s.chainRecord(i)
-		if err != nil {
-			return 0, internal("chain", err)
-		}
-		if r.Digest == digest {
-			return i, nil
-		}
+// of item whose digest is that of signed, the stored signed version.
+// Every stored version was recorded before it was stored (storeVersion),
+// so none is missing; one that is (a store changed by hand) is
+// CodeInternal. Call with s.mu held.
+func (s *Server) versionRecord(item [16]byte, v uint64, signed []byte) (uint64, *proto.Error) {
+	if r, ok := s.chainIdx.byVersion[itemV{item, v}]; ok && r.digest == sha256.Sum256(signed) {
+		return r.index, nil
 	}
-	return s.record(chain.Record{Kind: chain.KindVersion, Actor: author, Scope: scope, Item: item, V: v, Digest: digest})
+	return 0, proto.Errf(proto.CodeInternal, "get version: the version has no chain record")
 }
 
 // canRead reports whether member id may read chain record r (P6-7 as
@@ -194,12 +216,17 @@ func (s *Server) chainCap(ss *session) uint64 {
 	return uint64(len(s.chainLeaves))
 }
 
+// maxPathBytes is the largest encoded Merkle path: its count and 64
+// hashes (a tree of at most 2^64 leaves).
+const maxPathBytes = 4 + 64*32
+
 // chainProofs answers a ChainProofsReq about the server's own chain: a
 // consistency proof from OldSize, and each requested record the caller may
 // read (canRead), below Size, with its inclusion proof at Size. An index
-// the caller may not read, at or past Size, or past the chain, is left out
-// of Records, never a request error (F27); Records keeps the request's
-// order. A witness reads no records (CodeRefused when it asks for any).
+// the caller may not read, at or past Size, or past the chain, or one past
+// the response's byte budget (MaxFrame), is left out of Records, never a
+// request error (F27); Records keeps the request's order. A witness reads
+// no records (CodeRefused when it asks for any).
 // The records are read and checked under s.mu; the proofs are computed
 // after it is released on a snapshot of the leaves, as getProofs does.
 func (s *Server) chainProofs(ss *session, body []byte) (func() ([]byte, *proto.Error), *proto.Error) {
@@ -216,6 +243,10 @@ func (s *Server) chainProofs(ss *session, body []byte) (func() ([]byte, *proto.E
 	if r.Size == 0 || r.Size > s.chainCap(ss) || r.OldSize > r.Size {
 		return nil, proto.Errf(proto.CodeNotFound, "chain proofs: size outside the chain")
 	}
+	// Each record served costs its leaf, its index and a proof of at most
+	// 64 hashes; past the frame's budget, a record is left out as an
+	// unreadable one is (F27): the client asks again.
+	budget := proto.MaxFrame - maxPathBytes - 4
 	var recs []proto.ChainLeaf
 	for _, i := range r.Indices {
 		if i >= r.Size {
@@ -232,8 +263,9 @@ func (s *Server) chainProofs(ss *session, body []byte) (func() ([]byte, *proto.E
 		if err != nil {
 			return nil, internal("chain proofs", err)
 		}
-		if s.canRead(ss.id, rec) {
+		if cost := 8 + 4 + len(b) + maxPathBytes; s.canRead(ss.id, rec) && cost <= budget {
 			recs = append(recs, proto.ChainLeaf{Index: i, Leaf: b})
+			budget -= cost
 		}
 	}
 	leaves := s.chainLeaves[:r.Size:r.Size]

@@ -1293,6 +1293,14 @@ func (m *grantMeta) grant(id [16]byte) Grant {
 		Count: m.n, Complete: m.complete, Created: m.created, Uses: m.uses, Revoked: m.revoked, EditUsed: m.editUsed}
 }
 
+// PendingFull reports whether the store holds as many pending grants as
+// it takes: a new grant's first approval would get ErrFull.
+func (s *Store) PendingFull() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pendN >= pendingCap
+}
+
 // PendingGrants returns the metadata of every grant not complete (no
 // approvals; Count set), oldest first.
 func (s *Store) PendingGrants() []Grant {
@@ -2197,6 +2205,14 @@ func (s *Store) AppendAudit(member [32]byte, event []byte, limitBytes uint64) er
 	s.audit[member] = seq + 1
 	s.auditB[member] += uint64(len(event))
 	return nil
+}
+
+// AuditFits reports whether an event of n bytes fits member's audit quota
+// of limitBytes (0: no cap), as AppendAudit checks it.
+func (s *Store) AuditFits(member [32]byte, n int, limitBytes uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return limitBytes == 0 || s.auditB[member]+uint64(n) <= limitBytes
 }
 
 // ---- knock keys and bootstrap ----

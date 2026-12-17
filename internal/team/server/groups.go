@@ -658,6 +658,11 @@ func (s *Server) putGroupKey(ss *session, body []byte, now time.Time) *proto.Err
 	if _, ok := s.keyJobFrom(grp, ss.id, now); !ok {
 		return proto.Errf(proto.CodeRefused, "put group key: only a member holding the group's latest key may re-key it")
 	}
+	// The store's other refusal, a rekey below the latest complete key,
+	// is checked first, so a recorded key is stored but on an I/O error.
+	if latest, err := s.st.LatestGroupKey(k.GroupID); err == nil && k.Rekey < latest.Rekey {
+		return proto.Errf(proto.CodeConflict, "put group key: rekey %d is below the complete rekey %d", k.Rekey, latest.Rekey)
+	}
 	// Recorded before it is stored: a key whose record fails is refused.
 	if _, perr := s.record(chain.Record{Kind: chain.KindGroupKey, Actor: ss.id, Scope: grp.Scope, Group: k.GroupID,
 		Digest: sha256.Sum256(b.Data)}); perr != nil {
