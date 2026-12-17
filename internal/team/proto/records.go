@@ -319,6 +319,50 @@ func getBatches(d *wire.Dec, max int) []ReportBatch {
 	return out
 }
 
+// CappedRow is a by-item report page's summary of one member's events
+// on one version of the item past the per-version caps (T12-5): those
+// events are not indexed under the item (so they are not the page's
+// records) but under the member, so they are in its by-member report.
+// Leaf is the first of them in the page's range (from the page's after,
+// up to its next), proven like a record; K is how many of that member's
+// events on that version are in the range, Leaf's included (at least 1),
+// the server's word under the page's signature.
+type CappedRow struct {
+	Leaf ChainLeaf
+	K    uint32
+}
+
+// putCapped encodes the rows' leaves (putLeaves), then U32 K for each.
+func putCapped(e *wire.Enc, rows []CappedRow) {
+	ls := make([]ChainLeaf, len(rows))
+	for j, r := range rows {
+		ls[j] = r.Leaf
+	}
+	putLeaves(e, ls)
+	for _, r := range rows {
+		e.U32(r.K)
+	}
+}
+
+// getCapped decodes at most max rows (getLeaves: their indices strictly
+// ascending), each K at least 1.
+func getCapped(d *wire.Dec, max int) []CappedRow {
+	ls := getLeaves(d, max)
+	var out []CappedRow
+	for _, l := range ls {
+		k := d.U32()
+		if d.Err() != nil {
+			return nil
+		}
+		if k == 0 {
+			d.Fail(fmt.Errorf("%w: a capped row of no events", errRecords))
+			return nil
+		}
+		out = append(out, CappedRow{Leaf: l, K: k})
+	}
+	return out
+}
+
 // ChainRecordList is one page of a TypeChainRecords answer. Head is the
 // published co-signed head (MarshalCoSigned); each record's proof is
 // against its reference to the server's chain. Batches are the alert
@@ -326,20 +370,23 @@ func getBatches(d *wire.Dec, max int) []ReportBatch {
 // the alerts of one batch may run over pages. More is set when the chain
 // goes on past the page: the next page starts at Next (with Token). Sig
 // is the log node's signature of the page (PageSummary,
-// DomainReportPage).
+// DomainReportPage). Capped is a by-item page's rows of events past the
+// per-version caps (CappedRow, T12-5).
 type ChainRecordList struct {
 	Head    []byte
 	Records []ChainLeaf
 	Batches []ReportBatch
+	Capped  []CappedRow
 	More    bool
 	Next    uint64
 	Token   []byte
 	Sig     []byte
 }
 
-// Marshal is Bytes(head) ‖ records ‖ batches ‖ U8 more ‖ U64 next ‖
-// Bytes(token) ‖ Bytes(sig) (records: U32 n ‖ n × (U64 index ‖
-// Bytes(leaf) ‖ path(proof)); batches: U32 n ‖ n × ReportBatch).
+// Marshal is Bytes(head) ‖ records ‖ batches ‖ capped ‖ U8 more ‖ U64
+// next ‖ Bytes(token) ‖ Bytes(sig) (records: U32 n ‖ n × (U64 index ‖
+// Bytes(leaf) ‖ path(proof)); batches: U32 n ‖ n × ReportBatch; capped:
+// the rows' leaves as records, then U32 K each).
 func (l ChainRecordList) Marshal() []byte {
 	var e wire.Enc
 	e.Bytes(l.Head)
@@ -349,13 +396,13 @@ func (l ChainRecordList) Marshal() []byte {
 
 // Page is l as a report keeps it (its head left out).
 func (l ChainRecordList) Page() ReportPage {
-	return ReportPage{Records: l.Records, Batches: l.Batches, More: l.More, Next: l.Next, Token: l.Token, Sig: l.Sig}
+	return ReportPage{Records: l.Records, Batches: l.Batches, Capped: l.Capped, More: l.More, Next: l.Next, Token: l.Token, Sig: l.Sig}
 }
 
 // UnmarshalChainRecordList strictly decodes a ChainRecordList of at most
 // MaxFrame bytes: a head of at most MaxCoSigned bytes (not decoded), and
-// a page as ReportPage (at most MaxChainPage records and MaxChainPage
-// alerts). It verifies nothing.
+// a page as ReportPage (at most MaxChainPage records, MaxChainPage
+// alerts and MaxChainPage capped rows). It verifies nothing.
 func UnmarshalChainRecordList(b []byte) (ChainRecordList, error) {
 	d := wire.NewDec(b, MaxFrame)
 	l := ChainRecordList{Head: d.Bytes(MaxCoSigned)}
@@ -363,7 +410,7 @@ func UnmarshalChainRecordList(b []byte) (ChainRecordList, error) {
 	if err := d.Done(); err != nil {
 		return ChainRecordList{}, err
 	}
-	l.Records, l.Batches, l.More, l.Next, l.Token, l.Sig = p.Records, p.Batches, p.More, p.Next, p.Token, p.Sig
+	l.Records, l.Batches, l.Capped, l.More, l.Next, l.Token, l.Sig = p.Records, p.Batches, p.Capped, p.More, p.Next, p.Token, p.Sig
 	return l, nil
 }
 
@@ -372,6 +419,7 @@ func UnmarshalChainRecordList(b []byte) (ChainRecordList, error) {
 type ReportPage struct {
 	Records []ChainLeaf
 	Batches []ReportBatch
+	Capped  []CappedRow
 	More    bool
 	Next    uint64
 	Token   []byte
@@ -381,20 +429,22 @@ type ReportPage struct {
 // PageSigSize is the size of a page's signature (Ed25519).
 const PageSigSize = 64
 
-// Entries is the encoding of p's records and batches, as PageSummary
-// hashes it.
+// Entries is the encoding of p's records, batches and capped rows, as
+// PageSummary hashes it.
 func (p ReportPage) Entries() []byte {
 	var e wire.Enc
 	putLeaves(&e, p.Records)
 	putBatches(&e, p.Batches)
+	putCapped(&e, p.Capped)
 	return e.Out()
 }
 
-// encode is records ‖ batches ‖ U8 more ‖ U64 next ‖ Bytes(token) ‖
-// Bytes(sig).
+// encode is records ‖ batches ‖ capped ‖ U8 more ‖ U64 next ‖
+// Bytes(token) ‖ Bytes(sig).
 func (p ReportPage) encode(e *wire.Enc) {
 	putLeaves(e, p.Records)
 	putBatches(e, p.Batches)
+	putCapped(e, p.Capped)
 	e.U8(boolByte(p.More))
 	e.U64(p.Next)
 	e.Bytes(p.Token)
@@ -402,14 +452,15 @@ func (p ReportPage) encode(e *wire.Enc) {
 }
 
 // decodeReportPage reads a page of at most maxRecords records (each at
-// most chain.MaxRecord, indices strictly ascending) and at most
-// maxAlerts alerts in its batches (indices strictly ascending), More 0
-// or 1, a token empty or CursorTokenSize bytes, and a signature of
+// most chain.MaxRecord, indices strictly ascending), at most maxAlerts
+// alerts in its batches (indices strictly ascending) and at most
+// maxRecords capped rows (getCapped), More 0 or 1, a token empty or CursorTokenSize bytes, and a signature of
 // PageSigSize bytes.
 func decodeReportPage(d *wire.Dec, maxRecords, maxAlerts int) ReportPage {
 	var p ReportPage
 	p.Records = getLeaves(d, maxRecords)
 	p.Batches = getBatches(d, maxAlerts)
+	p.Capped = getCapped(d, maxRecords)
 	p.More = readBool(d, "chain records more flag")
 	p.Next = d.U64()
 	p.Token = getToken(d)
@@ -480,7 +531,7 @@ func (r ReportBody) Marshal() []byte {
 // UnmarshalReportBody strictly decodes a ReportBody of at most
 // MaxReportBytes: a filter chain.UnmarshalFilter accepts, a head of at
 // most MaxCoSigned bytes (not decoded), at most MaxReportPages pages
-// (each as ReportPage) holding at most MaxReportRecords records and
+// (each as ReportPage) holding at most MaxReportRecords records, capped rows and
 // alerts in all. It verifies nothing (the client's VerifyReport does,
 // the order across pages included).
 func UnmarshalReportBody(b []byte) (ReportBody, error) {
@@ -501,7 +552,7 @@ func UnmarshalReportBody(b []byte) (ReportBody, error) {
 		if d.Err() != nil {
 			break
 		}
-		left -= len(p.Records)
+		left -= len(p.Records) + len(p.Capped)
 		for _, b := range p.Batches {
 			left -= len(b.Alerts)
 		}

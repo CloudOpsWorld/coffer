@@ -1144,6 +1144,10 @@ type pagedRecords struct {
 	batches []proto.ReportBatch
 	pages   [][]byte
 	roots   map[uint64][32]byte // each batch's root, from its record
+	// capped is the capped rows' K summed by member and version over
+	// the pages, cappedAt their proven leaves' indices (T12-5).
+	capped   map[memberV]uint32
+	cappedAt []uint64
 }
 
 // kinds is the records' kinds, in order.
@@ -1202,6 +1206,22 @@ func (f *fx) chainRecordsOf(id *identity.Identity, flt chain.Filter) pagedRecord
 				f.t.Fatal(err)
 			}
 			out.idx, out.recs = append(out.idx, r.Index), append(out.recs, rec)
+		}
+		end := l.Next
+		for _, c := range l.Capped {
+			r := c.Leaf
+			if err := merkle.VerifyInclusion(r.Index, ref.Size, chain.LeafHash(r.Leaf), r.Proof, ref.Root); err != nil {
+				f.t.Fatalf("capped row %d: %v", r.Index, err)
+			}
+			rec, err := chain.Unmarshal(r.Leaf)
+			if err != nil || rec.Kind != chain.KindEvent || flt.By != chain.ByItem || rec.Item != flt.Item || r.Index < q.After || r.Index >= end {
+				f.t.Fatalf("capped row %d (page %d..%d): %+v %v", r.Index, q.After, end, rec, err)
+			}
+			if out.capped == nil {
+				out.capped = map[memberV]uint32{}
+			}
+			out.capped[memberV{rec.Actor, rec.Item, rec.V}] += c.K
+			out.cappedAt = append(out.cappedAt, r.Index)
 		}
 		sum := proto.PageSummary(f.s.pub.TeamID, kid(id), flt, l.Head, q.After, q.Token, l.Page())
 		if err := (wire.Signed{Alg: wire.AlgEd25519, Signer: f.s.nodeID, Domain: proto.DomainReportPage, Body: sum, Sig: l.Sig}).Verify(f.s.cfg.NodeKey.Public().(ed25519.PublicKey)); err != nil {

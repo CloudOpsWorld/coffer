@@ -5492,18 +5492,29 @@ type ReportAlert struct {
 	Overflow string `json:"overflow,omitempty"` // "RULE: N not named"
 }
 
+// ReportCapped is a by-item report's events of one member on one
+// version past the per-version caps (T12-5): K of them, in the member's
+// by-member report; Index is the first one's chain index (proven).
+type ReportCapped struct {
+	Member string `json:"member"`
+	V      uint64 `json:"v"`
+	K      uint64 `json:"k"`
+	Index  uint64 `json:"index"`
+}
+
 // ReportInfo is a verified report: its signer, when it was made, the
 // head's log size and the chain's size there, the pages the server
-// signed, the records and the alerts.
+// signed, the records, the capped rows and the alerts.
 type ReportInfo struct {
-	Signer    string        `json:"signer"`
-	SignerID  string        `json:"signer_id"`
-	Made      int64         `json:"made"`
-	LogSize   uint64        `json:"log_size"`
-	ChainSize uint64        `json:"chain_size"`
-	Pages     int           `json:"pages"`
-	Records   []ReportLine  `json:"records"`
-	Alerts    []ReportAlert `json:"alerts,omitempty"`
+	Signer    string         `json:"signer"`
+	SignerID  string         `json:"signer_id"`
+	Made      int64          `json:"made"`
+	LogSize   uint64         `json:"log_size"`
+	ChainSize uint64         `json:"chain_size"`
+	Pages     int            `json:"pages"`
+	Records   []ReportLine   `json:"records"`
+	Capped    []ReportCapped `json:"capped,omitempty"`
+	Alerts    []ReportAlert  `json:"alerts,omitempty"`
 }
 
 // opTeamReportVerify checks a report (Secret: its bytes) offline against
@@ -5553,6 +5564,9 @@ func (s *Server) opTeamReportVerify(ctx context.Context, r policy.Requester, q *
 			l.Grant = hex.EncodeToString(rec.Grant[:])
 		}
 		out.Records = append(out.Records, l)
+	}
+	for _, c := range v.Capped {
+		out.Capped = append(out.Capped, ReportCapped{Member: who(c.MemberName, c.First.Actor), V: c.First.V, K: c.K, Index: c.Index})
 	}
 	for _, b := range v.Batches {
 		switch b.Gap {

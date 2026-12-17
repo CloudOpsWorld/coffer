@@ -35,15 +35,16 @@ type chainIndex struct {
 	byVersion map[itemV]versionRec
 	touched   map[memberV]uint8
 	settingAt map[[16]byte]uint64
-	// events counts the KindEvent records indexed under each (member,
-	// item, version) in the event window eventWin (the record's time
-	// over eventWindow): corroborated indexes at most maxItemEvents of
-	// them a window (T11-7). Only the current window is kept.
-	eventWin int64
-	events   map[memberV]uint16
-	// eventsAll counts them over the whole chain: corroborated indexes
-	// at most maxItemEventsAll of them in all (T12-3).
+	// recent is the times of the latest KindEvent records indexed under
+	// each (member, item, version), at most maxItemEvents, oldest first:
+	// at most maxItemEvents are indexed in any eventWindow (a sliding
+	// window, T11-7, T12-6). eventsAll counts them over the whole chain:
+	// at most maxItemEventsAll (T12-3). An event past either cap is
+	// indexed by member only, and kept in over under its item (T12-5).
+	// add decides it, in chain order, so a restart decides the same.
+	recent    map[memberV][]int64
 	eventsAll map[memberV]uint16
+	over      map[[16]byte][]overEvent
 	uses      []decoyUse
 	// batches is every KindAlertBatch record, in chain order: the report
 	// walks them (chainRecords), never the batch files' directory.
@@ -82,6 +83,15 @@ type batchAt struct {
 	time  int64
 }
 
+// overEvent is a KindEvent record past the per-version caps (T12-5): its
+// index and time, and the member and version it is of.
+type overEvent struct {
+	index  uint64
+	time   int64
+	member [32]byte
+	v      uint64
+}
+
 // memberV names one version of an item a member touched.
 type memberV struct {
 	member [32]byte
@@ -114,7 +124,7 @@ type itemV struct {
 func newChainIndex() chainIndex {
 	return chainIndex{byItem: make(map[[16]byte][]uint64), byMember: make(map[[32]byte][]uint64),
 		byScope: make(map[string][]uint64), byVersion: make(map[itemV]versionRec), touched: make(map[memberV]uint8),
-		settingAt: make(map[[16]byte]uint64), events: make(map[memberV]uint16), eventsAll: make(map[memberV]uint16), scopeNum: make(map[string]uint32)}
+		settingAt: make(map[[16]byte]uint64), recent: make(map[memberV][]int64), eventsAll: make(map[memberV]uint16), over: make(map[[16]byte][]overEvent), scopeNum: make(map[string]uint32)}
 }
 
 // add indexes record i: under its item (none for a zero item), its Actor
@@ -136,7 +146,7 @@ func (x *chainIndex) add(i uint64, r chain.Record, loading bool) {
 		_, err := proto.UnmarshalAlertBatchRecord(r.Body)
 		x.lastHighOK = err == nil
 	}
-	if r.Item != ([16]byte{}) {
+	if r.Item != ([16]byte{}) && !x.overCap(i, r) {
 		x.byItem[r.Item] = append(x.byItem[r.Item], i)
 	}
 	if r.Actor != ([32]byte{}) {
@@ -158,10 +168,6 @@ func (x *chainIndex) add(i uint64, r chain.Record, loading bool) {
 		if r.Item != ([16]byte{}) {
 			x.settingAt[r.Item] = i
 		}
-	case chain.KindEvent:
-		if r.Item != ([16]byte{}) {
-			x.countEvent(memberV{r.Actor, r.Item, r.V}, r.Time)
-		}
 	}
 	if !loading {
 		return
@@ -177,30 +183,29 @@ func (x *chainIndex) add(i uint64, r chain.Record, loading bool) {
 	}
 }
 
-// countEvent counts an event indexed under k at time t (Unix seconds) in
-// its event window; a new window starts the counts again.
-func (x *chainIndex) countEvent(k memberV, t int64) {
-	if w := eventWindowOf(t); w != x.eventWin {
-		clear(x.events)
-		x.eventWin = w
+// overCap reports whether record i, r is a member's event past the
+// per-version caps (T11-7, T12-3, T12-6): maxItemEventsAll of its events
+// on that item version are indexed under the item, or maxItemEvents
+// within eventWindow before r's time (the oldest of the last
+// maxItemEvents is less than eventWindow older). Such an event is kept
+// in over; one under the caps is counted.
+func (x *chainIndex) overCap(i uint64, r chain.Record) bool {
+	if r.Kind != chain.KindEvent {
+		return false
 	}
-	if n := x.events[k]; n < maxItemEvents {
-		x.events[k] = n + 1
+	k := memberV{r.Actor, r.Item, r.V}
+	rc := x.recent[k]
+	if x.eventsAll[k] >= maxItemEventsAll || len(rc) >= int(maxItemEvents) && r.Time-rc[0] < int64(eventWindow/time.Second) {
+		x.over[r.Item] = append(x.over[r.Item], overEvent{i, r.Time, r.Actor, r.V})
+		return true
 	}
-	if n := x.eventsAll[k]; n < maxItemEventsAll {
-		x.eventsAll[k] = n + 1
+	if len(rc) >= int(maxItemEvents) {
+		rc = rc[1:]
 	}
+	x.recent[k] = append(rc, r.Time)
+	x.eventsAll[k]++
+	return false
 }
-
-// eventsCapped reports whether no more events may be indexed under k at
-// time t: maxItemEvents are in t's event window, or maxItemEventsAll in
-// all.
-func (x *chainIndex) eventsCapped(k memberV, t int64) bool {
-	return x.eventsAll[k] >= maxItemEventsAll || eventWindowOf(t) == x.eventWin && x.events[k] >= maxItemEvents
-}
-
-// eventWindowOf is the event window of time t (Unix seconds).
-func eventWindowOf(t int64) int64 { return t / int64(eventWindow/time.Second) }
 
 // loadChain reads the chain's leaves and rebuilds its index from every
 // stored record (the store checked at Open that each one decodes).
@@ -538,6 +543,7 @@ type recordsPage struct {
 	end       uint64
 	cands     []uint64
 	batches   []uint64
+	over      []overEvent // a by-item page's events past the caps the caller reads (T12-5)
 	teamAdmin bool
 }
 
@@ -608,6 +614,18 @@ func (s *Server) chainRecords(ss *session, body []byte) (func() ([]byte, *proto.
 	switch r.Filter.By {
 	case chain.ByItem:
 		list = s.chainIdx.byItem[r.Filter.Item]
+		// The item's events past the caps that the caller reads (an
+		// event's scope is "": its author and the team admins, as
+		// canReadAt), summed into rows (T12-5).
+		ov := s.chainIdx.over[r.Filter.Item]
+		for _, e := range ov[sort.Search(len(ov), func(k int) bool { return ov[k].index >= r.After }):] {
+			if e.index >= p.end {
+				break
+			}
+			if e.time >= r.Filter.Since && (p.teamAdmin || e.member == p.id) {
+				p.over = append(p.over, e)
+			}
+		}
 	case chain.ByMember:
 		list = s.chainIdx.byMember[r.Filter.Member]
 	case chain.ByScope:
@@ -666,9 +684,36 @@ func (s *Server) recordsPage(p recordsPage) ([]byte, *proto.Error) {
 	full := func(cost int) bool { return n > 0 && (n+1 > proto.MaxChainPage || used+cost > budget) }
 	var readable map[uint64][]byte // the judged chunk's records the caller reads
 	judged := 0                    // p.cands[:judged] are judged
-	ci, bi := 0, 0
+	ci, bi, oi := 0, 0, 0
+	rowOf := map[memberV]int{} // the page's capped rows, by member and version
 	cut := false
-	for !cut && (ci < len(p.cands) || bi < len(p.batches)) {
+	for !cut && (ci < len(p.cands) || bi < len(p.batches) || oi < len(p.over)) {
+		if oi < len(p.over) && (ci == len(p.cands) || p.over[oi].index < p.cands[ci]) &&
+			(bi == len(p.batches) || p.over[oi].index < p.batches[bi]) {
+			// An event past the caps (T12-5): the first of its member
+			// and version on the page is its row's proven leaf; the
+			// rest count.
+			e := p.over[oi]
+			k := memberV{e.member, p.f.Item, e.v}
+			if j, ok := rowOf[k]; ok {
+				out.Capped[j].K++
+				oi++
+				continue
+			}
+			leaf, err := s.st.ChainRecord(e.index)
+			if err != nil {
+				return nil, internal("chain records", err)
+			}
+			cost := 8 + 4 + len(leaf) + maxPathBytes + 4
+			if full(cost) {
+				out.Next, cut = e.index, true
+				break
+			}
+			rowOf[k] = len(out.Capped)
+			out.Capped = append(out.Capped, proto.CappedRow{Leaf: proto.ChainLeaf{Index: e.index, Leaf: leaf}, K: 1})
+			n, used, oi = n+1, used+cost, oi+1
+			continue
+		}
 		if bi == len(p.batches) || ci < len(p.cands) && p.cands[ci] < p.batches[bi] {
 			i := p.cands[ci]
 			if ci == judged {
@@ -747,6 +792,13 @@ func (s *Server) recordsPage(p recordsPage) ([]byte, *proto.Error) {
 			return nil, proto.Errf(proto.CodeInternal, "chain records: %v", err)
 		}
 		out.Records[j].Proof = proof
+	}
+	for j := range out.Capped {
+		proof, err := p.tree.InclusionProof(out.Capped[j].Leaf.Index, p.size)
+		if err != nil {
+			return nil, proto.Errf(proto.CodeInternal, "chain records: %v", err)
+		}
+		out.Capped[j].Leaf.Proof = proof
 	}
 	for j := range out.Batches {
 		if len(out.Batches[j].Record) == 0 {

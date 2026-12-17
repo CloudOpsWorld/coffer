@@ -704,3 +704,98 @@ func TestPageSignersLogOnly(t *testing.T) {
 		}
 	}
 }
+
+// TestPageChainCappedRows (T12-5): a by-item report's capped rows each
+// prove a member's event on the item, within its page's range and in
+// order, one per member and version a page; their counts sum by member
+// and version over the pages. A row of another item, of a record not an
+// event, out of its page's range, repeated on a page, or in a report not
+// by item, is refused.
+func TestPageChainCappedRows(t *testing.T) {
+	team, item := [16]byte{3}, [16]byte{9}
+	m, n := [32]byte{5}, [32]byte{6}
+	recs := []chain.Record{
+		{Kind: chain.KindEvent, Actor: m, Item: item, V: 1},
+		{Kind: chain.KindEvent, Actor: n, Item: item, V: 1},
+		{Kind: chain.KindEvent, Actor: m, Item: item, V: 2},
+		{Kind: chain.KindEvent, Actor: m, Item: item, V: 1},
+		{Kind: chain.KindVersion, Actor: m, Item: item, V: 3},
+		{Kind: chain.KindEvent, Actor: m, Item: [16]byte{8}, V: 1},
+	}
+	var leaves [][]byte
+	var hashes [][32]byte
+	for _, r := range recs {
+		leaves = append(leaves, r.Marshal())
+		hashes = append(hashes, chain.LeafHash(r.Marshal()))
+	}
+	ref := chain.Ref{Size: uint64(len(recs)), Root: merkle.Root(hashes)}
+	row := func(i uint64, k uint32) proto.CappedRow {
+		p, err := merkle.InclusionProof(i, hashes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return proto.CappedRow{Leaf: proto.ChainLeaf{Index: i, Leaf: leaves[i], Proof: p}, K: k}
+	}
+	pub, key, _ := ed25519.GenerateKey(nil)
+	f := chain.Filter{By: chain.ByItem, Item: item}
+	run := func(f chain.Filter, first, second []proto.CappedRow) (*pageChain, error) {
+		body := proto.ReportBody{TeamID: team, Requester: [32]byte{7}, Filter: f, Head: []byte("head")}
+		p1 := proto.ReportPage{Capped: first, More: true, Next: 3}
+		p1.Sig = wire.Sign(key, proto.DomainReportPage, proto.PageSummary(team, body.Requester, f, body.Head, 0, nil, p1)).Sig
+		p2 := proto.ReportPage{Capped: second, Next: ref.Size}
+		p2.Sig = wire.Sign(key, proto.DomainReportPage, proto.PageSummary(team, body.Requester, f, body.Head, 3, nil, p2)).Sig
+		pc := newPageChain(body, ref, []teamlog.Node{{Key: pub, Role: teamlog.RoleLog}})
+		for _, p := range []proto.ReportPage{p1, p2} {
+			if err := pc.add(p); err != nil {
+				return pc, err
+			}
+		}
+		return pc, pc.done()
+	}
+	pc, err := run(f, []proto.CappedRow{row(0, 4), row(1, 1), row(2, 2)}, []proto.CappedRow{row(3, 5)})
+	if err != nil || len(pc.capped) != 3 || pc.n != 4 {
+		t.Fatalf("rows: %v %+v", err, pc.capped)
+	}
+	for j, want := range []struct {
+		index    uint64
+		member   [32]byte
+		v, total uint64
+	}{{0, m, 1, 9}, {1, n, 1, 1}, {2, m, 2, 2}} {
+		if c := pc.capped[j]; c.Index != want.index || c.First.Actor != want.member || c.First.V != want.v || c.K != want.total {
+			t.Errorf("row %d: %+v, want %+v", j, c, want)
+		}
+	}
+	for name, c := range map[string]struct {
+		f             chain.Filter
+		first, second []proto.CappedRow
+	}{
+		"another item":       {f, nil, []proto.CappedRow{row(5, 1)}},
+		"not an event":       {f, nil, []proto.CappedRow{row(4, 1)}},
+		"past its page":      {f, []proto.CappedRow{row(3, 1)}, nil},
+		"before its page":    {f, nil, []proto.CappedRow{row(0, 1)}},
+		"twice on a page":    {f, []proto.CappedRow{row(0, 1), row(1, 1)}, []proto.CappedRow{row(3, 1), row(3, 1)}},
+		"a report by member": {chain.Filter{By: chain.ByMember, Member: m}, []proto.CappedRow{row(0, 1)}, nil},
+	} {
+		if _, err := run(c.f, c.first, c.second); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	// Two rows of one member and version on one page (0 and 3 are both
+	// m's version 1), each proven: refused.
+	if _, err := runOne(t, key, pub, team, ref, f, []proto.CappedRow{row(0, 1), row(3, 1)}); err == nil {
+		t.Error("one member and version twice on a page: accepted")
+	}
+}
+
+// runOne runs a one-page report of rows through a pageChain.
+func runOne(t *testing.T, key ed25519.PrivateKey, pub ed25519.PublicKey, team [16]byte, ref chain.Ref, f chain.Filter, rows []proto.CappedRow) (*pageChain, error) {
+	t.Helper()
+	body := proto.ReportBody{TeamID: team, Requester: [32]byte{7}, Filter: f, Head: []byte("head")}
+	p := proto.ReportPage{Capped: rows, Next: ref.Size}
+	p.Sig = wire.Sign(key, proto.DomainReportPage, proto.PageSummary(team, body.Requester, f, body.Head, 0, nil, p)).Sig
+	pc := newPageChain(body, ref, []teamlog.Node{{Key: pub, Role: teamlog.RoleLog}})
+	if err := pc.add(p); err != nil {
+		return pc, err
+	}
+	return pc, pc.done()
+}

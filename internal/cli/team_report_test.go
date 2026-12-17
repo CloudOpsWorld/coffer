@@ -87,6 +87,7 @@ func TestTeamReportFiles(t *testing.T) {
 			{Index: 5, Time: now, Kind: "release", Actor: "car\x1bol", Scope: "ops", ItemID: id, V: 1, Grant: "cd"},
 		},
 		Pages:  2,
+		Capped: []agent.ReportCapped{{Member: "mal\x1blory", V: 1, K: 40, Index: 6}},
 		Alerts: []agent.ReportAlert{{Batch: 7, Gap: "lost"}, {Batch: 8, Time: now, Rule: "late-use", Subject: "carol"}}}
 	rc, out, errOut = teamRun(t, f, false, "report", "verify", p)
 	if rc != ExitOK {
@@ -115,5 +116,9 @@ func TestTeamReportFiles(t *testing.T) {
 	if !strings.Contains(out, "batch 7: lost") || !strings.Contains(out, "each proven in its batch's chain record") ||
 		!strings.Contains(out, "the server's word") || !strings.Contains(out, "late-use") {
 		t.Fatalf("alerts %q", out)
+	}
+	// A capped row (T12-5): the member's events past the per-version caps.
+	if !strings.Contains(out, "Past the per-version caps") || !strings.Contains(out, "mal?lory v1: 40 further events, in the by-member report (first: chain record 6)") {
+		t.Fatalf("capped rows %q", out)
 	}
 }

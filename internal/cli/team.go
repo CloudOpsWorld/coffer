@@ -2630,6 +2630,13 @@ func teamReportVerify(e *Env, args []string) error {
 		}
 		tw.Flush()
 	}
+	if len(info.Capped) > 0 {
+		fmt.Fprintln(e.Stdout, "Past the per-version caps (events indexed by member only; the server's count, the first event proven):")
+		for _, c := range info.Capped {
+			fmt.Fprintf(e.Stdout, "  %s v%d: %d further events, in the by-member report (first: chain record %d)\n",
+				clean(dash(c.Member)), c.V, c.K, c.Index)
+		}
+	}
 	if len(info.Alerts) > 0 {
 		fmt.Fprintln(e.Stdout, "Alerts about members, each proven in its batch's chain record (a lost or changed batch is the server's word):")
 		for _, a := range info.Alerts {

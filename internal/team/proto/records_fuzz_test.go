@@ -113,14 +113,31 @@ func TestChainRecordsCodec(t *testing.T) {
 	}
 	// The page ends U8 more ‖ U64 next ‖ Bytes(token) ‖ Bytes(sig) (9 + 4
 	// + 20 + 4 + 64 bytes), after the last batch's last overflow count (4
-	// bytes) and its proof.
+	// bytes), its proof and no capped rows (U32 0).
 	tail := 9 + 4 + CursorTokenSize + 4 + PageSigSize
 	more := bad(func(l *ChainRecordList) {})
 	more[len(more)-tail] = 2
 	cases["more 2"] = more
 	zero := bad(func(l *ChainRecordList) { l.Batches[2].Overflow = map[uint8]uint32{RuleOffHours: 2} })
-	copy(zero[len(zero)-tail-BatchProofSize-4:], []byte{0, 0, 0, 0})
+	copy(zero[len(zero)-tail-4-BatchProofSize-4:], []byte{0, 0, 0, 0})
 	cases["zero count"] = zero
+	// Capped rows (T12-5): K at least 1, indices ascending, at most
+	// MaxChainPage.
+	row := func(i uint64, k uint32) CappedRow {
+		return CappedRow{Leaf: ChainLeaf{Index: i, Leaf: []byte("ev"), Proof: [][32]byte{{1}}}, K: k}
+	}
+	capped := bad(func(l *ChainRecordList) { l.Capped = []CappedRow{row(3, 1), row(6, 40)} })
+	if got, err := UnmarshalChainRecordList(capped); err != nil || !reflect.DeepEqual(got.Capped, []CappedRow{row(3, 1), row(6, 40)}) ||
+		!bytes.Equal(got.Marshal(), capped) || bytes.Equal(got.Page().Entries(), l.Page().Entries()) {
+		t.Fatalf("capped rows: %+v %v", got.Capped, err)
+	}
+	cases["capped K 0"] = bad(func(l *ChainRecordList) { l.Capped = []CappedRow{row(3, 1), row(6, 0)} })
+	cases["capped order"] = bad(func(l *ChainRecordList) { l.Capped = []CappedRow{row(6, 1), row(3, 1)} })
+	cases["too many capped"] = bad(func(l *ChainRecordList) {
+		for i := range MaxChainPage + 1 {
+			l.Capped = append(l.Capped, row(uint64(i), 1))
+		}
+	})
 	for name, b := range cases {
 		if _, err := UnmarshalChainRecordList(b); err == nil {
 			t.Errorf("list %s: accepted", name)

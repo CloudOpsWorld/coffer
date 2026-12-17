@@ -211,6 +211,19 @@ type pageChain struct {
 	recs    []chain.Record
 	batches []proto.ReportBatch
 	root    [32]byte // the last batch's root
+	capped  []CappedSummary
+	lastRow int64
+}
+
+// CappedSummary is the capped rows of a verified by-item report for one
+// member and version (T12-5), over its pages: K events past the
+// per-version caps, in the by-member report; First is the first row's
+// proven event record, at index Index.
+type CappedSummary struct {
+	Index      uint64
+	First      chain.Record
+	K          uint64
+	MemberName string
 }
 
 func newPageChain(body proto.ReportBody, ref chain.Ref, nodes []teamlog.Node) *pageChain {
@@ -220,7 +233,7 @@ func newPageChain(body proto.ReportBody, ref chain.Ref, nodes []teamlog.Node) *p
 			logs = append(logs, n)
 		}
 	}
-	return &pageChain{body: body, ref: ref, nodes: logs, lastRec: -1}
+	return &pageChain{body: body, ref: ref, nodes: logs, lastRec: -1, lastRow: -1}
 }
 
 func (pc *pageChain) add(p proto.ReportPage) error {
@@ -273,6 +286,37 @@ func (pc *pageChain) add(p proto.ReportPage) error {
 			pc.batches, pc.root = append(pc.batches, rb), root
 		}
 		pc.n += len(rb.Alerts)
+	}
+	end := p.Next
+	if !p.More {
+		end = pc.ref.Size
+	}
+	type memberV struct {
+		member [32]byte
+		v      uint64
+	}
+	seen := map[memberV]bool{}
+	for _, c := range p.Capped {
+		if c.Leaf.Index < pc.after || c.Leaf.Index >= end || int64(c.Leaf.Index) <= pc.lastRow {
+			return fmt.Errorf("has a capped row out of its range or order (%d)", c.Leaf.Index)
+		}
+		rec, err := checkCappedRow(c, pc.ref, pc.body.Filter)
+		if err != nil {
+			return err
+		}
+		if k := (memberV{rec.Actor, rec.V}); seen[k] {
+			return fmt.Errorf("has two capped rows of one member and version (%d)", c.Leaf.Index)
+		} else {
+			seen[k] = true
+		}
+		pc.lastRow = int64(c.Leaf.Index)
+		pc.n++
+		j := slices.IndexFunc(pc.capped, func(s CappedSummary) bool { return s.First.Actor == rec.Actor && s.First.V == rec.V })
+		if j < 0 {
+			pc.capped = append(pc.capped, CappedSummary{Index: c.Leaf.Index, First: rec})
+			j = len(pc.capped) - 1
+		}
+		pc.capped[j].K += uint64(c.K)
 	}
 	switch {
 	case !p.More:
@@ -336,6 +380,23 @@ func checkReportRecord(r proto.ChainLeaf, ref chain.Ref, f chain.Filter) (chain.
 	}
 	if rec.Kind == chain.KindAlertBatch || !f.Match(rec) {
 		return chain.Record{}, fmt.Errorf("record %d (%s) is not one the filter selects", r.Index, rec.Kind)
+	}
+	return rec, nil
+}
+
+// checkCappedRow checks a capped row (T12-5) of a by-item report: its
+// leaf proven as a record (checkReportRecord: of the filter's item), and a
+// member's audit event.
+func checkCappedRow(c proto.CappedRow, ref chain.Ref, f chain.Filter) (chain.Record, error) {
+	if f.By != chain.ByItem {
+		return chain.Record{}, fmt.Errorf("capped row %d in a report not by item", c.Leaf.Index)
+	}
+	rec, err := checkReportRecord(c.Leaf, ref, f)
+	if err != nil {
+		return chain.Record{}, fmt.Errorf("capped row: %v", err)
+	}
+	if rec.Kind != chain.KindEvent || rec.Actor == ([32]byte{}) {
+		return chain.Record{}, fmt.Errorf("capped row %d is not a member's event (%s)", c.Leaf.Index, rec.Kind)
 	}
 	return rec, nil
 }
@@ -415,7 +476,11 @@ type VerifiedReport struct {
 	ChainSize  uint64
 	Records    []ReportRecord
 	Batches    []proto.ReportBatch
-	Pages      int
+	// Capped is a by-item report's events past the per-version caps,
+	// by member and version (T12-5): the server's count, each with one
+	// such event proven.
+	Capped []CappedSummary
+	Pages  int
 }
 
 // VerifyReport checks a report (Report's output) offline, trusting no
@@ -433,7 +498,9 @@ type VerifiedReport struct {
 // to the head's chain size (T11-6); every record's inclusion proof
 // verifies at the head's chain reference, every alert and overflow count
 // is proven in its batch's record (T11-5), and the filter selects every
-// record and every alert.
+// record and every alert; a by-item report's capped rows each prove a
+// member's event on the item in its page's range, one per member and
+// version a page (T12-5).
 func (c *Client) VerifyReport(b []byte) (VerifiedReport, error) {
 	refuse := func(format string, a ...any) (VerifiedReport, error) {
 		return VerifiedReport{}, fmt.Errorf("%w: report: %s", ErrRefused, fmt.Sprintf(format, a...))
@@ -506,6 +573,10 @@ func (c *Client) VerifyReport(b []byte) (VerifiedReport, error) {
 		rec := pc.recs[j]
 		out.Records = append(out.Records, ReportRecord{Index: r.Index, Record: rec, ActorName: name(rec.Actor),
 			SubjectName: name(rec.Subject), ItemName: names[rec.Item]})
+	}
+	for _, s := range pc.capped {
+		s.MemberName = name(s.First.Actor)
+		out.Capped = append(out.Capped, s)
 	}
 	out.Batches, out.Pages = pc.batches, len(body.Pages)
 	return out, nil
