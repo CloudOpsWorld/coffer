@@ -587,8 +587,11 @@ func (s *Server) chainRecords(ss *session, body []byte) (func() ([]byte, *proto.
 		return func() ([]byte, *proto.Error) { return s.recordsPage(p) }, nil
 	}
 	p.teamAdmin = p.st.TeamAdmins[p.id]
-	admin := p.teamAdmin || adminsSome(p.st, p.id)
-	if admin {
+	var admins map[string]bool // the scopes it administers (a team admin reads all)
+	if !p.teamAdmin {
+		admins = scopesAdministered(p.st, p.id)
+	}
+	if p.teamAdmin || len(admins) > 0 {
 		bl := s.chainIdx.batches
 		for k := sort.Search(len(bl), func(k int) bool { return bl[k].index >= r.After }); k < len(bl) && bl[k].index < p.end; k++ {
 			if bl[k].time < r.Filter.Since {
@@ -612,7 +615,6 @@ func (s *Server) chainRecords(ss *session, body []byte) (func() ([]byte, *proto.
 	}
 	lo := sort.Search(len(list), func(i int) bool { return list[i] >= r.After })
 	hi := sort.Search(len(list), func(i int) bool { return list[i] >= p.end })
-	admins := scopesAdministered(p.st, p.id)
 	for _, i := range list[lo:max(lo, hi)] {
 		sc := s.chainIdx.scopeNames[s.chainIdx.scopes[i]]
 		if !neverReads(s.chainIdx.kinds[i], p.teamAdmin || sc != "" && admins[sc]) {
@@ -652,16 +654,6 @@ func scopesAdministered(st *teamlog.State, id [32]byte) map[string]bool {
 // judgeHook, when set (tests), is called with the number of records each
 // judgeRecords reads from disk.
 var judgeHook func(n int)
-
-// adminsSome reports whether id is an admin of some scope of st.
-func adminsSome(st *teamlog.State, id [32]byte) bool {
-	for sc := range st.Scopes {
-		if slices.Contains(st.ScopeAdmins(sc), id) {
-			return true
-		}
-	}
-	return false
-}
 
 // recordsPage builds the page p describes (chainRecords), records and
 // batches in chain order. Called without s.mu.

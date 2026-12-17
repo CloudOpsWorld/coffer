@@ -1782,4 +1782,28 @@ func TestBatchTreeCacheBounded(t *testing.T) {
 	if _, _, ok := c.get(99, nil, [32]byte{99}); ok {
 		t.Fatal("a batch past the byte bound is cached")
 	}
+
+	// By bytes (review Minor 5): entries each just over a third of the
+	// bound, far fewer than maxCachedBatches; a third evicts the least
+	// recently used of the first two, and a small one then fits beside.
+	var b batchTreeCache
+	big := maxCachedBatchBytes/3 + 1 - cachedBatchCost(0, 0)
+	for i := range uint64(3) {
+		if i == 2 {
+			b.get(0, []byte{0}, [32]byte{0}) // 0 is used: 1 is the least recent
+		}
+		b.put(i, [32]byte{byte(i)}, big, 0, proto.AlertBatch{}, batchTree{leaf: []byte{byte(i)}})
+	}
+	if b.len() != 2 || b.bytes != 2*cachedBatchCost(big, 0) {
+		t.Fatalf("by bytes: %d cached, %d bytes", b.len(), b.bytes)
+	}
+	for i, want := range map[uint64]bool{0: true, 1: false, 2: true} {
+		if _, _, ok := b.get(i, []byte{byte(i)}, [32]byte{byte(i)}); ok != want {
+			t.Errorf("by bytes: batch %d cached: %v, want %v", i, ok, want)
+		}
+	}
+	b.put(9, [32]byte{9}, 10, 1, proto.AlertBatch{}, batchTree{leaf: []byte{9}})
+	if b.len() != 3 || b.bytes > maxCachedBatchBytes {
+		t.Fatalf("a small batch beside them: %d cached, %d bytes", b.len(), b.bytes)
+	}
 }
