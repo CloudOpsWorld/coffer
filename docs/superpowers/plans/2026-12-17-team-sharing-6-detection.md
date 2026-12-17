@@ -155,7 +155,8 @@ with it:
     - mail kind 8 `MailAlert`;
     - no new error code;
     - domains `team/alert`, `team/setting`, `team/bad-report`,
-      `team/report` and `item/deny`;
+      `team/report`, `team/report-page` (Task 11 fix round 1) and
+      `item/deny`;
     - audit kind `team-alert`.
   - Alert rule ids, in the order of spec §11.2 and then this plan's own
     rules:
@@ -1051,9 +1052,17 @@ with it:
     knock still reads 0 bytes and closes within its deadline.
   - `TestRefusalFloodBounded` (Review Focus 2, F5): 100 000 refusals
     from 5000 sources keep the table at 4096. Each source over `N` raises
-    its own alert (the cooldown key holds `Source`); each admin holds at
-    most 256 alerts, and `Dropped` plus the held ones account for every
-    raised alert. The tick takes under 50 ms.
+    its own alert (the cooldown key holds `Source`). The test lowers the
+    held-alert cap to 16: each team admin holds at most 16 alerts, and
+    `Dropped` plus the held ones account for every raised alert. The
+    work under `s.mu` is bounded structurally, not by a timing (T8-11,
+    `refusalWorkHook`): a tick walks at most `MaxRefusalSources` due
+    sources, an O(1) cooldown check each, and raises at most
+    `MaxRefusalAlertsPerTick` alerts; one loose wall-clock sanity check
+    (2 s) stays on the walk. Every source over `N` is accounted for:
+    raised, still due in the table, or summed in the first tick's
+    aggregate alert. (Amended in Task 13, ruling T13-1, to what was
+    built.)
   - store `TestEachGrant`: lists complete and pending grants once each.
   - CLI `TestTeamDenyNotTold` (F15): with Data `server` `not told`, the
     CLI prints "Request denied (the server was not told: offline)".
