@@ -142,6 +142,7 @@ func TestChainProofs(t *testing.T) {
 	f := newFx(t)
 	f.team()
 	leaves := f.appendChain(5)
+	f.publishChain()
 	m := f.sess(f.m1)
 	pr, err := proto.UnmarshalChainProofs(f.ok(m, proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.logChain(), Size: 5, OldSize: 2}.Marshal()))
 	if err != nil {
@@ -428,10 +429,26 @@ func TestChainCrashBetweenRecordAndResponse(t *testing.T) {
 	}
 }
 
+// publishChain has the witness co-sign a head covering the whole chain
+// now (and the log): ChainProofs serves only records a published head
+// covers, at its state.
+func (f *fx) publishChain() {
+	f.t.Helper()
+	f.s.tick(f.clk.Add(RepublishAfter))
+	if !f.cosign(f.wit) {
+		f.t.Fatal("the witness did not co-sign the head")
+	}
+	if got, want := f.s.chainSize(f.published()), f.s.ChainLen(); got != want {
+		f.t.Fatalf("the published head covers %d records, want %d", got, want)
+	}
+}
+
 // chainRead is the indices of id's ChainProofs answer for indices at the
-// chain's size now, each proof checked against the chain's root.
+// chain's size now (published first), each proof checked against the
+// chain's root.
 func (f *fx) chainRead(ss *session, indices ...uint64) []uint64 {
 	f.t.Helper()
+	f.publishChain()
 	leaves := f.s.st.ChainLeaves()
 	size := uint64(len(leaves))
 	pr, err := proto.UnmarshalChainProofs(f.ok(ss, proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.logChain(), Size: size, Indices: indices}.Marshal()))
@@ -489,6 +506,61 @@ func TestChainProofsAccess(t *testing.T) {
 		t.Fatalf("team admin reads %v, want %v", got, want)
 	}
 	f.refused(newSession(f.wit.pub), proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.logChain(), Size: f.s.ChainLen(), Indices: []uint64{opsV}}.Marshal(), proto.CodeRefused)
+}
+
+// TestChainProofsAfterDemotion (Task 4 fix round 2): a scope admin demoted
+// by an entry not yet co-signed reads no alert or flag record written
+// after the demotion (the published head does not cover them: no rights
+// at any state yet), nor once a head covering them and the demotion is
+// co-signed; a member's own event, covered by the published head, is still
+// served, so its receipt is confirmed.
+func TestChainProofsAfterDemotion(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	ix := func(b []byte) uint64 {
+		i, err := proto.UnmarshalIndex(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return i.Index
+	}
+	f.scopeAdmin(f.m2, "ops", true)
+	ev := ix(f.ok(f.sess(f.m1), proto.TypePostAudit, proto.Blob{Data: wire.Sign(f.m1.Sign, proto.DomainAudit, []byte("e1")).Marshal()}.Marshal()))
+	f.publishChain()
+	pubSize := f.s.ChainLen()
+
+	f.scopeAdmin(f.m2, "ops", false) // applied, not co-signed
+	at := f.clk.Now().Unix()
+	alert := f.s.AppendChainForTest(chain.Record{Kind: chain.KindAlert, Time: at, Actor: f.s.nodeID, Subject: kid(f.m1), Scope: "ops"})
+	flag := f.s.AppendChainForTest(chain.Record{Kind: chain.KindFlag, Time: at, Actor: f.s.nodeID, Subject: kid(f.m1), Scope: "ops"})
+	read := func(ss *session, size uint64, indices ...uint64) []uint64 {
+		t.Helper()
+		pr, err := proto.UnmarshalChainProofs(f.ok(ss, proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.logChain(), Size: size, Indices: indices}.Marshal()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []uint64
+		for _, l := range pr.Records {
+			out = append(out, l.Index)
+		}
+		return out
+	}
+	if got := read(f.sess(f.m2), f.s.ChainLen(), alert, flag); len(got) != 0 {
+		t.Fatalf("the demoted admin read %v before the next head", got)
+	}
+	if got := read(f.sess(f.f1), f.s.ChainLen(), alert, flag); len(got) != 0 {
+		t.Fatalf("a team admin read %v past the published head", got)
+	}
+	if got := read(f.sess(f.m1), pubSize, ev); !slices.Equal(got, []uint64{ev}) {
+		t.Fatalf("the member's covered event: read %v", got)
+	}
+	f.publishChain() // the demotion and the records co-signed
+	if got := f.chainRead(f.sess(f.m2), alert, flag); len(got) != 0 {
+		t.Fatalf("the demoted admin read %v after the next head", got)
+	}
+	if got := f.chainRead(f.sess(f.f1), alert, flag); !slices.Equal(got, []uint64{alert, flag}) {
+		t.Fatalf("a team admin read %v once covered", got)
+	}
 }
 
 // TestVersionRespChain (P6-6): GetVersion answers the chain index of the
@@ -844,6 +916,7 @@ func TestChainProofsBudget(t *testing.T) {
 		idx = append(idx, f.s.AppendChainForTest(chain.Record{Kind: chain.KindEvent, Time: f.clk.Now().Unix(), Actor: kid(f.m1),
 			Body: bytes.Repeat([]byte{7}, chain.MaxBody)}))
 	}
+	f.publishChain()
 	resp := f.ok(f.sess(f.f1), proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.logChain(), Size: f.s.ChainLen(), Indices: idx}.Marshal())
 	if len(resp) > proto.MaxFrame {
 		t.Fatalf("answer of %d bytes", len(resp))

@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -515,6 +516,46 @@ func TestReceiptMissingKeptUntilForgotten(t *testing.T) {
 
 // TestReceiptsBounded: past MaxReceipts the oldest receipts are dropped,
 // the newest MaxReceipts kept, and the drop is reported once.
+// TestPendingChangesBounded (fix round 2): while the agent's audit keeps
+// failing, at most MaxPendingChanges changes are kept, the oldest; the
+// newer are counted until the agent forgets the count.
+func TestPendingChangesBounded(t *testing.T) {
+	id, err := identity.New([16]byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := New(Config{TeamID: [16]byte{1}, Genesis: [32]byte{1}, Addr: "127.0.0.1:1", Node: make(ed25519.PublicKey, ed25519.PublicKeySize),
+		Keys: NewKeys(id, nil, 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Wipe()
+	line := func(i int) string { return fmt.Sprintf("added to scope s%d", i) }
+	var lines []string
+	for i := range MaxPendingChanges - 1 {
+		lines = append(lines, line(i))
+	}
+	c.mu.Lock()
+	c.addChangesLocked(lines)
+	c.addChangesLocked([]string{line(MaxPendingChanges - 1), line(MaxPendingChanges), line(MaxPendingChanges + 1)})
+	c.mu.Unlock()
+	got := c.PendingChanges()
+	if len(got) != MaxPendingChanges || got[0] != line(0) || got[len(got)-1] != line(MaxPendingChanges-1) || c.DroppedChanges() != 2 {
+		t.Fatalf("%d kept (first %q, last %q), %d dropped", len(got), got[0], got[len(got)-1], c.DroppedChanges())
+	}
+	c.ForgetChanges(1)
+	c.mu.Lock()
+	c.addChangesLocked([]string{"room for one", "and one more"})
+	c.mu.Unlock()
+	if got := c.PendingChanges(); got[len(got)-1] != "room for one" || c.DroppedChanges() != 3 {
+		t.Fatalf("after forgetting one: last %q, %d dropped", got[len(got)-1], c.DroppedChanges())
+	}
+	c.ForgetDroppedChanges(3)
+	if n := c.DroppedChanges(); n != 0 {
+		t.Fatalf("%d dropped after forgetting", n)
+	}
+}
+
 func TestReceiptsBounded(t *testing.T) {
 	var events []Event
 	id, err := identity.New([16]byte{1})

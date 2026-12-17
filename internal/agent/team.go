@@ -1111,6 +1111,15 @@ func (s *Server) auditPendingLocked(ts *teamSession) error {
 		}
 		ts.c.ForgetChanges(1)
 	}
+	if n := ts.c.DroppedChanges(); n > 0 {
+		e := event(audit.KindTeamLog, nil)
+		e.Decision, e.Action = "allow", "applied"
+		e.Method = fmt.Sprintf("%d more changes to this member's memberships and roles were applied while the audit failed; they were not kept one by one", n)
+		if err := s.appendKeyed(e); err != nil {
+			return err
+		}
+		ts.c.ForgetDroppedChanges(n)
+	}
 	return nil
 }
 
@@ -3964,6 +3973,14 @@ func (s *Server) opTeamGet(ctx context.Context, r policy.Requester, q *Request) 
 	// The server's copy of the record (spec §11.1); best effort, without
 	// s.mu (the content is already released to the requester).
 	go func() {
+		defer func() {
+			s.lockMu()
+			h := s.teamUseHook
+			s.mu.Unlock()
+			if h != nil {
+				h()
+			}
+		}()
 		pctx, cancel := context.WithTimeout(context.Background(), client.RequestTimeout)
 		defer cancel()
 		if ts.c.PostAudit(pctx, client.AuditEvent{Kind: audit.KindTeamUse, ItemID: item, GrantID: o.GrantID, V: o.V,

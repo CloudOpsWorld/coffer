@@ -1209,12 +1209,20 @@ func TestAgentUseReceiptPersisted(t *testing.T) {
 	w.grant("carol", item, "1h", "")
 	w.sync("carol")
 	before := w.status("carol").ReceiptsPending
+	e := w.env["carol"]
+	done := make(chan struct{})
+	e.srv.mu.Lock()
+	e.srv.teamUseHook = func() { close(done) }
+	e.srv.mu.Unlock()
 	w.do("carol", "team-get", map[string]string{"item": item}, nil, nil)
 	// The team-use event's receipt (posted after the reply; the version's
 	// was noted when carol's grant was made).
 	want := before + 1
-	// Wait for the vault's copy (the in-memory one comes first).
-	e := w.env["carol"]
+	select { // the background PostAudit and its persist are done
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("team-get's background PostAudit did not finish")
+	}
 	persisted := func() int {
 		e.srv.mu.Lock()
 		defer e.srv.mu.Unlock()
@@ -1229,12 +1237,8 @@ func TestAgentUseReceiptPersisted(t *testing.T) {
 		}
 		return len(rs)
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	for persisted() != want {
-		if time.Now().After(deadline) {
-			t.Fatalf("%d receipts persisted, want %d", persisted(), want)
-		}
-		time.Sleep(10 * time.Millisecond)
+	if n := persisted(); n != want {
+		t.Fatalf("%d receipts persisted, want %d", n, want)
 	}
 	w.relock("carol")
 	if n := w.status("carol").ReceiptsPending; n != want {

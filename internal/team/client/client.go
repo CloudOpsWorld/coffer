@@ -276,8 +276,10 @@ type Client struct {
 	seenV           map[[24]byte]uint64
 	// pendChanges: the membership changes the commits (Sync and refresh)
 	// applied that the agent has not audited yet (PendingChanges,
-	// ForgetChanges), in log order.
+	// ForgetChanges), in log order, at most MaxPendingChanges; past it the
+	// newer ones are only counted (pendDropped, DroppedChanges).
 	pendChanges []string
+	pendDropped int
 }
 
 // New returns a client. It takes ownership of cfg.Keys and cfg.Cache
@@ -983,6 +985,36 @@ func (c *Client) ForgetChanges(n int) {
 	c.pendChanges = c.pendChanges[min(n, len(c.pendChanges)):]
 }
 
+// MaxPendingChanges caps the changes kept for the agent's audit while it
+// keeps failing: the oldest are kept, the newer only counted.
+const MaxPendingChanges = 4096
+
+// DroppedChanges is how many changes were not kept past
+// MaxPendingChanges since the agent last forgot them
+// (ForgetDroppedChanges): it audits the count in one line.
+func (c *Client) DroppedChanges() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.pendDropped
+}
+
+// ForgetDroppedChanges subtracts n (a count DroppedChanges returned and
+// the agent audited) from the dropped changes.
+func (c *Client) ForgetDroppedChanges(n int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pendDropped -= min(n, c.pendDropped)
+}
+
+// addChangesLocked keeps lines for the agent's audit, up to
+// MaxPendingChanges, and counts the rest. c.mu held.
+func (c *Client) addChangesLocked(lines []string) {
+	room := max(0, MaxPendingChanges-len(c.pendChanges))
+	keep := min(room, len(lines))
+	c.pendChanges = append(c.pendChanges, lines[:keep]...)
+	c.pendDropped += len(lines) - keep
+}
+
 // Waiting returns SyncResult.Waiting of the last successful Sync.
 func (c *Client) Waiting() uint64 { return c.waiting.Load() }
 
@@ -1086,7 +1118,7 @@ func (c *Client) Sync(ctx context.Context) (*SyncResult, error) {
 		return res, ErrLocked
 	}
 	c.commitLocked(v, now)
-	c.pendChanges = append(c.pendChanges, v.changes...)
+	c.addChangesLocked(v.changes)
 	res.Changes = slices.Clone(c.pendChanges)
 	c.mu.Unlock()
 	res.Head = v.head.Head
@@ -1129,7 +1161,7 @@ func (c *Client) refresh(ctx context.Context) error {
 	c.commitLocked(v, c.Now())
 	// The anchor moved past these entries: their changes wait for the
 	// agent's audit (PendingChanges) before it persists the anchor.
-	c.pendChanges = append(c.pendChanges, v.changes...)
+	c.addChangesLocked(v.changes)
 	c.mu.Unlock()
 	c.dropReceiptsLeft(v.st)
 	return nil

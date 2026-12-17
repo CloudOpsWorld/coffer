@@ -238,6 +238,9 @@ type Server struct {
 	teamNow      func() time.Time
 	teamJoinPoll time.Duration // team-join-wait's poll interval (0: DefaultJoinPoll)
 	teamCallHook func(op string)
+	// teamUseHook (tests; s.mu) runs once team-get's background PostAudit
+	// and the persist of its receipt are done, whatever their outcome.
+	teamUseHook func()
 
 	stop        context.CancelFunc // ends Serve (shutdown op); set before the first Accept
 	sshEndpoint string             // address of the SSH agent listener; "" when SSH is off

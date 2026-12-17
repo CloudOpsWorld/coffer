@@ -165,12 +165,15 @@ func (s *Server) versionRecord(item [16]byte, v uint64, signed []byte) (uint64, 
 // (s.pub), not of s.cur: a member checks its receipts against the state
 // of the co-signed head it accepted, so a change applied here but not yet
 // co-signed (a scope removal) must not hide a record the member still
-// reads there, which it would report missing. s.cur only before the first
-// head is published (no member can check a record then).
+// reads there, which it would report missing. chainProofs asks only about
+// records that head's chain holds (written before it): one written after
+// it is judged at no state at all until a later head covers it, so a
+// demotion not yet co-signed grants no read of what follows it. No head
+// published: no rights.
 func (s *Server) canRead(id [32]byte, r chain.Record) bool {
 	st := s.pub
 	if st == nil {
-		st = s.cur
+		return false
 	}
 	scopeAdmin := func(scope string) bool {
 		_, ok := st.Scopes[scope]
@@ -267,9 +270,20 @@ func (s *Server) chainProofs(ss *session, body []byte) (func() ([]byte, *proto.E
 	// full-depth proof), so it takes a record left out as one the server
 	// does not show; an honest server never trims its batch.
 	budget := proto.MaxFrame - maxPathBytes - 4
+	// Only records the published head's chain holds are served, judged at
+	// its state (canRead); a later one is left out as an unreadable one
+	// is, until the next co-signed head covers it. Honest clients ask only
+	// below a co-signed head's chain size, so they never meet this.
+	//
+	// The remaining race: a newer head published between a member's Sync
+	// and this request is judged here at its newer state, while the
+	// member's own check uses the older one; a scope it left in between
+	// can make a record it fetched look missing. That is only ever a
+	// false alarm (a missing report), never a read it should not get.
+	pubSize := s.chainSize(s.published)
 	var recs []proto.ChainLeaf
 	for _, i := range r.Indices {
-		if i >= r.Size {
+		if i >= r.Size || i >= pubSize {
 			continue
 		}
 		b, err := s.st.ChainRecord(i)
