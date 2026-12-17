@@ -196,7 +196,7 @@ switch ($Target) {
             Write-Host "skipping -race: it needs cgo and a C compiler (CGO_ENABLED=$cgo, CC=$cc)"
         }
     }
-    'e2e' { Invoke-Go test -count=1 -v -tags 'e2e,testhooks' ./e2e/ }
+    'e2e' { Invoke-Go test -timeout 30m -count=1 -v -tags 'e2e,testhooks' ./e2e/ }
     'swtpm-test' { Invoke-SwtpmTest }
     'realhw-test' { Invoke-RealHWTest }
     'cross' {

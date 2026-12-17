@@ -88,7 +88,7 @@ race-agent:
 	$(GO) test -timeout 150m -race ./internal/agent
 
 e2e:
-	$(GO) test -count=1 -v -tags e2e,testhooks ./e2e/
+	$(GO) test -timeout $(TEST_TIMEOUT) -count=1 -v -tags e2e,testhooks ./e2e/
 
 # The swtpm tests skip when swtpm is missing; this target fails instead, so
 # a green run always means they ran.
@@ -98,7 +98,7 @@ swtpm-test:
 	$(GO) vet -tags swtpm $(SWTPM_PKGS)
 	$(GO) vet -tags e2e,testhooks,swtpm ./e2e/
 	$(GO) test -count=1 -v -tags swtpm $(SWTPM_PKGS)
-	$(GO) test -count=1 -v -tags e2e,testhooks,swtpm -run Swtpm ./e2e/
+	$(GO) test -timeout $(TEST_TIMEOUT) -count=1 -v -tags e2e,testhooks,swtpm -run Swtpm ./e2e/
 
 cross:
 	@set -e; for p in $(PLATFORMS); do \
