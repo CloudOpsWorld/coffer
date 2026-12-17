@@ -8,7 +8,6 @@ package client
 // it, and returns a func restoring the cap. Built only with the testhooks
 // tag.
 func SetPendingChangesCapForTest(n int) (restore func()) {
-	old := pendingChangesCap
-	pendingChangesCap = n
-	return func() { pendingChangesCap = old }
+	old := pendingChangesCap.Swap(int64(n))
+	return func() { pendingChangesCap.Store(old) }
 }

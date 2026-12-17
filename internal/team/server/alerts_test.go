@@ -10,6 +10,7 @@ import (
 	"coffer/internal/team/identity"
 	"coffer/internal/team/items"
 	"coffer/internal/team/proto"
+	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
 )
 
@@ -78,12 +79,16 @@ func (f *fx) alertRecs(from uint64) []proto.Alert {
 
 // TestAlertDedupeAndCap (Review Focus 2): 10 000 raises of one rate-rule
 // key give one alert per admin and none to a plain member; the next one,
-// an hour later, carries Suppressed 9 999. With 300 distinct keys each
-// admin holds MaxHeldAlerts, the newest. A member's request to that admin
-// is still delivered (HeldFrom counts per sender).
+// an hour later, carries Suppressed 9 999. With many distinct keys of
+// another rule each admin holds the held-alert cap (lowered to 16 here):
+// the two request-burst alerts and the newest of the flooding rule. A
+// member's request to that admin is still delivered (HeldFrom counts per
+// sender).
 func TestAlertDedupeAndCap(t *testing.T) {
 	f := newFx(t)
 	f.team()
+	const held = 16
+	f.s.maxHeldAlerts = held
 	burst := proto.Alert{Rule: proto.RuleRequestBurst, Scope: "ops", Subject: kid(f.m1), Count: 20}
 	for range 10_000 {
 		f.raise(burst, true)
@@ -116,50 +121,54 @@ func TestAlertDedupeAndCap(t *testing.T) {
 	if l := f.alertsOf(f.f1); len(l) != 5 || l[4].Suppressed != 1 || l[4].Source != "192.0.2.2" {
 		t.Fatalf("after the cooldown: %+v", l[len(l)-1])
 	}
-	for i := range 300 {
-		f.raise(proto.Alert{Rule: proto.RuleRefusedConnections, Source: fmt.Sprintf("198.51.100.%d", i), Count: uint32(i)}, true)
+	const n = 30
+	for i := range n {
+		f.raise(proto.Alert{Rule: proto.RuleRefusedConnections, Source: fmt.Sprintf("198.51.100.%d", i), Count: uint32(i + 1)}, true)
 	}
 	for _, id := range []*identity.Identity{f.f1, f.f2} {
 		l := f.alertsOf(id)
-		if len(l) != MaxHeldAlerts || l[0].Count != 300-MaxHeldAlerts || l[len(l)-1].Count != 299 {
-			t.Fatalf("%d held, first count %d, last %d; want the newest %d", len(l), l[0].Count, l[len(l)-1].Count, MaxHeldAlerts)
+		if len(l) != held || l[0].Rule != proto.RuleRequestBurst || l[1].Rule != proto.RuleRequestBurst ||
+			l[2].Count != n-(held-2)+1 || l[len(l)-1].Count != n {
+			t.Fatalf("%d held (%+v); want %d: both request-burst alerts and the newest refused-connections ones", len(l), l, held)
 		}
 	}
 	ver := f.putItem([16]byte{0xa1}, "ops", items.TierStandard)
 	if perr := f.postRequest(f.m1, ver.Version.ItemID, [16]byte{0xa2}); perr != nil {
-		t.Fatalf("a request to admins holding %d alerts: %v", MaxHeldAlerts, perr)
+		t.Fatalf("a request to admins holding %d alerts: %v", held, perr)
 	}
 	if f.s.st.HeldFrom(kid(f.f1), kid(f.m1)) != 1 {
 		t.Fatal("the request was not delivered")
 	}
 }
 
-// TestAlertFloodThenAct (Review Focus 2): 300 event alerts fill the
-// quota, then one request-burst alert is raised. Each admin holds
-// MaxHeldAlerts alerts, the request-burst one among them, with Dropped 45
-// (cumulative, F6). Two admins with different eviction counts get bodies
-// with different Dropped, each validly signed. The chain holds every
-// alert, each with Dropped 0.
+// TestAlertFloodThenAct (Review Focus 2): event alerts fill the quota
+// (lowered to 16 here) and 44 more are evicted, then one request-burst
+// alert is raised. Each admin holds the cap, the request-burst one among
+// them, with Dropped 45 (cumulative, F6). Two admins with different
+// eviction counts get bodies with different Dropped, each validly
+// signed. The chain holds every alert, each with Dropped 0.
 func TestAlertFloodThenAct(t *testing.T) {
 	f := newFx(t)
 	f.team()
+	const held = 16
+	f.s.maxHeldAlerts = held
 	f.scopeAdmin(f.m2, "ops", true) // an admin of ops only, not of the team
 	from := f.s.ChainLen()
-	for i := range 300 {
+	for i := range held + 44 {
 		f.raise(proto.Alert{Rule: proto.RuleDecoy, Scope: "ops", Subject: kid(f.m1), Item: [16]byte{byte(i), byte(i >> 8)}, Count: 1}, false)
 	}
 	f.raise(proto.Alert{Rule: proto.RuleRequestBurst, Scope: "ops", Subject: kid(f.m1), Count: 30}, true)
 	for _, id := range []*identity.Identity{f.f1, f.f2, f.m2} {
 		l := f.alertsOf(id)
 		last := l[len(l)-1]
-		if len(l) != MaxHeldAlerts || last.Rule != proto.RuleRequestBurst || last.Dropped != 45 {
-			t.Fatalf("%d held, last %+v; want %d with the request-burst one last, Dropped 45", len(l), last, MaxHeldAlerts)
+		if len(l) != held || last.Rule != proto.RuleRequestBurst || last.Dropped != 45 {
+			t.Fatalf("%d held, last %+v; want %d with the request-burst one last, Dropped 45", len(l), last, held)
 		}
 	}
 	// The team admins alone get a team-wide alert, evicting one more
 	// each: their count moves ahead of m2's.
 	f.raise(proto.Alert{Rule: proto.RuleSettingChanged, Note: "thresholds changed"}, false)
-	if n := len(f.alertsOf(f.m2)); n != MaxHeldAlerts {
+	if n := len(f.alertsOf(f.m2)); n != held {
 		t.Fatalf("m2 holds %d alerts after a team-wide one", n)
 	}
 	f.raise(proto.Alert{Rule: proto.RuleBadWrap, Scope: "ops", Subject: kid(f.m1)}, false)
@@ -168,8 +177,8 @@ func TestAlertFloodThenAct(t *testing.T) {
 		t.Fatalf("Dropped %d (team admin) and %d (scope admin), want 47 and 46", d1, d2)
 	}
 	recs := f.alertRecs(from)
-	if len(recs) != 303 {
-		t.Fatalf("%d alerts in the chain, want 303", len(recs))
+	if len(recs) != held+47 {
+		t.Fatalf("%d alerts in the chain, want %d", len(recs), held+47)
 	}
 	for _, a := range recs {
 		if a.Dropped != 0 {
@@ -227,7 +236,7 @@ func TestAlertRecipients(t *testing.T) {
 		t.Errorf("the scope admin got %+v", l[0])
 	}
 	f.s.mu.Lock()
-	got := f.s.alertRecipients("")
+	got := f.s.alertRecipients("", [32]byte{})
 	f.s.mu.Unlock()
 	if len(got) != 2 || !slices.Contains(got, kid(f.f1)) || !slices.Contains(got, kid(f.f2)) {
 		t.Fatalf("scope-less recipients %x", got)
@@ -279,5 +288,181 @@ func TestStuckTierNotAlertedOnFailedAppend(t *testing.T) {
 	storeFail = nil
 	if l := f.alertsOf(f.f1); len(l) != 0 || f.s.ChainLen() != n {
 		t.Fatalf("alerts %+v after a failed append (chain %d, was %d)", l, f.s.ChainLen(), n)
+	}
+}
+
+// TestAlertCooldownBounded (fix round 1, Important 1): churning keys past
+// the cap (lowered to 4) never grows the table past it. A new key at the
+// cap is only counted in its rule's overflow; once the keys expire they
+// are dropped with their counts moved to the overflow, and the next
+// alert of the rule carries every count.
+func TestAlertCooldownBounded(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	f.s.maxAlertKeys = 4
+	src := func(i int) proto.Alert {
+		return proto.Alert{Rule: proto.RuleRefusedConnections, Source: fmt.Sprintf("203.0.113.%d", i)}
+	}
+	for i := range 4 { // 4 keys, each with one suppressed raise
+		f.raise(src(i), true)
+		f.raise(src(i), true)
+	}
+	for i := 4; i < 10; i++ { // refused at the cap: counted
+		f.raise(src(i), true)
+	}
+	f.raise(proto.Alert{Rule: proto.RuleRequestBurst, Subject: kid(f.m1)}, true) // another rule: refused too
+	if n := len(f.s.alertCools); n != 4 {
+		t.Fatalf("%d keys, want the cap 4", n)
+	}
+	if n := len(f.alertsOf(f.f1)); n != 4 {
+		t.Fatalf("%d alerts delivered, want 4", n)
+	}
+	f.clk.Add(AlertCooldown)
+	for i := 10; i < 30; i++ { // churn: the first sweeps, the rest fill and overflow
+		f.raise(src(i), true)
+		if n := len(f.s.alertCools); n > 4 {
+			t.Fatalf("%d keys after source %d", n, i)
+		}
+	}
+	l := f.alertsOf(f.f1)
+	if len(l) != 8 || l[4].Suppressed != 4+6 || l[4].Source != "203.0.113.10" {
+		t.Fatalf("after the hour: %d alerts, first new %+v; want Suppressed 10 (4 expired counts, 6 refused)", len(l), l[4])
+	}
+	f.clk.Add(AlertCooldown)
+	f.raise(proto.Alert{Rule: proto.RuleRequestBurst, Subject: kid(f.m1)}, true)
+	if l := f.alertsOf(f.f1); l[len(l)-1].Rule != proto.RuleRequestBurst || l[len(l)-1].Suppressed != 1 {
+		t.Fatalf("request-burst after the churn: %+v, want its refused raise carried", l[len(l)-1])
+	}
+	f.raise(src(99), true)
+	if l := f.alertsOf(f.f1); l[len(l)-1].Suppressed != 16 {
+		t.Fatalf("refused-connections after the churn: %+v, want the 16 refused (sources 14-29) carried", l[len(l)-1])
+	}
+}
+
+// TestAlertNotToSubject (fix round 1, ruling a): an alert is never mailed
+// to its subject: a scope admin who is the subject gets none while the
+// other admins do; a team admin who is the subject of a team-wide alert
+// gets none; with no admin but the subject it is recorded only.
+func TestAlertNotToSubject(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	f.scopeAdmin(f.m1, "ops", true)
+	f.raise(proto.Alert{Rule: proto.RuleLateUse, Scope: "ops", Subject: kid(f.m1)}, true)
+	f.raise(proto.Alert{Rule: proto.RuleDecoy, Subject: kid(f.f1)}, false)
+	want := map[*identity.Identity]int{f.f1: 1, f.f2: 2, f.m1: 0}
+	for id, n := range want {
+		if got := len(f.alertsOf(id)); got != n {
+			k := kid(id)
+			t.Errorf("%x holds %d alerts, want %d", k[:4], got, n)
+		}
+	}
+	f.s.mu.Lock()
+	cur := f.s.cur
+	only := cur.Clone()
+	only.TeamAdmins = map[[32]byte]bool{kid(f.f1): true}
+	f.s.cur = only
+	n := len(f.s.chainLeaves)
+	f.s.raise(proto.Alert{Rule: proto.RuleDecoy, Subject: kid(f.f1)}, false)
+	f.s.cur = cur
+	recorded, unsent := len(f.s.chainLeaves)-n, f.s.alertUnsent
+	f.s.mu.Unlock()
+	if recorded != 1 || unsent != 1 || len(f.alertsOf(f.f1)) != 1 || len(f.alertsOf(f.f2)) != 2 {
+		t.Fatalf("subject the only admin: %d recorded, %d unsent", recorded, unsent)
+	}
+}
+
+// TestDemotedAdminLosesAlerts (fix round 1, ruling b): removing an admin
+// takes back the alerts waiting in its mailbox in the same step, and no
+// other mail; the other admins keep theirs.
+func TestDemotedAdminLosesAlerts(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	f.scopeAdmin(f.m1, "ops", true)
+	f.raise(proto.Alert{Rule: proto.RuleDecoy, Scope: "ops", Subject: kid(f.m2)}, false)
+	f.raise(proto.Alert{Rule: proto.RuleBadWrap, Scope: "ops", Subject: kid(f.m2)}, false)
+	if _, err := f.s.st.DeliverFrom(kid(f.m1), kid(f.m2), proto.MailRequest, []byte("req"), 0, false); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(f.alertsOf(f.m1)); n != 2 {
+		t.Fatalf("m1 holds %d alerts as an admin", n)
+	}
+	f.scopeAdmin(f.m1, "ops", false)
+	if n := len(f.alertsOf(f.m1)); n != 0 || f.s.st.HeldFrom(kid(f.m1), kid(f.m2)) != 1 {
+		t.Fatalf("after the demotion m1 holds %d alerts, %d requests", n, f.s.st.HeldFrom(kid(f.m1), kid(f.m2)))
+	}
+	if n := len(f.alertsOf(f.f1)); n != 2 {
+		t.Fatalf("f1 holds %d alerts", n)
+	}
+}
+
+// TestAlertFloodKeepsOtherRule (fix round 1, ruling c): a flood of one
+// event rule at the held cap evicts its own alerts, never the single
+// alert of another rule.
+func TestAlertFloodKeepsOtherRule(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	f.s.maxHeldAlerts = 8
+	f.raise(proto.Alert{Rule: proto.RuleStuckTier, Scope: "ops", Note: "tier sensitive: 1 admin, needs 2"}, false)
+	for i := range 40 {
+		f.raise(proto.Alert{Rule: proto.RuleDecoy, Scope: "ops", Subject: kid(f.m1), Item: [16]byte{byte(i)}}, false)
+	}
+	l := f.alertsOf(f.f1)
+	if len(l) != 8 || l[0].Rule != proto.RuleStuckTier || l[7].Dropped != 33 {
+		t.Fatalf("held %d, first %+v, last Dropped %d; want 8 with the stuck-tier one kept", len(l), l[0], l[7].Dropped)
+	}
+}
+
+// TestAlertEvictFailKeepsCap (fix round 1, minor 3): when the eviction
+// fails the new alert is not delivered (counted), so the held cap holds.
+func TestAlertEvictFailKeepsCap(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	f.s.maxHeldAlerts = 2
+	for range 2 {
+		f.raise(proto.Alert{Rule: proto.RuleDecoy, Scope: "ops"}, false)
+	}
+	storeFail = func(op string) bool { return op == "evict-alert" }
+	f.raise(proto.Alert{Rule: proto.RuleBadWrap, Scope: "ops"}, false)
+	storeFail = nil
+	if l := f.alertsOf(f.f1); len(l) != 2 || l[1].Rule != proto.RuleDecoy {
+		t.Fatalf("held %+v after a failed eviction", l)
+	}
+	f.raise(proto.Alert{Rule: proto.RuleBadWrap, Scope: "ops"}, false)
+	if l := f.alertsOf(f.f1); len(l) != 2 || l[1].Rule != proto.RuleBadWrap || l[1].Dropped != 2 {
+		t.Fatalf("next alert %+v, want Dropped 2 (the refused one and the evicted one)", l[len(l)-1])
+	}
+}
+
+// TestAlertTextCleaned (fix round 1, minor 2): an alert whose text would
+// not encode is raised with its text made safe, not dropped, and its
+// chain record holds the same text.
+func TestAlertTextCleaned(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	from := f.s.ChainLen()
+	f.raise(proto.Alert{Rule: proto.RuleBadWrap, Scope: "ops", Note: " line one\nline two\u202e " + strings.Repeat("x", 300)}, false)
+	l := f.alertsOf(f.f1)
+	if len(l) != 1 || !strings.HasPrefix(l[0].Note, "line one?line two?") || len(l[0].Note) > proto.MaxAlertNote {
+		t.Fatalf("alerts %+v", l)
+	}
+	if recs := f.alertRecs(from); len(recs) != 1 || recs[0].Note != l[0].Note {
+		t.Fatalf("chain copy %+v", recs)
+	}
+}
+
+// TestStuckNote (fix round 1, minor 5): the stuck-tier note, singular and
+// plural.
+func TestStuckNote(t *testing.T) {
+	for _, c := range []struct {
+		t    teamlog.StuckTier
+		want string
+	}{
+		{teamlog.StuckTier{Scope: "ops", Tier: teamlog.TierSensitive, Admins: 1, K: 1}, "tier sensitive: 1 admin, needs 2"},
+		{teamlog.StuckTier{Scope: "ops", Tier: teamlog.TierSensitive, Admins: 2, K: 2}, "tier sensitive: 2 admins, needs 3"},
+		{teamlog.StuckTier{Scope: "ops", Tier: teamlog.TierStandard, Admins: 0, K: 1}, "tier standard: 0 admins, needs 2"},
+	} {
+		if got := stuckNote(c.t); got != c.want {
+			t.Errorf("%+v: %q, want %q", c.t, got, c.want)
+		}
 	}
 }

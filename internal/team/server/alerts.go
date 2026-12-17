@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"coffer/internal/team/chain"
 	"coffer/internal/team/proto"
@@ -21,12 +24,13 @@ const (
 	// another with the same key is only counted (P6-8).
 	AlertCooldown = time.Hour
 	// MaxHeldAlerts caps the alerts from this server waiting in one
-	// admin's mailbox: past it the oldest waiting alert is evicted for
-	// the new one (Review Focus 2).
+	// admin's mailbox: past it a waiting alert is evicted for the new one
+	// (the oldest of the rule with the most waiting, Review Focus 2).
 	MaxHeldAlerts = 256
-	// alertKeyPrune: past this many cooldown keys, raise forgets the
-	// expired keys that hold no suppressed count.
-	alertKeyPrune = 4096
+	// MaxAlertKeys caps the rate rules' cooldown keys (alertCools). At
+	// the cap the expired keys are dropped, and while it stays full a
+	// raise under a new key is only counted (alertOverflow).
+	MaxAlertKeys = 4096
 )
 
 // alertKey is a rate-rule alert's cooldown key. Source is part of it
@@ -47,14 +51,22 @@ type alertCool struct {
 }
 
 // raise signs alert a and mails it to its recipients (alertRecipients),
-// stamped with the team and the time now. Call with s.mu held: it signs
-// (one Ed25519 signature for the chain and one per recipient) and writes
-// to the store, never network I/O.
+// stamped with the team and the time now; its texts are first made valid
+// (cleanAlertText). Call with s.mu held.
+//
+// Hold time: raise signs (one Ed25519 signature for the chain and one per
+// recipient) and writes to the store (one chain record, one mail file per
+// recipient) under s.mu: disk only, never network I/O. That is accepted
+// while every raise follows a member's or an admin's authenticated action.
+// Task 7's rule 5 (refused connections) lets an outside peer trigger
+// raises and must revisit this (defer the signing and the writes, as
+// s.post does for the knock seals).
 //
 // With cooldown (the rate rules 1-5) an alert whose key (alertKey) had an
 // alert within AlertCooldown is only counted; the next alert of that key
-// carries the count in Suppressed. The event rules (7, 9, 10, 11) pass
-// false and are raised each time.
+// carries the count in Suppressed (alertCooldown, which also bounds the
+// keys). The event rules (7, 9, 10, 11) pass false and are raised each
+// time.
 //
 // The alert is recorded first (a KindAlert record whose Body is the alert
 // signed with Dropped 0, Chain naming the record itself). The action that
@@ -63,38 +75,28 @@ type alertCool struct {
 //
 // Each recipient gets a body signed for it (F6), whose Dropped is the
 // number of alerts to it evicted or not delivered since the server
-// started (memory only, P6-23). One already holding MaxHeldAlerts alerts
-// from this server first loses the oldest of them (EvictOldestFrom), and
-// at a full mailbox (maxMailbox) an alert evicts only an older alert, or
-// is not delivered (F7): it never takes a request's or an approval's
-// place. A delivery failure is logged and counted, not retried; the
-// chain keeps every alert (team report shows the dropped ones).
+// started (memory only, P6-23); see deliverAlert. An alert with no
+// recipient (its subject is the only admin) is recorded only, and
+// counted in alertUnsent. A delivery failure is logged and counted, not
+// retried; the chain keeps every alert (team report shows the dropped
+// ones).
 func (s *Server) raise(a proto.Alert, cooldown bool) {
 	if s.cur == nil {
 		return
 	}
 	now := s.now()
 	a.TeamID, a.Time, a.Suppressed, a.Dropped = s.cur.TeamID, now.Unix(), 0, 0
-	if cooldown {
-		k := alertKey{a.Rule, a.Scope, a.Subject, a.Item, a.Source}
-		c, ok := s.alertCools[k]
-		if ok && now.Sub(c.last) < AlertCooldown {
-			c.suppressed = satAdd(c.suppressed, 1)
-			return
-		}
-		if ok {
-			a.Suppressed = c.suppressed
-		} else if len(s.alertCools) >= alertKeyPrune {
-			maps.DeleteFunc(s.alertCools, func(_ alertKey, c *alertCool) bool {
-				return c.suppressed == 0 && now.Sub(c.last) >= AlertCooldown
-			})
-		}
-		s.alertCools[k] = &alertCool{last: now}
-	}
+	a.Scope = cleanAlertText(a.Scope, chain.MaxScope)
+	a.Source = cleanAlertText(a.Source, proto.MaxAlertSource)
+	a.Note = cleanAlertText(a.Note, proto.MaxAlertNote)
 	a.Chain = uint64(len(s.chainLeaves))
-	body := a.Marshal()
-	if _, err := proto.UnmarshalAlert(body); err != nil {
+	// Checked before the cooldown is stamped: an alert that cannot be
+	// raised (an unknown rule) holds back none after it.
+	if _, err := proto.UnmarshalAlert(a.Marshal()); err != nil {
 		s.logf("alert %s: not raised, it does not encode: %v", proto.RuleName(a.Rule), err)
+		return
+	}
+	if cooldown && !s.alertCooldown(&a, now) {
 		return
 	}
 	signed := s.signAlert(a)
@@ -105,31 +107,103 @@ func (s *Server) raise(a proto.Alert, cooldown bool) {
 			a.Chain = proto.NoChain
 		}
 	}
-	for _, admin := range s.alertRecipients(a.Scope) {
+	to := s.alertRecipients(a.Scope, a.Subject)
+	if len(to) == 0 {
+		s.alertUnsent = satAdd(s.alertUnsent, 1)
+		s.logf("alert %s (scope %q): no admin but its subject; recorded only", proto.RuleName(a.Rule), a.Scope)
+		return
+	}
+	for _, admin := range to {
 		s.deliverAlert(admin, a)
 	}
 }
 
-// deliverAlert makes room for a in admin's mailbox if it can (see raise),
-// then signs a for admin, carrying its dropped count, and delivers it.
-// Call with s.mu held.
+// alertCooldown applies a rate rule's cooldown to a and reports whether
+// it is raised. A raise within AlertCooldown of its key's last alert is
+// only counted. The table holds at most s.maxAlertKeys keys: a new key at
+// the cap first drops the expired keys (sweepAlertKeys) and, if it is
+// still full, is only counted in its rule's overflow. A raised alert
+// carries its key's count and its rule's overflow in Suppressed, so no
+// count is lost, only attributed to the next alert of the rule.
+func (s *Server) alertCooldown(a *proto.Alert, now time.Time) bool {
+	k := alertKey{a.Rule, a.Scope, a.Subject, a.Item, a.Source}
+	if c, ok := s.alertCools[k]; ok {
+		if now.Sub(c.last) < AlertCooldown {
+			c.suppressed = satAdd(c.suppressed, 1)
+			return false
+		}
+		a.Suppressed = c.suppressed
+		c.last, c.suppressed = now, 0
+	} else {
+		if len(s.alertCools) >= s.maxAlertKeys {
+			s.sweepAlertKeys(now)
+		}
+		if len(s.alertCools) >= s.maxAlertKeys {
+			s.alertOverflow[a.Rule] = satAdd(s.alertOverflow[a.Rule], 1)
+			return false
+		}
+		s.alertCools[k] = &alertCool{last: now}
+	}
+	a.Suppressed = satAdd(a.Suppressed, s.alertOverflow[a.Rule])
+	delete(s.alertOverflow, a.Rule)
+	return true
+}
+
+// sweepAlertKeys drops every expired cooldown key, moving its count to
+// its rule's overflow. It scans the table at most once per expiry: until
+// the earliest remaining key expires (alertSweepAt) there is nothing to
+// drop.
+func (s *Server) sweepAlertKeys(now time.Time) {
+	if now.Before(s.alertSweepAt) {
+		return
+	}
+	var earliest time.Time
+	for k, c := range s.alertCools {
+		if now.Sub(c.last) >= AlertCooldown {
+			if c.suppressed > 0 {
+				s.alertOverflow[k.rule] = satAdd(s.alertOverflow[k.rule], c.suppressed)
+			}
+			delete(s.alertCools, k)
+			continue
+		}
+		if earliest.IsZero() || c.last.Before(earliest) {
+			earliest = c.last
+		}
+	}
+	s.alertSweepAt = time.Time{}
+	if !earliest.IsZero() {
+		s.alertSweepAt = earliest.Add(AlertCooldown)
+	}
+}
+
+// deliverAlert signs a for admin, carrying its dropped count, and
+// delivers it. An admin holding s.maxHeldAlerts alerts from this server,
+// or whose mailbox is full (maxMailbox), first loses one waiting alert
+// (EvictOldestFrom: the oldest of the rule with the most waiting, so a
+// rule that floods evicts its own); with none to evict, or if the
+// eviction fails, the alert is not delivered, so the cap holds (F7: it
+// never takes a request's or an approval's place). Call with s.mu held.
 func (s *Server) deliverAlert(admin [32]byte, a proto.Alert) {
 	full := s.maxMailbox > 0 && s.st.MailCount(admin) >= s.maxMailbox
-	if full || s.st.HeldFrom(admin, s.nodeID) >= MaxHeldAlerts {
-		evicted, err := s.st.EvictOldestFrom(admin, s.nodeID, proto.MailAlert)
-		switch {
-		case err != nil:
-			s.logf("alert %s to %x: evicting an older alert: %v", proto.RuleName(a.Rule), admin[:4], err)
-		case evicted:
-			s.alertDropped[admin] = satAdd(s.alertDropped[admin], 1)
+	if full || s.st.HeldFrom(admin, s.nodeID) >= s.maxHeldAlerts {
+		var evicted bool
+		var err error
+		if storeFail != nil && storeFail("evict-alert") {
+			err = errors.New("injected")
+		} else {
+			evicted, err = s.st.EvictOldestFrom(admin, s.nodeID, proto.MailAlert)
 		}
-		if full && !evicted { // the store refuses it too (F7)
-			s.alertDropped[admin] = satAdd(s.alertDropped[admin], 1)
+		if err != nil {
+			s.logf("alert %s to %x: evicting an older alert: %v", proto.RuleName(a.Rule), admin[:4], err)
+		}
+		// Evicted: one dropped to make room. Not: this one is dropped.
+		s.alertDropped[admin] = satAdd(s.alertDropped[admin], 1)
+		if !evicted {
 			return
 		}
 	}
 	a.Dropped = s.alertDropped[admin]
-	_, err := s.st.DeliverFrom(admin, s.nodeID, proto.MailAlert, s.signAlert(a), s.maxMailbox, true)
+	_, err := s.st.DeliverTagged(admin, s.nodeID, proto.MailAlert, a.Rule, s.signAlert(a), s.maxMailbox, true)
 	if err != nil {
 		s.alertDropped[admin] = satAdd(s.alertDropped[admin], 1)
 		if !errors.Is(err, store.ErrFull) {
@@ -143,11 +217,18 @@ func (s *Server) signAlert(a proto.Alert) []byte {
 	return wire.Sign(s.cfg.NodeKey, proto.DomainAlert, a.Marshal()).Marshal()
 }
 
-// alertRecipients is who gets an alert of scope: the scope's admins and
-// the team admins, or the team admins alone for scope "" (and for a scope
-// that no longer exists), each a member, sorted by key id. Call with s.mu
-// held.
-func (s *Server) alertRecipients(scope string) [][32]byte {
+// alertRecipients is who gets an alert of scope about subject: the
+// scope's admins and the team admins (the team admins alone for scope ""
+// or a scope that no longer exists), each a member, never subject (an
+// alert never tips off its subject, P6-13), sorted by key id; none when
+// the subject is the only admin. Call with s.mu held.
+//
+// They are judged at s.cur, the state just appended, not at s.pub, the
+// co-signed one canRead uses for the chain copies: an admin added by an
+// entry not yet co-signed gets alerts minutes before it may read their
+// records, and one removed gets none from then on (dropDemotedAlerts
+// takes back what waits). Both only narrow who learns of an alert.
+func (s *Server) alertRecipients(scope string, subject [32]byte) [][32]byte {
 	set := make(map[[32]byte]bool)
 	for id := range s.cur.TeamAdmins {
 		if _, ok := s.cur.Members[id]; ok {
@@ -159,7 +240,36 @@ func (s *Server) alertRecipients(scope string) [][32]byte {
 			set[id] = true
 		}
 	}
+	delete(set, subject)
 	return slices.SortedFunc(maps.Keys(set), func(a, b [32]byte) int { return bytes.Compare(a[:], b[:]) })
+}
+
+// dropDemotedAlerts deletes the waiting alerts of every member of old who
+// is no longer an admin of some scope (or of the team) in ns, a removed
+// member included: they were mailed to an admin role it lost (P6-13).
+// Every waiting alert of that member goes, also those of scopes it still
+// administers (the store does not know an alert's scope); the chain keeps
+// them all. Called by appendEntry once the entry is appended. Call with
+// s.mu held.
+func (s *Server) dropDemotedAlerts(old, ns *teamlog.State) {
+	admin := func(st *teamlog.State, sc string, id [32]byte) bool {
+		if _, ok := st.Members[id]; !ok {
+			return false
+		}
+		return st.TeamAdmins[id] || st.Scopes[sc][id]
+	}
+	for id := range old.Members {
+		lost := old.TeamAdmins[id] && !admin(ns, "", id)
+		for sc := range old.Scopes {
+			lost = lost || admin(old, sc, id) && !admin(ns, sc, id)
+		}
+		if !lost {
+			continue
+		}
+		if _, err := s.st.DropFrom(id, s.nodeID, proto.MailAlert); err != nil {
+			s.logf("alerts of demoted admin %x: %v", id[:4], err)
+		}
+	}
 }
 
 // alertStuck raises one stuck-tier alert for each (scope, tier) stuck in
@@ -174,13 +284,18 @@ func (s *Server) alertStuck(old, ns *teamlog.State) {
 		if was[teamlog.PolicyKey{Scope: t.Scope, Tier: t.Tier}] {
 			continue
 		}
-		admins := fmt.Sprintf("%d admins", t.Admins)
-		if t.Admins == 1 {
-			admins = "1 admin"
-		}
-		s.raise(proto.Alert{Rule: proto.RuleStuckTier, Scope: t.Scope,
-			Note: fmt.Sprintf("tier %s: %s, needs %d", stuckTierName(t.Tier), admins, t.K+1)}, false)
+		s.raise(proto.Alert{Rule: proto.RuleStuckTier, Scope: t.Scope, Note: stuckNote(t)}, false)
 	}
+}
+
+// stuckNote is a stuck-tier alert's note: "tier sensitive: 1 admin,
+// needs 2".
+func stuckNote(t teamlog.StuckTier) string {
+	admins := fmt.Sprintf("%d admins", t.Admins)
+	if t.Admins == 1 {
+		admins = "1 admin"
+	}
+	return fmt.Sprintf("tier %s: %s, needs %d", stuckTierName(t.Tier), admins, t.K+1)
 }
 
 func stuckTierName(tier uint8) string {
@@ -193,6 +308,25 @@ func stuckTierName(tier uint8) string {
 		return "top"
 	}
 	return fmt.Sprintf("%d", tier)
+}
+
+// cleanAlertText makes s valid alert text of at most max bytes
+// (teamlog.ValidText, or empty): control and format characters and line
+// or paragraph separators become '?', invalid UTF-8 is replaced, and the
+// result is cut at a rune boundary and trimmed.
+func cleanAlertText(s string, max int) string {
+	s = strings.ToValidUTF8(s, "?")
+	s = strings.Map(func(r rune) rune {
+		if unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp) {
+			return '?'
+		}
+		return r
+	}, s)
+	for len(s) > max {
+		_, n := utf8.DecodeLastRuneInString(s)
+		s = s[:len(s)-n]
+	}
+	return strings.TrimSpace(s)
 }
 
 // satAdd is a+b, saturating at the largest uint32.

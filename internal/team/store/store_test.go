@@ -1271,3 +1271,66 @@ func TestAlertFullMailbox(t *testing.T) {
 		t.Fatalf("after evictions: %d held", s.MailCount(m))
 	}
 }
+
+// TestAlertEvictionPriority (fix round 1, ruling c): eviction takes the
+// oldest item of the tag (an alert's rule) that has the most held, so a
+// flood of one tag never evicts the single item of another, at the
+// sender's own cap (EvictOldestFrom) and at a full mailbox
+// (DeliverTagged); the tags survive a reopen. DropFrom removes every
+// alert from the sender and nothing else.
+func TestAlertEvictionPriority(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir, nil)
+	m, node, member := [32]byte{1}, [32]byte{0xee}, [32]byte{0xa}
+	if _, err := s.DeliverTagged(m, node, proto.MailAlert, 7, []byte("lone"), 0, true); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 5 {
+		if _, err := s.DeliverTagged(m, node, proto.MailAlert, 9, []byte{byte(i)}, 0, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.DeliverFrom(m, member, proto.MailRequest, []byte("req"), 0, false); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s = open(t, dir, nil)
+	defer s.Close()
+	for range 3 {
+		if ok, err := s.EvictOldestFrom(m, node, proto.MailAlert); !ok || err != nil {
+			t.Fatalf("evict: %v %v", ok, err)
+		}
+	}
+	// Full at 4 items: lone, two of tag 9 and the request; one more of
+	// tag 9 evicts the older of tag 9.
+	if _, err := s.DeliverTagged(m, node, proto.MailAlert, 9, []byte("new"), 4, true); err != nil {
+		t.Fatal(err)
+	}
+	ms, _ := s.Mailbox(m, 0, 10, 1<<20)
+	var bodies []string
+	for _, x := range ms {
+		bodies = append(bodies, string(x.Body))
+	}
+	if want := []string{"lone", "\x04", "req", "new"}; !reflect.DeepEqual(bodies, want) {
+		t.Fatalf("held %q, want %q", bodies, want)
+	}
+	// Two of tag 9 against one of tag 7: tag 9 goes first; then one
+	// each: the older (lone) goes.
+	s.EvictOldestFrom(m, node, proto.MailAlert)
+	s.EvictOldestFrom(m, node, proto.MailAlert)
+	ms, _ = s.Mailbox(m, 0, 10, 1<<20)
+	if len(ms) != 2 || string(ms[0].Body) != "req" || string(ms[1].Body) != "new" {
+		t.Fatalf("after ties: %+v", ms)
+	}
+	if _, err := s.DeliverTagged(m, node, proto.MailAlert, store128(), nil, 0, true); err == nil {
+		t.Fatal("a tag over MaxMailTag accepted")
+	}
+	if n, err := s.DropFrom(m, node, proto.MailAlert); n != 1 || err != nil {
+		t.Fatalf("drop: %d %v", n, err)
+	}
+	if s.MailCount(m) != 1 || s.HeldFrom(m, member) != 1 || s.HeldFrom(m, node) != 0 {
+		t.Fatalf("after drop: %d held", s.MailCount(m))
+	}
+}
+
+func store128() uint8 { return MaxMailTag + 1 }

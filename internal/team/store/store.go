@@ -241,6 +241,7 @@ type mailEntry struct {
 	seq  uint64
 	crit bool
 	kind uint8
+	tag  uint8 // the sender's class of the item (an alert's rule), 0 for none
 	from [32]byte
 }
 
@@ -1601,9 +1602,10 @@ func (s *Store) UnmarkEditUsed(id [16]byte) error {
 // critical item is never refused: it evicts the oldest non-critical item,
 // or, if every held item is critical, goes over the cap (critical items
 // are bounded by their triggers). An alert (proto.MailAlert) is the
-// exception (F7): at a full mailbox it evicts only the oldest alert from
-// the same sender, and is refused (ErrFull) when there is none; it never
-// evicts a request, an approval or other mail. Ack deletes the member's items below a
+// exception (F7): at a full mailbox it evicts only an alert from the same
+// sender (evictPick: the oldest of the tag with the most held), and is
+// refused (ErrFull) when there is none; it never evicts a request, an
+// approval or other mail. Ack deletes the member's items below a
 // cursor. Sequence numbers only grow: the next one is kept in a "next"
 // file when acks empty the mailbox.
 
@@ -1611,8 +1613,9 @@ func (s *Store) mailDir(m [32]byte) string {
 	return filepath.Join(s.dir, "mail", hex.EncodeToString(m[:]))
 }
 
-// A mail file is U8 critical ‖ U8 kind ‖ Fixed(32) sender (zero: the
-// server) ‖ Bytes(body).
+// A mail file is U8 flags ‖ U8 kind ‖ Fixed(32) sender (zero: the
+// server) ‖ Bytes(body). Flags is critical (bit 0) | tag << 1; files
+// written before tags existed hold 0 or 1 (tag 0).
 const mailHeader = 2 + 32
 
 // indexMailbox loads one member's mailbox: the held sequence numbers, each
@@ -1641,7 +1644,7 @@ func (s *Store) indexMailbox(id []byte, dir string) error {
 		if err != nil {
 			return err
 		}
-		mb.add(mailEntry{seq: seq, crit: h[0] == 1, kind: h[1], from: [32]byte(h[2:])})
+		mb.add(mailEntry{seq: seq, crit: h[0]&1 == 1, kind: h[1], tag: h[0] >> 1, from: [32]byte(h[2:])})
 		mb.next = max(mb.next, seq+1)
 	}
 	slices.SortFunc(mb.entries, func(a, b mailEntry) int {
@@ -1664,7 +1667,7 @@ func mailHead(p string) ([]byte, error) {
 	}
 	defer f.Close()
 	b := make([]byte, mailHeader)
-	if _, err := io.ReadFull(f, b); err != nil || b[0] > 1 {
+	if _, err := io.ReadFull(f, b); err != nil {
 		return nil, fmt.Errorf("%w: mail file %s", ErrCorrupt, p)
 	}
 	return b, nil
@@ -1698,21 +1701,31 @@ func (s *Store) HeldFrom(member, sender [32]byte) int {
 // DeliverFrom is Deliver for an item sent by a member, or an alert sent
 // by the server's node key (counted by HeldFrom).
 func (s *Store) DeliverFrom(member, sender [32]byte, kind uint8, body []byte, limit uint64, critical bool) (uint64, error) {
+	return s.DeliverTagged(member, sender, kind, 0, body, limit, critical)
+}
+
+// MaxMailTag is the largest tag DeliverTagged takes.
+const MaxMailTag = 127
+
+// DeliverTagged is DeliverFrom with a tag (at most MaxMailTag): the
+// sender's class of the item, which evictPick balances (an alert's rule).
+func (s *Store) DeliverTagged(member, sender [32]byte, kind, tag uint8, body []byte, limit uint64, critical bool) (uint64, error) {
+	if tag > MaxMailTag {
+		return 0, fmt.Errorf("store: mail tag %d", tag)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	mb := s.box(member)
 	if limit > 0 && uint64(len(mb.entries)) >= limit {
-		var evict func(mailEntry) bool
+		var i int
 		switch {
 		case kind == proto.MailAlert:
-			evict = func(e mailEntry) bool { return e.kind == proto.MailAlert && e.from == sender }
+			if i = evictPick(mb, sender, kind); i < 0 {
+				return 0, ErrFull
+			}
 		case critical:
-			evict = func(e mailEntry) bool { return !e.crit }
+			i = slices.IndexFunc(mb.entries, func(e mailEntry) bool { return !e.crit })
 		default:
-			return 0, ErrFull
-		}
-		i := slices.IndexFunc(mb.entries, evict)
-		if i < 0 && kind == proto.MailAlert {
 			return 0, ErrFull
 		}
 		if i >= 0 {
@@ -1722,11 +1735,11 @@ func (s *Store) DeliverFrom(member, sender [32]byte, kind uint8, body []byte, li
 		}
 	}
 	var e wire.Enc
+	flags := tag << 1
 	if critical {
-		e.U8(1)
-	} else {
-		e.U8(0)
+		flags |= 1
 	}
+	e.U8(flags)
 	e.U8(kind)
 	e.Fixed(sender[:])
 	e.Bytes(body)
@@ -1735,14 +1748,45 @@ func (s *Store) DeliverFrom(member, sender [32]byte, kind uint8, body []byte, li
 		return 0, err
 	}
 	mb.next++
-	mb.add(mailEntry{seq: seq, crit: critical, kind: kind, from: sender})
+	mb.add(mailEntry{seq: seq, crit: critical, kind: kind, tag: tag, from: sender})
 	return seq, nil
 }
 
-// EvictOldestFrom deletes the oldest item of kind that member's mailbox
-// holds from sender, and reports whether there was one: the server makes
-// room for a new alert at its MaxHeldAlerts (never a request or an
-// approval, which come from members).
+// evictPick is the index of the item of kind from sender to evict first:
+// the oldest of the tag that has the most such items held (ties: the tag
+// whose oldest is older), so a class that floods evicts its own items
+// first; -1 for none.
+func evictPick(mb *mailbox, sender [32]byte, kind uint8) int {
+	var count [MaxMailTag + 1]int
+	first := [MaxMailTag + 1]int{}
+	for i := range first {
+		first[i] = -1
+	}
+	best := -1
+	for i, e := range mb.entries {
+		if e.kind != kind || e.from != sender {
+			continue
+		}
+		t := e.tag
+		if first[t] < 0 {
+			first[t] = i
+		}
+		count[t]++
+		if best < 0 || count[t] > count[best] || count[t] == count[best] && first[t] < first[best] {
+			best = int(t)
+		}
+	}
+	if best < 0 {
+		return -1
+	}
+	return first[best]
+}
+
+// EvictOldestFrom deletes one item of kind that member's mailbox holds
+// from sender (evictPick: the oldest of the tag with the most held), and
+// reports whether there was one: the server makes room for a new alert
+// at its MaxHeldAlerts (never a request or an approval, which come from
+// members).
 func (s *Store) EvictOldestFrom(member, sender [32]byte, kind uint8) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1750,7 +1794,7 @@ func (s *Store) EvictOldestFrom(member, sender [32]byte, kind uint8) (bool, erro
 	if mb == nil {
 		return false, nil
 	}
-	i := slices.IndexFunc(mb.entries, func(e mailEntry) bool { return e.kind == kind && e.from == sender })
+	i := evictPick(mb, sender, kind)
 	if i < 0 {
 		return false, nil
 	}
@@ -1758,6 +1802,29 @@ func (s *Store) EvictOldestFrom(member, sender [32]byte, kind uint8) (bool, erro
 		return false, err
 	}
 	return true, nil
+}
+
+// DropFrom deletes every item of kind that member's mailbox holds from
+// sender (a demoted admin's waiting alerts) and returns how many.
+func (s *Store) DropFrom(member, sender [32]byte, kind uint8) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	mb := s.mail[member]
+	if mb == nil {
+		return 0, nil
+	}
+	n := 0
+	for i := 0; i < len(mb.entries); {
+		if e := mb.entries[i]; e.kind != kind || e.from != sender {
+			i++
+			continue
+		}
+		if err := s.evictLocked(member, mb, i); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, nil
 }
 
 // evictLocked deletes member's held item i. s.mu held.

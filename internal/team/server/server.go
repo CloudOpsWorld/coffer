@@ -206,11 +206,17 @@ type Server struct {
 	chainLeaves [][32]byte
 	// chainIdx indexes the chain's records (chain.go), rebuilt at load.
 	chainIdx chainIndex
-	// alertCools are the rate rules' alert cooldowns and alertDropped
-	// each admin's count of alerts evicted or not delivered (alerts.go):
+	// alertCools are the rate rules' alert cooldowns (at most
+	// maxAlertKeys), alertOverflow each rule's count not carried by a key
+	// (dropped or refused at the cap), alertSweepAt when the earliest key
+	// expires, alertDropped each admin's count of alerts evicted or not
+	// delivered and alertUnsent the alerts with no recipient (alerts.go):
 	// memory only (P6-23).
-	alertCools   map[alertKey]*alertCool
-	alertDropped map[[32]byte]uint32
+	alertCools    map[alertKey]*alertCool
+	alertOverflow map[uint8]uint32
+	alertSweepAt  time.Time
+	alertDropped  map[[32]byte]uint32
+	alertUnsent   uint32
 
 	view atomic.Pointer[peerView]
 	keys atomic.Pointer[[][]byte]
@@ -231,6 +237,8 @@ type Server struct {
 	strangerLifetime time.Duration // StrangerLifetime (tests lower it)
 	maxMailbox       uint64        // MaxMailbox (tests lower it)
 	maxHeldRequests  int           // MaxHeldRequests (tests lower it)
+	maxHeldAlerts    int           // MaxHeldAlerts (tests lower it)
+	maxAlertKeys     int           // MaxAlertKeys (tests lower it)
 	maxAuditBytes    uint64        // MaxAuditBytes (tests lower it)
 	closing          bool
 }
@@ -276,18 +284,21 @@ func New(cfg Config) (*Server, error) {
 	}
 	s := &Server{
 		cfg: cfg, now: cfg.Now,
-		nodeID:       wire.KeyID(cfg.NodeKey.Public().(ed25519.PublicKey)),
-		everMember:   make(map[[32]byte]bool),
-		idx:          make(map[[16]byte]*jobItem),
-		sessions:     make(map[*transport.Conn]*sessInfo),
-		perPeer:      make(map[[32]byte]int),
-		alertCools:   make(map[alertKey]*alertCool),
-		alertDropped: make(map[[32]byte]uint32),
+		nodeID:        wire.KeyID(cfg.NodeKey.Public().(ed25519.PublicKey)),
+		everMember:    make(map[[32]byte]bool),
+		idx:           make(map[[16]byte]*jobItem),
+		sessions:      make(map[*transport.Conn]*sessInfo),
+		perPeer:       make(map[[32]byte]int),
+		alertCools:    make(map[alertKey]*alertCool),
+		alertOverflow: make(map[uint8]uint32),
+		alertDropped:  make(map[[32]byte]uint32),
 
 		maxStrangers:     MaxStrangerSessions,
 		strangerLifetime: StrangerLifetime,
 		maxMailbox:       MaxMailbox,
 		maxHeldRequests:  MaxHeldRequests,
+		maxHeldAlerts:    MaxHeldAlerts,
+		maxAlertKeys:     MaxAlertKeys,
 		maxAuditBytes:    MaxAuditBytes,
 	}
 	if s.now == nil {
