@@ -5,7 +5,7 @@
 // process, on loopback.
 //
 // The server binary is built from coffer/cmd/coffer-server with -tags
-// testhooks (COFFER_TEST_ALERT_BATCH, T12-1), or taken from
+// testhooks (COFFER_TEST_HEAD_INTERVAL, T12-1, T12-7), or taken from
 // COFFER_E2E_SERVER_BIN (as COFFER_E2E_BIN for coffer). Codes that are
 // secrets (bootstrap, founding, answer, invite, witness codes) go through
 // owner-only files or standard input and are never logged; team item values
@@ -243,7 +243,7 @@ func newTeamServer(t *testing.T) *teamServer {
 }
 
 // newTeamServerEnv is newTeamServer with env added to serve's
-// environment (test hooks, like COFFER_TEST_ALERT_BATCH).
+// environment (test hooks, like COFFER_TEST_HEAD_INTERVAL).
 func newTeamServerEnv(t *testing.T, env []string) *teamServer {
 	t.Helper()
 	for attempt := 1; ; attempt++ {
@@ -1461,14 +1461,14 @@ func TestTeamDetectionE2E(t *testing.T) {
 	}
 
 	// 4. M requests the decoy; within two syncs A has a decoy alert
-	// naming M. M's request, and its view of it, are any request's
-	// (compared with db's in step 5).
+	// naming M. M's request reads as any request's (compared with db's in
+	// step 5; a member has no view of its own pending requests to compare:
+	// `team requests` is an admin's inbox).
 	baitAt := time.Now()
 	rb := m.ok("", true, "team", "request", baitID, "--for", "1h", "--reason", "r")
 	if requestIDRE.FindStringSubmatch(rb.stdout) == nil {
 		t.Fatalf("M's request of the decoy printed no request id:\n%s", rb.stdout)
 	}
-	viewBait := m.run("", "team", "requests")
 	t.Logf("decoy alert in %s", waitAlert(t, a, "decoy", "mallory", baitAt).Round(time.Second))
 
 	// 5. A shorter window is a loosening: refused before any prompt, and
@@ -1505,9 +1505,6 @@ func TestTeamDetectionE2E(t *testing.T) {
 		if normIDs(r.stdout) != normIDs(rb.stdout) || r.stderr != rb.stderr {
 			t.Fatalf("M's request of the decoy reads differently from one of db:\n%q %q\n%q %q", rb.stdout, rb.stderr, r.stdout, r.stderr)
 		}
-		if v := m.run("", "team", "requests"); v.code != viewBait.code || normIDs(v.stdout) != normIDs(viewBait.stdout) || v.stderr != viewBait.stderr {
-			t.Fatalf("M's view of its requests differs, after the decoy's and after db's:\n%+v\n%+v", viewBait, v)
-		}
 	}
 	t.Logf("request-burst alert in %s", waitAlert(t, a, "request-burst", "mallory", burstAt).Round(time.Second))
 	m.ok("", true, "team", "sync")
@@ -1516,8 +1513,9 @@ func TestTeamDetectionE2E(t *testing.T) {
 	}
 
 	// 6. A approves one db request; M uses it. Once a head over its
-	// records is due (detectDue after the get), one more sync leaves none
-	// of its receipts pending or missing.
+	// records is due (detectDue after the get), at most two more of its
+	// syncs (teamAdminSync apart: the margin for the witness's co-signing)
+	// leave none of its receipts pending or missing.
 	a.ok("", true, "team", "sync")
 	if r := a.ok("", true, "team", "requests").stdout; !strings.Contains(r, dbReqs[0]) {
 		t.Fatalf("A's inbox lacks M's request %s:\n%s", dbReqs[0], r)
@@ -1528,7 +1526,7 @@ func TestTeamDetectionE2E(t *testing.T) {
 	m.ok("", true, "team", "sync")
 	got := time.Now()
 	mustGet(t, m, dbID, dbVal)
-	for {
+	for syncs := 0; ; {
 		due := !time.Now().Before(got.Add(detectDue))
 		m.ok("", true, "team", "sync")
 		st := m.ok("", true, "team", "status").stdout
@@ -1541,7 +1539,11 @@ func TestTeamDetectionE2E(t *testing.T) {
 			break
 		}
 		if due {
-			t.Fatalf("M's receipts still pending after a sync once a head over them was due (%s after the get):\n%s", time.Since(got).Round(time.Second), st)
+			if syncs++; syncs == 2 || time.Since(got) > detectWait {
+				t.Fatalf("M's receipts still pending two syncs after a head over them was due (%s after the get):\n%s", time.Since(got).Round(time.Second), st)
+			}
+			time.Sleep(teamAdminSync)
+			continue
 		}
 		time.Sleep(min(2*time.Second, time.Until(got.Add(detectDue))+time.Millisecond))
 	}
