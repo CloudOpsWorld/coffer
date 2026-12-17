@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"fmt"
 	"io/fs"
 	"os"
@@ -38,7 +37,7 @@ func (f *fx) batchesFrom(from uint64) map[uint64]proto.AlertBatch {
 		if err != nil {
 			f.t.Fatal(err)
 		}
-		if b.High != rec.High || b.Carried != rec.Carried {
+		if b.High != rec.High || b.Root() != rec.Digest || b.Seed == ([32]byte{}) {
 			f.t.Fatalf("batch %d: record %+v, file %+v", from+uint64(i), rec, b)
 		}
 		out[from+uint64(i)] = b
@@ -465,11 +464,11 @@ func TestAlertBatchFile(t *testing.T) {
 	}
 	rec, err := proto.UnmarshalAlertBatchRecord(r.Body)
 	body, berr := f.s.st.AlertBatch(i)
-	if err != nil || berr != nil || rec.Digest != sha256.Sum256(body) || rec.Digest != r.Digest {
+	if err != nil || berr != nil || rec.Digest != r.Digest {
 		t.Fatalf("record %+v, file %v %v", rec, err, berr)
 	}
 	b, err := proto.UnmarshalAlertBatch(body)
-	if err != nil || len(b.Alerts) != 1 || b.Alerts[0].Subject != [32]byte{0x61} || b.High != rec.High || b.Carried != rec.Carried {
+	if err != nil || len(b.Alerts) != 1 || b.Alerts[0].Subject != [32]byte{0x61} || b.High != rec.High || b.Root() != rec.Digest {
 		t.Fatalf("the batch file: %+v %v", b, err)
 	}
 	f.s.Close()

@@ -187,7 +187,7 @@ const MaxBatchAlerts = AlertBatchSlots + MaxBatchDecoys
 
 // MaxBodyAlertBatch caps an encoded AlertBatch (about 2.4 MB).
 const MaxBodyAlertBatch = 8 + 4 + 8 + 2 + MaxBatchAlerts*(4+MaxAlertSize) + 1 + int(RuleLast)*(1+4) +
-	1 + AlertBatchSlots*(2+1+MaxBadSigners*32)
+	1 + AlertBatchSlots*(2+1+MaxBadSigners*32) + 32
 
 // AlertBatch is the alerts about members the server sends in one batch
 // interval (P6-8 as amended), each as raised (Dropped 0, Chain the
@@ -212,6 +212,11 @@ const MaxBodyAlertBatch = 8 + 4 + 8 + 2 + MaxBatchAlerts*(4+MaxAlertSize) + 1 + 
 // keeps them from it exactly. At most AlertBatchSlots alerts have any,
 // each at most MaxBadSigners, distinct and non-zero. The batch body is
 // the server's own: it is never served.
+//
+// Seed is the batch's secret: its commitment's slots, salts and pads
+// derive from it (batchtree.go, T11-5). The chain record holds Root(), so
+// one alert, or the overflow counts, can be proven to a reader
+// (BatchProof) without the rest.
 type AlertBatch struct {
 	High     uint64
 	Carried  uint32
@@ -219,12 +224,13 @@ type AlertBatch struct {
 	Alerts   []Alert
 	Overflow map[uint8]uint32
 	Exclude  [][][32]byte
+	Seed     [32]byte
 }
 
 // Marshal is U64 high ‖ U32 carried ‖ U64 log ‖ U16 n ‖ n × Bytes(alert) ‖ U8 m ‖
 // m × (U8 rule ‖ U32 count), the rules ascending and each count non-zero ‖
 // U8 x ‖ x × (U16 alert index ‖ U8 k ‖ k × 32-byte id), the indexes
-// ascending, each with a non-empty Exclude. It panics past MaxBatchAlerts
+// ascending, each with a non-empty Exclude ‖ seed[32]. It panics past MaxBatchAlerts
 // alerts, or past AlertBatchSlots alerts with exclusions or
 // MaxBadSigners in one (the server never builds one).
 func (b AlertBatch) Marshal() []byte {
@@ -239,18 +245,14 @@ func (b AlertBatch) Marshal() []byte {
 	for _, a := range b.Alerts {
 		e.Bytes(a.Marshal())
 	}
-	var rules []uint8
-	for r, n := range b.Overflow {
-		if n > 0 {
-			rules = append(rules, r)
-		}
-	}
-	slices.Sort(rules)
-	e.U8(uint8(len(rules)))
-	for _, r := range rules {
-		e.U8(r)
-		e.U32(b.Overflow[r])
-	}
+	encodeOverflow(&e, b.Overflow)
+	b.encodeExclude(&e)
+	e.Fixed(b.Seed[:])
+	return e.Out()
+}
+
+// encodeExclude is U8 x ‖ x × (U16 alert index ‖ U8 k ‖ k × 32-byte id).
+func (b AlertBatch) encodeExclude(e *wire.Enc) {
 	var with []int
 	for i, ex := range b.Exclude {
 		if len(ex) > MaxBadSigners {
@@ -271,7 +273,6 @@ func (b AlertBatch) Marshal() []byte {
 			e.Fixed(id[:])
 		}
 	}
-	return e.Out()
 }
 
 // UnmarshalAlertBatch strictly decodes an AlertBatch of at most
@@ -343,6 +344,7 @@ func UnmarshalAlertBatch(b []byte) (AlertBatch, error) {
 		}
 		prev = i
 	}
+	copy(out.Seed[:], d.Fixed(32))
 	if err := d.Done(); err != nil {
 		return AlertBatch{}, err
 	}
@@ -350,23 +352,24 @@ func UnmarshalAlertBatch(b []byte) (AlertBatch, error) {
 }
 
 // AlertBatchRecordSize is the size of every encoded AlertBatchRecord.
-const AlertBatchRecordSize = 8 + 4 + 32
+const AlertBatchRecordSize = 8 + 32
 
 // AlertBatchRecord is the Body of a KindAlertBatch chain record: the
-// batch's High and Carried and the SHA-256 of its encoded AlertBatch,
-// which the server keeps apart from the chain (written and synced before
-// the record). Every record is the same size, empty batch or full.
+// batch's High and its commitment (AlertBatch.Root, T11-5), the batch
+// kept by the server apart from the chain (written and synced before the
+// record). Every record is the same size, empty batch or full. A report
+// serves the record to a reader of one of its alerts (to prove them), so
+// it holds nothing else: Carried, an unscoped count, is in the batch's
+// salted rest.
 type AlertBatchRecord struct {
-	High    uint64
-	Carried uint32
-	Digest  [32]byte
+	High   uint64
+	Digest [32]byte
 }
 
-// Marshal is U64 high ‖ U32 carried ‖ digest[32].
+// Marshal is U64 high ‖ digest[32].
 func (r AlertBatchRecord) Marshal() []byte {
 	var e wire.Enc
 	e.U64(r.High)
-	e.U32(r.Carried)
 	e.Fixed(r.Digest[:])
 	return e.Out()
 }
@@ -376,7 +379,6 @@ func UnmarshalAlertBatchRecord(b []byte) (AlertBatchRecord, error) {
 	d := wire.NewDec(b, AlertBatchRecordSize)
 	var r AlertBatchRecord
 	r.High = d.U64()
-	r.Carried = d.U32()
 	copy(r.Digest[:], d.Fixed(32))
 	if err := d.Done(); err != nil {
 		return AlertBatchRecord{}, err

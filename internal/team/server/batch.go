@@ -1,7 +1,7 @@
 package server
 
 import (
-	"crypto/sha256"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"maps"
@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"coffer/internal/team/chain"
+	"coffer/internal/team/merkle"
 	"coffer/internal/team/proto"
 )
 
@@ -236,6 +237,9 @@ func (s *Server) alertBatch() {
 	}
 	decoyRest, otherRest := s.decoyQueue[nd:], s.alertQueue[no:]
 	b := proto.AlertBatch{High: idx, Carried: uint32(len(decoyRest) + len(otherRest)), Log: s.cur.Seq, Overflow: maps.Clone(s.alertOverflow)}
+	// The batch's secret: its commitment's slots, salts and pads (T11-5).
+	// crypto/rand does not fail (Go 1.24).
+	_, _ = rand.Read(b.Seed[:])
 	for _, q := range decoyRest {
 		b.High, b.Log = min(b.High, q.src), min(b.Log, q.log)
 	}
@@ -250,7 +254,7 @@ func (s *Server) alertBatch() {
 		}
 	}
 	body := b.Marshal()
-	digest := sha256.Sum256(body)
+	digest := b.Root() // the commitment (T11-5): one alert provable alone
 	var err error
 	if storeFail != nil && storeFail("alert-batch") {
 		err = fmt.Errorf("injected")
@@ -258,7 +262,7 @@ func (s *Server) alertBatch() {
 		err = s.st.PutAlertBatch(idx, body)
 	}
 	if err == nil {
-		rec := proto.AlertBatchRecord{High: b.High, Carried: b.Carried, Digest: digest}
+		rec := proto.AlertBatchRecord{High: b.High, Digest: digest}
 		if _, perr := s.record(chain.Record{Kind: chain.KindAlertBatch, Actor: s.nodeID, Digest: digest, Body: rec.Marshal()}); perr != nil {
 			err = perr
 		}
@@ -376,29 +380,48 @@ func (s *Server) checkLastBatch() {
 }
 
 // alertBatchOf reads the batch of KindAlertBatch record i and checks it
-// against the record's digest: the server-side reader of batches (the
-// report, chainRecords). It reads the store only (records and batch
-// files are written once), so it needs no s.mu.
+// against the record's digest (its commitment's root, T11-5): the
+// server-side reader of batches (the report, chainRecords). It reads the
+// store only (records and batch files are written once), so it needs no
+// s.mu.
 func (s *Server) alertBatchOf(i uint64) (proto.AlertBatch, error) {
-	r, err := s.chainRecord(i)
+	ab, _, err := s.alertBatchTree(i)
+	return ab, err
+}
+
+// alertBatchTree is alertBatchOf with the batch's commitment tree (built
+// to check it, kept for its proofs) and its record's leaf.
+func (s *Server) alertBatchTree(i uint64) (proto.AlertBatch, batchTree, error) {
+	leaf, err := s.st.ChainRecord(i)
 	if err != nil {
-		return proto.AlertBatch{}, err
+		return proto.AlertBatch{}, batchTree{}, err
+	}
+	r, err := chain.Unmarshal(leaf)
+	if err != nil {
+		return proto.AlertBatch{}, batchTree{}, err
 	}
 	if r.Kind != chain.KindAlertBatch {
-		return proto.AlertBatch{}, fmt.Errorf("server: chain record %d is a %s, not an alert batch", i, r.Kind)
+		return proto.AlertBatch{}, batchTree{}, fmt.Errorf("server: chain record %d is a %s, not an alert batch", i, r.Kind)
 	}
 	b, err := s.st.AlertBatch(i)
 	if err != nil {
-		return proto.AlertBatch{}, err
-	}
-	if sha256.Sum256(b) != r.Digest {
-		return proto.AlertBatch{}, fmt.Errorf("%w: alert batch %d does not match its chain record", errBatchChanged, i)
+		return proto.AlertBatch{}, batchTree{}, err
 	}
 	ab, err := proto.UnmarshalAlertBatch(b)
 	if err != nil {
-		return proto.AlertBatch{}, fmt.Errorf("%w: alert batch %d: %w", errBatchChanged, i, err)
+		return proto.AlertBatch{}, batchTree{}, fmt.Errorf("%w: alert batch %d: %w", errBatchChanged, i, err)
 	}
-	return ab, nil
+	t := ab.Tree()
+	if t.Root() != r.Digest {
+		return proto.AlertBatch{}, batchTree{}, fmt.Errorf("%w: alert batch %d does not match its chain record", errBatchChanged, i)
+	}
+	return ab, batchTree{tree: t, leaf: leaf}, nil
+}
+
+// batchTree is a batch's commitment tree and its chain record's leaf.
+type batchTree struct {
+	tree *merkle.Sparse
+	leaf []byte
 }
 
 // errBatchChanged: an alert batch's file no longer matches its chain

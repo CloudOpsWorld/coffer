@@ -110,15 +110,15 @@ func TestAlertBatch(t *testing.T) {
 		}
 	}
 	someEx := [][][32]byte{nil, {{1}, {2}}}
-	for _, b := range []AlertBatch{{}, {High: 7, Carried: 2, Log: 4, Alerts: []Alert{testAlert(), {Rule: RuleDecoy}}, Overflow: map[uint8]uint32{2: 3}},
-		{High: 7, Alerts: []Alert{testAlert(), testAlert()}, Exclude: someEx},
+	for _, b := range []AlertBatch{{}, {High: 7, Carried: 2, Log: 4, Alerts: []Alert{testAlert(), {Rule: RuleDecoy}}, Overflow: map[uint8]uint32{2: 3}, Seed: [32]byte{1, 2}},
+		{High: 7, Alerts: []Alert{testAlert(), testAlert()}, Exclude: someEx, Seed: [32]byte{31: 9}},
 		{High: 9, Carried: 1 << 20, Alerts: full, Overflow: all, Exclude: fullEx}} {
 		enc := b.Marshal()
 		if len(enc) > MaxBodyAlertBatch {
 			t.Fatalf("%d bytes > MaxBodyAlertBatch %d", len(enc), MaxBodyAlertBatch)
 		}
 		got, err := UnmarshalAlertBatch(enc)
-		if err != nil || got.High != b.High || got.Carried != b.Carried || got.Log != b.Log || len(got.Alerts) != len(b.Alerts) || !maps.Equal(got.Overflow, b.Overflow) {
+		if err != nil || got.High != b.High || got.Carried != b.Carried || got.Log != b.Log || len(got.Alerts) != len(b.Alerts) || !maps.Equal(got.Overflow, b.Overflow) || got.Seed != b.Seed {
 			t.Fatalf("round trip: %+v %v", got, err)
 		}
 		for i := range b.Alerts {
@@ -141,7 +141,7 @@ func TestAlertBatch(t *testing.T) {
 		t.Fatal("MaxBodyAlertBatch is not the largest batch")
 	}
 	exGood := AlertBatch{Alerts: []Alert{testAlert(), testAlert()}, Exclude: [][][32]byte{{{1}}, {{2}}}}.Marshal()
-	exEnd := len(exGood) // ... ‖ U8 2 ‖ U16 0 ‖ U8 1 ‖ id ‖ U16 1 ‖ U8 1 ‖ id
+	exEnd := len(exGood) - 32 // ... ‖ U8 2 ‖ U16 0 ‖ U8 1 ‖ id ‖ U16 1 ‖ U8 1 ‖ id ‖ seed
 	for name, mk := range map[string]func() []byte{
 		"exclusions unsorted": func() []byte { b := append([]byte{}, exGood...); b[exEnd-34] = 0; return b },
 		"no ids":              func() []byte { b := append([]byte{}, exGood...); b[exEnd-33] = 0; return b },
@@ -158,7 +158,7 @@ func TestAlertBatch(t *testing.T) {
 		}
 	}
 	good := AlertBatch{High: 1, Alerts: []Alert{testAlert()}, Overflow: map[uint8]uint32{2: 1, 4: 1}}.Marshal()
-	end := len(good) - 1 // the overflow ends before the (empty) exclusions
+	end := len(good) - 1 - 32 // the overflow ends before the (empty) exclusions and the seed
 	for name, mk := range map[string]func() []byte{
 		"count past": func() []byte {
 			b := append([]byte{}, good...)
@@ -179,7 +179,7 @@ func TestAlertBatch(t *testing.T) {
 			t.Errorf("%s accepted", name)
 		}
 	}
-	r := AlertBatchRecord{High: 5, Carried: 2, Digest: [32]byte{9}}
+	r := AlertBatchRecord{High: 5, Digest: [32]byte{9}}
 	if b := r.Marshal(); len(b) != AlertBatchRecordSize {
 		t.Fatalf("record %d bytes", len(b))
 	} else if got, err := UnmarshalAlertBatchRecord(b); err != nil || got != r {

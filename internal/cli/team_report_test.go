@@ -15,7 +15,8 @@ import (
 // agent, writes the report to a new owner-only file and prints its
 // count; an existing file is refused before any report is made, a failed
 // report leaves no file; team report verify sends the file and prints
-// one line per record and the server-reported alerts apart.
+// one line per record, the pages the server signed, and the alerts
+// (proven) and gaps (the server's word) apart.
 func TestTeamReportFiles(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "db.report")
@@ -85,6 +86,7 @@ func TestTeamReportFiles(t *testing.T) {
 			{Index: 4, Time: now, Kind: "grant", Actor: "server", Subject: "carol", Scope: "ops", Item: "db", ItemID: id, V: 1, Grant: "cd"},
 			{Index: 5, Time: now, Kind: "release", Actor: "car\x1bol", Scope: "ops", ItemID: id, V: 1, Grant: "cd"},
 		},
+		Pages:  2,
 		Alerts: []agent.ReportAlert{{Batch: 7, Gap: "lost"}, {Batch: 8, Time: now, Rule: "late-use", Subject: "carol"}}}
 	rc, out, errOut = teamRun(t, f, false, "report", "verify", p)
 	if rc != ExitOK {
@@ -95,7 +97,8 @@ func TestTeamReportFiles(t *testing.T) {
 		t.Fatalf("sent %q", c.secret)
 	}
 	lines := strings.Split(strings.TrimSpace(out), "\n")
-	if !strings.Contains(lines[0], "signed by alice") || !strings.Contains(lines[0], "3 records") || !strings.Contains(lines[0], "completeness not proven") {
+	if !strings.Contains(lines[0], "signed by alice") || !strings.Contains(lines[0], "3 records") || !strings.Contains(lines[0], "completeness not proven") ||
+		!strings.Contains(lines[0], "on 2 pages each signed by the server") {
 		t.Fatalf("header %q", lines[0])
 	}
 	var recs []string
@@ -109,7 +112,8 @@ func TestTeamReportFiles(t *testing.T) {
 	if len(recs) != 3 || !strings.Contains(recs[1], "server -> carol") || !strings.Contains(recs[1], "cd") || strings.Contains(out, "\x1b") {
 		t.Fatalf("records %q", out)
 	}
-	if !strings.Contains(out, "batch 7: lost") || !strings.Contains(out, "not proven by the chain") || !strings.Contains(out, "late-use") {
+	if !strings.Contains(out, "batch 7: lost") || !strings.Contains(out, "each proven in its batch's chain record") ||
+		!strings.Contains(out, "the server's word") || !strings.Contains(out, "late-use") {
 		t.Fatalf("alerts %q", out)
 	}
 }

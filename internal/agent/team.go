@@ -5449,8 +5449,9 @@ func ReportCounts(b []byte) (records, alerts int, logSize uint64) {
 	if err != nil {
 		return 0, 0, 0
 	}
-	records = len(body.Records)
-	for _, rb := range body.Batches {
+	recs, batches := body.Flat()
+	records = len(recs)
+	for _, rb := range batches {
 		alerts += len(rb.Alerts)
 	}
 	if ch, err := proto.UnmarshalCoSigned(body.Head); err == nil {
@@ -5477,8 +5478,8 @@ type ReportLine struct {
 }
 
 // ReportAlert is an alert, a lost or changed alert batch, or an overflow
-// count of a verified report: the server's word, signed by the report's
-// maker, not proven against the chain (client.VerifiedReport).
+// count of a verified report: an alert or a count proven in its batch's
+// chain record (T11-5), a gap the server's word (client.VerifiedReport).
 type ReportAlert struct {
 	Batch    uint64 `json:"batch"`
 	Gap      string `json:"gap,omitempty"` // "lost" or "changed"
@@ -5492,14 +5493,15 @@ type ReportAlert struct {
 }
 
 // ReportInfo is a verified report: its signer, when it was made, the
-// head's log size and the chain's size there, the records and the
-// server-reported alerts.
+// head's log size and the chain's size there, the pages the server
+// signed, the records and the alerts.
 type ReportInfo struct {
 	Signer    string        `json:"signer"`
 	SignerID  string        `json:"signer_id"`
 	Made      int64         `json:"made"`
 	LogSize   uint64        `json:"log_size"`
 	ChainSize uint64        `json:"chain_size"`
+	Pages     int           `json:"pages"`
 	Records   []ReportLine  `json:"records"`
 	Alerts    []ReportAlert `json:"alerts,omitempty"`
 }
@@ -5540,7 +5542,7 @@ func (s *Server) opTeamReportVerify(ctx context.Context, r policy.Requester, q *
 		return hex.EncodeToString(id[:])
 	}
 	out := ReportInfo{Signer: who(v.SignerName, v.Signer), SignerID: hex.EncodeToString(v.Signer[:]), Made: v.Made.Unix(),
-		LogSize: v.Head.Size, ChainSize: v.ChainSize, Records: []ReportLine{}}
+		LogSize: v.Head.Size, ChainSize: v.ChainSize, Pages: v.Pages, Records: []ReportLine{}}
 	for _, rec := range v.Records {
 		l := ReportLine{Index: rec.Index, Time: rec.Time, Kind: rec.Kind.String(), Actor: who(rec.ActorName, rec.Actor),
 			Subject: who(rec.SubjectName, rec.Subject), Scope: hw.CleanText(rec.Scope), Item: hw.CleanText(rec.ItemName), V: rec.V}

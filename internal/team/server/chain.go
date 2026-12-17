@@ -1,7 +1,9 @@
 package server
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
@@ -12,6 +14,7 @@ import (
 	"coffer/internal/team/proto"
 	"coffer/internal/team/store"
 	"coffer/internal/team/teamlog"
+	"coffer/internal/team/wire"
 )
 
 // chainIndex is the in-memory index of the server's chain records, rebuilt
@@ -168,15 +171,12 @@ func (s *Server) loadChain() error {
 	if x := &s.chainIdx; x.hasBatch {
 		b, err := s.st.AlertBatch(x.lastBatch)
 		var ab proto.AlertBatch
-		switch {
-		case err != nil:
+		if err != nil {
 			x.batchErr = fmt.Errorf("its file: %w", err)
-		case sha256.Sum256(b) != x.lastBatchDigest:
+		} else if ab, err = proto.UnmarshalAlertBatch(b); err != nil {
+			x.batchErr = fmt.Errorf("its file: %w", err)
+		} else if ab.Root() != x.lastBatchDigest {
 			x.batchErr = errors.New("its file does not match its chain record")
-		default:
-			if ab, err = proto.UnmarshalAlertBatch(b); err != nil {
-				x.batchErr = fmt.Errorf("its file: %w", err)
-			}
 		}
 		if x.batchErr == nil {
 			x.batchLog, x.batchLogOK, x.lastAlerts, x.lastExclude = ab.Log, x.lastHighOK, ab.Alerts, ab.Exclude
@@ -476,6 +476,7 @@ const recordsChunk = 256
 // admin, the alert batches in it.
 type recordsPage struct {
 	id        [32]byte
+	token     []byte // the request's cursor token (signed with the page)
 	st        *teamlog.State
 	f         chain.Filter
 	head      []byte
@@ -521,9 +522,13 @@ func (s *Server) chainRecords(ss *session, body []byte) (func() ([]byte, *proto.
 	if s.published == nil || s.pub == nil {
 		return nil, proto.Errf(proto.CodeNotFound, "chain records: no published head")
 	}
+	skip, ok := s.cursorSkip(ss.id, r.Filter, r.After, r.Token)
+	if !ok {
+		return nil, proto.Errf(proto.CodeRefused, "chain records: a cursor token this server did not give this caller for this filter")
+	}
 	size := s.chainSize(s.published)
-	p := recordsPage{id: ss.id, st: s.pub, f: r.Filter, head: proto.MarshalCoSigned(*s.published), size: size,
-		tree: s.chainTree.Snapshot(), after: r.After, skip: r.Skip, end: max(size, r.After)}
+	p := recordsPage{id: ss.id, token: r.Token, st: s.pub, f: r.Filter, head: proto.MarshalCoSigned(*s.published), size: size,
+		tree: s.chainTree.Snapshot(), after: r.After, skip: skip, end: max(size, r.After)}
 	if r.After < size && size-r.After > chainWindow {
 		p.end = r.After + chainWindow
 	}
@@ -640,27 +645,30 @@ func (s *Server) recordsPage(p recordsPage) ([]byte, *proto.Error) {
 		if i == p.after {
 			skip = int(p.skip)
 		}
-		alerts := rb.Alerts[min(skip, len(rb.Alerts)):]
+		from := min(skip, len(rb.Alerts))
+		alerts, proofs := rb.Alerts[from:], rb.Proofs[from:]
 		part := proto.ReportBatch{Index: i, Gap: rb.Gap}
 		if skip == 0 {
-			part.Overflow = rb.Overflow // with the batch's first part only
+			// The record (its proof added below) and the overflow counts
+			// go with the batch's first part only.
+			part.Record, part.Overflow, part.OverflowProof = rb.Record, rb.Overflow, rb.OverflowProof
 		}
 		if part.Gap == 0 && len(part.Overflow) == 0 && len(alerts) == 0 {
 			continue
 		}
-		if c := part.Size(); full(c) {
-			out.Next, out.NextSkip, cut = i, uint32(skip), true
+		if c := part.Size() + maxPathBytes; full(c) {
+			out.Next, out.Token, cut = i, s.cursorToken(p.id, p.f, i, uint32(skip)), true
 			break
 		} else {
 			used += c
 		}
 		for k, a := range alerts {
-			cost := 4 + len(a.Marshal())
+			cost := 4 + len(a.Marshal()) + proto.BatchProofSize
 			if full(cost) {
-				out.Next, out.NextSkip, cut = i, uint32(skip+k), true
+				out.Next, out.Token, cut = i, s.cursorToken(p.id, p.f, i, uint32(skip+k)), true
 				break
 			}
-			part.Alerts = append(part.Alerts, a)
+			part.Alerts, part.Proofs = append(part.Alerts, a), append(part.Proofs, proofs[k])
 			n, used = n+1, used+cost
 		}
 		// A part cut before its first alert is left to the next page
@@ -682,7 +690,88 @@ func (s *Server) recordsPage(p recordsPage) ([]byte, *proto.Error) {
 		}
 		out.Records[j].Proof = proof
 	}
+	for j := range out.Batches {
+		if len(out.Batches[j].Record) == 0 {
+			continue
+		}
+		proof, err := p.tree.InclusionProof(out.Batches[j].Index, p.size)
+		if err != nil {
+			return nil, proto.Errf(proto.CodeInternal, "chain records: %v", err)
+		}
+		out.Batches[j].RecordProof = proof
+	}
+	// The log node signs the page with its request (T11-6): a report
+	// carries the signatures, so its pages chain from the first to the
+	// last, each as the server served it.
+	sum := proto.PageSummary(p.st.TeamID, p.id, p.f, p.head, p.after, p.token, out.Page())
+	out.Sig = wire.Sign(s.cfg.NodeKey, proto.DomainReportPage, sum).Sig
 	return out.Marshal(), nil
+}
+
+// cursorKey is the key of report cursor tokens: derived from the node
+// key, so a token outlives a restart.
+func (s *Server) cursorKey() []byte {
+	k := sha256.Sum256(append([]byte("coffer report cursor\x00"), s.cfg.NodeKey.Seed()...))
+	return k[:]
+}
+
+// cursorBind is what a cursor token is bound to: the caller, the filter
+// and the batch's index.
+func cursorBind(id [32]byte, f chain.Filter, after uint64) []byte {
+	var e wire.Enc
+	e.Fixed(id[:])
+	f.Encode(&e)
+	e.U64(after)
+	return e.Out()
+}
+
+// cursorToken is the opaque token of skip alerts read of batch after
+// (Minor 4): U32 skip masked ‖ a 16-byte tag, both keyed MACs of the
+// caller, the filter and after, so the caller can neither read nor make
+// one, nor use one for another filter, batch or member. Skip 0 is the
+// empty token.
+func (s *Server) cursorToken(id [32]byte, f chain.Filter, after uint64, skip uint32) []byte {
+	if skip == 0 {
+		return nil
+	}
+	bind := cursorBind(id, f, after)
+	pad := cursorMAC(s.cursorKey(), "pad", bind, nil)
+	var sk [4]byte
+	binary.BigEndian.PutUint32(sk[:], skip)
+	tag := cursorMAC(s.cursorKey(), "tag", bind, sk[:])
+	out := make([]byte, 0, proto.CursorTokenSize)
+	for j := range 4 {
+		out = append(out, sk[j]^pad[j])
+	}
+	return append(out, tag[:16]...)
+}
+
+// cursorSkip opens token (cursorToken): 0 for the empty token; false for
+// one this server did not make for this caller, filter and index.
+func (s *Server) cursorSkip(id [32]byte, f chain.Filter, after uint64, token []byte) (uint32, bool) {
+	if len(token) == 0 {
+		return 0, true
+	}
+	if len(token) != proto.CursorTokenSize {
+		return 0, false
+	}
+	bind := cursorBind(id, f, after)
+	pad := cursorMAC(s.cursorKey(), "pad", bind, nil)
+	var sk [4]byte
+	for j := range 4 {
+		sk[j] = token[j] ^ pad[j]
+	}
+	tag := cursorMAC(s.cursorKey(), "tag", bind, sk[:])
+	skip := binary.BigEndian.Uint32(sk[:])
+	return skip, skip > 0 && hmac.Equal(tag[:16], token[4:])
+}
+
+func cursorMAC(key []byte, label string, bind, extra []byte) []byte {
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte(label))
+	m.Write(bind)
+	m.Write(extra)
+	return m.Sum(nil)
 }
 
 // judgeRecords reads the records at chunk (without s.mu) and returns
@@ -724,7 +813,7 @@ func (s *Server) judgeRecords(p recordsPage, chunk []uint64) (map[uint64][]byte,
 // CodeInternal (the page is asked again).
 func (s *Server) reportBatch(p recordsPage, i uint64) (proto.ReportBatch, *proto.Error) {
 	rb := proto.ReportBatch{Index: i}
-	ab, err := s.alertBatchOf(i)
+	ab, bt, err := s.alertBatchTree(i)
 	switch {
 	case (errors.Is(err, store.ErrNotFound) || errors.Is(err, errBatchChanged) || errors.Is(err, store.ErrCorrupt)) && !p.teamAdmin:
 		return rb, nil // a gap is the team admins' (Minor 4): a batch's being tells a scope admin of other scopes' alerts
@@ -737,6 +826,10 @@ func (s *Server) reportBatch(p recordsPage, i uint64) (proto.ReportBatch, *proto
 	case err != nil:
 		return rb, internal("chain records", err)
 	}
+	// Each alert served with its proof in the batch's commitment, the
+	// batch with its record (T11-5): what the caller learns of the rest is
+	// the record (the batch's High and root) and the proofs' hashes.
+	slots, of, _ := ab.Slots()
 	for j, a := range ab.Alerts {
 		var ex [][32]byte
 		if ab.Exclude != nil {
@@ -744,14 +837,18 @@ func (s *Server) reportBatch(p recordsPage, i uint64) (proto.ReportBatch, *proto
 		}
 		if reportSees(p, a, ex) && proto.AlertMatches(p.f, a) {
 			rb.Alerts = append(rb.Alerts, a)
+			rb.Proofs = append(rb.Proofs, ab.Prove(bt.tree, slots[j]))
 		}
 	}
 	// The overflow counts (unscoped: team admins only) go with a batch the
 	// report holds alerts of, never alone: a filter selects no count
 	// (Minor 4), and a batch sent for its counts alone would show where
 	// the batches are.
-	if p.teamAdmin && len(rb.Alerts) > 0 {
-		rb.Overflow = ab.Overflow
+	if p.teamAdmin && len(rb.Alerts) > 0 && len(ab.Overflow) > 0 {
+		rb.Overflow, rb.OverflowProof = ab.Overflow, ab.Prove(bt.tree, of)
+	}
+	if len(rb.Alerts) > 0 {
+		rb.Record = bt.leaf
 	}
 	return rb, nil
 }

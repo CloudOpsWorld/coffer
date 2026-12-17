@@ -1143,6 +1143,7 @@ type pagedRecords struct {
 	recs    []chain.Record
 	batches []proto.ReportBatch
 	pages   [][]byte
+	roots   map[uint64][32]byte // each batch's root, from its record
 }
 
 // kinds is the records' kinds, in order.
@@ -1165,7 +1166,9 @@ func (p pagedRecords) alerts() []proto.Alert {
 
 // chainRecordsOf pages through id's ChainRecords answer for flt from the
 // start, checking each page: the head decodes, every proof verifies at
-// its chain reference, indices ascend across pages, and the cursor moves.
+// its chain reference, the log node signed the page with its request
+// (T11-6), every alert is proven in its batch's record (T11-5), indices
+// ascend across pages, and the cursor moves.
 func (f *fx) chainRecordsOf(id *identity.Identity, flt chain.Filter) pagedRecords {
 	f.t.Helper()
 	var out pagedRecords
@@ -1200,11 +1203,45 @@ func (f *fx) chainRecordsOf(id *identity.Identity, flt chain.Filter) pagedRecord
 			}
 			out.idx, out.recs = append(out.idx, r.Index), append(out.recs, rec)
 		}
+		sum := proto.PageSummary(f.s.pub.TeamID, kid(id), flt, l.Head, q.After, q.Token, l.Page())
+		if err := (wire.Signed{Alg: wire.AlgEd25519, Signer: f.s.nodeID, Domain: proto.DomainReportPage, Body: sum, Sig: l.Sig}).Verify(f.s.cfg.NodeKey.Public().(ed25519.PublicKey)); err != nil {
+			f.t.Fatalf("page signature: %v", err)
+		}
 		for _, b := range l.Batches {
-			if n := len(out.batches); n > 0 && out.batches[n-1].Index == b.Index {
-				out.batches[n-1].Alerts = append(out.batches[n-1].Alerts, b.Alerts...)
-				if b.Overflow != nil || b.Gap != 0 {
-					f.t.Fatalf("batch %d's second part carries counts or a gap", b.Index)
+			continued := len(out.batches) > 0 && out.batches[len(out.batches)-1].Index == b.Index
+			var root [32]byte
+			switch {
+			case b.Gap != 0:
+			case continued:
+				root = out.roots[b.Index]
+			default:
+				if err := merkle.VerifyInclusion(b.Index, ref.Size, chain.LeafHash(b.Record), b.RecordProof, ref.Root); err != nil {
+					f.t.Fatalf("batch %d's record: %v", b.Index, err)
+				}
+				rec, err := chain.Unmarshal(b.Record)
+				if err != nil || rec.Kind != chain.KindAlertBatch {
+					f.t.Fatalf("batch %d's record: %+v %v", b.Index, rec, err)
+				}
+				root = rec.Digest
+				if out.roots == nil {
+					out.roots = map[uint64][32]byte{}
+				}
+				out.roots[b.Index] = root
+			}
+			for k, a := range b.Alerts {
+				if err := b.Proofs[k].Verify(proto.AlertLeaf(b.Proofs[k].Salt, a), root); err != nil {
+					f.t.Fatalf("batch %d alert %d: %v", b.Index, k, err)
+				}
+			}
+			if len(b.Overflow) > 0 {
+				if err := b.OverflowProof.Verify(proto.OverflowLeaf(b.OverflowProof.Salt, b.Overflow), root); err != nil {
+					f.t.Fatalf("batch %d's counts: %v", b.Index, err)
+				}
+			}
+			if continued {
+				out.batches[len(out.batches)-1].Alerts = append(out.batches[len(out.batches)-1].Alerts, b.Alerts...)
+				if b.Overflow != nil || b.Gap != 0 || len(b.Record) != 0 {
+					f.t.Fatalf("batch %d's second part carries counts, a gap or a record", b.Index)
 				}
 				continue
 			}
@@ -1213,10 +1250,10 @@ func (f *fx) chainRecordsOf(id *identity.Identity, flt chain.Filter) pagedRecord
 		if !l.More {
 			return out
 		}
-		if l.Next < q.After || l.Next == q.After && l.NextSkip <= q.Skip {
-			f.t.Fatalf("the cursor does not move: %d/%d after %d/%d", l.Next, l.NextSkip, q.After, q.Skip)
+		if l.Next < q.After || l.Next == q.After && bytes.Equal(l.Token, q.Token) {
+			f.t.Fatalf("the cursor does not move: %d after %d", l.Next, q.After)
 		}
-		q.After, q.Skip = l.Next, l.NextSkip
+		q.After, q.Token = l.Next, l.Token
 	}
 	f.t.Fatal("pages do not end")
 	return out
@@ -1483,6 +1520,63 @@ func TestChainRecordsBatchAlerts(t *testing.T) {
 	}
 	if got := notes(f.chainRecordsOf(f.m1, chain.Filter{By: chain.ByScope, Scope: "eng"})); len(got) != 0 {
 		t.Fatalf("ops admin, scope eng: %v", got)
+	}
+}
+
+// TestChainRecordsCursorToken (Minor 4): a page cut inside a batch
+// gives an opaque token, which opens only for its caller, filter and
+// batch: another member's, another filter's, another batch's or an edited
+// token is refused; and each batch file has its own random seed.
+func TestChainRecordsCursorToken(t *testing.T) {
+	f := settingsFx(t)
+	var alerts []proto.Alert
+	for i := range 300 {
+		alerts = append(alerts, proto.Alert{Rule: proto.RuleDecoy, Scope: "ops", Subject: [32]byte{byte(i), byte(i >> 8), 1}, Item: [16]byte{9}, Count: 1})
+	}
+	b := f.batchOf(alerts)
+	b2 := f.batchOf(alerts[:1])
+	f.publishChain()
+	flt := chain.Filter{By: chain.ByItem, Item: [16]byte{9}}
+	q := proto.ChainRecordsReq{Filter: flt}
+	var l proto.ChainRecordList
+	for {
+		var err error
+		l, err = proto.UnmarshalChainRecordList(f.ok(f.sess(f.f1), proto.TypeChainRecords, q.Marshal()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(l.Token) > 0 || !l.More {
+			break
+		}
+		q.After = l.Next
+	}
+	if l.Next != b || len(l.Token) != proto.CursorTokenSize {
+		t.Fatalf("no cut inside batch %d: next %d, token %x", b, l.Next, l.Token)
+	}
+	good := proto.ChainRecordsReq{Filter: flt, After: l.Next, Token: l.Token}
+	f.ok(f.sess(f.f1), proto.TypeChainRecords, good.Marshal())
+	edited := good
+	edited.Token = append([]byte{}, good.Token...)
+	edited.Token[0] ^= 1
+	for name, c := range map[string]struct {
+		id *identity.Identity
+		q  proto.ChainRecordsReq
+	}{
+		"another member": {f.f2, good},
+		"another filter": {f.f1, proto.ChainRecordsReq{Filter: chain.Filter{By: chain.ByScope, Scope: "ops"}, After: good.After, Token: good.Token}},
+		"another batch":  {f.f1, proto.ChainRecordsReq{Filter: flt, After: b2, Token: good.Token}},
+		"edited":         {f.f1, edited},
+	} {
+		t.Log(name)
+		f.refused(f.sess(c.id), proto.TypeChainRecords, c.q.Marshal(), proto.CodeRefused)
+	}
+	seeds := map[[32]byte]bool{}
+	for _, i := range []uint64{b, b2} {
+		ab, err := f.s.alertBatchOf(i)
+		if err != nil || ab.Seed == ([32]byte{}) || seeds[ab.Seed] {
+			t.Fatalf("batch %d: seed %x %v", i, ab.Seed, err)
+		}
+		seeds[ab.Seed] = true
 	}
 }
 

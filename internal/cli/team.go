@@ -2576,7 +2576,7 @@ func teamReport(e *Env, args []string) error {
 	n, alerts, size := agent.ReportCounts(rep)
 	fmt.Fprintf(e.Stdout, "%d records, head size %d, signed by you: %s (readable only by you).\n", n, size, *out)
 	if alerts > 0 {
-		fmt.Fprintf(e.Stdout, "It also holds %d alerts about members, as the server reported them.\n", alerts)
+		fmt.Fprintf(e.Stdout, "It also holds %d alerts about members, each proven in its batch's chain record.\n", alerts)
 	}
 	return nil
 }
@@ -2605,10 +2605,10 @@ func teamReportVerify(e *Env, args []string) error {
 	if _, err := teamDo(e, "team-report-verify", nil, b, &info); err != nil {
 		return err
 	}
-	fmt.Fprintf(e.Stdout, "Report signed by %s (key %s) on %s, at log size %d (chain size %d): %d records, each proven in the chain "+
-		"(the server's selection: completeness not proven).\n",
+	fmt.Fprintf(e.Stdout, "Report signed by %s (key %s) on %s, at log size %d (chain size %d): %d records, each proven in the chain, "+
+		"on %d pages each signed by the server (the server's selection: completeness not proven).\n",
 		clean(info.Signer), clean(info.SignerID), time.Unix(info.Made, 0).Local().Format(time.RFC3339), info.LogSize, info.ChainSize,
-		len(info.Records))
+		len(info.Records), info.Pages)
 	if len(info.Records) > 0 {
 		tw := tabwriter.NewWriter(e.Stdout, 0, 4, 2, ' ', 0)
 		fmt.Fprintln(tw, "TIME\tKIND\tACTOR\tSCOPE\tITEM\tV\tGRANT")
@@ -2631,7 +2631,7 @@ func teamReportVerify(e *Env, args []string) error {
 		tw.Flush()
 	}
 	if len(info.Alerts) > 0 {
-		fmt.Fprintln(e.Stdout, "Alerts about members, as the server reported them (signed by the report's maker, not proven by the chain):")
+		fmt.Fprintln(e.Stdout, "Alerts about members, each proven in its batch's chain record (a lost or changed batch is the server's word):")
 		for _, a := range info.Alerts {
 			switch {
 			case a.Gap != "":

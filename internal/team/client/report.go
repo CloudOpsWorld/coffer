@@ -24,10 +24,14 @@ import (
 // this vault verified: no trust in the server.
 //
 // The alert batches a report holds (the alerts about members its maker
-// may see, the batches whose file was lost or changed, the overflow
-// counts) are the server's word, signed by the report's maker: a batch's
-// chain record commits to the whole batch, which no member gets, so they
-// are not proven against the chain. VerifyReport returns them apart.
+// may see, the overflow counts) are each proven in their batch's
+// commitment, whose root the batch's chain record holds (proto.BatchProof,
+// T11-5); a batch whose file was lost or changed (a gap) is the server's
+// word. Every page is signed by the log node with its request
+// (DomainReportPage, T11-6) and kept in the report, so the pages chain
+// from the first to the last as the server served them: a record left
+// out is the server's doing or the maker's, and which can be told.
+// Completeness is not proven: the server chooses what it serves.
 
 var (
 	// ErrReportTooLarge: the report would hold more than
@@ -51,7 +55,7 @@ var (
 const maxReportRestarts = 3
 
 // maxReportPages bounds the pages of one read (each moves the cursor on).
-const maxReportPages = 1 << 16
+const maxReportPages = proto.MaxReportPages
 
 // errHeadMoved: a page named another head than the first page's.
 var errHeadMoved = errors.New("team: the server's head moved during the report")
@@ -135,15 +139,13 @@ func anyAdmin(st *teamlog.State, id [32]byte) bool {
 }
 
 // readReport reads every page of f's records at one head (errHeadMoved
-// when a page names another).
+// when a page names another), checking each as VerifyReport will
+// (pageChain) against the log nodes of the log this vault verified.
 func (c *Client) readReport(s *session, b snapshot, f chain.Filter, limit int) (proto.ReportBody, error) {
 	out := proto.ReportBody{TeamID: c.cfg.TeamID, Requester: c.cfg.Keys.KeyID(), Filter: f, Made: c.Now().Unix()}
-	var ref chain.Ref
+	var pc *pageChain
 	q := proto.ChainRecordsReq{Filter: f}
-	n, size := 0, 0
-	refuse := func(format string, a ...any) error {
-		return fmt.Errorf("%w: the server's report page %s", ErrRefused, fmt.Sprintf(format, a...))
-	}
+	size := 0
 	for range maxReportPages {
 		raw, err := s.call(proto.TypeChainRecords, q.Marshal())
 		if err != nil {
@@ -151,7 +153,7 @@ func (c *Client) readReport(s *session, b snapshot, f chain.Filter, limit int) (
 		}
 		l, err := proto.UnmarshalChainRecordList(raw)
 		if err != nil {
-			return out, refuse("is malformed: %v", err)
+			return out, fmt.Errorf("%w: the server's report page is malformed: %v", ErrRefused, err)
 		}
 		if out.Head == nil {
 			ch, err := proto.UnmarshalCoSigned(l.Head)
@@ -161,53 +163,129 @@ func (c *Client) readReport(s *session, b snapshot, f chain.Filter, limit int) (
 			if err := c.acceptReportHead(b, ch); err != nil {
 				return out, err
 			}
-			out.Head, ref = l.Head, logChainRef(ch.Head, c.cfg.TeamID)
+			out.Head = l.Head
+			pc = newPageChain(out, logChainRef(ch.Head, c.cfg.TeamID), b.st.Nodes)
 		} else if !bytes.Equal(l.Head, out.Head) {
 			return out, errHeadMoved
 		}
-		for _, r := range l.Records {
-			if r.Index < q.After || len(out.Records) > 0 && r.Index <= out.Records[len(out.Records)-1].Index {
-				return out, refuse("repeats a record or goes back (%d)", r.Index)
-			}
-			if _, err := checkReportRecord(r, ref, f); err != nil {
-				return out, refuse("%v", err)
-			}
-			out.Records = append(out.Records, r)
-			n, size = n+1, size+8+4+len(r.Leaf)+2+32*len(r.Proof)
+		pg := l.Page()
+		if err := pc.add(pg); err != nil {
+			return out, fmt.Errorf("%w: the server's report page %v", ErrRefused, err)
 		}
-		for _, rb := range l.Batches {
-			if err := checkReportBatch(rb, ref, f, c.cfg.TeamID); err != nil {
-				return out, refuse("%v", err)
-			}
-			last := len(out.Batches) - 1
-			switch {
-			case rb.Index == q.After && q.Skip > 0: // the rest of a batch begun on the last page
-				if last < 0 || out.Batches[last].Index != rb.Index || rb.Gap != 0 || rb.Overflow != nil {
-					return out, refuse("goes on with batch %d wrongly", rb.Index)
-				}
-				out.Batches[last].Alerts = append(out.Batches[last].Alerts, rb.Alerts...)
-			case rb.Index < q.After || last >= 0 && rb.Index <= out.Batches[last].Index:
-				return out, refuse("repeats an alert batch or goes back (%d)", rb.Index)
-			default:
-				out.Batches = append(out.Batches, rb)
-			}
-			n, size = n+len(rb.Alerts), size+rb.Size()
-		}
-		if n > maxReportRecords || size > limit {
+		out.Pages = append(out.Pages, pg)
+		size += len(pg.Entries()) + 9 + 4 + len(pg.Token) + 4 + len(pg.Sig)
+		if pc.n > maxReportRecords || size > limit {
 			return out, ErrReportTooLarge
 		}
 		if !l.More {
-			if l.Next != ref.Size {
-				return out, refuse("ends at %d, not at the head's chain size %d", l.Next, ref.Size)
+			if err := pc.done(); err != nil {
+				return out, fmt.Errorf("%w: the server's report page %v", ErrRefused, err)
 			}
 			return out, nil
 		}
-		if l.Next > ref.Size || l.Next < q.After || l.Next == q.After && l.NextSkip <= q.Skip {
-			return out, refuse("does not move on (%d/%d after %d/%d)", l.Next, l.NextSkip, q.After, q.Skip)
-		}
-		q.After, q.Skip = l.Next, l.NextSkip
+		q.After, q.Token = l.Next, l.Token
 	}
 	return out, fmt.Errorf("%w: the server's report runs past %d pages", ErrRefused, maxReportPages)
+}
+
+// pageChain checks a report's pages in order (readReport as it reads
+// them, VerifyReport from the report): each signed by one of nodes (the
+// log nodes at the head's size) under DomainReportPage with its request
+// (the last page's cursor: the first page's the start), its records and
+// batches each in order (checkReportRecord, checkReportBatch: every
+// alert proven, T11-5), the cursor moving on, and (done) the last page
+// ending the chain at the head's size with More unset. It keeps the
+// records and the batches (a batch over pages merged), and counts the
+// records and alerts (n).
+type pageChain struct {
+	body    proto.ReportBody
+	ref     chain.Ref
+	nodes   []teamlog.Node
+	after   uint64
+	token   []byte
+	ended   bool
+	n       int
+	lastRec int64
+	records []proto.ChainLeaf
+	recs    []chain.Record
+	batches []proto.ReportBatch
+	root    [32]byte // the last batch's root
+}
+
+func newPageChain(body proto.ReportBody, ref chain.Ref, nodes []teamlog.Node) *pageChain {
+	return &pageChain{body: body, ref: ref, nodes: nodes, lastRec: -1}
+}
+
+func (pc *pageChain) add(p proto.ReportPage) error {
+	if pc.ended {
+		return errors.New("goes on after the last page")
+	}
+	sum := proto.PageSummary(pc.body.TeamID, pc.body.Requester, pc.body.Filter, pc.body.Head, pc.after, pc.token, p)
+	signed := false
+	for _, nd := range pc.nodes {
+		sg := wire.Signed{Alg: wire.AlgEd25519, Signer: wire.KeyID(nd.Key), Domain: proto.DomainReportPage, Body: sum, Sig: p.Sig}
+		if sg.Verify(nd.Key) == nil {
+			signed = true
+			break
+		}
+	}
+	if !signed {
+		return fmt.Errorf("after %d is not signed by a log node with its request", pc.after)
+	}
+	for _, r := range p.Records {
+		if r.Index < pc.after || int64(r.Index) <= pc.lastRec {
+			return fmt.Errorf("repeats a record or goes back (%d)", r.Index)
+		}
+		rec, err := checkReportRecord(r, pc.ref, pc.body.Filter)
+		if err != nil {
+			return err
+		}
+		pc.records, pc.recs, pc.lastRec = append(pc.records, r), append(pc.recs, rec), int64(r.Index)
+		pc.n++
+	}
+	for _, rb := range p.Batches {
+		last := len(pc.batches) - 1
+		if rb.Index == pc.after && len(pc.token) > 0 { // the rest of a batch begun on the last page
+			if last < 0 || pc.batches[last].Index != rb.Index || rb.Gap != 0 || len(rb.Record) != 0 || rb.Overflow != nil {
+				return fmt.Errorf("goes on with batch %d wrongly", rb.Index)
+			}
+			if err := checkBatchAlerts(rb, pc.root, pc.ref, pc.body.Filter, pc.body.TeamID); err != nil {
+				return err
+			}
+			pc.batches[last].Alerts = append(pc.batches[last].Alerts, rb.Alerts...)
+			pc.batches[last].Proofs = append(pc.batches[last].Proofs, rb.Proofs...)
+		} else {
+			if rb.Index < pc.after || last >= 0 && rb.Index <= pc.batches[last].Index {
+				return fmt.Errorf("repeats an alert batch or goes back (%d)", rb.Index)
+			}
+			root, err := checkReportBatch(rb, pc.ref, pc.body.Filter, pc.body.TeamID)
+			if err != nil {
+				return err
+			}
+			rb.Alerts, rb.Proofs = slices.Clone(rb.Alerts), slices.Clone(rb.Proofs)
+			pc.batches, pc.root = append(pc.batches, rb), root
+		}
+		pc.n += len(rb.Alerts)
+	}
+	switch {
+	case !p.More:
+		if p.Next != pc.ref.Size {
+			return fmt.Errorf("ends at %d, not at the head's chain size %d", p.Next, pc.ref.Size)
+		}
+		pc.ended = true
+	case p.Next > pc.ref.Size || p.Next < pc.after || p.Next == pc.after && bytes.Equal(p.Token, pc.token):
+		return fmt.Errorf("does not move on (%d after %d)", p.Next, pc.after)
+	}
+	pc.after, pc.token = p.Next, p.Token
+	return nil
+}
+
+// done reports whether the pages ended (the last with More unset).
+func (pc *pageChain) done() error {
+	if !pc.ended {
+		return errors.New("ends before its last page")
+	}
+	return nil
 }
 
 // acceptReportHead checks ch as Sync checks the newest head, at the log
@@ -255,15 +333,50 @@ func checkReportRecord(r proto.ChainLeaf, ref chain.Ref, f chain.Filter) (chain.
 	return rec, nil
 }
 
-// checkReportBatch checks one alert batch of a report: below ref's size,
-// and each alert of team, sent in this batch and selected by f.
-func checkReportBatch(rb proto.ReportBatch, ref chain.Ref, f chain.Filter, team [16]byte) error {
+// checkReportBatch checks the first part of one alert batch of a report
+// and returns the batch's root: below ref's size; a gap holds nothing
+// (and is the server's word); else its record is included at ref at its
+// index, an alert batch record whose body's digest is the record's, and
+// every alert and the overflow counts are proven against that root
+// (checkBatchAlerts).
+func checkReportBatch(rb proto.ReportBatch, ref chain.Ref, f chain.Filter, team [16]byte) ([32]byte, error) {
 	if rb.Index >= ref.Size {
-		return fmt.Errorf("alert batch %d is past the head's chain (%d records)", rb.Index, ref.Size)
+		return [32]byte{}, fmt.Errorf("alert batch %d is past the head's chain (%d records)", rb.Index, ref.Size)
 	}
-	for _, a := range rb.Alerts {
+	if rb.Gap != 0 {
+		return [32]byte{}, nil // nothing to prove: the decoder left it empty
+	}
+	if err := merkle.VerifyInclusion(rb.Index, ref.Size, chain.LeafHash(rb.Record), rb.RecordProof, ref.Root); err != nil {
+		return [32]byte{}, fmt.Errorf("alert batch %d: its record's inclusion proof: %v", rb.Index, err)
+	}
+	rec, err := chain.Unmarshal(rb.Record)
+	if err != nil || rec.Kind != chain.KindAlertBatch {
+		return [32]byte{}, fmt.Errorf("alert batch %d: its record is not an alert batch's", rb.Index)
+	}
+	body, err := proto.UnmarshalAlertBatchRecord(rec.Body)
+	if err != nil || body.Digest != rec.Digest {
+		return [32]byte{}, fmt.Errorf("alert batch %d: its record's body does not hold its digest", rb.Index)
+	}
+	if len(rb.Overflow) > 0 {
+		if err := rb.OverflowProof.Verify(proto.OverflowLeaf(rb.OverflowProof.Salt, rb.Overflow), rec.Digest); err != nil {
+			return [32]byte{}, fmt.Errorf("alert batch %d: its overflow counts are not proven: %v", rb.Index, err)
+		}
+	}
+	return rec.Digest, checkBatchAlerts(rb, rec.Digest, ref, f, team)
+}
+
+// checkBatchAlerts checks each alert of a batch part: of team, sent in
+// this batch, selected by f, and proven against the batch's root.
+func checkBatchAlerts(rb proto.ReportBatch, root [32]byte, ref chain.Ref, f chain.Filter, team [16]byte) error {
+	if len(rb.Proofs) != len(rb.Alerts) {
+		return fmt.Errorf("alert batch %d: %d proofs for %d alerts", rb.Index, len(rb.Proofs), len(rb.Alerts))
+	}
+	for k, a := range rb.Alerts {
 		if a.TeamID != team || a.Chain != rb.Index || !proto.AlertMatches(f, a) {
 			return fmt.Errorf("alert batch %d holds an alert the filter does not select", rb.Index)
+		}
+		if err := rb.Proofs[k].Verify(proto.AlertLeaf(rb.Proofs[k].Salt, a), root); err != nil {
+			return fmt.Errorf("alert batch %d: alert %d is not proven in its batch: %v", rb.Index, k, err)
 		}
 	}
 	return nil
@@ -281,9 +394,11 @@ type ReportRecord struct {
 // VerifiedReport is a report VerifyReport accepted: who signed it (an
 // admin at the head's log size) and when (its own clock), the filter, the
 // head it was read at and the chain's size there, and the records, each
-// proven in that chain. Batches are the server's word, signed by the
-// report's maker, not proven (see Report): alerts with their batch's
-// index (Alert.Chain), gaps and overflow counts.
+// proven in that chain. Batches are the alerts with their batch's index
+// (Alert.Chain) and the overflow counts, each proven in its batch's
+// record (T11-5), and the gaps (the server's word). Pages is how many
+// pages the server signed (T11-6). That the server served all it should
+// have is not proven.
 type VerifiedReport struct {
 	Signer     [32]byte
 	SignerName string
@@ -293,6 +408,7 @@ type VerifiedReport struct {
 	ChainSize  uint64
 	Records    []ReportRecord
 	Batches    []proto.ReportBatch
+	Pages      int
 }
 
 // VerifyReport checks a report (Report's output) offline, trusting no
@@ -305,8 +421,11 @@ type VerifiedReport struct {
 // witnesses: the role history's signer set, T11-4); it was not made before
 // its head (MaxHeadSkew allowed);
 // the signer was an admin (a team admin, or an admin of a scope) at the
-// head's log size, by the role history; every record's inclusion proof
-// verifies at the head's chain reference, and the filter selects every
+// head's log size, by the role history; every page is signed by a log
+// node at that size with its request, the pages chaining from the start
+// to the head's chain size (T11-6); every record's inclusion proof
+// verifies at the head's chain reference, every alert and overflow count
+// is proven in its batch's record (T11-5), and the filter selects every
 // record and every alert.
 func (c *Client) VerifyReport(b []byte) (VerifiedReport, error) {
 	refuse := func(format string, a ...any) (VerifiedReport, error) {
@@ -367,20 +486,21 @@ func (c *Client) VerifyReport(b []byte) (VerifiedReport, error) {
 	}
 	out := VerifiedReport{Signer: sg.Signer, SignerName: members[sg.Signer], Filter: body.Filter, Made: time.Unix(body.Made, 0),
 		Head: ch.Head, ChainSize: ref.Size}
-	for _, r := range body.Records {
-		rec, err := checkReportRecord(r, ref, body.Filter)
-		if err != nil {
-			return refuse("%v", err)
+	pc := newPageChain(body, ref, signers.Nodes)
+	for k, p := range body.Pages {
+		if err := pc.add(p); err != nil {
+			return refuse("page %d %v", k+1, err)
 		}
+	}
+	if err := pc.done(); err != nil {
+		return refuse("%v", err)
+	}
+	for j, r := range pc.records {
+		rec := pc.recs[j]
 		out.Records = append(out.Records, ReportRecord{Index: r.Index, Record: rec, ActorName: name(rec.Actor),
 			SubjectName: name(rec.Subject), ItemName: names[rec.Item]})
 	}
-	for _, rb := range body.Batches {
-		if err := checkReportBatch(rb, ref, body.Filter, c.cfg.TeamID); err != nil {
-			return refuse("%v", err)
-		}
-	}
-	out.Batches = body.Batches
+	out.Batches, out.Pages = pc.batches, len(body.Pages)
 	return out, nil
 }
 

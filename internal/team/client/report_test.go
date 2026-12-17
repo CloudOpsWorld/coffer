@@ -15,6 +15,7 @@ import (
 	"coffer/internal/team/items"
 	"coffer/internal/team/merkle"
 	"coffer/internal/team/proto"
+	"coffer/internal/team/server"
 	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
 )
@@ -127,9 +128,9 @@ func TestReportTampered(t *testing.T) {
 		t.Fatal(err)
 	}
 	alice := tm.ids["alice"].Sign
-	flip := func(b *proto.ReportBody) { b.Records[1].Leaf[len(b.Records[1].Leaf)-1] ^= 1 }
-	remove := func(b *proto.ReportBody) { b.Records = slices.Delete(b.Records, 1, 2) }
-	cut := func(b *proto.ReportBody) { b.Records[1].Proof = b.Records[1].Proof[:len(b.Records[1].Proof)-1] }
+	flip := func(b *proto.ReportBody) { r := b.Pages[0].Records; r[1].Leaf[len(r[1].Leaf)-1] ^= 1 }
+	remove := func(b *proto.ReportBody) { b.Pages[0].Records = slices.Delete(b.Pages[0].Records, 1, 2) }
+	cut := func(b *proto.ReportBody) { r := b.Pages[0].Records; r[1].Proof = r[1].Proof[:len(r[1].Proof)-1] }
 	fewer := func(b *proto.ReportBody) {
 		ch, err := proto.UnmarshalCoSigned(b.Head)
 		if err != nil {
@@ -152,6 +153,9 @@ func TestReportTampered(t *testing.T) {
 		"flipped, signed again":        signedReport(t, rep, alice, flip),
 		"flipped":                      unsigned(flip),
 		"removed":                      unsigned(remove),
+		"removed, signed again":        signedReport(t, rep, alice, remove), // the server's page signature
+		"page signature flipped":       signedReport(t, rep, alice, func(b *proto.ReportBody) { b.Pages[0].Sig[0] ^= 1 }),
+		"no pages":                     signedReport(t, rep, alice, func(b *proto.ReportBody) { b.Pages = nil }),
 		"proof cut, signed again":      signedReport(t, rep, alice, cut),
 		"proof cut":                    unsigned(cut),
 		"signature replaced":           replaced,
@@ -456,5 +460,229 @@ func TestReportTamperedQuorum2(t *testing.T) {
 	}
 	if _, err := tm.cl["bob"].VerifyReport(signedReport(t, rep, tm.ids["alice"].Sign, fewer)); !errors.Is(err, ErrHead) {
 		t.Fatalf("one witness of two: %v", err)
+	}
+}
+
+// pagesReport is a report by alice of her own events, over two pages at
+// least, and the team.
+func pagesReport(t *testing.T) (*team, []byte) {
+	t.Helper()
+	tm := newTeam(t)
+	alice := tm.cl["alice"]
+	for i := range proto.MaxChainPage + 20 {
+		if err := alice.PostAudit(ctx(t), AuditEvent{Kind: "note", Time: int64(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tm.cover()
+	tm.syncAll()
+	rep, err := alice.Report(ctx(t), chain.Filter{By: chain.ByMember, Member: tm.kid("alice")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tm, rep
+}
+
+// TestReportPagesSigned (T11-6): a report keeps the server's pages, each
+// signed by the log node with its request, and VerifyReport chains them:
+// a page dropped (the first, the last, or one between), two pages
+// swapped, a record removed from a page, a page's More or cursor
+// changed, or a page signed by another key, is refused even when the
+// maker signs the report again; the verified report counts its pages.
+func TestReportPagesSigned(t *testing.T) {
+	tm, rep := pagesReport(t)
+	bob := tm.cl["bob"]
+	v, err := bob.VerifyReport(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Pages < 2 || len(v.Records) < proto.MaxChainPage+20 {
+		t.Fatalf("%d pages, %d records", v.Pages, len(v.Records))
+	}
+	alice := tm.ids["alice"].Sign
+	_, stranger, _ := ed25519.GenerateKey(nil)
+	for name, edit := range map[string]func(b *proto.ReportBody){
+		"first page dropped": func(b *proto.ReportBody) { b.Pages = b.Pages[1:] },
+		"last page dropped":  func(b *proto.ReportBody) { b.Pages = b.Pages[:len(b.Pages)-1] },
+		"pages swapped":      func(b *proto.ReportBody) { b.Pages[0], b.Pages[1] = b.Pages[1], b.Pages[0] },
+		"page repeated":      func(b *proto.ReportBody) { b.Pages = append(b.Pages[:1], b.Pages...) },
+		"a record removed":   func(b *proto.ReportBody) { b.Pages[1].Records = b.Pages[1].Records[1:] },
+		"more unset":         func(b *proto.ReportBody) { b.Pages[0].More = false },
+		"next moved":         func(b *proto.ReportBody) { b.Pages[0].Next++ },
+		"last page, more":    func(b *proto.ReportBody) { b.Pages[len(b.Pages)-1].More = true },
+		"signed by a stranger": func(b *proto.ReportBody) {
+			p := b.Pages[0]
+			sum := proto.PageSummary(b.TeamID, b.Requester, b.Filter, b.Head, 0, nil, p)
+			b.Pages[0].Sig = wire.Sign(stranger, proto.DomainReportPage, sum).Sig
+		},
+		"signed by the maker": func(b *proto.ReportBody) {
+			p := b.Pages[0]
+			sum := proto.PageSummary(b.TeamID, b.Requester, b.Filter, b.Head, 0, nil, p)
+			b.Pages[0].Sig = wire.Sign(alice, proto.DomainReportPage, sum).Sig
+		},
+	} {
+		if _, err := bob.VerifyReport(signedReport(t, rep, alice, edit)); err == nil {
+			t.Errorf("%s: verified", name)
+		}
+	}
+}
+
+// TestReportAlertsProven (T11-5): a decoy alert about carol, in a report
+// of the decoy by alice, is proven in its batch's chain record: the
+// report verifies and holds it; an edited alert, salt, slot or path, a
+// batch record from another index, a record cut from its batch, or a
+// batch's proofs out of step, is refused even when the maker signs the
+// report again.
+func TestReportAlertsProven(t *testing.T) {
+	tm := newTeam(t)
+	tm.scope("ops")
+	tm.admit("carol", "ops")
+	bait := tm.put(items.TierStandard, "bait")
+	alice, bob := tm.cl["alice"], tm.cl["bob"]
+	tm.syncAll()
+	st := proto.Setting{Kind: proto.SettingDecoy, Seq: 1, Scope: "ops", Item: bait, Decoy: true}
+	if r, err := alice.SignSetting(ctx(t), st); err != nil || r.Have != 1 {
+		t.Fatalf("alice: %+v %v", r, err)
+	}
+	st.LogSize = alice.State().Seq
+	if r, err := bob.SignSetting(ctx(t), st); err != nil || !r.Applied {
+		t.Fatalf("bob: %+v %v", r, err)
+	}
+	if _, err := tm.cl["carol"].Request(ctx(t), bait, [16]byte{}, time.Hour, "deploy"); err != nil {
+		t.Fatal(err)
+	}
+	tm.f.Advance(server.AlertBatchInterval)
+	tm.cover()
+	tm.syncAll()
+	rep, err := alice.Report(ctx(t), chain.Filter{By: chain.ByItem, Item: bait})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := bob.VerifyReport(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var at int = -1
+	for j, b := range v.Batches {
+		for _, a := range b.Alerts {
+			if a.Rule == proto.RuleDecoy && a.Subject == tm.kid("carol") {
+				at = j
+			}
+		}
+	}
+	if at < 0 {
+		t.Fatalf("no decoy alert in %+v", v.Batches)
+	}
+	// The batch's place in the body.
+	find := func(b *proto.ReportBody) *proto.ReportBatch {
+		for i := range b.Pages {
+			for j := range b.Pages[i].Batches {
+				if len(b.Pages[i].Batches[j].Alerts) > 0 {
+					return &b.Pages[i].Batches[j]
+				}
+			}
+		}
+		t.Fatal("no batch with alerts")
+		return nil
+	}
+	alicek := tm.ids["alice"].Sign
+	for name, edit := range map[string]func(b *proto.ReportBatch){
+		"alert edited":       func(b *proto.ReportBatch) { b.Alerts[0].Count++ },
+		"salt edited":        func(b *proto.ReportBatch) { b.Proofs[0].Salt[0] ^= 1 },
+		"slot edited":        func(b *proto.ReportBatch) { b.Proofs[0].Slot ^= 1 },
+		"path edited":        func(b *proto.ReportBatch) { b.Proofs[0].Path[5][0] ^= 1 },
+		"record edited":      func(b *proto.ReportBatch) { b.Record[len(b.Record)-1] ^= 1 },
+		"record proof cut":   func(b *proto.ReportBatch) { b.RecordProof = b.RecordProof[1:] },
+		"another index":      func(b *proto.ReportBatch) { b.Index-- },
+		"no record":          func(b *proto.ReportBatch) { b.Record = nil },
+		"proofs out of step": func(b *proto.ReportBatch) { b.Proofs = nil },
+	} {
+		// The page signature covers the batch: also check the proofs
+		// apart (checkReportBatch), as a dishonest server would sign them.
+		b := signedReport(t, rep, alicek, func(r *proto.ReportBody) { edit(find(r)) })
+		if _, err := bob.VerifyReport(b); err == nil {
+			t.Errorf("%s: verified", name)
+		}
+		sg, _ := wire.UnmarshalSigned(b)
+		body, err := proto.UnmarshalReportBody(sg.Body)
+		if err != nil {
+			continue // "proofs out of step" encodes zero proofs, still in step
+		}
+		ch, _ := proto.UnmarshalCoSigned(body.Head)
+		rb := *find(&body)
+		if _, err := checkReportBatch(rb, logChainRef(ch.Head, tm.teamID), body.Filter, tm.teamID); err == nil && name != "proofs out of step" {
+			t.Errorf("%s: the batch checks", name)
+		}
+	}
+}
+
+// TestPageChainSplitBatch (T11-5, T11-6): a batch whose alerts run over
+// two pages (the second part going on with the last page's token, with
+// no record) is checked and merged, its proofs in step against the root
+// of the first part's record; a second part carrying a record, one sent
+// with no token (a repeated batch), or a part whose alert is proven in
+// another batch, is refused.
+func TestPageChainSplitBatch(t *testing.T) {
+	team := [16]byte{3}
+	item := [16]byte{9}
+	f := chain.Filter{By: chain.ByItem, Item: item}
+	ab := proto.AlertBatch{High: 1, Seed: [32]byte{4}}
+	for i := range 3 {
+		ab.Alerts = append(ab.Alerts, proto.Alert{TeamID: team, Rule: proto.RuleDecoy, Scope: "ops", Subject: [32]byte{byte(i + 1)},
+			Item: item, Count: 1, Chain: 1})
+	}
+	tr := ab.Tree()
+	recBody := proto.AlertBatchRecord{High: 1, Digest: tr.Root()}
+	leaves := [][]byte{chain.Record{Kind: chain.KindVersion, Item: [16]byte{1}, V: 1}.Marshal(),
+		chain.Record{Kind: chain.KindAlertBatch, Digest: tr.Root(), Body: recBody.Marshal()}.Marshal()}
+	hashes := [][32]byte{chain.LeafHash(leaves[0]), chain.LeafHash(leaves[1])}
+	ref := chain.Ref{Size: 2, Root: merkle.Root(hashes)}
+	rp, err := merkle.InclusionProof(1, hashes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slots, _, _ := ab.Slots()
+	proofs := []proto.BatchProof{ab.Prove(tr, slots[0]), ab.Prove(tr, slots[1]), ab.Prove(tr, slots[2])}
+	pub, key, _ := ed25519.GenerateKey(nil)
+	body := proto.ReportBody{TeamID: team, Requester: [32]byte{7}, Filter: f, Head: []byte("head")}
+	token := make([]byte, proto.CursorTokenSize)
+	token[0] = 1
+	build := func(first, second proto.ReportBatch, tok []byte) []proto.ReportPage {
+		p1 := proto.ReportPage{Batches: []proto.ReportBatch{first}, More: true, Next: 1, Token: tok}
+		p1.Sig = wire.Sign(key, proto.DomainReportPage, proto.PageSummary(team, body.Requester, f, body.Head, 0, nil, p1)).Sig
+		p2 := proto.ReportPage{Batches: []proto.ReportBatch{second}, Next: 2}
+		p2.Sig = wire.Sign(key, proto.DomainReportPage, proto.PageSummary(team, body.Requester, f, body.Head, 1, tok, p2)).Sig
+		return []proto.ReportPage{p1, p2}
+	}
+	run := func(pages []proto.ReportPage) (*pageChain, error) {
+		pc := newPageChain(body, ref, []teamlog.Node{{Key: pub}})
+		for _, p := range pages {
+			if err := pc.add(p); err != nil {
+				return pc, err
+			}
+		}
+		return pc, pc.done()
+	}
+	first := proto.ReportBatch{Index: 1, Record: leaves[1], RecordProof: rp, Alerts: ab.Alerts[:2], Proofs: proofs[:2]}
+	second := proto.ReportBatch{Index: 1, Alerts: ab.Alerts[2:], Proofs: proofs[2:]}
+	pc, err := run(build(first, second, token))
+	if err != nil || len(pc.batches) != 1 || len(pc.batches[0].Alerts) != 3 || len(pc.batches[0].Proofs) != 3 || pc.n != 3 {
+		t.Fatalf("split: %v %+v", err, pc.batches)
+	}
+	withRecord := second
+	withRecord.Record, withRecord.RecordProof = leaves[1], rp
+	other := ab
+	other.Seed[0]++
+	otherProof := other.Prove(other.Tree(), slots[2])
+	wrong := second
+	wrong.Proofs = []proto.BatchProof{otherProof}
+	for name, pages := range map[string][]proto.ReportPage{
+		"second part with a record": build(first, withRecord, token),
+		"no token":                  build(first, second, nil),
+		"proven in another batch":   build(first, wrong, token),
+	} {
+		if _, err := run(pages); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
 	}
 }
