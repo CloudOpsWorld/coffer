@@ -21,6 +21,10 @@
 //     published head whose root it compares with its own log; the
 //     consistency proof from its last co-signed head to the new one is
 //     checked as well;
+//   - the head's chain references (P6-3) have known chain ids of its
+//     team, and each chain of its last co-signed head only grew: a
+//     consistency proof from the old size to the new one is checked (the
+//     witness never sees the records);
 //   - the head must carry this team's id and genesis hash (R10, R19), be
 //     signed by the state's log node under teamlog.HeadDomain (N1), and
 //     its time must be within teamlog.MaxHeadSkew of the witness's own
@@ -62,6 +66,7 @@ import (
 
 	"coffer/internal/secmem"
 	fsx "coffer/internal/store"
+	"coffer/internal/team/chain"
 	"coffer/internal/team/merkle"
 	"coffer/internal/team/proto"
 	tstore "coffer/internal/team/store"
@@ -101,6 +106,10 @@ var AlarmDeliveryWindow = 10 * time.Minute
 // saveHook, when set, runs before each alarm write; an error makes the
 // write fail (tests).
 var saveHook func() error
+
+// checkChainGrowth is teamlog.CheckChainGrowth; tests replace it to return
+// an error that is neither a rollback nor a fork.
+var checkChainGrowth = teamlog.CheckChainGrowth
 
 // alarmSaveTries is how often raise tries to write the alarm.
 const alarmSaveTries = 3
@@ -335,7 +344,7 @@ func (w *Witness) load() error {
 		copy(w.pinGen[:], b[16:])
 		w.pinned = true
 	}
-	hb, err := readFile(w.path(headFile), 64<<10, false)
+	hb, err := readFile(w.path(headFile), proto.MaxCoSigned, false)
 	if err != nil || hb == nil {
 		return err
 	}
@@ -745,6 +754,11 @@ func (w *Witness) cosign(ctx context.Context, c Conn, cand *teamlog.CoSigned, pu
 			}
 		}
 	}
+	// On every candidate, not only when the log grew: a republished head
+	// carries the chains as they are now.
+	if err := w.checkChains(ctx, c, h, seen); err != nil {
+		return err
+	}
 	now := w.now()
 	if t := time.Unix(h.Time, 0); t.After(now.Add(teamlog.MaxHeadSkew)) || t.Before(now.Add(-teamlog.MaxHeadSkew)) {
 		return fmt.Errorf("%w: head time %s, this host %s", ErrSkew, t.UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339))
@@ -767,7 +781,7 @@ func (w *Witness) cosign(ctx context.Context, c Conn, cand *teamlog.CoSigned, pu
 	}
 
 	var sig wire.Signed
-	if w.signed != nil && w.signed.Head == h && w.signed.Server.Signer == cand.Server.Signer {
+	if w.signed != nil && w.signed.Head.Equal(h) && w.signed.Server.Signer == cand.Server.Signer {
 		sig = w.signed.Witnesses[0] // the same head again: the same signature
 	} else {
 		sig = wire.Sign(w.key, teamlog.HeadDomain, h.Marshal())
@@ -794,6 +808,52 @@ func (w *Witness) cosign(ctx context.Context, c Conn, cand *teamlog.CoSigned, pu
 	}
 	if outgoing && pub.Published {
 		return w.retire("the handover head this outgoing witness co-signed is published")
+	}
+	return nil
+}
+
+// checkChains checks the chain references of h, a server-signed candidate
+// (P6-3): each has a known chain id of the witness's team, and each chain
+// of the head it co-signed last is still there and only grew
+// (teamlog.CheckChainGrowth: a missing or shorter chain is a rollback,
+// another root at the same size a fork). A grown chain needs a consistency
+// proof from the old size to the new one, or it is a fork; a chain that
+// was empty, or is new, needs none.
+func (w *Witness) checkChains(ctx context.Context, c Conn, h teamlog.TreeHead, seen *teamlog.CoSigned) error {
+	if err := w.st.CheckChainIDs(h.Chains); err != nil {
+		return alarmf(seen, "the head names an unknown chain: %v", err)
+	}
+	if w.signed == nil {
+		return nil
+	}
+	switch err := checkChainGrowth(w.signed.Head, h); {
+	case errors.Is(err, teamlog.ErrChainRollback):
+		return alarmf(seen, "chain rollback against the head this witness co-signed: %v", err)
+	case errors.Is(err, teamlog.ErrChainFork):
+		return alarmf(seen, "chain fork against the head this witness co-signed: %v", err)
+	case err != nil:
+		return alarmf(seen, "chain check failed against the head this witness co-signed: %v", err)
+	}
+	next := make(map[[32]byte]chain.Ref, len(h.Chains))
+	for _, r := range h.Chains {
+		next[r.Shard] = r
+	}
+	for _, old := range w.signed.Head.Chains {
+		r := next[old.Shard] // present and not shorter: CheckChainGrowth
+		if old.Size == 0 || r.Size == old.Size {
+			continue // nothing to prove from an empty chain; an equal size has an equal root
+		}
+		rb, err := rpc(ctx, c, proto.TypeChainProofs, proto.ChainProofsReq{Shard: old.Shard, Size: r.Size, OldSize: old.Size}.Marshal())
+		if err != nil {
+			return err
+		}
+		pr, err := proto.UnmarshalChainProofs(rb)
+		if err != nil {
+			return fmt.Errorf("witness: bad chain proofs response: %w", err)
+		}
+		if err := merkle.VerifyConsistency(old.Size, r.Size, old.Root, r.Root, pr.Consistency); err != nil {
+			return alarmf(seen, "chain fork: no consistency proof for chain %x from size %d to %d: %v", old.Shard[:4], old.Size, r.Size, err)
+		}
 	}
 	return nil
 }

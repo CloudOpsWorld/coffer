@@ -116,6 +116,7 @@ const (
 	KindTeamLog      = "team-log"       // proposed or co-signed another governance change
 	KindTeamSync     = "team-sync"      // the server's log or head was refused (forged, forked, stale), or the stuck tiers changed (Decision stuck)
 	KindTeamAlarm    = "team-alarm"     // a witness alarm arrived (verified), or one was refused
+	KindTeamAlert    = "team-alert"     // a server alert arrived (verified; Method: rule, scope, subject fingerprint, item id, count), or one was refused
 	KindTeamReshare  = "team-reshare"   // a re-share job done in the background (Action send or derive; Method: senders, sub-share hashes), or one refused
 	KindTeamGroupKey = "team-group-key" // a group key job done in the background (Action key or wrap; Method: group, rekey, wraps, re-wraps), or one refused
 	KindTeamReset    = "team-reset"     // removed this vault's team identity (Action: reset, or abandon for an active one)

@@ -246,3 +246,48 @@ func TestVersionMarshalStrict(t *testing.T) {
 		}
 	}
 }
+
+// TestACommit (P6-15): a new version commits to its a_v (ACommitFor of
+// the a its shares combine to); the commitment round-trips in the codec,
+// right after WSum; a version whose ACommit byte is flipped fails its
+// signature check.
+func TestACommit(t *testing.T) {
+	w := newWorld(t)
+	b := w.version(t, 3, TierStandard, []byte("committed"))
+	ver := b.Version
+	a := keyOf(t, b, w.sa)
+	if ver.ACommit != ACommitFor(testTeam, testItem, 3, a) || ver.ACommit == ([32]byte{}) {
+		t.Fatal("the version does not commit to its a_v")
+	}
+	if ACommitFor(testTeam, testItem, 4, a) == ver.ACommit || ACommitFor(testTeam, [16]byte{9}, 3, a) == ver.ACommit {
+		t.Fatal("the commitment is not bound to the item and version")
+	}
+	got, err := UnmarshalVersion(b.Signed.Body)
+	if err != nil || got.ACommit != ver.ACommit || got.WSum != ver.WSum || got.Author != ver.Author {
+		t.Fatalf("round trip: %v", err)
+	}
+	body := ver.Marshal()
+	at := bytes.Index(body, ver.WSum[:]) + 32
+	if !bytes.Equal(body[at:at+32], ver.ACommit[:]) {
+		t.Fatal("ACommit is not encoded right after WSum")
+	}
+	flipped := b.Signed
+	flipped.Body = bytes.Clone(flipped.Body)
+	flipped.Body[at] ^= 1
+	if v, err := UnmarshalVersion(flipped.Body); err != nil || v.ACommit == ver.ACommit {
+		t.Fatalf("the flipped body: %v", err)
+	}
+	if _, err := VerifyStored(testTeam, flipped, w.sa.Public().Sign); !errors.Is(err, ErrBadVersion) {
+		t.Fatalf("a flipped commitment verifies: %v", err)
+	}
+	if _, err := VerifyStored(testTeam, b.Signed, w.sa.Public().Sign); err != nil {
+		t.Fatal(err)
+	}
+	// A zero commitment is never made: the strict decoder refuses it
+	// (review m3).
+	zero := bytes.Clone(b.Signed.Body)
+	clear(zero[at : at+32])
+	if _, err := UnmarshalVersion(zero); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("a zero commitment decodes: %v", err)
+	}
+}

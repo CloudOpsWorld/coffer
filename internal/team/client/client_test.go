@@ -8,17 +8,20 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"coffer/internal/team/chain"
 	"coffer/internal/team/identity"
 	"coffer/internal/team/items"
 	"coffer/internal/team/proto"
 	"coffer/internal/team/server/servertest"
 	"coffer/internal/team/teamlog"
+	"coffer/internal/team/transport"
 	"coffer/internal/team/wire"
 	"coffer/internal/team/witness"
 )
@@ -36,6 +39,10 @@ type team struct {
 	mu      sync.Mutex
 	events  []Event
 	dial    DialFunc
+	// changes and missing: what each member's syncs (sync) listed in
+	// SyncResult.Changes and SyncResult.Missing.
+	changes map[string][]string
+	missing map[string][]Receipt
 }
 
 func ctx(t *testing.T) context.Context {
@@ -47,7 +54,13 @@ func ctx(t *testing.T) context.Context {
 // newTeam founds a team: alice and bob are the founders (team admins).
 func newTeam(t *testing.T) *team {
 	t.Helper()
-	tm := &team{t: t, f: servertest.New(t, servertest.NewClock(), 1), ids: map[string]*identity.Identity{},
+	return newTeamQuorum(t, 1, 1)
+}
+
+// newTeamQuorum is newTeam with wits witnesses and a quorum of q.
+func newTeamQuorum(t *testing.T, wits int, q uint8) *team {
+	t.Helper()
+	tm := &team{t: t, f: servertest.New(t, servertest.NewClock(), wits), ids: map[string]*identity.Identity{},
 		pubs: map[string]identity.Public{}, cl: map[string]*Client{}}
 	rand.Read(tm.teamID[:])
 	for _, n := range []string{"alice", "bob"} {
@@ -62,7 +75,7 @@ func newTeam(t *testing.T) *team {
 		},
 		Nodes:     []teamlog.Node{{Key: tm.f.Node, Role: teamlog.RoleLog, Addr: tm.f.Addr}},
 		Witnesses: tm.f.WitnessKeys(),
-		Quorum:    1,
+		Quorum:    q,
 		KnockPort: 1,
 		Created:   tm.f.Clock.Now().Unix(),
 	}
@@ -134,6 +147,16 @@ func (tm *team) sync(name string) *SyncResult {
 	if err != nil {
 		tm.t.Fatalf("%s sync: %v", name, err)
 	}
+	tm.mu.Lock()
+	if tm.changes == nil {
+		tm.changes, tm.missing = map[string][]string{}, map[string][]Receipt{}
+	}
+	tm.changes[name] = append(tm.changes[name], r.Changes...)
+	tm.missing[name] = append(tm.missing[name], r.Missing...)
+	tm.mu.Unlock()
+	// As the agent does once it has audited them.
+	tm.cl[name].ForgetChanges(len(r.Changes))
+	tm.cl[name].ForgetReceipts(r.Missing)
 	if err := tm.cl[name].Ack(ctx(tm.t), r.Next); err != nil {
 		tm.t.Fatalf("%s ack: %v", name, err)
 	}
@@ -1300,5 +1323,94 @@ func TestServerErrThreshold(t *testing.T) {
 		if !errors.Is(err, want) || !isCode(err, code) {
 			t.Fatalf("code %d: %v", code, err)
 		}
+	}
+}
+
+// TestClientRefusesChainShrink (P6-3): a later head whose shard chain is
+// shorter than in the head the client accepted is refused (ErrHead), even
+// with valid signatures; the client keeps its old anchor and head and
+// audits team-sync refused.
+func TestClientRefusesChainShrink(t *testing.T) {
+	tm := newTeam(t)
+	var edit func(r *proto.SyncResp)
+	tm.dial = func(ctx context.Context, addr string, s crypto.Signer, node ed25519.PublicKey, knock []byte) (Conn, error) {
+		c, err := Dial(ctx, addr, s, node, knock)
+		if err != nil {
+			return nil, err
+		}
+		return &forging{Conn: c, edit: edit}, nil
+	}
+	c := tm.extra("alice", Anchor{})
+	shard := chain.LogChainID(tm.teamID)
+	withChain := func(size uint64) func(r *proto.SyncResp) {
+		return func(r *proto.SyncResp) {
+			h := r.Head.Head
+			h.Chains = []chain.Ref{{Shard: shard, Size: size, Root: [32]byte{byte(size)}}}
+			ch := tm.f.SignHead(h)
+			r.Head = &ch
+		}
+	}
+	edit = withChain(3)
+	if _, err := c.Sync(ctx(t)); err != nil {
+		t.Fatalf("chain size 3: %v", err)
+	}
+	a := c.Anchor()
+	tm.mu.Lock()
+	tm.events = nil
+	tm.mu.Unlock()
+	edit = withChain(2)
+	if _, err := c.Sync(ctx(t)); !errors.Is(err, ErrHead) || !strings.Contains(err.Error(), "shrank") {
+		t.Fatalf("shrunk chain: %v", err)
+	}
+	if c.Anchor() != a {
+		t.Fatal("anchor changed")
+	}
+	if h, _ := c.Head(); h == nil || len(h.Head.Chains) != 1 || h.Head.Chains[0].Size != 3 {
+		t.Fatalf("accepted head changed: %+v", h)
+	}
+	if !tm.audited("team-sync", "refused") {
+		t.Fatal("not audited")
+	}
+	// The chain grown again is accepted.
+	edit = withChain(4)
+	if _, err := c.Sync(ctx(t)); err != nil {
+		t.Fatalf("chain size 4: %v", err)
+	}
+}
+
+// TestSyncRulesLastPage (T7 minor 12): a team admin's Sync reads the
+// alert thresholds on the last page of its mail only: a page with more
+// after it reads none (RulesRead false); the last page reads them.
+func TestSyncRulesLastPage(t *testing.T) {
+	tm := newTeam(t)
+	tm.sync("alice")
+	// More than proto.MaxMail alerts for alice: refused-connection
+	// sources, two a tick (the server's budget), each its own alert.
+	for i := range proto.MaxMail/2 + 2 {
+		for j := range 2 {
+			src := netip.AddrFrom4([4]byte{10, byte(i >> 8), byte(i), byte(j + 1)})
+			for range 50 { // the default N
+				tm.f.Server.NoteRefusal(src, transport.RefuseKnock)
+			}
+		}
+		tm.f.Tick()
+	}
+	r, err := tm.cl["alice"].Sync(ctx(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.More || r.RulesRead {
+		t.Fatalf("a page with more after it: More %v, RulesRead %v", r.More, r.RulesRead)
+	}
+	for r.More {
+		if err := tm.cl["alice"].Ack(ctx(t), r.Next); err != nil {
+			t.Fatal(err)
+		}
+		if r, err = tm.cl["alice"].Sync(ctx(t)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !r.RulesRead {
+		t.Fatal("the last page did not read the thresholds")
 	}
 }

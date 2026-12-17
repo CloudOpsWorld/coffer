@@ -9,6 +9,7 @@ import (
 	mrand "math/rand/v2"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"coffer/internal/team/identity"
@@ -821,5 +822,54 @@ func TestKnownKindWithoutRuleRefused(t *testing.T) {
 	e := mkEntry(k, ScopeChange{Header: header(st, A), Scope: "eng"}.Marshal(), A.id.Sign, B.id.Sign)
 	if _, err := Apply(st, e); !errors.Is(err, ErrRule) || !errors.Is(err, ErrKind) {
 		t.Fatalf("known kind without a rule: want ErrRule and ErrKind, got %v", err)
+	}
+}
+
+// TestEmergencyStopNeedsKeys (P6-1): the emergency stop and its undoing
+// are refused with ErrNeedsKeyCheck however they arrive: applied with
+// both team admins' signatures, proposed (CheckProposal, SigsNeeded) and
+// replayed; the entry decodes (the kinds are known), and a refused Apply
+// changes nothing.
+func TestEmergencyStopNeedsKeys(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	A, B := w.founders[0], w.founders[1]
+	st := w.start(t)
+	for _, k := range []Kind{KindEmergencyStop, KindEmergencyResume} {
+		body := EmergencyStop{Header: header(st, A)}.Marshal()
+		var got EmergencyStop
+		if err := got.Unmarshal(body); err != nil || got.Header != header(st, A) {
+			t.Fatalf("%s: body round trip: %+v %v", k, got, err)
+		}
+		e := mkEntry(k, body, A.id.Sign, B.id.Sign)
+		if _, err := UnmarshalEntry(e.Marshal()); err != nil {
+			t.Fatalf("%s: a known kind does not decode: %v", k, err)
+		}
+		seq, last := st.Seq, st.LastHash
+		if ns, err := Apply(st, e); !errors.Is(err, ErrNeedsKeyCheck) || ns != nil {
+			t.Fatalf("%s: Apply: %v, want ErrNeedsKeyCheck", k, err)
+		}
+		if st.Seq != seq || st.LastHash != last {
+			t.Fatalf("%s: a refused Apply changed the state", k)
+		}
+		if err := CheckProposal(st, k, body); !errors.Is(err, ErrNeedsKeyCheck) {
+			t.Fatalf("%s: CheckProposal: %v, want ErrNeedsKeyCheck", k, err)
+		}
+		if _, err := SigsNeeded(st, k, body); !errors.Is(err, ErrNeedsKeyCheck) {
+			t.Fatalf("%s: SigsNeeded: %v, want ErrNeedsKeyCheck", k, err)
+		}
+		if !strings.Contains(fmt.Sprint(CheckProposal(st, k, body)), k.String()+" needs two team admins' security keys") {
+			t.Fatalf("%s: the refusal does not say why: %v", k, CheckProposal(st, k, body))
+		}
+		if _, err := Replay([]Entry{w.genesisEntry(), e}); !errors.Is(err, ErrNeedsKeyCheck) {
+			t.Fatalf("%s: Replay: %v, want ErrNeedsKeyCheck", k, err)
+		}
+		// Refused even with a malformed body: nothing of it is read.
+		if _, err := Apply(st, mkEntry(k, []byte{1}, A.id.Sign, B.id.Sign)); !errors.Is(err, ErrNeedsKeyCheck) {
+			t.Fatalf("%s: Apply of a short body: %v, want ErrNeedsKeyCheck", k, err)
+		}
+	}
+	if KindEmergencyStop != 16 || KindEmergencyResume != 17 || KindEmergencyStop.String() != "emergency-stop" ||
+		KindEmergencyResume.String() != "emergency-resume" {
+		t.Fatal("kind numbers or names (P6-21)")
 	}
 }

@@ -38,6 +38,12 @@ const (
 	KindGroupCreate
 	KindGroupDelete
 	KindGroupMembers
+	// KindEmergencyStop and KindEmergencyResume are reserved for the
+	// emergency stop and its undoing (§11.3), which need two team admins'
+	// security keys: Apply refuses both with ErrNeedsKeyCheck until
+	// security keys exist (plan 4, P6-1).
+	KindEmergencyStop
+	KindEmergencyResume
 )
 
 var kindNames = map[Kind]string{
@@ -56,6 +62,8 @@ var kindNames = map[Kind]string{
 	KindGroupCreate:      "group-create",
 	KindGroupDelete:      "group-delete",
 	KindGroupMembers:     "group-members",
+	KindEmergencyStop:    "emergency-stop",
+	KindEmergencyResume:  "emergency-resume",
 }
 
 // Known reports whether k is a kind this version understands.
@@ -611,6 +619,20 @@ func (g *GroupDelete) Unmarshal(b []byte) error {
 		x.Header.dec(d)
 		copy(x.GroupID[:], d.Fixed(16))
 	})
+}
+
+// EmergencyStop is the body of KindEmergencyStop and KindEmergencyResume:
+// its header only. Apply refuses both kinds before reading it (P6-1).
+type EmergencyStop struct {
+	Header
+}
+
+func (s EmergencyStop) Marshal() []byte {
+	return encode(s.Header, func(*wire.Enc) {})
+}
+
+func (s *EmergencyStop) Unmarshal(b []byte) error {
+	return decode(s, b, func(x *EmergencyStop, d *wire.Dec) { x.Header.dec(d) })
 }
 
 // GroupMembers adds and removes members of a group (P3-3). Each list is

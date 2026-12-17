@@ -8,11 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"coffer/internal/team/identity"
 	"coffer/internal/team/items"
 	"coffer/internal/team/proto"
 	"coffer/internal/team/teamlog"
-	"coffer/internal/team/wire"
 )
 
 // reshareAll runs the named members' Reshare in turn (each after a sync)
@@ -208,33 +206,7 @@ func TestReshareRefusesForeignHolder(t *testing.T) {
 // (signatures do not show which bytes were wrong), and no one else
 // (final review, T8 m-1).
 func TestUseCorruptNamesSenders(t *testing.T) {
-	tm := newOps(t, teamlog.TierStandard, 2)
-	id := tm.put(items.TierStandard, "x")
-	tm.makeAdmin("erin", "ops")
-	bad := tm.kid("alice")
-	newSubShares = func(ver items.Version, from items.ShareDef, rec items.ShareRecord, to items.ShareDef, me *identity.Identity,
-		recipients map[[32]byte]identity.Public) ([]wire.Signed, error) {
-		if wire.KeyID(me.Public().Sign) != bad {
-			return items.NewSubShares(ver, from, rec, to, me, recipients)
-		}
-		out := make([]wire.Signed, len(to.Holders))
-		for i := range to.Holders {
-			subs, err := items.NewSubShares(ver, from, rec, to, me, recipients)
-			if err != nil {
-				return nil, err
-			}
-			out[i] = subs[i]
-		}
-		return out, nil
-	}
-	t.Cleanup(func() { newSubShares = items.NewSubShares })
-	tm.reshareAll("alice", "bob", "dave", "erin")
-	rid := tm.ask("carol", id, time.Hour)
-	tm.approve("erin", tm.prepare("erin", rid), 1)
-	tm.approve("bob", tm.prepare("bob", rid), 1)
-	if r := tm.sync("carol"); len(r.Granted) != 1 {
-		t.Fatal("no grant")
-	}
+	tm, id := corruptGrant(t)
 	_, err := tm.cl["carol"].Use(ctx(t), id)
 	if !errors.Is(err, ErrSharesCorrupt) || !errors.Is(err, items.ErrSharesCorrupt) {
 		t.Fatalf("use of a corrupt epoch: %v", err)

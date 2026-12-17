@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"maps"
+	"slices"
 	"testing"
 	"time"
 
@@ -651,12 +652,7 @@ func TestCorruptRewrap(t *testing.T) {
 	if bad.Rewrapper != kid(c.gw.m2) {
 		t.Fatal("the re-wrapper is not attributed")
 	}
-	a, err := GroupGrantKey(ver, c.g, c.p1m1, []Rewrap{bad, c.r1[1]})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer secmem.Wipe(a)
-	if _, err := OpenVersion(ver, a, ver.W); !errors.Is(err, ErrSharesCorrupt) {
+	if _, err := GroupGrantKey(ver, c.g, c.p1m1, []Rewrap{bad, c.r1[1]}); !errors.Is(err, ErrSharesCorrupt) {
 		t.Fatalf("corrupt re-wrap: %v", err)
 	}
 }
@@ -841,7 +837,7 @@ func TestVerifyOldRewrap(t *testing.T) {
 		t.Errorf("a bad signature by a member still in the team: %v", err)
 	}
 	// A garbage share sealed with every binding right verifies, combines,
-	// and fails only on the version: ErrSharesCorrupt.
+	// and fails only on the version's commitment: ErrSharesCorrupt.
 	var forged []Rewrap
 	for _, app := range c.g.Approvals {
 		share := append([]byte{1 + byte(len(forged))}, bytes.Repeat([]byte{0x5a + byte(len(forged))}, 32)...)
@@ -855,12 +851,70 @@ func TestVerifyOldRewrap(t *testing.T) {
 		}
 		forged = append(forged, fr)
 	}
-	a, err := GroupGrantKey(ver, c.g, c.p1m2, forged)
+	if _, err := GroupGrantKey(ver, c.g, c.p1m2, forged); !errors.Is(err, ErrSharesCorrupt) {
+		t.Fatalf("forged shares: %v", err)
+	}
+}
+
+// TestNewRewrapsRefusesGarbage (P6-15, the T8-3a case): m3, who left the
+// group at rekey 1, re-wraps junk at that older count (one re-wrap of
+// garbage, the other honest). It verifies (VerifyOldRewrap: nothing
+// vouches for a share) but NewRewraps, moving the grant on to rekey 2,
+// combines the shares, finds they do not match the version's commitment
+// and refuses: *RewrapCorruptError naming the approvers, the version's
+// author, then the re-wrappers m3 and m1 (approvers first: they fit
+// proto.MaxBadSigners whatever the re-wrappers), no
+// re-wrap sealed, a_v wiped. GroupGrantKey refuses them the same way.
+func TestNewRewrapsRefusesGarbage(t *testing.T) {
+	c := newChain(t)
+	ver := c.b.Version
+	r := c.r1[0]
+	real, err := c.p1m1.Open(rewrapInfo(&ver, c.g.ID, r.Approver, 1, c.k1.Hash()), r.Sealed)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer secmem.Wipe(a)
-	if _, err := OpenVersion(ver, a, c.b.Version.W); !errors.Is(err, ErrSharesCorrupt) {
-		t.Fatalf("forged shares: %v", err)
+	junk := make([]byte, len(real))
+	junk[0] = real[0]
+	rand.Read(junk[1:])
+	secmem.Wipe(real)
+	s, err := SealRewrap(ver, c.g, r.Approver, c.k1, junk, c.gw.m3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad, err := VerifyOldRewrap(c.st2, c.g, c.k1, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wiped := wipes(t)
+	out, err := NewRewraps(ver, c.g, c.p1m1, []Rewrap{bad, c.r1[1]}, c.k2, c.gw.m1)
+	var rc *RewrapCorruptError
+	if !errors.As(err, &rc) || !errors.Is(err, ErrSharesCorrupt) || out != nil {
+		t.Fatalf("junk re-wrapped onward: %d re-wraps, %v", len(out), err)
+	}
+	want := []([32]byte){c.g.Approvals[0].Approver, c.g.Approvals[1].Approver}
+	if !slices.Contains(want, ver.Author) {
+		want = append(want, ver.Author)
+	}
+	for _, id := range []([32]byte){kid(c.gw.m3), kid(c.gw.m1)} {
+		if !slices.Contains(want, id) {
+			want = append(want, id)
+		}
+	}
+	if !slices.Equal(rc.Signers, want) {
+		t.Fatalf("signers %x, want the approvers, the author, m3 and m1", rc.Signers)
+	}
+	if len(*wiped) != 1 || !allZero((*wiped)[0]) {
+		t.Fatalf("a_v wiped %d times", len(*wiped))
+	}
+	if a, err := GroupGrantKey(ver, c.g, c.p1m1, []Rewrap{bad, c.r1[1]}); !errors.Is(err, ErrSharesCorrupt) || a != nil {
+		t.Fatalf("GroupGrantKey with junk: %v", err)
+	}
+	// The honest re-wraps still move on, and a_v is wiped then too.
+	*wiped = nil
+	if out, err := NewRewraps(ver, c.g, c.p1m1, c.r1, c.k2, c.gw.m1); err != nil || len(out) != 2 {
+		t.Fatalf("honest re-wraps: %d, %v", len(out), err)
+	}
+	if len(*wiped) != 1 || !allZero((*wiped)[0]) {
+		t.Fatalf("a_v wiped %d times on success", len(*wiped))
 	}
 }

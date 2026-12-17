@@ -51,7 +51,21 @@ type limits struct {
 	handshakeDeadline     time.Duration
 	// source maps a remote address to its rate-limit source (tests).
 	source func(net.Addr) netip.Addr
+	// onRefuse is ListenOptions.OnRefuse (nil: none).
+	onRefuse func(src netip.Addr, stage RefuseStage)
 }
+
+// RefuseStage is where the listener refused a connection (OnRefuse).
+type RefuseStage uint8
+
+const (
+	// RefuseKnock: the knock did not check.
+	RefuseKnock RefuseStage = 1
+	// RefuseTLS: the TLS handshake failed or the peer's key was refused.
+	RefuseTLS RefuseStage = 2
+	// RefuseBind: the bind exchange after TLS failed.
+	RefuseBind RefuseStage = 3
+)
 
 func defaultLimits() limits {
 	return limits{
@@ -110,11 +124,23 @@ func Listen(addr string, cfg *tls.Config, kc *knock.Checker) (*Listener, error) 
 	return listen(addr, cfg, kc, defaultLimits())
 }
 
-// ListenOptions overrides the per-source connection rate limit of a
-// Listener; zero fields keep SourceRate and SourceBurst. It is for test
-// fixtures, whose clients all connect from 127.0.0.1 many times a second;
-// servers use Listen.
-type ListenOptions struct{ SourceRate, SourceBurst float64 }
+// ListenOptions configures a Listener beyond Listen. Zero rate fields
+// keep SourceRate and SourceBurst: test fixtures, whose clients all
+// connect from 127.0.0.1 many times a second, raise them; servers keep
+// them.
+//
+// OnRefuse, if not nil, is called once for each connection refused at the
+// knock, at TLS (the handshake or the peer check) or at the bind, with its
+// source (an IPv4 address, or the /64 of an IPv6 one) and the stage. It
+// runs in the connection's goroutine after the connection is closed, so
+// it adds no byte to any response and no time to the peer's wait (§10.2);
+// it should return quickly. It is not called for connections closed by
+// the rate limit or the pending caps, nor for those the listener's Close
+// interrupts.
+type ListenOptions struct {
+	SourceRate, SourceBurst float64
+	OnRefuse                func(src netip.Addr, stage RefuseStage)
+}
 
 // ListenWith is Listen with o applied.
 func ListenWith(addr string, cfg *tls.Config, kc *knock.Checker, o ListenOptions) (*Listener, error) {
@@ -125,6 +151,7 @@ func ListenWith(addr string, cfg *tls.Config, kc *knock.Checker, o ListenOptions
 	if o.SourceBurst > 0 {
 		lim.burst = o.SourceBurst
 	}
+	lim.onRefuse = o.OnRefuse
 	return listen(addr, cfg, kc, lim)
 }
 
@@ -273,17 +300,22 @@ func (l *Listener) serve(c net.Conn, src netip.Addr) {
 }
 
 // establish returns nil, with c closed, on any failure. Before TLS it
-// closes without writing anything.
+// closes without writing anything. A refusal at the knock, TLS or the
+// bind is reported to OnRefuse once c is closed (refused).
 func (l *Listener) establish(c net.Conn, src netip.Addr) *Conn {
 	c.SetDeadline(time.Now().Add(l.lim.knockDeadline))
 	var pkt [knock.Size]byte
 	if _, err := io.ReadFull(c, pkt[:]); err != nil {
+		// Silent or short: not a knock to judge, and not reported to
+		// OnRefuse: a port scan's connect-and-close and a client that
+		// gave up look the same, and neither was refused by a check.
 		c.Close()
 		return nil
 	}
 	nonce, key, ok := l.kc.Check(pkt, src)
 	if !ok {
 		c.Close()
+		l.refused(src, RefuseKnock)
 		return nil
 	}
 
@@ -291,18 +323,21 @@ func (l *Listener) establish(c net.Conn, src netip.Addr) *Conn {
 	tc := tls.Server(c, l.cfg)
 	if err := tc.Handshake(); err != nil {
 		linger(c)
+		l.refused(src, RefuseTLS)
 		return nil
 	}
 	cs := tc.ConnectionState()
 	ekm, err := cs.ExportKeyingMaterial(bindLabel, nonce[:], 32)
 	if err != nil {
 		c.Close()
+		l.refused(src, RefuseTLS)
 		return nil
 	}
 	want := knock.Bind(key, ekm, knock.ClientToServer)
 	typ, body, err := readFrame(tc, len(want))
 	if err != nil || typ != 0 || !hmac.Equal(body, want[:]) {
 		c.Close() // the raw conn: no close_notify, nothing written
+		l.refused(src, RefuseBind)
 		return nil
 	}
 	mine := knock.Bind(key, ekm, knock.ServerToClient)
@@ -313,10 +348,19 @@ func (l *Listener) establish(c net.Conn, src netip.Addr) *Conn {
 	pub, err := peerKey(cs)
 	if err != nil {
 		c.Close()
+		l.refused(src, RefuseTLS)
 		return nil
 	}
 	c.SetDeadline(time.Time{})
 	return &Conn{tc: tc, peer: pub, knockID: knock.KeyID(key)}
+}
+
+// refused reports a refusal at stage to OnRefuse, unless there is none or
+// the listener is closing (its Close cut the connection short).
+func (l *Listener) refused(src netip.Addr, stage RefuseStage) {
+	if l.lim.onRefuse != nil && !l.closed() {
+		l.lim.onRefuse(src, stage)
+	}
 }
 
 // linger closes c after a refusal during TLS: it half-closes, then drains

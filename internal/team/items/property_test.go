@@ -177,6 +177,10 @@ func (c *propCase) openA(ver Version, a, w []byte) bool {
 	if !bytes.Equal(got, c.content) {
 		c.fatalf("opened to the wrong content")
 	}
+	// P6-15: whatever opens also passes the commitment check.
+	if ACommitFor(ver.TeamID, ver.ItemID, ver.V, a) != ver.ACommit {
+		c.fatalf("an a_v that opens the version does not match its commitment")
+	}
 	return true
 }
 

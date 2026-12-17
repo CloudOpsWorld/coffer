@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 
+	"coffer/internal/team/chain"
 	"coffer/internal/team/groupkey"
 	"coffer/internal/team/items"
 	"coffer/internal/team/teamlog"
@@ -89,6 +90,30 @@ const (
 	TypePutGroupWraps uint16 = 36
 	TypePutRewraps    uint16 = 37
 
+	// TypeChainProofs asks for proofs about a shard's chain (P6-3):
+	// consistency between two sizes, and records with their inclusion
+	// proofs (ChainProofsReq; response: ChainProofs).
+	TypeChainProofs uint16 = 38
+
+	// Settings held by the server (P6-14, setting.go). TypePostSetting posts
+	// an admin's signed Setting (Blob; response: SettingResult);
+	// TypeSettings lists the settings of a kind (SettingsReq; response:
+	// SettingList). Type 39 is Task 11's.
+	TypePostSetting uint16 = 41
+	TypeSettings    uint16 = 42
+
+	// TypeDeny tells the server an admin denied an access request (P6-11):
+	// a Blob of a signed items.Deny (empty response). The server records
+	// it and counts it for the after-denial rule; the requester is never
+	// told, and the request stays for the other admins.
+	TypeDeny uint16 = 40
+
+	// TypeReportBad sends a member's report of a group key wrap or a
+	// grant's re-wraps that did not open for it (P6-15, report.go): a Blob
+	// of a signed BadReport (empty response). The server records it and
+	// alerts the scope's admins; it changes no access.
+	TypeReportBad uint16 = 43
+
 	// TypeError is the type of every refusal (body: Error).
 	TypeError uint16 = 0xffff
 	respBit   uint16 = 0x8000
@@ -136,8 +161,12 @@ const (
 	MaxBodyCoSignSig    = maxSig
 	// MaxBodyAlarm caps the signed alarm inside an Alarm request's Blob.
 	MaxBodyAlarm = 4<<10 - 4
-	maxMsg       = 256
-	maxSig       = 1024 // a wire.Signed head signature, generously
+	// MaxBodyDeny caps the signed deny inside a Deny request's Blob.
+	MaxBodyDeny = 1 << 10
+	maxMsg      = 256
+	// maxSig caps a wire.Signed head signature: the largest head
+	// (teamlog.MaxTreeHead) and the signature's own fields, generously.
+	maxSig = 1024 + teamlog.MaxTreeHead
 )
 
 // maxBody is the cap of each request body; a type not in it is unknown.
@@ -179,6 +208,13 @@ var maxBody = map[uint16]int{
 	TypePutGroupKey:   4 + groupkey.MaxSignedKey,
 	TypePutGroupWraps: maxWrapList,
 	TypePutRewraps:    maxRewrapList,
+	TypeChainProofs:   chainProofsReqSize,
+	TypePostSetting:   4 + MaxBodySetting,
+	TypeSettings:      settingsReqSize,
+	TypeDeny:          4 + MaxBodyDeny,
+	TypeReportBad:     4 + MaxBodyBadReport,
+	TypeRotateList:    rotateListReqSize,
+	TypeChainRecords:  chainRecordsReqSize,
 }
 
 // MaxBody returns the size cap of request type t, and false for a type that
@@ -291,7 +327,8 @@ func UnmarshalAppendLog(b []byte) (AppendLog, error) {
 	return AppendLog{Entry: b}, nil
 }
 
-// Index is the AppendLog response: the entry's position.
+// Index is the AppendLog response (the entry's position) and the PutVersion
+// and PostAudit response (the chain index of the action's record, P6-6).
 type Index struct{ Index uint64 }
 
 func (r Index) Marshal() []byte { var e wire.Enc; e.U64(r.Index); return e.Out() }
@@ -469,14 +506,17 @@ const (
 	MailRevoked  uint8 = 5 // a grant id (16 bytes)
 	MailAlarm    uint8 = 6 // a witness's signed Alarm (wire.Signed, DomainAlarm)
 	MailGrant    uint8 = 7 // a grant id (16 bytes): the grant is complete; fetch it with GetGrant
+	// 8 is MailAlert (alert.go).
 )
 
-// CriticalMail reports whether mail of this kind is never refused at the
-// mailbox cap: knock keys, revocation notices, join requests (R27) and
-// witness alarms.
-// Delivering one to a full mailbox evicts the oldest non-critical item.
+// CriticalMail reports whether mail of this kind is never refused for a
+// non-critical reason at the mailbox cap: knock keys, revocation notices,
+// join requests (R27), witness alarms and server alerts.
+// Delivering one to a full mailbox evicts the oldest non-critical item,
+// except an alert (MailAlert), which evicts only the oldest alert from
+// the same node and is otherwise not delivered (F7).
 func CriticalMail(kind uint8) bool {
-	return kind == MailKnockKey || kind == MailRevoked || kind == MailJoin || kind == MailAlarm
+	return kind == MailKnockKey || kind == MailRevoked || kind == MailJoin || kind == MailAlarm || kind == MailAlert
 }
 
 // Mail is one mailbox item.
@@ -529,7 +569,7 @@ func UnmarshalSyncResp(b []byte) (SyncResp, error) {
 		return SyncResp{}, wire.ErrTooLong
 	}
 	for i := uint16(0); i < n && d.Err() == nil; i++ {
-		ch, err := UnmarshalCoSigned(d.Bytes(maxCoSigned))
+		ch, err := UnmarshalCoSigned(d.Bytes(MaxCoSigned))
 		if err != nil {
 			d.Fail(err)
 			break
@@ -666,8 +706,38 @@ func UnmarshalGetVersion(b []byte) (GetVersion, error) {
 	return r, d.Done()
 }
 
-// Blob is a response carrying one signed object (GetVersion), or a request
-// carrying one (PostRequest, PostApproval, PostAudit, CoSign).
+// VersionResp is the GetVersion response: the signed version and the chain
+// index of its KindVersion record (P6-6), a receipt the client checks
+// once a head covers it.
+type VersionResp struct {
+	Signed []byte
+	Chain  uint64
+}
+
+// Marshal is Bytes(signed) ‖ U64 chain.
+func (r VersionResp) Marshal() []byte {
+	var e wire.Enc
+	e.Bytes(r.Signed)
+	e.U64(r.Chain)
+	return e.Out()
+}
+
+// UnmarshalVersionResp strictly decodes a VersionResp: a non-empty signed
+// version of at most items.MaxSignedVersion bytes, then the index.
+func UnmarshalVersionResp(b []byte) (VersionResp, error) {
+	d := wire.NewDec(b, 4+items.MaxSignedVersion+8)
+	r := VersionResp{Signed: d.Bytes(items.MaxSignedVersion), Chain: d.U64()}
+	if err := d.Done(); err != nil {
+		return VersionResp{}, err
+	}
+	if len(r.Signed) == 0 {
+		return VersionResp{}, wire.ErrTruncated
+	}
+	return r, nil
+}
+
+// Blob is a response carrying one signed object, or a request carrying one
+// (PostRequest, PostApproval, PostAudit, CoSign).
 type Blob struct{ Data []byte }
 
 func (r Blob) Marshal() []byte { var e wire.Enc; e.Bytes(r.Data); return e.Out() }
@@ -1011,7 +1081,18 @@ const DomainAlarm = "team/witness-alarm"
 // Caps of an Alarm body.
 const (
 	MaxAlarmReason = 512
-	MaxAlarmHead   = 1024 // one encoded co-signed head (MarshalCoSigned)
+	// MaxAlarmHead caps one encoded co-signed head (MarshalCoSigned): a
+	// head with alarmRefs chain references, the server's signature and
+	// alarmWits witness signatures. A larger one is left out of the alarm
+	// (the witness keeps it in its log).
+	MaxAlarmHead = 4 + alarmTreeHead + 4 + alarmSig + 2 + alarmWits*(4+alarmSig)
+
+	alarmRefs     = 1
+	alarmWits     = 3
+	alarmTreeHead = teamlog.MaxTreeHead - (chain.MaxRefs-alarmRefs)*chain.RefLen
+	// alarmSig is a wire.Signed head signature over such a head: alg,
+	// signer, Bytes(domain), Bytes(head), Bytes(Ed25519 signature).
+	alarmSig = 1 + 32 + 4 + len(teamlog.HeadDomain) + 4 + alarmTreeHead + 4 + 64
 )
 
 // Alarm is what a witness signs (under DomainAlarm) and sends in an Alarm
@@ -1079,7 +1160,8 @@ func UnmarshalAlarm(b []byte) (Alarm, error) {
 
 // ---- co-signed heads ----
 
-const maxCoSigned = 4 + 96 + 4 + maxSig + 2 + MaxWitnessSigs*(4+maxSig)
+// MaxCoSigned caps an encoded co-signed head (MarshalCoSigned).
+const MaxCoSigned = 4 + teamlog.MaxTreeHead + 4 + maxSig + 2 + MaxWitnessSigs*(4+maxSig)
 
 // MarshalCoSigned encodes a co-signed head: Bytes(head) ‖ Bytes(server
 // signature) ‖ U16 n ‖ n × Bytes(witness signature).
@@ -1097,9 +1179,9 @@ func MarshalCoSigned(ch teamlog.CoSigned) []byte {
 // UnmarshalCoSigned strictly decodes a co-signed head. It verifies nothing
 // (teamlog.CheckHead does).
 func UnmarshalCoSigned(b []byte) (teamlog.CoSigned, error) {
-	d := wire.NewDec(b, maxCoSigned)
+	d := wire.NewDec(b, MaxCoSigned)
 	var ch teamlog.CoSigned
-	h, err := teamlog.UnmarshalTreeHead(d.Bytes(96))
+	h, err := teamlog.UnmarshalTreeHead(d.Bytes(teamlog.MaxTreeHead))
 	if err != nil {
 		d.Fail(err)
 	}
@@ -1140,7 +1222,7 @@ func getOptHead(d *wire.Dec) *teamlog.CoSigned {
 	case 0:
 		return nil
 	case 1:
-		ch, err := UnmarshalCoSigned(d.Bytes(maxCoSigned))
+		ch, err := UnmarshalCoSigned(d.Bytes(MaxCoSigned))
 		if err != nil {
 			d.Fail(err)
 			return nil

@@ -44,6 +44,7 @@ import (
 	"coffer/internal/hw"
 	"coffer/internal/policy"
 	"coffer/internal/secmem"
+	"coffer/internal/team/chain"
 	"coffer/internal/team/client"
 	"coffer/internal/team/identity"
 	"coffer/internal/team/items"
@@ -90,6 +91,23 @@ type teamSession struct {
 	// rerequest says which grants a stricter policy dropped since the
 	// unlock (SyncResult.Rerequest): their members must request again.
 	rerequest []string
+	// receiptsMissing counts the receipts reported missing since the
+	// unlock (SyncResult.Missing, each audited once).
+	receiptsMissing int
+	// receiptsLost is why the persisted receipts could not be read at the
+	// load ("" if they could): audited at the first persist, before it
+	// writes the field again.
+	receiptsLost string
+	// rulesSeen (s.mu) is the newest alert thresholds setting this member
+	// verified (its signed body; nil: none), kept in the identity item
+	// (alertRulesSeenField): the high-water mark a served setting must not
+	// fall below (T6-1).
+	rulesSeen []byte
+	// rulesAudited (s.mu) is the kind of the last rollback a sync
+	// audited (rulesRollback): a sync audits one only when its kind
+	// changes, so a server varying its claim within a kind writes one
+	// audit (T6 M2); "" once a sync sees none.
+	rulesAudited string
 	// persisted is a digest of the identity item's mutable fields as last
 	// written, and changed whether the vault needs saving after the last
 	// persist (B10): it wrote something, or an earlier write is not saved
@@ -239,9 +257,30 @@ func (s *Server) loadTeamLocked() (*teamSession, error) {
 		cfg.Inbox, _ = client.UnmarshalInbox(in)
 		secmem.Wipe(in)
 	}
+	if al := reveal(v, it, "alerts"); al != nil {
+		cfg.Inbox.Alerts, _ = client.UnmarshalAlerts(al)
+		secmem.Wipe(al)
+	}
 	if nb := reveal(v, it, "names"); nb != nil {
 		cfg.Names, _ = client.UnmarshalNames(nb)
 		secmem.Wipe(nb)
+	}
+	// The high-water mark of the alert thresholds: one of this team's
+	// that does not decode is dropped (the next one verified replaces it).
+	if b := reveal(v, it, alertRulesSeenField); b != nil {
+		if set, err := proto.UnmarshalSetting(b); err == nil && set.Kind == proto.SettingAlertRules && set.TeamID == teamID {
+			ts.rulesSeen = bytes.Clone(b)
+		}
+		secmem.Wipe(b)
+	}
+	// The chain records of this member's actions still to check (P6-6);
+	// undecodable ones are dropped (nothing to check them against), which
+	// the first persist audits (receiptsLost).
+	rb := reveal(v, it, "receipts")
+	receipts, rerr := client.DecodeReceipts(rb)
+	secmem.Wipe(rb)
+	if rerr != nil {
+		ts.receiptsLost = rerr.Error()
 	}
 	for _, gi := range v.Items() {
 		if gi.Type != vault.TypeTeamGrant {
@@ -265,6 +304,7 @@ func (s *Server) loadTeamLocked() (*teamSession, error) {
 		cache.Wipe()
 		return nil, err
 	}
+	c.SetReceipts(receipts)
 	// The registration now wipes through the client (which also cancels
 	// its calls in flight).
 	s.wipe.unpark(ts.parked)
@@ -450,6 +490,8 @@ func (s *Server) teamAuditAsync(ce client.Event) {
 	switch ce.Kind {
 	case "team-alarm":
 		e.Kind = audit.KindTeamAlarm
+	case "team-alert":
+		e.Kind = audit.KindTeamAlert
 	case "team-reshare":
 		e.Kind = audit.KindTeamReshare
 	case "team-group-key":
@@ -516,6 +558,7 @@ var previewOps = map[string]bool{
 	"team-found-start": true, "team-found-join": true, "team-found-finish": true, "team-invite": true,
 	"team-invite-cancel": true, "team-join": true, "team-reset": true, "team-admit": true, "team-propose": true,
 	"team-cosign": true, "team-approve": true, "team-revoke": true, "team-put": true, "team-get": true, "team-copy": true,
+	"team-alert-rules-set": true, "team-decoy-set": true,
 }
 
 type (
@@ -795,6 +838,10 @@ func putInternal(v *vault.Vault, cur *vault.Item, name string, typ vault.ItemTyp
 // others: every grant and every removal is still attempted, a failed one
 // is retried at the next persist, and the failures are returned together.
 // Only a missing or changed identity item stops it before any write.
+//
+// It first audits what the anchor it writes moves past (auditPendingLocked):
+// a failed audit stops it before any write, so the vault keeps the older
+// anchor and the next unlock replays (and audits) those entries again.
 func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 	cur, ok := teamItem(v)
 	if !ok {
@@ -803,6 +850,12 @@ func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 	c := ts.c
 	if !sameIdentity(v, cur, ts.itemID, c.Keys().Public().Sign) {
 		return errIdentityChanged
+	}
+	// The anchor is read before the audit: a refresh landing in between
+	// (it runs without s.mu) adds changes this write is not past yet.
+	anchor := c.Anchor()
+	if err := s.auditPendingLocked(ts); err != nil {
+		return err
 	}
 	defer func() {
 		if ts.changed {
@@ -815,11 +868,14 @@ func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 		return err
 	}
 	defer secmem.Wipe(knock)
-	inbox := c.Inbox().Marshal()
+	in := c.Inbox()
+	inbox := in.Marshal()
+	alerts := client.MarshalAlerts(in.Alerts)
 	names := client.EncodeNames(c.Names())
+	receipts := c.Receipts()
 	defer secmem.Wipe(names)
 	vals := map[string][]byte{
-		"anchor":        b64(c.Anchor().Marshal()),
+		"anchor":        b64(anchor.Marshal()),
 		"knock-key":     b64(knock),
 		"knock-created": []byte(strconv.FormatInt(created, 10)),
 	}
@@ -827,14 +883,29 @@ func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 	if len(inbox) > 0 {
 		vals["inbox"] = inbox
 	}
+	// The alerts have their own field: with the inbox's lists full they
+	// would not fit its one (vault.MaxFileValue).
+	if len(alerts) > 0 {
+		vals["alerts"] = alerts
+	} else if _, ok := cur.Field("alerts"); ok {
+		clear = append(clear, "alerts")
+	}
 	if len(names) > 0 {
 		vals["names"] = names
 	}
-	if c.Anchor().Size == 0 {
+	if len(ts.rulesSeen) > 0 {
+		vals[alertRulesSeenField] = ts.rulesSeen
+	}
+	if len(receipts) > 0 {
+		vals["receipts"] = client.EncodeReceipts(receipts)
+	} else if _, ok := cur.Field("receipts"); ok {
+		clear = append(clear, "receipts")
+	}
+	if anchor.Size == 0 {
 		delete(vals, "anchor")
 	}
 	h := sha256.New()
-	for _, k := range []string{"anchor", "knock-key", "knock-created", "inbox", "names"} {
+	for _, k := range []string{"anchor", "knock-key", "knock-created", "inbox", "alerts", "names", "receipts", alertRulesSeenField} {
 		h.Write([]byte(k))
 		h.Write([]byte{0})
 		h.Write([]byte(strconv.Itoa(len(vals[k]))))
@@ -972,6 +1043,16 @@ func (s *Server) teamSyncNow(ctx context.Context, ts *teamSession, r *policy.Req
 				if len(ts.rerequest) > maxRerequest {
 					ts.rerequest = ts.rerequest[len(ts.rerequest)-maxRerequest:]
 				}
+				// The missing receipts leave the client's list only once
+				// audited: a failed audit keeps them (in the vault too), to
+				// be reported by the next sync. The membership changes are
+				// audited by teamPersistLocked, before the anchor past them
+				// is written.
+				if aerr := s.auditMissing(r, res.Missing); aerr != nil {
+					return aerr
+				}
+				ts.c.ForgetReceipts(res.Missing)
+				ts.receiptsMissing += len(res.Missing)
 			}
 			if perr := s.teamPersistLocked(v, ts); perr != nil {
 				return perr
@@ -991,6 +1072,11 @@ func (s *Server) teamSyncNow(ctx context.Context, ts *teamSession, r *policy.Req
 				}
 			}
 			if res != nil {
+				for _, a := range res.Alerts {
+					if err := s.appendKeyed(alertEvent(r, a)); err != nil {
+						return err
+					}
+				}
 				for _, a := range res.Alarms {
 					e := event(audit.KindTeamAlarm, r)
 					e.Decision, e.Method = "alarm", hw.CleanText(fmt.Sprintf("witness %x: %s; %s", a.Witness[:8], a.Reason, strings.Join(a.Evidence, "; ")))
@@ -1018,7 +1104,80 @@ func (s *Server) teamSyncNow(ctx context.Context, ts *teamSession, r *policy.Req
 			break
 		}
 	}
+	s.syncRules(ctx, ts, r, last)
 	return last, nil
+}
+
+// syncRules, after a sync, judges a team admin's thresholds the sync read
+// in its own session (res.Rules; none read: nothing to do): verified ones
+// newer than the high-water mark advance it, a rollback is audited (once
+// per kind while it lasts). Best effort: a failure changes nothing.
+func (s *Server) syncRules(ctx context.Context, ts *teamSession, r *policy.Requester, res *client.SyncResult) {
+	if res == nil || !res.RulesRead {
+		return
+	}
+	s.lockMu()
+	closes := s.closes.Load()
+	s.mu.Unlock()
+	_ = s.noteRules(ctx, ts, closes, r, s.rulesViewOf(ts, res.Rules), true)
+}
+
+// auditMissing audits each receipt a sync reported missing (P6-6: the
+// server answered for a record of this member's action that the
+// co-signed chain does not hold) as KindTeamSync "chain-missing". s.mu
+// held.
+func (s *Server) auditMissing(r *policy.Requester, missing []client.Receipt) error {
+	for _, m := range missing {
+		e := event(audit.KindTeamSync, r)
+		e.Decision = "chain-missing"
+		e.Method = fmt.Sprintf("chain record %d (%s) of this member's action is missing from the co-signed chain: the server did not keep it; tell your team admins",
+			m.Index, m.Kind)
+		if m.Kind == chain.KindVersion {
+			e.Item = fmt.Sprintf("%x v%d", m.Item, m.V)
+			e.Method = fmt.Sprintf("chain record %d (%s of item %x v%d) of this member's fetch is missing from the co-signed chain: the server did not keep it; tell your team admins",
+				m.Index, m.Kind, m.Item, m.V)
+		}
+		if err := s.appendKeyed(e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// auditPendingLocked audits, before teamPersistLocked writes the anchor:
+// each change the log entries a sync or a refresh applied made to this
+// member's memberships and roles (client.PendingChanges), as KindTeamLog
+// "applied", each forgotten once audited, so that a lock before the next
+// sync loses none (the anchor in the vault is past their entries only
+// once they are audited); and receipts the load could not read. s.mu held.
+func (s *Server) auditPendingLocked(ts *teamSession) error {
+	if ts.receiptsLost != "" {
+		e := event(audit.KindTeamSync, nil)
+		e.Decision = "receipts-dropped"
+		e.Method = hw.CleanText("the chain records of this member's actions still to check could not be read and are no longer checked: " + ts.receiptsLost)
+		if err := s.appendKeyed(e); err != nil {
+			return err
+		}
+		ts.receiptsLost = ""
+	}
+	for _, c := range ts.c.PendingChanges() {
+		e := event(audit.KindTeamLog, nil)
+		e.Decision, e.Action, e.Method = "allow", "applied", hw.CleanText(c)
+		if err := s.appendKeyed(e); err != nil {
+			return err
+		}
+		ts.c.ForgetChanges(1)
+	}
+	if n := ts.c.DroppedChanges(); n > 0 {
+		e := event(audit.KindTeamLog, nil)
+		e.Decision, e.Action = "allow", "applied"
+		e.Method = fmt.Sprintf("%d more changes to this member's memberships and roles were applied while the audit failed; they were not kept one by one", n)
+		if err := s.appendKeyed(e); err != nil {
+			return err
+		}
+		ts.c.ForgetDroppedChanges(n)
+	}
+	return nil
 }
 
 // stuckLines says each stuck tier (P2-7, P2-19), e.g. "scope ops, tier
@@ -2698,14 +2857,17 @@ func groupMemberArgs(st *teamlog.State, addArg, removeArg string) (add, remove [
 // opTeamPropose (admins): Args change (scope-create, scope-delete,
 // member-remove, scope-admin-add, scope-admin-remove, team-admin-add,
 // team-admin-remove, policy-set, group-create, group-delete,
-// group-members), scope, member; for policy-set also tier, k, ceiling and
-// reason-required (policyArgs); for group-create group (the name) and id
-// (groupIDArg); for group-delete group; for group-members group, add and
-// remove (groupMemberArgs). Every value a build closes over is resolved
+// group-members, emergency-stop, emergency-resume), scope, member; for
+// policy-set also tier, k, ceiling and reason-required (policyArgs); for
+// group-create group (the name) and id (groupIDArg); for group-delete
+// group; for group-members group, add and remove (groupMemberArgs).
+// Every value a build closes over is resolved
 // once, before the first build. The log's rules are run on the verified
 // state first (teamlog.CheckProposal: a change they refuse, such as a
 // tombstoned group id, is refused without a prompt), then presence, then
-// the entry is posted as pending (7 days) for the other admins.
+// the entry is posted as pending (7 days) for the other admins. The
+// emergency stop and its undoing need security keys (P6-1): the log's
+// rules refuse them, so they are refused here before any prompt.
 func (s *Server) opTeamPropose(ctx context.Context, r policy.Requester, q *Request) Response {
 	ts, v, closes, err := s.teamBegin(r, q)
 	if err != nil {
@@ -2791,9 +2953,15 @@ func (s *Server) opTeamPropose(ctx context.Context, r policy.Requester, q *Reque
 		build = func(h teamlog.Header) []byte {
 			return teamlog.GroupMembers{Header: h, GroupID: g.ID, Add: add, Remove: remove}.Marshal()
 		}
+	case "emergency-stop", "emergency-resume":
+		kind = teamlog.KindEmergencyStop
+		if q.Args["change"] == "emergency-resume" {
+			kind = teamlog.KindEmergencyResume
+		}
+		build = func(h teamlog.Header) []byte { return teamlog.EmergencyStop{Header: h}.Marshal() }
 	default:
 		return fail(badRequest("change: scope-create, scope-delete, member-remove, scope-admin-add, scope-admin-remove, team-admin-add, " +
-			"team-admin-remove, policy-set, group-create, group-delete or group-members"))
+			"team-admin-remove, policy-set, group-create, group-delete, group-members, emergency-stop or emergency-resume"))
 	}
 	desc := ts.c.Describe(st, teamlog.Entry{Kind: kind, Body: build(teamlog.Header{})})
 	// Final review I-3: the log's rules run on the verified state before
@@ -3558,8 +3726,17 @@ func (s *Server) opTeamApprove(ctx context.Context, r policy.Requester, q *Reque
 	return okData(map[string]any{"grant": hex.EncodeToString(app.GrantID[:]), "approvals": n, "need": need})
 }
 
+// DenyInfo is team-deny's Data: Server is "told" when the server
+// recorded the denial (P6-11), "not told" when it could not be reached or
+// refused it: the denial is then local only.
+type DenyInfo struct {
+	Server string `json:"server"`
+}
+
 // opTeamDeny: Arg request. The request leaves the inbox; the requester is
-// not told (no grant ever arrives).
+// not told (no grant ever arrives). Then the server is told (client.Deny),
+// which records the denial and counts it for the after-denial rule; if it
+// cannot be, the local deny stands and Data says so (DenyInfo).
 func (s *Server) opTeamDeny(ctx context.Context, r policy.Requester, q *Request) Response {
 	ts, _, closes, err := s.teamBegin(r, q)
 	if err != nil {
@@ -3579,7 +3756,17 @@ func (s *Server) opTeamDeny(ctx context.Context, r policy.Requester, q *Request)
 		e.Method = fmt.Sprintf("team-deny request %x by %s (%s)", pr.Request.RequestID[:8], pr.Name, pr.Fingerprint)
 		return s.appendKeyed(e)
 	})
-	return teamFail(err)
+	if err != nil {
+		return teamFail(err)
+	}
+	// The deny is committed and audited: a failure to tell the server,
+	// ErrLocked included (the session locked meanwhile), is reported in
+	// Data, not as a failure of the deny.
+	info := DenyInfo{Server: "told"}
+	if err := ts.c.Deny(ctx, pr); err != nil {
+		info.Server = "not told"
+	}
+	return okData(info)
 }
 
 // opTeamRevoke: Arg grant (an admin of its scope, or its grantee while it
@@ -3871,10 +4058,28 @@ func (s *Server) opTeamGet(ctx context.Context, r policy.Requester, q *Request) 
 	// The server's copy of the record (spec §11.1); best effort, without
 	// s.mu (the content is already released to the requester).
 	go func() {
+		defer func() {
+			s.lockMu()
+			h := s.teamUseHook
+			s.mu.Unlock()
+			if h != nil {
+				h()
+			}
+		}()
 		pctx, cancel := context.WithTimeout(context.Background(), client.RequestTimeout)
 		defer cancel()
-		_ = ts.c.PostAudit(pctx, client.AuditEvent{Kind: audit.KindTeamUse, ItemID: item, GrantID: o.GrantID, V: o.V,
-			Time: ts.c.Now().Unix(), Detail: action})
+		if ts.c.PostAudit(pctx, client.AuditEvent{Kind: audit.KindTeamUse, ItemID: item, GrantID: o.GrantID, V: o.V,
+			Time: ts.c.Now().Unix(), Detail: action}) != nil {
+			return
+		}
+		// Its receipt is persisted now (P6-6), not at the next sync: a
+		// lock before it would lose the check of the record.
+		_ = s.teamCommit(ts, closes, func(v *vault.Vault) error {
+			if err := s.teamPersistLocked(v, ts); err != nil {
+				return err
+			}
+			return teamSaveLocked(v, ts)
+		})
 	}()
 	return Response{OK: true, Data: mustJSON(map[string]string{"name": o.Name, "v": strconv.FormatUint(o.V, 10)}), Secret: secret}
 }
@@ -3899,6 +4104,9 @@ type TeamItemInfo struct {
 	// away (known limitations §57: edit the item). 0, or absent (an older
 	// agent or server), is unknown, never safe.
 	BornK int `json:"born_k,omitempty"`
+	// Decoy marks a decoy (P6-13): the server lists one only to the
+	// admins of its scope. team list leaves it out; edits by name find it.
+	Decoy bool `json:"decoy,omitempty"`
 }
 
 // KOneEra reports whether it is a version written while its tier's k was
@@ -3939,7 +4147,7 @@ func (s *Server) opTeamList(ctx context.Context, r policy.Requester, q *Request)
 	out := []TeamItemInfo{}
 	for _, it := range l {
 		info := TeamItemInfo{ID: hex.EncodeToString(it.ItemID[:]), Name: hw.CleanText(names[it.ItemID]), Scope: hw.CleanText(it.Scope), V: it.V,
-			Tier: tierName(items.Tier(it.Tier)), Author: hw.CleanText(ts.c.MemberName(it.Author)), BornK: int(it.BornK)}
+			Tier: tierName(items.Tier(it.Tier)), Author: hw.CleanText(ts.c.MemberName(it.Author)), BornK: int(it.BornK), Decoy: it.Decoy}
 		if st != nil {
 			p := st.Policy(it.Scope, it.Tier)
 			info.K, info.CeilingS, info.ReasonRequired = int(p.K), int64(effectiveCeiling(st, it.Scope, items.Tier(it.Tier))), p.ReasonRequired
@@ -3991,6 +4199,11 @@ type TeamStatus struct {
 	// KOneEraUnknown counts those whose k when written is unknown.
 	KOneEra        []string `json:"k1_era,omitempty"`
 	KOneEraUnknown int      `json:"k1_era_unknown,omitempty"`
+	// ReceiptsPending is how many records of this member's actions the
+	// co-signed chain has not confirmed yet, and ReceiptsMissing how many
+	// were reported missing since the unlock (P6-6).
+	ReceiptsPending int `json:"receipts_pending"`
+	ReceiptsMissing int `json:"receipts_missing"`
 }
 
 // opTeamStatus answers from memory (no network I/O).
@@ -4037,7 +4250,9 @@ func (s *Server) opTeamStatus(ctx context.Context, r policy.Requester, q *Reques
 	s.lockMu()
 	out.SyncError = hw.CleanText(ts.lastErr) // B6
 	out.Rerequest = slices.Clone(ts.rerequest)
+	out.ReceiptsMissing = ts.receiptsMissing
 	s.mu.Unlock()
+	out.ReceiptsPending = len(c.Receipts())
 	for _, b := range in.Alarms {
 		a, err := c.VerifyAlarm(b)
 		if err != nil {
@@ -4082,6 +4297,111 @@ func kOneEra(st *teamlog.State, names map[[16]byte]string, l map[[16]byte]proto.
 	return era, unknown
 }
 
+// AlertInfo is one server alert (team-alerts), verified: its time (UTC),
+// rule name, scope, subject (name, fingerprint and key id), item (id, and
+// name where this vault knows it), grant, group, source, counts and note.
+// Chain is the index of the alert's record in the server's chain (nil:
+// the server could not record it).
+type AlertInfo struct {
+	Time        time.Time `json:"time"`
+	Rule        string    `json:"rule"`
+	Scope       string    `json:"scope,omitempty"`
+	Subject     string    `json:"subject,omitempty"`
+	Fingerprint string    `json:"fingerprint,omitempty"`
+	SubjectID   string    `json:"subject_id,omitempty"`
+	Item        string    `json:"item,omitempty"`
+	ItemName    string    `json:"item_name,omitempty"`
+	Grant       string    `json:"grant,omitempty"`
+	Group       string    `json:"group,omitempty"`
+	Source      string    `json:"source,omitempty"`
+	Count       uint32    `json:"count"`
+	Suppressed  uint32    `json:"suppressed"`
+	Dropped     uint32    `json:"dropped"`
+	Note        string    `json:"note,omitempty"`
+	Chain       *uint64   `json:"chain,omitempty"`
+}
+
+// alertInfo is a's AlertInfo, its texts cleaned for a terminal.
+func alertInfo(a client.Alert) AlertInfo {
+	hexOr := func(b []byte) string {
+		for _, x := range b {
+			if x != 0 {
+				return hex.EncodeToString(b)
+			}
+		}
+		return ""
+	}
+	out := AlertInfo{Time: time.Unix(a.Time, 0).UTC(), Rule: proto.RuleName(a.Rule), Scope: hw.CleanText(a.Scope),
+		Subject: hw.CleanText(a.SubjectName), Fingerprint: a.SubjectFingerprint, SubjectID: hexOr(a.Subject[:]),
+		Item: hexOr(a.Item[:]), ItemName: hw.CleanText(a.ItemName), Grant: hexOr(a.Grant[:]), Group: hexOr(a.Group[:]),
+		Source: hw.CleanText(a.Source), Count: a.Count, Suppressed: a.Suppressed, Dropped: a.Dropped, Note: hw.CleanText(a.Note)}
+	if a.Chain != proto.NoChain {
+		out.Chain = &a.Chain
+	}
+	return out
+}
+
+// alertEvent is the audit event of a verified alert at receipt
+// (KindTeamAlert): rule, scope, subject fingerprint, item id, counts.
+func alertEvent(r *policy.Requester, a client.Alert) audit.Event {
+	e := event(audit.KindTeamAlert, r)
+	subject, item := "none", "none"
+	if a.Subject != ([32]byte{}) {
+		subject = a.SubjectFingerprint
+		if subject == "" {
+			subject = fmt.Sprintf("key %x", a.Subject[:8])
+		}
+	}
+	if a.Item != ([16]byte{}) {
+		item = hex.EncodeToString(a.Item[:])
+		e.ItemID = item
+	}
+	e.Decision = "alert"
+	e.Method = hw.CleanText(fmt.Sprintf("rule %s, scope %q, subject %s, item %s, count %d, suppressed %d, dropped %d; %s",
+		proto.RuleName(a.Rule), a.Scope, subject, item, a.Count, a.Suppressed, a.Dropped, a.Note))
+	return e
+}
+
+// opTeamAlerts lists the server alerts in the inbox, newest first (Data
+// {"alerts": [...]}), each verified again on the verified state (none
+// before the first sync since the unlock: ErrNoHead). With Arg clear it
+// then drops the alerts it read from the inbox (one that no longer
+// verifies too), and persists it; one received meanwhile stays.
+func (s *Server) opTeamAlerts(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, _, closes, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	if ts.c.State() == nil {
+		return teamFail(client.ErrNoHead)
+	}
+	in := ts.c.Inbox().Alerts
+	out := []AlertInfo{}
+	for i := len(in) - 1; i >= 0; i-- {
+		a, err := ts.c.VerifyAlert(in[i])
+		if err != nil {
+			continue // verified at receipt; a later state may not hold its node
+		}
+		out = append(out, alertInfo(a))
+	}
+	slices.SortStableFunc(out, func(a, b AlertInfo) int { return b.Time.Compare(a.Time) })
+	if q.Args["clear"] != "" && len(in) > 0 {
+		for _, b := range in {
+			ts.c.DropAlert(b)
+		}
+		err := s.teamCommit(ts, closes, func(v *vault.Vault) error {
+			if err := s.teamPersistLocked(v, ts); err != nil {
+				return err
+			}
+			return teamSaveLocked(v, ts)
+		})
+		if err != nil {
+			return teamFail(err)
+		}
+	}
+	return okData(map[string]any{"alerts": out})
+}
+
 // opTeamSync syncs now.
 func (s *Server) opTeamSync(ctx context.Context, r policy.Requester, q *Request) Response {
 	ts, _, _, err := s.teamBegin(r, q)
@@ -4093,7 +4413,7 @@ func (s *Server) opTeamSync(ctx context.Context, r policy.Requester, q *Request)
 		return teamFail(err)
 	}
 	out := map[string]any{"log_size": res.Head.Size, "granted": len(res.Granted), "removed": len(res.Removed),
-		"requests": res.Requests, "joins": res.Joins, "alarms": len(res.Alarms)}
+		"requests": res.Requests, "joins": res.Joins, "alarms": len(res.Alarms), "alerts": len(res.Alerts)}
 	if res.Waiting > 0 {
 		out["waiting"] = res.Waiting
 	}
@@ -4140,7 +4460,10 @@ func (s *Server) teamOps() map[string]func(context.Context, policy.Requester, *R
 		"team-approve": s.opTeamApprove, "team-deny": s.opTeamDeny, "team-revoke": s.opTeamRevoke,
 		"team-grants": s.opTeamGrants, "team-put": s.opTeamPut, "team-get": s.opTeamGet, "team-copy": s.opTeamGet,
 		"team-list": s.opTeamList, "team-reset": s.opTeamReset, "team-requests": s.opTeamRequests,
-		"team-policy": s.opTeamPolicy, "team-groups": s.opTeamGroups,
+		"team-policy": s.opTeamPolicy, "team-groups": s.opTeamGroups, "team-alerts": s.opTeamAlerts,
+		"team-alert-rules": s.opTeamAlertRules, "team-alert-rules-set": s.opTeamAlertRulesSet,
+		"team-decoys": s.opTeamDecoys, "team-decoy-set": s.opTeamDecoySet,
+		"team-rotate-list": s.opTeamRotateList, "team-report": s.opTeamReport, "team-report-verify": s.opTeamReportVerify,
 	}
 }
 
@@ -4171,10 +4494,11 @@ type GroupInfo struct {
 	Approvers int      `json:"approvers"`
 	NeedK     int      `json:"need_k"`
 	KeyReady  *bool    `json:"key_ready,omitempty"`
-	// KeyError says why KeyReady is not known for this group (the key
-	// could not be read, or more groups than maxGroupKeyChecks were
-	// listed).
-	KeyError string `json:"key_error,omitempty"`
+	// KeyError says why KeyReady is not known for this group: the key
+	// check failed, or (KeyCapped) it was not run because more groups
+	// than maxGroupKeyChecks were listed.
+	KeyError  string `json:"key_error,omitempty"`
+	KeyCapped bool   `json:"key_capped,omitempty"`
 }
 
 // maxGroupKeyChecks caps the GroupKey round trips of one team-groups
@@ -4227,7 +4551,7 @@ func (s *Server) opTeamGroups(ctx context.Context, r policy.Requester, q *Reques
 			}
 			if keys && (info.Member || client.IsAdminOf(st, me, sc)) {
 				if checks >= maxGroupKeyChecks {
-					info.KeyError = fmt.Sprintf("not checked: more than %d groups listed; name a scope", maxGroupKeyChecks)
+					info.KeyError, info.KeyCapped = fmt.Sprintf("more than %d groups listed; name a scope", maxGroupKeyChecks), true
 				} else {
 					checks++
 					_, err := ts.c.GroupKey(ctx, g.ID)
@@ -4243,6 +4567,1024 @@ func (s *Server) opTeamGroups(ctx context.Context, r policy.Requester, q *Reques
 				}
 			}
 			out = append(out, info)
+		}
+	}
+	return okData(out)
+}
+
+// ---- alert thresholds (P6-9, P6-14) ----
+
+// RuleInfo is one tunable alert rule's thresholds (team-alert-rules):
+// Window in seconds, Share and Part in percent (0: the rule has none);
+// Default when they are the defaults.
+type RuleInfo struct {
+	Rule    string `json:"rule"`
+	N       uint32 `json:"n"`
+	Window  uint32 `json:"window,omitempty"`
+	Share   uint8  `json:"share,omitempty"`
+	Part    uint8  `json:"part,omitempty"`
+	Default bool   `json:"default,omitempty"`
+}
+
+// PendingRulesInfo is a thresholds change waiting for a second team
+// admin: its sequence, each changed field ("rule field: old → new", on
+// the thresholds in force), and the signatures it has (Have of Need, by
+// Signers). Unverified says why it failed the checks (then nothing else
+// in it is checked).
+type PendingRulesInfo struct {
+	Seq        uint64   `json:"seq"`
+	Changes    []string `json:"changes,omitempty"`
+	Have       int      `json:"have"`
+	Need       int      `json:"need"`
+	Signers    []string `json:"signers,omitempty"`
+	Unverified string   `json:"unverified,omitempty"`
+}
+
+// AlertRulesInfo is team-alert-rules' Data: the thresholds in force (the
+// defaults at Seq 0 when no setting applied), who signed them, why they
+// do not verify (Unverified: then they are only what the server
+// claims), and the changes waiting.
+type AlertRulesInfo struct {
+	Seq        uint64             `json:"seq"`
+	Rules      []RuleInfo         `json:"rules"`
+	Signers    []string           `json:"signers,omitempty"`
+	Unverified string             `json:"unverified,omitempty"`
+	Pending    []PendingRulesInfo `json:"pending,omitempty"`
+}
+
+// alertRulesSeenField is the identity item's field holding the alert
+// thresholds high-water mark (teamSession.rulesSeen).
+const alertRulesSeenField = "alert-rules-seen"
+
+// rulesView is the thresholds settings the server holds, verified: the
+// applied one (nil: none, the defaults are in force) and those waiting;
+// seen, the high-water mark (nil: none); rollback, why the applied one
+// falls below it ("" if it does not), and rollbackKind its kind
+// (rulesRollback); advance, the applied body to keep as the new
+// high-water mark (nil: none).
+type rulesView struct {
+	applied      *client.VerifiedSetting
+	pending      []client.VerifiedSetting
+	seen         *proto.Setting
+	rollback     string
+	rollbackKind string
+	advance      []byte
+}
+
+// alertRules reads the thresholds settings (rulesView). Only a team admin
+// on the verified state reads them (client.ErrNotAdmin).
+func (s *Server) alertRules(ctx context.Context, ts *teamSession) (*rulesView, error) {
+	st := ts.c.State()
+	if st == nil {
+		return nil, client.ErrNoHead
+	}
+	if !st.TeamAdmins[ts.c.Keys().KeyID()] {
+		return nil, fmt.Errorf("%w: the alert thresholds are for team admins", client.ErrNotAdmin)
+	}
+	l, err := ts.c.Settings(ctx, proto.SettingAlertRules, "")
+	if err != nil {
+		return nil, err
+	}
+	return s.rulesViewOf(ts, l), nil
+}
+
+// rulesViewOf builds the rulesView of l, the verified thresholds
+// settings, against ts's high-water mark.
+func (s *Server) rulesViewOf(ts *teamSession, l []client.VerifiedSetting) *rulesView {
+	rv := &rulesView{}
+	for i := range l {
+		switch {
+		case l[i].Pending:
+			rv.pending = append(rv.pending, l[i])
+		case rv.applied == nil || l[i].Setting.Seq > rv.applied.Setting.Seq:
+			rv.applied = &l[i]
+		}
+	}
+	s.lockMu()
+	seenBody := bytes.Clone(ts.rulesSeen)
+	s.mu.Unlock()
+	if seenBody != nil {
+		if set, err := proto.UnmarshalSetting(seenBody); err == nil {
+			rv.seen = &set
+		}
+	}
+	rv.rollbackKind, rv.rollback = rollbackOf(rv.seen, seenBody, rv.applied)
+	if a := rv.applied; rv.rollback == "" && a != nil && !a.Unverified && (rv.seen == nil || a.Setting.Seq > rv.seen.Seq) {
+		rv.advance = a.Body
+	}
+	return rv
+}
+
+// rulesRollback is why applied, the thresholds the server holds, fall
+// below seen (seenBody signed), the newest this member verified: an
+// older sequence, another body at the same one, or a rule less sensitive
+// than seen's (until plan 4 they only tighten, P6-9); "" if they do not.
+// Applied's claim is judged when it verified, or failed only for the
+// roles at its log size (NoHistory); one failing another check is never
+// built on anyway.
+func rulesRollback(seen *proto.Setting, seenBody []byte, applied *client.VerifiedSetting) string {
+	_, why := rollbackOf(seen, seenBody, applied)
+	return why
+}
+
+// rollbackOf is rulesRollback's text with its kind: "below-floor",
+// "none-held", "older-seq", "other-body", "older-log-size" or "looser"
+// ("" with no rollback). The text embeds numbers the server chooses; the
+// kind does not, so a sync audits once per kind (T6 M2).
+func rollbackOf(seen *proto.Setting, seenBody []byte, applied *client.VerifiedSetting) (kind, why string) {
+	switch {
+	case applied != nil && applied.BelowFloor:
+		return "below-floor", applied.Reason
+	case seen == nil:
+		return "", ""
+	case applied == nil:
+		return "none-held", fmt.Sprintf("the server holds no thresholds setting; this computer verified seq %d", seen.Seq)
+	case applied.Unverified && !applied.NoHistory:
+		return "", ""
+	}
+	a := applied.Setting
+	switch {
+	case a.Seq < seen.Seq:
+		return "older-seq", fmt.Sprintf("the server holds seq %d; this computer verified seq %d", a.Seq, seen.Seq)
+	case a.Seq == seen.Seq && !bytes.Equal(applied.Body, seenBody):
+		return "other-body", fmt.Sprintf("the server holds another setting at seq %d than the one this computer verified", a.Seq)
+	case a.LogSize < seen.LogSize:
+		return "older-log-size", fmt.Sprintf("seq %d is signed at log size %d, before seq %d this computer verified (log size %d)", a.Seq, a.LogSize, seen.Seq, seen.LogSize)
+	}
+	for i, r := range a.Rules {
+		if i < len(seen.Rules) && !proto.MoreSensitive(seen.Rules[i], r) {
+			return "looser", fmt.Sprintf("seq %d has %s looser than seq %d this computer verified", a.Seq, proto.RuleName(r.Rule), seen.Seq)
+		}
+	}
+	return "", ""
+}
+
+// noteRules records what alertRules found: a rollback is audited
+// (team-sync, decision rollback), by an op's real run (never its
+// preview) and by a sync when it differs from the last a sync audited;
+// a newer verified setting becomes the high-water mark, persisted and
+// saved (unless a newer one already is).
+func (s *Server) noteRules(ctx context.Context, ts *teamSession, closes uint64, r *policy.Requester, rv *rulesView, sync bool) error {
+	if rv.rollback == "" && sync {
+		s.lockMu()
+		ts.rulesAudited = "" // over: the next rollback is audited again
+		s.mu.Unlock()
+	}
+	if rv.rollback == "" && rv.advance == nil {
+		return nil
+	}
+	return s.teamCommit(ts, closes, func(v *vault.Vault) error {
+		if rv.rollback != "" {
+			if ctx.Value(previewKey{}) != nil || sync && ts.rulesAudited == rv.rollbackKind {
+				return nil
+			}
+			if sync {
+				ts.rulesAudited = rv.rollbackKind
+			}
+			e := event(audit.KindTeamSync, r)
+			e.Item, e.Decision = "team alert thresholds", "rollback"
+			e.Method = hw.CleanText("team-alert-rules: " + rv.rollback)
+			return s.appendKeyed(e)
+		}
+		next, err := proto.UnmarshalSetting(rv.advance)
+		if err != nil {
+			return nil
+		}
+		if cur, err := proto.UnmarshalSetting(ts.rulesSeen); err == nil && cur.Seq >= next.Seq {
+			return nil
+		}
+		ts.rulesSeen = bytes.Clone(rv.advance)
+		if err := s.teamPersistLocked(v, ts); err != nil {
+			return err
+		}
+		return teamSaveLocked(v, ts)
+	})
+}
+
+// rulesBase is what a thresholds change is built on: the verified rules
+// in force and their sequence (the defaults at 0 when none applied).
+// When the applied ones failed only for the roles at their log size
+// (NoHistory), the base is, rule by rule, the stricter of the high-water
+// mark and the defaults, at the server's claimed sequence, and note says
+// so (a prompt line). A rollback, or applied rules that fail another
+// check, are refused: never built on.
+func rulesBase(rv *rulesView) (rules []proto.RuleSetting, seq uint64, note string, err error) {
+	if rv.rollback != "" {
+		return nil, 0, "", fmt.Errorf("%w: the alert thresholds were rolled back (%s); not building a change on them", client.ErrRefused, rv.rollback)
+	}
+	a := rv.applied
+	switch {
+	case a == nil:
+		return proto.DefaultRules(), 0, "", nil
+	case !a.Unverified:
+		return a.Setting.Rules, a.Setting.Seq, "", nil
+	case !a.NoHistory:
+		return nil, 0, "", fmt.Errorf("%w: the alert thresholds in force do not verify (%s); not building a change on them", client.ErrRefused, a.Reason)
+	}
+	rules = proto.DefaultRules()
+	if rv.seen != nil {
+		for i := range rules {
+			if i < len(rv.seen.Rules) {
+				rules[i] = proto.Stricter(rules[i], rv.seen.Rules[i])
+			}
+		}
+	}
+	return rules, a.Setting.Seq, "base: not verified (" + a.Reason + "); the stricter of the defaults and the last thresholds verified here", nil
+}
+
+// ruleField is field f of r (n, window, share or part).
+func ruleField(r proto.RuleSetting, f string) uint32 {
+	switch f {
+	case "window":
+		return r.Window
+	case "share":
+		return uint32(r.Share)
+	case "part":
+		return uint32(r.Part)
+	}
+	return r.N
+}
+
+// fieldText is a field's value with its unit: "3600 s", "80 %", "20".
+func fieldText(f string, v uint32) string {
+	switch f {
+	case "window":
+		return fmt.Sprintf("%d s", v)
+	case "share", "part":
+		return fmt.Sprintf("%d %%", v)
+	}
+	return strconv.FormatUint(uint64(v), 10)
+}
+
+// ruleLines are rule next's fields, one per line: "n: 20 → 10" where it
+// changes from cur, "window: 3600 s" where it does not.
+func ruleLines(cur, next proto.RuleSetting) []string {
+	var out []string
+	for _, f := range proto.RuleFields(next.Rule) {
+		a, b := ruleField(cur, f), ruleField(next, f)
+		if a == b {
+			out = append(out, f+": "+fieldText(f, b))
+		} else {
+			out = append(out, f+": "+fieldText(f, a)+" → "+fieldText(f, b))
+		}
+	}
+	return out
+}
+
+// ruleChanges are the changed fields of next against cur (parallel,
+// CheckRules order): "late-use share: 80 % → 70 %".
+func ruleChanges(cur, next []proto.RuleSetting) []string {
+	var out []string
+	for i, n := range next {
+		if i >= len(cur) {
+			break
+		}
+		for _, f := range proto.RuleFields(n.Rule) {
+			if a, b := ruleField(cur[i], f), ruleField(n, f); a != b {
+				out = append(out, proto.RuleName(n.Rule)+" "+f+": "+fieldText(f, a)+" → "+fieldText(f, b))
+			}
+		}
+	}
+	return out
+}
+
+func memberNames(ts *teamSession, ids [][32]byte) []string {
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		out[i] = hw.CleanText(ts.c.MemberName(id))
+	}
+	return out
+}
+
+// opTeamAlertRules lists the alert thresholds in force, each rule with
+// its values, and the changes waiting, each verified (a team admin's op).
+// Verified thresholds newer than the high-water mark become it; ones
+// below it are shown Unverified as a rollback, and audited.
+func (s *Server) opTeamAlertRules(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, _, closes, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	rv, err := s.alertRules(ctx, ts)
+	if err != nil {
+		return teamFail(err)
+	}
+	if err := s.noteRules(ctx, ts, closes, &r, rv, false); err != nil {
+		return teamFail(err)
+	}
+	applied, pending := rv.applied, rv.pending
+	rules, seq := proto.DefaultRules(), uint64(0)
+	if applied != nil {
+		rules, seq = applied.Setting.Rules, applied.Setting.Seq
+	}
+	out := AlertRulesInfo{Seq: seq}
+	if applied != nil {
+		out.Signers = memberNames(ts, applied.Signers)
+		if applied.Unverified {
+			out.Unverified = hw.CleanText(applied.Reason)
+		}
+	}
+	if rv.rollback != "" {
+		out.Unverified = hw.CleanText("rollback: " + rv.rollback)
+	}
+	defs := proto.DefaultRules()
+	for i, x := range rules {
+		out.Rules = append(out.Rules, RuleInfo{Rule: proto.RuleName(x.Rule), N: x.N, Window: x.Window, Share: x.Share, Part: x.Part,
+			Default: i < len(defs) && x == defs[i]})
+	}
+	for _, p := range pending {
+		pi := PendingRulesInfo{Seq: p.Setting.Seq, Have: len(p.Signers), Need: proto.SettingSigners, Signers: memberNames(ts, p.Signers)}
+		if p.Unverified {
+			pi.Unverified = hw.CleanText(p.Reason)
+		} else {
+			pi.Changes = ruleChanges(rules, p.Setting.Rules)
+		}
+		out.Pending = append(out.Pending, pi)
+	}
+	return okData(out)
+}
+
+// opTeamAlertRulesSet: Arg rule (a tunable rule's name) and at least one
+// of n, window (seconds), share and part (percent), each a field of that
+// rule. It builds the next thresholds setting from the verified one in
+// force (the defaults at sequence 0 when none applied), changing only
+// what the Args name, so two team admins who run the same command sign
+// the same bytes. Refused before the prompt: a caller who is not a team
+// admin, a field the rule lacks or out of its bounds, a change of
+// nothing, a looser threshold (P6-9: until plan 4), thresholds in force
+// that do not verify (they are not built on) or fall below the
+// high-water mark (a rollback, audited), another change waiting at that
+// sequence, and one this member signed already. Thresholds in force that
+// fail only for the roles at their log size are built on as rulesBase
+// says, and the prompt says so. The setting's LogSize is this member's
+// verified log size, or the one of the verified change waiting at its
+// sequence (so both admins sign the same bytes). The prompt's details
+// are the change, the rule, each of its fields, the base when it is not
+// verified, and the sequence.
+// Data: applied, have, need, seq and body (the SHA-256 of the signed
+// body, hex).
+func (s *Server) opTeamAlertRulesSet(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, v, closes, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	var rule uint8
+	for id := proto.RuleRequestBurst; id <= proto.RuleSettingChanged; id++ {
+		if proto.Tunable(id) && proto.RuleName(id) == q.Args["rule"] {
+			rule = id
+		}
+	}
+	if rule == 0 {
+		return fail(badRequest("rule: request-burst, off-hours, late-use, after-denial or refused-connections"))
+	}
+	fields := proto.RuleFields(rule)
+	given := map[string]uint32{}
+	for _, f := range []string{"n", "window", "share", "part"} {
+		a, ok := q.Args[f]
+		if !ok || a == "" {
+			continue
+		}
+		if !slices.Contains(fields, f) {
+			return fail(badRequest("%s: %s has no %s (its fields: %s)", f, proto.RuleName(rule), f, strings.Join(fields, ", ")))
+		}
+		n, err := strconv.ParseUint(a, 10, 32)
+		if err != nil {
+			return fail(badRequest("%s: a whole number", f))
+		}
+		given[f] = uint32(n)
+	}
+	if len(given) == 0 {
+		return fail(badRequest("give a field to change: %s", strings.Join(fields, ", ")))
+	}
+	rv, err := s.alertRules(ctx, ts)
+	if err != nil {
+		return teamFail(err)
+	}
+	if err := s.noteRules(ctx, ts, closes, &r, rv, false); err != nil {
+		return teamFail(err)
+	}
+	cur, seq, baseNote, err := rulesBase(rv)
+	if err != nil {
+		return teamFail(err)
+	}
+	pending := rv.pending
+	next := proto.Setting{TeamID: ts.c.TeamID(), Kind: proto.SettingAlertRules, Seq: seq + 1, LogSize: ts.c.State().Seq, Rules: slices.Clone(cur)}
+	for _, p := range pending {
+		if !p.Unverified && p.Setting.Seq == next.Seq {
+			next.LogSize = p.Setting.LogSize // verified: at most this member's log size
+		}
+	}
+	i := slices.IndexFunc(next.Rules, func(x proto.RuleSetting) bool { return x.Rule == rule })
+	if i < 0 {
+		return teamFail(fmt.Errorf("%w: the thresholds in force lack %s", client.ErrRefused, proto.RuleName(rule)))
+	}
+	for f, n := range given {
+		switch f {
+		case "n":
+			next.Rules[i].N = n
+		case "window":
+			next.Rules[i].Window = n
+		case "share", "part":
+			if n > 255 {
+				return fail(badRequest("%s: a percentage", f))
+			}
+			if f == "share" {
+				next.Rules[i].Share = uint8(n)
+			} else {
+				next.Rules[i].Part = uint8(n)
+			}
+		}
+	}
+	switch {
+	case next.Rules[i] == cur[i]:
+		return teamFail(fmt.Errorf("%w: the setting changes nothing", client.ErrRefused))
+	case !proto.MoreSensitive(cur[i], next.Rules[i]):
+		return teamFail(fmt.Errorf("%w: loosening an alert threshold needs security keys (plan 4)", client.ErrRefused))
+	}
+	if err := proto.CheckRules(next.Rules); err != nil {
+		return teamFail(fmt.Errorf("%w: %v", client.ErrRefused, err))
+	}
+	body := next.Marshal()
+	me := ts.c.Keys().KeyID()
+	for _, p := range pending {
+		if p.Unverified || p.Setting.Seq != next.Seq {
+			continue
+		}
+		if !bytes.Equal(p.Body, body) {
+			return teamFail(fmt.Errorf("%w: another change is waiting: see coffer team alerts rules", client.ErrRefused))
+		}
+		if slices.Contains(p.Signers, me) {
+			return teamFail(fmt.Errorf("%w: you signed this change already; a second team admin runs the same command", client.ErrSameAdmin))
+		}
+	}
+	label := "team alert thresholds"
+	details := append([]string{"change: alert thresholds", "rule: " + proto.RuleName(rule)}, ruleLines(cur[i], next.Rules[i])...)
+	if baseNote != "" {
+		details = append(details, baseNote)
+	}
+	details = append(details, fmt.Sprintf("seq: %d", next.Seq))
+	reason := "tighten the team's alert thresholds of " + proto.RuleName(rule)
+	if err := s.teamConfirm(ctx, v, r, label, reason, details...); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-alert-rules-set", label, "", err)
+	}
+	res, err := ts.c.SignSetting(ctx, next)
+	if err != nil {
+		return s.teamRefuse(ts, closes, r, "team-alert-rules-set", label, "", err)
+	}
+	sum := sha256.Sum256(body)
+	err = s.teamCommit(ts, closes, func(v *vault.Vault) error {
+		if err := s.teamPersistLocked(v, ts); err != nil {
+			return err
+		}
+		e := event(audit.KindTeamLog, &r)
+		e.Item, e.Decision = label, "allow"
+		e.Method = hw.CleanText(fmt.Sprintf("team-alert-rules-set seq %d: %s; signed %d of %d (applied %v)", next.Seq,
+			strings.Join(ruleChanges(cur, next.Rules), "; "), res.Have, res.Need, res.Applied))
+		return s.appendKeyed(e)
+	})
+	if err != nil {
+		return teamFail(err)
+	}
+	return okData(map[string]any{"applied": res.Applied, "have": res.Have, "need": res.Need, "seq": next.Seq, "body": hex.EncodeToString(sum[:])})
+}
+
+// ---- decoys (P6-13, P6-14) ----
+
+// DecoyInfo is one decoy setting of a scope (team-decoys), verified: the
+// item (its name where known here), the sequence, whether it marks or
+// unmarks, whether it waits for a second admin, its signatures (Have of
+// Need, by Signers), and why it does not verify (Unverified: then the
+// rest is only what the server claims).
+type DecoyInfo struct {
+	Scope      string   `json:"scope"`
+	Item       string   `json:"item"`
+	Name       string   `json:"name,omitempty"`
+	Seq        uint64   `json:"seq"`
+	Decoy      bool     `json:"decoy"`
+	Pending    bool     `json:"pending,omitempty"`
+	Have       int      `json:"have"`
+	Need       int      `json:"need"`
+	Signers    []string `json:"signers,omitempty"`
+	Unverified string   `json:"unverified,omitempty"`
+}
+
+// adminScopes is the scopes me administers on st (a team admin: every
+// one), sorted.
+func adminScopes(st *teamlog.State, me [32]byte) []string {
+	var out []string
+	for sc := range st.Scopes {
+		if slices.Contains(st.ScopeAdmins(sc), me) {
+			out = append(out, sc)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// opTeamDecoys lists the verified decoy settings, applied and waiting, of
+// the scopes the caller administers on its verified state (Arg scope: that
+// one only, which it must administer), each with its item's name where
+// known here.
+func (s *Server) opTeamDecoys(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, _, _, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	st := ts.c.State()
+	if st == nil {
+		return teamFail(client.ErrNoHead)
+	}
+	scopes := adminScopes(st, ts.c.Keys().KeyID())
+	if sc := q.Args["scope"]; sc != "" {
+		if !slices.Contains(scopes, sc) {
+			return teamFail(fmt.Errorf("%w: decoys are listed to the admins of their scope", client.ErrNotAdmin))
+		}
+		scopes = []string{sc}
+	}
+	names := ts.c.Names()
+	out := []DecoyInfo{}
+	for _, sc := range scopes {
+		l, err := ts.c.Decoys(ctx, sc)
+		if err != nil {
+			return teamFail(err)
+		}
+		for _, d := range l {
+			info := DecoyInfo{Scope: hw.CleanText(sc), Item: hex.EncodeToString(d.Setting.Item[:]), Name: hw.CleanText(names[d.Setting.Item]),
+				Seq: d.Setting.Seq, Decoy: d.Setting.Decoy, Pending: d.Pending, Have: len(d.Signers), Need: proto.SettingSigners,
+				Signers: memberNames(ts, d.Signers)}
+			if d.Unverified {
+				info.Unverified = hw.CleanText(d.Reason)
+			}
+			out = append(out, info)
+		}
+	}
+	return okData(out)
+}
+
+// opTeamDecoySet: Args item (a team item id) and decoy (true: mark it a
+// decoy; false: unmark it). The caller must be an admin of the item's
+// scope on its verified state; the item's scope is the one the server
+// lists it under (an admin's list holds its decoys). The setting is the
+// next one of the item's verified decoy settings (sequence 1 when none
+// applied): its LogSize this member's verified log size, or the one of
+// the verified change waiting at that sequence, so both admins sign the
+// same bytes. Refused before the prompt: a caller who is not an admin of
+// the scope, a change of nothing, an applied setting that does not verify
+// (not built on; one failing only for the roles at its log size is), a
+// different change waiting (an unmark waiting when marking, or the
+// reverse), and one this member signed already. The prompt's details are
+// the change, the scope, the item and the sequence.
+// Data: applied, have, need and seq.
+func (s *Server) opTeamDecoySet(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, v, closes, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	item, err := parseItemID(q.Args["item"])
+	if err != nil {
+		return fail(err)
+	}
+	var mark bool
+	switch q.Args["decoy"] {
+	case "true":
+		mark = true
+	case "false":
+	default:
+		return fail(badRequest("decoy: true (mark) or false (unmark)"))
+	}
+	st := ts.c.State()
+	if st == nil {
+		return teamFail(client.ErrNoHead)
+	}
+	me := ts.c.Keys().KeyID()
+	if len(adminScopes(st, me)) == 0 {
+		return teamFail(fmt.Errorf("%w: marking a decoy needs two admins of its scope", client.ErrNotAdmin))
+	}
+	// The scope is the item's current verified one (T6-5, I4): that of
+	// its signed current version (Version checks the author's
+	// signature), never the server's unsigned item list. An admin's
+	// fetch raises no alert.
+	cv, err := ts.c.Version(ctx, item)
+	if errors.Is(err, client.ErrNotFound) {
+		return teamFail(fmt.Errorf("%w: no team item %x in your scopes", client.ErrNotFound, item[:8]))
+	}
+	if err != nil {
+		return teamFail(err)
+	}
+	scope := cv.Scope
+	if !slices.Contains(st.ScopeAdmins(scope), me) {
+		return teamFail(fmt.Errorf("%w: marking a decoy needs two admins of its scope", client.ErrNotAdmin))
+	}
+	ds, err := ts.c.Decoys(ctx, scope)
+	if err != nil {
+		return teamFail(err)
+	}
+	var applied *client.VerifiedSetting
+	var pending []client.VerifiedSetting
+	for j := range ds {
+		switch {
+		case ds[j].Setting.Item != item:
+		case ds[j].Pending:
+			pending = append(pending, ds[j])
+		default:
+			applied = &ds[j]
+		}
+	}
+	seq, cur := uint64(0), false
+	if applied != nil {
+		if applied.Unverified && !applied.NoHistory {
+			return teamFail(fmt.Errorf("%w: the item's decoy setting does not verify (%s); not building a change on it", client.ErrRefused, applied.Reason))
+		}
+		seq, cur = applied.Setting.Seq, applied.Setting.Decoy
+	}
+	if cur == mark {
+		return teamFail(fmt.Errorf("%w: the setting changes nothing", client.ErrRefused))
+	}
+	next := proto.Setting{TeamID: ts.c.TeamID(), Kind: proto.SettingDecoy, Seq: seq + 1, LogSize: st.Seq, Scope: scope, Item: item, Decoy: mark}
+	for _, p := range pending {
+		if !p.Unverified && p.Setting.Seq == next.Seq {
+			next.LogSize = p.Setting.LogSize // verified: at most this member's log size
+		}
+	}
+	body := next.Marshal()
+	for _, p := range pending {
+		if p.Unverified || p.Setting.Seq != next.Seq {
+			continue
+		}
+		if !bytes.Equal(p.Body, body) {
+			return teamFail(fmt.Errorf("%w: another change is waiting: see coffer team decoys", client.ErrRefused))
+		}
+		if slices.Contains(p.Signers, me) {
+			return teamFail(fmt.Errorf("%w: you signed this change already; a second admin of %s runs the same command", client.ErrSameAdmin, scope))
+		}
+	}
+	label := itemLabel(ts, item, scope)
+	change, reason := "change: mark as decoy", "mark a team item as a decoy: any use by a non-admin alerts the admins"
+	if !mark {
+		change, reason = "change: unmark decoy", "unmark a decoy team item (the scope's admins and the team admins are alerted)"
+	}
+	details := []string{change, "scope: " + scope, "item: " + hex.EncodeToString(item[:]), fmt.Sprintf("seq: %d", next.Seq)}
+	if applied != nil && applied.NoHistory {
+		details = append(details, "base: not verified ("+applied.Reason+")")
+	}
+	if err := s.teamConfirm(ctx, v, r, label, reason, details...); err != nil {
+		return s.teamRefuse(ts, closes, r, "team-decoy-set", label, hex.EncodeToString(item[:]), err)
+	}
+	res, err := ts.c.SignSetting(ctx, next)
+	if err != nil {
+		return s.teamRefuse(ts, closes, r, "team-decoy-set", label, hex.EncodeToString(item[:]), err)
+	}
+	err = s.teamCommit(ts, closes, func(v *vault.Vault) error {
+		e := event(audit.KindTeamLog, &r)
+		e.Item, e.ItemID, e.Decision = label, hex.EncodeToString(item[:]), "allow"
+		e.Method = hw.CleanText(fmt.Sprintf("team-decoy-set seq %d: %s; signed %d of %d (applied %v)", next.Seq,
+			strings.TrimPrefix(change, "change: "), res.Have, res.Need, res.Applied))
+		return s.appendKeyed(e)
+	})
+	if err != nil {
+		return teamFail(err)
+	}
+	return okData(map[string]any{"applied": res.Applied, "have": res.Have, "need": res.Need, "seq": next.Seq})
+}
+
+// ---- rotation lists (P6-16) ----
+
+// RotateFlagInfo is one entry of a rotation list (team-rotate-list): an
+// item version (its name where known here, else only its id), its scope,
+// why it is listed (Reason, in words), the member it is about (its name
+// and fingerprint from the log's key history, removed members included;
+// only its key id when this vault never saw its key), when (Unix
+// seconds: the release, or the removal), the item's current version, and
+// Resolved when a newer version was written (re-versioned).
+type RotateFlagInfo struct {
+	Item        string `json:"item"`
+	Name        string `json:"name,omitempty"`
+	V           uint64 `json:"v"`
+	Scope       string `json:"scope"`
+	Reason      string `json:"reason"`
+	MemberID    string `json:"member_id"`
+	Member      string `json:"member,omitempty"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+	Time        int64  `json:"time"`
+	Current     uint64 `json:"current"`
+	Resolved    bool   `json:"resolved,omitempty"`
+}
+
+// rotateReason is a flag's reason in words.
+func rotateReason(r uint8) string {
+	switch r {
+	case 0:
+		return "released in the last 90 days"
+	case chain.FlagReleased:
+		return "released to a removed member"
+	case chain.FlagAdminReleased:
+		return "released to a removed admin"
+	case chain.FlagAdminK1:
+		return "written while k was 1, and its admin lost the role"
+	case chain.FlagGroupGrant:
+		return "granted to a group the member left"
+	}
+	return fmt.Sprintf("reason %d", r)
+}
+
+// opTeamRotateList (P6-16): Args scope (optional: one scope; else every
+// scope the caller administers), all ("true": the re-versioned flags
+// too) and released ("true": instead, every version released in the last
+// 90 days, the emergency stop's list). The server lists only the scopes
+// the caller administers (a team admin: all); a scope asked for that the
+// caller does not administer on its verified state is refused. Nothing
+// is signed or prompted.
+func (s *Server) opTeamRotateList(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, _, _, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	st := ts.c.State()
+	if st == nil {
+		return teamFail(client.ErrNoHead)
+	}
+	req := proto.RotateListReq{Scope: q.Args["scope"]}
+	for name, dst := range map[string]*bool{"all": &req.All, "released": &req.Released} {
+		switch q.Args[name] {
+		case "", "false":
+		case "true":
+			*dst = true
+		default:
+			return fail(badRequest("%s: true or false", name))
+		}
+	}
+	if req.All && req.Released {
+		return fail(badRequest("all and released: one or the other"))
+	}
+	if sc := req.Scope; sc != "" && !slices.Contains(adminScopes(st, ts.c.Keys().KeyID()), sc) {
+		return teamFail(fmt.Errorf("%w: rotation lists are listed to the admins of their scope", client.ErrNotAdmin))
+	}
+	l, err := ts.c.RotateList(ctx, req)
+	if err != nil {
+		return teamFail(err)
+	}
+	names := ts.c.Names()
+	out := []RotateFlagInfo{}
+	for _, f := range l {
+		info := RotateFlagInfo{Item: hex.EncodeToString(f.Item[:]), Name: hw.CleanText(names[f.Item]), V: f.V, Scope: hw.CleanText(f.Scope),
+			Reason: rotateReason(f.Reason), MemberID: hex.EncodeToString(f.Member[:]), Time: f.Time, Current: f.Current, Resolved: f.Resolved()}
+		if p, n, ok := ts.c.Member(f.Member); ok {
+			info.Member, info.Fingerprint = hw.CleanText(n), identity.Fingerprint(st.TeamID, p)
+		}
+		out = append(out, info)
+	}
+	return okData(out)
+}
+
+// ---- signed audit reports (Task 11) ----
+
+// MaxReportSize is the largest report team-report makes: what
+// team-report-verify takes (as a request's Secret, maxRequestSecret), so
+// no report is written that this agent cannot verify (T11-3). A larger one
+// is refused with client.ErrReportTooLarge ("narrow it with --since").
+const MaxReportSize = maxRequestSecret
+
+// reportLimit is MaxReportSize (a var for tests).
+var reportLimit = MaxReportSize
+
+// reportFilter is the chain filter of a team-report request: Arg by
+// (item, member or scope) and ref (an item id, a member's name or key id,
+// a scope's name), and since (seconds back from now; "" or 0: all).
+func reportFilter(st *teamlog.State, now time.Time, args map[string]string) (chain.Filter, error) {
+	var f chain.Filter
+	ref := args["ref"]
+	switch args["by"] {
+	case "item":
+		id, err := parseItemID(ref)
+		if err != nil {
+			return f, err
+		}
+		f.By, f.Item = chain.ByItem, id
+	case "member":
+		id, ok := memberKey(st, ref)
+		if !ok {
+			return f, badRequest("ref: no member %q", hw.CleanText(ref))
+		}
+		f.By, f.Member = chain.ByMember, id
+	case "scope":
+		if ref == "" {
+			return f, badRequest("ref: a scope")
+		}
+		f.By, f.Scope = chain.ByScope, ref
+	default:
+		return f, badRequest("by: item, member or scope")
+	}
+	if sv := args["since"]; sv != "" && sv != "0" {
+		n, err := strconv.ParseInt(sv, 10, 64)
+		if err != nil || n <= 0 || n > 100*365*24*3600 {
+			return f, badRequest("since: a number of seconds")
+		}
+		f.Since = now.Unix() - n
+	}
+	if _, err := chain.UnmarshalFilter(f.Marshal()); err != nil {
+		return f, badRequest("ref: %v", err)
+	}
+	return f, nil
+}
+
+// opTeamReport makes a signed report (client.Report) of the chain records
+// one filter selects (reportFilter) that the caller may read, after a
+// sync (once more if the server's head moved past it meanwhile). A caller
+// who is neither a team admin nor an admin of some scope is refused before
+// any request (F25). No presence prompt: the report holds what this
+// member may read anyway; it is audited (team-log). Data: the report's
+// bytes (base64; ReportCounts counts them).
+func (s *Server) opTeamReport(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, _, closes, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	st := ts.c.State()
+	if st == nil {
+		return teamFail(client.ErrNoHead)
+	}
+	me := ts.c.Keys().KeyID()
+	if !st.TeamAdmins[me] && len(adminScopes(st, me)) == 0 {
+		return teamFail(fmt.Errorf("%w: reports are made by team admins and scope admins", client.ErrNotAdmin))
+	}
+	f, err := reportFilter(st, ts.c.Now(), q.Args)
+	if err != nil {
+		return fail(err)
+	}
+	var rep []byte
+	for try := 0; ; try++ {
+		if _, err = s.teamSyncNow(ctx, ts, &r); err != nil {
+			return teamFail(err)
+		}
+		rep, err = ts.c.ReportWithin(ctx, f, reportLimit)
+		if !errors.Is(err, client.ErrReportStale) || try == 2 {
+			break
+		}
+	}
+	if err != nil {
+		return teamFail(err)
+	}
+	n, alerts, _ := ReportCounts(rep)
+	err = s.teamCommit(ts, closes, func(*vault.Vault) error {
+		e := event(audit.KindTeamLog, &r)
+		e.Decision = "allow"
+		e.Method = hw.CleanText(fmt.Sprintf("report by=%s ref=%s records=%d alerts=%d", q.Args["by"], q.Args["ref"], n, alerts))
+		return s.appendKeyed(e)
+	})
+	if err != nil {
+		return teamFail(err)
+	}
+	return okData(rep)
+}
+
+// ReportCounts is how many chain records and, apart, how many alerts
+// about members the signed report b holds, and its head's log size (zeros
+// for what does not decode).
+func ReportCounts(b []byte) (records, alerts int, logSize uint64) {
+	sg, err := wire.UnmarshalSigned(b)
+	if err != nil {
+		return 0, 0, 0
+	}
+	body, err := proto.UnmarshalReportBody(sg.Body)
+	if err != nil {
+		return 0, 0, 0
+	}
+	recs, batches := body.Flat()
+	records = len(recs)
+	for _, rb := range batches {
+		alerts += len(rb.Alerts)
+	}
+	if ch, err := proto.UnmarshalCoSigned(body.Head); err == nil {
+		logSize = ch.Head.Size
+	}
+	return records, alerts, logSize
+}
+
+// ReportLine is one record of a verified report: its index in the chain,
+// time (Unix seconds), kind, actor and subject (names where this vault
+// knows them, else key ids; "server" for the log node), scope, item (name
+// where known, and id), version and grant (id, or "").
+type ReportLine struct {
+	Index   uint64 `json:"index"`
+	Time    int64  `json:"time"`
+	Kind    string `json:"kind"`
+	Actor   string `json:"actor"`
+	Subject string `json:"subject,omitempty"`
+	Scope   string `json:"scope,omitempty"`
+	Item    string `json:"item,omitempty"`
+	ItemID  string `json:"item_id,omitempty"`
+	V       uint64 `json:"v,omitempty"`
+	Grant   string `json:"grant,omitempty"`
+}
+
+// ReportAlert is an alert, a lost or changed alert batch, or an overflow
+// count of a verified report: an alert or a count proven in its batch's
+// chain record (T11-5), a gap the server's word (client.VerifiedReport).
+type ReportAlert struct {
+	Batch    uint64 `json:"batch"`
+	Gap      string `json:"gap,omitempty"` // "lost" or "changed"
+	Time     int64  `json:"time,omitempty"`
+	Rule     string `json:"rule,omitempty"`
+	Subject  string `json:"subject,omitempty"`
+	Scope    string `json:"scope,omitempty"`
+	ItemID   string `json:"item_id,omitempty"`
+	Note     string `json:"note,omitempty"`
+	Overflow string `json:"overflow,omitempty"` // "RULE: N not named"
+}
+
+// ReportCapped is a by-item report's events of one member on one
+// version past the per-version caps (T12-5): K of them, in the member's
+// by-member report; Index is the first one's chain index (proven).
+type ReportCapped struct {
+	Member string `json:"member"`
+	V      uint64 `json:"v"`
+	K      uint64 `json:"k"`
+	Index  uint64 `json:"index"`
+}
+
+// ReportInfo is a verified report: its signer, when it was made, the
+// head's log size and the chain's size there, the pages the server
+// signed, the records, the capped rows and the alerts.
+type ReportInfo struct {
+	Signer    string         `json:"signer"`
+	SignerID  string         `json:"signer_id"`
+	Made      int64          `json:"made"`
+	LogSize   uint64         `json:"log_size"`
+	ChainSize uint64         `json:"chain_size"`
+	Pages     int            `json:"pages"`
+	Records   []ReportLine   `json:"records"`
+	Capped    []ReportCapped `json:"capped,omitempty"`
+	Alerts    []ReportAlert  `json:"alerts,omitempty"`
+}
+
+// opTeamReportVerify checks a report (Secret: its bytes) offline against
+// the log this vault verified (client.VerifyReport; once more after a sync
+// when the report's head is ahead of it) and returns what it holds
+// (ReportInfo).
+func (s *Server) opTeamReportVerify(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, _, _, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	var rep []byte // not a secret: a copy out of the request's box
+	if err := q.withSecret(func() error { rep = bytes.Clone(q.Secret); return nil }); err != nil {
+		return teamFail(err)
+	}
+	if len(rep) == 0 {
+		return fail(badRequest("the report's bytes"))
+	}
+	v, err := ts.c.VerifyReport(rep)
+	if errors.Is(err, client.ErrReportStale) {
+		if _, err = s.teamSyncNow(ctx, ts, &r); err != nil {
+			return teamFail(err)
+		}
+		v, err = ts.c.VerifyReport(rep)
+	}
+	if err != nil {
+		return teamFail(err)
+	}
+	who := func(name string, id [32]byte) string {
+		if id == ([32]byte{}) {
+			return ""
+		}
+		if name != "" {
+			return hw.CleanText(name)
+		}
+		return hex.EncodeToString(id[:])
+	}
+	out := ReportInfo{Signer: who(v.SignerName, v.Signer), SignerID: hex.EncodeToString(v.Signer[:]), Made: v.Made.Unix(),
+		LogSize: v.Head.Size, ChainSize: v.ChainSize, Pages: v.Pages, Records: []ReportLine{}}
+	for _, rec := range v.Records {
+		l := ReportLine{Index: rec.Index, Time: rec.Time, Kind: rec.Kind.String(), Actor: who(rec.ActorName, rec.Actor),
+			Subject: who(rec.SubjectName, rec.Subject), Scope: hw.CleanText(rec.Scope), Item: hw.CleanText(rec.ItemName), V: rec.V}
+		if rec.Item != ([16]byte{}) {
+			l.ItemID = hex.EncodeToString(rec.Item[:])
+		}
+		if rec.Grant != ([16]byte{}) {
+			l.Grant = hex.EncodeToString(rec.Grant[:])
+		}
+		out.Records = append(out.Records, l)
+	}
+	for _, c := range v.Capped {
+		out.Capped = append(out.Capped, ReportCapped{Member: who(c.MemberName, c.First.Actor), V: c.First.V, K: c.K, Index: c.Index})
+	}
+	for _, b := range v.Batches {
+		switch b.Gap {
+		case proto.GapLost:
+			out.Alerts = append(out.Alerts, ReportAlert{Batch: b.Index, Gap: "lost"})
+		case proto.GapChanged:
+			out.Alerts = append(out.Alerts, ReportAlert{Batch: b.Index, Gap: "changed"})
+		}
+		for _, a := range b.Alerts {
+			ra := ReportAlert{Batch: b.Index, Time: a.Time, Rule: proto.RuleName(a.Rule), Subject: who(ts.c.MemberName(a.Subject), a.Subject),
+				Scope: hw.CleanText(a.Scope), Note: hw.CleanText(a.Note)}
+			if a.Item != ([16]byte{}) {
+				ra.ItemID = hex.EncodeToString(a.Item[:])
+			}
+			out.Alerts = append(out.Alerts, ra)
+		}
+		for _, rule := range slices.Sorted(maps.Keys(b.Overflow)) {
+			out.Alerts = append(out.Alerts, ReportAlert{Batch: b.Index, Overflow: fmt.Sprintf("%s: %d not named", proto.RuleName(rule), b.Overflow[rule])})
 		}
 	}
 	return okData(out)

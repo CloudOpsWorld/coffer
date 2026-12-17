@@ -74,7 +74,7 @@ func teamConnect(e *Env) (teamAgent, error) {
 var shownOps = map[string]bool{
 	"team-found-start": true, "team-found-join": true, "team-found-finish": true, "team-invite": true,
 	"team-invite-cancel": true, "team-join": true, "team-reset": true, "team-admit": true, "team-propose": true,
-	"team-cosign": true, "team-approve": true, "team-revoke": true,
+	"team-cosign": true, "team-approve": true, "team-revoke": true, "team-alert-rules-set": true, "team-decoy-set": true,
 }
 
 // shownAgent runs each shownOps op in two steps: team-preview, whose
@@ -192,9 +192,37 @@ func init() {
 			"grant a request: one use by default (--once); --unlimited allows any number of uses until it ends; --edit also allows new versions. " +
 				"Where the policy needs several admins, each runs it: give no --once, --unlimited or --edit to join a grant another admin " +
 				"started, on its terms (a flag that differs is refused); the grant is delivered once enough admins approved", teamApprove},
-		{"deny", "REQID", "deny a request (the requester is not told)", teamOneArg("team-deny", "request", "Request denied.")},
+		{"deny", "REQID", "deny a request (the requester is not told)", teamDeny},
 		{"revoke", "GRANTID", "revoke a grant (one you requested and still hold, or one on an item of a scope you administer)", teamOneArg("team-revoke", "grant", "Grant revoked.")},
 		{"grants", "", "list the grants this vault holds", teamSimple("team-grants", teamPrintGrants)},
+		{"alerts", "[--clear]",
+			"list the alerts the team server raised to you as an admin, newest first; --clear removes the ones shown from this vault (the server's chain keeps every alert)",
+			teamAlerts},
+		{"alerts rules", "",
+			"list the alert thresholds in force (team admins), marking defaults, and the changes waiting for a second team admin", teamAlertRules},
+		{"alerts rules set", "RULE [--n N] [--window DUR] [--share P] [--part P]",
+			"tighten an alert rule's thresholds (request-burst, off-hours, late-use, after-denial, refused-connections): " +
+				"a lower N, a longer window, a share or part in the stricter direction; loosening needs security keys and is not possible " +
+				"in this version; a second team admin runs the same command", teamAlertRulesSet},
+		{"decoy mark", "SCOPE/NAME",
+			"mark a team item of a scope you administer as a decoy: hidden from members' lists, and any request, approval, " +
+				"use or fetch of it by a non-admin alerts the scope's admins (the member is not told); " +
+				"a second admin of SCOPE runs the same command", teamDecoySet(true)},
+		{"decoy unmark", "SCOPE/NAME",
+			"unmark a decoy (the scope's admins and the team admins are alerted); a second admin of SCOPE runs the same command", teamDecoySet(false)},
+		{"decoys", "[SCOPE]", "list the decoys of the scopes you administer, and the changes waiting for a second admin", teamDecoys},
+		{"rotate-list", "[SCOPE] [--all|--released]",
+			"list the item versions to re-version (`coffer team edit`) because a member, an admin or a group member who could open them " +
+				"was removed; --all also lists those re-versioned since; --released lists instead every version released in the last 90 days " +
+				"(admins of SCOPE; team admins: every scope)", teamRotateList},
+		{"report verify", "FILE",
+			"check a signed report offline against the team log this vault verified (its signer, its head's signatures, " +
+				"every record's inclusion proof) and print its records, one a line", teamReportVerify},
+		{"report", "(--item SCOPE/NAME | --member MEMBER | --scope SCOPE) [--since DUR] --out FILE",
+			"write a signed report of the team server's records about an item, a member or a scope that you may read " +
+				"(admins), as of the newest co-signed head, to a new file readable only by you; --since DUR: only the last DUR", teamReport},
+		{"emergency-stop", "",
+			"stop the team in an emergency: needs two team admins' security keys, which this version does not support (refused)", teamEmergencyStop},
 		{"get", "SCOPE/NAME [FIELD] [--force|--reveal]",
 			"write a field (default: the main one) of a team item you hold a grant for to stdout: --force to a pipe or file, --reveal to a terminal", teamGet},
 		{"copy", "SCOPE/NAME [FIELD] [--no-clear]", "copy a field of a team item to the clipboard (cleared after 30 s)", teamCopy},
@@ -320,6 +348,28 @@ func teamOneArg(op, arg, done string) func(*Env, []string) error {
 	}
 }
 
+// teamDeny denies a request: the agent drops it and tells the server
+// (P6-11); when the server could not be told, the output says so (F15).
+func teamDeny(e *Env, args []string) error {
+	pos, err := parse(teamFlags(e, "deny"), args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 || pos[0] == "" {
+		return teamUsage("deny")
+	}
+	var info agent.DenyInfo
+	if _, err := teamDo(e, "team-deny", map[string]string{"request": pos[0]}, nil, &info); err != nil {
+		return err
+	}
+	if info.Server == "not told" {
+		fmt.Fprintln(e.Stdout, "Request denied (the server was not told: offline)")
+		return nil
+	}
+	fmt.Fprintln(e.Stdout, "Request denied.")
+	return nil
+}
+
 // ---- durations and tiers ----
 
 // teamDuration parses a grant duration: a Go duration (8h, 90m) or a
@@ -389,6 +439,13 @@ func isItemID(s string) bool {
 func splitRef(ref string) (scope, name string, ok bool) {
 	scope, name, ok = strings.Cut(ref, "/")
 	return scope, name, ok && scope != "" && name != ""
+}
+
+// validGroupName reports whether name may name a group on the command
+// line (`team group ...` and `team request --group`): not empty and
+// without a "/" (SCOPE/NAME splits at the first one).
+func validGroupName(name string) bool {
+	return name != "" && !strings.Contains(name, "/")
 }
 
 // validRef reports whether ref is SCOPE/NAME or an item id.
@@ -843,6 +900,11 @@ func teamPrintStatus(e *Env, c teamAgent) error {
 	if err := tw.Flush(); err != nil {
 		return err
 	}
+	missing := ""
+	if st.ReceiptsMissing > 0 {
+		missing = " (the server did not keep a record of your actions: tell your team admins)"
+	}
+	fmt.Fprintf(e.Stdout, "chain: %d records pending, %d missing%s\n", st.ReceiptsPending, st.ReceiptsMissing, missing)
 	for _, a := range st.Alarms {
 		fmt.Fprintf(e.Stdout, "ALARM: %s\n", clean(a))
 	}
@@ -910,6 +972,7 @@ func teamPrintSync(e *Env, c teamAgent) error {
 		Requests  int      `json:"requests"`
 		Joins     int      `json:"joins"`
 		Alarms    int      `json:"alarms"`
+		Alerts    int      `json:"alerts"`
 		Waiting   uint64   `json:"waiting"`
 		Stuck     []string `json:"stuck"`
 		Rerequest []string `json:"rerequest"`
@@ -925,10 +988,89 @@ func teamPrintSync(e *Env, c teamAgent) error {
 	if r.Alarms > 0 {
 		fmt.Fprintf(e.Stdout, "ALARM: %d witness alarms: see `coffer team status`\n", r.Alarms)
 	}
+	if r.Alerts > 0 {
+		fmt.Fprintf(e.Stdout, "%d new alerts: see `coffer team alerts`\n", r.Alerts)
+	}
 	if len(r.Stuck) > 0 {
 		fmt.Fprintf(e.Stdout, "%d tier(s) stuck: see `coffer team status`\n", len(r.Stuck))
 	}
 	printRerequest(e, r.Rerequest)
+	return nil
+}
+
+// teamAlerts lists the server alerts (team-alerts); --clear then removes
+// the ones shown from this vault.
+func teamAlerts(e *Env, args []string) error {
+	fs := teamFlags(e, "alerts")
+	clr := fs.Bool("clear", false, "remove the alerts shown from this vault's list")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return teamUsage("alerts")
+	}
+	a := map[string]string{}
+	if *clr {
+		a["clear"] = "1"
+	}
+	var r struct {
+		Alerts []agent.AlertInfo `json:"alerts"`
+	}
+	if _, err := teamDo(e, "team-alerts", a, nil, &r); err != nil {
+		return err
+	}
+	return teamPrintAlerts(e, r.Alerts)
+}
+
+// teamPrintAlerts prints one block per alert: its time (UTC) and rule,
+// then its scope, subject, item, grant, group and source where it has
+// them, its counts, the alerts to this admin dropped before it, its note
+// and its chain record.
+func teamPrintAlerts(e *Env, l []agent.AlertInfo) error {
+	if len(l) == 0 {
+		fmt.Fprintln(e.Stdout, "No alerts.")
+		return nil
+	}
+	for i, a := range l {
+		if i > 0 {
+			fmt.Fprintln(e.Stdout)
+		}
+		fmt.Fprintf(e.Stdout, "%s  %s\n", a.Time.UTC().Format(time.RFC3339), clean(a.Rule))
+		if a.Scope != "" {
+			fmt.Fprintf(e.Stdout, "  scope: %s\n", clean(a.Scope))
+		}
+		switch {
+		case a.Subject != "":
+			fmt.Fprintf(e.Stdout, "  subject: %s (fingerprint %s)\n", clean(a.Subject), clean(a.Fingerprint))
+		case a.SubjectID != "":
+			fmt.Fprintf(e.Stdout, "  subject: key %s (not a member this vault knows)\n", clean(a.SubjectID))
+		}
+		switch {
+		case a.ItemName != "":
+			fmt.Fprintf(e.Stdout, "  item: %s (%s)\n", clean(a.ItemName), clean(a.Item))
+		case a.Item != "":
+			fmt.Fprintf(e.Stdout, "  item: %s\n", clean(a.Item))
+		}
+		for _, kv := range [][2]string{{"grant", a.Grant}, {"group", a.Group}, {"source", a.Source}} {
+			if kv[1] != "" {
+				fmt.Fprintf(e.Stdout, "  %s: %s\n", kv[0], clean(kv[1]))
+			}
+		}
+		fmt.Fprintf(e.Stdout, "  count %d, suppressed %d\n", a.Count, a.Suppressed)
+		if a.Dropped > 0 {
+			fmt.Fprintf(e.Stdout, "  %d earlier alerts to you were dropped (too many waiting, or a full mailbox); the server's chain keeps every alert\n",
+				a.Dropped)
+		}
+		if a.Note != "" {
+			fmt.Fprintf(e.Stdout, "  note: %s\n", clean(a.Note))
+		}
+		if a.Chain != nil {
+			fmt.Fprintf(e.Stdout, "  chain record %d\n", *a.Chain)
+		} else {
+			fmt.Fprintln(e.Stdout, "  not recorded in the server's chain (its record failed)")
+		}
+	}
 	return nil
 }
 
@@ -1215,7 +1357,7 @@ func teamGroupPropose(kind string) func(*Env, []string) error {
 			return teamUsage(sub)
 		}
 		scope, name, ok := splitRef(pos[0])
-		if !ok || strings.Contains(name, "/") {
+		if !ok || !validGroupName(name) {
 			return teamUsage(sub)
 		}
 		a := map[string]string{"scope": scope, "group": name}
@@ -1282,7 +1424,8 @@ func teamGroups(e *Env, args []string) error {
 	return teamPrintGroups(e, l, *keys)
 }
 
-func plural(n int, one, many string) string {
+// countNoun is n with the noun that fits it: "1 member", "2 members".
+func countNoun(n int, one, many string) string {
 	if n == 1 {
 		return fmt.Sprintf("%d %s", n, one)
 	}
@@ -1300,7 +1443,7 @@ func teamPrintGroups(e *Env, l []agent.GroupInfo, keys bool) error {
 			names[i] = clean(m)
 		}
 		fmt.Fprintf(e.Stdout, "%s/%s (id %s), rekey %d\n", clean(g.Scope), clean(g.Name), clean(g.ID), g.Rekey)
-		members := plural(len(names), "member", "members")
+		members := countNoun(len(names), "member", "members")
 		if len(names) > 0 {
 			members += ": " + strings.Join(names, ", ")
 		}
@@ -1309,11 +1452,13 @@ func teamPrintGroups(e *Env, l []agent.GroupInfo, keys bool) error {
 		if g.Member {
 			in = "you are in it"
 		}
-		fmt.Fprintf(e.Stdout, "    %s; %s outside it\n", in, plural(g.Approvers, "admin", "admins"))
+		fmt.Fprintf(e.Stdout, "    %s; %s outside it\n", in, countNoun(g.Approvers, "admin", "admins"))
 		if keys {
 			switch {
-			case g.KeyError != "":
+			case g.KeyCapped:
 				fmt.Fprintf(e.Stdout, "    key not checked: %s\n", clean(g.KeyError))
+			case g.KeyError != "":
+				fmt.Fprintf(e.Stdout, "    key check failed: %s\n", clean(g.KeyError))
 			case g.KeyReady == nil:
 				fmt.Fprintln(e.Stdout, "    key: not shown to you")
 			case *g.KeyReady:
@@ -1322,10 +1467,13 @@ func teamPrintGroups(e *Env, l []agent.GroupInfo, keys bool) error {
 				fmt.Fprintln(e.Stdout, "    re-keying: a new grant waits for the new key")
 			}
 		}
-		if g.NeedK > 0 && g.Approvers < g.NeedK {
+		// A failed key check stands alone (follow-up C1): no count warning
+		// next to it. The cap (KeyCapped) keeps it: the count comes from
+		// the verified state, not the key check (review M3).
+		if g.NeedK > 0 && g.Approvers < g.NeedK && !(keys && g.KeyError != "" && !g.KeyCapped) {
 			fmt.Fprintf(e.Stdout, "    warning: %s outside it, fewer than the %d a grant to it needs "+
 				"(counted against the policy k; an older version's k may be higher)\n",
-				plural(g.Approvers, "admin", "admins"), g.NeedK)
+				countNoun(g.Approvers, "admin", "admins"), g.NeedK)
 		}
 	}
 	return nil
@@ -1612,7 +1760,7 @@ func teamList(e *Env, args []string) error {
 	tw := tabwriter.NewWriter(e.Stdout, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "ITEM\tID\tTIER\tVERSION\tAUTHOR\tNOTE")
 	for _, it := range l {
-		if len(pos) == 1 && it.Scope != pos[0] {
+		if len(pos) == 1 && it.Scope != pos[0] || it.Decoy { // decoys: team decoys
 			continue
 		}
 		name := it.Name
@@ -1651,7 +1799,9 @@ func teamRequest(e *Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(pos) != 1 || *forS == "" || !validRef(pos[0]) || strings.Contains(*group, "/") {
+	groupSet := false
+	fs.Visit(func(f *flag.Flag) { groupSet = groupSet || f.Name == "group" })
+	if len(pos) != 1 || *forS == "" || !validRef(pos[0]) || groupSet && !validGroupName(*group) {
 		return teamUsage("request")
 	}
 	d, err := teamDuration(*forS)
@@ -2046,4 +2196,468 @@ func teamReset(e *Env, args []string) error {
 	}
 	fmt.Fprintln(e.Stdout, "Unfinished team identity deleted.")
 	return nil
+}
+
+// teamAlertRules prints the alert thresholds in force (team-alert-rules):
+// each rule with its values, "(default)" where they are the defaults, who
+// signed them, and each change waiting with its signatures.
+func teamAlertRules(e *Env, args []string) error {
+	pos, err := parse(teamFlags(e, "alerts rules"), args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return teamUsage("alerts rules")
+	}
+	var r agent.AlertRulesInfo
+	if _, err := teamDo(e, "team-alert-rules", nil, nil, &r); err != nil {
+		return err
+	}
+	switch {
+	case r.Unverified != "":
+		fmt.Fprintf(e.Stdout, "WARNING: the thresholds the server holds (seq %d) do not verify: %s\n", r.Seq, clean(r.Unverified))
+	case r.Seq == 0:
+		fmt.Fprintln(e.Stdout, "Alert thresholds (defaults: no change applied):")
+	default:
+		fmt.Fprintf(e.Stdout, "Alert thresholds (seq %d, signed by %s):\n", r.Seq, clean(strings.Join(r.Signers, ", ")))
+	}
+	tw := tabwriter.NewWriter(e.Stdout, 0, 4, 2, ' ', 0)
+	for _, x := range r.Rules {
+		vals := []string{fmt.Sprintf("n %d", x.N)}
+		if x.Window > 0 {
+			vals = append(vals, fmt.Sprintf("window %s (%d s)", time.Duration(x.Window)*time.Second, x.Window))
+		}
+		if x.Share > 0 {
+			vals = append(vals, fmt.Sprintf("share %d %%", x.Share))
+		}
+		if x.Part > 0 {
+			vals = append(vals, fmt.Sprintf("part %d %%", x.Part))
+		}
+		line := strings.Join(vals, ", ")
+		if x.Default {
+			line += " (default)"
+		}
+		fmt.Fprintf(tw, "  %s\t%s\n", clean(x.Rule), line)
+	}
+	tw.Flush()
+	for _, p := range r.Pending {
+		fmt.Fprintf(e.Stdout, "Change waiting: seq %d, signed %d of %d (%s)\n", p.Seq, p.Have, p.Need, clean(strings.Join(p.Signers, ", ")))
+		if p.Unverified != "" {
+			fmt.Fprintf(e.Stdout, "  does not verify: %s\n", clean(p.Unverified))
+		}
+		for _, c := range p.Changes {
+			fmt.Fprintf(e.Stdout, "  %s\n", clean(c))
+		}
+	}
+	return nil
+}
+
+// teamWindow parses an alert window: a Go duration (90m, 2h) or a whole
+// number of days (7d), positive and whole seconds; it returns seconds.
+func teamWindow(s string) (uint32, error) {
+	bad := usagef("--window wants a positive whole number of seconds as a duration like 10m, 2h or 7d, got %q", s)
+	var d time.Duration
+	if n, ok := strings.CutSuffix(s, "d"); ok {
+		days, err := strconv.ParseUint(n, 10, 16)
+		if err != nil || days == 0 {
+			return 0, bad
+		}
+		d = time.Duration(days) * 24 * time.Hour
+	} else {
+		var err error
+		if d, err = time.ParseDuration(s); err != nil {
+			return 0, bad
+		}
+	}
+	if d <= 0 || d%time.Second != 0 || d/time.Second > math.MaxUint32 {
+		return 0, bad
+	}
+	return uint32(d / time.Second), nil
+}
+
+// teamAlertRulesSet signs a tightening of one rule's thresholds
+// (team-alert-rules-set): only the flags given are sent, and the agent
+// builds the same change for each team admin who runs it.
+func teamAlertRulesSet(e *Env, args []string) error {
+	fs := teamFlags(e, "alerts rules set")
+	n := fs.String("n", "", "the rule's count N (lower is stricter)")
+	window := fs.String("window", "", "the rule's window, like 10m, 2h or 7d (longer is stricter)")
+	share := fs.String("share", "", "the rule's share, in percent")
+	part := fs.String("part", "", "late-use's part of the grant's window, in percent (higher is stricter)")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 || pos[0] == "" {
+		return teamUsage("alerts rules set")
+	}
+	a := map[string]string{"rule": pos[0]}
+	for k, v := range map[string]string{"n": *n, "share": *share, "part": *part} {
+		if v != "" {
+			a[k] = v
+		}
+	}
+	if *window != "" {
+		w, err := teamWindow(*window)
+		if err != nil {
+			return err
+		}
+		a["window"] = strconv.FormatUint(uint64(w), 10)
+	}
+	var r struct {
+		Applied bool `json:"applied"`
+		Have    int  `json:"have"`
+		Need    int  `json:"need"`
+	}
+	if _, err := teamDo(e, "team-alert-rules-set", a, nil, &r); err != nil {
+		return err
+	}
+	if r.Applied {
+		fmt.Fprintln(e.Stdout, "Applied")
+		return nil
+	}
+	fmt.Fprintf(e.Stdout, "Signed: %d of %d signatures (a second team admin runs the same command)\n", r.Have, r.Need)
+	return nil
+}
+
+// decoyWarning is printed before a mark's prompt (F23): the item existed
+// before its mark, so its scope's members may have listed it, and seeing
+// it leave their list can tell them.
+const decoyWarning = "members may have seen this item in their list; it will disappear from it"
+
+// teamDecoySet marks (or unmarks) a team item as a decoy
+// (team-decoy-set): the agent builds the same setting for each admin of
+// the scope who runs it.
+func teamDecoySet(mark bool) func(e *Env, args []string) error {
+	name := "decoy unmark"
+	if mark {
+		name = "decoy mark"
+	}
+	return func(e *Env, args []string) error {
+		pos, err := parse(teamFlags(e, name), args)
+		if err != nil {
+			return err
+		}
+		if len(pos) != 1 || !validRef(pos[0]) {
+			return teamUsage(name)
+		}
+		c, err := teamConnect(e)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		it, found, err := resolveItem(c, pos[0])
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("no team item %s in your scopes", clean(pos[0]))
+		}
+		if mark && it.V > 0 && !it.Decoy {
+			fmt.Fprintf(e.Stderr, "Warning: %s/%s has a version from before this mark: %s.\n", clean(it.Scope), clean(it.Name), decoyWarning)
+		}
+		var r struct {
+			Applied bool `json:"applied"`
+			Have    int  `json:"have"`
+			Need    int  `json:"need"`
+		}
+		if _, err := c.Team("team-decoy-set", map[string]string{"item": it.ID, "decoy": strconv.FormatBool(mark)}, nil, &r); err != nil {
+			return err
+		}
+		if r.Applied {
+			fmt.Fprintln(e.Stdout, "Applied")
+			return nil
+		}
+		fmt.Fprintf(e.Stdout, "Signed: %d of %d signatures (a second admin of %s runs the same command)\n", r.Have, r.Need, clean(it.Scope))
+		return nil
+	}
+}
+
+// teamDecoys lists the decoys of the scopes the caller administers
+// (team-decoys), and the changes waiting.
+func teamDecoys(e *Env, args []string) error {
+	pos, err := parse(teamFlags(e, "decoys"), args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 1 {
+		return teamUsage("decoys")
+	}
+	a := map[string]string{}
+	if len(pos) == 1 {
+		a["scope"] = pos[0]
+	}
+	var l []agent.DecoyInfo
+	if _, err := teamDo(e, "team-decoys", a, nil, &l); err != nil {
+		return err
+	}
+	tw := tabwriter.NewWriter(e.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "ITEM\tID\tSTATE\tSEQ\tSIGNED BY\tNOTE")
+	for _, d := range l {
+		name := d.Name
+		if name == "" {
+			name = "(name not known here)"
+		}
+		state := "decoy"
+		if !d.Decoy {
+			state = "not a decoy"
+		}
+		if d.Pending {
+			state = "waiting: mark"
+			if !d.Decoy {
+				state = "waiting: unmark"
+			}
+			state += fmt.Sprintf(" (%d of %d)", d.Have, d.Need)
+		}
+		note := ""
+		if d.Unverified != "" {
+			note = "does not verify: " + d.Unverified
+		}
+		fmt.Fprintf(tw, "%s/%s\t%s\t%s\t%d\t%s\t%s\n", clean(d.Scope), clean(name), clean(d.Item), state, d.Seq,
+			clean(strings.Join(d.Signers, ", ")), clean(note))
+	}
+	return tw.Flush()
+}
+
+// ---- rotation lists and the emergency stop (P6-16, P6-1) ----
+
+// emergencyStopRefused is `team emergency-stop`'s answer until security
+// keys exist (plan 4, P6-1).
+const emergencyStopRefused = "refused: the emergency stop needs two team admins' security keys, which this version does not support " +
+	"(plan 4). The versions released in the last 90 days: coffer team rotate-list --released"
+
+// teamEmergencyStop refuses at once (P6-1): the stop needs two team
+// admins' security keys, so nothing is asked of the agent and nothing is
+// prompted. The exit code is a refused team change's.
+func teamEmergencyStop(e *Env, args []string) error {
+	pos, err := parse(teamFlags(e, "emergency-stop"), args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return teamUsage("emergency-stop")
+	}
+	return errors.New(emergencyStopRefused)
+}
+
+// teamRotateList prints the rotation list (team-rotate-list): each item
+// version, by name where known here (else its id), its version, scope,
+// why it is listed, the member (name and fingerprint, or its key id),
+// when, and "re-versioned" once a newer version was written.
+func teamRotateList(e *Env, args []string) error {
+	fs := teamFlags(e, "rotate-list")
+	all := fs.Bool("all", false, "also list the versions re-versioned since")
+	released := fs.Bool("released", false, "list every version released in the last 90 days instead")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 1 || *all && *released {
+		return teamUsage("rotate-list")
+	}
+	a := map[string]string{}
+	if len(pos) == 1 {
+		a["scope"] = pos[0]
+	}
+	if *all {
+		a["all"] = "true"
+	}
+	if *released {
+		a["released"] = "true"
+	}
+	var l []agent.RotateFlagInfo
+	if _, err := teamDo(e, "team-rotate-list", a, nil, &l); err != nil {
+		return err
+	}
+	if len(l) == 0 {
+		if *released {
+			fmt.Fprintln(e.Stdout, "No version was released in the last 90 days.")
+		} else {
+			fmt.Fprintln(e.Stdout, "Nothing to re-version.")
+		}
+		return nil
+	}
+	tw := tabwriter.NewWriter(e.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "ITEM\tV\tSCOPE\tREASON\tMEMBER\tFINGERPRINT\tTIME\tSTATE")
+	for _, f := range l {
+		item := f.Name
+		if item == "" {
+			item = f.Item
+		}
+		member, fp := f.Member, f.Fingerprint
+		if member == "" {
+			member, fp = "key "+f.MemberID, "(not a member this vault knows)"
+		}
+		state := ""
+		if f.Resolved {
+			state = fmt.Sprintf("re-versioned (v%d)", f.Current)
+		}
+		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\n", clean(item), f.V, clean(f.Scope), clean(f.Reason), clean(member), clean(fp),
+			time.Unix(f.Time, 0).UTC().Format(time.RFC3339), state)
+	}
+	return tw.Flush()
+}
+
+// ---- signed audit reports (Task 11) ----
+
+func teamReport(e *Env, args []string) error {
+	fs := teamFlags(e, "report")
+	item := fs.String("item", "", "report on this team `item` (SCOPE/NAME, or its id)")
+	member := fs.String("member", "", "report on this `member` (a name, or a key id)")
+	scope := fs.String("scope", "", "report on this `scope`")
+	since := fs.String("since", "", "only the records of the last `DUR` (like 30d or 12h)")
+	out := fs.String("out", "", "write the report to this new `file` (readable only by you)")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	set := 0
+	for _, v := range []string{*item, *member, *scope} {
+		if v != "" {
+			set++
+		}
+	}
+	if len(pos) > 0 || set != 1 || *out == "" {
+		return teamUsage("report")
+	}
+	a := map[string]string{}
+	if *since != "" {
+		d, err := teamDuration(*since)
+		if err != nil || d < time.Second {
+			return usagef("--since wants a positive duration like 30d, 12h or 90m, got %q", *since)
+		}
+		a["since"] = strconv.FormatInt(int64(d/time.Second), 10)
+	}
+	c, err := teamConnect(e)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	switch {
+	case *item != "":
+		if !validRef(*item) {
+			return usagef("--item wants SCOPE/NAME or an item id, got %q", clean(*item))
+		}
+		it, _, err := resolveItem(c, *item)
+		if err != nil {
+			return err
+		}
+		a["by"], a["ref"] = "item", it.ID
+	case *member != "":
+		a["by"], a["ref"] = "member", *member
+	default:
+		a["by"], a["ref"] = "scope", *scope
+	}
+	// The file is made new (refusing an existing one) before the report.
+	f, err := store.CreatePrivate(*out)
+	if err != nil {
+		if _, serr := os.Lstat(*out); serr == nil {
+			return fmt.Errorf("%s exists: refusing to overwrite it (give a new file)", *out)
+		}
+		return fmt.Errorf("cannot create %s: %w", *out, err)
+	}
+	var rep []byte
+	if _, err := c.Team("team-report", a, nil, &rep); err != nil {
+		f.Close()
+		os.Remove(*out)
+		return err
+	}
+	_, err = f.Write(rep)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(*out)
+		return fmt.Errorf("cannot write the report to %s: %w", *out, err)
+	}
+	n, alerts, size := agent.ReportCounts(rep)
+	fmt.Fprintf(e.Stdout, "%d records, head size %d, signed by you: %s (readable only by you).\n", n, size, *out)
+	if alerts > 0 {
+		fmt.Fprintf(e.Stdout, "It also holds %d alerts about members, each proven in its batch's chain record.\n", alerts)
+	}
+	return nil
+}
+
+func teamReportVerify(e *Env, args []string) error {
+	pos, err := parse(teamFlags(e, "report verify"), args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return teamUsage("report verify")
+	}
+	f, err := os.Open(pos[0])
+	if err != nil {
+		return err
+	}
+	b, err := io.ReadAll(io.LimitReader(f, agent.MaxReportSize+1))
+	f.Close()
+	if err != nil {
+		return err
+	}
+	if len(b) > agent.MaxReportSize {
+		return fmt.Errorf("%s is larger than the %d bytes this version can verify (make a narrower report, with --since)", pos[0], agent.MaxReportSize)
+	}
+	var info agent.ReportInfo
+	if _, err := teamDo(e, "team-report-verify", nil, b, &info); err != nil {
+		return err
+	}
+	fmt.Fprintf(e.Stdout, "Report signed by %s (key %s) on %s, at log size %d (chain size %d): %d records, each proven in the chain, "+
+		"on %d pages each signed by the server (the server's selection: completeness not proven).\n",
+		clean(info.Signer), clean(info.SignerID), time.Unix(info.Made, 0).Local().Format(time.RFC3339), info.LogSize, info.ChainSize,
+		len(info.Records), info.Pages)
+	if len(info.Records) > 0 {
+		tw := tabwriter.NewWriter(e.Stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "TIME\tKIND\tACTOR\tSCOPE\tITEM\tV\tGRANT")
+		for _, r := range info.Records {
+			item := r.Item
+			if item == "" {
+				item = r.ItemID
+			}
+			v := ""
+			if r.V != 0 {
+				v = strconv.FormatUint(r.V, 10)
+			}
+			actor := r.Actor
+			if r.Subject != "" {
+				actor += " -> " + r.Subject
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", time.Unix(r.Time, 0).Local().Format(time.RFC3339), clean(r.Kind),
+				clean(dash(actor)), clean(dash(r.Scope)), clean(dash(item)), dash(v), clean(dash(r.Grant)))
+		}
+		tw.Flush()
+	}
+	if len(info.Capped) > 0 {
+		fmt.Fprintln(e.Stdout, "Past the per-version caps (events indexed by member only; the server's count, the first event proven):")
+		for _, c := range info.Capped {
+			fmt.Fprintf(e.Stdout, "  %s v%d: %d further events, in the by-member report (first: chain record %d)\n",
+				clean(dash(c.Member)), c.V, c.K, c.Index)
+		}
+	}
+	if len(info.Alerts) > 0 {
+		fmt.Fprintln(e.Stdout, "Alerts about members, each proven in its batch's chain record (a lost or changed batch is the server's word):")
+		for _, a := range info.Alerts {
+			switch {
+			case a.Gap != "":
+				fmt.Fprintf(e.Stdout, "  batch %d: %s (its alerts cannot be shown)\n", a.Batch, clean(a.Gap))
+			case a.Overflow != "":
+				fmt.Fprintf(e.Stdout, "  batch %d: %s\n", a.Batch, clean(a.Overflow))
+			default:
+				fmt.Fprintf(e.Stdout, "  %s  %s  about %s  scope %s  item %s  %s\n", time.Unix(a.Time, 0).Local().Format(time.RFC3339),
+					clean(a.Rule), clean(dash(a.Subject)), clean(dash(a.Scope)), clean(dash(a.ItemID)), clean(a.Note))
+			}
+		}
+	}
+	return nil
+}
+
+// dash is s, or "-" when empty.
+func dash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
 }

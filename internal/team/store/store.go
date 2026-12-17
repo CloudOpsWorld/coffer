@@ -2,8 +2,8 @@
 // heads, item versions (W encrypted under the storage key), their
 // re-share epochs (sub-shares, frozen senders and share records), access
 // requests, grants (pending and complete) and their releases, mailboxes,
-// invites, audit events, the knock keys, the knock rotation due time and
-// the outbox of undelivered notices.
+// invites, audit events, the knock keys, the knock rotation due time,
+// the outbox of undelivered notices and the applied settings (settings.go).
 //
 // Every write is atomic and durable: the data goes to a new user-only temp
 // file in the target's directory, is fsynced, renamed over the target, and
@@ -21,6 +21,7 @@ package store
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -38,6 +39,8 @@ import (
 
 	"coffer/internal/secmem"
 	fsx "coffer/internal/store"
+	"coffer/internal/team/chain"
+	"coffer/internal/team/flagset"
 	"coffer/internal/team/items"
 	"coffer/internal/team/proto"
 	"coffer/internal/team/teamlog"
@@ -53,6 +56,8 @@ var (
 	ErrNoKey    = errors.New("store: no storage key set")
 	ErrFull     = errors.New("store: quota reached")
 	ErrExpired  = errors.New("store: expired")
+	// ErrComplete refuses to delete a complete grant (DropGrant, P6-16).
+	ErrComplete = errors.New("store: a complete grant is never deleted")
 	// ErrNotWritten marks a write that failed before anything reached its
 	// place (PutVersion): the old state is intact. Any other write error
 	// may have left the new data in place (after the rename).
@@ -70,6 +75,10 @@ const (
 // (pointTemp only) and the temp path. An error simulates a crash there: the
 // write stops at once and nothing is cleaned up.
 var testHook func(point string, f *os.File, tmp string) error
+
+// mailDirSync syncs a mailbox's directory after a removal (a var for
+// tests).
+var mailDirSync = fsx.SyncDir
 
 const tempPrefix = ".tmp-"
 
@@ -240,19 +249,45 @@ type grantMeta struct {
 type mailEntry struct {
 	seq  uint64
 	crit bool
+	kind uint8
+	tag  uint8 // the sender's class of the item (an alert's rule), 0 for none
 	from [32]byte
+	// pending: its file is being written, outside s.mu (DeliverTagged).
+	// It counts toward the caps but is not served, evicted or acked past
+	// until written (Ack stops at it; DropFrom may take it out).
+	pending bool
 }
 
-// mailbox is a member's held items (ascending seq) and the next sequence
-// number, which never goes back.
+// mailbox is a member's held items (ascending seq, those being written
+// included: pending) and the next sequence number, which never goes back.
 type mailbox struct {
 	next    uint64
 	entries []mailEntry
 	from    map[[32]byte]int // held items per non-zero sender
+	// acked is the highest bound Ack applied since Open: an item evicted
+	// by a delivery whose write then failed is put back only above it.
+	acked uint64
+	// dropGen counts DropFrom calls since Open, and dropped holds, per
+	// (sender, kind), the count after its last one: an item evicted by a
+	// delivery whose write then failed is not put back when its (sender,
+	// kind) was dropped meanwhile (review m4: DropFrom cannot see it).
+	dropGen uint64
+	dropped map[dropKey]uint64
+}
+
+// dropKey is what DropFrom drops: a sender's items of a kind.
+type dropKey struct {
+	from [32]byte
+	kind uint8
 }
 
 func (mb *mailbox) add(e mailEntry) {
 	mb.entries = append(mb.entries, e)
+	mb.add0(e)
+}
+
+// add0 counts e, already placed in entries, toward its sender.
+func (mb *mailbox) add0(e mailEntry) {
 	if e.from != ([32]byte{}) {
 		if mb.from == nil {
 			mb.from = make(map[[32]byte]int)
@@ -305,6 +340,21 @@ type Store struct {
 	pend   map[[32]byte]PendingEntry
 	epochs map[epochKey]*epochState
 	groups map[[16]byte]*groupState
+	// settings indexes the latest applied setting of each target (settings.go).
+	settings map[settingKey]*settingState
+	// The rotation flags (flags.go): each once (flagAll), ordered by
+	// scope (flagSets: all; flagOpen: those not resolved), the open ones'
+	// keys by item (flagByItem); flagN is the next flags file's number,
+	// flagSteps the flags FlagPage visited (tests).
+	flagAll    map[flagKey]chain.Flag
+	flagMade   map[flagKey]int64 // when each was stored (the latest of its adds; 0: not known): PruneFlags, Minor 7
+	flagSets   map[string]*flagset.Set
+	flagOpen   map[string]*flagset.Set
+	flagByItem map[[16]byte][]flagKey
+	flagN      uint64
+	flagSteps  int
+
+	chainLeaves [][32]byte // the Merkle leaf of each chain record, in order
 }
 
 // Open opens (creating if needed) the store in dir, takes its lock,
@@ -333,6 +383,13 @@ func Open(dir string) (*Store, error) {
 		pend:   make(map[[32]byte]PendingEntry),
 		epochs: make(map[epochKey]*epochState),
 		groups: make(map[[16]byte]*groupState),
+
+		settings:   make(map[settingKey]*settingState),
+		flagAll:    make(map[flagKey]chain.Flag),
+		flagMade:   make(map[flagKey]int64),
+		flagSets:   make(map[string]*flagset.Set),
+		flagOpen:   make(map[string]*flagset.Set),
+		flagByItem: make(map[[16]byte][]flagKey),
 	}
 	if err := s.index(); err != nil {
 		unlock()
@@ -597,6 +654,12 @@ func (s *Store) index() error {
 	if s.logN, err = countSeq(filepath.Join(s.dir, "log"), ""); err != nil {
 		return err
 	}
+	if err := s.indexChain(); err != nil {
+		return err
+	}
+	if err := s.checkChainHead(); err != nil {
+		return err
+	}
 	if err := s.eachHexDir("items", 16, func(id []byte, dir string) error {
 		ns, err := names(dir)
 		if err != nil {
@@ -684,6 +747,12 @@ func (s *Store) index() error {
 		s.inv[[32]byte(h)] = iv
 	}
 	if err := s.indexGroups(); err != nil { // after the grants: it cleans their re-wraps
+		return err
+	}
+	if err := s.indexSettings(); err != nil {
+		return err
+	}
+	if err := s.indexFlags(); err != nil {
 		return err
 	}
 	return s.indexPending()
@@ -818,7 +887,7 @@ func (s *Store) PutHead(ch teamlog.CoSigned) error {
 
 // Head returns the newest published head (ErrNotFound if none).
 func (s *Store) Head() (teamlog.CoSigned, error) {
-	b, err := readFile(filepath.Join(s.dir, "heads", "latest"), maxSmallFile)
+	b, err := readFile(filepath.Join(s.dir, "heads", "latest"), proto.MaxCoSigned)
 	if err != nil {
 		return teamlog.CoSigned{}, err
 	}
@@ -848,7 +917,7 @@ func (s *Store) HandoverHeads() ([]teamlog.CoSigned, error) {
 		if !strings.HasPrefix(n, "handover-") {
 			continue
 		}
-		b, err := readFile(filepath.Join(dir, n), maxSmallFile)
+		b, err := readFile(filepath.Join(dir, n), proto.MaxCoSigned)
 		if err != nil {
 			return nil, err
 		}
@@ -885,6 +954,7 @@ func (s *Store) PutVersion(ver Version, expectPrev uint64) error {
 		return err // the version file may be in place (load reads it)
 	}
 	s.items[ver.ItemID] = ver.V
+	s.resolveFlagsLocked(ver.ItemID, ver.V)
 	return nil
 }
 
@@ -1262,13 +1332,19 @@ func (s *Store) MarkComplete(id [16]byte) error {
 	return nil
 }
 
-// DropGrant deletes grant id and everything stored with it.
+// DropGrant deletes pending grant id and everything stored with it. A
+// complete grant is never deleted (ErrComplete): its releases are what a
+// removal's rotation flags are read from (P6-16), so a revoked grant, or
+// one of a deleted group or scope, stays.
 func (s *Store) DropGrant(id [16]byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m, ok := s.grants[id]
 	if !ok {
 		return ErrNotFound
+	}
+	if m.complete {
+		return ErrComplete
 	}
 	if err := removeDir(s.grantDir(id)); err != nil {
 		return err
@@ -1283,6 +1359,14 @@ func (s *Store) DropGrant(id [16]byte) error {
 func (m *grantMeta) grant(id [16]byte) Grant {
 	return Grant{ID: id, ItemID: m.item, RequestID: m.request, Grantee: m.grantee, Group: m.group, GroupRekey: m.rekey, V: m.v, Epoch: m.epoch, Scope: m.scope, NotAfter: m.notAfter,
 		Count: m.n, Complete: m.complete, Created: m.created, Uses: m.uses, Revoked: m.revoked, EditUsed: m.editUsed}
+}
+
+// PendingFull reports whether the store holds as many pending grants as
+// it takes: a new grant's first approval would get ErrFull.
+func (s *Store) PendingFull() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pendN >= pendingCap
 }
 
 // PendingGrants returns the metadata of every grant not complete (no
@@ -1303,6 +1387,25 @@ func (s *Store) PendingGrants() []Grant {
 		return bytes.Compare(a.ID[:], b.ID[:])
 	})
 	return out
+}
+
+// EachGrant calls f with the metadata of every stored grant, complete and
+// pending, revoked ones included (no approvals; Count set), once each, in
+// no set order, until f returns false. It reads the in-memory grant
+// index: the list is taken under the store's lock, and f runs without
+// it, so f may call the store (Releases).
+func (s *Store) EachGrant(f func(Grant) bool) {
+	s.mu.Lock()
+	all := make([]Grant, 0, len(s.grants))
+	for id, m := range s.grants {
+		all = append(all, m.grant(id))
+	}
+	s.mu.Unlock()
+	for _, g := range all {
+		if !f(g) {
+			return
+		}
+	}
 }
 
 // Grant returns a stored grant with its approvals and its state.
@@ -1583,7 +1686,11 @@ func (s *Store) UnmarkEditUsed(id [16]byte) error {
 // non-critical item is refused (ErrFull) when the mailbox is full. A
 // critical item is never refused: it evicts the oldest non-critical item,
 // or, if every held item is critical, goes over the cap (critical items
-// are bounded by their triggers). Ack deletes the member's items below a
+// are bounded by their triggers). An alert (proto.MailAlert) is the
+// exception (F7): at a full mailbox it evicts only an alert from the same
+// sender (evictPick: the oldest of the tag with the most held), and is
+// refused (ErrFull) when there is none; it never evicts a request, an
+// approval or other mail. Ack deletes the member's items below a
 // cursor. Sequence numbers only grow: the next one is kept in a "next"
 // file when acks empty the mailbox.
 
@@ -1591,8 +1698,9 @@ func (s *Store) mailDir(m [32]byte) string {
 	return filepath.Join(s.dir, "mail", hex.EncodeToString(m[:]))
 }
 
-// A mail file is U8 critical ‖ U8 kind ‖ Fixed(32) sender (zero: the
-// server) ‖ Bytes(body).
+// A mail file is U8 flags ‖ U8 kind ‖ Fixed(32) sender (zero: the
+// server) ‖ Bytes(body). Flags is critical (bit 0) | tag << 1; files
+// written before tags existed hold 0 or 1 (tag 0).
 const mailHeader = 2 + 32
 
 // indexMailbox loads one member's mailbox: the held sequence numbers, each
@@ -1621,7 +1729,7 @@ func (s *Store) indexMailbox(id []byte, dir string) error {
 		if err != nil {
 			return err
 		}
-		mb.add(mailEntry{seq: seq, crit: h[0] == 1, from: [32]byte(h[2:])})
+		mb.add(mailEntry{seq: seq, crit: h[0]&1 == 1, kind: h[1], tag: h[0] >> 1, from: [32]byte(h[2:])})
 		mb.next = max(mb.next, seq+1)
 	}
 	slices.SortFunc(mb.entries, func(a, b mailEntry) int {
@@ -1644,7 +1752,7 @@ func mailHead(p string) ([]byte, error) {
 	}
 	defer f.Close()
 	b := make([]byte, mailHeader)
-	if _, err := io.ReadFull(f, b); err != nil || b[0] > 1 {
+	if _, err := io.ReadFull(f, b); err != nil {
 		return nil, fmt.Errorf("%w: mail file %s", ErrCorrupt, p)
 	}
 	return b, nil
@@ -1675,40 +1783,234 @@ func (s *Store) HeldFrom(member, sender [32]byte) int {
 	return 0
 }
 
-// DeliverFrom is Deliver for an item sent by a member (counted by
-// HeldFrom).
+// DeliverFrom is Deliver for an item sent by a member, or an alert sent
+// by the server's node key (counted by HeldFrom).
 func (s *Store) DeliverFrom(member, sender [32]byte, kind uint8, body []byte, limit uint64, critical bool) (uint64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	mb := s.box(member)
-	if limit > 0 && uint64(len(mb.entries)) >= limit {
-		if !critical {
-			return 0, ErrFull
-		}
-		if i := slices.IndexFunc(mb.entries, func(e mailEntry) bool { return !e.crit }); i >= 0 {
-			if err := s.removeMail(member, mb.entries[i].seq); err != nil {
-				return 0, err
-			}
-			mb.forget(mb.entries[i])
-			mb.entries = slices.Delete(mb.entries, i, i+1)
-		}
+	seq, _, err := s.DeliverTagged(member, sender, kind, 0, body, limit, critical)
+	return seq, err
+}
+
+// MaxMailTag is the largest tag DeliverTagged takes.
+const MaxMailTag = 127
+
+// DeliverTagged is DeliverFrom with a tag (at most MaxMailTag): the
+// sender's class of the item, which evictPick balances (an alert's rule).
+//
+// The file is written and synced outside s.mu (T8-12): under s.mu the
+// item's place is reserved (its sequence number, a pending entry that
+// counts toward the caps, so they stay exact under concurrent deliveries)
+// and any item it evicts is taken out of the index; the write runs
+// unlocked; then the entry is marked written under s.mu. So no other
+// store call waits on a mail's fsync. A pending item is not served
+// (Mailbox stops before it, keeping the order), not evicted and not acked
+// past (Ack stops at it); one taken out meanwhile (DropFrom) has its file
+// removed once written.
+//
+// An evicted item's file is removed only once the new item is written,
+// after s.mu is released: a crash in between leaves it held at the next
+// Open (one over the cap until the next delivery evicts). If the write
+// fails, the evicted items go back in the index (S1), unless acked
+// meanwhile: the failed item's place is theirs again, so the cap holds,
+// and nothing is lost for the item not delivered. A write whose rename
+// happened but whose directory sync then failed (S2) has its file
+// removed, so it does not come back at the next Open as an item the
+// caller was told failed.
+//
+// evicted is how many held items the delivery took the place of (0 on
+// an error): the caller counts them as dropped.
+func (s *Store) DeliverTagged(member, sender [32]byte, kind, tag uint8, body []byte, limit uint64, critical bool) (seq uint64, evicted int, err error) {
+	if tag > MaxMailTag {
+		return 0, 0, fmt.Errorf("store: mail tag %d", tag)
 	}
 	var e wire.Enc
+	flags := tag << 1
 	if critical {
-		e.U8(1)
-	} else {
-		e.U8(0)
+		flags |= 1
 	}
+	e.U8(flags)
 	e.U8(kind)
 	e.Fixed(sender[:])
 	e.Bytes(body)
-	seq := mb.next
-	if err := writeAtomic(s.mailPath(member, seq), e.Out()); err != nil {
-		return 0, err
+
+	s.mu.Lock()
+	mb := s.box(member)
+	gen := mb.dropGen
+	var out []mailEntry
+	if limit > 0 && uint64(len(mb.entries)) >= limit {
+		var i int
+		switch {
+		case kind == proto.MailAlert:
+			i = evictPick(mb, sender, kind)
+		case critical:
+			i = slices.IndexFunc(mb.entries, func(e mailEntry) bool { return !e.crit && !e.pending })
+		default:
+			i = -2
+		}
+		if i == -2 || (i < 0 && kind == proto.MailAlert) {
+			s.mu.Unlock()
+			return 0, 0, ErrFull
+		}
+		if i >= 0 {
+			out = append(out, mb.entries[i])
+			s.unindexLocked(mb, i)
+		}
 	}
+	seq = mb.next
 	mb.next++
-	mb.add(mailEntry{seq: seq, crit: critical, from: sender})
-	return seq, nil
+	mb.add(mailEntry{seq: seq, crit: critical, kind: kind, tag: tag, from: sender, pending: true})
+	s.mu.Unlock()
+
+	path := s.mailPath(member, seq)
+	renamed, err := writeAtomicR(path, e.Out())
+	if err != nil && renamed {
+		// S2: not held, so not to come back at Open; the removal made
+		// durable as best it can be (review m5).
+		if os.Remove(path) == nil {
+			_ = mailDirSync(filepath.Dir(path))
+		}
+	}
+
+	s.mu.Lock()
+	i, held := slices.BinarySearchFunc(mb.entries, seq, func(e mailEntry, seq uint64) int { return cmp.Compare(e.seq, seq) })
+	switch {
+	case held && err != nil:
+		s.unindexLocked(mb, i)
+	case held:
+		mb.entries[i].pending = false
+	}
+	var gone []uint64 // evicted files to remove
+	for _, o := range out {
+		if err == nil || o.seq < mb.acked || mb.dropped[dropKey{o.from, o.kind}] > gen {
+			gone = append(gone, o.seq)
+			continue
+		}
+		j, _ := slices.BinarySearchFunc(mb.entries, o.seq, func(e mailEntry, seq uint64) int { return cmp.Compare(e.seq, seq) })
+		mb.entries = slices.Insert(mb.entries, j, o)
+		mb.add0(o)
+	}
+	s.mu.Unlock()
+	s.removeMails(member, gone)
+	if err != nil {
+		return 0, 0, err
+	}
+	if !held { // dropped while written
+		s.removeMails(member, []uint64{seq})
+	}
+	return seq, len(out), nil
+}
+
+// evictPick is the index of the item of kind from sender to evict first:
+// the oldest of the tag that has the most such items held (ties: the tag
+// whose oldest is older), so a class that floods evicts its own items
+// first; -1 for none.
+func evictPick(mb *mailbox, sender [32]byte, kind uint8) int {
+	var count [MaxMailTag + 1]int
+	first := [MaxMailTag + 1]int{}
+	for i := range first {
+		first[i] = -1
+	}
+	best := -1
+	for i, e := range mb.entries {
+		if e.kind != kind || e.from != sender || e.pending {
+			continue
+		}
+		t := e.tag
+		if first[t] < 0 {
+			first[t] = i
+		}
+		count[t]++
+		if best < 0 || count[t] > count[best] || count[t] == count[best] && first[t] < first[best] {
+			best = int(t)
+		}
+	}
+	if best < 0 {
+		return -1
+	}
+	return first[best]
+}
+
+// EvictOldestFrom deletes one item of kind that member's mailbox holds
+// from sender (evictPick: the oldest of the tag with the most held), and
+// reports whether there was one: the server makes room for a new alert
+// at its MaxHeldAlerts (never a request or an approval, which come from
+// members).
+//
+// The item leaves the index under s.mu; its file is removed after (as
+// DeliverTagged's evictions).
+func (s *Store) EvictOldestFrom(member, sender [32]byte, kind uint8) (bool, error) {
+	s.mu.Lock()
+	mb := s.mail[member]
+	if mb == nil {
+		s.mu.Unlock()
+		return false, nil
+	}
+	i := evictPick(mb, sender, kind)
+	if i < 0 {
+		s.mu.Unlock()
+		return false, nil
+	}
+	seq := s.unindexLocked(mb, i)
+	s.mu.Unlock()
+	return true, s.removeMails(member, []uint64{seq})
+}
+
+// DropFrom deletes every item of kind that member's mailbox holds from
+// sender (a demoted admin's waiting alerts) and returns how many.
+func (s *Store) DropFrom(member, sender [32]byte, kind uint8) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	mb := s.mail[member]
+	if mb == nil {
+		return 0, nil
+	}
+	mb.dropGen++
+	if mb.dropped == nil {
+		mb.dropped = make(map[dropKey]uint64)
+	}
+	mb.dropped[dropKey{sender, kind}] = mb.dropGen
+	n := 0
+	for i := 0; i < len(mb.entries); {
+		if e := mb.entries[i]; e.kind != kind || e.from != sender {
+			i++
+			continue
+		}
+		if err := s.evictLocked(member, mb, i); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, nil
+}
+
+// unindexLocked takes member's held item i out of the index and returns
+// its sequence number, for removeMails once s.mu is released. s.mu held.
+func (s *Store) unindexLocked(mb *mailbox, i int) uint64 {
+	seq := mb.entries[i].seq
+	mb.forget(mb.entries[i])
+	mb.entries = slices.Delete(mb.entries, i, i+1)
+	return seq
+}
+
+// removeMails removes member's mail files seqs (taken out of the index),
+// returning the first error. Call without s.mu.
+func (s *Store) removeMails(member [32]byte, seqs []uint64) error {
+	var first error
+	for _, seq := range seqs {
+		if err := s.removeMail(member, seq); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
+// evictLocked deletes member's held item i. s.mu held.
+func (s *Store) evictLocked(member [32]byte, mb *mailbox, i int) error {
+	if err := s.removeMail(member, mb.entries[i].seq); err != nil {
+		return err
+	}
+	mb.forget(mb.entries[i])
+	mb.entries = slices.Delete(mb.entries, i, i+1)
+	return nil
 }
 
 func (s *Store) removeMail(member [32]byte, seq uint64) error {
@@ -1720,8 +2022,10 @@ func (s *Store) removeMail(member [32]byte, seq uint64) error {
 }
 
 // Ack deletes member's items with a sequence number below upTo (at most
-// MailNext). The next sequence number is kept first, so it never goes
-// back even if a crash interrupts the deletions.
+// MailNext), stopping at the first item still being written (pending,
+// S3): an ack never discards an item Mailbox has not served yet. The next
+// sequence number is kept first, so it never goes back even if a crash
+// interrupts the deletions.
 func (s *Store) Ack(member [32]byte, upTo uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1735,7 +2039,12 @@ func (s *Store) Ack(member [32]byte, upTo uint64) error {
 		return err
 	}
 	n := 0
-	for n < len(mb.entries) && mb.entries[n].seq < upTo {
+	stop := upTo
+	if i := slices.IndexFunc(mb.entries, func(e mailEntry) bool { return e.pending }); i >= 0 {
+		stop = min(stop, mb.entries[i].seq)
+	}
+	mb.acked = max(mb.acked, stop)
+	for n < len(mb.entries) && mb.entries[n].seq < stop {
 		if err := s.removeMail(member, mb.entries[n].seq); err != nil {
 			mb.entries = mb.entries[n:]
 			return err
@@ -1747,11 +2056,16 @@ func (s *Store) Ack(member [32]byte, upTo uint64) error {
 	return fsx.SyncDir(s.mailDir(member))
 }
 
-// MailNext is the sequence number the next item of member's mailbox gets.
+// MailNext is the sequence number the next item of member's mailbox gets,
+// or, while an item is being written (pending), that item's: Mailbox
+// serves nothing from there on until it is written.
 func (s *Store) MailNext(member [32]byte) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if mb := s.mail[member]; mb != nil {
+		if i := slices.IndexFunc(mb.entries, func(e mailEntry) bool { return e.pending }); i >= 0 {
+			return mb.entries[i].seq
+		}
 		return mb.next
 	}
 	return 0
@@ -1781,6 +2095,9 @@ func (s *Store) Mailbox(member [32]byte, cursor uint64, max int, maxBytes int) (
 	for _, ent := range mb.entries {
 		if ent.seq < cursor {
 			continue
+		}
+		if ent.pending {
+			break // later items wait for it: the order holds
 		}
 		if len(out) >= max {
 			break
@@ -2189,6 +2506,14 @@ func (s *Store) AppendAudit(member [32]byte, event []byte, limitBytes uint64) er
 	s.audit[member] = seq + 1
 	s.auditB[member] += uint64(len(event))
 	return nil
+}
+
+// AuditFits reports whether an event of n bytes fits member's audit quota
+// of limitBytes (0: no cap), as AppendAudit checks it.
+func (s *Store) AuditFits(member [32]byte, n int, limitBytes uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return limitBytes == 0 || s.auditB[member]+uint64(n) <= limitBytes
 }
 
 // ---- knock keys and bootstrap ----

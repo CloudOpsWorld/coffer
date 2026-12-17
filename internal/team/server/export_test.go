@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"coffer/internal/crypto/xwing"
+	"coffer/internal/team/chain"
 	"coffer/internal/team/groupkey"
 	"coffer/internal/team/store"
 	"coffer/internal/team/wire"
@@ -87,4 +88,37 @@ func PutGroupKeyForTest(t testing.TB, s *Server, group [16]byte, rekey uint32, c
 		t.Fatal(err)
 	}
 	return k
+}
+
+// AppendChainForTest appends r to s's chain, in the store, in
+// s.chainLeaves and in the chain's index under s.mu, and returns its index
+// (F11). Unlike record it keeps r.Time and has no failure hook; the
+// production paths use record.
+func (s *Server) AppendChainForTest(r chain.Record) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec := r.Marshal()
+	i, err := s.st.AppendChain(rec)
+	if err != nil {
+		panic(err)
+	}
+	s.chainLeaves = append(s.chainLeaves, chain.LeafHash(rec))
+	s.chainTree.Append(s.chainLeaves[i])
+	s.chainIdx.add(i, r, false)
+	return i
+}
+
+// FlushAlertsForTest writes alert batches now, out of their schedule,
+// until no alert waits, and sends the alerts they hold (alertBatch): the
+// tests of what an alert says read it so, after the action; the batch
+// tests use Tick and the schedule.
+func (s *Server) FlushAlertsForTest() {
+	s.mu.Lock()
+	for s.cur != nil && len(s.alertQueue)+len(s.decoyQueue) > 0 {
+		s.alertBatch()
+	}
+	post := s.post
+	s.post = nil
+	s.mu.Unlock()
+	runPost(post)
 }

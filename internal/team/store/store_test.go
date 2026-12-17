@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"coffer/internal/team/proto"
 	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
 )
@@ -471,6 +472,48 @@ func TestPendingGrantStore(t *testing.T) {
 	// Re-approving a dropped grant's id starts it anew.
 	if n, err := s.AddApproval(other, g2, a2); err != nil || n != 1 {
 		t.Fatal(n, err)
+	}
+}
+
+// TestEachGrant (F9): EachGrant lists every grant, complete and pending,
+// once each, without approvals, and f may call the store; returning false
+// stops it.
+func TestEachGrant(t *testing.T) {
+	s := open(t, t.TempDir(), nil)
+	defer s.Close()
+	a := StoredApproval{Signed: signedBy(t, "one")}
+	done, pend := [16]byte{1}, [16]byte{2}
+	for i, id := range [][16]byte{done, pend} {
+		g := grantMeta0(2000)
+		g.Created += int64(i)
+		if _, err := s.AddApproval(id, g, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.MarkComplete(done); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordRelease(done, [32]byte{5}, 1, time.Unix(1_800_000_000, 0)); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[[16]byte]int{}
+	s.EachGrant(func(g Grant) bool {
+		seen[g.ID]++
+		if g.Approvals != nil || g.Count != 1 || g.Complete != (g.ID == done) {
+			t.Errorf("grant %x: %+v", g.ID[:1], g)
+		}
+		if rs, err := s.Releases(g.ID); err != nil || len(rs) != int(g.Uses) {
+			t.Errorf("releases of %x from f: %v %v", g.ID[:1], rs, err)
+		}
+		return true
+	})
+	if len(seen) != 2 || seen[done] != 1 || seen[pend] != 1 {
+		t.Fatalf("listed %v", seen)
+	}
+	n := 0
+	s.EachGrant(func(Grant) bool { n++; return false })
+	if n != 1 {
+		t.Fatalf("f returned false and was called %d times", n)
 	}
 }
 
@@ -1205,3 +1248,131 @@ func TestOutboxSkipsUnreadable(t *testing.T) {
 		t.Fatalf("readable entries: %+v", out)
 	}
 }
+
+// TestAlertFullMailbox (F7): at a full mailbox of requests only, an alert
+// is not delivered (ErrFull) and no request is evicted; with an older
+// alert from the same node held, that alert is evicted instead, never a
+// request, an alert from another sender or the new alert. EvictOldestFrom
+// evicts the oldest alert of a sender only, and reports none when there
+// is none. The kinds survive a reopen.
+func TestAlertFullMailbox(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir, nil)
+	m, node, member, other := [32]byte{1}, [32]byte{0xee}, [32]byte{0xa}, [32]byte{0xb}
+	const limit = 4
+	for i := range limit {
+		if _, err := s.DeliverFrom(m, member, proto.MailRequest, []byte{byte(i)}, limit, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.DeliverFrom(m, node, proto.MailAlert, []byte("a1"), limit, true); !errors.Is(err, ErrFull) {
+		t.Fatalf("an alert to a mailbox of requests: %v, want ErrFull", err)
+	}
+	if s.MailCount(m) != limit || s.HeldFrom(m, member) != limit || s.HeldFrom(m, node) != 0 {
+		t.Fatalf("after the refused alert: %d held, %d requests", s.MailCount(m), s.HeldFrom(m, member))
+	}
+	// Room for one older alert (and one from another sender), then full
+	// again.
+	if err := s.Ack(m, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DeliverFrom(m, node, proto.MailAlert, []byte("old"), limit, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DeliverFrom(m, other, proto.MailAlert, []byte("other"), limit, true); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s = open(t, dir, nil)
+	defer s.Close()
+	if _, err := s.DeliverFrom(m, node, proto.MailAlert, []byte("new"), limit, true); err != nil {
+		t.Fatalf("an alert with an older one held: %v", err)
+	}
+	ms, err := s.Mailbox(m, 0, 10, 1<<20)
+	if err != nil || len(ms) != limit {
+		t.Fatalf("mailbox %+v %v", ms, err)
+	}
+	var bodies []string
+	for _, x := range ms {
+		bodies = append(bodies, string(x.Body))
+	}
+	if want := []string{"\x02", "\x03", "other", "new"}; !reflect.DeepEqual(bodies, want) {
+		t.Fatalf("held %q, want %q", bodies, want)
+	}
+	// EvictOldestFrom: the node's only alert, then none.
+	if ok, err := s.EvictOldestFrom(m, node, proto.MailAlert); !ok || err != nil {
+		t.Fatalf("evict: %v %v", ok, err)
+	}
+	if ok, err := s.EvictOldestFrom(m, node, proto.MailAlert); ok || err != nil {
+		t.Fatalf("evict with none held: %v %v", ok, err)
+	}
+	if ok, _ := s.EvictOldestFrom(m, member, proto.MailAlert); ok {
+		t.Fatal("a request evicted as an alert")
+	}
+	if s.HeldFrom(m, member) != 2 || s.HeldFrom(m, other) != 1 || s.MailCount(m) != 3 {
+		t.Fatalf("after evictions: %d held", s.MailCount(m))
+	}
+}
+
+// TestAlertEvictionPriority (fix round 1, ruling c): eviction takes the
+// oldest item of the tag (an alert's rule) that has the most held, so a
+// flood of one tag never evicts the single item of another, at the
+// sender's own cap (EvictOldestFrom) and at a full mailbox
+// (DeliverTagged); the tags survive a reopen. DropFrom removes every
+// alert from the sender and nothing else.
+func TestAlertEvictionPriority(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir, nil)
+	m, node, member := [32]byte{1}, [32]byte{0xee}, [32]byte{0xa}
+	if _, _, err := s.DeliverTagged(m, node, proto.MailAlert, 7, []byte("lone"), 0, true); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 5 {
+		if _, _, err := s.DeliverTagged(m, node, proto.MailAlert, 9, []byte{byte(i)}, 0, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.DeliverFrom(m, member, proto.MailRequest, []byte("req"), 0, false); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s = open(t, dir, nil)
+	defer s.Close()
+	for range 3 {
+		if ok, err := s.EvictOldestFrom(m, node, proto.MailAlert); !ok || err != nil {
+			t.Fatalf("evict: %v %v", ok, err)
+		}
+	}
+	// Full at 4 items: lone, two of tag 9 and the request; one more of
+	// tag 9 evicts the older of tag 9.
+	if _, _, err := s.DeliverTagged(m, node, proto.MailAlert, 9, []byte("new"), 4, true); err != nil {
+		t.Fatal(err)
+	}
+	ms, _ := s.Mailbox(m, 0, 10, 1<<20)
+	var bodies []string
+	for _, x := range ms {
+		bodies = append(bodies, string(x.Body))
+	}
+	if want := []string{"lone", "\x04", "req", "new"}; !reflect.DeepEqual(bodies, want) {
+		t.Fatalf("held %q, want %q", bodies, want)
+	}
+	// Two of tag 9 against one of tag 7: tag 9 goes first; then one
+	// each: the older (lone) goes.
+	s.EvictOldestFrom(m, node, proto.MailAlert)
+	s.EvictOldestFrom(m, node, proto.MailAlert)
+	ms, _ = s.Mailbox(m, 0, 10, 1<<20)
+	if len(ms) != 2 || string(ms[0].Body) != "req" || string(ms[1].Body) != "new" {
+		t.Fatalf("after ties: %+v", ms)
+	}
+	if _, _, err := s.DeliverTagged(m, node, proto.MailAlert, store128(), nil, 0, true); err == nil {
+		t.Fatal("a tag over MaxMailTag accepted")
+	}
+	if n, err := s.DropFrom(m, node, proto.MailAlert); n != 1 || err != nil {
+		t.Fatalf("drop: %d %v", n, err)
+	}
+	if s.MailCount(m) != 1 || s.HeldFrom(m, member) != 1 || s.HeldFrom(m, node) != 0 {
+		t.Fatalf("after drop: %d held", s.MailCount(m))
+	}
+}
+
+func store128() uint8 { return MaxMailTag + 1 }

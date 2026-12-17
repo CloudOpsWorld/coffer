@@ -224,6 +224,12 @@ func (st *State) apply(e Entry) error {
 		err = st.groupDelete(e)
 	case e.Kind == KindGroupMembers:
 		err = st.groupMembers(e)
+	case e.Kind == KindEmergencyStop, e.Kind == KindEmergencyResume:
+		// P6-1: the stop and its undoing need two team admins' security
+		// keys (§9.1, §11.3), which this version cannot check. Refused
+		// before the body or the signatures are read, here and so in
+		// CheckProposal, Replay, every client and every witness.
+		err = errf(ErrNeedsKeyCheck, "%s needs two team admins' security keys", e.Kind)
 	default:
 		// Unreachable today (every known kind has a case), but it stays so
 		// that a kind added to kindNames without a rule is refused, never

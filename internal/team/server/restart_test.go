@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"coffer/internal/team/chain"
 	"coffer/internal/team/identity"
 	"coffer/internal/team/items"
 	"coffer/internal/team/merkle"
@@ -626,5 +627,86 @@ func TestOutboxRetryPastBadFile(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("the unreadable outbox file was not logged: %q", logs)
+	}
+}
+
+// TestWitnessChainAcrossRestart (Review Focus 1): the witness co-signs at
+// chain size 4; the server is closed and opened again from its directory,
+// reloads its chain, and the next candidates (size 4, then 6) are
+// co-signed with no alarm.
+func TestWitnessChainAcrossRestart(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	if !f.cosign(f.wit) {
+		t.Fatal("first head")
+	}
+	check := func(leaves [][32]byte) {
+		t.Helper()
+		leaves = f.leavesWith(leaves)
+		if !f.cosign(f.wit) {
+			t.Fatalf("head at chain size %d not published", len(leaves))
+		}
+		want := chain.Ref{Shard: f.logChain(), Size: uint64(len(leaves)), Root: merkle.Root(leaves)}
+		if c := f.published().Head.Chains; len(c) != 1 || c[0] != want {
+			t.Fatalf("published chains %+v, want %+v", c, want)
+		}
+		if f.wits[wire.KeyID(f.wit.pub)].Alarmed() {
+			t.Fatal("witness alarmed")
+		}
+	}
+	leaves := f.appendChain(4)
+	f.s.tick(f.clk.Add(RepublishAfter))
+	check(leaves)
+	f.reopen()
+	f.s.tick(f.clk.Add(RepublishAfter))
+	check(leaves)
+	leaves = f.appendChain(2)
+	f.s.tick(f.clk.Add(RepublishAfter))
+	check(leaves)
+}
+
+// TestLogKeyChangeKeepsChain (P6-2): a node set replaces the log node's
+// key and the server restarts with the new key. The chain's id comes from
+// the team id, not the node key, so it does not disappear: the witness
+// co-signs the next heads, a client's checks (CheckHead from the state at
+// the last head it accepted, CheckChainGrowth) accept them, and the chain
+// grows from the same records.
+func TestLogKeyChangeKeepsChain(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	leaves := f.appendChain(2)
+	f.s.tick(f.clk.Add(RepublishAfter))
+	if !f.cosign(f.wit) {
+		t.Fatal("head at chain size 2")
+	}
+	prev, prevSt := f.published(), f.st
+
+	newNode := newEd(t)
+	f.apply(mkEntry(teamlog.KindNodeSet, teamlog.NodeSet{Header: f.header(),
+		Nodes: []teamlog.Node{{Key: newNode.pub, Role: teamlog.RoleLog, Addr: "127.0.0.1:7001"}}}.Marshal(), f.f1, f.f2))
+	f.node = newNode
+	f.reopen()
+	leaves = f.appendChain(1)
+	f.s.tick(f.clk.Add(RepublishAfter))
+	leaves = f.leavesWith(leaves)
+	if !f.cosign(f.wit) {
+		t.Fatal("head after the log key change not published")
+	}
+	if f.wits[wire.KeyID(f.wit.pub)].Alarmed() {
+		t.Fatal("witness alarmed")
+	}
+	p := f.published()
+	want := chain.Ref{Shard: f.logChain(), Size: uint64(len(leaves)), Root: merkle.Root(leaves)}
+	if c := p.Head.Chains; len(c) != 1 || c[0] != want {
+		t.Fatalf("published chains %+v, want %+v", c, want)
+	}
+	if p.Server.Signer != wire.KeyID(newNode.pub) {
+		t.Fatal("head not signed by the new log key")
+	}
+	if err := teamlog.CheckHead(prevSt, f.st, *p, f.clk.Now()); err != nil {
+		t.Fatalf("client check: %v", err)
+	}
+	if err := teamlog.CheckChainGrowth(prev.Head, p.Head); err != nil {
+		t.Fatalf("chain growth: %v", err)
 	}
 }

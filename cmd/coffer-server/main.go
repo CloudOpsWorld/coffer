@@ -426,6 +426,41 @@ func readPrivate(path string, n int) ([]byte, error) {
 	return b, nil
 }
 
+// serveHook, if set (tests), is given the server serve runs, once its
+// listener is up.
+var serveHook func(*server.Server)
+
+// testHooks, set only by a testhooks build (testhooks.go), reads the
+// COFFER_TEST_* knobs into the vars below at serve; a release build has
+// none and honours none (T12-1).
+var testHooks func(out io.Writer)
+
+// headEvery is the head and alert batch interval a testhooks build may
+// set (server.Config.HeadInterval; zero: the server's own,
+// server.RepublishAfter and server.AlertBatchInterval).
+var headEvery time.Duration
+
+// serverConfig is the server's configuration for serve: the test hooks'
+// values are applied (none in a release build).
+func serverConfig(out io.Writer, dir string, priv ed25519.PrivateKey, skey []byte) server.Config {
+	applyTestHooks(out)
+	return server.Config{Dir: dir, NodeKey: priv, StorageKey: skey, HeadInterval: headEvery}
+}
+
+// applyTestHooks runs testHooks, if this build has them.
+func applyTestHooks(out io.Writer) {
+	if testHooks != nil {
+		testHooks(out)
+	}
+}
+
+// refuseHook, set by tests, is called after the server has counted each
+// connection the listener refused.
+var refuseHook func(netip.Addr, transport.RefuseStage)
+
+// serve runs the server in dir until ctx is done. The listener reports
+// every connection it refuses at the knock, TLS or the bind to the server
+// (NoteRefusal: the refused-connections rule, P6-12).
 func serve(ctx context.Context, dir string, out io.Writer) error {
 	seed, err := readPrivate(filepath.Join(dir, nodeKeyFile), ed25519.SeedSize)
 	if err != nil {
@@ -447,14 +482,25 @@ func serve(ctx context.Context, dir string, out io.Writer) error {
 	}
 	priv := ed25519.NewKeyFromSeed(seed)
 	defer secmem.Wipe(priv) // deferred first: runs after srv.Close
-	srv, err := server.New(server.Config{Dir: dir, NodeKey: priv, StorageKey: skey})
+	srv, err := server.New(serverConfig(out, dir, priv, skey))
 	if err != nil {
 		return err
 	}
 	defer srv.Close()
-	ln, err := transport.Listen(addr, srv.TLSConfig(), knock.NewChecker(srv.KnockKeys))
+	onRefuse := srv.NoteRefusal
+	if hook := refuseHook; hook != nil {
+		onRefuse = func(src netip.Addr, stage transport.RefuseStage) {
+			srv.NoteRefusal(src, stage)
+			hook(src, stage)
+		}
+	}
+	ln, err := transport.ListenWith(addr, srv.TLSConfig(), knock.NewChecker(srv.KnockKeys),
+		transport.ListenOptions{OnRefuse: onRefuse})
 	if err != nil {
 		return err
+	}
+	if serveHook != nil {
+		serveHook(srv)
 	}
 	fmt.Fprintf(out, "serving on %s\n", ln.Addr())
 	return srv.Serve(ctx, ln)

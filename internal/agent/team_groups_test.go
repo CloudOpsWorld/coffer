@@ -796,7 +796,8 @@ func TestAgentGroupsKeyChecks(t *testing.T) {
 	maxGroupKeyChecks = 1
 	defer func() { maxGroupKeyChecks = old }()
 	gs = w.groups("alice", map[string]string{"keys": "1"})
-	if len(gs) != 2 || gs[0].KeyReady == nil || gs[1].KeyReady != nil || !strings.Contains(gs[1].KeyError, "not checked: more than 1 groups") {
+	if len(gs) != 2 || gs[0].KeyReady == nil || gs[1].KeyReady != nil || !gs[1].KeyCapped ||
+		gs[1].KeyError != "more than 1 groups listed; name a scope" || gs[0].KeyCapped {
 		t.Fatalf("team-groups past the cap %+v", gs)
 	}
 }

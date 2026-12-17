@@ -31,6 +31,7 @@ import (
 	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
@@ -41,6 +42,7 @@ import (
 	"time"
 
 	"coffer/internal/secmem"
+	"coffer/internal/team/chain"
 	"coffer/internal/team/groupkey"
 	"coffer/internal/team/identity"
 	"coffer/internal/team/items"
@@ -244,7 +246,8 @@ type Client struct {
 	syncMu sync.Mutex // one log fetch at a time (held across its I/O; Wipe never takes it)
 
 	mu       sync.Mutex
-	st       *teamlog.State // verified, at head
+	st       *teamlog.State      // verified, at head
+	roles    teamlog.RoleHistory // admin roles by log size, genesis to st (rebuilt with st after each unlock)
 	head     *teamlog.CoSigned
 	leaves   [][32]byte
 	hashes   [][32]byte // EntryHash of each entry
@@ -265,6 +268,22 @@ type Client struct {
 	// (processGroupPass), with the log size they failed at: not fetched
 	// again until the verified state moves (bounded by maxRefused).
 	refused map[[16]byte]uint64
+	// receipts: the chain records of this member's actions not yet
+	// confirmed (receipts.go), oldest first; receiptsDropped: a drop past
+	// MaxReceipts was reported. seenV: the index of each version receipt
+	// confirmed since the unlock (noted once per item version).
+	receipts        []Receipt
+	receiptsDropped bool
+	seenV           map[[24]byte]uint64
+	// pendChanges: the membership changes the commits (Sync and refresh)
+	// applied that the agent has not audited yet (PendingChanges,
+	// ForgetChanges), in log order, at most MaxPendingChanges; past it the
+	// newer ones are only counted (pendDropped, DroppedChanges).
+	pendChanges []string
+	pendDropped int
+	// reports: bad-wrap reports waiting to be sent, and those sent
+	// (P6-15, groupjobs.go); its own mutex.
+	reports badReports
 }
 
 // New returns a client. It takes ownership of cfg.Keys and cfg.Cache
@@ -290,7 +309,7 @@ func New(cfg Config) (*Client, error) {
 	life, stop := context.WithCancel(context.Background())
 	c := &Client{cfg: cfg, life: life, stop: stop, anchor: cfg.Anchor, inbox: cfg.Inbox,
 		keyHist: map[[32]byte]identity.Public{}, nameHist: map[[32]byte]string{}, witHist: map[[32]byte]ed25519.PublicKey{},
-		items: map[[16]byte]proto.ItemInfo{}, names: maps.Clone(cfg.Names)}
+		items: map[[16]byte]proto.ItemInfo{}, names: maps.Clone(cfg.Names), seenV: map[[24]byte]uint64{}}
 	if c.names == nil {
 		c.names = map[[16]byte]string{}
 	}
@@ -342,7 +361,8 @@ func (c *Client) Anchor() Anchor {
 func (c *Client) Inbox() Inbox {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return Inbox{Requests: slices.Clone(c.inbox.Requests), Joins: slices.Clone(c.inbox.Joins), Alarms: slices.Clone(c.inbox.Alarms)}
+	return Inbox{Requests: slices.Clone(c.inbox.Requests), Joins: slices.Clone(c.inbox.Joins), Alarms: slices.Clone(c.inbox.Alarms),
+		Alerts: slices.Clone(c.inbox.Alerts)}
 }
 
 // SetInbox replaces the inbox.
@@ -411,7 +431,8 @@ func (c *Client) Now() time.Time { return c.cfg.Now() }
 // callback takes the agent's s.mu, and the agent calls into this client
 // while holding s.mu, so audit must never run with c.mu or a Keys or
 // Cache mutex held (every caller, fetchVerified and processMail, runs
-// outside them). It may run with c.syncMu held (Sync, refresh): the
+// outside them). It may run with c.syncMu held (Sync, refresh, which GroupKey,
+// PrepareApprove, Use and GroupJobs call on a lagging state): the
 // agent never calls those with s.mu held, so s.mu is never taken under
 // c.syncMu by one goroutine while another waits for c.syncMu under s.mu.
 func (c *Client) audit(e Event) {
@@ -533,6 +554,8 @@ func (c *Client) do(ctx context.Context, fn func(s *session) error) error {
 // snapshot is the verified state a log fetch starts from.
 type snapshot struct {
 	st             *teamlog.State
+	roles          teamlog.RoleHistory // clipped: a walk's Notes never reach the committed one
+	head           *teamlog.CoSigned   // the last accepted head (nil: none since this client started)
 	leaves, hashes [][32]byte
 	anchor         Anchor
 	cursor         uint64
@@ -541,18 +564,22 @@ type snapshot struct {
 func (c *Client) snap() snapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return snapshot{st: c.st, leaves: c.leaves[:len(c.leaves):len(c.leaves)],
+	return snapshot{st: c.st, roles: c.roles.Clip(), head: c.head, leaves: c.leaves[:len(c.leaves):len(c.leaves)],
 		hashes: c.hashes[:len(c.hashes):len(c.hashes)], anchor: c.anchor, cursor: c.cursor}
 }
 
 // verified is the outcome of checking new log entries and heads.
 type verified struct {
 	st             *teamlog.State
+	roles          teamlog.RoleHistory
 	head           teamlog.CoSigned
 	leaves, hashes [][32]byte
 	keys           map[[32]byte]identity.Public
 	names          map[[32]byte]string
 	wits           map[[32]byte]ed25519.PublicKey
+	// changes: what the entries past the anchor changed of this member's
+	// memberships and roles (memberChanges), in log order.
+	changes []string
 }
 
 // walker verifies a log as its entries arrive (A2: nothing but the
@@ -565,7 +592,8 @@ type verified struct {
 type walker struct {
 	c         *Client
 	v         *verified
-	prev      *teamlog.State // the state at the last accepted head
+	prev      *teamlog.State    // the state at the last accepted head
+	last      *teamlog.TreeHead // the last accepted head (nil: none known)
 	handovers []teamlog.CoSigned
 	hi        int
 	now       time.Time
@@ -582,9 +610,12 @@ type walker struct {
 var maxSyncBytes = 64 << 20
 
 func (c *Client) newWalker(b snapshot, handovers []teamlog.CoSigned, now time.Time) *walker {
-	w := &walker{c: c, v: &verified{st: b.st, leaves: b.leaves, hashes: b.hashes, keys: map[[32]byte]identity.Public{},
+	w := &walker{c: c, v: &verified{st: b.st, roles: b.roles, leaves: b.leaves, hashes: b.hashes, keys: map[[32]byte]identity.Public{},
 		names: map[[32]byte]string{}, wits: map[[32]byte]ed25519.PublicKey{}},
 		prev: b.st, handovers: handovers, now: now, anchor: b.anchor}
+	if b.head != nil {
+		w.last = &b.head.Head
+	}
 	w.resetPend()
 	for w.hi < len(handovers) && handovers[w.hi].Head.Size <= uint64(len(b.leaves)) {
 		w.hi++ // already behind us
@@ -632,8 +663,14 @@ func (w *walker) add(raw []byte) (stop bool, err error) {
 		return true, nil
 	}
 	w.notePend(e)
+	// Only entries past the anchor were not applied before (a client
+	// replays the log from the genesis after each unlock).
+	if v.st != nil && uint64(seq) >= w.anchor.Size {
+		v.changes = append(v.changes, memberChanges(v.st, ns, c.cfg.Keys.KeyID())...)
+	}
 	v.leaves = append(v.leaves, merkle.LeafHash(raw))
 	v.hashes = append(v.hashes, teamlog.EntryHash(e.Kind, e.Body))
+	v.roles.Note(v.st, ns, e.Kind)
 	v.st = ns
 	if w.prev == nil {
 		w.prev = ns // R20: a replay from genesis starts the walk after the genesis
@@ -650,11 +687,15 @@ func (w *walker) add(raw []byte) (stop bool, err error) {
 		if err := w.checkAnchor(); err != nil {
 			return false, err
 		}
-		w.prev = ns
+		if err := w.checkChains(h.Head); err != nil {
+			return false, err
+		}
+		w.prev, w.last = ns, &h.Head
 		w.hi++
 		w.acceptPend()
-		w.handed = &verified{st: ns, head: h, leaves: v.leaves[:len(v.leaves):len(v.leaves)],
-			hashes: v.hashes[:len(v.hashes):len(v.hashes)], keys: maps.Clone(v.keys), names: maps.Clone(v.names), wits: maps.Clone(v.wits)}
+		w.handed = &verified{st: ns, roles: v.roles.Clip(), head: h, leaves: v.leaves[:len(v.leaves):len(v.leaves)],
+			hashes: v.hashes[:len(v.hashes):len(v.hashes)], keys: maps.Clone(v.keys), names: maps.Clone(v.names), wits: maps.Clone(v.wits),
+			changes: slices.Clone(v.changes)}
 	}
 	return false, nil
 }
@@ -668,6 +709,18 @@ func (w *walker) notePend(e teamlog.Entry) {
 func (w *walker) checkAnchor() error {
 	if a := w.anchor; a.Size > 0 && uint64(len(w.v.leaves)) >= a.Size && merkle.Root(w.v.leaves[:a.Size]) != a.Root {
 		return fmt.Errorf("%w: the log does not extend the one accepted before (a fork)", ErrHead)
+	}
+	return nil
+}
+
+// checkChains refuses a head whose shard chains shrank or forked since the
+// last head accepted (P6-3).
+func (w *walker) checkChains(h teamlog.TreeHead) error {
+	if w.last == nil {
+		return nil
+	}
+	if err := teamlog.CheckChainGrowth(*w.last, h); err != nil {
+		return headErr("head", err)
 	}
 	return nil
 }
@@ -688,6 +741,9 @@ func (w *walker) finish(newest teamlog.CoSigned) (*verified, error) {
 		return nil, fmt.Errorf("%w: the head's root is not the root of the log received", ErrHead)
 	}
 	if err := w.checkAnchor(); err != nil {
+		return nil, err
+	}
+	if err := w.checkChains(newest.Head); err != nil {
 		return nil, err
 	}
 	w.acceptPend()
@@ -762,7 +818,7 @@ func (v *verified) noteKeys(e teamlog.Entry) {
 
 // commit installs a verified log. Call with c.mu held.
 func (c *Client) commitLocked(v *verified, now time.Time) {
-	c.st, c.head, c.leaves, c.hashes = v.st, &v.head, v.leaves, v.hashes
+	c.st, c.roles, c.head, c.leaves, c.hashes = v.st, v.roles, &v.head, v.leaves, v.hashes
 	maps.Copy(c.keyHist, v.keys)
 	maps.Copy(c.nameHist, v.names)
 	maps.Copy(c.witHist, v.wits)
@@ -818,7 +874,8 @@ func (c *Client) fetchVerified(s *session, b snapshot, cursor uint64) (*verified
 func (c *Client) fetchPages(s *session, b snapshot, cursor uint64) (*verified, proto.SyncResp, error) {
 	// Key, name and witness history proved by earlier pages.
 	keys, names, wits := map[[32]byte]identity.Public{}, map[[32]byte]string{}, map[[32]byte]ed25519.PublicKey{}
-	total := 0 // log bytes over every page: the cap is per Sync (A2)
+	var changes []string // and the membership changes
+	total := 0           // log bytes over every page: the cap is per Sync (A2)
 	for range maxHandoverPages {
 		rb, err := s.call(proto.TypeSync, proto.Sync{SinceSize: uint64(len(b.leaves)), Cursor: cursor}.Marshal())
 		if err != nil {
@@ -857,6 +914,7 @@ func (c *Client) fetchPages(s *session, b snapshot, cursor uint64) (*verified, p
 					}
 				}
 				maps.Copy(v.wits, wits)
+				v.changes = append(changes, v.changes...)
 			}
 			return v, r, err
 		}
@@ -868,7 +926,8 @@ func (c *Client) fetchPages(s *session, b snapshot, cursor uint64) (*verified, p
 		maps.Copy(keys, h.keys)
 		maps.Copy(names, h.names)
 		maps.Copy(wits, h.wits)
-		b = snapshot{st: h.st, leaves: h.leaves, hashes: h.hashes, anchor: b.anchor, cursor: b.cursor}
+		changes = h.changes
+		b = snapshot{st: h.st, roles: h.roles.Clip(), head: &h.head, leaves: h.leaves, hashes: h.hashes, anchor: b.anchor, cursor: b.cursor}
 		if c.life.Err() != nil {
 			return nil, r, ErrLocked
 		}
@@ -886,6 +945,7 @@ type SyncResult struct {
 	Requests   int        // access requests added to the inbox
 	Joins      int        // join requests added to the inbox
 	Alarms     []Alarm    // witness alarms, verified (N15)
+	Alerts     []Alert    // server alerts, verified (P6-8); kept in Inbox.Alerts
 	Knock      bool       // a newer knock key was installed (persist Keys.Knock)
 	InboxDirty bool
 	Next       uint64 // acknowledge up to here once persisted
@@ -903,6 +963,78 @@ type SyncResult struct {
 	// Stuck lists the stuck tiers (fewer than k+1 admins: no new
 	// approvals, P2-7) of the scopes this member administers (P2-19).
 	Stuck []teamlog.StuckTier
+	// Confirmed is how many receipts the accepted head's chain confirmed,
+	// and Missing the receipts found missing (checkReceipts): they stay
+	// listed until ForgetReceipts, which the agent calls once it has
+	// audited them.
+	Confirmed int
+	Missing   []Receipt
+	// Changes is one line for each change a log entry applied by this
+	// sync (or by an earlier sync or refresh, not yet forgotten) made to
+	// this member's scope or group memberships or admin roles, e.g.
+	// "added to group ops/oncall": PendingChanges after the commit.
+	Changes []string
+	// Rules is the alert thresholds settings the server holds, each
+	// checked as Settings checks them, read in the sync's own session
+	// when this member is a team admin on the verified state (T6 M1);
+	// RulesRead is whether they were read (false: not an admin, or the
+	// read failed, which fails nothing else).
+	Rules     []VerifiedSetting
+	RulesRead bool
+}
+
+// PendingChanges returns the membership changes committed (by a Sync or
+// a refresh) and not yet forgotten, in log order. The agent audits them
+// before it persists the anchor that moved past their entries, then
+// calls ForgetChanges: a lock in between loses none.
+func (c *Client) PendingChanges() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.pendChanges)
+}
+
+// ForgetChanges drops the first n pending changes (those PendingChanges
+// returned and the agent audited).
+func (c *Client) ForgetChanges(n int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pendChanges = c.pendChanges[min(n, len(c.pendChanges)):]
+}
+
+// MaxPendingChanges caps the changes kept for the agent's audit while it
+// keeps failing: the oldest are kept, the newer only counted.
+const MaxPendingChanges = 4096
+
+// pendingChangesCap is MaxPendingChanges; SetPendingChangesCapForTest
+// (testhooks) lowers it for other packages' tests, while clients run.
+var pendingChangesCap atomic.Int64
+
+func init() { pendingChangesCap.Store(MaxPendingChanges) }
+
+// DroppedChanges is how many changes were not kept past
+// MaxPendingChanges since the agent last forgot them
+// (ForgetDroppedChanges): it audits the count in one line.
+func (c *Client) DroppedChanges() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.pendDropped
+}
+
+// ForgetDroppedChanges subtracts n (a count DroppedChanges returned and
+// the agent audited) from the dropped changes.
+func (c *Client) ForgetDroppedChanges(n int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pendDropped -= min(n, c.pendDropped)
+}
+
+// addChangesLocked keeps lines for the agent's audit, up to
+// MaxPendingChanges, and counts the rest. c.mu held.
+func (c *Client) addChangesLocked(lines []string) {
+	room := max(0, int(pendingChangesCap.Load())-len(c.pendChanges))
+	keep := min(room, len(lines))
+	c.pendChanges = append(c.pendChanges, lines[:keep]...)
+	c.pendDropped += len(lines) - keep
 }
 
 // Waiting returns SyncResult.Waiting of the last successful Sync.
@@ -923,10 +1055,23 @@ func (c *Client) Sync(ctx context.Context) (*SyncResult, error) {
 	versions := map[[24]byte][]byte{}
 	views := map[[16]byte]proto.GrantView{}
 	var gp groupPass
+	rulesReq := proto.SettingsReq{Kind: proto.SettingAlertRules}
+	var rulesList []proto.SettingEntry
+	var rulesRead bool
 	err := c.do(ctx, func(s *session) error {
 		var err error
 		if v, r, err = c.fetchVerified(s, b, b.cursor); err != nil {
 			return err
+		}
+		// This member's chain records (P6-6), against the head just
+		// verified: the receipts of scopes it may no longer read first
+		// (F27). A check the server fails keeps what it found
+		// (checkReceipts); the rest of the sync goes on.
+		c.dropReceiptsLeft(v.st)
+		var cerr error
+		res.Confirmed, res.Missing, cerr = c.checkReceipts(ctx, s, logChainRef(v.head.Head, c.cfg.TeamID), c.Now())
+		if errors.Is(cerr, ErrLocked) {
+			return cerr
 		}
 		// N13: a member still on its invite's knock key (created 0) takes
 		// the team's current key over this, its first member session.
@@ -981,22 +1126,48 @@ func (c *Client) Sync(ctx context.Context) (*SyncResult, error) {
 				return gp.err
 			}
 		}
+		// A team admin's alert thresholds, last and in this session (no
+		// second handshake), on the last page only: a failure here fails
+		// nothing else.
+		if v.st.TeamAdmins[me] && !r.More {
+			sb, err := s.call(proto.TypeSettings, rulesReq.Marshal())
+			if errors.Is(err, ErrLocked) {
+				return err
+			}
+			if err == nil {
+				if l, err := proto.UnmarshalSettingList(sb); err == nil {
+					rulesList, rulesRead = l.Entries, true
+				}
+			}
+		}
 		return nil
 	})
 	if err != nil {
 		if errors.Is(err, ErrTLSRefused) {
 			res.DropParts = c.cfg.Cache.DropParts()
 		}
+		res.Confirmed, res.Missing = 0, nil
 		return res, err
 	}
 	now := c.Now()
 	c.mu.Lock()
 	if c.life.Err() != nil {
 		c.mu.Unlock()
+		res.Confirmed, res.Missing = 0, nil
 		return res, ErrLocked
 	}
 	c.commitLocked(v, now)
+	c.addChangesLocked(v.changes)
+	res.Changes = slices.Clone(c.pendChanges)
+	st, roles := c.st, c.roles.Clip()
 	c.mu.Unlock()
+	if rulesRead { // checked on the state just committed, as Settings does
+		res.RulesRead = true
+		res.Rules = make([]VerifiedSetting, 0, len(rulesList))
+		for _, e := range rulesList {
+			res.Rules = append(res.Rules, c.verifySetting(st, &roles, rulesReq, e))
+		}
+	}
 	res.Head = v.head.Head
 	res.Next, res.More = r.Next, r.More
 	if r.LogSize > v.head.Head.Size {
@@ -1030,11 +1201,16 @@ func (c *Client) refresh(ctx context.Context) error {
 		return err
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.life.Err() != nil {
+		c.mu.Unlock()
 		return ErrLocked
 	}
 	c.commitLocked(v, c.Now())
+	// The anchor moved past these entries: their changes wait for the
+	// agent's audit (PendingChanges) before it persists the anchor.
+	c.addChangesLocked(v.changes)
+	c.mu.Unlock()
+	c.dropReceiptsLeft(v.st)
 	return nil
 }
 
@@ -1102,6 +1278,16 @@ func (c *Client) processMail(mail []proto.Mail, versions map[[24]byte][]byte, vi
 			}
 			res.Alarms = append(res.Alarms, a)
 			if c.addInbox(func(in *Inbox) *[][]byte { return &in.Alarms }, m.Body, MaxInboxAlarms) {
+				res.InboxDirty = true
+			}
+		case proto.MailAlert:
+			a, err := c.VerifyAlert(m.Body)
+			if err != nil {
+				c.audit(Event{Kind: "team-alert", Decision: "refused", Detail: err.Error()})
+				continue
+			}
+			res.Alerts = append(res.Alerts, a)
+			if c.addInbox(func(in *Inbox) *[][]byte { return &in.Alerts }, m.Body, MaxInboxAlerts) {
 				res.InboxDirty = true
 			}
 		case proto.MailKnockKey:
@@ -1483,6 +1669,66 @@ func (c *Client) ListItems(ctx context.Context) ([]proto.ItemInfo, error) {
 	return out, nil
 }
 
+// maxRotatePages caps the pages of one RotateList listing (a var for
+// tests).
+var maxRotatePages = 1024
+
+// RotateList lists the rotation flags the server holds (P6-16) for q
+// (q.After is ignored: every page is read, each asked strictly after the
+// last flag read, a key cursor): those of q.Scope, or of every
+// scope this member administers when it is empty; with q.All the
+// resolved ones too; with q.Released every version released in the last
+// 90 days instead (Reason 0). A member who administers none gets none.
+// The flags are the server's notes, not signed: a listing that is out of
+// order (chain.CompareFlags, strictly ascending across pages), repeats,
+// or pages past maxRotatePages is refused (it could loop or repeat).
+func (c *Client) RotateList(ctx context.Context, q proto.RotateListReq) ([]proto.FlagView, error) {
+	q.After = nil
+	if _, err := proto.UnmarshalRotateListReq(q.Marshal()); err != nil {
+		return nil, err
+	}
+	if c.State() == nil {
+		return nil, ErrNoHead
+	}
+	var out []proto.FlagView
+	err := c.do(ctx, func(s *session) error {
+		out = nil
+		q := q
+		for range maxRotatePages {
+			b, err := s.call(proto.TypeRotateList, q.Marshal())
+			if err != nil {
+				return err
+			}
+			l, err := proto.UnmarshalRotateList(b)
+			if err != nil {
+				return err
+			}
+			for _, f := range l.Flags {
+				if len(out) > 0 && chain.CompareFlags(out[len(out)-1].Flag, f.Flag) >= 0 {
+					return fmt.Errorf("%w: the server's rotation list is out of order", ErrRefused)
+				}
+				if q.Released != (f.Reason == 0) {
+					return fmt.Errorf("%w: the server's rotation list mixes releases and flags", ErrRefused)
+				}
+				out = append(out, f)
+			}
+			if !l.More {
+				return nil
+			}
+			if len(l.Flags) == 0 {
+				return fmt.Errorf("%w: the server's rotation list page is empty but says more follow", ErrRefused)
+			}
+			last := out[len(out)-1].Flag
+			q.After = &last
+		}
+		return fmt.Errorf("%w: the server's rotation list runs past %d pages", ErrRefused, maxRotatePages)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // getGrant fetches a grant (GetGrant): a complete one of this member's, or
 // any of a scope it administers. Nothing in it is verified here.
 func (s *session) getGrant(id [16]byte) (proto.GrantView, error) {
@@ -1528,18 +1774,27 @@ func (s *session) getVersionWith(item [16]byte, v uint64, extra map[[32]byte]ide
 		}
 		return items.Version{}, nil, err
 	}
-	bl, err := proto.UnmarshalBlob(b, items.MaxSignedVersion)
+	vr, err := proto.UnmarshalVersionResp(b)
 	if err != nil {
 		return items.Version{}, nil, err
 	}
-	ver, err := c.verifyVersionWith(bl.Data, extra)
+	ver, err := c.verifyVersionWith(vr.Signed, extra)
 	if err != nil {
 		return items.Version{}, nil, err
 	}
 	if ver.ItemID != item || v != 0 && ver.V != v {
 		return items.Version{}, nil, fmt.Errorf("%w: the server returned another version", ErrRefused)
 	}
-	return ver, bl.Data, nil
+	// The fetch is checked against the chain (P6-6): the server named the
+	// version's record. The server shows its author the record whatever
+	// its scopes (canRead), so an author's receipt has no scope to leave.
+	scope := ver.Scope
+	if ver.Author == c.cfg.Keys.KeyID() {
+		scope = ""
+	}
+	c.addReceipt(Receipt{Index: vr.Chain, Kind: chain.KindVersion, Digest: sha256.Sum256(vr.Signed), Item: ver.ItemID, V: ver.V,
+		Made: c.Now().Unix(), Scope: scope})
+	return ver, vr.Signed, nil
 }
 
 // Version fetches and verifies the current version of an item.
@@ -1676,7 +1931,11 @@ func (c *Client) putOnce(ctx context.Context, scope, name string, tier items.Tie
 		if err != nil {
 			return err
 		}
-		_, err = s.call(proto.TypePutVersion, req.Marshal())
+		resp, err := s.call(proto.TypePutVersion, req.Marshal())
+		if err != nil {
+			return err
+		}
+		_, err = proto.UnmarshalIndex(resp) // the version's chain record (P6-6)
 		return err
 	})
 	if err == nil {
@@ -1725,9 +1984,10 @@ func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
 	var minV uint64
 	// Each round that goes on drops one grant from the cache: at most one
 	// round per grant held, and one more.
+	refreshed := false
 	for n := len(c.cfg.Cache.List()); ; n-- {
 		var v uint64
-		out, gone, err := c.useGrant(ctx, item, minV, &v)
+		out, gone, err := c.useGrant(ctx, item, minV, &v, &refreshed)
 		switch {
 		case err == nil:
 			return out, nil
@@ -1747,8 +2007,10 @@ func (c *Client) Use(ctx context.Context, item [16]byte) (*Opened, error) {
 // useGrant is one attempt of Use with the grant it picks among those of
 // version minV or later; it sets *picked to the picked grant's version.
 // gone reports that the server refused that grant for good and it was
-// dropped from the cache.
-func (c *Client) useGrant(ctx context.Context, item [16]byte, minV uint64, picked *uint64) (*Opened, bool, error) {
+// dropped from the cache. A group key refusal a lagging state could
+// explain (stateLag) refreshes the state once per Use (*refreshed) and
+// picks again on the new state, before any W is fetched (follow-up D2).
+func (c *Client) useGrant(ctx context.Context, item [16]byte, minV uint64, picked *uint64, refreshed *bool) (*Opened, bool, error) {
 	st := c.State()
 	if st == nil {
 		return nil, false, ErrNoHead
@@ -1814,17 +2076,39 @@ func (c *Client) useGrant(ctx context.Context, item [16]byte, minV uint64, picke
 		return nil, false, c.corrupt(ctx, ver, grant, err, nil)
 	}
 	if !ok {
-		// A group grant: its wrap and shares are checked first (P3-12:
-		// the member's wrap fetched and opened now, a_v rebuilt and wiped
-		// at once, M-1), so a key that does not open costs no use; a_v is
-		// rebuilt after the W fetch, inside the key store.
+		// The shares are checked first, against the version's commitment
+		// (P6-15), so a bad set of shares costs no use: a_v is rebuilt and
+		// wiped at once, before the W fetch (wipe before I/O; M-1 for a
+		// group grant, whose wrap is fetched and opened now too, P3-12;
+		// F17 for a personal one), and rebuilt after it inside the key
+		// store.
 		var a []byte
 		var gop *groupOpen
 		var blame *groupBlame
-		wipeA := secmem.Wipe
-		if pick.Group != ([16]byte{}) {
-			wipeA = wipeSeed
+		wipeA := wipeSeed
+		if pick.Group == ([16]byte{}) {
+			err := c.cfg.Keys.With(func(id *identity.Identity) error {
+				chk, err := items.GrantKey(ver, grant, id)
+				wipeA(chk) // only a check: nothing is held across the W fetch
+				return err
+			})
+			if err != nil {
+				return nil, false, c.corrupt(ctx, ver, grant, err, nil)
+			}
+		} else {
 			if gop, blame, err = c.groupGrantKey(ctx, st, ver, grant); err != nil {
+				c.sendReportsNow(ctx)
+				after, lag := stateLag(err)
+				switch {
+				case lag && *refreshed:
+					return nil, false, after
+				case lag:
+					*refreshed = true
+					if rerr := c.refreshForLag(ctx, err); rerr != nil {
+						return nil, false, rerr
+					}
+					return c.useGrant(ctx, item, minV, picked, refreshed)
+				}
 				return nil, false, err
 			}
 		}
@@ -2491,20 +2775,10 @@ func (c *Client) PrepareApprove(ctx context.Context, b []byte) (PendingRequest, 
 			return c.refuseMine(&pr)
 		})
 	}
-	err = prepare()
-	if _, lag := stateLag(err); lag {
-		// The group key may be by a member this state does not have yet
-		// (checkNonMemberKey): refresh the state and prepare once more;
-		// what persists is refused.
-		if rerr := c.refresh(ctx); rerr != nil {
-			return pr, err
-		}
-		if err = prepare(); err != nil {
-			if after, lag := stateLag(err); lag {
-				err = after
-			}
-		}
-	}
+	// The group key may be by a member this state does not have yet
+	// (checkNonMemberKey): refresh the state and prepare once more; what
+	// persists is refused. prepare reads the state itself.
+	err = c.lagOnce(ctx, func(*teamlog.State) error { return prepare() })
 	return pr, err
 }
 
@@ -2741,6 +3015,31 @@ func (c *Client) Revoke(ctx context.Context, grant [16]byte) error {
 	return err
 }
 
+// Deny tells the server this admin denied pr (P6-11): in one session it
+// reads the item's current version for its scope, then posts a deny
+// signed under items.DomainDeny (TypeDeny). The server records it and
+// counts it for the after-denial rule; the requester is never told, and
+// the request stays for the other admins.
+func (c *Client) Deny(ctx context.Context, pr PendingRequest) error {
+	if c.State() == nil {
+		return ErrNoHead
+	}
+	return c.do(ctx, func(s *session) error {
+		ver, _, err := s.getVersion(pr.Request.ItemID, 0)
+		if err != nil {
+			return err
+		}
+		d := items.Deny{TeamID: c.cfg.TeamID, RequestID: pr.Request.RequestID, ItemID: pr.Request.ItemID,
+			Scope: ver.Scope, Requester: pr.Request.Requester}
+		sd, err := c.cfg.Keys.Sign(items.DomainDeny, d.Marshal())
+		if err != nil {
+			return err
+		}
+		_, err = s.call(proto.TypeDeny, proto.Blob{Data: sd.Marshal()}.Marshal())
+		return err
+	})
+}
+
 // PostAudit sends a signed audit event to the server (spec §11.1).
 func (c *Client) PostAudit(ctx context.Context, ev AuditEvent) error {
 	s, err := c.cfg.Keys.Sign(proto.DomainAudit, ev.Marshal())
@@ -2748,7 +3047,16 @@ func (c *Client) PostAudit(ctx context.Context, ev AuditEvent) error {
 		return err
 	}
 	return c.do(ctx, func(ss *session) error {
-		_, err := ss.call(proto.TypePostAudit, proto.Blob{Data: s.Marshal()}.Marshal())
-		return err
+		signed := s.Marshal()
+		resp, err := ss.call(proto.TypePostAudit, proto.Blob{Data: signed}.Marshal())
+		if err != nil {
+			return err
+		}
+		idx, err := proto.UnmarshalIndex(resp) // the event's chain record (P6-6)
+		if err != nil {
+			return err
+		}
+		c.addReceipt(Receipt{Index: idx.Index, Kind: chain.KindEvent, Digest: sha256.Sum256(signed), Made: c.Now().Unix()})
+		return nil
 	})
 }

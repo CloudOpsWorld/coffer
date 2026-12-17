@@ -274,16 +274,27 @@ func NewWrap(p *Private, me *identity.Identity, member identity.Public) (wire.Si
 	if p == nil || len(p.seed) != xwing.SeedSize {
 		return wire.Signed{}, fmt.Errorf("%w: no key to wrap", ErrMalformed)
 	}
-	if me == nil || len(me.Sign) != ed25519.PrivateKeySize || !member.Valid() {
+	return SealWrap(p.key, p.seed, me, member)
+}
+
+// SealWrap seals seed to member as a wrap of k, signed by me: NewWrap's
+// step, and its only production caller. Sealing needs no secret beyond
+// member's public key, and the result is signed with the caller's own
+// identity, so exporting it gives no one a power they lack. It checks
+// nothing about seed: a seed that is not k's shows only when member
+// opens the wrap (OpenWrap: ErrKeyMismatch, P6-15). Tests use it to play
+// a member that wraps a wrong seed.
+func SealWrap(k Key, seed []byte, me *identity.Identity, member identity.Public) (wire.Signed, error) {
+	if len(seed) != xwing.SeedSize || me == nil || len(me.Sign) != ed25519.PrivateKeySize || !member.Valid() {
 		return wire.Signed{}, ErrMalformed
 	}
 	mid := wire.KeyID(member.Sign)
-	sealed, err := identity.SealTo(member.Enc, wrapInfo(p.key, mid), p.seed)
+	sealed, err := identity.SealTo(member.Enc, wrapInfo(k, mid), seed)
 	if err != nil {
 		return wire.Signed{}, err
 	}
 	w := Wrap{
-		TeamID: p.key.TeamID, GroupID: p.key.GroupID, Rekey: p.key.Rekey, KeyHash: p.key.Hash(),
+		TeamID: k.TeamID, GroupID: k.GroupID, Rekey: k.Rekey, KeyHash: k.Hash(),
 		Member: mid, Wrapper: wire.KeyID(me.Sign.Public().(ed25519.PublicKey)), Sealed: sealed,
 	}
 	return wire.Sign(me.Sign, DomainWrap, w.Marshal()), nil

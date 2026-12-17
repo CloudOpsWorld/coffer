@@ -22,7 +22,11 @@ today, and whether a later plan fixes it.
   first network code; its limits are §42 to §53. Threshold approvals
   (team sharing plan 2: `k` ≥ 2, Shamir shares, re-share, approval
   policies) add §54 to §59. The desktop app (part 1, Windows) adds §60
-  to §63.
+  to §63. Groups (team sharing plan 3) add §80 to §84.
+- **Team sharing plan 6** (detection: the shard chain and receipts,
+  alerts, decoys, rotation lists and signed audit reports) adds §85 to
+  §89. Detection tells the admins about an act; it never stops one, and
+  every alert is server-enforced only (§86).
 
 The OS programs and libraries coffer relies on at run time are listed in
 [runtime-os-components.md](runtime-os-components.md). Per-OS setup:
@@ -99,10 +103,15 @@ numbers (code comments cite them); Plan 2 items start at §14.
 | 58 | The re-share gate is server-enforced only | new in threshold approvals (by design) |
 | 59 | Smaller threshold-approval limits | new in threshold approvals |
 | 80 | Groups: what the server and clients check | new in groups (team sharing plan 3) |
-| 81 | Group keys are made by members | new in groups (a malicious member's junk wraps: detection at upload: plan 6) |
-| 82 | Removing a member from a group | new in groups (not held against the server host for versions granted while they were in; rotation lists in plan 6) |
+| 81 | Group keys are made by members | new in groups (a malicious member's junk wraps: detection and alerts: plan 6 (§85, §86)) |
+| 82 | Removing a member from a group | new in groups (not held against the server host for versions granted while they were in; rotation lists: plan 6 (§88)) |
 | 83 | Group grant terms | new in groups (by design) |
 | 84 | Smaller group limits | new in groups (log replay cost: plan 7) |
+| 85 | The shard chain: what it proves | new in team sharing plan 6 (detection, not prevention; one chain on one server until plan 7) |
+| 86 | Alerts | new in team sharing plan 6 (server-enforced only; thresholds tighten only until plan 4) |
+| 87 | Decoys | new in team sharing plan 6 (the server host can tell decoys, by design) |
+| 88 | Rotation lists | new in team sharing plan 6 (detection, not rotation: re-versioning stays `coffer team edit`) |
+| 89 | Detection: not in this release | the emergency stop and the `top` alert (plan 4), per-shard chains and TPM sealing (plan 7), the share, accept, opt-in and admin-open events (plan 5) |
 
 ## 1. Presence prompts need an open terminal
 
@@ -1869,7 +1878,8 @@ storage key (`storage.key`) as files readable by the service account only
 `serve` refuses a key file that is not owned by the user or that others
 may read (mode on Unix; owner and every allow ACE on Windows).
 Spec §10.5 asks for TPM sealing where a TPM is available; that is deferred
-to a later plan. Until then, anyone who can read those files as that
+to plan 7 (spec §21, P6-20: it is not detection, and the tests may not use
+a real TPM; §89). Until then, anyone who can read those files as that
 account (or as an administrator / root) can impersonate the node and
 decrypt the stored `W_v` parts. `W_v` alone opens nothing: an item also
 needs a share of `a_v`, which the server never holds (§6.3). The bootstrap
@@ -2000,22 +2010,23 @@ has not been built; it is not a claim that the risk is covered.
 
 | Risk | What limits it in this release | Not in this release |
 |---|---|---|
-| An approved person copies or photographs a secret during their grant | Grants are short: `sensitive` at most 7 days (refused above it by the CLI, the agent and the server); `approve` gives one use by default (ruling R34), and `--unlimited` needs an explicit flag and prints a warning. `sensitive` approvals must carry a reason (refused without one by the client and the server; the reason is encrypted, so the server checks only that one is present, §53). Every use raises a presence prompt and is audited on the member's device and, best effort, on the server. `coffer team copy` puts the value on the clipboard and clears it after 30 s (§28 applies). | Use without display (SSH, git, TOTP from a team item), alerts (spec §11.2), the `top` tier and its rotation flag |
+| An approved person copies or photographs a secret during their grant | Grants are short: `sensitive` at most 7 days (refused above it by the CLI, the agent and the server); `approve` gives one use by default (ruling R34), and `--unlimited` needs an explicit flag and prints a warning. `sensitive` approvals must carry a reason (refused without one by the client and the server; the reason is encrypted, so the server checks only that one is present, §53). Every use raises a presence prompt and is audited on the member's device and, best effort, on the server. `coffer team copy` puts the value on the clipboard and clears it after 30 s (§28 applies). Alerts (spec §11.2) tell the scope's admins of unusual use (late use, off hours, request bursts, decoys), server-enforced only (§86). | Use without display (SSH, git, TOTP from a team item), the `top` tier, its alert and its rotation flag (§89) |
 | Malware on an approved person's computer during use | Items are decrypted only for a use, after the presence prompt; a lock wipes the team secrets the agent holds (§52). | Screen-capture exclusion (project 3). Malware that can read the screen or the agent's memory sees the secret. |
 | A modified coffer keeps `D_v` past expiry | Every edit creates a new version with new `D` and `a` (spec §6.3), and the server releases `W_v` only against a valid grant for that version, so a kept `D_v` opens only the versions that were current during the grant. | — |
 | An admin plus the server host | With `k` = 1 (the default for `standard` and `sensitive`): not held (§45). The admins can set `k` ≥ 2 per scope and tier (`coffer team policy set SCOPE TIER --k N`). For a version **written after** that (shares of `K` ≥ 2), one admin holds one Shamir share, useless alone, and the server releases `W_v` only after `k` admins approved (§45, §54). A version written while `k` was 1 stays exposed to anyone who was an admin then until it is edited (`coffer team edit`): raising `k` and re-share do not change its `a_v` (§45, §57). | Lowering `k` again (needs the security-key check of plan 4, §57); re-versioning existing items automatically |
-| `k` admins collude, or an admin approves an accomplice | With `k` = 1 one admin approves alone; with `k` ≥ 2, `k` distinct admins must each approve (none of them the grantee). Every request, approval, revocation and log entry is signed by its author and attributed; each admin's fingerprint comparison at an admission is audited locally and sent to the server as a signed event. A new member needs two admins (spec §9.1). | Alerts and audit reports |
-| A removed admin keeps an old share | The admins' agents re-share every current version to the admins in the verified state (§55), and the server then deletes the old epoch's shares. With `k` = 1 a share is `a_v` itself, so a removed admin who kept it still holds `a_v`, also after a re-share to `K` ≥ 2 (re-share keeps `a_v`); a kept share of an epoch with `K` ≥ 2 is useless without `K` − 1 other shares of the same epoch (§56). Only an edit makes a new version whose `a` is new and split to the current admins only: edit each affected item after removing an admin for compromise. | Bulk rotation (spec §6.5): until an item is edited, a version that ever had a `K` = 1 epoch stays openable by an admin of that time who kept `a_v` and obtains its `W_v` (for example from a colluding grantee or the server host) |
-| A member removed from a group keeps the group key | The server refuses their `W_v` at once, and the remaining members re-key the group and re-wrap its live grants (§82). With the server host, a removed member can still open every version granted to the group while they were in it (not held, ruling P3-16); a new version (`coffer team edit`) ends that. | Rotation lists that flag those versions (plan 6) |
-| A malicious group member uploads wraps or re-wraps that do not open | Every wrap and re-wrap is signed by its maker; a member checks its own wrap, and a grant that does not open is reported at use naming the wrapper or re-wrapper and the key's generator. A denial of service only: nothing is disclosed (§81, ruling T7-3). Remove the member and request again. | Detection at upload and alerts (plan 6) |
-| Someone is coerced into unlocking | Per-use audit; short grants. | The emergency stop (spec §11.3; ruling R12) |
+| `k` admins collude, or an admin approves an accomplice | With `k` = 1 one admin approves alone; with `k` ≥ 2, `k` distinct admins must each approve (none of them the grantee). Every request, approval, revocation and log entry is signed by its author and attributed; each admin's fingerprint comparison at an admission is audited locally and sent to the server as a signed event. A new member needs two admins (spec §9.1). Alerts watch the admins too, and two admins can only tighten their thresholds (§86); every action is recorded in the co-signed chain, and signed audit reports prove which records are in it (§85). | Loosening alert thresholds (plan 4, §86); a proof that a report or the chain is complete (§85); alerts that do not rest on the server's honesty (§86) |
+| A removed admin keeps an old share | The admins' agents re-share every current version to the admins in the verified state (§55), and the server then deletes the old epoch's shares. With `k` = 1 a share is `a_v` itself, so a removed admin who kept it still holds `a_v`, also after a re-share to `K` ≥ 2 (re-share keeps `a_v`); a kept share of an epoch with `K` ≥ 2 is useless without `K` − 1 other shares of the same epoch (§56). Only an edit makes a new version whose `a` is new and split to the current admins only: edit each affected item after removing an admin for compromise. | Bulk rotation (spec §6.5): until an item is edited, a version that ever had a `K` = 1 epoch stays openable by an admin of that time who kept `a_v` and obtains its `W_v` (for example from a colluding grantee or the server host). The rotation list flags those versions at the admin's removal (§88); re-versioning stays manual |
+| A member removed from a group keeps the group key | The server refuses their `W_v` at once, and the remaining members re-key the group and re-wrap its live grants (§82). With the server host, a removed member can still open every version granted to the group while they were in it (not held, ruling P3-16); a new version (`coffer team edit`) ends that. | — (the rotation list flags those versions, §88; re-versioning stays `coffer team edit`) |
+| A malicious group member uploads wraps or re-wraps that do not open | Every wrap and re-wrap is signed by its maker; a member checks its own wrap, and a grant that does not open is reported at use naming the wrapper or re-wrapper and the key's generator. A denial of service only: nothing is disclosed (§81, ruling T7-3). Remove the member and request again. A recipient or key job that finds a bad wrap or re-wrap reports it and the scope's admins are alerted (§86, P6-15); the `a_v` commitment stops garbage travelling onward (§81). | Detection at upload: impossible, because the server cannot open a wrap (§81) |
+| Someone is coerced into unlocking | Per-use audit; short grants. | The emergency stop (spec §11.3): refused until plan 4 (§89). Meanwhile: remove the members, `coffer team rotate-list --released`, `coffer team edit` |
 | A recipient copies a team item with a modified coffer | A member gets only what was granted to them, and every grant is audited. | Must-lock and no-reshare (spec §8) are not in this release |
 | A witness operator, or the server colluding with witnesses | A witness sees the team log in the clear (names, roles, public keys) and the current knock key, never item data (§43). A split view needs the server and a quorum of witnesses together; each client's anchor refuses a log that does not extend the one it accepted. | Client gossip of heads (so split views are detected without one client seeing both branches) |
 | Metadata seen by the server | Item names, field names and contents, and request and approval reasons (§53), are encrypted end to end. The server sees who connects and when, item, version and grant ids, sizes (including a reason's length and how many recipients it has), grant windows and use counts, tiers, and the team log in the clear: team, scope and member names and roles. | — |
 | A flaw in our own code | Standard primitives only (Ed25519, X-Wing, HKDF-SHA-256, AES-256-GCM, HMAC-SHA-384, SHA-256 Merkle trees per RFC 9162, TLS 1.3 from the Go standard library). The server and every client check each rule (grant validity, log rules, heads). Fuzz tests cover every decoder reachable before authentication. | **The independent cryptographic review and penetration test** required before release (spec §16) has not been done. |
 
 Server and storage keys that are files, not TPM-sealed: §42. Witnesses:
-§43.
+§43. Detection (the chain, receipts, alerts, decoys, rotation lists,
+reports): §85 to §89.
 
 ## 45. With `k` = 1, one admin plus the server host can open `standard` and `sensitive` items
 
@@ -2416,17 +2427,21 @@ Limits, beyond those of §41 and §6:
 - **Governance changes not available yet.** Lowering the witness quorum
   (and other changes that the spec puts behind security keys) is refused
   (ruling R11). Tier lowering and moving an item to another scope are
-  refused (ruling R23). Groups, the emergency stop and scope rename or
-  split are not built (ruling R12). Approval policies exist, but can
+  refused (ruling R23). The emergency stop is refused until plan 4,
+  which brings security keys (§89; ruling R12, P6-1). Scope rename or
+  split is not built (ruling R12); groups are (§80). Approval policies exist, but can
   only be strengthened (§57). A member enters a scope
   only through an admission (`coffer team admit --scope`): there is no
   "add an existing member to another scope" change. A stalled witness
   handover has no admin-signed recovery yet (§43, N16).
-- **A version proves its author, not its acceptance.** A client checks
-  that a stored version is signed by an author who was allowed to write
-  it when it was written; it cannot yet check, from signed server
-  records, that the server accepted it as the current version (that needs
-  the shard chain of spec §11.1; carry-forward N12).
+- **A version proves its author, not its acceptance: detected by
+  receipts (§85).** A client checks that a stored version is signed by
+  an author who was allowed to write it when it was written. The server
+  now records each accepted version in the shard chain before it answers,
+  and a member's client checks, against the co-signed chain, the record
+  of each version it fetched (a receipt, carry-forward N12). A record
+  left out is reported as missing; the use is not blocked (detection, not
+  gating, P6-6).
 - **Names are shown as typed.** Team, scope, member and item names are
   refused if they hold control, format, bidi or other invisible characters
   of Unicode categories Cc, Cf, Zl and Zp, but some invisible or look-alike
@@ -3091,11 +3106,15 @@ What each rule rests on:
 - **A lagging client is not told it was attacked.** When a group key is
   signed by someone who is not a member in the client's verified state,
   the client refreshes its state once before it refuses the key (a member
-  added since its last sync may have made it). The approve path and
-  `coffer team groups --keys` refresh; a use, a wrap job and a re-wrap
-  plan do not, so a member whose state predates a newcomer's first key
-  can get one spurious refusal until its next sync (the agent syncs before
-  its jobs). A key signed by someone who was never in the team, or a
+  added since its last sync may have made it). The approve path,
+  `coffer team groups --keys`, a use and the background key jobs all do
+  so, and so does a key above the state's re-key count (a removal
+  re-keyed the group since the last sync); one still above it after the
+  refresh is refused. The jobs also refresh once for a job at a newer
+  re-key count, or
+  naming a group or member their state does not have yet. If that refresh
+  fails, the refusal is reported with the refresh's error. A key signed by
+  someone who was never in the team, or a
   departed member's id with a bad signature, is always refused. The same
   holds for an older wrap or re-wrap: when its signer has left the team,
   the signature is checked against the key history of the verified log,
@@ -3111,7 +3130,8 @@ What each rule rests on:
 ## 81. Group keys are made by members
 
 **Status: new in groups (rulings P3-4, P3-9, P3-14, P3-18, T7-3, T7-4,
-T7-5, T8-1, T8-3, T8-3a).**
+T7-5, T8-1, T8-3, T8-3a); detection and alerts: plan 6 (P6-15; §85,
+§86).**
 
 Only an agent of a current member of a group generates the group's key
 pair, wraps it to the members and re-wraps grant shares to it. An admin
@@ -3143,7 +3163,11 @@ never stored (P3-12).
   start lies in the future (a clock set back) counts as expired (T7-5).
 - **Stall windows of up to an hour.** If the generator's vault locks
   right after its key upload, before its own wrap, the attempt has nothing
-  to resume from and waits out `GroupKeyLife`. A group of one member whose
+  to resume from and waits out `GroupKeyLife`: the new private half was
+  never stored (P3-12), the lock closes the connection, and the server
+  cannot tell a lost attempt from one whose uploads are still on the way
+  (from another device of the same member, say), so it does not abandon
+  it early. A group of one member whose
   job is cut short during the re-wraps also waits out `GroupKeyLife`: no
   member is missing a wrap, so the server lists no wrap job to resume it.
 - **A malicious member can disrupt the group, not read more than a
@@ -3169,8 +3193,27 @@ never stored (P3-12).
     it again. It also fires when the holders are only slow, offline or
     locked for more than an hour after the first offer, and then grants
     that could have been re-wrapped are revoked too;
-  - the server does not detect it at upload. Detection and alerts are
-    plan 6.
+  - a fresh key's attempt cut short (a lock after the generator's own
+    wrap) is resumed with no re-wraps, and a key job handed out from the
+    old key just before the fallback is resumed from that key, so it
+    still re-wraps what it can. Both are remembered in the server's
+    memory only: after a restart such a resume is listed from the old
+    key, a fresh attempt's resume then skips, the attempt lapses after
+    `GroupKeyLife`, and the fallback's wait starts again, so recovery can
+    take about one more hour;
+  - the server cannot detect it at upload, because it cannot open a
+    wrap or a re-wrap. Detection is by the members instead (P6-15):
+    every signed version carries a commitment to `a_v` (SHA-256 with a
+    label, the team, item and version); a use checks the combined
+    shares against it before it fetches `W_v`, and a key job checks
+    them before it re-wraps onward. A recipient whose wrap does not
+    open, or a key job that finds a bad grant, sends a signed report.
+    The key job then aborts: it uploads no key and no wraps, so the
+    fallback above makes a fresh key with no re-wraps and so revokes
+    every live grant of the group, good ones included (T9-5; members
+    request again). The server
+    alerts the scope's admins naming the reporter and the signers,
+    blaming none, and does not abandon the attempt on a report (§86).
 - **Any holder can wrap a newcomer first.** A member is wrapped once at
   each re-key count: the server keeps the first wrap it receives for that
   member. So any member holding the complete key, not only its generator,
@@ -3188,12 +3231,14 @@ never stored (P3-12).
   approver, group, re-key count and key hash). Where the item's `W_v` is
   at hand (a use, or a cached unlimited grant in a key job) the client
   checks that the combined shares actually open the version and refuses,
-  naming the re-wrapper, if not. Elsewhere such re-wraps are accepted
-  unchecked and re-wrapped onward: garbage then spreads to the next re-key
-  and is **detected at use, not prevented**, and only the last hop is
-  named. Without this a generator who left would stall the group for good.
-  A commitment to `a_v` that lets re-wraps be checked without `W_v`, and
-  an audit record of unchecked onward re-wraps, are plan 6 follow-ups.
+  naming the re-wrapper, if not. Without this a generator who left would
+  stall the group for good. **Closed by the commitment (plan 6,
+  P6-15):** where `W_v` is not at hand, the key job checks the combined
+  re-wrapped shares against the version's commitment to `a_v` before it
+  re-wraps onward, and refuses and reports garbage, so garbage no longer
+  travels to the next re-key. Every hop is checked, so "provenance
+  beyond one hop" and "an audit record of unchecked onward re-wraps" are
+  moot. The check holds `a_v` only inside `items`, wiped at once.
 - **Re-wraps near an expiry.** A key job re-wraps grants that expired up
   to 10 minutes ago by this computer's clock as well (T8-2), so a member
   whose clock runs slow does not leave a grant the server still counts as
@@ -3201,7 +3246,8 @@ never stored (P3-12).
 
 ## 82. Removing a member from a group
 
-**Status: new in groups (rulings P3-16, P3-19, T7-1).**
+**Status: new in groups (rulings P3-16, P3-19, T7-1); rotation lists:
+plan 6 (P6-16, §88).**
 
 Removing a member (`coffer team group remove SCOPE/NAME MEMBER`, or
 removing them from the scope or the team) raises the group's re-key
@@ -3219,10 +3265,13 @@ while they were in it** (P3-16): the host holds `W_v`, and the old key
 opens the approvals' shares. This rule is therefore server-enforced only.
 Re-wraps do not change it: they serve the members who stay and newcomers.
 The remedy is a new version of each such item (`coffer team edit`),
-rotating the credential where it may have been read. A removal flags
-nothing for rotation, and there is no rotation list until plan 6
-(releases already record the member, so that list will include group
-releases). The knock key is not rotated: the person is still in the
+rotating the credential where it may have been read. **Rotation lists
+(plan 6, P6-16, §88):** at the removal the server flags every version
+with a complete grant to the group whose window overlapped the last 90
+days, whether or not the member fetched it (over-flagging is safe), and
+`coffer team rotate-list` lists them until a newer version is written.
+The list tells the admins what to re-version; it re-versions nothing.
+The knock key is not rotated: the person is still in the
 team.
 
 - **A whole-group rotation revokes the live grants (P3-19).** An entry
@@ -3308,9 +3357,13 @@ team.
 - **A pending change is tied to the log's position.** A proposed change
   names the log entry it follows. This includes a group addition that
   collects `k` signatures. If any other change is appended before its last
-  co-signature, the signatures collected so far no longer count. The next
-  `coffer team cosign` answers "the log moved; propose it again", and the
-  change must be proposed again and co-signed from the start.
+  co-signature, the signatures collected so far no longer count: the
+  server drops the pending change when the log moves, so the next
+  `coffer team cosign` answers that the change is not in
+  `coffer team pending` "(expired, or the log moved)". A co-sign that
+  races the move answers "the team log moved; propose the change again".
+  Either way the change must be proposed again and co-signed from the
+  start.
 - **Log replay grows with the square of the team's size (deferred to
   plan 7).** Each client and the server verify the log by applying every
   entry to a copy of the whole team state, so the cost grows with
@@ -3326,3 +3379,542 @@ team.
   member's fingerprint and name, so a change of 1024 members prints more
   than 2000 lines before its prompt; the prompt itself and its audit
   record name at most 8 members, then "+N more" (PF3-3).
+
+## 85. The shard chain: what it proves
+
+**Status: new in team sharing plan 6 (spec §21, P6-2 to P6-7, P6-18).
+Detection, not prevention.**
+
+The server keeps a chain of records: one record for each authenticated
+action it takes or is shown, appended in order and committed to by a
+Merkle tree (RFC 9162 hashing). It records accepted versions, requests,
+approvals, completed grants, releases of `W_v` (with the member who
+fetched it), revocations, denials, members' signed audit events, group
+keys, wraps and re-wraps, settings, each member's first fetch of each
+version (`fetch`), alerts, rotation flags and bad-wrap reports (P6-4).
+Large objects are recorded by their SHA-256 digest. The chain's size and
+root ride in the team log's tree head, so the witnesses co-sign them with
+the log (P6-3).
+
+What it guarantees, and what it does not:
+
+- **One chain, on one server (P6-2).** There are no shards yet. The one
+  server keeps one chain, whose id is SHA-256("coffer chain log\0" ‖
+  team id): derived from the team, not from the server's node key, so
+  replacing the log node's key keeps the chain. Every head must name only
+  known chain ids (today only this one). Plan 7 gives each shard its own
+  chain (§89).
+- **Witnesses check only that it grows (P6-3).** A witness checks a
+  consistency proof from the chain size it co-signed last, and alarms on
+  a shrink or a fork (a witness alarm is permanent, §43). It cannot read
+  the records, so it checks that the chain is append-only, never what a
+  record means or that an action was recorded at all. Chain growth alone
+  does not make a new head: a record is covered by a head within
+  `RepublishAfter` (4 minutes).
+- **A client's shrink check does not survive a restart (T2-m1).** A
+  client refuses a head whose chain is shorter than in the head it
+  accepted before, but it keeps that head in memory only: after the
+  agent restarts, its first sync accepts any chain the witnesses
+  co-signed. The real guard is the witnesses, which persist the last
+  head they signed and alarm on a shrink, so a rolled-back chain reaching
+  a freshly restarted client needs a dishonest or wiped witness quorum
+  together with the server. Persisting the chain references in the
+  client's anchor changes the agent's stored format and is not done.
+- **Receipts detect an omitted record of your own action, never an
+  action no member receipted (P6-6, N12).** `PostAudit` and `GetVersion`
+  answer with the chain index of the record they wrote. The member's
+  client keeps up to 4096 such receipts (`client.MaxReceipts`; past it
+  the oldest is dropped and the first drop is reported) in its persisted
+  team state and, at each sync, checks each one the newest co-signed head
+  covers: the record must be its own event (or the version it fetched)
+  and must be included. A receipt not covered 15 minutes after it was
+  made (`client.ReceiptGrace`), a record that does not match, or a
+  covered receipt whose checks failed 3 times once past the grace, is a
+  "missing record": audited locally and shown by `coffer team status`
+  ("chain: N records pending, M missing"). Uses are not blocked. A server
+  that does something no member's client asks a receipt for (for
+  example, releases `W_v` to a colluder, who will not complain) leaves
+  nothing for a receipt to miss. What to do: treat a missing record as a
+  sign that the server is dishonest or broken, and compare with the
+  other members' status.
+- **False "missing" reports.** Two narrow cases blame the server for
+  nothing it did:
+  - a co-signed head published between a member's sync and its proof
+    request, in the same round trip as that member's removal from the
+    scope of a pending version receipt, can report that receipt missing
+    (a false alarm, never a hidden omission);
+  - receipts in flight when a server is upgraded to this release (made
+    within 15 minutes before it) have no `fetch` record behind them and
+    are reported missing once (N5; trial servers only: the format
+    changed in place).
+- **Who reads which records (P6-7).** A member reads the records it acted
+  in or that are about it, and the version records of its scopes' items
+  that it wrote, fetched or requested (its own `fetch` or request record
+  proves it). Alert, setting and flag records, and another member's
+  bad-wrap report, are read only by admins of their scope (team admins
+  for team-wide ones), never by the member an alert, a denial or a
+  report names. A scope admin reads every record of its scopes; a team
+  admin every record. No one reads an alert batch through the chain
+  (§86); a witness reads none. The server serves only records below the
+  published head's chain size, judged at the published head's team state
+  (rulings T4-c3, T4-r2): a newly written record becomes readable one
+  head interval later, and a member removed from a scope can read that
+  scope's records until the next co-signed head (minutes).
+- **A failed record refuses the action (P6-4).** A record is written
+  before the response to the action it records; if it cannot be written,
+  the action is refused (fail closed). Two exceptions: an alert whose
+  own record fails is still delivered,
+  naming no record (the action that raised it is already recorded); and
+  an I/O failure after a record was written can leave a record of a
+  request or revocation that did not complete, or repeat a grant's
+  completion record (nothing is lost). The server's own revocations of
+  orphaned grants are recorded before they are made, so a failed record
+  leaves the grant unrevoked (already unopenable) until the next tick
+  retries it.
+- **The store grows for good (P6-5).** One atomic file per record, the
+  leaf hashes in memory, nothing pruned. Every member's first fetch of
+  each version writes one record (for every item alike, so a decoy looks
+  like any item, §87): fetch records are bounded only by members ×
+  versions, the index of who fetched what lives in memory, and no rule
+  watches fetch volume (review N3). The alert batches add one record per
+  4 minutes (§86): one 224-byte record each, about 81 KB a day, 29 MB a
+  year, and 4.2 MB a year of leaves in memory. At start the server reads every
+  record to rebuild its indexes (`loadChain`), so start-up time grows
+  with the chain. Both are on plan 7's list.
+- **Plan 7's caps.** The invite code carries the admin's newest co-signed
+  head, chain references included, and is capped at 32 KiB
+  (`maxInviteCode`): ample for one chain reference, to be revisited when
+  plan 7 adds one reference per shard. `loadChain` reading every record
+  at start (above) is the other.
+
+**Audit reports (P6-18, as amended by Task 11).** `coffer team report
+(--item SCOPE/NAME | --member MEMBER | --scope SCOPE) [--since DUR] --out
+FILE` writes, for an admin (anyone else is refused before any request),
+the chain records about that item, member or scope that the admin may
+read, each with its inclusion proof, under the newest co-signed head,
+signed by the admin (domain `team/report`), to a new file readable only
+by them. `coffer team report verify FILE` checks one. What a report proves:
+
+- **Inclusion, not completeness.** Each record is proven to be in the
+  server's co-signed chain. Whether the chain holds every action, and
+  whether the server served every record it holds, is not proven: the
+  server chooses what it serves. `verify` says so ("the server's
+  selection: completeness not proven"). The same holds for the count in
+  a capped-events row (below): only that row's first event is proven;
+  its count is the server's word.
+- **An omission can be attributed.** Every page of the server's answer
+  is signed by its log node (domain `team/report-page`) over the team,
+  the requester, the filter, the head, the page's request and cursor and
+  the hash of its entries, and the report keeps every page. `verify`
+  checks that the pages chain from the first request to the head's chain
+  size. So a record left out of a report was left out either by the
+  server (its signed page lacks it) or by the report's maker (a signed
+  page holds it), and which can be told. It does not detect an omission
+  by itself.
+- **Alerts in a report are proven.** The alerts about members a report
+  holds (for an authorised admin, never their subject) are each proven
+  in their batch's chain record: a batch is committed to by a Merkle tree
+  of salted per-alert leaves, so the server can prove one alert, with its
+  salt and path to the record's root, and reveal nothing else of the
+  batch (not the other alerts, how many there are or where). A served
+  batch record still shows its high-water index and root. A batch whose
+  file was lost or changed is the server's word only, and only team
+  admins are told of such a gap.
+- **Heads are judged by the signers in force at the head's size.**
+  `verify` checks the head with the log nodes, witnesses and quorum of
+  its own size, so a report stays valid after the log key is rotated or a
+  witness removed. The cost: someone who holds the log node's key and a
+  quorum of witness keys of a past size (leaked or kept after a rotation)
+  can forge a report, head and page signatures included, at that size.
+  A report made before its head's time (beyond the allowed clock skew) is
+  refused.
+- **The verifier must be synced to the report's head.** `verify` needs
+  the team log up to the head's size; a vault whose verified log is
+  behind syncs once and retries. It is not a fully offline check.
+- **Size.** A report larger than `agent.MaxReportSize` (1 114 112 bytes:
+  1 MiB plus 64 KiB, what `verify` accepts) is refused when it is made,
+  with "narrow it with --since": narrow it with `--since`.
+- **Events are indexed by item only when the server can corroborate
+  them.** A member's audit event names an item, grant and version on the
+  member's own word. The server indexes it under them only when the
+  member holds that grant, or fetched or requested that version. An
+  uncorroborated event is recorded by member only, so it shows in a
+  report by that member, not by the item: a member cannot fill another
+  item's reports with claims.
+- **Events per item version are capped, and the excess is summed (rulings
+  T12-3, T12-5, T12-6).** Per member and item version, at most 16 events
+  are indexed under the item in any sliding 24 hours, and at most 64 in
+  all. The events over the cap are still recorded (with their item) and
+  indexed by member. A report by item carries, for each capped member and
+  version on a page, one summary row: "K further events, in the
+  by-member report", with the first of them proven by inclusion. **K is
+  the server's word:** it is covered by the page signature but not
+  proven. What to do: check K against a report by that member
+  (`coffer team report --member MEMBER`), which holds each event. The
+  cap is decided in chain order and rebuilt the same at start. It costs
+  the server about 128 bytes of memory per (member, item, version) with
+  events, plus about 56 bytes per event over the cap, bounded by members
+  × versions (plan 7's caps).
+
+## 86. Alerts
+
+**Status: new in team sharing plan 6 (spec §21, P6-8 to P6-12, P6-15).
+Server-enforced only.**
+
+The server raises alerts, signed by its node key (domain `team/alert`),
+and mails them (`MailAlert`) to the admins they concern; `coffer team
+alerts` lists them (`--clear` removes them from this vault; the chain
+keeps every alert). An alert is facts the server knows: ids, key ids,
+scope names, counts and times, never an item name.
+
+- **Server-enforced only.** Only the server sees the actions the rules
+  judge, so a dishonest or compromised server can withhold, delay or
+  invent alerts. No client can check that an alert that should have been
+  raised was. The chain records every alert (§85), and a report proves
+  the alerts it holds, but not that none is missing. What to do: run the
+  server on a host the admins trust, and do not rely on alerts as the
+  only control.
+- **The rules.** Every alert goes to the admins of its scope (team admins
+  included), or to the team admins when it has no scope. It never goes
+  to its subject (the member it is about), and never to the members a
+  bad-wrap report names.
+
+  | Id | Name | Raised when |
+  |---|---|---|
+  | 1 | `request-burst` | a member makes `N` requests within `Window` |
+  | 2 | `off-hours` | a release falls in a UTC hour that, with the hour either side, holds less than `Share` % of the member's releases in the last 30 days, once the member has at least `N` |
+  | 3 | `late-use` | a grant with at least `N` uses has at least `Share` % of them in the last `Part` % of its window (once per grant) |
+  | 4 | `after-denial` | a member requests an item after `N` denials of that member for that item within `Window` |
+  | 5 | `refused-connections` | one source has `N` connections refused within `Window` (to the team admins) |
+  | 6 | `top-use` | reserved, never raised until plan 4 (§89) |
+  | 7 | `stuck-tier` | a tier has fewer admins than its `k` |
+  | 8 | `witness-alarm` | reserved: a witness alarm keeps its own `MailAlarm` path, which reaches every team admin |
+  | 9 | `decoy` | a decoy is requested, approved, used or fetched by a non-admin (§87) |
+  | 10 | `bad-wrap` | a member reports a wrap or re-wrap that does not open (below) |
+  | 11 | `setting-changed` | thresholds change, a settings change by an admin is refused, or a decoy is unmarked |
+  | 12 | `alert-batch-lost` | at start, the latest alert batch file is lost or does not match its record (to the team admins) |
+
+- **Thresholds, defaults and bounds (P6-9).** Rules 1 to 5 have
+  thresholds. `Window` is shown in time; `Share` and `Part` in percent.
+
+  | Rule | Default | Bounds |
+  |---|---|---|
+  | 1 `request-burst` | `N` 20 in `Window` 1 h | `N` 3–500; `Window` 10 min–24 h |
+  | 2 `off-hours` | `N` 20 releases of history; `Share` 2 % | `N` 10–1000; `Share` 1–20 |
+  | 3 `late-use` | `N` 5 uses; `Share` 80 %; `Part` 10 % | `N` 2–100; `Share` 50–100; `Part` 5–50 |
+  | 4 `after-denial` | `N` 2 in `Window` 7 days | `N` 1–10; `Window` 1 h–30 days |
+  | 5 `refused-connections` | `N` 50 in `Window` 10 min | `N` 10–100 000; `Window` 1 min–24 h |
+
+  No rule can be turned off. The thresholds are a setting signed by 2
+  team admins (`coffer team alerts rules set RULE [--n N] [--window DUR]
+  [--share P] [--part P]`, run by each) and held by the server, not a log
+  entry, so members and witness operators do not learn them. **They can
+  only be tightened until plan 4:** they watch the admins too, so two
+  admins must not be able to loosen them without security keys. A
+  loosening is refused by the agent before its prompt and by the server
+  ("loosening an alert threshold needs security keys (plan 4)"), and a
+  refused change raises `setting-changed` to the other team admins.
+  Every applied change alerts all team admins. A change waiting for its
+  second signature is kept in the server's memory only, for at most 7
+  days (`PendingLife`): a restart drops it and the admins sign again
+  (P6-22). Each client keeps a high-water mark of the last thresholds it
+  verified and refuses (and audits) older or looser ones. A too-tight
+  value stays until plan 4; the cooldown and the caps bound its noise.
+- **Cooldown.** The rate rules (1 to 5) send at most one alert per
+  (rule, scope, subject, item, source) per hour (`AlertCooldown`); the
+  next one counts those held back. Bad-wrap reports are keyed the same
+  way per (reporter, item, version) or (reporter, group, re-key count).
+  The cooldown table holds at most 4096 keys (`MaxAlertKeys`), each rule
+  at most its share (max(64, 4096 / 11) = 372; the 11 is rules 1 to
+  11, as `numRules` counts them), so one flooding rule
+  cannot crowd out another; past its share a rule's alerts are counted
+  and named in the note of its next alert ("N more alerts of this rule
+  were counted, not sent"). Event rules (7, 9, 11) are raised every time.
+  **The cooldowns, the request de-duplication and the refusal counts are
+  kept in memory only (P6-23): a restart can repeat one alert per key,
+  and count a repeated request again.**
+- **Caps.** At most 256 alerts wait in one admin's mailbox
+  (`MaxHeldAlerts`). At the cap the server evicts the oldest waiting
+  alert of the rule with the most waiting, never the new one, and never
+  a request or an approval. At a full mailbox an alert evicts only an
+  alert; if the admin holds none, it is not delivered. Every alert an
+  admin did not get is counted, and each later alert carries that
+  admin's count since the server started (`Dropped`), so an insider who
+  fills the quota on purpose cannot then act unseen. A demoted admin's
+  waiting alerts are dropped at the demotion, also those of scopes it
+  still administers (T5-e); the other admins and the chain keep them.
+- **Alerts about members are sent in batches (P6-8 as amended).** An
+  alert that has a subject (rules 1 to 4, a decoy, a bad wrap, a refused
+  setting) is not sent at once. It is queued with the time of the act,
+  and once every 4 minutes (`AlertBatchInterval`, the head interval, by
+  the clock alone) the server writes exactly one `alert-batch` record,
+  even when it holds no alert, then mails the alerts it holds. The batch
+  itself goes to a server-only file, written and synced first; the record
+  holds only a 40-byte body (the high-water index and the batch's
+  commitment root). So such alerts reach the admins up to 4 minutes
+  later. A batch carries at most 8 alerts other than decoy alerts; the
+  rest wait (at most 32), and past that an alert is only counted in its
+  rule's overflow, recorded in every batch until the rule's next alert
+  names it. Decoy alerts go first and are never dropped: they are
+  coalesced per (member, decoy), so at most members × decoys wait, and
+  up to 4096 go in each batch.
+- **The batch's work under the server lock (T12-2).** The batch's
+  commitment root (about 19 ms for a full batch of decoy alerts) is built
+  outside the server lock, then used only if the batch is still byte for
+  byte the same when the lock is taken again. Each new record changes
+  the batch, so on a busy server all 3 builds (`maxBatchBuilds`) can go
+  stale, and the last is built under the lock: requests then wait for
+  it, as before this fix. The fix helps only a quiet server; doing better
+  needs a format change.
+- **The event cap in reports.** Events a member sends about one item
+  version are capped in reports by item (16 in any sliding 24 hours, 64
+  in all, per member and item version); the rest are summed in one row
+  whose count is the server's word (§85). No alert watches event volume.
+- **More than 256 decoy alerts at once.** A batch's alerts are delivered
+  like any other, so more than 256 decoy alerts in one delivery overflow
+  an admin's mailbox: the rest are counted in `Dropped`. The batch file
+  and an audit report (§85) keep each of them. In such a flood an admin
+  sees a count, not each alert: run `coffer team report`.
+- **Crashes.** Alerts waiting for their batch are in memory:
+  - **non-decoy alerts queued before their batch is written are lost at
+    a crash** (rules 1 to 4, refused settings, bad-wrap reports). The
+    acts behind them are in the chain, where a report finds them;
+  - decoy alerts from a first fetch, a request, an approval, a release
+    or an edit are not lost: at start the server re-derives them from
+    those records past the last batch's high-water index. One may
+    arrive twice. **A decoy alert from a refused probe, or from a repeat
+    fetch of a version the member already fetched, writes no record of
+    its own and is lost at a crash like the others** (ruling T8-6);
+  - a batch whose mail was cut short is mailed again at start (its
+    alerts may arrive twice, never not at all).
+- **The demote-and-re-promote gap (N4).** The re-derivation judges
+  whether the member was an admin of the decoy's scope (and so exempt)
+  at the log size of the last batch and at start, and exempts it only
+  if it was an admin at both. A member who was an admin at both points,
+  but was demoted in between, used the decoy while demoted and was
+  promoted again before a crash, is not alerted on.
+- **A lost batch file (rule 12).** If the latest batch file is lost, or
+  no longer matches its record, the server still starts, judges the
+  re-derived uses' admin roles at start, and alerts the team admins with
+  `alert-batch-lost`. A retention prune must never remove the latest
+  batch file. **The batch format changed in place during plan 6, so
+  upgrading a trial server from an earlier build raises one spurious
+  `alert-batch-lost`.**
+- **Alert records are chain records (F3).** A member watching the chain
+  size in the co-signed heads sees records appear that it cannot read.
+  Alerts about a member are in the batch record, written every 4 minutes
+  whatever happens, so they add nothing a member can see: a member's own
+  request of a decoy, or a burst of its requests, changes the chain size
+  exactly as the same acts on a normal item. Alerts with no subject
+  (`refused-connections`, `stuck-tier`, `setting-changed` other than a
+  refusal, `alert-batch-lost`) are written as a record of their own at
+  once: a member who causes one (for example, by having connections
+  refused from outside the team) can see one record more in the next
+  head.
+- **No eligible recipient.** If no admin is left to tell (every admin of
+  the scope and every team admin is the subject or named by the
+  report), the alert is recorded in the chain only and counted: the
+  chain is then its only trace, found by a report.
+- **UTC hours (P6-10).** `off-hours` buckets the server's own release
+  times by UTC hour over 30 days, never a time a client claims. It does
+  not know time zones or travel: a member who changes their working
+  hours raises it until 30 days of the new pattern build up. Its history
+  is rebuilt from the store at start.
+- **Source addresses (P6-12).** Refused connections are counted by a
+  callback that runs after the connection is closed and sends nothing.
+  The counting table is kept in memory only, at most 4096 sources
+  (`MaxRefusalSources`; an IPv6 source is its /64), the oldest evicted,
+  and forgotten at a restart. **Retention (T12-8):** a source over the
+  threshold is named in plain (the address, or the /64) only in the
+  alert mailed to the team admins and in that in-memory table. The
+  alert's chain record, kept for good, holds only "hmac YYYY-MM HEX": the
+  first 16 bytes of HMAC-SHA-256 of the source under the key of the UTC
+  month, a 32-byte random key in the server directory's `source-keys/`,
+  readable by the server's user only. Within one month the same source
+  gives the same tag, so the admins can tell a repeat; across months
+  they cannot. A month's key is deleted once its month began more than
+  90 days ago (at start, and at most hourly at the ticks), after which
+  no one can link that month's tags to an address (crypto-shredding).
+  If the key cannot be had, the record names no source (logged). The
+  mail in the admins' vaults keeps the plain address until they clear
+  it (`coffer team alerts --clear`). Records written by earlier
+  development builds keep plain addresses (no migration; the format was
+  never released). **Crypto-shredding holds only if every copy of the key is
+  gone.** The key files in `source-keys/` are stored unsealed (like the
+  server's other keys, §42), so a backup, a snapshot or an unwiped disk
+  block can keep a month's key, and with it the means to test which
+  address a tag names. Operators: exclude `source-keys/` from backups, or
+  keep backups for no more than 90 days. A tick signs at most 2 such alerts
+  (`MaxRefusalAlertsPerTick`, every 30 seconds); the sources after that
+  wait for the next tick. Sources the full table evicted while over the
+  threshold, and sources past the rule's cooldown share, are not named:
+  they are summed in one alert at most once an hour ("N sources over
+  threshold … not alerted on one by one").
+- **What rule 5 does not see.** A connection that sends nothing, or a
+  knock cut short, is not counted: a plain TCP port scan is invisible to
+  it. One refusal from each of 4096 fresh sources evicts every counting
+  source, so a holder of many addresses (an IPv6 /48) can hide a slow
+  scan.
+- **The witness alarm path (rule 8).** A witness that refuses a head
+  sends its signed alarm as `MailAlarm` to every team admin (§43), not
+  through the alert queue; it is critical mail, never evicted, at most 4
+  waiting per witness and admin.
+- **Bad-wrap reports, true and false (P6-15).** A member whose wrap does
+  not open, or whose key job finds garbage, sends a signed report. The
+  server checks that the members the report names are among the true
+  signers (the wrap's or re-wraps' makers, the grant's approvers, the
+  version's author) and alerts the scope's admins naming the reporter and
+  the signers, blaming none; it never mails the alert to a named
+  signer. A malicious member can report a good wrap: the alert then
+  names an innocent signer, nobody's access changes and the re-key
+  attempt is not abandoned (`TestFalseBadReport`). Judge a report by
+  the evidence, not the accusation. Further limits:
+  - a report is recorded once per cooldown key; a second report with
+    other contents under a key already recorded is counted, not
+    recorded;
+  - a report sent late is stale: a bad-wrap or bad-re-wrap report about
+    a key or grant the server has since replaced (a later re-key) is
+    refused, and the client drops it with a local audit entry only;
+  - the remedy after a bad grant revokes every live grant of the group,
+    good ones included: the fallback's fresh key carries no re-wraps
+    (§81, T9-5). It fails closed, and the members request again.
+- **Fetch volume is not watched (N3).** No rule counts first fetches;
+  their records are bounded by members × versions (§85).
+
+## 87. Decoys
+
+**Status: new in team sharing plan 6 (spec §21, P6-13, P6-14).**
+
+A decoy is a team item that no one should use. `coffer team decoy mark
+SCOPE/NAME`, run by two admins of the item's scope, marks it; `coffer
+team decoy unmark SCOPE/NAME` (again two) unmarks it and alerts the
+scope's admins and the team admins; `coffer team decoys [SCOPE]` lists
+the decoys and the changes waiting. Any request for it, approval, use
+(`W_v` release), edit or version fetch by anyone who is not an admin of
+its scope raises a `decoy` alert, sent with the next alert batch (§86).
+
+- **Who sees the marks.** The mark is a setting signed by 2 admins of the
+  item's scope and held by the server, not a log entry (every member
+  replays the log, and witnesses read it). Only the scope's admins
+  (team admins included) are told which items are decoys: the server
+  leaves a decoy out of the item list for everyone else, and each
+  admin's client checks the two signatures when it reads the mark back.
+  The admins' own `coffer team list` leaves decoys out too. Decoy marks
+  are not witnessed. A mark waiting for its second signature is kept in
+  the server's memory only (at most 64 per scope, 8 per signer and 1024
+  in all, for 7 days).
+- **The server host can tell decoys.** It holds the storage key and the
+  marks. A decoy defends against members and against someone using a
+  member's identity, not against the server host.
+- **Responses do not tip off.** A decoy's answers, their timing and the
+  chain records the use writes are those of a normal item; the alert is
+  raised at the earliest point the caller names the item, before any
+  check that could refuse differently, so a refused probe alerts too
+  (though that alert is lost if the server crashes before its batch,
+  §86), and is written only in the next batch. A member cannot tell from its
+  responses, from its mail or from the chain size in the next tree head
+  that a request alerted: the batch record is written every 4 minutes
+  whatever happens (§86, F3 closed by the batch design). A member can
+  never read an alert about itself.
+- **Marking an existing item removes it from members' lists (F23).** A
+  member who listed the item before may notice that it vanished. `coffer
+  team decoy mark` warns when the item has a version from before the
+  mark ("members may have seen this item in their list; it will
+  disappear from it"). New items, created as decoys, make better decoys.
+- **A decoy found through the server's disk is not detected.** Only
+  actions through the server's protocol raise the alert. Someone who
+  reads the server's files (with the storage key, §42) learns which
+  items are decoys and raises nothing.
+- **Admins are exempt.** An admin of the item's scope may use it without
+  an alert; that is how they maintain it. A crash can also miss one
+  re-promoted member's use (§86, N4).
+
+## 88. Rotation lists
+
+**Status: new in team sharing plan 6 (spec §21, P6-16; spec §9.4).
+Detection, not rotation.**
+
+When a log entry takes a key out of the team, out of an admin role, out
+of a group or out of a scope, the server flags the item versions that
+key could open, so the admins know what to re-version. `coffer team
+rotate-list [SCOPE] [--all|--released]` lists them for the scopes the
+caller administers (team admins: every scope); `--all` also lists those
+re-versioned since. Flags are kept by scope, sorted; a page holds at most
+1024 (`proto.MaxRotateList`), resumes strictly after the last flag's sort
+key, and costs O(page + log n) to serve. A caller who administers no
+scope gets an empty page at once, the same answer as an admin with
+nothing to list.
+
+- **What each removal flags.**
+  - A member removed from the team: each version it was released `W_v`
+    for in the last 90 days ("released to a removed member"), or
+    "released to a removed admin" if it was an admin of that version's
+    scope (or a team admin) when it was released. Removed from a scope
+    only: the same, for that scope's versions.
+  - An admin who loses the role of a scope (removed, demoted, or the
+    scope deleted): each current version of that scope written while `k`
+    was 1, whose `a_v` every admin of the time held ("written while k
+    was 1, and its admin lost the role"). This one is not limited to 90
+    days.
+  - A member who leaves a group (removed from it, the group deleted, or
+    with its scope or the team): each version with a complete grant to
+    the group whose window overlapped the last 90 days, whether or not
+    the member fetched it ("granted to a group the member left").
+- **Over-flagging is accepted.** The group rule flags versions the member
+  never opened, and a deleted scope flags each `k` = 1 version once per
+  admin of the scope. Over-flagging costs an edit; a missed flag would
+  cost a secret.
+- **The 90-day window.** Releases older than 90 days (`RotationWindow`)
+  are not flagged: the server keeps the release data that long, and
+  prunes older data hourly. A version released to the member 91 days
+  before the removal is not on the list. A resolved flag is pruned once
+  the latest of three times is more than 90 days ago: when the version
+  that resolved it was written, the flag's own time, and when the flag
+  was stored. A flag whose resolving version has no chain record is
+  pruned 180 days after the later of its own time and when it was
+  stored. Complete
+  grants and their release records are never deleted.
+- **`--released`** lists every version released in the last 90 days,
+  with the member: the list an emergency stop would rotate (§89).
+- **Detection, not rotation.** A flag is resolved when a newer version is
+  written. The server cannot re-version an item (it holds no plaintext):
+  re-versioning stays `coffer team edit`, by an admin, and the
+  credential itself must be rotated where it lives if it may have been
+  read.
+- **Flags are written before the entry.** The server stores the flags,
+  and records them in a chain record, before it appends the log entry
+  that removes the key; if that fails, the entry is refused. Flags stored
+  for an entry that is then not appended are harmless over-flags.
+- **Decoys are flagged and listed like any item.** The lists go only to
+  the admins of the scope, who know its decoys.
+
+## 89. Detection: not in this release
+
+**Status: deferred (spec §21, P6-1, P6-17, P6-19, P6-20).**
+
+- **The emergency stop (P6-1): refused until plan 4.** Spec §9.1 and
+  §11.3 require two team admins' security keys for the stop and for
+  undoing it, and none exist yet. The log kinds `emergency-stop` (16)
+  and `emergency-resume` (17) are reserved; every client and witness
+  refuses them, and `coffer team emergency-stop` refuses before any
+  prompt. A stop with presence only was rejected: two compromised admins
+  could trigger it for good while the undo stays key-gated. **What to do
+  meanwhile:** remove the members concerned (`coffer team remove
+  MEMBER [--scope S]`, co-signed by a second admin); list what they could have read with `coffer team rotate-list
+  --released` and `coffer team rotate-list`; re-version each item with
+  `coffer team edit` and rotate the credential where it lives.
+- **The `top` alert (P6-17).** Rule 6 (`top-use`) is reserved and never
+  raised until plan 4 builds the `top` tier.
+- **Per-shard chains (P6-2).** One chain on the one server. Plan 7 gives
+  each shard its own chain and id (`TreeHead.Chains` is already a list)
+  and standby copies; until then the chain has the server's single point
+  of failure (§46).
+- **Plan 5's events (P6-19).** A sync that changes this member's scopes,
+  groups or admin roles is audited locally. The share, accept, opt-in
+  and admin-open events of spec §11.1 come with plan 5, with the
+  features they record.
+- **TPM sealing (P6-20).** The server's node and storage keys stay files
+  (§42); sealing them moves to plan 7.
+- **Also not built:** loosening alert thresholds (plan 4, §86); a
+  fetch-volume rule (§86); persisting the client's chain references
+  across restarts (§85); client gossip of heads (§43).

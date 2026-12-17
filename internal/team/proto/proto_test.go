@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"coffer/internal/team/chain"
 	"coffer/internal/team/groupkey"
 	"coffer/internal/team/identity"
 	"coffer/internal/team/items"
@@ -18,7 +19,8 @@ import (
 
 func head(t *testing.T, nWit int) teamlog.CoSigned {
 	t.Helper()
-	h := teamlog.TreeHead{TeamID: [16]byte{1}, Size: 7, Root: [32]byte{2}, Time: 99}
+	h := teamlog.TreeHead{TeamID: [16]byte{1}, Size: 7, Root: [32]byte{2}, Time: 99,
+		Chains: []chain.Ref{{Shard: [32]byte{3}, Size: 4, Root: [32]byte{5}}}}
 	_, sk, _ := ed25519.GenerateKey(rand.Reader)
 	ch := teamlog.CoSigned{Head: h, Server: wire.Sign(sk, teamlog.HeadDomain, h.Marshal())}
 	for i := 0; i < nWit; i++ {
@@ -60,7 +62,7 @@ func TestRoundTrips(t *testing.T) {
 		{CoSignResult{Have: 2, Need: 3}, func(b []byte) (any, error) { return UnmarshalCoSignResult(b) }},
 		{CoSignResult{Index: 9, Have: 3, Need: 3}, func(b []byte) (any, error) { return UnmarshalCoSignResult(b) }},
 		{ListItems{After: [16]byte{4}}, func(b []byte) (any, error) { return UnmarshalListItems(b) }},
-		{ItemList{Items: []ItemInfo{{ItemID: [16]byte{1}, Scope: "ops", V: 2, Tier: 1, Author: [32]byte{7}, BornK: 2}, {ItemID: [16]byte{2}, Scope: "ops", V: 1, Tier: 1}}, More: true},
+		{ItemList{Items: []ItemInfo{{ItemID: [16]byte{1}, Scope: "ops", V: 2, Tier: 1, Author: [32]byte{7}, BornK: 2}, {ItemID: [16]byte{2}, Scope: "ops", V: 1, Tier: 1, Decoy: true}}, More: true},
 			func(b []byte) (any, error) { return UnmarshalItemList(b) }},
 		{jobListSeed(), func(b []byte) (any, error) { return UnmarshalJobList(b) }},
 		{SubShareList{Signed: [][]byte{[]byte("s1"), []byte("s2")}}, func(b []byte) (any, error) { return UnmarshalSubShareList(b) }},
@@ -68,6 +70,10 @@ func TestRoundTrips(t *testing.T) {
 		{func() GrantView { v := grantViewSeed(); v.RewrapRekey = 2; v.Rewraps = [][]byte{[]byte("r")}; return v }(),
 			func(b []byte) (any, error) { return UnmarshalGrantView(b) }},
 		{PendingGrantList{Grants: []PendingGrant{{ID: [16]byte{1}, Group: [16]byte{7}, Approvals: 1}}}, func(b []byte) (any, error) { return UnmarshalPendingGrants(b) }},
+		{ChainProofsReq{Shard: [32]byte{1}, Size: 9, OldSize: 3, Indices: []uint64{1, 2}}, func(b []byte) (any, error) { return UnmarshalChainProofsReq(b) }},
+		{VersionResp{Signed: []byte("signed version"), Chain: 7}, func(b []byte) (any, error) { return UnmarshalVersionResp(b) }},
+		{ChainProofs{Consistency: [][32]byte{{3}}, Records: []ChainLeaf{{Index: 1, Leaf: []byte("rec"), Proof: [][32]byte{{4}, {5}}}, {Index: 2, Leaf: []byte("r2"), Proof: [][32]byte{}}}},
+			func(b []byte) (any, error) { return UnmarshalChainProofs(b) }},
 	}
 	for _, c := range cases {
 		b := c.in.Marshal()
@@ -116,7 +122,7 @@ func TestCaps(t *testing.T) {
 	if _, ok := MaxBody(TypeError); ok {
 		t.Fatal("TypeError is a request")
 	}
-	for typ := TypeBootstrap; typ <= TypePutRewraps; typ++ {
+	for typ := TypeBootstrap; typ <= TypeChainProofs; typ++ {
 		if n, ok := MaxBody(typ); !ok || n > MaxFrame {
 			t.Fatalf("type %d: cap %d %v", typ, n, ok)
 		}
@@ -396,5 +402,108 @@ func TestGroupListsFitFrame(t *testing.T) {
 	}
 	if MaxGrantView > room {
 		t.Errorf("MaxGrantView %d over %d", MaxGrantView, room)
+	}
+}
+
+// TestAlarmHeadFits: a real co-signed head with one chain reference and
+// three witness signatures (MaxAlarmHead's sizing) fits MaxAlarmHead
+// exactly; one more witness does not.
+func TestAlarmHeadFits(t *testing.T) {
+	ch := head(t, 3)
+	if len(ch.Head.Chains) != 1 {
+		t.Fatal("the head needs one chain reference")
+	}
+	if n := len(MarshalCoSigned(ch)); n != MaxAlarmHead {
+		t.Fatalf("1 ref, 3 witnesses: %d bytes, MaxAlarmHead %d", n, MaxAlarmHead)
+	}
+	if n := len(MarshalCoSigned(head(t, 4))); n <= MaxAlarmHead {
+		t.Fatalf("1 ref, 4 witnesses: %d bytes fit MaxAlarmHead %d", n, MaxAlarmHead)
+	}
+}
+
+// TestChainProofsCaps: the chain proof messages refuse counts and leaves
+// over their caps; the request cap fits the largest request; a co-signed
+// head with chain.MaxRefs references and MaxWitnessSigs witnesses decodes.
+func TestChainProofsCaps(t *testing.T) {
+	big := ChainProofsReq{Size: 9, Indices: make([]uint64, MaxProofIndices)}
+	if n, ok := MaxBody(TypeChainProofs); !ok || n != 32+8+8+4+MaxProofIndices*8 || len(big.Marshal()) != n {
+		t.Fatalf("chain proofs cap %d %v, largest request %d", n, ok, len(big.Marshal()))
+	}
+	if _, err := UnmarshalChainProofsReq(big.Marshal()); err != nil {
+		t.Fatal(err)
+	}
+	big.Indices = append(big.Indices, 1)
+	if _, err := UnmarshalChainProofsReq(big.Marshal()); err == nil {
+		t.Fatal("too many indices accepted")
+	}
+	many := ChainProofs{Records: make([]ChainLeaf, MaxProofIndices+1)}
+	if _, err := UnmarshalChainProofs(many.Marshal()); !errors.Is(err, wire.ErrTooLong) {
+		t.Fatalf("too many records: %v", err)
+	}
+	leaf := ChainProofs{Records: []ChainLeaf{{Leaf: make([]byte, chain.MaxRecord)}}}
+	if _, err := UnmarshalChainProofs(leaf.Marshal()); err != nil {
+		t.Fatal(err)
+	}
+	leaf.Records[0].Leaf = append(leaf.Records[0].Leaf, 0)
+	if _, err := UnmarshalChainProofs(leaf.Marshal()); err == nil {
+		t.Fatal("leaf over chain.MaxRecord accepted")
+	}
+	h := teamlog.TreeHead{TeamID: [16]byte{1}, Size: 7, Time: 99}
+	for i := range chain.MaxRefs {
+		h.Chains = append(h.Chains, chain.Ref{Shard: [32]byte{byte(i >> 8), byte(i)}, Size: uint64(i)})
+	}
+	_, sk, _ := ed25519.GenerateKey(rand.Reader)
+	ch := teamlog.CoSigned{Head: h, Server: wire.Sign(sk, teamlog.HeadDomain, h.Marshal())}
+	for range MaxWitnessSigs {
+		ch.Witnesses = append(ch.Witnesses, wire.Sign(sk, teamlog.HeadDomain, h.Marshal()))
+	}
+	b := MarshalCoSigned(ch)
+	if len(b) > MaxCoSigned || len(b) > MaxFrame {
+		t.Fatalf("largest co-signed head is %d bytes", len(b))
+	}
+	got, err := UnmarshalCoSigned(b)
+	if err != nil || !got.Head.Equal(h) {
+		t.Fatalf("largest co-signed head: %v", err)
+	}
+	if n, _ := MaxBody(TypeCoSign); n < len(Blob{Data: ch.Server.Marshal()}.Marshal()) {
+		t.Fatal("co-sign request cap too small for the largest head")
+	}
+}
+
+// TestVersionRespStrict: VersionResp refuses an empty version, one over
+// items.MaxSignedVersion, a missing index and trailing bytes.
+func TestVersionRespStrict(t *testing.T) {
+	b := VersionResp{Signed: []byte("v"), Chain: 3}.Marshal()
+	for name, in := range map[string][]byte{
+		"empty version": VersionResp{Chain: 3}.Marshal(),
+		"too large":     VersionResp{Signed: make([]byte, items.MaxSignedVersion+1)}.Marshal(),
+		"no index":      b[:len(b)-1],
+		"trailing":      append(b, 0),
+	} {
+		if _, err := UnmarshalVersionResp(in); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if r, err := UnmarshalVersionResp(VersionResp{Signed: make([]byte, items.MaxSignedVersion), Chain: 1}.Marshal()); err != nil || r.Chain != 1 {
+		t.Fatalf("largest version: %v", err)
+	}
+}
+
+func FuzzUnmarshalVersionResp(f *testing.F) {
+	fuzzRoundTrip(f, [][]byte{VersionResp{Signed: []byte("signed version"), Chain: 7}.Marshal(), nil}, UnmarshalVersionResp)
+}
+
+// TestItemInfoDecoy: an ItemInfo's Decoy flag round-trips, and a flag
+// other than 0 or 1 is refused.
+func TestItemInfoDecoy(t *testing.T) {
+	l := ItemList{Items: []ItemInfo{{ItemID: [16]byte{1}, Scope: "ops", V: 1, Tier: 1, Decoy: true}}}
+	b := l.Marshal()
+	got, err := UnmarshalItemList(b)
+	if err != nil || len(got.Items) != 1 || !got.Items[0].Decoy {
+		t.Fatalf("%+v %v", got, err)
+	}
+	b[len(b)-2] = 2 // the item's flag, before More
+	if _, err := UnmarshalItemList(b); err == nil {
+		t.Fatal("decoy flag 2 accepted")
 	}
 }

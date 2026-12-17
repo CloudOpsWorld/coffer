@@ -563,11 +563,9 @@ func TestGrantKeyCombines(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := GrantKey(ver, g, w.m1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := OpenVersion(ver, a, ver.W); !errors.Is(err, ErrSharesCorrupt) {
+	// It combines, but not to the version's a_v: the commitment check
+	// refuses it before any W (P6-15).
+	if _, err := GrantKey(ver, g, w.m1); !errors.Is(err, ErrSharesCorrupt) {
 		t.Fatalf("swapped share: %v", err)
 	}
 	// Two shares with one x (sa's twice, under two approvers' names): the

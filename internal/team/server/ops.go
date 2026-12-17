@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"coffer/internal/team/chain"
 	"coffer/internal/team/identity"
 	"coffer/internal/team/items"
 	"coffer/internal/team/knock"
@@ -180,16 +181,36 @@ func (s *Server) appendEntry(e teamlog.Entry, raw []byte, now time.Time) (uint64
 	if perr := s.reshareGate(ns); perr != nil {
 		return 0, perr
 	}
+	// P6-16: the versions a key the entry takes out could open are
+	// flagged, durably, before the entry is appended (a failure refuses
+	// it; flags of an entry then not appended are harmless).
+	if perr := s.storeFlags(s.removalFlags(s.cur, ns, now)); perr != nil {
+		return 0, perr
+	}
+	if storeFail != nil && storeFail("append-log") {
+		return 0, internal("append", errors.New("injected"))
+	}
 	idx, err := s.st.AppendLog(e)
 	if err != nil {
 		return 0, internal("append", err)
 	}
 	old := s.cur
+	s.roles.Note(old, ns, e.Kind)
 	s.cur = ns
 	if old != nil && ns.WitnessEpoch != old.WitnessEpoch {
 		s.hand = ns // the handover head covers exactly this (R31)
 	}
 	s.leaves = append(s.leaves, merkle.LeafHash(raw))
+	if old != nil {
+		// Only now that the entry is appended (F22): a demoted admin's
+		// waiting alerts are taken back, then a tier the entry made stuck
+		// is alerted to the scope's admins of the new state.
+		if dropsAdmins(e.Kind) {
+			s.dropDemotedAlerts(old, ns)
+			s.dropIneligibleSettings()
+		}
+		s.alertStuck(old, ns)
+	}
 	// Every pending entry was built on the previous log head (its Header
 	// binds Seq and Prev, R7): none can apply any more.
 	for _, p := range s.st.Pending() {
@@ -367,58 +388,86 @@ func (s *Server) sync(ss *session, body []byte) ([]byte, *proto.Error) {
 
 // ---- versions ----
 
-func (s *Server) putVersion(ss *session, body []byte, now time.Time) *proto.Error {
+// putVersion stores a new version (storeVersion) and answers the chain
+// index of its KindVersion record.
+func (s *Server) putVersion(ss *session, body []byte, now time.Time) ([]byte, *proto.Error) {
+	i, perr := s.storeVersion(ss, body, now)
+	if perr != nil {
+		return nil, perr
+	}
+	return proto.Index{Index: i}.Marshal(), nil
+}
+
+// storeVersion checks a PutVersion, records it in the chain (KindVersion:
+// the author, the digest of the signed version, no body) and stores it; it
+// returns the record's index. The record is written after every check and
+// before the version is stored: a version whose record fails is refused
+// and not stored (its edit mark is given back).
+func (s *Server) storeVersion(ss *session, body []byte, now time.Time) (uint64, *proto.Error) {
 	r, err := proto.UnmarshalPutVersion(body)
 	if err != nil {
-		return malformed("put version", err)
+		return 0, malformed("put version", err)
 	}
 	sv, err := wire.UnmarshalSigned(r.Version)
 	if err != nil {
-		return malformed("put version", err)
+		return 0, malformed("put version", err)
 	}
 	ver, err := items.UnmarshalVersion(sv.Body)
 	if err != nil {
-		return malformed("put version", err)
+		return 0, malformed("put version", err)
 	}
 	if ver.Author != ss.id {
-		return proto.Errf(proto.CodeRefused, "put version: the author must upload it")
+		return 0, proto.Errf(proto.CodeRefused, "put version: the author must upload it")
 	}
 	// N11: the stored current version is prev; creating needs the item id
 	// unused in every scope (the store indexes items by id alone).
 	var prev *items.Version
 	curV := s.st.CurrentV(ver.ItemID)
+	if curV > 0 {
+		if cur, ok := s.currentVersion(ver.ItemID); ok && s.inScope(ss.id, cur.Scope) {
+			// A non-admin's write of a decoy (an edit) is alerted as soon
+			// as it names the item, before any check (C2, M5).
+			s.noteDecoy(ss.id, ver.ItemID, "edit", now)
+		}
+	}
 	if ver.V != curV+1 {
-		return proto.Errf(proto.CodeConflict, "put version: the current version is %d", curV)
+		// The current version's number goes only to who may write the
+		// item (an admin of its scope): to anyone else the answer is the
+		// same whether the item exists, in which scope, or is a decoy.
+		if cur, ok := s.currentVersion(ver.ItemID); ok && s.isAdminOf(ss.id, cur.Scope) {
+			return 0, proto.Errf(proto.CodeConflict, "put version: the current version is %d", curV)
+		}
+		return 0, proto.Errf(proto.CodeConflict, "put version: not the next version of the item")
 	}
 	if curV > 0 {
 		stored, err := s.st.GetVersion(ver.ItemID, curV)
 		if err != nil {
-			return internal("put version", err)
+			return 0, internal("put version", err)
 		}
 		wipe(stored.W)
 		ps, err := wire.UnmarshalSigned(stored.Signed)
 		if err != nil {
-			return internal("put version", err)
+			return 0, internal("put version", err)
 		}
 		pv, err := items.UnmarshalVersion(ps.Body)
 		if err != nil {
-			return internal("put version", err)
+			return 0, internal("put version", err)
 		}
 		prev = &pv
 	}
 	def, err := items.UnmarshalShareDef(r.Def)
 	if err != nil {
-		return malformed("put version", err)
+		return 0, malformed("put version", err)
 	}
 	shares := make([]wire.Signed, len(r.Shares))
 	holders := make(map[[32]byte][]byte, len(r.Shares))
 	for i, b := range r.Shares {
 		if shares[i], err = wire.UnmarshalSigned(b); err != nil {
-			return malformed("put version", err)
+			return 0, malformed("put version", err)
 		}
 		rec, err := items.UnmarshalShareRecord(shares[i].Body)
 		if err != nil {
-			return malformed("put version", err)
+			return 0, malformed("put version", err)
 		}
 		holders[rec.Holder] = b
 	}
@@ -431,7 +480,7 @@ func (s *Server) putVersion(ss *session, body []byte, now time.Time) *proto.Erro
 			same = def.Holders[i].Key == admins[i]
 		}
 		if !same {
-			return proto.Errf(proto.CodeAdminSetChanged, "put version: the scope's admin set or policy changed; rebuild the shares")
+			return 0, proto.Errf(proto.CodeAdminSetChanged, "put version: the scope's admin set or policy changed; rebuild the shares")
 		}
 	}
 	var editApps []wire.Signed
@@ -439,38 +488,38 @@ func (s *Server) putVersion(ss *session, body []byte, now time.Time) *proto.Erro
 	if r.EditGrant != ([16]byte{}) {
 		g, err := s.st.Grant(r.EditGrant)
 		if errors.Is(err, store.ErrNotFound) {
-			return proto.Errf(proto.CodeNoGrant, "put version: no such grant")
+			return 0, proto.Errf(proto.CodeNoGrant, "put version: no such grant")
 		}
 		if err != nil {
-			return internal("put version", err)
+			return 0, internal("put version", err)
 		}
 		switch {
 		case g.Revoked:
-			return proto.Errf(proto.CodeRevoked, "put version: the edit grant is revoked")
+			return 0, proto.Errf(proto.CodeRevoked, "put version: the edit grant is revoked")
 		case g.EditUsed:
-			return proto.Errf(proto.CodeNoGrant, "put version: the edit grant was used")
+			return 0, proto.Errf(proto.CodeNoGrant, "put version: the edit grant was used")
 		case !g.Complete:
-			return proto.Errf(proto.CodePendingGrant, "put version: the edit grant has fewer approvals than it needs")
+			return 0, proto.Errf(proto.CodePendingGrant, "put version: the edit grant has fewer approvals than it needs")
 		}
 		apps, err := signedApprovals(g)
 		if err != nil {
-			return internal("put version", err)
+			return 0, internal("put version", err)
 		}
 		editApps, editGrant = apps, &g
 	}
 	acc, err := items.AcceptVersion(s.cur, sv, def, shares, prev, editApps, now)
 	if err != nil {
-		return itemErr(err, editGrant != nil)
+		return 0, itemErr(err, editGrant != nil)
 	}
 	// A non-admin's edit grant is also bound to the def of the share epoch
 	// its approvals name (items.CheckGrantDef).
 	if editGrant != nil && prev != nil && !s.isAdminOf(ss.id, acc.Scope) {
 		if perr := s.validGrantOn(*prev, editApps, now, true); perr != nil {
-			return perr
+			return 0, perr
 		}
 	}
 	if err := items.CheckW(acc, r.W); err != nil {
-		return malformed("put version", err)
+		return 0, malformed("put version", err)
 	}
 	// A one-time edit grant is marked used before the version is stored
 	// and given back if the store write fails (final review m-3): a crash
@@ -479,12 +528,20 @@ func (s *Server) putVersion(ss *session, body []byte, now time.Time) *proto.Erro
 	marked := false
 	if editGrant != nil && !s.isAdminOf(ss.id, acc.Scope) {
 		if storeFail != nil && storeFail("mark-edit") {
-			return internal("put version", errors.New("injected"))
+			return 0, internal("put version", errors.New("injected"))
 		}
 		if err := s.st.MarkEditUsed(editGrant.ID); err != nil {
-			return internal("put version", err)
+			return 0, internal("put version", err)
 		}
 		marked = true
+	}
+	ri, perr := s.record(chain.Record{Kind: chain.KindVersion, Actor: ss.id, Scope: acc.Scope, Item: acc.ItemID, V: acc.V,
+		Digest: sha256.Sum256(r.Version)})
+	if perr != nil {
+		if marked {
+			_ = s.st.UnmarkEditUsed(editGrant.ID)
+		}
+		return 0, perr
 	}
 	if storeFail != nil && storeFail("put-version") {
 		err = fmt.Errorf("%w: injected", store.ErrNotWritten)
@@ -503,30 +560,37 @@ func (s *Server) putVersion(ss *session, body []byte, now time.Time) *proto.Erro
 		_ = s.st.UnmarkEditUsed(editGrant.ID)
 	}
 	if errors.Is(err, store.ErrConflict) {
-		return proto.Errf(proto.CodeConflict, "put version: the current version moved")
+		return 0, proto.Errf(proto.CodeConflict, "put version: the current version moved")
 	}
 	if err != nil {
-		return internal("put version", err)
+		return 0, internal("put version", err)
 	}
 	// The new version supersedes prev: prev's job ends and its pending
 	// grants can no longer complete.
 	if err := s.indexItem(acc.ItemID); err != nil {
 		s.logf("put version: job index: %v", err)
 	}
+	s.moveDecoy(acc.ItemID, acc.Scope) // a decoy mark follows its item's scope (T6-5)
 	s.planReshare(now)
 	s.dropStalePending(acc.ItemID, now)
-	return nil
+	return ri, nil
 }
 
-// storeFail, when set and true for op, makes a store write of putVersion
-// fail (tests): "mark-edit" the edit mark, "put-version" the version write
-// before anything is written, "put-version-written" after the version is
-// in place.
+// storeFail, when set and true for op, makes a store write fail (tests):
+// of putVersion, "mark-edit" the edit mark, "put-version" the version
+// write before anything is written, "put-version-written" after the
+// version is in place; "append-log" appendEntry's AppendLog;
+// "evict-alert" deliverAlert's eviction; and the chain records (record).
 var storeFail func(op string) bool
 
 func (s *Server) isAdminOf(id [32]byte, scope string) bool { return s.scopeAdmins(scope)[id] }
 
-func (s *Server) getVersion(ss *session, body []byte) ([]byte, *proto.Error) {
+// getVersion serves version V of an item (0: the current one) to a member
+// who may see its scope, with the chain index of its KindVersion record
+// (P6-6: the client's receipt). A member's first fetch of a version is
+// recorded (KindFetch, recordFetch) before the answer: it is what lets the
+// member read that version record (canRead).
+func (s *Server) getVersion(ss *session, body []byte, now time.Time) ([]byte, *proto.Error) {
 	r, err := proto.UnmarshalGetVersion(body)
 	if err != nil {
 		return nil, malformed("get version", err)
@@ -552,7 +616,38 @@ func (s *Server) getVersion(ss *session, body []byte) ([]byte, *proto.Error) {
 	if !s.inScope(ss.id, body2.Scope) {
 		return nil, notFound
 	}
-	return proto.Blob{Data: ver.Signed}.Marshal(), nil
+	s.noteDecoy(ss.id, body2.ItemID, "version fetch", now) // first, whatever follows (C2)
+	i, perr := s.versionRecord(body2.ItemID, body2.V, ver.Signed)
+	if perr != nil {
+		return nil, perr
+	}
+	if perr := s.recordFetch(ss.id, body2, ver.Signed); perr != nil {
+		return nil, perr
+	}
+	return proto.VersionResp{Signed: ver.Signed, Chain: i}.Marshal(), nil
+}
+
+// recordFetch writes the KindFetch record of member's first fetch of
+// version ver (signed, its signed version): Actor the member, the
+// version's scope, item and number, Digest that of the signed version.
+// A later fetch of the same version by the same member writes none, for
+// every item alike (chainIndex.touched, rebuilt from the chain at load).
+// A record that fails refuses the fetch (P6-4). Call with s.mu held.
+//
+// Bound (N3): one record and one touched entry (about 100 B in memory,
+// kept for good) per (member, version) fetched, so at most members ×
+// versions the members may read; a member fetching every old version of
+// every item of its scopes reaches it. It needs a member's own
+// authenticated requests and is linear in the data held, not an
+// amplification; no rule watches fetch volume yet (a fetch-volume alert
+// is out of this plan's scope; known limitations).
+func (s *Server) recordFetch(member [32]byte, ver items.Version, signed []byte) *proto.Error {
+	if s.chainIdx.touched[memberV{member, ver.ItemID, ver.V}]&touchFetched != 0 {
+		return nil
+	}
+	_, perr := s.record(chain.Record{Kind: chain.KindFetch, Actor: member, Scope: ver.Scope, Item: ver.ItemID, V: ver.V,
+		Digest: sha256.Sum256(signed)})
+	return perr
 }
 
 // getShare serves the caller's own share record of a version (V 0: the
@@ -759,6 +854,10 @@ func (s *Server) postRequest(ss *session, body []byte, now time.Time) *proto.Err
 	if !ok || !s.inScope(ss.id, ver.Scope) {
 		return proto.Errf(proto.CodeNotFound, "request: no such item")
 	}
+	// A decoy's request is alerted as soon as it names the item, before
+	// any check that could refuse it (C2): however it is then answered.
+	// The checks before this one do not depend on the item.
+	s.noteDecoy(ss.id, req.ItemID, "request", now)
 	// A group request names a live group (VerifyRequest) of the item's
 	// scope, for a tier that has group grants (P3-1, P3-6).
 	if req.Group != ([16]byte{}) {
@@ -768,6 +867,29 @@ func (s *Server) postRequest(ss *session, body []byte, now time.Time) *proto.Err
 		if _, err := items.GroupKeyClass(ver.Tier); err != nil {
 			return itemErr(err, false)
 		}
+	}
+	// Rules 1 and 4 count the verified request before any capacity
+	// refusal: a burst while the admins' mailboxes are full is still seen.
+	// A repeat of the same request (id and digest) is counted once, and a
+	// repeat of a stored one is no request after its own denials
+	// (noteRequest).
+	stored, _, serr := s.st.Request(req.RequestID)
+	repeat := serr == nil && bytes.Equal(stored, b.Signed)
+	s.noteRequest(ss.id, ver.Scope, req.ItemID, req.RequestID, sha256.Sum256(b.Signed), repeat, now)
+	// At most maxHeldRequests of one member's requests wait in one
+	// admin's mailbox (M4), and a full mailbox takes no request. The
+	// admins who can take it are found before anything is stored or
+	// recorded: a request none can take is refused and leaves no record.
+	var to [][32]byte
+	for id := range s.scopeAdmins(ver.Scope) {
+		if s.st.HeldFrom(id, ss.id) >= s.maxHeldRequests || s.maxMailbox > 0 && s.st.MailCount(id) >= s.maxMailbox ||
+			deliverFail != nil && deliverFail(id) {
+			continue
+		}
+		to = append(to, id)
+	}
+	if len(to) == 0 {
+		return proto.Errf(proto.CodeFull, "request: no admin mailbox accepted it (full, or too many of yours waiting)")
 	}
 	// The request is kept with every envelope (PendingLife, or until its
 	// grant completes): a grant's first approval must name it, and
@@ -786,25 +908,31 @@ func (s *Server) postRequest(ss *session, body []byte, now time.Time) *proto.Err
 		}
 		return internal("request", err)
 	}
-	// At most maxHeldRequests of one member's requests wait in one
-	// admin's mailbox (M4).
-	delivered := 0
-	for id := range s.scopeAdmins(ver.Scope) {
-		if s.st.HeldFrom(id, ss.id) >= s.maxHeldRequests {
-			continue
+	// A newly stored request is recorded before any admin is sent it; a
+	// repeat of a stored one is not recorded again. A request whose record
+	// fails is not kept.
+	if added {
+		if _, perr := s.record(chain.Record{Kind: chain.KindRequest, Actor: ss.id, Subject: ss.id, Scope: ver.Scope, Item: req.ItemID,
+			V: ver.V, Digest: sha256.Sum256(b.Signed), Body: recordBody(b.Signed)}); perr != nil {
+			_ = s.st.DropRequest(req.RequestID)
+			return perr
 		}
-		if deliverFail == nil || !deliverFail(id) {
-			// Each admin gets the request and only their own envelope.
-			mail := proto.Reasoned{Signed: b.Signed, Envelopes: items.EnvelopeFor(b.Envelopes, id)}.Marshal()
-			if _, err := s.st.DeliverFrom(id, ss.id, proto.MailRequest, mail, s.maxMailbox, false); err == nil {
-				delivered++
-			}
+	}
+	delivered := 0
+	for _, id := range to {
+		// Each admin gets the request and only their own envelope.
+		mail := proto.Reasoned{Signed: b.Signed, Envelopes: items.EnvelopeFor(b.Envelopes, id)}.Marshal()
+		if _, err := s.st.DeliverFrom(id, ss.id, proto.MailRequest, mail, s.maxMailbox, false); err == nil {
+			delivered++
 		}
 	}
 	if delivered == 0 {
-		// No admin holds it: it is not kept (it would take one of the
-		// member's stored requests for nothing). A request stored by an
-		// earlier post of the same bytes stays.
+		// No admin holds it (a mailbox write failed): it is not kept (it
+		// would take one of the member's stored requests for nothing). A
+		// request stored by an earlier post of the same bytes stays.
+		// Every refusal but I/O was checked before the record, so only
+		// when every DeliverFrom fails on I/O does the request's record
+		// stay with no request behind it (a stray record, accepted).
 		if added {
 			if err := s.st.DropRequest(req.RequestID); err != nil {
 				return internal("request", err)
@@ -939,6 +1067,26 @@ func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Er
 	items.EncodeEnvelopes(&envs, b.Envelopes)
 	meta := store.Grant{ItemID: app.ItemID, RequestID: app.RequestID, Grantee: app.Grantee, Group: app.Group, GroupRekey: app.GroupRekey,
 		V: app.V, Epoch: app.Epoch, Scope: ver.Scope, NotAfter: pg.NotAfter, Created: now.Unix()}
+	// The store's own refusals are checked first (an approver the grant
+	// holds already, a new grant past the pending cap), so the store never
+	// refuses an approval that was recorded but on an I/O error.
+	for _, a := range apps[:len(apps)-1] {
+		if a.Signer == ss.id {
+			return proto.Errf(proto.CodeConflict, "approval: this admin approved the grant already")
+		}
+	}
+	if !have && s.st.PendingFull() {
+		return proto.Errf(proto.CodeFull, "approval: too many pending grants")
+	}
+	// The approval is recorded before it is stored, so no stored approval
+	// lacks its record (a repeat of a stored one is not recorded again);
+	// one whose record fails is refused and not stored. The record body is
+	// the signed approval, never the envelopes.
+	ai, perr := s.record(chain.Record{Kind: chain.KindApproval, Actor: ss.id, Subject: app.Grantee, Scope: ver.Scope, Item: app.ItemID,
+		V: app.V, Grant: app.GrantID, Group: app.Group, Digest: sha256.Sum256(b.Signed), Body: recordBody(b.Signed)})
+	if perr != nil {
+		return perr
+	}
 	if _, err := s.st.AddApproval(app.GrantID, meta, store.StoredApproval{Signed: b.Signed, Envelopes: envs.Out()}); err != nil {
 		switch {
 		case errors.Is(err, store.ErrExists):
@@ -948,6 +1096,10 @@ func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Er
 		}
 		return internal("approval", err)
 	}
+	// Approvers are admins of the scope: what a decoy alerts on is the
+	// grantee (F4; a group grant's is its requester), when it is not one.
+	// The approval's record is what re-derives it after a crash.
+	s.noteDecoyAt(app.Grantee, app.ItemID, "approval", now.Unix(), ai)
 	if storeFail != nil && storeFail("approval-stored") {
 		return internal("approval", errors.New("injected after the approval was stored"))
 	}
@@ -1003,6 +1155,12 @@ func (s *Server) completeGrant(g store.Grant, now time.Time) *proto.Error {
 			return proto.Errf(proto.CodeFull, "approval: the grantee's notice queue is full")
 		}
 		return internal("approval", err)
+	}
+	// The completion is recorded before the grant is marked: one whose
+	// record fails stays pending, and tick retries it (completeReady).
+	if _, perr := s.record(chain.Record{Kind: chain.KindGrant, Actor: s.nodeID, Subject: g.Grantee, Scope: g.Scope, Item: g.ItemID,
+		V: g.V, Grant: g.ID, Group: g.Group}); perr != nil {
+		return perr
 	}
 	if err := s.st.MarkComplete(g.ID); err != nil {
 		return internal("approval", err) // the queued notice waits for a retry to complete the grant
@@ -1293,23 +1451,50 @@ func (s *Server) revoke(ss *session, body []byte) *proto.Error {
 	if (ss.id != g.Grantee || !s.holdsGrant(ss.id, g)) && !s.isAdminOf(ss.id, g.Scope) {
 		return proto.Errf(proto.CodeNotAdmin, "revoke: only the scope's admins or the grantee while it holds the grant")
 	}
-	// A pending grant was never announced: revoking it drops it.
+	// A pending grant was never announced: revoking it drops it. The drop
+	// is recorded as its revocation first; a pending grant gives no
+	// access, so one whose record fails is left pending.
 	if !g.Complete {
+		if _, perr := s.record(revokeRecord(g, ss.id)); perr != nil {
+			return perr
+		}
 		if err := s.dropGrant(r.ID); err != nil && !errors.Is(err, store.ErrNotFound) {
 			return internal("revoke", err)
 		}
 		return nil
 	}
-	return s.revokeGrant(g)
+	return s.revokeGrant(g, ss.id)
+}
+
+// revokeRecord is the chain record of actor's revocation of g.
+func revokeRecord(g store.Grant, actor [32]byte) chain.Record {
+	return chain.Record{Kind: chain.KindRevoke, Actor: actor, Subject: g.Grantee, Scope: g.Scope, Item: g.ItemID, V: g.V, Grant: g.ID, Group: g.Group}
 }
 
 // revokeGrant revokes the complete grant g and tells its grantee (the
 // requester of a group grant) with one MailRevoked. One notice per grant,
 // however often it is revoked. It is queued before the revocation is
 // stored, so a crash cannot lose it; tick drops a queued notice whose
-// grant is not revoked.
-func (s *Server) revokeGrant(g store.Grant) *proto.Error {
+// grant is not revoked. A grant that is not revoked yet is recorded in the
+// chain as revoked by actor (the revoking member, or the server's node id
+// for the server's own revocations, F26) before anything is stored: a
+// record that cannot be written leaves the grant as it was (a member's
+// revoke is answered CodeInternal; the server's revocations, P3-19 and
+// orphans, are retried at the next tick). The grant cannot be used
+// meanwhile either: a release needs its own record. Revoking a revoked
+// grant again records nothing.
+//
+// The record is written before QueueOut and st.Revoke, so an I/O failure
+// in either leaves a stray KindRevoke record while the grant stays live,
+// and each retry (the member's, or the server's at every tick while the
+// failure lasts) writes another one. That is the I/O-only trade-off of
+// recording before the state change: the grant still cannot release W
+// meanwhile, because a release needs its own record.
+func (s *Server) revokeGrant(g store.Grant, actor [32]byte) *proto.Error {
 	if !g.Revoked {
+		if _, perr := s.record(revokeRecord(g, actor)); perr != nil {
+			return perr
+		}
 		if err := s.st.QueueOut(g.Grantee, proto.MailRevoked, g.ID, g.ID[:]); err != nil && !errors.Is(err, store.ErrFull) {
 			return internal("revoke", err)
 		}
@@ -1328,9 +1513,9 @@ func (s *Server) revokeGrant(g store.Grant) *proto.Error {
 // §6.3): the grantee of a personal grant, or a current member of a group
 // grant's group and scope (holdsGrant, PF3-4: the releasing member is
 // checked, not the requester). The use count (the group's one counter,
-// P3-7) and the release, which records the caller, are written durably
-// before the response exists, so a crash cannot leave an unrecorded
-// release.
+// P3-7), the release, which records the caller, and its chain record are
+// written durably before the response exists, so a crash cannot leave an
+// unrecorded release.
 func (s *Server) fetchW(ss *session, body []byte, now time.Time) ([]byte, *proto.Error) {
 	r, err := proto.UnmarshalGrantID(body)
 	if err != nil {
@@ -1385,15 +1570,29 @@ func (s *Server) fetchW(ss *session, body []byte, now time.Time) ([]byte, *proto
 	if app.Uses != 0 && g.Uses >= app.Uses { // 0: unlimited within the window (R33)
 		return nil, proto.Errf(proto.CodeExhausted, "fetch: no uses left")
 	}
-	m := s.cur.Members[ss.id] // a member: ValidGrant checked the grantee, holdsGrant a group's
-	sealed, err := identity.SealTo(m.Public.Enc, proto.InfoW, sv.W)
-	if err != nil {
-		return nil, internal("fetch", err)
-	}
 	if err := s.st.RecordRelease(r.ID, ss.id, app.V, now); err != nil {
 		if errors.Is(err, store.ErrRevoked) {
 			return nil, proto.Errf(proto.CodeRevoked, "fetch: grant revoked")
 		}
+		return nil, internal("fetch", err)
+	}
+	// The release is in the chain before W is sealed: if the record
+	// cannot be written, W is not sent and the use stays counted (fail
+	// closed).
+	ri, perr := s.record(chain.Record{Kind: chain.KindRelease, Actor: ss.id, Subject: ss.id, Scope: g.Scope, Item: app.ItemID,
+		V: app.V, Grant: r.ID, Group: g.Group})
+	if perr != nil {
+		return nil, perr
+	}
+	// Rules 2 and 3, and the release history (detect.go); a decoy's
+	// release is alerted (P6-13).
+	nb, na := grantWindow(apps)
+	s.noteRelease(ss.id, g, app.V, nb, na, now)
+	// A decoy's release is alerted; ri re-derives it after a crash.
+	s.noteDecoyAt(ss.id, app.ItemID, "release", now.Unix(), ri)
+	m := s.cur.Members[ss.id] // a member: ValidGrant checked the grantee, holdsGrant a group's
+	sealed, err := identity.SealTo(m.Public.Enc, proto.InfoW, sv.W)
+	if err != nil {
 		return nil, internal("fetch", err)
 	}
 	return proto.Sealed{N: app.V, Sealed: sealed}.Marshal(), nil
@@ -1401,25 +1600,90 @@ func (s *Server) fetchW(ss *session, body []byte, now time.Time) ([]byte, *proto
 
 // ---- audit, invites, joins, knock key ----
 
-func (s *Server) postAudit(ss *session, body []byte) *proto.Error {
+// postAudit records a member's signed audit event in the chain (KindEvent,
+// the event as its body, under the item, grant and version it names) and
+// stores it (spec §11.1); it answers the record's index (P6-6: the
+// client's receipt).
+func (s *Server) postAudit(ss *session, body []byte) ([]byte, *proto.Error) {
 	b, err := proto.UnmarshalBlob(body, proto.MaxAuditEvent)
 	if err != nil {
-		return malformed("audit", err)
+		return nil, malformed("audit", err)
 	}
 	ev, err := wire.UnmarshalSigned(b.Data)
 	if err != nil {
-		return malformed("audit", err)
+		return nil, malformed("audit", err)
 	}
 	if ev.Domain != proto.DomainAudit || ev.Signer != ss.id || ev.Verify(ss.pub) != nil {
-		return proto.Errf(proto.CodeRefused, "audit: not an audit event signed by this member")
+		return nil, proto.Errf(proto.CodeRefused, "audit: not an audit event signed by this member")
+	}
+	// The quota is checked, then the event recorded, then stored: an event
+	// whose record fails is not stored, so a retry neither stores it twice
+	// nor spends the quota twice.
+	full := proto.Errf(proto.CodeFull, "audit: quota reached")
+	if !s.st.AuditFits(ss.id, len(b.Data), s.maxAuditBytes) {
+		return nil, full
+	}
+	rec := chain.Record{Kind: chain.KindEvent, Actor: ss.id, Digest: sha256.Sum256(b.Data), Body: recordBody(b.Data)}
+	if a, err := proto.UnmarshalAuditEvent(ev.Body); err == nil {
+		rec.Item, rec.Grant, rec.V = s.corroborated(ss.id, a)
+	}
+	i, perr := s.record(rec)
+	if perr != nil {
+		return nil, perr
 	}
 	if err := s.st.AppendAudit(ss.id, b.Data, s.maxAuditBytes); err != nil {
 		if errors.Is(err, store.ErrFull) {
-			return proto.Errf(proto.CodeFull, "audit: quota reached")
+			return nil, full
 		}
-		return internal("audit", err)
+		return nil, internal("audit", err)
 	}
-	return nil
+	return proto.Index{Index: i}.Marshal(), nil
+}
+
+// Events indexed by item (T11-7, T12-3, T12-5, T12-6): of one member's
+// events on one item version, at most maxItemEvents are indexed under
+// the item in any eventWindow (a sliding window: no burst of twice that
+// across midnight), and at most maxItemEventsAll in all; the rest are
+// indexed under the member only (chainIndex.overCap). Each record still
+// names its item, grant and version, so a by-item report holds one
+// proven row per page for each member and version past the caps: "K
+// further events, in the by-member report" (proto.CappedRow). Each event
+// is at most proto.MaxAuditEvent bytes (about 6 KB in a report, with the
+// record's header and proof), so one member adds, per version it
+// touched (versions are made by admins' edits), at most about 96 KB in
+// a day and about 384 KB in all to the item's reports, below
+// agent.MaxReportSize (1 114 112 bytes), and one row a page past that.
+// Vars for tests.
+var (
+	maxItemEvents    uint16 = 16
+	maxItemEventsAll uint16 = 64
+	eventWindow             = 24 * time.Hour
+)
+
+// corroborated is the item, grant and version a member's audit event is
+// recorded under (T11-1): an event names them on the member's own word,
+// so they are kept only when the server can corroborate them: the grant
+// it names is of that item and version and the member holds it
+// (holdsGrant: its grantee, or a member of its group); or, with no grant
+// named or one that does not, the member fetched or requested that
+// version (touched). Otherwise all three are zero: the event is read by
+// its author and the team admins by member, and a member cannot fill
+// another item's reports with its claims. Past the per-version caps an
+// event is indexed by member only (chainIndex.overCap): a member cannot
+// flood the reports of an item it touched either. Call with s.mu held.
+func (s *Server) corroborated(id [32]byte, a proto.AuditEvent) (item, grant [16]byte, v uint64) {
+	if a.ItemID == ([16]byte{}) {
+		return
+	}
+	if a.GrantID != ([16]byte{}) {
+		if g, err := s.st.Grant(a.GrantID); err == nil && g.ItemID == a.ItemID && g.V == a.V && s.holdsGrant(id, g) {
+			return a.ItemID, a.GrantID, a.V
+		}
+	}
+	if s.chainIdx.touched[memberV{id, a.ItemID, a.V}] != 0 {
+		return a.ItemID, [16]byte{}, a.V
+	}
+	return
 }
 
 // invite registers a one-time invite token under the inviting admin's

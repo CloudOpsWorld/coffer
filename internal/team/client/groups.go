@@ -45,17 +45,20 @@ import (
 	"coffer/internal/team/wire"
 )
 
-// wipeSeed zeroes a group seed or a share rebuilt from one. Every such
-// wipe in this package goes through it, so tests can record them (PF3-8).
+// wipeSeed zeroes a group seed, a share rebuilt from one, or an a_v a
+// use rebuilt (personal or group). Every such wipe in this package goes
+// through it, so tests can record them (PF3-8, F17).
 var wipeSeed = secmem.Wipe
 
-// openWrap, newGroupKey and groupGrantKeyOf are groupkey.OpenWrap,
-// groupkey.New and items.GroupGrantKey; vars so tests can count the seeds
-// opened and see each a_v rebuilt.
+// openWrap, newGroupKey, groupGrantKeyOf and newWrap are
+// groupkey.OpenWrap, groupkey.New, items.GroupGrantKey and
+// groupkey.NewWrap; vars so tests can count the seeds opened, see each
+// a_v rebuilt, and play a member that wraps a wrong seed.
 var (
 	openWrap        = groupkey.OpenWrap
 	newGroupKey     = groupkey.New
 	groupGrantKeyOf = items.GroupGrantKey
+	newWrap         = groupkey.NewWrap
 )
 
 // groupPassMax is the most new group grants one Sync fetches
@@ -163,7 +166,14 @@ func (s *session) groupKey(st *teamlog.State, group [16]byte, rekey uint32, pin 
 	}
 	switch {
 	case errors.Is(err, groupkey.ErrStale):
-		return servedKey{}, fmt.Errorf("%w: %v", ErrGroupChanged, err)
+		// A key above the state's re-key count: the state may lag (a
+		// removal re-keyed the group since); one that persists after a
+		// refresh is the server's doing (follow-up D2).
+		return servedKey{}, &lagErr{
+			err: fmt.Errorf("%w: %v", ErrGroupChanged, err),
+			after: fmt.Errorf("%w: the server's group key is above the group's re-key count in the team state just synced: %v",
+				ErrRefused, err),
+		}
 	case errors.Is(err, groupkey.ErrNotMember):
 		return servedKey{}, fmt.Errorf("%w: the group's key was made by %s, who is no longer in the group; the group is being re-keyed (%v)",
 			ErrGroupKeyPending, maker, err)
@@ -204,9 +214,9 @@ func (s *session) groupKey(st *teamlog.State, group [16]byte, rekey uint32, pin 
 
 // lagErr is a refusal that a verified state older than the server's could
 // explain: err is what it means on this state, after what it means if it
-// persists once the state is brought up to date. GroupKey and
-// PrepareApprove refresh the state and try once more (stateLag); other
-// callers see err.
+// persists once the state is brought up to date. GroupKey, PrepareApprove,
+// Use and GroupJobs refresh the state and try once more (stateLag,
+// lagOnce; follow-up D2).
 type lagErr struct{ err, after error }
 
 func (e *lagErr) Error() string { return e.err.Error() }
@@ -220,6 +230,46 @@ func stateLag(err error) (error, bool) {
 		return le.after, true
 	}
 	return nil, false
+}
+
+// refreshForLag brings the verified state up to date after lagged, a
+// refusal a lagging state could explain (stateLag). A refresh that fails
+// keeps lagged, with the refresh's error noted; both stay matchable with
+// errors.Is (follow-up D1).
+func (c *Client) refreshForLag(ctx context.Context, lagged error) error {
+	if rerr := c.refresh(ctx); rerr != nil {
+		return lagNote(lagged, rerr)
+	}
+	return nil
+}
+
+// lagNote is lagged with the failure of the refresh that was to check it
+// again (rerr) noted; both match with errors.Is.
+func lagNote(lagged, rerr error) error {
+	return fmt.Errorf("%w (bringing the team state up to date to check again failed: %w)", lagged, rerr)
+}
+
+// lagOnce runs try on the verified state. When it fails with a refusal a
+// lagging state could explain (stateLag), the state is refreshed and try
+// runs once more on the new one, where a lag that persists is its after
+// error (refused).
+func (c *Client) lagOnce(ctx context.Context, try func(st *teamlog.State) error) error {
+	st := c.State()
+	if st == nil {
+		return ErrNoHead
+	}
+	err := try(st)
+	if _, lag := stateLag(err); !lag {
+		return err
+	}
+	if rerr := c.refreshForLag(ctx, err); rerr != nil {
+		return rerr
+	}
+	err = try(c.State())
+	if after, lag := stateLag(err); lag {
+		return after
+	}
+	return err
 }
 
 // checkNonMemberKey classifies a key record of group g (uk, signed as sk)
@@ -324,32 +374,20 @@ func (s *session) currentGroupKey(st *teamlog.State, group [16]byte) (groupkey.K
 // does not have yet: the state is refreshed and the key checked once more,
 // and refused (ErrRefused) if that persists.
 func (c *Client) GroupKey(ctx context.Context, group [16]byte) (groupkey.Key, error) {
-	st := c.State()
-	if st == nil {
-		return groupkey.Key{}, ErrNoHead
-	}
 	var k groupkey.Key
-	try := func(st *teamlog.State) error {
+	// The key may be by a member this state does not have yet: bring the
+	// state up to date and look again; what persists is refused.
+	err := c.lagOnce(ctx, func(st *teamlog.State) error {
 		return c.do(ctx, func(s *session) error {
 			var err error
 			k, err = s.currentGroupKey(st, group)
 			return err
 		})
+	})
+	if err != nil {
+		return groupkey.Key{}, err
 	}
-	err := try(st)
-	if _, lag := stateLag(err); lag {
-		// The key may be by a member this state does not have yet: bring
-		// the state up to date and look again; what persists is refused.
-		if rerr := c.refresh(ctx); rerr != nil {
-			return groupkey.Key{}, err
-		}
-		if err = try(c.State()); err != nil {
-			if after, lag := stateLag(err); lag {
-				err = after
-			}
-		}
-	}
-	return k, err
+	return k, nil
 }
 
 // groupOpen is what a group grant's a_v is rebuilt from: the verified key
@@ -461,6 +499,11 @@ func (c *Client) groupGrantKey(ctx context.Context, st *teamlog.State, ver items
 		return nil, nil, err
 	case openErr != nil:
 		return nil, nil, c.wrapErr(st, sk.Key, sk.Wrap, openErr)
+	case errors.Is(err, items.ErrSharesCorrupt):
+		// The shares do not match the version's commitment (P6-15):
+		// refused before W is fetched, naming the approvers, the
+		// re-wrappers and the key's generator.
+		return nil, nil, c.corrupt(ctx, ver, g, err, blame)
 	case errors.Is(err, items.ErrOpen) && len(rewrappers) > 0:
 		return nil, nil, fmt.Errorf("%w: the grant's shares re-wrapped to the group key at rekey %d do not open; possible sources: "+
 			"the re-wraps by %s (the signatures show who sent which bytes, not which were wrong); request access again",
@@ -505,8 +548,14 @@ func rewrapKeyHashes(rws [][]byte) map[[32]byte]bool {
 }
 
 // wrapErr is a wrap of k that does not open for this member (T7-3): it
-// names the wrapper and the key's generator.
+// names the wrapper and the key's generator. A wrap of this member's own
+// that opens to a seed whose public key is not the key's
+// (groupkey.ErrKeyMismatch) is queued as a BadWrap report naming the
+// wrapper and the generator (P6-15), sent once per (group, re-key count).
 func (c *Client) wrapErr(st *teamlog.State, k groupkey.Key, w groupkey.Wrap, err error) error {
+	if errors.Is(err, groupkey.ErrKeyMismatch) && w.Member == c.cfg.Keys.KeyID() {
+		c.queueReport(proto.BadReport{What: proto.BadWrap, Group: k.GroupID, Rekey: k.Rekey, Signers: [][32]byte{w.Wrapper, k.Generator}})
+	}
 	return fmt.Errorf("%w: your wrap of the group key at rekey %d does not open; it was made by %s, the key by %s "+
 		"(remove the member who sent bad data from the group, then request access again)", err, k.Rekey,
 		c.namesIn(st, [][32]byte{w.Wrapper}), c.namesIn(st, [][32]byte{k.Generator}))

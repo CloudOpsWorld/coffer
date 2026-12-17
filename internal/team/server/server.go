@@ -44,6 +44,8 @@ import (
 	"time"
 
 	"coffer/internal/secmem"
+	"coffer/internal/team/chain"
+	"coffer/internal/team/flagset"
 	"coffer/internal/team/identity"
 	"coffer/internal/team/merkle"
 	"coffer/internal/team/proto"
@@ -90,7 +92,9 @@ const (
 	// notices, join requests: proto.CriticalMail) are never refused: they
 	// evict the oldest non-critical item, or go over the cap if every held
 	// item is critical (they are bounded by their triggers: rotations,
-	// one notice per grant, one per invite and admin).
+	// one notice per grant, one per invite and admin). An alert
+	// (proto.MailAlert) evicts only the oldest alert from this server, and
+	// is not delivered if the mailbox holds none (F7, alerts.go).
 	MaxMailbox = 1 << 16
 	// MaxAuditBytes caps one member's stored audit events, in bytes:
 	// 16 MiB is about 4096 events of the largest size (proto.MaxAuditEvent)
@@ -131,6 +135,11 @@ const (
 	// admin's mailbox. An alarm is critical mail (never evicted); a
 	// witness raises one and then stops, so a few are plenty.
 	MaxHeldAlarms = 4
+	// RotationWindow is how far back the server keeps each member's
+	// releases (detect.go, F9): the rotation lists read s.rot, every
+	// (item, version) each member was released in it; the off-hours rule
+	// reads s.rel's last 30 days.
+	RotationWindow = 90 * 24 * time.Hour
 )
 
 // Config configures a server.
@@ -148,7 +157,27 @@ type Config struct {
 	// Logf receives the server's operational warnings (nil: standard
 	// error).
 	Logf func(format string, a ...any)
+	// HeadInterval, when positive, replaces RepublishAfter and
+	// AlertBatchInterval (the head and alert batch interval, one by
+	// design) (T12-1, T12-7): for tests only. coffer-server sets it only
+	// in a testhooks build (COFFER_TEST_HEAD_INTERVAL); a release build
+	// never does.
+	HeadInterval time.Duration
 }
+
+// headInterval is RepublishAfter, or Config.HeadInterval (tests), at
+// least minHeadInterval (review m-7: the server does not rely on its one
+// caller's bound).
+func (s *Server) headInterval() time.Duration {
+	if s.cfg.HeadInterval > 0 {
+		return max(s.cfg.HeadInterval, minHeadInterval)
+	}
+	return RepublishAfter
+}
+
+// minHeadInterval is the shortest head and batch interval
+// Config.HeadInterval sets.
+const minHeadInterval = time.Second
 
 // candidate is a head the server has signed and asks witnesses to
 // co-sign; state is the log state it covers.
@@ -198,6 +227,105 @@ type Server struct {
 	// orphans marks the groups whose grants left behind by a completed
 	// key are still to be revoked (groups.go, retryOrphans).
 	orphans map[[16]byte]uint32
+	// chainLeaves are the leaves of the server's shard chain (chain.go),
+	// loaded from the store and appended to only with it.
+	chainLeaves [][32]byte
+	// chainTree holds chainLeaves with the roots of their complete
+	// subtrees (merkle.Tree), appended to with them, so a root or a proof
+	// costs O(log² n), not O(n) (T11-2).
+	chainTree *merkle.Tree
+	// chainIdx indexes the chain's records (chain.go), rebuilt at load.
+	chainIdx chainIndex
+	// alertCools are the rate rules' alert cooldowns (at most
+	// maxAlertKeys, alertKeysPerRule of a rule; alertKeys counts them per
+	// rule), alertOverflow each rule's count not carried by a key
+	// (dropped or refused at the cap), alertSweepAt when the earliest key
+	// expires, alertDropped each admin's count of alerts evicted or not
+	// delivered and alertUnsent the alerts with no recipient (alerts.go):
+	// memory only (P6-23).
+	alertCools    map[alertKey]*alertCool
+	alertKeys     map[uint8]int
+	alertOverflow map[uint8]uint32
+	alertSweepAt  time.Time
+	alertDropped  map[[32]byte]uint32
+	alertUnsent   uint32
+	// badSeen is the bad-wrap reports recorded, by (reporter, digest),
+	// at most maxBadSeen (then started afresh): a repeat is not recorded
+	// again (reportBad, review I4). Memory only.
+	badSeen map[badSeenKey]bool
+	// badNoKey is the cooldown keys a bad-wrap report was recorded under
+	// while its rule's key share was full (no cooldown key held it), at
+	// most maxBadSeen (then started afresh): a repeat under one, its note
+	// worded otherwise, is not recorded again (reportBad, review m-a).
+	// Memory only.
+	badNoKey map[alertKey]bool
+	// alertMu guards alertDropped and serializes deliverAlert, which a
+	// batch runs without s.mu (s.post). Taken with or without s.mu, never
+	// before it.
+	alertMu sync.Mutex
+	// decoyQueue and alertQueue are the alerts about members waiting for
+	// the next alert batch, due at alertBatchAt (batch.go): decoy alerts
+	// (never dropped, sent first) and the others.
+	decoyQueue   []queuedAlert
+	decoyQIdx    map[decoyKey]int // decoyQueue's index by (subject, item)
+	alertQueue   []queuedAlert
+	alertBatchAt time.Time
+	// batchTrees caches the alert batches' trees report pages prove
+	// alerts with (alertBatchTree; its own lock).
+	batchTrees batchTreeCache
+	// rederiveLog, while rederiveDecoys runs, is the log size its alerts
+	// are queued with (queueLog).
+	rederiveLog *uint64
+	// rules are the alert thresholds in force: the defaults until a rules
+	// setting applies; settingSeq each setting target's applied sequence;
+	// settingPend the settings waiting for a second signature, in memory
+	// only (settings.go; P6-22, P6-23: rebuilt from the store at load).
+	rules      map[uint8]proto.RuleSetting
+	settingSeq map[settingTarget]uint64
+	// settingLogSize: each target's applied setting's LogSize (the floor
+	// of the next one's).
+	settingLogSize map[settingTarget]uint64
+	settingPend    map[settingTarget]*pendingSetting
+	// Decoys (P6-13, decoy.go), rebuilt at load from the stored settings:
+	// decoys the items an applied setting marks; decoyScope the current
+	// scope (its current version's) of every item with an applied decoy
+	// setting, marked or not; decoyIdx those items by that scope, sorted
+	// by id (TypeSettings pages one scope without decoding the others).
+	decoys     map[[16]byte]bool
+	decoyScope map[[16]byte]string
+	decoyIdx   map[string][][16]byte
+	// roles is when each key held each admin role, from the genesis
+	// (fed by the replay at load and by appendEntry): a setting's
+	// signers are judged at its LogSize on it.
+	roles teamlog.RoleHistory
+	// The behaviour rules' state (detect.go), memory only (P6-23):
+	// reqTimes each member's counted requests within rule 1's Window;
+	// denials each member's counted denials (rule 4); rel each member's
+	// releases of the last RotationWindow, rebuilt at load (rule 2 only:
+	// the rotation lists read rot); use each grant's uses until its window
+	// ends, rebuilt at load (rule 3).
+	reqTimes map[[32]byte][]reqRec
+	denials  map[[32]byte][]denialRec
+	rel      map[[32]byte][]relRec
+	// rot is the rotation data: each member's released (item, version)
+	// of the last RotationWindow, with its latest time and its scope,
+	// rebuilt at load (F9; the rotation lists, rotation.go). Bounded by
+	// the items' versions, not by the releases. rotIdx holds the same
+	// releases by scope, ordered (Reason 0: the Released list's pages).
+	// rotPruned is when pruneDetect last walked them. rotPages counts the
+	// rotation list pages built, rotSteps the releases they visited
+	// (tests).
+	rot       map[[32]byte]map[relKey]rotRel
+	rotIdx    map[string]*flagset.Set
+	rotPruned int64
+	rotPages  int
+	rotSteps  int
+	use       map[[16]byte]*grantUse
+	// refMu guards ref, rule 5's refused-connection table: never s.mu
+	// (NoteRefusal runs on the listener's goroutines); s.mu is taken
+	// before refMu when both are.
+	refMu sync.Mutex
+	ref   refTable
 
 	view atomic.Pointer[peerView]
 	keys atomic.Pointer[[][]byte]
@@ -218,8 +346,25 @@ type Server struct {
 	strangerLifetime time.Duration // StrangerLifetime (tests lower it)
 	maxMailbox       uint64        // MaxMailbox (tests lower it)
 	maxHeldRequests  int           // MaxHeldRequests (tests lower it)
+	maxHeldAlerts    int           // MaxHeldAlerts (tests lower it)
+	maxAlertKeys     int           // MaxAlertKeys (tests lower it)
+	alertKeysPerRule int           // alertKeyShare(MaxAlertKeys) (tests lower it)
 	maxAuditBytes    uint64        // MaxAuditBytes (tests lower it)
+	maxRefusalAlerts int           // MaxRefusalAlertsPerTick (tests change it)
 	closing          bool
+	// refOver is rule 5's sources over the threshold not yet alerted on
+	// one by one (no key left, or lost by the full table): the next
+	// aggregate alert's Count (flushRefusals). refOverAt is when that
+	// aggregate was last raised: it has its own cooldown (one per
+	// AlertCooldown, the count carried to the next). Under s.mu.
+	refOver   uint32
+	refOverAt time.Time
+	// srcKey is the source key of month srcKeyMonth (sourcekeys.go,
+	// T12-8), the latest used. Under s.mu.
+	srcKey      []byte
+	srcKeyMonth string
+	// srcPruned is when the source keys were last pruned. Under s.mu.
+	srcPruned time.Time
 }
 
 // Init prepares a new server directory: the bootstrap token (only its
@@ -263,17 +408,32 @@ func New(cfg Config) (*Server, error) {
 	}
 	s := &Server{
 		cfg: cfg, now: cfg.Now,
-		nodeID:     wire.KeyID(cfg.NodeKey.Public().(ed25519.PublicKey)),
-		everMember: make(map[[32]byte]bool),
-		idx:        make(map[[16]byte]*jobItem),
-		sessions:   make(map[*transport.Conn]*sessInfo),
-		perPeer:    make(map[[32]byte]int),
+		nodeID:        wire.KeyID(cfg.NodeKey.Public().(ed25519.PublicKey)),
+		everMember:    make(map[[32]byte]bool),
+		idx:           make(map[[16]byte]*jobItem),
+		sessions:      make(map[*transport.Conn]*sessInfo),
+		perPeer:       make(map[[32]byte]int),
+		alertCools:    make(map[alertKey]*alertCool),
+		alertKeys:     make(map[uint8]int),
+		alertOverflow: make(map[uint8]uint32),
+		alertDropped:  make(map[[32]byte]uint32),
+		reqTimes:      make(map[[32]byte][]reqRec),
+		rot:           make(map[[32]byte]map[relKey]rotRel),
+		rotIdx:        make(map[string]*flagset.Set),
+		denials:       make(map[[32]byte][]denialRec),
+		rel:           make(map[[32]byte][]relRec),
+		use:           make(map[[16]byte]*grantUse),
+		ref:           newRefTable(),
 
 		maxStrangers:     MaxStrangerSessions,
 		strangerLifetime: StrangerLifetime,
 		maxMailbox:       MaxMailbox,
 		maxHeldRequests:  MaxHeldRequests,
+		maxHeldAlerts:    MaxHeldAlerts,
+		maxAlertKeys:     MaxAlertKeys,
+		alertKeysPerRule: alertKeyShare(MaxAlertKeys),
 		maxAuditBytes:    MaxAuditBytes,
+		maxRefusalAlerts: MaxRefusalAlertsPerTick,
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -300,6 +460,15 @@ func (s *Server) load() error {
 		return fmt.Errorf("server: knock keys: %w (run init first)", err)
 	}
 	s.knock = ks
+	if err := s.loadChain(); err != nil {
+		return err
+	}
+	if err := s.loadSettings(); err != nil {
+		return err
+	}
+	s.setRefusalRule()
+	s.pruneSourceKeys(s.now())
+	s.srcPruned = s.now()
 	n := s.st.LogLen()
 	entries, err := s.st.LogRange(0, n)
 	if err != nil {
@@ -346,6 +515,7 @@ func (s *Server) load() error {
 		if s.cur != nil && ns.WitnessEpoch != s.cur.WitnessEpoch {
 			s.hand, dropped = ns, lostWitness(s.cur, ns)
 		}
+		s.roles.Note(s.cur, ns, e.Kind)
 		s.cur = ns
 		s.noteMembers(ns)
 		if uint64(i)+1 == pubSize {
@@ -375,6 +545,12 @@ func (s *Server) load() error {
 		_ = s.scheduleRotation(later(s.now(), coverBy)) // on failure, load sees it again
 	}
 	s.handovers = hs
+	s.alertBatchAt = s.nextAlertBatch(s.now())
+	if s.cur != nil {
+		s.rederiveDecoys() // the decoy alerts a crash before their batch lost
+		s.checkLastBatch() // a lost batch file, an unmailed batch
+	}
+	s.loadReleases(s.now())
 	s.rebuildJobs(s.now())
 	if s.cur != nil {
 		// A crash between the last upload of a group key attempt and its
@@ -798,12 +974,14 @@ func runPost(fs []func()) {
 	}
 }
 
-// newCandidate signs a head over the target state's log at now. Call with s.mu held.
+// newCandidate signs a head over the target state's log and the server's
+// chain as it is now (P6-3), at now. Call with s.mu held.
 func (s *Server) newCandidate(now time.Time) {
 	st := s.target()
 	h := teamlog.TreeHead{
 		TeamID: st.TeamID, GenesisHash: st.GenesisHash,
 		Size: st.Seq, Root: merkle.Root(s.leaves[:st.Seq]), Time: now.Unix(),
+		Chains: []chain.Ref{s.chainRef()},
 	}
 	body := h.Marshal()
 	s.cand = &candidate{
@@ -854,25 +1032,45 @@ func (s *Server) tryPublish(now time.Time) (bool, error) {
 func (s *Server) Tick() { s.tick(s.now()) }
 
 // tick runs the timers at now: knock rotation (every 30 days, and after a
-// removal), dropping lapsed knock keys, and head republication (R18).
+// removal), dropping lapsed knock keys, the alert batch (one per
+// AlertBatchInterval, batch.go: its root built first, with s.mu released
+// while it hashes, prebuildAlertBatch) and head republication (R18). It also
+// alerts on the sources due in rule 5's table: taken under refMu
+// before s.mu, so the table is never walked under s.mu, and those the
+// tick's alert budget did not reach are put back after (flushRefusals).
 func (s *Server) tick(now time.Time) {
+	due, lost := s.takeRefusals()
 	s.mu.Lock()
-	s.tickLocked(now)
+	var pre *builtBatch
+	if s.cur != nil {
+		pre = s.prebuildAlertBatch(now) // releases s.mu while it hashes
+	}
+	s.tickLocked(now, pre)
+	if now.Sub(s.srcPruned) >= time.Hour || now.Before(s.srcPruned) {
+		s.pruneSourceKeys(now)
+		s.srcPruned = now
+	}
+	left := s.flushRefusals(now, due, lost)
 	post := s.post
 	s.post = nil
 	s.mu.Unlock()
 	runPost(post)
+	s.returnRefusals(left)
 }
 
-func (s *Server) tickLocked(now time.Time) {
+// pre is the alert batch's root built without s.mu (prebuildAlertBatch),
+// or nil.
+func (s *Server) tickLocked(now time.Time, pre *builtBatch) {
 	if s.cur == nil {
 		return
 	}
+	s.pruneDetect(now)
 	s.retryOutbox()
 	s.planReshare(now) // retries a job change that failed
 	s.dropStaleGrants(now)
-	s.tickGroups(now)    // group key attempts: abandon, complete, orphaned grants (P3-9, P3-19)
-	s.completeReady(now) // a completion a crash or a full notice queue interrupted
+	s.tickGroups(now)          // group key attempts: abandon, complete, orphaned grants (P3-9, P3-19)
+	s.completeReady(now)       // a completion a crash or a full notice queue interrupted
+	s.tickAlertBatch(now, pre) // before a new candidate, which then covers it
 	cur := s.knock[len(s.knock)-1]
 	if !now.Before(time.Unix(cur.Created, 0).Add(KnockRotation)) || (!s.rotateDue.IsZero() && !now.Before(s.rotateDue)) {
 		s.rotateKnock(now) // on failure, retried at the next tick
@@ -882,7 +1080,7 @@ func (s *Server) tickLocked(now time.Time) {
 	if s.cand != nil && len(s.cand.ch.Witnesses) > 0 {
 		s.tryPublish(now) // a quorum whose publication failed (a rotate-due write); retried here
 	}
-	stale := func(t int64) bool { return !now.Before(time.Unix(t, 0).Add(RepublishAfter)) }
+	stale := func(t int64) bool { return !now.Before(time.Unix(t, 0).Add(s.headInterval())) }
 	if s.published == nil || s.published.Head.Size != s.cur.Seq || stale(s.published.Head.Time) {
 		if s.cand == nil || s.cand.state != s.target() || stale(s.cand.ch.Head.Time) {
 			s.newCandidate(now)
@@ -956,11 +1154,13 @@ var allowed = map[class]map[uint16]bool{
 		proto.TypeInviteCancel: true, proto.TypeGetShare: true, proto.TypeGetGrant: true, proto.TypePendingGrants: true,
 		proto.TypeReshareJobs: true, proto.TypePostSubShares: true, proto.TypeGetSubShares: true, proto.TypePostShare: true,
 		proto.TypeGroupGrants: true, proto.TypeGetGroupKey: true, proto.TypeGroupJobs: true, proto.TypePutGroupKey: true,
-		proto.TypePutGroupWraps: true, proto.TypePutRewraps: true,
+		proto.TypePutGroupWraps: true, proto.TypePutRewraps: true, proto.TypeChainProofs: true,
+		proto.TypePostSetting: true, proto.TypeSettings: true, proto.TypeDeny: true, proto.TypeReportBad: true,
+		proto.TypeRotateList: true, proto.TypeChainRecords: true,
 	},
 	classWitness: {
 		proto.TypeGetLog: true, proto.TypeGetHead: true, proto.TypeGetProofs: true, proto.TypeCoSign: true,
-		proto.TypeKnockKey: true, proto.TypeAlarm: true,
+		proto.TypeKnockKey: true, proto.TypeAlarm: true, proto.TypeChainProofs: true,
 	},
 	classStranger: {proto.TypeJoinRequest: true},
 }
@@ -980,7 +1180,7 @@ func (s *Server) handle(ss *session, typ uint16, body []byte) (uint16, []byte, b
 	s.post, s.job = nil, nil
 	s.mu.Unlock()
 	runPost(post)
-	if job != nil { // a response computed without s.mu (GetProofs)
+	if job != nil { // a response computed without s.mu (GetProofs, ChainProofs)
 		resp, perr := job()
 		if perr != nil {
 			return proto.TypeError, perr.Marshal(), keep
@@ -1016,12 +1216,16 @@ func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []b
 		resp = proto.Heads{Published: s.published, Candidate: s.candidateHead()}.Marshal()
 	case proto.TypeGetProofs:
 		s.job, perr = s.getProofs(ss, body)
+	case proto.TypeChainProofs:
+		s.job, perr = s.chainProofs(ss, body)
+	case proto.TypeChainRecords:
+		s.job, perr = s.chainRecords(ss, body)
 	case proto.TypeSync:
 		resp, perr = s.sync(ss, body)
 	case proto.TypePutVersion:
-		perr = s.putVersion(ss, body, now)
+		resp, perr = s.putVersion(ss, body, now)
 	case proto.TypeGetVersion:
-		resp, perr = s.getVersion(ss, body)
+		resp, perr = s.getVersion(ss, body, now)
 	case proto.TypeGetShare:
 		resp, perr = s.getShare(ss, body)
 	case proto.TypePostRequest:
@@ -1033,7 +1237,7 @@ func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []b
 	case proto.TypeFetchW:
 		resp, perr = s.fetchW(ss, body, now)
 	case proto.TypePostAudit:
-		perr = s.postAudit(ss, body)
+		resp, perr = s.postAudit(ss, body)
 	case proto.TypeInvite:
 		perr = s.invite(ss, body, now)
 	case proto.TypeInviteCancel:
@@ -1080,6 +1284,16 @@ func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []b
 		perr = s.putGroupWraps(ss, body, now)
 	case proto.TypePutRewraps:
 		perr = s.putRewraps(ss, body, now)
+	case proto.TypePostSetting:
+		resp, perr = s.postSetting(ss, body, now)
+	case proto.TypeSettings:
+		resp, perr = s.settings(ss, body, now)
+	case proto.TypeDeny:
+		perr = s.deny(ss, body, now)
+	case proto.TypeReportBad:
+		perr = s.reportBad(ss, body, now)
+	case proto.TypeRotateList:
+		resp, perr = s.rotateList(ss, body, now)
 	}
 	// A stranger session carries one attempt: a Bootstrap (which, if it
 	// succeeds, allows one AppendLog) or a JoinRequest; it ends after it

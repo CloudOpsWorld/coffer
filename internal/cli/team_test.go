@@ -1448,3 +1448,297 @@ func TestPrintRerequestWording(t *testing.T) {
 		t.Errorf("got %q", out.String())
 	}
 }
+
+// TestTeamStatusChain: status prints the chain receipts line; the advice
+// to tell the team admins only when some record is missing.
+func TestTeamStatusChain(t *testing.T) {
+	f := newFakeTeam()
+	f.data["team-status"] = agent.TeamStatus{Team: "acme", Fingerprint: "FP", ReceiptsPending: 3, ReceiptsMissing: 1}
+	code, out, errOut := teamRun(t, f, true, "status")
+	want := "chain: 3 records pending, 1 missing (the server did not keep a record of your actions: tell your team admins)\n"
+	if code != ExitOK || !strings.Contains(out, want) {
+		t.Fatalf("exit %d %q %s", code, out, errOut)
+	}
+	f.data["team-status"] = agent.TeamStatus{Team: "acme", Fingerprint: "FP", ReceiptsPending: 2}
+	if _, out, _ = teamRun(t, f, true, "status"); !strings.Contains(out, "chain: 2 records pending, 0 missing\n") {
+		t.Fatalf("nothing missing: %q", out)
+	}
+}
+
+// TestTeamAlertsPrint: team alerts prints one block per alert (time in
+// UTC, rule, scope, subject name and fingerprint, item, count and
+// suppressed, dropped, note), with control characters made safe;
+// --clear sends Arg clear. No alerts says so; an extra argument is a
+// usage error.
+func TestTeamAlertsPrint(t *testing.T) {
+	chain := uint64(41)
+	f := newFakeTeam()
+	f.data["team-alerts"] = map[string]any{"alerts": []agent.AlertInfo{
+		{Time: time.Date(2026, 12, 17, 9, 30, 0, 0, time.FixedZone("X", 3600)), Rule: "request-burst", Scope: "ops", Subject: "car\x1bol",
+			Fingerprint: "FP-CAROL", SubjectID: strings.Repeat("ab", 32), Item: strings.Repeat("11", 16), ItemName: "db-root", Count: 12, Suppressed: 3,
+			Dropped: 2, Note: "12 requests in 10 minutes", Chain: &chain},
+		{Time: time.Date(2026, 12, 17, 8, 0, 0, 0, time.UTC), Rule: "stuck-tier", Scope: "ops", Note: "tier sensitive: 1 admin, needs 2"},
+	}}
+	code, out, errOut := teamRun(t, f, true, "alerts")
+	if code != ExitOK || strings.ContainsRune(out, 0x1b) {
+		t.Fatalf("exit %d %q %s", code, out, errOut)
+	}
+	for _, w := range []string{"2026-12-17T08:30:00Z  request-burst", "scope: ops", "subject: car?ol (fingerprint FP-CAROL)",
+		"item: db-root (" + strings.Repeat("11", 16) + ")", "count 12, suppressed 3", "2 earlier alerts to you were dropped",
+		"note: 12 requests in 10 minutes", "chain record 41", "2026-12-17T08:00:00Z  stuck-tier", "note: tier sensitive: 1 admin, needs 2",
+		"not recorded"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("alerts lack %q:\n%s", w, out)
+		}
+	}
+	if c, _ := f.last("team-alerts"); c.args["clear"] != "" {
+		t.Errorf("clear sent without --clear: %+v", c.args)
+	}
+	if code, _, _ := teamRun(t, f, true, "alerts", "--clear"); code != ExitOK {
+		t.Fatalf("--clear: exit %d", code)
+	}
+	if c, _ := f.last("team-alerts"); c.args["clear"] != "1" {
+		t.Errorf("--clear args %+v", c.args)
+	}
+	f = newFakeTeam()
+	f.data["team-alerts"] = map[string]any{"alerts": []agent.AlertInfo{}}
+	if _, out, _ := teamRun(t, f, true, "alerts"); !strings.Contains(out, "No alerts.") {
+		t.Errorf("empty: %q", out)
+	}
+	if code, _, _ := teamRun(t, f, true, "alerts", "x"); code != ExitUsage {
+		t.Errorf("extra argument: exit %d", code)
+	}
+}
+
+// TestTeamAlertRules: `team alerts rules` prints every rule with its
+// values, "(default)" where nothing was set, who signed them and any
+// change waiting ("signed 1 of 2"); `team alerts rules set` sends only
+// the flags given (a window as seconds), shows the prompt's details
+// first, and says whether the change waits or applied.
+func TestTeamAlertRules(t *testing.T) {
+	f := newFakeTeam()
+	f.data["team-alert-rules"] = agent.AlertRulesInfo{Seq: 3, Signers: []string{"alice", "bob"},
+		Rules: []agent.RuleInfo{
+			{Rule: "request-burst", N: 10, Window: 3600},
+			{Rule: "off-hours", N: 20, Share: 2, Default: true},
+			{Rule: "late-use", N: 5, Share: 80, Part: 10, Default: true},
+			{Rule: "after-denial", N: 2, Window: 604800, Default: true},
+			{Rule: "refused-connections", N: 50, Window: 600, Default: true},
+		},
+		Pending: []agent.PendingRulesInfo{{Seq: 4, Have: 1, Need: 2, Signers: []string{"al\x1bice"}, Changes: []string{"late-use share: 80 % → 70 %"}}}}
+	code, out, errOut := teamRun(t, f, true, "alerts", "rules")
+	if code != ExitOK || strings.ContainsRune(out, 0x1b) {
+		t.Fatalf("exit %d %q %s", code, out, errOut)
+	}
+	for _, w := range []string{"seq 3", "signed by alice, bob", "request-burst", "n 10, window 1h0m0s (3600 s)",
+		"off-hours", "n 20, share 2 % (default)", "late-use", "n 5, share 80 %, part 10 % (default)",
+		"refused-connections", "n 50, window 10m0s (600 s) (default)",
+		"waiting: seq 4, signed 1 of 2 (al?ice)", "late-use share: 80 % → 70 %"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("rules lack %q:\n%s", w, out)
+		}
+	}
+	f.data["team-alert-rules"] = agent.AlertRulesInfo{Seq: 2, Rules: []agent.RuleInfo{{Rule: "request-burst", N: 20, Window: 3600, Default: true}},
+		Unverified: "signed by carol, not a team admin"}
+	if _, out, _ := teamRun(t, f, true, "alerts", "rules"); !strings.Contains(out, "(seq 2) do not verify: signed by carol, not a team admin") {
+		t.Errorf("unverified:\n%s", out)
+	}
+	f.data["team-alert-rules"] = agent.AlertRulesInfo{Rules: []agent.RuleInfo{{Rule: "request-burst", N: 20, Window: 3600, Default: true}}}
+	if _, out, _ := teamRun(t, f, true, "alerts", "rules"); !strings.Contains(out, "defaults: no change applied") {
+		t.Errorf("defaults:\n%s", out)
+	}
+
+	f = newFakeTeam()
+	f.data["team-alert-rules-set"] = map[string]any{"applied": false, "have": 1, "need": 2, "seq": 1}
+	code, out, errOut = teamRun(t, f, true, "alerts", "rules", "set", "request-burst", "--n", "10", "--window", "2h")
+	if code != ExitOK || !strings.Contains(out, "Signed: 1 of 2 signatures (a second team admin runs the same command)") {
+		t.Fatalf("exit %d %q %s", code, out, errOut)
+	}
+	c, _ := f.last("team-alert-rules-set")
+	if c.args["rule"] != "request-burst" || c.args["n"] != "10" || c.args["window"] != "7200" || len(c.args) != 3 {
+		t.Fatalf("args %+v", c.args)
+	}
+	if len(f.previews) != 1 || f.shown[len(f.shown)-1] == "" || !strings.Contains(f.errAt["team-alert-rules-set"], "Confirm in the prompt") {
+		t.Fatalf("no preview before the prompt: %+v", f.previews)
+	}
+	f.data["team-alert-rules-set"] = map[string]any{"applied": true, "have": 2, "need": 2, "seq": 1}
+	if _, out, _ := teamRun(t, f, true, "alerts", "rules", "set", "late-use", "--share", "70", "--part", "20"); !strings.Contains(out, "Applied") {
+		t.Fatalf("applied: %q", out)
+	}
+	if c, _ := f.last("team-alert-rules-set"); c.args["share"] != "70" || c.args["part"] != "20" || c.args["n"] != "" {
+		t.Fatalf("args %+v", c.args)
+	}
+	for _, bad := range [][]string{{"alerts", "rules", "set"}, {"alerts", "rules", "set", "request-burst", "--window", "1.5s"},
+		{"alerts", "rules", "set", "request-burst", "--window", "-1h"}, {"alerts", "rules", "x"}} {
+		if code, _, _ := teamRun(t, f, true, bad...); code != ExitUsage {
+			t.Errorf("%v: exit %d", bad, code)
+		}
+	}
+}
+
+// TestTeamDenyNotTold (F15, P6-11): when the agent could not tell the
+// server (Data server "not told"), the CLI says the denial is local;
+// when it did, it says only that the request was denied.
+func TestTeamDenyNotTold(t *testing.T) {
+	f := newFakeTeam()
+	f.data["team-deny"] = agent.DenyInfo{Server: "not told"}
+	if code, out, errs := teamRun(t, f, false, "deny", "r1"); code != 0 || out != "Request denied (the server was not told: offline)\n" {
+		t.Fatalf("not told: %d %q %q", code, out, errs)
+	}
+	f.data["team-deny"] = agent.DenyInfo{Server: "told"}
+	if code, out, errs := teamRun(t, f, false, "deny", "r1"); code != 0 || out != "Request denied.\n" {
+		t.Fatalf("told: %d %q %q", code, out, errs)
+	}
+}
+
+// baitItem is a decoy in a team-list answer (an admin's list).
+var baitItem = agent.TeamItemInfo{ID: strings.Repeat("ba", 16), Name: "bait", Scope: "ops", V: 1, Tier: "standard", Author: "alice", Decoy: true}
+
+// TestTeamListHidesDecoys (P6-13): team list on an admin leaves the decoy
+// out, and team edit ops/bait still resolves it.
+func TestTeamListHidesDecoys(t *testing.T) {
+	f := newFakeTeam()
+	f.data["team-list"] = append(slices.Clone(teamItems), baitItem)
+	code, out, errs := teamRun(t, f, false, "list")
+	if code != 0 || strings.Contains(out, "bait") || !strings.Contains(out, "ops/k") {
+		t.Fatalf("list: %d %q %s", code, out, errs)
+	}
+	f.meta["x"] = agent.ItemMeta{ID: "p1", Name: "x", Type: "login", Fields: []agent.FieldMeta{{Name: "url", Kind: "text", Level: "plain", Value: "u"}}}
+	if code, _, errs := teamRun(t, f, false, "edit", "ops/bait", "--from", "x"); code != 0 {
+		t.Fatalf("edit: %d %s", code, errs)
+	}
+	if c, ok := f.last("team-put"); !ok || c.args["item"] != baitItem.ID {
+		t.Fatalf("team-put %+v", c)
+	}
+}
+
+// TestTeamDecoyMarkWarns (F23): marking an item with an existing version
+// prints the warning before the prompt (before the preview is asked for
+// and the op is sent); unmarking does not warn. Each sends the item's id.
+func TestTeamDecoyMarkWarns(t *testing.T) {
+	f := withItems(newFakeTeam())
+	f.data["team-decoy-set"] = map[string]any{"applied": false, "have": 1, "need": 2}
+	code, out, errs := teamRun(t, f, false, "decoy", "mark", "ops/k")
+	if code != 0 || !strings.Contains(out, "Signed: 1 of 2 signatures (a second admin of ops runs the same command)") {
+		t.Fatalf("mark: %d %q %s", code, out, errs)
+	}
+	before := f.errAt["team-decoy-set"]
+	w := strings.Index(before, decoyWarning)
+	if w < 0 || w > strings.Index(before, "Confirm in the prompt that follows") {
+		t.Fatalf("stderr before the op: %q", before)
+	}
+	if c, ok := f.last("team-decoy-set"); !ok || c.args["item"] != teamItems[0].ID || c.args["decoy"] != "true" ||
+		len(f.previews) != 1 || f.previews[0].args["op"] != "team-decoy-set" {
+		t.Fatalf("calls %+v previews %+v", f.calls, f.previews)
+	}
+	f = newFakeTeam()
+	f.data["team-list"] = []agent.TeamItemInfo{baitItem}
+	f.data["team-decoy-set"] = map[string]any{"applied": true, "have": 2, "need": 2}
+	code, out, errs = teamRun(t, f, false, "decoy", "unmark", "ops/bait")
+	if code != 0 || out != "Applied\n" || strings.Contains(errs, decoyWarning) {
+		t.Fatalf("unmark: %d %q %s", code, out, errs)
+	}
+	if c, _ := f.last("team-decoy-set"); c.args["decoy"] != "false" || c.args["item"] != baitItem.ID {
+		t.Fatalf("unmark args %+v", c.args)
+	}
+	if code, _, _ := teamRun(t, f, false, "decoy", "mark"); code == 0 {
+		t.Fatal("mark with no item accepted")
+	}
+}
+
+// TestTeamDecoys: team decoys [SCOPE] sends the scope and prints each
+// setting: applied, waiting with its signatures, and unverified.
+func TestTeamDecoys(t *testing.T) {
+	f := newFakeTeam()
+	f.data["team-decoys"] = []agent.DecoyInfo{
+		{Scope: "ops", Item: baitItem.ID, Name: "bait", Seq: 1, Decoy: true, Have: 2, Need: 2, Signers: []string{"alice", "bob"}},
+		{Scope: "ops", Item: strings.Repeat("cc", 16), Seq: 2, Pending: true, Have: 1, Need: 2, Signers: []string{"alice"}},
+		{Scope: "ops", Item: strings.Repeat("dd", 16), Name: "x", Seq: 1, Decoy: true, Have: 2, Need: 2, Unverified: "signed by \x1bmallory"},
+	}
+	code, out, errs := teamRun(t, f, false, "decoys", "ops")
+	if code != 0 {
+		t.Fatalf("%d %s", code, errs)
+	}
+	for _, want := range []string{"ops/bait", "decoy", "alice, bob", "ops/(name not known here)", "waiting: unmark (1 of 2)", "does not verify: signed by ?mallory"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output %q lacks %q", out, want)
+		}
+	}
+	if c, _ := f.last("team-decoys"); c.args["scope"] != "ops" {
+		t.Fatalf("args %+v", c.args)
+	}
+	if code, _, _ := teamRun(t, f, false, "decoys"); code != 0 {
+		t.Fatal("decoys with no scope")
+	}
+	if c, _ := f.last("team-decoys"); len(c.args) != 0 {
+		t.Fatalf("args %+v", c.args)
+	}
+}
+
+// TestTeamRotateList: team rotate-list prints each flag (the item's name
+// where known, else its id; the member's name and fingerprint, else its
+// key id), marks re-versioned ones, and sends scope, all and released;
+// --all with --released is a usage error, sent nowhere.
+func TestTeamRotateList(t *testing.T) {
+	f := newFakeTeam()
+	id := strings.Repeat("ab", 16)
+	f.data["team-rotate-list"] = []agent.RotateFlagInfo{
+		{Item: id, Name: "db password", V: 1, Scope: "ops", Reason: "released to a removed member", MemberID: strings.Repeat("01", 32),
+			Member: "carol", Fingerprint: "AAAA-BBBB-CCCC-DDDD", Time: 1_800_000_000, Current: 1},
+		{Item: strings.Repeat("cd", 16), V: 3, Scope: "ops", Reason: "granted to a group the member left", MemberID: strings.Repeat("02", 32),
+			Time: 1_800_000_060, Current: 4, Resolved: true},
+	}
+	code, out, errs := teamRun(t, f, false, "rotate-list", "ops", "--all")
+	if code != ExitOK {
+		t.Fatalf("%d %s", code, errs)
+	}
+	for _, want := range []string{"db password", "released to a removed member", "carol", "AAAA-BBBB-CCCC-DDDD", "2027-01-15T08:00:00Z",
+		strings.Repeat("cd", 16), "key " + strings.Repeat("02", 32), "(not a member this vault knows)", "re-versioned (v4)"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output %q lacks %q", out, want)
+		}
+	}
+	if strings.Count(out, "re-versioned") != 1 {
+		t.Fatalf("output %q: only the resolved flag is re-versioned", out)
+	}
+	if c, _ := f.last("team-rotate-list"); c.args["scope"] != "ops" || c.args["all"] != "true" || c.args["released"] != "" {
+		t.Fatalf("args %+v", c.args)
+	}
+	if code, _, _ := teamRun(t, f, false, "rotate-list", "--released"); code != ExitOK {
+		t.Fatal("rotate-list --released")
+	}
+	if c, _ := f.last("team-rotate-list"); c.args["released"] != "true" || c.args["scope"] != "" || c.args["all"] != "" {
+		t.Fatalf("args %+v", c.args)
+	}
+	n := len(f.calls)
+	if code, _, _ := teamRun(t, f, false, "rotate-list", "--all", "--released"); code != ExitUsage || len(f.calls) != n {
+		t.Fatalf("--all --released: %d, calls %+v", code, f.calls[n:])
+	}
+	f.data["team-rotate-list"] = []agent.RotateFlagInfo{}
+	if code, out, _ := teamRun(t, f, false, "rotate-list"); code != ExitOK || !strings.Contains(out, "Nothing to re-version") {
+		t.Fatalf("empty list: %d %q", code, out)
+	}
+}
+
+// TestTeamEmergencyStopRefused (P6-1): team emergency-stop is refused at
+// once with the plan-4 text, which points at rotate-list --released; the
+// agent is not asked (no preview, no op, so no prompt), and the exit code
+// is a refused team change's.
+func TestTeamEmergencyStopRefused(t *testing.T) {
+	f := newFakeTeam()
+	code, out, errs := teamRun(t, f, false, "emergency-stop")
+	want := "refused: the emergency stop needs two team admins' security keys, which this version does not support (plan 4). " +
+		"The versions released in the last 90 days: coffer team rotate-list --released"
+	if !strings.Contains(errs, want) || out != "" {
+		t.Fatalf("stderr %q stdout %q", errs, out)
+	}
+	if len(f.calls) != 0 || len(f.previews) != 0 {
+		t.Fatalf("the agent was asked: calls %+v previews %+v", f.calls, f.previews)
+	}
+	g := newFakeTeam()
+	g.errs["team-preview"] = fmt.Errorf("%w: refused: teamlog: rule violated", agent.ErrTeam)
+	refused, _, _ := teamRun(t, g, false, "scope", "create", "x")
+	if code != refused || code == ExitOK {
+		t.Fatalf("exit %d, a refused team change exits %d", code, refused)
+	}
+}

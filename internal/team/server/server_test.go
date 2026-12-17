@@ -98,8 +98,11 @@ type fx struct {
 	m1, m2 *identity.Identity
 	m3     *identity.Identity // never a member
 	m4id   *identity.Identity // made on first use (m4)
-	wits   map[[32]byte]*witness.Witness
-	logf   func(format string, a ...any) // the server's Logf (nil: discarded)
+	// refSrcs is the rule-5 sources refuse counted (sourceText), so
+	// refusalAlerts can name a recorded tag's source (T12-8).
+	refSrcs []string
+	wits    map[[32]byte]*witness.Witness
+	logf    func(format string, a ...any) // the server's Logf (nil: discarded)
 }
 
 func newFx(t *testing.T) *fx {
@@ -372,7 +375,7 @@ func (f *fx) cosign(w edKey) bool {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	return after.Published != nil && after.Published.Head == hs.Candidate.Head
+	return after.Published != nil && after.Published.Head.Equal(hs.Candidate.Head)
 }
 
 func (f *fx) sync(id *identity.Identity, since, cursor uint64) proto.SyncResp {
@@ -1285,7 +1288,7 @@ func TestPutVersionChecksW(t *testing.T) {
 	// GetVersion: a scope member reads it, a member of another scope does not.
 	f.ok(f.sess(f.f1), proto.TypePutVersion, f.putReq(b, nil))
 	resp := f.ok(f.sess(f.m1), proto.TypeGetVersion, proto.GetVersion{ItemID: ver.ItemID}.Marshal())
-	if b, _ := proto.UnmarshalBlob(resp, proto.MaxFrame); !bytes.Equal(b.Data, sv.Marshal()) || bytes.Contains(resp, ver.W) {
+	if vr, err := proto.UnmarshalVersionResp(resp); err != nil || !bytes.Equal(vr.Signed, sv.Marshal()) || bytes.Contains(resp, ver.W) {
 		t.Fatal("GetVersion")
 	}
 	f.addMember(f.m3, "m3", "eng")

@@ -696,10 +696,22 @@ func TestHasRewraps(t *testing.T) {
 	if !s.HasRewraps(a, 2) {
 		t.Fatal("index after completion")
 	}
-	if err := s.DropGrant(a); err != nil {
+	// A complete grant is never dropped (P6-16); a pending one is, with
+	// its re-wraps.
+	if err := s.DropGrant(a); !errors.Is(err, ErrComplete) {
+		t.Fatalf("drop of a complete grant: %v", err)
+	}
+	if !s.HasRewraps(a, 2) {
+		t.Fatal("index after a refused DropGrant")
+	}
+	c := groupGrant(t, s, 3, 0, false)
+	if err := s.PutRewraps(c, 2, [][]byte{[]byte("rw")}); err != nil {
 		t.Fatal(err)
 	}
-	if s.HasRewraps(a, 2) {
+	if err := s.DropGrant(c); err != nil {
+		t.Fatal(err)
+	}
+	if s.HasRewraps(c, 2) {
 		t.Fatal("index after DropGrant")
 	}
 	if err := s.PutRewraps(b, 2, [][]byte{[]byte("rw")}); err != nil {

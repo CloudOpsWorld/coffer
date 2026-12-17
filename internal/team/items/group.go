@@ -10,6 +10,7 @@ package items
 
 import (
 	"fmt"
+	"slices"
 
 	"coffer/internal/crypto/xwing"
 	"coffer/internal/secmem"
@@ -231,6 +232,15 @@ func UnmarshalRewrap(b []byte) (Rewrap, error) {
 // (one per approval, all at from's rekey and hash), sealed to to, signed,
 // and wiped. to must be of g's group, with a rekey above from's.
 //
+// Before it seals anything, it combines the shares it opened and checks
+// them against ver.ACommit (P6-15), wiping a_v at once: a member of the
+// group, inside items, as the open check of a cached unlimited grant
+// does (T8-3a); no agent rebuilds a_v for a re-share job (§17). A
+// mismatch is *RewrapCorruptError (ErrSharesCorrupt), naming the
+// approvers whose shares were used, the version's author (who made the
+// commitment) and the re-wrappers of fromRewraps, in that order, and no
+// re-wrap is made: bad shares never travel to the next key.
+//
 // g must come from ValidGrant, to from groupkey.VerifyKey and fromRewraps
 // from VerifyRewrap, all on me's verified state. NewRewraps checks no
 // state: VerifyRewrap does.
@@ -256,6 +266,26 @@ func NewRewraps(ver Version, g Grant, from *groupkey.Private, fromRewraps []Rewr
 		return nil, err
 	}
 	defer wipeAll(shares)
+	a, err := combine(shares)
+	if err == nil {
+		err = checkACommit(&ver, a)
+	}
+	if err != nil {
+		e := &RewrapCorruptError{err: err}
+		for _, app := range g.Approvals {
+			e.Signers = append(e.Signers, app.Approver)
+		}
+		if !slices.Contains(e.Signers, ver.Author) {
+			e.Signers = append(e.Signers, ver.Author)
+		}
+		for _, r := range fromRewraps {
+			if !slices.Contains(e.Signers, r.Rewrapper) {
+				e.Signers = append(e.Signers, r.Rewrapper)
+			}
+		}
+		return nil, e
+	}
+	wipeA(a)
 	out := make([]wire.Signed, 0, len(shares))
 	for i, app := range g.Approvals {
 		s, err := SealRewrap(ver, g, app.Approver, to, shares[i], me)
@@ -267,14 +297,30 @@ func NewRewraps(ver Version, g Grant, from *groupkey.Private, fromRewraps []Rewr
 	return out, nil
 }
 
+// RewrapCorruptError is NewRewraps' refusal of shares that do not match
+// the version's commitment (it wraps ErrSharesCorrupt). Signers are the
+// approvers whose shares were used, the version's author, and the
+// re-wrappers of the re-wraps they were opened from, in that order,
+// distinct: whose bytes went in, none of them blamed.
+type RewrapCorruptError struct {
+	Signers [][32]byte
+	err     error
+}
+
+func (e *RewrapCorruptError) Error() string {
+	return fmt.Sprintf("%v (shares signed by %d members)", e.err, len(e.Signers))
+}
+
+func (e *RewrapCorruptError) Unwrap() error { return e.err }
+
 // SealRewrap seals one share of the group grant g (approver's) to the
 // group key to as a re-wrap signed by me: NewRewraps' step, and its only
 // production caller. Sealing needs no secret beyond to's public key, and
 // the result is signed with the caller's own identity, so exporting it
 // gives no one a power they lack. It checks nothing about the share: a
 // wrong one shows only when the shares are combined and open the version
-// (OpenVersion: ErrSharesCorrupt, T8-3). Tests use it to play a member
-// that re-wraps wrong shares.
+// (GroupGrantKey or NewRewraps: ErrSharesCorrupt, P6-15). Tests use it to
+// play a member that re-wraps wrong shares.
 func SealRewrap(ver Version, g Grant, approver [32]byte, to groupkey.Key, share []byte, me *identity.Identity) (wire.Signed, error) {
 	if me == nil || !me.Public().Valid() {
 		return wire.Signed{}, fmt.Errorf("%w: bad identity", ErrMalformed)
@@ -378,7 +424,8 @@ func approverOf(g Grant, id [32]byte) bool {
 //   - below it, ErrOpen.
 //
 // Then it combines the shares as GrantKey does (combine, the same count
-// checks). A personal grant is ErrOpen. The caller wipes the result.
+// checks) and checks a_v against ver.ACommit (ErrSharesCorrupt, a wiped).
+// A personal grant is ErrOpen. The caller wipes the result.
 func GroupGrantKey(ver Version, g Grant, gp *groupkey.Private, rewraps []Rewrap) ([]byte, error) {
 	if _, err := GroupKeyClass(ver.Tier); err != nil {
 		return nil, err
@@ -394,7 +441,14 @@ func GroupGrantKey(ver Version, g Grant, gp *groupkey.Private, rewraps []Rewrap)
 		return nil, err
 	}
 	defer wipeAll(shares)
-	return combine(shares)
+	a, err := combine(shares)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkACommit(&ver, a); err != nil {
+		return nil, err
+	}
+	return a, nil
 }
 
 // groupShares opens the shares of the group grant g with p, in approval

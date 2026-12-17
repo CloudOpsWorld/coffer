@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,9 +19,11 @@ import (
 	"coffer/internal/audit"
 	"coffer/internal/hw"
 	"coffer/internal/hw/soft"
+	"coffer/internal/team/chain"
 	"coffer/internal/team/client"
 	"coffer/internal/team/items"
 	"coffer/internal/team/proto"
+	"coffer/internal/team/server"
 	"coffer/internal/team/server/servertest"
 	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
@@ -267,7 +270,7 @@ func TestTeamUseFlow(t *testing.T) {
 		t.Errorf("alice's audit kinds %s, want %s", got, want)
 	}
 	got = strings.Join(kinds(w.env["carol"].events(t), "team-"), ",")
-	if want := "team-join,team-request,team-use"; got != want {
+	if want := "team-join,team-log,team-request,team-use"; got != want { // team-log: "added to scope ops" applied
 		t.Errorf("carol's audit kinds %s, want %s", got, want)
 	}
 	got = strings.Join(kinds(w.env["bob"].events(t), "team-"), ",")
@@ -942,6 +945,71 @@ func TestTeamRequestsList(t *testing.T) {
 	}
 }
 
+// downDial dials the server until down is set, then fails as offline.
+type downDial struct {
+	mu     sync.Mutex
+	down   bool
+	locked bool // dial fails with client.ErrLocked (the session locked meanwhile)
+}
+
+func (d *downDial) dial(ctx context.Context, addr string, sg crypto.Signer, node ed25519.PublicKey, knock []byte) (client.Conn, error) {
+	d.mu.Lock()
+	down, locked := d.down, d.locked
+	d.mu.Unlock()
+	if locked {
+		return nil, fmt.Errorf("dial: %w", client.ErrLocked)
+	}
+	if down {
+		return nil, errors.New("offline")
+	}
+	return client.Dial(ctx, addr, sg, node, knock)
+}
+
+// TestAgentDenyTellsServer (P6-11): with the server up, team-deny drops
+// the request and tells the server (Data server "told"); with it down,
+// or the client locked before it could tell it, the deny still drops the
+// request, is audited, and says "not told" (it succeeded locally).
+func TestAgentDenyTellsServer(t *testing.T) {
+	w := newTeamWorld(t)
+	d := &downDial{}
+	w.dials["alice"] = d.dial
+	w.found()
+	w.admit("carol", nil)
+	item := w.put("k", "x")
+	var r1, r2, r3 map[string]string
+	w.do("carol", "team-request", map[string]string{"item": item, "duration": "2h"}, nil, &r1)
+	w.do("carol", "team-request", map[string]string{"item": item, "duration": "3h"}, nil, &r2)
+	w.do("carol", "team-request", map[string]string{"item": item, "duration": "4h"}, nil, &r3)
+	w.sync("alice")
+	var info DenyInfo
+	w.do("alice", "team-deny", map[string]string{"request": r1["request"]}, nil, &info)
+	if info.Server != "told" {
+		t.Fatalf("server up: %+v", info)
+	}
+	d.mu.Lock()
+	d.down = true
+	d.mu.Unlock()
+	info = DenyInfo{}
+	w.do("alice", "team-deny", map[string]string{"request": r2["request"]}, nil, &info)
+	if info.Server != "not told" {
+		t.Fatalf("server down: %+v", info)
+	}
+	d.mu.Lock()
+	d.down, d.locked = false, true
+	d.mu.Unlock()
+	info = DenyInfo{}
+	w.do("alice", "team-deny", map[string]string{"request": r3["request"]}, nil, &info)
+	if info.Server != "not told" {
+		t.Fatalf("locked before the server was told: %+v", info)
+	}
+	if l := w.session("alice").c.Inbox().Requests; len(l) != 0 {
+		t.Fatalf("%d requests left in the inbox", len(l))
+	}
+	if evs := eventsOf(w.eventsLocked("alice"), audit.KindTeamDeny, "deny"); len(evs) != 3 {
+		t.Fatalf("deny audits %+v", evs)
+	}
+}
+
 // tcontent is team item content (items.EncodeContent) with one secret
 // field "value".
 func tcontent(v string) []byte {
@@ -1027,5 +1095,430 @@ func TestTeamEditPromptShowsScope(t *testing.T) {
 	last := ps[len(ps)-1]
 	if !strings.Contains(last, "scope ops]") {
 		t.Fatalf("edit prompt %q does not name the scope", last)
+	}
+}
+
+// staleDial, once armed, keeps the log chain of every head its client
+// accepts at the chain of the first head it sees after arming (re-signed
+// by the server and the witnesses): the records written after it are
+// never covered.
+//
+// proofsFail, when set, answers every ChainProofs request with
+// CodeInternal (armed or not).
+type staleDial struct {
+	f          *servertest.Fixture
+	mu         sync.Mutex
+	armed      bool
+	ref        *chain.Ref
+	proofsFail bool
+}
+
+type staleConn struct {
+	client.Conn
+	d *staleDial
+}
+
+func (c *staleConn) ReadFrame() (uint16, []byte, error) {
+	typ, b, err := c.Conn.ReadFrame()
+	c.d.mu.Lock()
+	defer c.d.mu.Unlock()
+	if err == nil && typ == proto.Resp(proto.TypeChainProofs) && c.d.proofsFail {
+		return proto.TypeError, (&proto.Error{Code: proto.CodeInternal, Msg: "internal"}).Marshal(), nil
+	}
+	if err != nil || typ != proto.Resp(proto.TypeSync) {
+		return typ, b, err
+	}
+	r, derr := proto.UnmarshalSyncResp(b)
+	if !c.d.armed || derr != nil || r.Head == nil || len(r.Head.Head.Chains) == 0 {
+		return typ, b, err
+	}
+	h := r.Head.Head
+	h.Chains = slices.Clone(h.Chains)
+	if c.d.ref == nil {
+		ref := h.Chains[0]
+		c.d.ref = &ref
+	}
+	h.Chains[0] = *c.d.ref
+	ch := c.d.f.SignHead(h)
+	r.Head = &ch
+	return typ, r.Marshal(), nil
+}
+
+func (d *staleDial) dial(ctx context.Context, addr string, sg crypto.Signer, node ed25519.PublicKey, knock []byte) (client.Conn, error) {
+	c, err := client.Dial(ctx, addr, sg, node, knock)
+	if err != nil {
+		return nil, err
+	}
+	return &staleConn{Conn: c, d: d}, nil
+}
+
+func (w *teamWorld) status(name string) TeamStatus {
+	w.t.Helper()
+	var st TeamStatus
+	w.do(name, "team-status", nil, nil, &st)
+	return st
+}
+
+func (w *teamWorld) relock(name string) {
+	w.t.Helper()
+	if err := w.cl[name].Lock(); err != nil {
+		w.t.Fatal(err)
+	}
+	if _, err := w.cl[name].Unlock(pass); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+func eventsOf(evs []audit.Event, kind, decision string) []audit.Event {
+	var out []audit.Event
+	for _, e := range evs {
+		if e.Kind == kind && e.Decision == decision {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// TestAgentReceiptsPersist: alice's receipt of her admission's audit event
+// survives a lock and an unlock; once no head covers it 16 minutes on, it
+// is audited missing once (not at every sync), counted in the status
+// until the next unlock, and gone from the list.
+func TestAgentReceiptsPersist(t *testing.T) {
+	w := newTeamWorld(t)
+	sd := &staleDial{f: w.f}
+	w.dials["alice"] = sd.dial
+	w.found()
+	sd.mu.Lock()
+	sd.armed = true
+	sd.mu.Unlock()
+	w.admit("carol", nil) // alice posts the comparison (PostAudit)
+	if st := w.status("alice"); st.ReceiptsPending != 1 || st.ReceiptsMissing != 0 {
+		t.Fatalf("after the admission: %d pending, %d missing", st.ReceiptsPending, st.ReceiptsMissing)
+	}
+	w.relock("alice")
+	if st := w.status("alice"); st.ReceiptsPending != 1 {
+		t.Fatalf("after an unlock: %d pending", st.ReceiptsPending)
+	}
+	w.f.Advance(16 * time.Minute)
+	w.sync("alice")
+	w.sync("alice")
+	missing := eventsOf(w.env["alice"].events(t), audit.KindTeamSync, "chain-missing")
+	if len(missing) != 1 || !strings.Contains(missing[0].Method, "event") {
+		t.Fatalf("chain-missing events %+v", missing)
+	}
+	if st := w.status("alice"); st.ReceiptsPending != 0 || st.ReceiptsMissing != 1 {
+		t.Fatalf("after the report: %d pending, %d missing", st.ReceiptsPending, st.ReceiptsMissing)
+	}
+	w.relock("alice")
+	w.sync("alice")
+	if n := len(eventsOf(w.env["alice"].events(t), audit.KindTeamSync, "chain-missing")); n != 1 {
+		t.Fatalf("reported %d times after an unlock", n)
+	}
+	if st := w.status("alice"); st.ReceiptsPending != 0 || st.ReceiptsMissing != 0 {
+		t.Fatalf("after an unlock: %d pending, %d missing", st.ReceiptsPending, st.ReceiptsMissing)
+	}
+}
+
+// TestAgentReceiptFailuresPersist (fix round 1, I1): a server that fails
+// every ChainProofs check of alice's covered receipt cannot outlast it by
+// her locks: the failures are counted across the unlocks, and once past
+// the grace the receipt is audited missing.
+func TestAgentReceiptFailuresPersist(t *testing.T) {
+	w := newTeamWorld(t)
+	sd := &staleDial{f: w.f, proofsFail: true}
+	w.dials["alice"] = sd.dial
+	w.found()
+	w.admit("carol", nil) // alice posts the comparison (PostAudit)
+	if st := w.status("alice"); st.ReceiptsPending != 1 {
+		t.Fatalf("after the admission: %d pending", st.ReceiptsPending)
+	}
+	w.f.Advance(server.RepublishAfter) // a head covers the record
+	w.f.CoSign()
+	e := w.env["alice"]
+	fails := func() uint8 {
+		e.srv.mu.Lock()
+		defer e.srv.mu.Unlock()
+		rs := e.srv.team.c.Receipts()
+		if len(rs) != 1 {
+			t.Fatalf("receipts %+v", rs)
+		}
+		return rs[0].Fails
+	}
+	w.sync("alice") // failed checks, within the grace
+	n := fails()
+	w.relock("alice")
+	if n == 0 || fails() != n {
+		t.Fatalf("failed checks %d before the lock, %d after the unlock", n, fails())
+	}
+	w.f.Advance(time.Minute)
+	if n := len(eventsOf(w.env["alice"].events(t), audit.KindTeamSync, "chain-missing")); n != 0 {
+		t.Fatalf("%d chain-missing events within the grace", n)
+	}
+	w.f.Advance(client.ReceiptGrace)
+	w.sync("alice") // the last failure allowed, past the grace
+	if n := len(eventsOf(w.env["alice"].events(t), audit.KindTeamSync, "chain-missing")); n != 1 {
+		t.Fatalf("%d chain-missing events after %d failed checks across unlocks", n, maxReceiptFailures)
+	}
+	if st := w.status("alice"); st.ReceiptsPending != 0 {
+		t.Fatalf("%d pending after the report", st.ReceiptsPending)
+	}
+}
+
+// TestAgentUseReceiptPersisted (fix round 1, I4): the receipt of the
+// team-use event carol posts after a team-get (in the background) is
+// persisted when it is added: a lock right after keeps it.
+func TestAgentUseReceiptPersisted(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	w.admit("carol", nil)
+	item := w.put("db password", "hunter2")
+	w.grant("carol", item, "1h", "")
+	w.sync("carol")
+	before := w.status("carol").ReceiptsPending
+	e := w.env["carol"]
+	done := make(chan struct{})
+	e.srv.mu.Lock()
+	e.srv.teamUseHook = func() { close(done) }
+	e.srv.mu.Unlock()
+	w.do("carol", "team-get", map[string]string{"item": item}, nil, nil)
+	// The team-use event's receipt (posted after the reply; the version's
+	// was noted when carol's grant was made).
+	want := before + 1
+	select { // the background PostAudit and its persist are done
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("team-get's background PostAudit did not finish")
+	}
+	persisted := func() int {
+		e.srv.mu.Lock()
+		defer e.srv.mu.Unlock()
+		it, ok := teamItem(e.srv.v)
+		if !ok {
+			return -1
+		}
+		b := reveal(e.srv.v, it, "receipts")
+		rs, err := client.DecodeReceipts(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(rs)
+	}
+	if n := persisted(); n != want {
+		t.Fatalf("%d receipts persisted, want %d", n, want)
+	}
+	w.relock("carol")
+	if n := w.status("carol").ReceiptsPending; n != want {
+		t.Fatalf("after an unlock: %d pending, want %d", n, want)
+	}
+}
+
+// TestAgentReceiptsUnreadableAudited (fix round 1): receipts the load
+// cannot decode are not dropped silently: the first persist after the
+// unlock audits them ("receipts-dropped") once, and rewrites the field.
+func TestAgentReceiptsUnreadableAudited(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	e := w.env["alice"]
+	e.srv.mu.Lock()
+	cur, ok := teamItem(e.srv.v)
+	err := errNoTeam
+	if ok {
+		err = putInternal(e.srv.v, &cur, teamIdentityName, vault.TypeTeamIdentity, map[string][]byte{"receipts": {9, 9}})
+	}
+	if err == nil {
+		err = saveVault(e.srv.v)
+	}
+	e.srv.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.relock("alice")
+	w.sync("alice")
+	w.relock("alice") // the field was rewritten: not audited again
+	w.sync("alice")
+	if n := len(eventsOf(e.events(t), audit.KindTeamSync, "receipts-dropped")); n != 1 {
+		t.Fatalf("%d receipts-dropped events", n)
+	}
+}
+
+// maxReceiptFailures is the client's count of failed checks before a
+// covered receipt past the grace is missing (client.maxCheckFailures).
+const maxReceiptFailures = 3
+
+// TestAgentRefreshChangeAudited (fix round 1, I2): a change to bob's
+// memberships that a governance op's refresh applies (not a sync) is
+// audited before the anchor past it is persisted (by a put, which does
+// not sync): a lock before the next sync does not lose it, and the sync
+// after the unlock does not repeat it.
+func TestAgentRefreshChangeAudited(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	applied := func() []string {
+		var out []string
+		for _, e := range w.env["bob"].events(t) {
+			if e.Kind == audit.KindTeamLog && e.Action == "applied" {
+				out = append(out, e.Method)
+			}
+		}
+		return out
+	}
+	before := applied()
+	// bob proposes his own role; alice co-signs it: bob does not sync.
+	var p PendingInfo
+	w.do("bob", "team-propose", map[string]string{"change": "scope-admin-add", "scope": "ops", "member": "bob"}, nil, &p)
+	w.do("alice", "team-cosign", map[string]string{"id": p.ID}, nil, nil)
+	w.f.CoSign()
+	// bob's next proposal finds the log moved: it refreshes, applying
+	// his role.
+	w.do("bob", "team-propose", map[string]string{"change": "scope-create", "scope": "dev"}, nil, nil)
+	// A put (no sync) persists the anchor past that entry.
+	w.do("bob", "team-put", map[string]string{"scope": "ops", "name": "n"}, tcontent("v"), nil)
+	w.relock("bob")
+	w.sync("bob")
+	if got := applied()[len(before):]; !slices.Equal(got, []string{"made admin of scope ops"}) {
+		t.Fatalf("applied events %q (before: %q)", got, before)
+	}
+}
+
+// TestAgentMembershipChangeAudited: carol's sync that applies her addition
+// to a group writes one team-log "applied" event naming it.
+func TestAgentMembershipChangeAudited(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	w.admit("carol", nil)
+	before := len(eventsOf(w.env["carol"].events(t), audit.KindTeamLog, ""))
+	w.makeGroup("carol")
+	var applied []audit.Event
+	for _, e := range w.env["carol"].events(t) {
+		if e.Kind == audit.KindTeamLog && e.Action == "applied" && strings.Contains(e.Method, "group") {
+			applied = append(applied, e)
+		}
+	}
+	if len(applied) != 1 || applied[0].Method != "added to group ops/oncall" {
+		t.Fatalf("applied events %+v (%d team-log before)", applied, before)
+	}
+}
+
+// TestAgentAlerts: a stuck-tier alert in the mail (an admin removal that
+// leaves ops's sensitive tier short) is audited at receipt and kept in
+// the inbox across a lock; team-alerts lists it, and team-alerts clear
+// returns it and empties the list, which stays empty after a lock. A
+// member who is not an admin of the scope gets none.
+func TestAgentAlerts(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	w.admit("carol", nil)
+	w.govern("alice", "bob", map[string]string{"change": "scope-admin-add", "scope": "ops", "member": "carol"})
+	w.govern("alice", "bob", map[string]string{"change": "policy-set", "scope": "ops", "tier": "sensitive", "k": "2"})
+	w.govern("alice", "bob", map[string]string{"change": "scope-admin-remove", "scope": "ops", "member": "carol"})
+	alerts := func(name string, args map[string]string) []AlertInfo {
+		var out struct {
+			Alerts []AlertInfo `json:"alerts"`
+		}
+		w.do(name, "team-alerts", args, nil, &out)
+		return out.Alerts
+	}
+	evs := eventsOf(w.env["alice"].events(t), audit.KindTeamAlert, "alert")
+	if len(evs) != 1 || !strings.Contains(evs[0].Method, "rule stuck-tier") || !strings.Contains(evs[0].Method, `scope "ops"`) {
+		t.Fatalf("alert events %+v", evs)
+	}
+	if l := alerts("alice", nil); len(l) != 1 {
+		t.Fatalf("before the lock: %+v", l)
+	}
+	w.relock("alice")
+	w.sync("alice")
+	l := alerts("alice", nil)
+	if len(l) != 1 || l[0].Rule != "stuck-tier" || l[0].Scope != "ops" || l[0].Note != "tier sensitive: 2 admins, needs 3" || l[0].Chain == nil {
+		t.Fatalf("alerts %+v", l)
+	}
+	if l := alerts("carol", nil); len(l) != 0 {
+		t.Fatalf("carol, no longer an admin of ops, has alerts %+v", l)
+	}
+	if l := alerts("alice", map[string]string{"clear": "1"}); len(l) != 1 {
+		t.Fatalf("clear returned %+v", l)
+	}
+	if l := alerts("alice", nil); len(l) != 0 {
+		t.Fatalf("after clear: %+v", l)
+	}
+	w.relock("alice")
+	w.sync("alice")
+	if l := alerts("alice", nil); len(l) != 0 {
+		t.Fatalf("after clear and a lock: %+v", l)
+	}
+	if n := len(eventsOf(w.env["alice"].events(t), audit.KindTeamAlert, "alert")); n != 1 {
+		t.Fatalf("%d alert events, want 1 (not audited again after the lock)", n)
+	}
+}
+
+// TestAgentDecoySetPrompt (P6-13, P6-14): team-decoy-set raises one
+// prompt whose details are the change, the scope, the item and the
+// sequence, one per line; the two admins who run the same command sign
+// the same bytes and the second applies it. team-decoys then lists it,
+// verified and named, team-list marks it for an admin, and a member's
+// team-list leaves it out. A member who is not an admin is refused before
+// any prompt. Unmarking is the next sequence.
+func TestAgentDecoySetPrompt(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	w.admit("carol", nil)
+	item := w.put("bait", "x")
+	w.sync("bob", "carol")
+	args := map[string]string{"item": item, "decoy": "true"}
+	want := []string{"change: mark as decoy", "scope: ops", "item: " + item, "seq: 1"}
+	p := w.preview("alice", "team-decoy-set", args, nil)
+	if !slices.Equal(p.Details, want) {
+		t.Fatalf("details %q, want %q", p.Details, want)
+	}
+	before := w.prompts("alice")
+	var a, b map[string]any
+	w.shown("alice", "team-decoy-set", args, nil, p, &a)
+	if n := w.prompts("alice") - before; n != 1 || a["applied"] != false || a["have"] != float64(1) {
+		t.Fatalf("%d prompts; alice's answer %+v", n, a)
+	}
+	if pb := w.preview("bob", "team-decoy-set", args, nil); !slices.Equal(pb.Details, want) {
+		t.Fatalf("bob's details %q", pb.Details)
+	} else {
+		w.shown("bob", "team-decoy-set", args, nil, pb, &b)
+	}
+	if b["applied"] != true || b["seq"] != float64(1) {
+		t.Fatalf("bob's answer %+v", b)
+	}
+	var ds []DecoyInfo
+	w.do("alice", "team-decoys", map[string]string{"scope": "ops"}, nil, &ds)
+	if len(ds) != 1 || ds[0].Item != item || ds[0].Name != "bait" || !ds[0].Decoy || ds[0].Pending || ds[0].Unverified != "" || ds[0].Have != 2 {
+		t.Fatalf("decoys %+v", ds)
+	}
+	var l []TeamItemInfo
+	w.do("alice", "team-list", nil, nil, &l)
+	if len(l) != 1 || !l[0].Decoy {
+		t.Fatalf("admin's list %+v", l)
+	}
+	w.do("carol", "team-list", nil, nil, &l)
+	if len(l) != 0 {
+		t.Fatalf("member's list %+v", l)
+	}
+	n := w.prompts("carol")
+	for _, op := range []string{"team-decoy-set", "team-preview"} {
+		a := map[string]string{"item": item, "decoy": "false"}
+		if op == "team-preview" {
+			a["op"] = "team-decoy-set"
+		}
+		if _, err := w.cl["carol"].Team(op, a, nil, nil); err == nil || !strings.Contains(err.Error(), "admin") {
+			t.Fatalf("a member's %s: %v", op, err)
+		}
+	}
+	if _, err := w.cl["carol"].Team("team-decoys", nil, nil, &ds); err != nil || len(ds) != 0 {
+		t.Fatalf("a member's team-decoys: %+v %v", ds, err)
+	}
+	if w.prompts("carol") != n {
+		t.Fatal("a member was prompted")
+	}
+	// Unmarking: the next sequence.
+	un := map[string]string{"item": item, "decoy": "false"}
+	if p := w.preview("bob", "team-decoy-set", un, nil); !slices.Equal(p.Details, []string{"change: unmark decoy", "scope: ops", "item: " + item, "seq: 2"}) {
+		t.Fatalf("unmark details %q", p.Details)
+	}
+	if _, err := w.cl["bob"].Team("team-decoy-set", args, nil, nil); err == nil || !strings.Contains(err.Error(), "changes nothing") {
+		t.Fatalf("marking a decoy again: %v", err)
 	}
 }

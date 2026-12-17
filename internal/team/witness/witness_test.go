@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"coffer/internal/team/chain"
 	"coffer/internal/team/identity"
 	"coffer/internal/team/knock"
 	"coffer/internal/team/merkle"
@@ -159,6 +161,9 @@ type fake struct {
 	publish bool
 	// failAlarm makes the Alarm request fail.
 	failAlarm bool
+	// chain, if set, are the leaves of the node's shard chain: the head
+	// carries its reference and ChainProofs serves its proofs.
+	chain [][32]byte
 
 	cand   *teamlog.CoSigned
 	cosigs []wire.Signed
@@ -187,6 +192,9 @@ func (f *fake) head() teamlog.CoSigned {
 	}
 	h := teamlog.TreeHead{TeamID: f.tm.st.TeamID, GenesisHash: f.tm.st.GenesisHash,
 		Size: uint64(len(es)), Root: merkle.Root(ls), Time: f.now().Unix()}
+	if f.chain != nil {
+		h.Chains = []chain.Ref{{Shard: chain.LogChainID(f.tm.st.TeamID), Size: uint64(len(f.chain)), Root: merkle.Root(f.chain)}}
+	}
 	if f.tamper != nil {
 		f.tamper(&h)
 	}
@@ -250,6 +258,20 @@ func (f *fake) handle(typ uint16, body []byte) (uint16, []byte) {
 		var out proto.Proofs
 		if r.OldSize > 0 {
 			p, err := merkle.ConsistencyProof(r.OldSize, ls)
+			if err != nil {
+				return perr(proto.CodeNotFound, err.Error())
+			}
+			out.Consistency = p
+		}
+		return proto.Resp(typ), out.Marshal()
+	case proto.TypeChainProofs:
+		r, err := proto.UnmarshalChainProofsReq(body)
+		if err != nil || r.Shard != chain.LogChainID(f.tm.st.TeamID) || r.Size > uint64(len(f.chain)) {
+			return perr(proto.CodeNotFound, "chain size")
+		}
+		var out proto.ChainProofs
+		if r.OldSize > 0 {
+			p, err := merkle.ConsistencyProof(r.OldSize, f.chain[:r.Size])
 			if err != nil {
 				return perr(proto.CodeNotFound, err.Error())
 			}
@@ -537,7 +559,7 @@ func TestWitnessRefusesRuleBreak(t *testing.T) {
 		t.Fatalf("alarm entry evidence: %v %d %x", a.HasEntry, a.EntryIndex, a.EntryHash)
 	}
 	seen, err := proto.UnmarshalCoSigned(a.Seen)
-	if err != nil || seen.Head.Size != 2 || seen.Head != f.cand.Head {
+	if err != nil || seen.Head.Size != 2 || !seen.Head.Equal(f.cand.Head) {
 		t.Fatalf("alarm seen head: %v %+v", err, seen.Head)
 	}
 	if err := seen.Server.Verify(pubOf(tm.node)); err != nil {
@@ -1299,5 +1321,164 @@ func TestRunRetriesAlarmDelivery(t *testing.T) {
 	defer mu.Unlock()
 	if tries < 2 {
 		t.Fatalf("%d delivery attempts", tries)
+	}
+}
+
+// chainLeaves returns n distinct chain leaves, tagged so that two calls
+// with another tag differ.
+func chainLeaves(tag string, n int) [][32]byte {
+	out := make([][32]byte, n)
+	for i := range out {
+		out[i] = merkle.LeafHash([]byte(fmt.Sprintf("%s record %d", tag, i)))
+	}
+	return out
+}
+
+// TestWitnessChainForkAlarms: after the witness co-signed chain size 2,
+// a chain whose record 1 was rewritten (now at size 3) raises "chain
+// fork"; a chain shrunk to 1 raises "chain rollback"; a reference with an
+// id that is not a known chain id of the team raises the alarm too. The
+// log does not change: the chain is checked on every candidate.
+func TestWitnessChainForkAlarms(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		after func(f *fake)
+		want  string
+	}{
+		{"rewritten record", func(f *fake) {
+			f.chain = append([][32]byte{f.chain[0]}, chainLeaves("other", 2)...)
+		}, "chain fork"},
+		{"second root at the same size", func(f *fake) {
+			f.chain = [][32]byte{f.chain[0], chainLeaves("other", 1)[0]}
+		}, "chain fork"},
+		{"shrunk", func(f *fake) { f.chain = f.chain[:1] }, "chain rollback"},
+		{"shard gone", func(f *fake) {
+			f.chain = nil
+		}, "chain rollback"},
+		{"unknown chain id", func(f *fake) {
+			f.tamper = func(h *teamlog.TreeHead) { h.Chains[0].Shard[0] ^= 1 }
+		}, "unknown chain"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			wk := newKey(t)
+			tm := newTeam(t, 1, pubOf(wk))
+			tm.scope("ops")
+			w := openWitness(t, t.TempDir(), wk, tm)
+			f := newFake(t, tm)
+			f.chain = chainLeaves("chain", 2)
+			if err := step(t, w, f); err != nil || len(f.cosigs) != 1 {
+				t.Fatalf("size 2: %v, %d co-signatures", err, len(f.cosigs))
+			}
+			c.after(f)
+			requireAlarm(t, step(t, w, f), f, w, 1, wk, c.want)
+		})
+	}
+}
+
+// TestWitnessChainOtherGrowthError (N2): a growth check error that is
+// neither a rollback nor a fork raises the alarm with a generic reason,
+// never "chain fork".
+func TestWitnessChainOtherGrowthError(t *testing.T) {
+	wk := newKey(t)
+	tm := newTeam(t, 1, pubOf(wk))
+	w := openWitness(t, t.TempDir(), wk, tm)
+	f := newFake(t, tm)
+	f.chain = chainLeaves("chain", 2)
+	if err := step(t, w, f); err != nil || len(f.cosigs) != 1 {
+		t.Fatalf("size 2: %v, %d co-signatures", err, len(f.cosigs))
+	}
+	defer func(g func(prev, next teamlog.TreeHead) error) { checkChainGrowth = g }(checkChainGrowth)
+	checkChainGrowth = func(prev, next teamlog.TreeHead) error { return errors.New("injected") }
+	err := step(t, w, f)
+	requireAlarm(t, err, f, w, 1, wk, "chain check failed")
+	if strings.Contains(err.Error(), "chain fork") {
+		t.Fatalf("alarm %q says chain fork", err)
+	}
+}
+
+// TestWitnessChainGrowsFake: against the scripted server, the chain grows
+// 0 -> 2 -> 5 with the log unchanged; the witness asks for a consistency
+// proof only from a non-empty chain and co-signs each head.
+func TestWitnessChainGrowsFake(t *testing.T) {
+	wk := newKey(t)
+	tm := newTeam(t, 1, pubOf(wk))
+	w := openWitness(t, t.TempDir(), wk, tm)
+	f := newFake(t, tm)
+	all := chainLeaves("chain", 5)
+	for i, n := range []int{0, 2, 5} {
+		f.chain = all[:n:n]
+		f.reqs = nil
+		if err := step(t, w, f); err != nil || len(f.cosigs) != i+1 {
+			t.Fatalf("size %d: %v, %d co-signatures", n, err, len(f.cosigs))
+		}
+		if asked := f.sent(proto.TypeChainProofs); asked != (n == 5) {
+			t.Fatalf("size %d: chain proofs asked %v", n, asked)
+		}
+		checkSig(t, f.cosigs[i], wk, f.cand.Head)
+	}
+}
+
+// TestWitnessChainRestartThenShrink: the witness co-signs chain size 2,
+// is closed and opened again from its directory, and then sees the chain
+// shrunk to 1: the chain refs of its persisted head still hold, and it
+// raises "chain rollback".
+func TestWitnessChainRestartThenShrink(t *testing.T) {
+	wk := newKey(t)
+	tm := newTeam(t, 1, pubOf(wk))
+	dir := t.TempDir()
+	w := openWitness(t, dir, wk, tm)
+	f := newFake(t, tm)
+	f.chain = chainLeaves("chain", 2)
+	if err := step(t, w, f); err != nil || len(f.cosigs) != 1 {
+		t.Fatalf("size 2: %v, %d co-signatures", err, len(f.cosigs))
+	}
+	w.Close()
+	w = openWitness(t, dir, wk, tm)
+	f.chain = f.chain[:1]
+	requireAlarm(t, step(t, w, f), f, w, 1, wk, "chain rollback")
+}
+
+// TestWitnessRefusesEmergencyStop (P6-1): an emergency stop or its undoing
+// in the server's log, though signed by both team admins, breaks a rule
+// (it needs security keys): the witness raises the alarm and co-signs
+// nothing. One in the witness's own log does not replay: it does not
+// start.
+func TestWitnessRefusesEmergencyStop(t *testing.T) {
+	for _, k := range []teamlog.Kind{teamlog.KindEmergencyStop, teamlog.KindEmergencyResume} {
+		wk := newKey(t)
+		tm := newTeam(t, 1, pubOf(wk))
+		w := openWitness(t, t.TempDir(), wk, tm)
+		f := newFake(t, tm)
+		if err := step(t, w, f); err != nil {
+			t.Fatal(err)
+		}
+		bad := mkEntry(k, teamlog.EmergencyStop{Header: tm.header()}.Marshal(), tm.f1, tm.f2)
+		f.serve = append(slices.Clone(tm.entries), bad.Marshal())
+		requireAlarm(t, step(t, w, f), f, w, 1, wk, "security keys")
+	}
+
+	wk := newKey(t)
+	tm := newTeam(t, 1, pubOf(wk))
+	dir := t.TempDir()
+	w := openWitness(t, dir, wk, tm)
+	tm.scope("ops")
+	if err := step(t, w, newFake(t, tm)); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	st, err := teamlog.Replay([]teamlog.Entry{mustEntry(t, tm.entries[0])})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := mkEntry(teamlog.KindEmergencyStop, teamlog.EmergencyStop{Header: teamlog.Header{TeamID: st.TeamID, Seq: st.Seq, Prev: st.LastHash,
+		Proposer: kid(tm.f1)}}.Marshal(), tm.f1, tm.f2)
+	if err := os.WriteFile(filepath.Join(dir, logDir, fmt.Sprintf("%020d", 1)), bad.Marshal(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if w2, err := New(dir, wk); err == nil || !strings.Contains(err.Error(), "security keys") {
+		if err == nil {
+			w2.Close()
+		}
+		t.Fatalf("a local log holding an emergency stop: %v", err)
 	}
 }
