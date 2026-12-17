@@ -111,15 +111,6 @@ var (
 	memberReqCap = MaxRequestsPerMember
 )
 
-// SetPendingCapForTest sets the pending-grant cap to n, for tests of other
-// packages that would otherwise store MaxPendingGrants grants to reach it,
-// and returns a func restoring the cap. Never call it outside a test.
-func SetPendingCapForTest(n int) (restore func()) {
-	old := pendingCap
-	pendingCap = n
-	return func() { pendingCap = old }
-}
-
 // ErrMemberRequests: the requester holds MaxRequestsPerMember stored
 // requests already.
 var ErrMemberRequests = fmt.Errorf("%w: too many stored requests from this member", ErrFull)

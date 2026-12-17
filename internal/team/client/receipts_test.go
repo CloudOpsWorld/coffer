@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,6 +30,8 @@ type chainTap struct {
 	items      atomic.Pointer[func(r *proto.ItemList)]
 	sync       atomic.Pointer[func(r *proto.SyncResp)]
 	proofs     atomic.Pointer[func(r *proto.ChainProofs)]
+	// proofHook, when set, runs as each ChainProofs answer arrives.
+	proofHook atomic.Pointer[func()]
 }
 
 func (ct *chainTap) dial(ctx context.Context, addr string, s crypto.Signer, node ed25519.PublicKey, knock []byte) (Conn, error) {
@@ -71,6 +74,9 @@ func (t *tapped) ReadFrame() (uint16, []byte, error) {
 			}
 		}
 	case proto.Resp(proto.TypeChainProofs):
+		if f := t.ct.proofHook.Load(); f != nil && *f != nil {
+			(*f)()
+		}
 		if t.ct.proofsFail.Load() {
 			return proto.TypeError, (&proto.Error{Code: proto.CodeInternal, Msg: "internal"}).Marshal(), nil
 		}
@@ -338,6 +344,98 @@ func TestReceiptsScopeLeft(t *testing.T) {
 	}
 }
 
+// TestReceiptScopeRemovalNotCoSigned (fix round 1, concern 3): carol's
+// removal from scope ops, applied by the server but not yet co-signed,
+// does not make the server hide the record of the version she fetched:
+// it judges her read rights at the co-signed head she checks against, so
+// her sync confirms the receipt instead of reporting it missing.
+func TestReceiptScopeRemovalNotCoSigned(t *testing.T) {
+	tm, _ := receiptTeam(t)
+	tm.scope("dev") // carol stays a member, in dev
+	pub := tm.pubs["carol"]
+	tm.govern("alice", "bob", teamlog.KindMemberAdd, func(h teamlog.Header) []byte {
+		return teamlog.MemberAdd{Header: h, Member: pub, Name: "carol", Scope: "dev"}.Marshal()
+	})
+	item := tm.put(items.TierStandard, "s3cret")
+	carol := tm.cl["carol"]
+	if _, err := carol.Version(ctx(t), item); err != nil {
+		t.Fatal(err)
+	}
+	tm.cover()
+	tm.f.CoSign() // a co-signed head covers the record; carol is in ops there
+	key := tm.kid("carol")
+	tm.sync("alice")
+	pc, err := tm.cl["alice"].Propose(ctx(t), teamlog.KindMemberRemove, func(h teamlog.Header) []byte {
+		return teamlog.MemberRemove{Header: h, Key: key, Scope: "ops"}.Marshal()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tm.sync("bob")
+	ps, err := tm.cl["bob"].Pending(ctx(t))
+	if err != nil || len(ps) != 1 || ps[0].ID != pc.ID {
+		t.Fatalf("pending: %v %v", ps, err)
+	}
+	if _, err := tm.cl["bob"].CoSign(ctx(t), ps[0]); err != nil {
+		t.Fatal(err)
+	}
+	// Applied, not co-signed (no f.CoSign; no time passes, so no
+	// witness round): a record the server leaves out is missing at once.
+	r := tm.sync("carol")
+	if len(r.Missing) != 0 || r.Confirmed != 1 {
+		t.Fatalf("confirmed %d, missing %+v", r.Confirmed, r.Missing)
+	}
+}
+
+// TestReceiptAuthorKeptAfterScopeLeft (fix round 1): the server shows an
+// author its version's record whatever its scopes, so carol's receipt of
+// a version she wrote is not dropped when she leaves the scope: it is
+// confirmed.
+func TestReceiptAuthorKeptAfterScopeLeft(t *testing.T) {
+	tm, ct := receiptTeam(t)
+	tm.scope("dev")
+	pub := tm.pubs["carol"]
+	tm.govern("alice", "bob", teamlog.KindMemberAdd, func(h teamlog.Header) []byte {
+		return teamlog.MemberAdd{Header: h, Member: pub, Name: "carol", Scope: "dev"}.Marshal()
+	})
+	key := tm.kid("carol")
+	admin := func(kind teamlog.Kind) {
+		tm.govern("alice", "bob", kind, func(h teamlog.Header) []byte {
+			return teamlog.ScopeAdminChange{Header: h, Scope: "ops", Key: key}.Marshal()
+		})
+	}
+	admin(teamlog.KindScopeAdminAdd) // to write in ops
+	carol := tm.cl["carol"]
+	// No head covers the record until carol has left ops.
+	tm.staleChain(ct, logRef(tm.headOf("carol"), tm.teamID))
+	item, _, err := carol.PutVersion(ctx(t), "ops", "hers", items.TierStandard, content("s3cret"), nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := carol.Version(ctx(t), item); err != nil {
+		t.Fatal(err)
+	}
+	if rs := carol.Receipts(); len(rs) != 1 || rs[0].Scope != "" {
+		t.Fatalf("receipts %+v", rs)
+	}
+	admin(teamlog.KindScopeAdminRemove)
+	tm.govern("alice", "bob", teamlog.KindMemberRemove, func(h teamlog.Header) []byte {
+		return teamlog.MemberRemove{Header: h, Key: key, Scope: "ops"}.Marshal()
+	})
+	if _, _, ok := carol.Member(key); !ok || len(carol.Receipts()) != 1 {
+		t.Fatalf("after leaving ops: member %v, receipts %+v", ok, carol.Receipts())
+	}
+	ct.sync.Store(nil)
+	tm.cover()
+	r := tm.sync("carol")
+	tm.mu.Lock()
+	missing := len(tm.missing["carol"])
+	tm.mu.Unlock()
+	if r.Confirmed != 1 || missing != 0 {
+		t.Fatalf("confirmed %d, missing %d (receipts %+v)", r.Confirmed, missing, carol.Receipts())
+	}
+}
+
 // changed reports whether name's last syncs listed line among Changes
 // (tracked by trackChanges).
 func (tm *team) changed(name, line string) bool {
@@ -366,6 +464,52 @@ func TestReceiptChanges(t *testing.T) {
 	}
 	if len(r.Changes) != 0 {
 		t.Fatalf("replayed changes %q", r.Changes)
+	}
+}
+
+// TestReceiptMissingKeptUntilForgotten (fix round 1, I3): a receipt a
+// sync reports missing stays listed, and is reported again, until the
+// agent forgets it (once audited); a membership change likewise stays
+// pending until forgotten.
+func TestReceiptMissingKeptUntilForgotten(t *testing.T) {
+	tm, ct := receiptTeam(t)
+	h, _ := tm.cl["carol"].Head()
+	tm.staleChain(ct, logRef(h.Head, tm.teamID))
+	ev := tm.postEvent("carol", "late")
+	tm.f.Advance(16 * time.Minute)
+	carol := tm.cl["carol"]
+	for i := range 2 {
+		r, err := carol.Sync(ctx(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(r.Missing) != 1 || r.Missing[0] != ev || len(carol.Receipts()) != 1 {
+			t.Fatalf("sync %d (not forgotten): missing %+v, receipts %+v", i, r.Missing, carol.Receipts())
+		}
+	}
+	carol.ForgetReceipts([]Receipt{ev})
+	if rs := carol.Receipts(); len(rs) != 0 {
+		t.Fatalf("forgotten receipts listed: %+v", rs)
+	}
+	if r, _ := carol.Sync(ctx(t)); r == nil || len(r.Missing) != 0 {
+		t.Fatalf("reported after it was forgotten: %+v", r)
+	}
+
+	gt, _ := groupTeam(t)
+	gt.groupChange(false, []string{"m1"}, nil)
+	m1 := gt.cl["m1"]
+	for i := range 2 {
+		r, err := m1.Sync(ctx(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(r.Changes, []string{"added to group ops/oncall"}) || !slices.Equal(m1.PendingChanges(), r.Changes) {
+			t.Fatalf("sync %d (not forgotten): changes %q, pending %q", i, r.Changes, m1.PendingChanges())
+		}
+	}
+	m1.ForgetChanges(1)
+	if r, err := m1.Sync(ctx(t)); err != nil || len(r.Changes) != 0 || len(m1.PendingChanges()) != 0 {
+		t.Fatalf("after forgetting: %+v %v", r, err)
 	}
 }
 
@@ -413,7 +557,8 @@ func TestReceiptsBounded(t *testing.T) {
 func TestReceiptsCodec(t *testing.T) {
 	rs := []Receipt{
 		{Index: 7, Kind: chain.KindEvent, Digest: [32]byte{1}, Made: 100},
-		{Index: 9, Kind: chain.KindVersion, Digest: [32]byte{2}, Item: [16]byte{3}, V: 4, Made: -1, Scope: "ops"},
+		{Index: 9, Kind: chain.KindVersion, Digest: [32]byte{2}, Item: [16]byte{3}, V: 4, Made: -1, Scope: "ops", Fails: 2},
+		{Index: 10, Kind: chain.KindVersion, Scope: strings.Repeat("s", proto.MaxScope), Fails: 255}, // an item scope's cap
 	}
 	b := EncodeReceipts(rs)
 	got, err := DecodeReceipts(b)
@@ -481,11 +626,67 @@ func TestReceiptProofsAlwaysFail(t *testing.T) {
 	}
 	tm.f.Advance(ReceiptGrace)
 	r := tm.sync("carol")
-	if len(r.Missing) != 2 || !slices.Contains(r.Missing, ev) || !slices.Contains(r.Missing, late) {
+	var ids []Receipt
+	for _, m := range r.Missing {
+		ids = append(ids, m.id())
+	}
+	if len(ids) != 2 || !slices.Contains(ids, ev) || !slices.Contains(ids, late) {
 		t.Fatalf("past the grace: missing %+v (want %+v and %+v)", r.Missing, ev, late)
 	}
 	if n := len(tm.cl["carol"].Receipts()); n != 0 {
 		t.Fatalf("%d receipts left", n)
+	}
+}
+
+// TestReceiptFailuresPersisted (fix round 1, I1): the failed checks of a
+// covered receipt are kept in the receipt, so a new client from the
+// persisted receipts (a lock and an unlock) goes on counting: past the
+// grace, the next failure reports it missing.
+func TestReceiptFailuresPersisted(t *testing.T) {
+	tm, ct := receiptTeam(t)
+	ev := tm.postEvent("carol", "covered")
+	tm.cover()
+	ct.proofsFail.Store(true)
+	carol := tm.cl["carol"]
+	for i := range maxCheckFailures - 1 {
+		tm.f.Advance(time.Minute)
+		if r := tm.sync("carol"); len(r.Missing) != 0 {
+			t.Fatalf("sync %d: missing %+v", i, r.Missing)
+		}
+	}
+	b := EncodeReceipts(carol.Receipts())
+	rs, err := DecodeReceipts(b)
+	if err != nil || len(rs) != 1 || int(rs[0].Fails) != maxCheckFailures-1 {
+		t.Fatalf("persisted %+v, %v", rs, err)
+	}
+	again := tm.extra("carol", carol.Anchor())
+	again.SetReceipts(rs)
+	tm.f.Advance(ReceiptGrace)
+	r, err := again.Sync(ctx(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Missing) != 1 || r.Missing[0].id() != ev.id() {
+		t.Fatalf("after the unlock: missing %+v", r.Missing)
+	}
+}
+
+// TestReceiptCancelNotFailure (fix round 1): a sync whose ctx is cancelled
+// while it checks counts no failed check.
+func TestReceiptCancelNotFailure(t *testing.T) {
+	tm, ct := receiptTeam(t)
+	tm.postEvent("carol", "covered")
+	tm.cover()
+	carol := tm.cl["carol"]
+	cctx, cancel := context.WithCancel(ctx(t))
+	fn := func() { cancel() }
+	ct.proofHook.Store(&fn)
+	ct.proofsFail.Store(true) // the answer after the cancel is a failure
+	if _, err := carol.Sync(cctx); err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("sync: %v", err)
+	}
+	if rs := carol.Receipts(); len(rs) != 1 || rs[0].Fails != 0 {
+		t.Fatalf("receipts after a cancelled check %+v", rs)
 	}
 }
 

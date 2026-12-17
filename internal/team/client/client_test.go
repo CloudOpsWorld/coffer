@@ -146,6 +146,9 @@ func (tm *team) sync(name string) *SyncResult {
 	tm.changes[name] = append(tm.changes[name], r.Changes...)
 	tm.missing[name] = append(tm.missing[name], r.Missing...)
 	tm.mu.Unlock()
+	// As the agent does once it has audited them.
+	tm.cl[name].ForgetChanges(len(r.Changes))
+	tm.cl[name].ForgetReceipts(r.Missing)
 	if err := tm.cl[name].Ack(ctx(tm.t), r.Next); err != nil {
 		tm.t.Fatalf("%s ack: %v", name, err)
 	}

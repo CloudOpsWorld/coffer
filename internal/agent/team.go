@@ -94,6 +94,10 @@ type teamSession struct {
 	// receiptsMissing counts the receipts reported missing since the
 	// unlock (SyncResult.Missing, each audited once).
 	receiptsMissing int
+	// receiptsLost is why the persisted receipts could not be read at the
+	// load ("" if they could): audited at the first persist, before it
+	// writes the field again.
+	receiptsLost string
 	// persisted is a digest of the identity item's mutable fields as last
 	// written, and changed whether the vault needs saving after the last
 	// persist (B10): it wrote something, or an earlier write is not saved
@@ -248,10 +252,14 @@ func (s *Server) loadTeamLocked() (*teamSession, error) {
 		secmem.Wipe(nb)
 	}
 	// The chain records of this member's actions still to check (P6-6);
-	// undecodable ones are dropped (nothing to check them against).
+	// undecodable ones are dropped (nothing to check them against), which
+	// the first persist audits (receiptsLost).
 	rb := reveal(v, it, "receipts")
-	receipts, _ := client.DecodeReceipts(rb)
+	receipts, rerr := client.DecodeReceipts(rb)
 	secmem.Wipe(rb)
+	if rerr != nil {
+		ts.receiptsLost = rerr.Error()
+	}
 	for _, gi := range v.Items() {
 		if gi.Type != vault.TypeTeamGrant {
 			continue
@@ -805,6 +813,10 @@ func putInternal(v *vault.Vault, cur *vault.Item, name string, typ vault.ItemTyp
 // others: every grant and every removal is still attempted, a failed one
 // is retried at the next persist, and the failures are returned together.
 // Only a missing or changed identity item stops it before any write.
+//
+// It first audits what the anchor it writes moves past (auditPendingLocked):
+// a failed audit stops it before any write, so the vault keeps the older
+// anchor and the next unlock replays (and audits) those entries again.
 func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 	cur, ok := teamItem(v)
 	if !ok {
@@ -813,6 +825,12 @@ func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 	c := ts.c
 	if !sameIdentity(v, cur, ts.itemID, c.Keys().Public().Sign) {
 		return errIdentityChanged
+	}
+	// The anchor is read before the audit: a refresh landing in between
+	// (it runs without s.mu) adds changes this write is not past yet.
+	anchor := c.Anchor()
+	if err := s.auditPendingLocked(ts); err != nil {
+		return err
 	}
 	defer func() {
 		if ts.changed {
@@ -830,7 +848,7 @@ func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 	receipts := c.Receipts()
 	defer secmem.Wipe(names)
 	vals := map[string][]byte{
-		"anchor":        b64(c.Anchor().Marshal()),
+		"anchor":        b64(anchor.Marshal()),
 		"knock-key":     b64(knock),
 		"knock-created": []byte(strconv.FormatInt(created, 10)),
 	}
@@ -846,7 +864,7 @@ func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 	} else if _, ok := cur.Field("receipts"); ok {
 		clear = append(clear, "receipts")
 	}
-	if c.Anchor().Size == 0 {
+	if anchor.Size == 0 {
 		delete(vals, "anchor")
 	}
 	h := sha256.New()
@@ -988,12 +1006,15 @@ func (s *Server) teamSyncNow(ctx context.Context, ts *teamSession, r *policy.Req
 				if len(ts.rerequest) > maxRerequest {
 					ts.rerequest = ts.rerequest[len(ts.rerequest)-maxRerequest:]
 				}
-				// Audited before the receipts are persisted without them:
-				// a failed audit leaves them in the vault, to be reported
-				// after the next unlock.
-				if aerr := s.auditSyncChain(r, res); aerr != nil {
+				// The missing receipts leave the client's list only once
+				// audited: a failed audit keeps them (in the vault too), to
+				// be reported by the next sync. The membership changes are
+				// audited by teamPersistLocked, before the anchor past them
+				// is written.
+				if aerr := s.auditMissing(r, res.Missing); aerr != nil {
 					return aerr
 				}
+				ts.c.ForgetReceipts(res.Missing)
 				ts.receiptsMissing += len(res.Missing)
 			}
 			if perr := s.teamPersistLocked(v, ts); perr != nil {
@@ -1044,13 +1065,12 @@ func (s *Server) teamSyncNow(ctx context.Context, ts *teamSession, r *policy.Req
 	return last, nil
 }
 
-// auditSyncChain audits what a sync found about this member (s.mu held):
-// each receipt reported missing (P6-6: the server answered for a record
-// of this member's action that the co-signed chain does not hold) as
-// KindTeamSync "chain-missing", and each change the log made to its
-// memberships and roles as KindTeamLog "applied".
-func (s *Server) auditSyncChain(r *policy.Requester, res *client.SyncResult) error {
-	for _, m := range res.Missing {
+// auditMissing audits each receipt a sync reported missing (P6-6: the
+// server answered for a record of this member's action that the
+// co-signed chain does not hold) as KindTeamSync "chain-missing". s.mu
+// held.
+func (s *Server) auditMissing(r *policy.Requester, missing []client.Receipt) error {
+	for _, m := range missing {
 		e := event(audit.KindTeamSync, r)
 		e.Decision = "chain-missing"
 		e.Method = fmt.Sprintf("chain record %d (%s) of this member's action is missing from the co-signed chain: the server did not keep it; tell your team admins",
@@ -1064,12 +1084,32 @@ func (s *Server) auditSyncChain(r *policy.Requester, res *client.SyncResult) err
 			return err
 		}
 	}
-	for _, c := range res.Changes {
-		e := event(audit.KindTeamLog, r)
+	return nil
+}
+
+// auditPendingLocked audits, before teamPersistLocked writes the anchor:
+// each change the log entries a sync or a refresh applied made to this
+// member's memberships and roles (client.PendingChanges), as KindTeamLog
+// "applied", each forgotten once audited, so that a lock before the next
+// sync loses none (the anchor in the vault is past their entries only
+// once they are audited); and receipts the load could not read. s.mu held.
+func (s *Server) auditPendingLocked(ts *teamSession) error {
+	if ts.receiptsLost != "" {
+		e := event(audit.KindTeamSync, nil)
+		e.Decision = "receipts-dropped"
+		e.Method = hw.CleanText("the chain records of this member's actions still to check could not be read and are no longer checked: " + ts.receiptsLost)
+		if err := s.appendKeyed(e); err != nil {
+			return err
+		}
+		ts.receiptsLost = ""
+	}
+	for _, c := range ts.c.PendingChanges() {
+		e := event(audit.KindTeamLog, nil)
 		e.Decision, e.Action, e.Method = "allow", "applied", hw.CleanText(c)
 		if err := s.appendKeyed(e); err != nil {
 			return err
 		}
+		ts.c.ForgetChanges(1)
 	}
 	return nil
 }
@@ -3926,8 +3966,18 @@ func (s *Server) opTeamGet(ctx context.Context, r policy.Requester, q *Request) 
 	go func() {
 		pctx, cancel := context.WithTimeout(context.Background(), client.RequestTimeout)
 		defer cancel()
-		_ = ts.c.PostAudit(pctx, client.AuditEvent{Kind: audit.KindTeamUse, ItemID: item, GrantID: o.GrantID, V: o.V,
-			Time: ts.c.Now().Unix(), Detail: action})
+		if ts.c.PostAudit(pctx, client.AuditEvent{Kind: audit.KindTeamUse, ItemID: item, GrantID: o.GrantID, V: o.V,
+			Time: ts.c.Now().Unix(), Detail: action}) != nil {
+			return
+		}
+		// Its receipt is persisted now (P6-6), not at the next sync: a
+		// lock before it would lose the check of the record.
+		_ = s.teamCommit(ts, closes, func(v *vault.Vault) error {
+			if err := s.teamPersistLocked(v, ts); err != nil {
+				return err
+			}
+			return teamSaveLocked(v, ts)
+		})
 	}()
 	return Response{OK: true, Data: mustJSON(map[string]string{"name": o.Name, "v": strconv.FormatUint(o.V, 10)}), Secret: secret}
 }

@@ -19,8 +19,15 @@ import (
 // checks each one against the co-signed chain until it is confirmed or
 // reported missing. Made is this computer's clock at the action, in Unix
 // seconds. Scope is a version's scope as its signed version gives it
-// (never the server's unsigned metadata), "" for an event or when not
-// known: only it decides that the member left the scope (F27).
+// (never the server's unsigned metadata): only it decides that the member
+// left the scope (F27). It is "" for an event, for a version this member
+// wrote (the server shows an author its version's record whatever its
+// scopes, canRead's actor rule) and when not known; such a receipt is
+// never dropped for a scope. Fails counts the checks of it that failed
+// (failedCheck); it is persisted with the receipt, so a server that fails
+// every check cannot outlast it by a lock and an unlock.
+//
+// A receipt is identified by its fields but Fails (id).
 type Receipt struct {
 	Index  uint64
 	Kind   chain.Kind
@@ -29,7 +36,11 @@ type Receipt struct {
 	V      uint64
 	Made   int64
 	Scope  string
+	Fails  uint8
 }
+
+// id is r without its failure count: what identifies it.
+func (r Receipt) id() Receipt { r.Fails = 0; return r }
 
 // MaxReceipts caps the receipts kept: past it the oldest is dropped, and
 // the first drop is reported (an Event, once per client).
@@ -43,6 +54,7 @@ const ReceiptGrace = 15 * time.Minute
 // server refused ChainProofs with CodeInternal or CodeUnavailable, or the
 // connection broke) before, once past ReceiptGrace, it is reported
 // missing: a server cannot keep a record unchecked for ever by failing.
+// The count is kept in the receipt, across locks.
 const maxCheckFailures = 3
 
 // maxPathBytes is the server's bound on one encoded Merkle path (its count
@@ -115,34 +127,40 @@ func (c *Client) capReceiptsLocked() func() {
 	}
 }
 
-// removeReceipts drops the receipts of done from the list, by value: a
-// receipt added meanwhile stays.
-func (c *Client) removeReceipts(done []Receipt) {
+// ForgetReceipts drops the receipts of done (by id: a receipt added
+// meanwhile stays). The agent calls it with SyncResult.Missing once it
+// has audited them: until then a missing receipt stays listed, persisted,
+// and is reported again by the next Sync.
+func (c *Client) ForgetReceipts(done []Receipt) {
 	if len(done) == 0 {
 		return
 	}
 	gone := make(map[Receipt]bool, len(done))
 	for _, r := range done {
-		gone[r] = true
+		gone[r.id()] = true
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.receipts = slices.DeleteFunc(c.receipts, func(r Receipt) bool { return gone[r] })
-	for _, r := range done {
-		delete(c.checkFails, r)
-	}
+	c.receipts = slices.DeleteFunc(c.receipts, func(r Receipt) bool { return gone[r.id()] })
 }
 
-// failedCheck counts a failed check of the covered receipt r; it reports
-// whether r is now missing (maxCheckFailures failures and past the grace).
-func (c *Client) failedCheck(r Receipt, now time.Time) bool {
+// failedCheck counts a failed check of the covered receipt r in the listed
+// receipt (persisted with it); it returns the receipt as counted and
+// whether it is now missing (maxCheckFailures failures and past the
+// grace).
+func (c *Client) failedCheck(r Receipt, now time.Time) (Receipt, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.checkFails == nil {
-		c.checkFails = map[Receipt]int{}
+	for i := range c.receipts {
+		if c.receipts[i].id() == r.id() {
+			if c.receipts[i].Fails < 255 {
+				c.receipts[i].Fails++
+			}
+			r = c.receipts[i]
+			break
+		}
 	}
-	c.checkFails[r]++
-	return c.checkFails[r] >= maxCheckFailures && pastGrace(r, now)
+	return r, int(r.Fails) >= maxCheckFailures && pastGrace(r, now)
 }
 
 // pastGrace reports whether r was made more than ReceiptGrace before now.
@@ -173,11 +191,7 @@ func (c *Client) dropReceiptsLeft(st *teamlog.State) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.receipts = slices.DeleteFunc(c.receipts, func(r Receipt) bool {
-		if r.Kind != chain.KindVersion || r.Scope == "" || readsScope(st, me, r.Scope) {
-			return false
-		}
-		delete(c.checkFails, r)
-		return true
+		return r.Kind == chain.KindVersion && r.Scope != "" && !readsScope(st, me, r.Scope)
 	})
 }
 
@@ -202,15 +216,21 @@ func logChainRef(h teamlog.TreeHead, team [16]byte) chain.Ref {
 // its index is answered otherwise or left out (F27), and when ref does not
 // cover it more than ReceiptGrace after Made.
 //
-// Confirmed receipts leave the list here; the missing ones are returned
-// and stay listed (Sync removes them once the head is committed, so a
-// sync that fails after this reports them again next time). A connection
-// failure, or a refusal an honest server can give (CodeInternal,
-// CodeUnavailable), stops the checks and is returned with what was found
-// so far: the receipts not covered past the grace are still missing, and
-// each covered one left unchecked counts a failure (failedCheck), missing
-// at maxCheckFailures once past the grace. Any other refusal or a
-// malformed answer counts that batch's receipts missing.
+// Confirmed receipts leave the list here, even if a later step of the
+// Sync fails: the record is proven in a co-signed head this client
+// verified, so it stays proven whatever happens next, and checking it
+// again would only repeat the proof. The missing ones are returned and
+// stay listed until the agent has audited them (ForgetReceipts), so none
+// is lost to a failed sync or a failed audit.
+//
+// A connection failure, or a refusal an honest server can give
+// (CodeInternal, CodeUnavailable), stops the checks and is returned with
+// what was found so far: the receipts not covered past the grace are
+// still missing, and each covered one left unchecked counts a failure
+// (failedCheck), missing at maxCheckFailures once past the grace. A ctx
+// error is not the server's: it stops the checks with no failure counted
+// and no error. Any other refusal or a malformed answer counts that
+// batch's receipts missing.
 func (c *Client) checkReceipts(ctx context.Context, s *session, ref chain.Ref, now time.Time) (confirmed int, missing []Receipt, err error) {
 	me := c.cfg.Keys.KeyID()
 	byIndex := map[uint64][]Receipt{}
@@ -230,18 +250,22 @@ func (c *Client) checkReceipts(ctx context.Context, s *session, ref chain.Ref, n
 	var done []Receipt
 	for k := 0; k < len(indices); k += receiptBatch {
 		batch := indices[k:min(k+receiptBatch, len(indices))]
-		berr := ctx.Err()
-		var served map[uint64]proto.ChainLeaf
-		if berr == nil {
-			served, berr = c.chainProofs(s, ref, batch)
+		if ctx.Err() != nil {
+			c.confirmReceipts(done)
+			return len(done), missing, nil
 		}
+		served, berr := c.chainProofs(s, ref, batch)
 		if errors.Is(berr, ErrLocked) {
 			return 0, nil, berr
+		}
+		if berr != nil && ctx.Err() != nil { // cancelled meanwhile: offline
+			c.confirmReceipts(done)
+			return len(done), missing, nil
 		}
 		if berr != nil {
 			for _, i := range indices[k:] {
 				for _, r := range byIndex[i] {
-					if c.failedCheck(r, now) {
+					if r, gone := c.failedCheck(r, now); gone {
 						missing = append(missing, r)
 					}
 				}
@@ -275,7 +299,7 @@ func (c *Client) checkReceipts(ctx context.Context, s *session, ref chain.Ref, n
 // index so that fetching it again adds no receipt (once per item
 // version).
 func (c *Client) confirmReceipts(done []Receipt) {
-	c.removeReceipts(done)
+	c.ForgetReceipts(done)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, r := range done {

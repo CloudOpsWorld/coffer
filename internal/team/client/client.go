@@ -270,15 +270,13 @@ type Client struct {
 	// receipts: the chain records of this member's actions not yet
 	// confirmed (receipts.go), oldest first; receiptsDropped: a drop past
 	// MaxReceipts was reported. seenV: the index of each version receipt
-	// confirmed since the unlock (noted once per item version);
-	// checkFails: the failed checks of each covered receipt since the
-	// unlock (failedCheck).
+	// confirmed since the unlock (noted once per item version).
 	receipts        []Receipt
 	receiptsDropped bool
 	seenV           map[[24]byte]uint64
-	checkFails      map[Receipt]int
-	// pendChanges: the membership changes a refresh applied, for the next
-	// Sync's SyncResult.Changes.
+	// pendChanges: the membership changes the commits (Sync and refresh)
+	// applied that the agent has not audited yet (PendingChanges,
+	// ForgetChanges), in log order.
 	pendChanges []string
 }
 
@@ -955,14 +953,34 @@ type SyncResult struct {
 	// approvals, P2-7) of the scopes this member administers (P2-19).
 	Stuck []teamlog.StuckTier
 	// Confirmed is how many receipts the accepted head's chain confirmed,
-	// and Missing the receipts reported missing (checkReceipts): each is
-	// reported once, then leaves the list.
+	// and Missing the receipts found missing (checkReceipts): they stay
+	// listed until ForgetReceipts, which the agent calls once it has
+	// audited them.
 	Confirmed int
 	Missing   []Receipt
 	// Changes is one line for each change a log entry applied by this
-	// sync (or a refresh before it) made to this member's scope or group
-	// memberships or admin roles, e.g. "added to group ops/oncall".
+	// sync (or by an earlier sync or refresh, not yet forgotten) made to
+	// this member's scope or group memberships or admin roles, e.g.
+	// "added to group ops/oncall": PendingChanges after the commit.
 	Changes []string
+}
+
+// PendingChanges returns the membership changes committed (by a Sync or
+// a refresh) and not yet forgotten, in log order. The agent audits them
+// before it persists the anchor that moved past their entries, then
+// calls ForgetChanges: a lock in between loses none.
+func (c *Client) PendingChanges() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.pendChanges)
+}
+
+// ForgetChanges drops the first n pending changes (those PendingChanges
+// returned and the agent audited).
+func (c *Client) ForgetChanges(n int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pendChanges = c.pendChanges[min(n, len(c.pendChanges)):]
 }
 
 // Waiting returns SyncResult.Waiting of the last successful Sync.
@@ -1068,10 +1086,9 @@ func (c *Client) Sync(ctx context.Context) (*SyncResult, error) {
 		return res, ErrLocked
 	}
 	c.commitLocked(v, now)
-	res.Changes = append(c.pendChanges, v.changes...)
-	c.pendChanges = nil
+	c.pendChanges = append(c.pendChanges, v.changes...)
+	res.Changes = slices.Clone(c.pendChanges)
 	c.mu.Unlock()
-	c.removeReceipts(res.Missing)
 	res.Head = v.head.Head
 	res.Next, res.More = r.Next, r.More
 	if r.LogSize > v.head.Head.Size {
@@ -1110,7 +1127,8 @@ func (c *Client) refresh(ctx context.Context) error {
 		return ErrLocked
 	}
 	c.commitLocked(v, c.Now())
-	// The next Sync starts past these entries: it reports their changes.
+	// The anchor moved past these entries: their changes wait for the
+	// agent's audit (PendingChanges) before it persists the anchor.
 	c.pendChanges = append(c.pendChanges, v.changes...)
 	c.mu.Unlock()
 	c.dropReceiptsLeft(v.st)
@@ -1619,9 +1637,14 @@ func (s *session) getVersionWith(item [16]byte, v uint64, extra map[[32]byte]ide
 		return items.Version{}, nil, fmt.Errorf("%w: the server returned another version", ErrRefused)
 	}
 	// The fetch is checked against the chain (P6-6): the server named the
-	// version's record.
+	// version's record. The server shows its author the record whatever
+	// its scopes (canRead), so an author's receipt has no scope to leave.
+	scope := ver.Scope
+	if ver.Author == c.cfg.Keys.KeyID() {
+		scope = ""
+	}
 	c.addReceipt(Receipt{Index: vr.Chain, Kind: chain.KindVersion, Digest: sha256.Sum256(vr.Signed), Item: ver.ItemID, V: ver.V,
-		Made: c.Now().Unix(), Scope: ver.Scope})
+		Made: c.Now().Unix(), Scope: scope})
 	return ver, vr.Signed, nil
 }
 

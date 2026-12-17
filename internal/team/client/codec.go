@@ -224,11 +224,13 @@ func UnmarshalNames(b []byte) (map[[16]byte]string, error) {
 // receiptsVersion starts an encoded receipt list.
 const receiptsVersion = 1
 
-// receiptSize is the largest encoded receipt.
-const receiptSize = 8 + 1 + 32 + 16 + 8 + 8 + 4 + chain.MaxScope
+// receiptSize is the largest encoded receipt; a scope is at most
+// proto.MaxScope, an item scope's cap.
+const receiptSize = 8 + 1 + 32 + 16 + 8 + 8 + 4 + proto.MaxScope + 1
 
 // EncodeReceipts is U8 1 ‖ U32 n ‖ n × (U64 index ‖ U8 kind ‖ digest[32] ‖
-// item[16] ‖ U64 v ‖ U64 made ‖ Bytes(scope)), as kept in the vault.
+// item[16] ‖ U64 v ‖ U64 made ‖ Bytes(scope) ‖ U8 fails), as kept in the
+// vault.
 func EncodeReceipts(rs []Receipt) []byte {
 	var e wire.Enc
 	e.U8(receiptsVersion)
@@ -241,13 +243,14 @@ func EncodeReceipts(rs []Receipt) []byte {
 		e.U64(r.V)
 		e.U64(uint64(r.Made))
 		e.String(r.Scope)
+		e.U8(r.Fails)
 	}
 	return e.Out()
 }
 
 // DecodeReceipts strictly decodes EncodeReceipts (none from no bytes): it
 // refuses another version, more than MaxReceipts, a kind other than an
-// event or a version, a scope above chain.MaxScope, and trailing bytes.
+// event or a version, a scope above proto.MaxScope, and trailing bytes.
 func DecodeReceipts(b []byte) ([]Receipt, error) {
 	if len(b) == 0 {
 		return nil, nil
@@ -266,7 +269,8 @@ func DecodeReceipts(b []byte) ([]Receipt, error) {
 		copy(r.Digest[:], d.Fixed(32))
 		copy(r.Item[:], d.Fixed(16))
 		r.V, r.Made = d.U64(), int64(d.U64())
-		r.Scope = d.String(chain.MaxScope)
+		r.Scope = d.String(proto.MaxScope)
+		r.Fails = d.U8()
 		if d.Err() == nil && r.Kind != chain.KindEvent && r.Kind != chain.KindVersion {
 			return nil, fmt.Errorf("%w: a receipt of kind %v", ErrContent, r.Kind)
 		}

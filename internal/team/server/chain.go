@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 
 	"coffer/internal/team/chain"
 	"coffer/internal/team/merkle"
@@ -159,11 +160,27 @@ func (s *Server) versionRecord(item [16]byte, v uint64, signed []byte) (uint64, 
 // only the admins of their scope (team admins for scope "") read. A
 // witness or a non-member reads none. Task 8 adds the decoy rule for
 // KindVersion. Call with s.mu held, after genesis.
+//
+// The rights are those of the team state at the latest co-signed head
+// (s.pub), not of s.cur: a member checks its receipts against the state
+// of the co-signed head it accepted, so a change applied here but not yet
+// co-signed (a scope removal) must not hide a record the member still
+// reads there, which it would report missing. s.cur only before the first
+// head is published (no member can check a record then).
 func (s *Server) canRead(id [32]byte, r chain.Record) bool {
+	st := s.pub
+	if st == nil {
+		st = s.cur
+	}
+	scopeAdmin := func(scope string) bool {
+		_, ok := st.Scopes[scope]
+		return ok && slices.Contains(st.ScopeAdmins(scope), id)
+	}
+	m, member := st.Members[id]
 	switch {
-	case !s.isMember(id):
+	case !member:
 		return false
-	case s.cur.TeamAdmins[id], r.Scope != "" && s.isAdminOf(id, r.Scope):
+	case st.TeamAdmins[id], r.Scope != "" && scopeAdmin(r.Scope):
 		return true
 	}
 	switch r.Kind {
@@ -175,7 +192,7 @@ func (s *Server) canRead(id [32]byte, r chain.Record) bool {
 	if r.Actor == id || r.Subject == id {
 		return true
 	}
-	return r.Kind == chain.KindVersion && s.inScope(id, r.Scope)
+	return r.Kind == chain.KindVersion && (scopeAdmin(r.Scope) || slices.Contains(m.Scopes, r.Scope))
 }
 
 // chainID is the id of the server's chain: the team's log chain id (P6-2),
@@ -245,7 +262,10 @@ func (s *Server) chainProofs(ss *session, body []byte) (func() ([]byte, *proto.E
 	}
 	// Each record served costs its leaf, its index and a proof of at most
 	// 64 hashes; past the frame's budget, a record is left out as an
-	// unreadable one is (F27): the client asks again.
+	// unreadable one is (F27). The client never asks for more than the
+	// budget holds (its receiptBatch of the largest records, each with a
+	// full-depth proof), so it takes a record left out as one the server
+	// does not show; an honest server never trims its batch.
 	budget := proto.MaxFrame - maxPathBytes - 4
 	var recs []proto.ChainLeaf
 	for _, i := range r.Indices {
