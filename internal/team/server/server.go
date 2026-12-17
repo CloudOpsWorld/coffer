@@ -157,6 +157,20 @@ type Config struct {
 	// Logf receives the server's operational warnings (nil: standard
 	// error).
 	Logf func(format string, a ...any)
+	// HeadInterval, when positive, replaces RepublishAfter and
+	// AlertBatchInterval (the head and alert batch interval, one by
+	// design) (T12-1, T12-7): for tests only. coffer-server sets it only
+	// in a testhooks build (COFFER_TEST_HEAD_INTERVAL); a release build
+	// never does.
+	HeadInterval time.Duration
+}
+
+// headInterval is RepublishAfter, or Config.HeadInterval (tests).
+func (s *Server) headInterval() time.Duration {
+	if s.cfg.HeadInterval > 0 {
+		return s.cfg.HeadInterval
+	}
+	return RepublishAfter
 }
 
 // candidate is a head the server has signed and asks witnesses to
@@ -517,7 +531,7 @@ func (s *Server) load() error {
 		_ = s.scheduleRotation(later(s.now(), coverBy)) // on failure, load sees it again
 	}
 	s.handovers = hs
-	s.alertBatchAt = nextAlertBatch(s.now())
+	s.alertBatchAt = s.nextAlertBatch(s.now())
 	if s.cur != nil {
 		s.rederiveDecoys() // the decoy alerts a crash before their batch lost
 		s.checkLastBatch() // a lost batch file, an unmailed batch
@@ -1048,7 +1062,7 @@ func (s *Server) tickLocked(now time.Time, pre *builtBatch) {
 	if s.cand != nil && len(s.cand.ch.Witnesses) > 0 {
 		s.tryPublish(now) // a quorum whose publication failed (a rotate-due write); retried here
 	}
-	stale := func(t int64) bool { return !now.Before(time.Unix(t, 0).Add(RepublishAfter)) }
+	stale := func(t int64) bool { return !now.Before(time.Unix(t, 0).Add(s.headInterval())) }
 	if s.published == nil || s.published.Head.Size != s.cur.Seq || stale(s.published.Head.Time) {
 		if s.cand == nil || s.cand.state != s.target() || stale(s.cand.ch.Head.Time) {
 			s.newCandidate(now)

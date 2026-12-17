@@ -648,3 +648,40 @@ func TestAlertBatchRootOutsideLock(t *testing.T) {
 		}
 	}
 }
+
+// TestHeadIntervalConfig (T12-1, T12-7): Config.HeadInterval, set by
+// coffer-server's testhooks build only, replaces AlertBatchInterval as
+// the batches' period and RepublishAfter as the heads'; zero keeps them.
+func TestHeadIntervalConfig(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	now := f.clk.Now()
+	if got := f.s.nextAlertBatch(now); got != now.Truncate(AlertBatchInterval).Add(AlertBatchInterval) {
+		t.Fatalf("zero: next batch at %v", got)
+	}
+	f.s.mu.Lock()
+	f.s.cfg.HeadInterval = 10 * time.Second
+	f.s.alertBatchAt = f.s.nextAlertBatch(now)
+	f.s.mu.Unlock()
+	for range 3 {
+		b := f.toNextBatch()
+		f.s.mu.Lock()
+		gap := f.s.alertBatchAt.Sub(f.clk.Now())
+		f.s.mu.Unlock()
+		if gap != 10*time.Second {
+			t.Fatalf("after batch %d, the next is due in %v, want 10s", b, gap)
+		}
+	}
+	// A head 10 s old is republished: a new candidate at the next tick.
+	f.publish()
+	f.s.mu.Lock()
+	old := f.s.published.Head.Time
+	f.s.mu.Unlock()
+	f.s.tick(f.clk.Add(10 * time.Second))
+	f.s.mu.Lock()
+	cand := f.s.cand
+	f.s.mu.Unlock()
+	if cand == nil || cand.ch.Head.Time <= old {
+		t.Fatalf("no new head candidate 10 s after the head of %d", old)
+	}
+}

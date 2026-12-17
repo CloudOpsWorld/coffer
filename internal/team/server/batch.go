@@ -184,9 +184,11 @@ func lastUseNote(q queuedAlert) string {
 }
 
 // nextAlertBatch is when the batch after now is due: the next multiple of
-// AlertBatchInterval. The schedule depends on the clock alone.
-func nextAlertBatch(now time.Time) time.Time {
-	return now.Truncate(AlertBatchInterval).Add(AlertBatchInterval)
+// AlertBatchInterval (headInterval: Config.HeadInterval in tests). The
+// schedule depends on the clock alone.
+func (s *Server) nextAlertBatch(now time.Time) time.Time {
+	d := s.headInterval()
+	return now.Truncate(d).Add(d)
 }
 
 // tickAlertBatch writes the alert batch when it is due (tickLocked): at
@@ -197,7 +199,7 @@ func (s *Server) tickAlertBatch(now time.Time, pre *builtBatch) {
 	if now.Before(s.alertBatchAt) {
 		return
 	}
-	s.alertBatchAt = nextAlertBatch(now)
+	s.alertBatchAt = s.nextAlertBatch(now)
 	s.alertBatchFrom(pre)
 }
 

@@ -430,6 +430,30 @@ func readPrivate(path string, n int) ([]byte, error) {
 // listener is up.
 var serveHook func(*server.Server)
 
+// testHooks, set only by a testhooks build (testhooks.go), reads the
+// COFFER_TEST_* knobs into the vars below at serve; a release build has
+// none and honours none (T12-1).
+var testHooks func(out io.Writer)
+
+// headEvery is the head and alert batch interval a testhooks build may
+// set (server.Config.HeadInterval; zero: the server's own,
+// server.RepublishAfter and server.AlertBatchInterval).
+var headEvery time.Duration
+
+// serverConfig is the server's configuration for serve: the test hooks'
+// values are applied (none in a release build).
+func serverConfig(out io.Writer, dir string, priv ed25519.PrivateKey, skey []byte) server.Config {
+	applyTestHooks(out)
+	return server.Config{Dir: dir, NodeKey: priv, StorageKey: skey, HeadInterval: headEvery}
+}
+
+// applyTestHooks runs testHooks, if this build has them.
+func applyTestHooks(out io.Writer) {
+	if testHooks != nil {
+		testHooks(out)
+	}
+}
+
 // refuseHook, set by tests, is called after the server has counted each
 // connection the listener refused.
 var refuseHook func(netip.Addr, transport.RefuseStage)
@@ -458,7 +482,7 @@ func serve(ctx context.Context, dir string, out io.Writer) error {
 	}
 	priv := ed25519.NewKeyFromSeed(seed)
 	defer secmem.Wipe(priv) // deferred first: runs after srv.Close
-	srv, err := server.New(server.Config{Dir: dir, NodeKey: priv, StorageKey: skey})
+	srv, err := server.New(serverConfig(out, dir, priv, skey))
 	if err != nil {
 		return err
 	}
