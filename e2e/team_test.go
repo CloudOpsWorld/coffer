@@ -4,7 +4,8 @@
 // agents (one COFFER_HOME each), a real coffer-server and a real witness
 // process, on loopback.
 //
-// The server binary is built from coffer/cmd/coffer-server, or taken from
+// The server binary is built from coffer/cmd/coffer-server with -tags
+// testhooks (COFFER_TEST_ALERT_BATCH, T12-1), or taken from
 // COFFER_E2E_SERVER_BIN (as COFFER_E2E_BIN for coffer). Codes that are
 // secrets (bootstrap, founding, answer, invite, witness codes) go through
 // owner-only files or standard input and are never logged; team item values
@@ -54,7 +55,7 @@ func cofferServer(t *testing.T) string {
 		if runtime.GOOS == "windows" {
 			srvPath += ".exe"
 		}
-		cmd := exec.Command("go", "build", "-o", srvPath, "coffer/cmd/coffer-server")
+		cmd := exec.Command("go", "build", "-tags", "testhooks", "-o", srvPath, "coffer/cmd/coffer-server")
 		cmd.Dir = ".." // module root
 		if out, err := cmd.CombinedOutput(); err != nil {
 			srvErr = fmt.Errorf("go build coffer-server: %v\n%s", err, out)
@@ -146,6 +147,13 @@ func startProc(t *testing.T, name, stdin string, ready *regexp.Regexp, args ...s
 // instead of failing the test.
 func tryStartProc(t *testing.T, name, stdin string, ready *regexp.Regexp, args ...string) (*proc, []byte, bool) {
 	t.Helper()
+	return tryStartProcEnv(t, nil, name, stdin, ready, args...)
+}
+
+// tryStartProcEnv is tryStartProc with env added to the process's
+// environment.
+func tryStartProcEnv(t *testing.T, env []string, name, stdin string, ready *regexp.Regexp, args ...string) (*proc, []byte, bool) {
+	t.Helper()
 	p := &proc{t: t, name: name, log: filepath.Join(t.TempDir(), name+".out"), exited: make(chan struct{})}
 	f, err := os.Create(p.log)
 	if err != nil {
@@ -154,6 +162,9 @@ func tryStartProc(t *testing.T, name, stdin string, ready *regexp.Regexp, args .
 	p.cmd = exec.Command(cofferServer(t), args...)
 	p.cmd.Stdin = strings.NewReader(stdin)
 	p.cmd.Stdout, p.cmd.Stderr = f, f
+	if env != nil {
+		p.cmd.Env = append(os.Environ(), env...)
+	}
 	if err := p.cmd.Start(); err != nil {
 		f.Close()
 		t.Fatalf("start %s: %v", name, err)
@@ -228,6 +239,13 @@ type teamServer struct {
 // failure, init and serve are retried once on a new port and directory.
 func newTeamServer(t *testing.T) *teamServer {
 	t.Helper()
+	return newTeamServerEnv(t, nil)
+}
+
+// newTeamServerEnv is newTeamServer with env added to serve's
+// environment (test hooks, like COFFER_TEST_ALERT_BATCH).
+func newTeamServerEnv(t *testing.T, env []string) *teamServer {
+	t.Helper()
 	for attempt := 1; ; attempt++ {
 		s := &teamServer{dir: filepath.Join(t.TempDir(), "srv"), addr: "127.0.0.1:" + strconv.Itoa(freePort(t))}
 		out := srvRun(t, "", "init", "--dir", s.dir, "--listen", s.addr)
@@ -236,7 +254,7 @@ func newTeamServer(t *testing.T) *teamServer {
 			t.Fatal("coffer-server init printed no bootstrap code")
 		}
 		s.boot = m[1]
-		p, log, ok := tryStartProc(t, "server", "", servingRE, "serve", "--dir", s.dir)
+		p, log, ok := tryStartProcEnv(t, env, "server", "", servingRE, "serve", "--dir", s.dir)
 		if ok {
 			s.p = p
 			return s
@@ -1246,24 +1264,45 @@ func TestTeamGroupE2E(t *testing.T) {
 	t.Logf("server log tail:\n%s", tail(srv.p.output(), 5))
 }
 
-// detectWait bounds the waits for an alert batch (one per
-// server.AlertBatchInterval, 4 minutes, at the clock's multiples of it)
-// and for a head covering a member's records (republished when the
-// published one is 4 minutes old), with room for the admins' syncs.
-const detectWait = 6 * time.Minute
+// detectInterval is TestTeamDetectionE2E's head and alert batch interval
+// (the server's testhooks knob COFFER_TEST_HEAD_INTERVAL, T12-1, T12-7),
+// instead of 4 minutes; the server acts on it at its ticks
+// (server.TickInterval, 30 s).
+const detectInterval = 10 * time.Second
+
+// detectDue is how long after an act its alert batch, or a head over
+// its record, is sure to exist: the interval, then the server's next tick
+// (server.TickInterval, 30 s), and a few seconds to write it.
+const detectDue = detectInterval + 30*time.Second + 5*time.Second
+
+// detectWait bounds the wait for what a batch or a head brings: due, then
+// two of the admins' syncs (teamAdminSync apart).
+const detectWait = detectDue + 2*teamAdminSync
 
 var (
-	pendingRE  = regexp.MustCompile(`(?m)^chain: (\d+) records pending, (\d+) missing`)
-	hexIDRE    = regexp.MustCompile(`\b[0-9a-f]{16,}\b`)
-	alertHead  = regexp.MustCompile(`^\S+  (\S+)$`)
-	signedOfRE = regexp.MustCompile(`Signed: 1 of 2 signatures`)
+	pendingRE    = regexp.MustCompile(`(?m)^chain: (\d+) records pending, (\d+) missing`)
+	hexIDRE      = regexp.MustCompile(`\b[0-9a-f]{16,}\b`)
+	alertHeadRE  = regexp.MustCompile(`^\S+  (\S+)$`)
+	chainRecRE   = regexp.MustCompile(`(?m)^  chain record \d+$`)
+	signedOfRE   = regexp.MustCompile(`Signed: 1 of 2 signatures`)
+	burstRuleRE  = regexp.MustCompile(`(?m)^\s+request-burst\s+n 20, window 1h0m0s `)
+	rotateDbRE   = regexp.MustCompile(`(?m)^db\s+1\s+ops\s+released to a removed member\s+mallory\s`)
+	releasedDbRE = regexp.MustCompile(`(?m)^db\s+1\s+ops\s`)
+	reportRowRE  = map[string]*regexp.Regexp{
+		"request": regexp.MustCompile(`(?m)^\S+\s+request\s+mallory -> mallory\s+ops\s+db\s`),
+		"release": regexp.MustCompile(`(?m)^\S+\s+release\s+mallory -> mallory\s+ops\s+db\s`),
+	}
+	reportAlertRE = map[string]*regexp.Regexp{
+		"decoy":         regexp.MustCompile(`(?m)^\s+\S+\s+decoy\s+about mallory\s+scope ops\s`),
+		"request-burst": regexp.MustCompile(`(?m)^\s+\S+\s+request-burst\s+about mallory\s+scope ops\s`),
+	}
 )
 
 // alertBlocks splits `coffer team alerts` into its blocks, by rule.
 func alertBlocks(out string) map[string][]string {
 	m := map[string][]string{}
 	for _, b := range strings.Split(strings.TrimSpace(out), "\n\n") {
-		if h := alertHead.FindStringSubmatch(strings.SplitN(b, "\n", 2)[0]); h != nil {
+		if h := alertHeadRE.FindStringSubmatch(strings.SplitN(b, "\n", 2)[0]); h != nil {
 			m[h[1]] = append(m[h[1]], b)
 		}
 	}
@@ -1274,7 +1313,7 @@ func alertBlocks(out string) map[string][]string {
 // and has a chain record (it came in a batch).
 func naming(blocks []string, name string) bool {
 	for _, b := range blocks {
-		if strings.Contains(b, "subject: "+name+" (fingerprint ") && regexp.MustCompile(`(?m)^  chain record \d+$`).MatchString(b) {
+		if strings.Contains(b, "subject: "+name+" (fingerprint ") && chainRecRE.MatchString(b) {
 			return true
 		}
 	}
@@ -1296,6 +1335,36 @@ func itemIDOf(t *testing.T, out, ref string) string {
 	return ""
 }
 
+// waitAlert has admin sync until its alerts hold one of rule naming
+// member name, from a batch: the act was at start, so the batch is due by
+// start+detectDue, and the alert must be in by the second of the admin's
+// syncs (teamAdminSync apart) from then on (the brief's "within two
+// syncs"). Before that it polls, so a batch that is in sooner ends the
+// wait sooner. It returns how long it took.
+func waitAlert(t *testing.T, admin *machine, rule, name string, start time.Time) time.Duration {
+	t.Helper()
+	syncs := 0 // the syncs since the batch was due
+	for {
+		due := !time.Now().Before(start.Add(detectDue))
+		admin.ok("", true, "team", "sync")
+		out := admin.ok("", true, "team", "alerts").stdout
+		if naming(alertBlocks(out)[rule], name) {
+			return time.Since(start)
+		}
+		if due {
+			if syncs++; syncs == 2 || time.Since(start) > detectWait {
+				t.Fatalf("no %s alert naming %s within two syncs of its batch being due (%s after the act, at most %s):\n%s", rule, name, time.Since(start).Round(time.Second), detectWait, out)
+			}
+			time.Sleep(teamAdminSync)
+			continue
+		}
+		time.Sleep(min(2*time.Second, time.Until(start.Add(detectDue))+time.Millisecond))
+	}
+}
+
+// normIDs is out with its hex ids replaced, to compare two outputs.
+func normIDs(out string) string { return hexIDRE.ReplaceAllString(out, "ID") }
+
 // TestTeamDetectionE2E is plan 6 end to end (Task 12): receipts, alerts
 // reaching the admins through the alert batches without their subject
 // being told, a decoy that looks to a member like any item, tightened
@@ -1303,16 +1372,13 @@ func itemIDOf(t *testing.T, out, ref string) string {
 // refused), the rotation lists after a member's removal, and the
 // emergency stop refused. Real coffer and coffer-server processes and a
 // witness on loopback, dummy secrets, presence by the test hook, every
-// agent syncing every 15 s (COFFER_TEST_TEAM_SYNC).
+// agent syncing every 15 s (COFFER_TEST_TEAM_SYNC), and the server's
+// heads and alert batches every detectInterval (COFFER_TEST_HEAD_INTERVAL).
+//
+// "Within two syncs" of an alert is two of A's syncs once its batch is
+// due (waitAlert).
 //
 // Deviations from the brief:
-//   - The alerts of steps 4 and 5 travel in alert batches, written once
-//     per server.AlertBatchInterval (4 minutes, by the clock), and the
-//     receipts of step 6 are confirmed by a head, republished when the
-//     published one is 4 minutes old. A real server cannot be hurried,
-//     so steps 4 to 6 act first and one wait (detectWait) then checks
-//     both alerts and the receipts: the test takes about 5 to 8
-//     minutes, not under 3 (see the task report).
 //   - Scope ops is created before M joins (a member enters a scope only
 //     by its admission, as in TestTeamEndToEnd).
 //   - M requests and gets db by its id (`team get ID --force`), and B
@@ -1322,7 +1388,10 @@ func itemIDOf(t *testing.T, out, ref string) string {
 //     M's name in its MEMBER column.
 func TestTeamDetectionE2E(t *testing.T) {
 	start := time.Now()
-	srv := newTeamServer(t)
+	srv := newTeamServerEnv(t, []string{"COFFER_TEST_HEAD_INTERVAL=" + detectInterval.String()})
+	if !strings.Contains(srv.p.output(), "test hook: heads and alert batches every "+detectInterval.String()) {
+		t.Fatalf("the server does not honour COFFER_TEST_HEAD_INTERVAL (not a testhooks build?):\n%s", srv.p.output())
+	}
 	wit := newWitness(t)
 
 	// 1. Founders A and B, scope ops, member M.
@@ -1391,20 +1460,26 @@ func TestTeamDetectionE2E(t *testing.T) {
 		t.Fatalf("A's edit of the decoy: %s", r.stdout)
 	}
 
-	// 4. M requests the decoy: its answer is any request's.
+	// 4. M requests the decoy; within two syncs A has a decoy alert
+	// naming M. M's request, and its view of it, are any request's
+	// (compared with db's in step 5).
+	baitAt := time.Now()
 	rb := m.ok("", true, "team", "request", baitID, "--for", "1h", "--reason", "r")
 	if requestIDRE.FindStringSubmatch(rb.stdout) == nil {
 		t.Fatalf("M's request of the decoy printed no request id:\n%s", rb.stdout)
 	}
+	viewBait := m.run("", "team", "requests")
+	t.Logf("decoy alert in %s", waitAlert(t, a, "decoy", "mallory", baitAt).Round(time.Second))
 
 	// 5. A shorter window is a loosening: refused before any prompt, and
 	// nothing is signed. A and B set request-burst's N to 3 (the window
-	// stays 1 hour); M then requests db three times.
+	// stays 1 hour); M then requests db three times, and A has a
+	// request-burst alert naming M.
 	r := a.run("", "team", "alerts", "rules", "set", "request-burst", "--window", "10m")
 	if r.code == 0 || !strings.Contains(r.stderr, "loosening an alert threshold needs security keys (plan 4)") {
 		t.Fatalf("a shorter window: exit %d, want the loosening refusal\nstdout:\n%s\nstderr:\n%s", r.code, r.stdout, r.stderr)
 	}
-	if r := a.ok("", true, "team", "alerts", "rules").stdout; strings.Contains(r, "waiting") || !regexp.MustCompile(`(?m)^\s+request-burst\s+n 20, window 1h0m0s `).MatchString(r) {
+	if r := a.ok("", true, "team", "alerts", "rules").stdout; strings.Contains(r, "waiting") || !burstRuleRE.MatchString(r) {
 		t.Fatalf("the refused change left something waiting:\n%s", r)
 	}
 	if r := a.ok("", true, "team", "alerts", "rules", "set", "request-burst", "--n", "3"); !signedOfRE.MatchString(r.stdout) {
@@ -1415,19 +1490,34 @@ func TestTeamDetectionE2E(t *testing.T) {
 		t.Fatalf("B's rules set: want \"Applied\":\n%s", r.stdout)
 	}
 	var dbReqs []string
+	var burstAt time.Time // the third request: the burst
 	for i := range 3 {
+		burstAt = time.Now()
 		r := m.ok("", true, "team", "request", dbID, "--for", "1h", "--reason", "r")
 		id := requestIDRE.FindStringSubmatch(r.stdout)
 		if id == nil {
 			t.Fatalf("M's request %d of db printed no request id:\n%s", i+1, r.stdout)
 		}
 		dbReqs = append(dbReqs, id[1])
-		if i == 0 && hexIDRE.ReplaceAllString(r.stdout, "ID") != hexIDRE.ReplaceAllString(rb.stdout, "ID") {
-			t.Fatalf("M's request of the decoy reads differently from one of db:\n%s\n%s", rb.stdout, r.stdout)
+		if i > 0 {
+			continue
+		}
+		if normIDs(r.stdout) != normIDs(rb.stdout) || r.stderr != rb.stderr {
+			t.Fatalf("M's request of the decoy reads differently from one of db:\n%q %q\n%q %q", rb.stdout, rb.stderr, r.stdout, r.stderr)
+		}
+		if v := m.run("", "team", "requests"); v.code != viewBait.code || normIDs(v.stdout) != normIDs(viewBait.stdout) || v.stderr != viewBait.stderr {
+			t.Fatalf("M's view of its requests differs, after the decoy's and after db's:\n%+v\n%+v", viewBait, v)
 		}
 	}
+	t.Logf("request-burst alert in %s", waitAlert(t, a, "request-burst", "mallory", burstAt).Round(time.Second))
+	m.ok("", true, "team", "sync")
+	if r := m.ok("", true, "team", "alerts").stdout; strings.TrimSpace(r) != "No alerts." {
+		t.Fatalf("M is told of an alert:\n%s", r)
+	}
 
-	// 6. A approves one db request; M uses it.
+	// 6. A approves one db request; M uses it. Once a head over its
+	// records is due (detectDue after the get), one more sync leaves none
+	// of its receipts pending or missing.
 	a.ok("", true, "team", "sync")
 	if r := a.ok("", true, "team", "requests").stdout; !strings.Contains(r, dbReqs[0]) {
 		t.Fatalf("A's inbox lacks M's request %s:\n%s", dbReqs[0], r)
@@ -1436,54 +1526,28 @@ func TestTeamDetectionE2E(t *testing.T) {
 		t.Fatalf("A's approval printed no grant:\n%s", r.stdout)
 	}
 	m.ok("", true, "team", "sync")
+	got := time.Now()
 	mustGet(t, m, dbID, dbVal)
-	t.Logf("steps 1-6 acted after %s", time.Since(start).Round(time.Second))
-
-	// 4-6 checked: within one alert batch, A's alerts hold a decoy alert
-	// and a request-burst alert naming M, each from its batch's record;
-	// M is told of neither; M's receipts are confirmed by a head, none
-	// missing.
-	deadline := time.Now().Add(detectWait)
-	var alerts string
 	for {
-		a.ok("", true, "team", "sync")
-		alerts = a.ok("", true, "team", "alerts").stdout
-		bl := alertBlocks(alerts)
-		if naming(bl["decoy"], "mallory") && naming(bl["request-burst"], "mallory") {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("no decoy and request-burst alerts naming mallory within %s:\n%s", detectWait, alerts)
-		}
-		time.Sleep(5 * time.Second)
-	}
-	t.Logf("alerts in after %s", time.Since(start).Round(time.Second))
-	m.ok("", true, "team", "sync")
-	if r := m.ok("", true, "team", "alerts").stdout; strings.TrimSpace(r) != "No alerts." {
-		t.Fatalf("M is told of an alert:\n%s", r)
-	}
-	for {
+		due := !time.Now().Before(got.Add(detectDue))
 		m.ok("", true, "team", "sync")
 		st := m.ok("", true, "team", "status").stdout
 		p := pendingRE.FindStringSubmatch(st)
-		if p == nil {
-			t.Fatalf("M's status has no chain line:\n%s", st)
-		}
-		if p[2] != "0" {
-			t.Fatalf("M's receipts: %s missing:\n%s", p[2], st)
+		if p == nil || p[2] != "0" {
+			t.Fatalf("M's receipts: missing, or no chain line:\n%s", st)
 		}
 		if p[1] == "0" {
+			t.Logf("receipts confirmed %s after the get", time.Since(got).Round(time.Second))
 			break
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("M's receipts still pending after %s:\n%s", detectWait, st)
+		if due {
+			t.Fatalf("M's receipts still pending after a sync once a head over them was due (%s after the get):\n%s", time.Since(got).Round(time.Second), st)
 		}
-		time.Sleep(5 * time.Second)
+		time.Sleep(min(2*time.Second, time.Until(got.Add(detectDue))+time.Millisecond))
 	}
-	t.Logf("receipts confirmed after %s", time.Since(start).Round(time.Second))
 
 	// 7. A's signed report of M, verified offline; a tampered copy is
-	// refused.
+	// refused for its signature.
 	rep := filepath.Join(t.TempDir(), "mallory.report")
 	if r := a.ok("", true, "team", "report", "--member", "mallory", "--out", rep); !strings.Contains(r.stdout, "signed by you: "+rep) {
 		t.Fatalf("team report: %s", r.stdout)
@@ -1492,13 +1556,13 @@ func TestTeamDetectionE2E(t *testing.T) {
 	if !strings.Contains(v, "Report signed by alice") {
 		t.Fatalf("report verify: %s", v)
 	}
-	for _, kind := range []string{"request", "release"} {
-		if !regexp.MustCompile(`(?m)^\S+\s+` + kind + `\s+mallory -> mallory\s+ops\s+db\s`).MatchString(v) {
+	for kind, re := range reportRowRE {
+		if !re.MatchString(v) {
 			t.Fatalf("the verified report lists no %s record of db by mallory:\n%s", kind, v)
 		}
 	}
-	for _, rule := range []string{"decoy", "request-burst"} {
-		if !regexp.MustCompile(`(?m)^\s+\S+\s+` + rule + `\s+about mallory\s+scope ops\s`).MatchString(v) {
+	for rule, re := range reportAlertRE {
+		if !re.MatchString(v) {
 			t.Fatalf("the verified report holds no proven %s alert about mallory:\n%s", rule, v)
 		}
 	}
@@ -1511,20 +1575,17 @@ func TestTeamDetectionE2E(t *testing.T) {
 	if err := os.WriteFile(bad, body, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if r := a.run("", "team", "report", "verify", bad); r.code == 0 {
-		t.Fatalf("a tampered report verified:\n%s", r.stdout)
-	} else {
-		t.Logf("tampered report refused (exit %d): %s", r.code, strings.TrimSpace(r.stderr))
+	if r := a.run("", "team", "report", "verify", bad); r.code == 0 || !strings.Contains(r.stderr, "report: signature: wire: bad signature") {
+		t.Fatalf("a tampered report: exit %d, want the signature refusal\nstdout:\n%s\nstderr:\n%s", r.code, r.stdout, r.stderr)
 	}
 
 	// 8. A and B remove M: db, released to M, is on the rotation list and
 	// on the list of versions released.
 	size = govern(t, a, b, size, "remove", "mallory", "--scope", "ops")
-	rl := a.ok("", true, "team", "rotate-list").stdout
-	if !regexp.MustCompile(`(?m)^db\s+1\s+ops\s+released to a removed member\s+mallory\s`).MatchString(rl) {
+	if rl := a.ok("", true, "team", "rotate-list").stdout; !rotateDbRE.MatchString(rl) {
 		t.Fatalf("A's rotate-list does not list db released to mallory:\n%s", rl)
 	}
-	if rr := a.ok("", true, "team", "rotate-list", "--released").stdout; !regexp.MustCompile(`(?m)^db\s+1\s+ops\s`).MatchString(rr) {
+	if rr := a.ok("", true, "team", "rotate-list", "--released").stdout; !releasedDbRE.MatchString(rr) {
 		t.Fatalf("A's rotate-list --released does not list db:\n%s", rr)
 	}
 
