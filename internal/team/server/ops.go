@@ -627,6 +627,14 @@ func (s *Server) getVersion(ss *session, body []byte, now time.Time) ([]byte, *p
 // A later fetch of the same version by the same member writes none, for
 // every item alike (chainIndex.touched, rebuilt from the chain at load).
 // A record that fails refuses the fetch (P6-4). Call with s.mu held.
+//
+// Bound (N3): one record and one touched entry (about 100 B in memory,
+// kept for good) per (member, version) fetched, so at most members ×
+// versions the members may read; a member fetching every old version of
+// every item of its scopes reaches it. It needs a member's own
+// authenticated requests and is linear in the data held, not an
+// amplification; no rule watches fetch volume yet (a fetch-volume alert
+// is out of this plan's scope; known limitations).
 func (s *Server) recordFetch(member [32]byte, ver items.Version, signed []byte) *proto.Error {
 	if s.chainIdx.touched[memberV{member, ver.ItemID, ver.V}]&touchFetched != 0 {
 		return nil

@@ -113,7 +113,7 @@ func (s *Server) AppendChainForTest(r chain.Record) uint64 {
 // tests use Tick and the schedule.
 func (s *Server) FlushAlertsForTest() {
 	s.mu.Lock()
-	for s.cur != nil && len(s.alertQueue) > 0 {
+	for s.cur != nil && len(s.alertQueue)+len(s.decoyQueue) > 0 {
 		s.alertBatch()
 	}
 	post := s.post

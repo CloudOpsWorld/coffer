@@ -1,7 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -9,6 +15,7 @@ import (
 	"coffer/internal/team/chain"
 	"coffer/internal/team/items"
 	"coffer/internal/team/proto"
+	"coffer/internal/team/store"
 	"coffer/internal/team/wire"
 )
 
@@ -21,13 +28,19 @@ func (f *fx) batchesFrom(from uint64) map[uint64]proto.AlertBatch {
 		if r.Kind != chain.KindAlertBatch {
 			continue
 		}
-		if len(r.Body) != proto.AlertBatchSize || r.Digest != sha256.Sum256(r.Body) || r.Actor != f.s.nodeID ||
+		rec, err := proto.UnmarshalAlertBatchRecord(r.Body)
+		if err != nil || len(r.Body) != proto.AlertBatchRecordSize || rec.Digest != r.Digest || r.Actor != f.s.nodeID ||
 			r.Subject != ([32]byte{}) || r.Scope != "" || r.Item != ([16]byte{}) || r.V != 0 {
-			f.t.Fatalf("batch record %d: %+v", from+uint64(i), r)
+			f.t.Fatalf("batch record %d: %+v (%v)", from+uint64(i), r, err)
 		}
-		b, err := proto.UnmarshalAlertBatch(r.Body)
+		f.s.mu.Lock()
+		b, err := f.s.alertBatchOf(from + uint64(i))
+		f.s.mu.Unlock()
 		if err != nil {
 			f.t.Fatal(err)
+		}
+		if b.High != rec.High || b.Carried != rec.Carried {
+			f.t.Fatalf("batch %d: record %+v, file %+v", from+uint64(i), rec, b)
 		}
 		out[from+uint64(i)] = b
 	}
@@ -57,7 +70,7 @@ func (f *fx) toNextBatch() uint64 {
 // TestAlertBatchEveryInterval (P6-8 as amended): the server writes exactly
 // one alert batch per AlertBatchInterval, by the clock alone: an empty
 // one when nothing happened (High its own index), none before it is due
-// and none to catch up after a gap. Every batch is AlertBatchSize bytes.
+// and none to catch up after a gap. Every batch record is the same size.
 // An alert about a member waits for the batch: mailed with it, naming
 // its record, carrying the time of the action.
 func TestAlertBatchEveryInterval(t *testing.T) {
@@ -89,7 +102,7 @@ func TestAlertBatchEveryInterval(t *testing.T) {
 	f.s.mu.Unlock()
 	f.s.Tick() // not due yet
 	f.s.mu.Lock()
-	waiting := len(f.s.alertQueue)
+	waiting := len(f.s.decoyQueue)
 	f.s.mu.Unlock()
 	if waiting != 1 {
 		t.Fatal("the alert did not wait for its batch")
@@ -114,8 +127,9 @@ func TestAlertBatchEveryInterval(t *testing.T) {
 // TestAlertBatchCarries: past proto.AlertBatchSlots alerts, the rest
 // wait for the next batch, counted in Carried; the batch's High is at
 // most the earliest action they are about. A repeat of a waiting alert is
-// counted in it; past maxAlertQueue an alert is counted in its rule's
-// overflow, named by the next alert of the rule.
+// counted in it; past maxAlertQueue an alert other than a decoy alert is
+// counted in its rule's overflow, recorded in every batch until the next
+// alert of the rule names it.
 func TestAlertBatchCarries(t *testing.T) {
 	f := newFx(t)
 	f.team()
@@ -142,15 +156,23 @@ func TestAlertBatchCarries(t *testing.T) {
 
 	f.s.mu.Lock()
 	for i := range maxAlertQueue + 3 {
-		f.s.raise(proto.Alert{Rule: proto.RuleDecoy, Scope: "ops", Subject: [32]byte{byte(i), 1}, Count: 1}, false)
+		f.s.raise(proto.Alert{Rule: proto.RuleOffHours, Scope: "ops", Subject: [32]byte{byte(i), 1}, Count: 1}, false)
 	}
-	queued, over := len(f.s.alertQueue), f.s.alertOverflow[proto.RuleDecoy]
+	queued, over := len(f.s.alertQueue), f.s.alertOverflow[proto.RuleOffHours]
 	f.s.mu.Unlock()
 	if queued != maxAlertQueue || over != 3 {
 		t.Fatalf("queue %d, overflow %d", queued, over)
 	}
+	k := f.toNextBatch()
+	if b := f.batchesFrom(k)[k]; b.Overflow[proto.RuleOffHours] != 3 || len(b.Overflow) != 1 {
+		t.Fatalf("the batch's overflow %v", b.Overflow)
+	}
 	f.s.FlushAlertsForTest()
-	f.raise(proto.Alert{Rule: proto.RuleDecoy, Scope: "ops", Subject: [32]byte{0xff}, Count: 1}, false)
+	f.raise(proto.Alert{Rule: proto.RuleOffHours, Scope: "ops", Subject: [32]byte{0xff}, Count: 1}, false)
+	k = f.toNextBatch()
+	if b := f.batchesFrom(k)[k]; len(b.Overflow) != 0 {
+		t.Fatalf("the overflow named, still recorded: %v", b.Overflow)
+	}
 	l := f.alertsOf(f.f1)
 	if last := l[len(l)-1]; last.Note != overflowNote("", 3) {
 		t.Fatalf("the next alert's note %q", last.Note)
@@ -191,7 +213,7 @@ func TestDecoyAlertSurvivesCrash(t *testing.T) {
 	f.reopen() // the crash: the m3 fetch's alert was only queued
 
 	f.s.mu.Lock()
-	queued := slices.Clone(f.s.alertQueue)
+	queued := slices.Clone(f.s.decoyQueue)
 	f.s.mu.Unlock()
 	if len(queued) != 1 || queued[0].a.Subject != kid(f.m3) || queued[0].a.Note != "version fetch" || queued[0].a.Time != at {
 		t.Fatalf("re-derived %+v", queued)
@@ -206,7 +228,7 @@ func TestDecoyAlertSurvivesCrash(t *testing.T) {
 	}
 	f.reopen() // sent: not again
 	f.s.mu.Lock()
-	n := len(f.s.alertQueue)
+	n := len(f.s.decoyQueue)
 	f.s.mu.Unlock()
 	if n != 0 {
 		t.Fatalf("%d alerts re-derived after their batch", n)
@@ -278,4 +300,207 @@ func TestReceiptKindsReadAfterRestart(t *testing.T) {
 			t.Fatalf("restart %v: another member reads %v", restart, got)
 		}
 	}
+}
+
+// floodAlerts queues n alerts of rules 2 and 3 about id (an insider's
+// off-hours and late uses), each distinct.
+func (f *fx) floodAlerts(id [32]byte, n int) {
+	f.s.mu.Lock()
+	defer f.s.mu.Unlock()
+	for i := range n {
+		f.s.raise(proto.Alert{Rule: proto.RuleOffHours + uint8(i%2), Scope: "ops", Subject: id, Count: 1, Note: fmt.Sprintf("use %d", i)}, false)
+	}
+}
+
+// TestDecoyAlertNeverCrowdedOut (T8-8): an insider who fills the queue
+// with 40 alerts of rules 2 and 3 and then uses a decoy cannot crowd its
+// alert out: it goes first in the next batch, naming the member and the
+// item, with the other rules' overflow recorded in the batch. Done again
+// with a restart before the batch, the decoy alert is re-derived (the
+// others are not, T8-6) and sent with the next batch.
+func TestDecoyAlertNeverCrowdedOut(t *testing.T) {
+	f := decoyFx(t)
+	f.putItem(baitItem, "ops", items.TierStandard)
+	f.mark(baitItem, 1, true)
+	f.toNextBatch()
+	f.floodAlerts(kid(f.m2), 40)
+	if _, perr := f.getVersion(f.m2, baitItem); perr != nil {
+		t.Fatal(perr)
+	}
+	i := f.toNextBatch()
+	b := f.batchesFrom(i)[i]
+	if len(b.Alerts) != proto.AlertBatchSlots || b.Alerts[0].Rule != proto.RuleDecoy || b.Alerts[0].Subject != kid(f.m2) ||
+		b.Alerts[0].Item != baitItem || b.Alerts[0].Chain != i {
+		t.Fatalf("the batch after the flood: %+v", b.Alerts)
+	}
+	if b.Carried != maxAlertQueue-(proto.AlertBatchSlots-1) || b.Overflow[proto.RuleOffHours]+b.Overflow[proto.RuleLateUse] != 40-maxAlertQueue {
+		t.Fatalf("carried %d, overflow %v", b.Carried, b.Overflow)
+	}
+	if l := f.decoyAlerts(f.f1); len(l) != 1 || l[0].Subject != kid(f.m2) || l[0].Item != baitItem {
+		t.Fatalf("decoy alerts %+v", l)
+	}
+
+	f.s.FlushAlertsForTest()
+	f.floodAlerts(kid(f.m2), 40)
+	at := f.clk.Now().Unix()
+	f.newRequest(f.m2, baitItem)
+	f.reopen() // before the batch
+	i = f.toNextBatch()
+	b = f.batchesFrom(i)[i]
+	if len(b.Alerts) != 1 || b.Alerts[0].Rule != proto.RuleDecoy || b.Alerts[0].Subject != kid(f.m2) || b.Alerts[0].Note != "request" ||
+		b.Alerts[0].Time != at || b.High != i {
+		t.Fatalf("the batch after the restart: %+v", b)
+	}
+	if l := f.decoyAlerts(f.f1); len(l) != 2 || l[1].Subject != kid(f.m2) || l[1].Chain != i {
+		t.Fatalf("decoy alerts after the restart %+v", l)
+	}
+}
+
+// TestDecoyQueueCarriesFirst (T8-8): more decoy alerts than slots all
+// wait, first in the next batch, ahead of other alerts; repeats of the
+// same member and decoy coalesce, naming each use once; High stays at
+// the earliest unsent decoy alert's record.
+func TestDecoyQueueCarriesFirst(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	f.s.mu.Lock()
+	src := uint64(len(f.s.chainLeaves))
+	for i := range proto.AlertBatchSlots + 3 {
+		f.s.raise(proto.Alert{Rule: proto.RuleDecoy, Scope: "ops", Subject: [32]byte{byte(i + 1)}, Item: [16]byte{7}, Count: 1, Note: "request"}, false)
+	}
+	f.s.raise(proto.Alert{Rule: proto.RuleDecoy, Scope: "ops", Subject: [32]byte{1}, Item: [16]byte{7}, Count: 1, Note: "version fetch"}, false)
+	f.s.raise(proto.Alert{Rule: proto.RuleDecoy, Scope: "ops", Subject: [32]byte{1}, Item: [16]byte{7}, Count: 1, Note: "request"}, false)
+	f.s.mu.Unlock()
+	f.appendChain(2)
+	f.floodAlerts([32]byte{0x99}, 3)
+	i := f.toNextBatch()
+	b := f.batchesFrom(i)[i]
+	for _, a := range b.Alerts {
+		if a.Rule != proto.RuleDecoy {
+			t.Fatalf("a rule-%d alert ahead of a waiting decoy alert", a.Rule)
+		}
+	}
+	if b.Alerts[0].Count != 3 || b.Alerts[0].Note != "request, version fetch" || b.Carried != 3+3 || b.High != src {
+		t.Fatalf("the first batch: first %+v, carried %d, high %d (want %d)", b.Alerts[0], b.Carried, b.High, src)
+	}
+	j := f.toNextBatch()
+	b = f.batchesFrom(j)[j]
+	if len(b.Alerts) != 6 || b.Alerts[2].Rule != proto.RuleDecoy || b.Alerts[3].Rule != proto.RuleOffHours || b.High != j {
+		t.Fatalf("the next batch: %+v", b)
+	}
+}
+
+// TestAlertBatchMailAfterUnlock (T8-9): at the batch instant the server,
+// under s.mu, writes the batch and its record and mails nothing; the
+// alerts are signed and mailed after s.mu is released, by tick's post.
+func TestAlertBatchMailAfterUnlock(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	mailed := func() int {
+		ms, _ := f.s.st.Mailbox(kid(f.f1), 0, 1<<20, 1<<30)
+		n := 0
+		for _, m := range ms {
+			if m.Kind == proto.MailAlert {
+				n++
+			}
+		}
+		return n
+	}
+	f.s.mu.Lock()
+	for i := range proto.AlertBatchSlots {
+		f.s.raise(proto.Alert{Rule: proto.RuleDecoy, Scope: "ops", Subject: [32]byte{byte(i + 1)}, Count: 1}, false)
+	}
+	n := len(f.s.chainLeaves)
+	f.s.alertBatch()
+	grew, posted, under := len(f.s.chainLeaves)-n, len(f.s.post), mailed()
+	post := f.s.post
+	f.s.post = nil
+	f.s.mu.Unlock()
+	if grew != 1 || posted != 1 || under != 0 {
+		t.Fatalf("under s.mu: %d records, %d posts, %d alerts mailed", grew, posted, under)
+	}
+	var held []bool
+	alertBatchHook = func() {
+		ok := f.s.mu.TryLock()
+		if ok {
+			f.s.mu.Unlock()
+		}
+		held = append(held, !ok)
+	}
+	defer func() { alertBatchHook = nil }()
+	runPost(post)
+	if mailed() != proto.AlertBatchSlots {
+		t.Fatalf("%d alerts mailed after the unlock", mailed())
+	}
+	f.s.mu.Lock()
+	f.s.raise(proto.Alert{Rule: proto.RuleDecoy, Scope: "ops", Subject: [32]byte{0x42}, Count: 1}, false)
+	f.s.mu.Unlock()
+	f.toNextBatch() // by tick
+	if !slices.Equal(held, []bool{false, false}) || mailed() != proto.AlertBatchSlots+1 {
+		t.Fatalf("s.mu held at delivery: %v; %d mailed", held, mailed())
+	}
+}
+
+// TestAlertBatchFile (T8-10): the chain record holds only High, Carried
+// and the digest of the batch, which the server keeps in its own file
+// and reads back whole; a server whose latest batch file was changed or
+// lost does not start (ErrCorrupt / not found), and starts again once it
+// is restored.
+func TestAlertBatchFile(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	f.raise(proto.Alert{Rule: proto.RuleDecoy, Scope: "ops", Subject: [32]byte{0x61}, Count: 1}, false)
+	i := f.s.ChainLen() - 1
+	f.s.mu.Lock()
+	r, err := f.s.chainRecord(i)
+	f.s.mu.Unlock()
+	if err != nil || r.Kind != chain.KindAlertBatch {
+		t.Fatalf("record %d: %v %v", i, r.Kind, err)
+	}
+	rec, err := proto.UnmarshalAlertBatchRecord(r.Body)
+	body, berr := f.s.st.AlertBatch(i)
+	if err != nil || berr != nil || rec.Digest != sha256.Sum256(body) || rec.Digest != r.Digest {
+		t.Fatalf("record %+v, file %v %v", rec, err, berr)
+	}
+	b, err := proto.UnmarshalAlertBatch(body)
+	if err != nil || len(b.Alerts) != 1 || b.Alerts[0].Subject != [32]byte{0x61} || b.High != rec.High || b.Carried != rec.Carried {
+		t.Fatalf("the batch file: %+v %v", b, err)
+	}
+	f.s.Close()
+	var path string
+	filepath.WalkDir(f.dir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && filepath.Base(filepath.Dir(p)) == "alertbatch" {
+			if got, _ := os.ReadFile(p); bytes.Equal(got, body) {
+				path = p
+			}
+		}
+		return nil
+	})
+	if path == "" {
+		t.Fatal("no batch file")
+	}
+	open := func() error {
+		s, err := New(Config{Dir: f.dir, NodeKey: f.node.priv, StorageKey: f.skey, Now: f.clk.Now, Logf: func(string, ...any) {}})
+		if err == nil {
+			s.Close()
+		}
+		return err
+	}
+	b.High++
+	if err := os.WriteFile(path, b.Marshal(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := open(); !errors.Is(err, store.ErrCorrupt) {
+		t.Fatalf("a changed batch file: %v", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := open(); err == nil {
+		t.Fatal("a lost batch file: the server started")
+	}
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.open()
 }

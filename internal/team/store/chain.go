@@ -8,6 +8,7 @@ import (
 
 	"coffer/internal/team/chain"
 	"coffer/internal/team/merkle"
+	"coffer/internal/team/proto"
 )
 
 func (s *Store) chainPath(i uint64) string { return filepath.Join(s.dir, "chain", num(i)) }
@@ -102,4 +103,27 @@ func (s *Store) ChainLeaves() [][32]byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Clone(s.chainLeaves)
+}
+
+func (s *Store) alertBatchPath(i uint64) string { return filepath.Join(s.dir, "alertbatch", num(i)) }
+
+// PutAlertBatch stores the body of the alert batch whose KindAlertBatch
+// record will be chain record i (P6-8 as amended: the chain keeps only
+// its digest). It is written and synced before the record, and replaces
+// a body left at i by a batch whose record was never written. The body
+// is server-only: nothing serves it to a member or a witness.
+func (s *Store) PutAlertBatch(i uint64, body []byte) error {
+	if len(body) == 0 || len(body) > proto.MaxBodyAlertBatch {
+		return fmt.Errorf("store: an alert batch of %d bytes", len(body))
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return writeAtomic(s.alertBatchPath(i), body)
+}
+
+// AlertBatch returns the stored body of the alert batch at chain index i
+// (ErrNotFound when there is none). The caller checks it against the
+// record's digest.
+func (s *Store) AlertBatch(i uint64) ([]byte, error) {
+	return readFile(s.alertBatchPath(i), proto.MaxBodyAlertBatch)
 }

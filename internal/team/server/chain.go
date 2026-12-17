@@ -31,6 +31,11 @@ type chainIndex struct {
 	touched   map[memberV]uint8
 	settingAt map[[16]byte]uint64
 	uses      []decoyUse
+	// lastBatch is the index and the batch digest of the latest
+	// KindAlertBatch record (hasBatch false while there is none).
+	lastBatch       uint64
+	lastBatchDigest [32]byte
+	hasBatch        bool
 }
 
 // memberV names one version of an item a member touched.
@@ -70,6 +75,9 @@ func newChainIndex() chainIndex {
 // above by kind. At load (loading) it also keeps the uses past the last
 // alert batch's High.
 func (x *chainIndex) add(i uint64, r chain.Record, loading bool) {
+	if r.Kind == chain.KindAlertBatch {
+		x.lastBatch, x.lastBatchDigest, x.hasBatch = i, r.Digest, true
+	}
 	if r.Item != ([16]byte{}) {
 		x.byItem[r.Item] = append(x.byItem[r.Item], i)
 	}
@@ -99,7 +107,7 @@ func (x *chainIndex) add(i uint64, r chain.Record, loading bool) {
 	if r.Kind == chain.KindAlertBatch {
 		// The store checked the record decodes, not its body; one that
 		// does not keeps every use (re-deriving too many, never too few).
-		if b, err := proto.UnmarshalAlertBatch(r.Body); err == nil {
+		if b, err := proto.UnmarshalAlertBatchRecord(r.Body); err == nil {
 			x.uses = slices.DeleteFunc(x.uses, func(u decoyUse) bool { return u.index < b.High })
 		}
 	} else if u, ok := decoyUseOf(i, r); ok {
@@ -118,6 +126,21 @@ func (s *Server) loadChain() error {
 			return fmt.Errorf("server: chain record %d: %w", i, err)
 		}
 		s.chainIdx.add(i, r, true)
+	}
+	// The latest batch's file must match its record (T8-10): the batch is
+	// kept apart from the chain, and a store that lost or changed it is
+	// refused, as a changed chain record is.
+	if x := s.chainIdx; x.hasBatch {
+		b, err := s.st.AlertBatch(x.lastBatch)
+		if err != nil {
+			return fmt.Errorf("server: alert batch %d: %w", x.lastBatch, err)
+		}
+		if sha256.Sum256(b) != x.lastBatchDigest {
+			return fmt.Errorf("%w: alert batch %d does not match its chain record", store.ErrCorrupt, x.lastBatch)
+		}
+		if _, err := proto.UnmarshalAlertBatch(b); err != nil {
+			return fmt.Errorf("%w: alert batch %d: %v", store.ErrCorrupt, x.lastBatch, err)
+		}
 	}
 	return nil
 }

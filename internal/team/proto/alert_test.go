@@ -1,6 +1,7 @@
 package proto
 
 import (
+	"maps"
 	"strings"
 	"testing"
 )
@@ -82,10 +83,11 @@ func largestAlert() Alert {
 }
 
 // TestAlertBatch (P6-8 as amended): MaxAlertSize is the largest alert's
-// size; an empty, a part-full and a full batch are each AlertBatchSize
-// bytes and decode to themselves; a wrong size, an alert count past the
-// slots or not matching the used slots, non-zero padding, a bad alert and
-// a slot over MaxAlertSize are refused; Marshal panics past the slots.
+// size and a full batch of them with every rule's overflow fits
+// MaxBodyAlertBatch; batches decode to themselves; a count past the slots,
+// a bad alert, an unknown, repeated or unsorted overflow rule, a zero
+// count and trailing bytes are refused; Marshal panics past the slots.
+// An AlertBatchRecord is always AlertBatchRecordSize bytes.
 func TestAlertBatch(t *testing.T) {
 	if n := len(largestAlert().Marshal()); n != MaxAlertSize {
 		t.Fatalf("the largest alert is %d bytes, MaxAlertSize %d", n, MaxAlertSize)
@@ -95,13 +97,18 @@ func TestAlertBatch(t *testing.T) {
 		full[i] = largestAlert()
 		full[i].Count = uint32(i)
 	}
-	for _, b := range []AlertBatch{{}, {High: 7, Carried: 2, Alerts: []Alert{testAlert(), {Rule: RuleDecoy}}}, {High: 9, Carried: 1 << 20, Alerts: full}} {
+	all := map[uint8]uint32{}
+	for r := RuleRequestBurst; r <= RuleSettingChanged; r++ {
+		all[r] = uint32(r) * 1000
+	}
+	for _, b := range []AlertBatch{{}, {High: 7, Carried: 2, Alerts: []Alert{testAlert(), {Rule: RuleDecoy}}, Overflow: map[uint8]uint32{2: 3}},
+		{High: 9, Carried: 1 << 20, Alerts: full, Overflow: all}} {
 		enc := b.Marshal()
-		if len(enc) != AlertBatchSize {
-			t.Fatalf("%d alerts: %d bytes, want %d", len(b.Alerts), len(enc), AlertBatchSize)
+		if len(enc) > MaxBodyAlertBatch {
+			t.Fatalf("%d bytes > MaxBodyAlertBatch %d", len(enc), MaxBodyAlertBatch)
 		}
 		got, err := UnmarshalAlertBatch(enc)
-		if err != nil || got.High != b.High || got.Carried != b.Carried || len(got.Alerts) != len(b.Alerts) {
+		if err != nil || got.High != b.High || got.Carried != b.Carried || len(got.Alerts) != len(b.Alerts) || !maps.Equal(got.Overflow, b.Overflow) {
 			t.Fatalf("round trip: %+v %v", got, err)
 		}
 		for i := range b.Alerts {
@@ -110,22 +117,35 @@ func TestAlertBatch(t *testing.T) {
 			}
 		}
 	}
-	good := AlertBatch{High: 1, Alerts: []Alert{testAlert()}}.Marshal()
-	slot := func(i int) int { return 8 + 4 + 1 + i*(2+MaxAlertSize) }
+	if len((AlertBatch{High: 9, Carried: 1 << 20, Alerts: full, Overflow: all}).Marshal()) != MaxBodyAlertBatch {
+		t.Fatal("MaxBodyAlertBatch is not the largest batch")
+	}
+	good := AlertBatch{High: 1, Alerts: []Alert{testAlert()}, Overflow: map[uint8]uint32{2: 1, 4: 1}}.Marshal()
+	end := len(good)
 	for name, mk := range map[string]func() []byte{
-		"short":          func() []byte { return good[:len(good)-1] },
-		"long":           func() []byte { return append(good, 0) },
 		"count 9":        func() []byte { b := append([]byte{}, good...); b[12] = AlertBatchSlots + 1; return b },
 		"count 2":        func() []byte { b := append([]byte{}, good...); b[12] = 2; return b },
-		"count 0":        func() []byte { b := append([]byte{}, good...); b[12] = 0; return b },
-		"padding":        func() []byte { b := append([]byte{}, good...); b[slot(1)-1] = 1; return b },
-		"unused slot":    func() []byte { b := append([]byte{}, good...); b[slot(2)+5] = 1; return b },
-		"bad alert":      func() []byte { b := append([]byte{}, good...); b[slot(0)+2+16] = 0; return b },
-		"slot too large": func() []byte { b := append([]byte{}, good...); b[slot(0)], b[slot(0)+1] = 0xff, 0xff; return b },
+		"bad alert":      func() []byte { b := append([]byte{}, good...); b[13+4+16] = 0; return b },
+		"rule 0":         func() []byte { b := append([]byte{}, good...); b[end-10] = 0; return b },
+		"unsorted rules": func() []byte { b := append([]byte{}, good...); b[end-5] = 1; return b },
+		"repeated rule":  func() []byte { b := append([]byte{}, good...); b[end-5] = 2; return b },
+		"zero count":     func() []byte { b := append([]byte{}, good...); b[end-1] = 0; return b },
+		"trailing":       func() []byte { return append(append([]byte{}, good...), 0) },
+		"truncated":      func() []byte { return good[:end-1] },
+		"over the bound": func() []byte { return make([]byte, MaxBodyAlertBatch+1) },
 	} {
 		if _, err := UnmarshalAlertBatch(mk()); err == nil {
 			t.Errorf("%s accepted", name)
 		}
+	}
+	r := AlertBatchRecord{High: 5, Carried: 2, Digest: [32]byte{9}}
+	if b := r.Marshal(); len(b) != AlertBatchRecordSize {
+		t.Fatalf("record %d bytes", len(b))
+	} else if got, err := UnmarshalAlertBatchRecord(b); err != nil || got != r {
+		t.Fatalf("record round trip %+v %v", got, err)
+	}
+	if _, err := UnmarshalAlertBatchRecord(append(r.Marshal(), 0)); err == nil {
+		t.Error("a long record accepted")
 	}
 	defer func() {
 		if recover() == nil {

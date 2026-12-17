@@ -556,7 +556,10 @@ func TestSettingRefusedAlerted(t *testing.T) {
 	if rec == nil {
 		t.Fatalf("no batch record %d", l[0].Chain)
 	}
-	if b, err := proto.UnmarshalAlertBatch(rec.Body); err != nil || len(b.Alerts) != 1 || b.Alerts[0].Subject != kid(f.f1) {
+	f.s.mu.Lock()
+	b, err := f.s.alertBatchOf(l[0].Chain)
+	f.s.mu.Unlock()
+	if err != nil || len(b.Alerts) != 1 || b.Alerts[0].Subject != kid(f.f1) {
 		t.Fatalf("the refusal's batch %+v", rec)
 	}
 	f.publish()

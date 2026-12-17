@@ -1,7 +1,6 @@
 package server
 
 import (
-	"crypto/sha256"
 	"fmt"
 	"slices"
 	"strings"
@@ -73,8 +72,10 @@ func (f *fx) alertRecs(from uint64) []proto.Alert {
 	var out []proto.Alert
 	for i, r := range f.chainRecs(from) {
 		if r.Kind == chain.KindAlertBatch {
-			b, err := proto.UnmarshalAlertBatch(r.Body)
-			if err != nil || r.Actor != f.s.nodeID || r.Digest != sha256.Sum256(r.Body) || r.Subject != ([32]byte{}) ||
+			f.s.mu.Lock()
+			b, err := f.s.alertBatchOf(from + uint64(i))
+			f.s.mu.Unlock()
+			if err != nil || r.Actor != f.s.nodeID || len(r.Body) != proto.AlertBatchRecordSize || r.Subject != ([32]byte{}) ||
 				r.Scope != "" || r.Item != ([16]byte{}) || r.V != 0 {
 				f.t.Fatalf("record %d: batch %v, header %+v", from+uint64(i), err, r)
 			}
@@ -219,6 +220,7 @@ func TestAlertRecordFailStillDelivered(t *testing.T) {
 	}{
 		{"own record", "chain-alert", "stuck-tier", proto.Alert{Rule: proto.RuleStuckTier, Scope: "ops"}},
 		{"batch", "chain-alert-batch", "alert batch", proto.Alert{Rule: proto.RuleDecoy, Scope: "ops", Subject: [32]byte{0x61}}},
+		{"batch file", "alert-batch", "alert batch", proto.Alert{Rule: proto.RuleDecoy, Scope: "ops", Subject: [32]byte{0x61}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFx(t)

@@ -2,6 +2,7 @@ package proto
 
 import (
 	"fmt"
+	"slices"
 
 	"coffer/internal/team/chain"
 	"coffer/internal/team/teamlog"
@@ -168,31 +169,32 @@ const MaxAlertSize = 16 + 1 + 8 + 4 + chain.MaxScope + 32 + 3*16 + 4 + MaxAlertS
 // for the next batch (Carried).
 const AlertBatchSlots = 8
 
-// AlertBatchSize is the size of every encoded AlertBatch, empty or full.
-const AlertBatchSize = 8 + 4 + 1 + AlertBatchSlots*(2+MaxAlertSize)
+// MaxBodyAlertBatch caps an encoded AlertBatch.
+const MaxBodyAlertBatch = 8 + 4 + 1 + AlertBatchSlots*(4+MaxAlertSize) + 1 + int(RuleSettingChanged)*(1+4)
 
-// AlertBatch is the body of a KindAlertBatch chain record (P6-8 as
-// amended): the alerts about members the server sends in one batch
-// interval, each as raised (Dropped 0, Chain the batch record's own
-// index, or NoChain when its write failed). Every batch has the same
-// size, so its record tells nothing of how many alerts it holds; no one
-// reads it through ChainProofs (canRead).
+// AlertBatch is the alerts about members the server sends in one batch
+// interval (P6-8 as amended), each as raised (Dropped 0, Chain the
+// batch's record index, or NoChain when its write failed): the body of a
+// KindAlertBatch record, kept by the server apart from the chain, which
+// holds only its digest (AlertBatchRecord). No one reads it through the
+// chain.
 //
 // High is the chain index below which every record's decoy alerts are in
 // this or an earlier batch: a server re-derives the decoy alerts of the
 // records from High on at load (a crash loses none). Carried is how many
-// alerts waited for the next batch when this one was full.
+// alerts waited for the next batch when this one was full. Overflow is,
+// by rule, the alerts only counted so far (a full queue, or no cooldown
+// key left) and not yet named in a sent alert's note.
 type AlertBatch struct {
-	High    uint64
-	Carried uint32
-	Alerts  []Alert
+	High     uint64
+	Carried  uint32
+	Alerts   []Alert
+	Overflow map[uint8]uint32
 }
 
-// Marshal is U64 high ‖ U32 carried ‖ U8 n ‖ AlertBatchSlots slots, each
-// U16 length ‖ an encoded alert ‖ zeros to MaxAlertSize (an unused slot
-// is all zeros): AlertBatchSize bytes. It panics past AlertBatchSlots
-// alerts or for an alert above MaxAlertSize (the server raises only
-// alerts that decode).
+// Marshal is U64 high ‖ U32 carried ‖ U8 n ‖ n × Bytes(alert) ‖ U8 m ‖
+// m × (U8 rule ‖ U32 count), the rules ascending and each count non-zero.
+// It panics past AlertBatchSlots alerts (the server never builds one).
 func (b AlertBatch) Marshal() []byte {
 	if len(b.Alerts) > AlertBatchSlots {
 		panic("proto: alert batch over its slots")
@@ -201,31 +203,30 @@ func (b AlertBatch) Marshal() []byte {
 	e.U64(b.High)
 	e.U32(b.Carried)
 	e.U8(uint8(len(b.Alerts)))
-	slot := make([]byte, MaxAlertSize)
-	for i := range AlertBatchSlots {
-		clear(slot)
-		var n int
-		if i < len(b.Alerts) {
-			a := b.Alerts[i].Marshal()
-			if len(a) > MaxAlertSize {
-				panic("proto: alert over MaxAlertSize")
-			}
-			n = copy(slot, a)
+	for _, a := range b.Alerts {
+		e.Bytes(a.Marshal())
+	}
+	var rules []uint8
+	for r, n := range b.Overflow {
+		if n > 0 {
+			rules = append(rules, r)
 		}
-		e.U16(uint16(n))
-		e.Fixed(slot)
+	}
+	slices.Sort(rules)
+	e.U8(uint8(len(rules)))
+	for _, r := range rules {
+		e.U8(r)
+		e.U32(b.Overflow[r])
 	}
 	return e.Out()
 }
 
-// UnmarshalAlertBatch strictly decodes an AlertBatch: exactly
-// AlertBatchSize bytes, at most AlertBatchSlots alerts each decoding
-// (UnmarshalAlert), zero padding and unused slots.
+// UnmarshalAlertBatch strictly decodes an AlertBatch of at most
+// MaxBodyAlertBatch bytes: at most AlertBatchSlots alerts each decoding
+// (UnmarshalAlert, at most MaxAlertSize), overflow rules known, strictly
+// ascending, each count non-zero; no trailing bytes.
 func UnmarshalAlertBatch(b []byte) (AlertBatch, error) {
-	if len(b) != AlertBatchSize {
-		return AlertBatch{}, fmt.Errorf("alert batch: %d bytes, want %d", len(b), AlertBatchSize)
-	}
-	d := wire.NewDec(b, AlertBatchSize)
+	d := wire.NewDec(b, MaxBodyAlertBatch)
 	var out AlertBatch
 	out.High = d.U64()
 	out.Carried = d.U32()
@@ -233,30 +234,69 @@ func UnmarshalAlertBatch(b []byte) (AlertBatch, error) {
 	if n > AlertBatchSlots {
 		return AlertBatch{}, fmt.Errorf("alert batch: %d alerts", n)
 	}
-	for i := range AlertBatchSlots {
-		l := int(d.U16())
-		slot := d.Fixed(MaxAlertSize)
+	for range n {
+		ab := d.Bytes(MaxAlertSize)
 		if d.Err() != nil {
-			break
+			return AlertBatch{}, d.Err()
 		}
-		if l > MaxAlertSize || (i >= n) != (l == 0) {
-			return AlertBatch{}, fmt.Errorf("alert batch: slot %d of length %d", i, l)
+		a, err := UnmarshalAlert(ab)
+		if err != nil {
+			return AlertBatch{}, fmt.Errorf("alert batch: %w", err)
 		}
-		for _, c := range slot[l:] {
-			if c != 0 {
-				return AlertBatch{}, fmt.Errorf("alert batch: slot %d padding", i)
-			}
+		out.Alerts = append(out.Alerts, a)
+	}
+	m := int(d.U8())
+	var last uint8
+	for i := range m {
+		r, c := d.U8(), d.U32()
+		if d.Err() != nil {
+			return AlertBatch{}, d.Err()
 		}
-		if i < n {
-			a, err := UnmarshalAlert(slot[:l])
-			if err != nil {
-				return AlertBatch{}, fmt.Errorf("alert batch: slot %d: %w", i, err)
-			}
-			out.Alerts = append(out.Alerts, a)
+		if !knownRule(r) || (i > 0 && r <= last) || c == 0 {
+			return AlertBatch{}, fmt.Errorf("alert batch: overflow entry %d (rule %d, count %d)", i, r, c)
 		}
+		if out.Overflow == nil {
+			out.Overflow = make(map[uint8]uint32)
+		}
+		out.Overflow[r], last = c, r
 	}
 	if err := d.Done(); err != nil {
 		return AlertBatch{}, err
 	}
 	return out, nil
+}
+
+// AlertBatchRecordSize is the size of every encoded AlertBatchRecord.
+const AlertBatchRecordSize = 8 + 4 + 32
+
+// AlertBatchRecord is the Body of a KindAlertBatch chain record: the
+// batch's High and Carried and the SHA-256 of its encoded AlertBatch,
+// which the server keeps apart from the chain (written and synced before
+// the record). Every record is the same size, empty batch or full.
+type AlertBatchRecord struct {
+	High    uint64
+	Carried uint32
+	Digest  [32]byte
+}
+
+// Marshal is U64 high ‖ U32 carried ‖ digest[32].
+func (r AlertBatchRecord) Marshal() []byte {
+	var e wire.Enc
+	e.U64(r.High)
+	e.U32(r.Carried)
+	e.Fixed(r.Digest[:])
+	return e.Out()
+}
+
+// UnmarshalAlertBatchRecord strictly decodes an AlertBatchRecord.
+func UnmarshalAlertBatchRecord(b []byte) (AlertBatchRecord, error) {
+	d := wire.NewDec(b, AlertBatchRecordSize)
+	var r AlertBatchRecord
+	r.High = d.U64()
+	r.Carried = d.U32()
+	copy(r.Digest[:], d.Fixed(32))
+	if err := d.Done(); err != nil {
+		return AlertBatchRecord{}, err
+	}
+	return r, nil
 }

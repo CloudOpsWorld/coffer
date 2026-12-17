@@ -1107,7 +1107,11 @@ with it:
     batch", one fixed-size `KindAlertBatch` record per
     `AlertBatchInterval` whether or not it holds alerts; at load the
     decoy alerts of the use records past the last batch's high-water
-    index are re-derived.)
+    index are re-derived. Fix round 2: the record holds only high-water
+    index ‖ carried ‖ SHA-256 of the batch, whose body is a server-only
+    file written first; decoy alerts go first in every batch and never
+    overflow; the batch's mail is sent after the server lock is
+    released.)
   - Approvals (F4): approvers are always scope admins, so `postApproval`
     tests the **grantee** instead: it calls `noteDecoy(grantee, item,
     "approval", now)`, which raises when the grantee is not an admin of

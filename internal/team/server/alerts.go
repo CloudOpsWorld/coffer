@@ -305,6 +305,10 @@ func (s *Server) sweepAlertKeys(now time.Time) {
 // eviction fails, the alert is not delivered, so the cap holds (F7: it
 // never takes a request's or an approval's place). Call with s.mu held.
 func (s *Server) deliverAlert(admin [32]byte, a proto.Alert) {
+	// A batch delivers without s.mu (alertBatch): the count is under its
+	// own mutex, and the store is safe for concurrent use.
+	s.alertMu.Lock()
+	defer s.alertMu.Unlock()
 	full := s.maxMailbox > 0 && s.st.MailCount(admin) >= s.maxMailbox
 	if full || s.st.HeldFrom(admin, s.nodeID) >= s.maxHeldAlerts {
 		var evicted bool

@@ -322,7 +322,7 @@ func TestDecoyFetchLooksReal(t *testing.T) {
 		t.Fatalf("growth before the mark %v, after %v", beforeGrowth, afterGrowth)
 	}
 	f.s.mu.Lock()
-	queued := len(f.s.alertQueue)
+	queued := len(f.s.decoyQueue)
 	f.s.mu.Unlock()
 	if queued != 1 {
 		t.Fatalf("%d alerts waiting for the batch, want the decoy's", queued)

@@ -224,8 +224,14 @@ type Server struct {
 	alertSweepAt  time.Time
 	alertDropped  map[[32]byte]uint32
 	alertUnsent   uint32
-	// alertQueue is the alerts about members waiting for the next alert
-	// batch, due at alertBatchAt (batch.go).
+	// alertMu guards alertDropped and serializes deliverAlert, which a
+	// batch runs without s.mu (s.post). Taken with or without s.mu, never
+	// before it.
+	alertMu sync.Mutex
+	// decoyQueue and alertQueue are the alerts about members waiting for
+	// the next alert batch, due at alertBatchAt (batch.go): decoy alerts
+	// (never dropped, sent first) and the others.
+	decoyQueue   []queuedAlert
 	alertQueue   []queuedAlert
 	alertBatchAt time.Time
 	// rules are the alert thresholds in force: the defaults until a rules
