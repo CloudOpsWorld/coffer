@@ -335,7 +335,10 @@ func (s *Server) deliverAlert(admin [32]byte, a proto.Alert) {
 		}
 	}
 	a.Dropped = s.alertDropped[admin]
-	_, err := s.st.DeliverTagged(admin, s.nodeID, proto.MailAlert, a.Rule, s.signAlert(a), s.maxMailbox, true)
+	_, evicted, err := s.st.DeliverTagged(admin, s.nodeID, proto.MailAlert, a.Rule, s.signAlert(a), s.maxMailbox, true)
+	// An alert DeliverTagged evicted at the mailbox cap (a race with
+	// other mail since the check above) is dropped too (S1).
+	s.alertDropped[admin] = satAdd(s.alertDropped[admin], uint32(evicted))
 	if err != nil {
 		s.alertDropped[admin] = satAdd(s.alertDropped[admin], 1)
 		if !errors.Is(err, store.ErrFull) {

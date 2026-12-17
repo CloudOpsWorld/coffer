@@ -30,9 +30,16 @@ import (
 // commits to the batch.
 //
 // At the batch instant, under s.mu, the server writes the batch file and
-// the record (two synced writes, whatever the batch holds) and works out
-// each alert's recipients in memory; the signatures and mail writes run
-// after s.mu is released (s.post), so no request waits on them.
+// the record (two synced writes, whatever the batch holds). Per-alert work
+// also remains under s.mu (S4), all in memory but the file: each decoy
+// alert's last-use note, the batch body's encoding and the file's write
+// (both sized by the alert count, at most proto.MaxBodyAlertBatch), and
+// each alert's recipients (a lookup per (scope, subject), memoized). The
+// signatures and mail writes run after s.mu is released (s.post), so no
+// request waits on them. With an empty or small batch that work is
+// negligible; it is bounded by the batch's slots (maxBatchDecoys +
+// proto.AlertBatchSlots), and only the copy of the queues left waiting
+// grows with the backlog (in memory, members × decoys for the decoy one).
 //
 // The interval is the head interval, RepublishAfter: a batch lands in
 // the next co-signed head within one more interval. Its cost is one
@@ -205,9 +212,13 @@ var alertBatchHook func()
 // the chain stays the last batch's, so a restart re-derives their decoy
 // alerts (sent twice, never lost).
 //
-// Under s.mu it only writes the file and the record (two synced writes)
-// and finds each alert's recipients, an in-memory lookup per (scope,
-// subject) (alertUnsent counts the alerts with none); the alerts are
+// Under s.mu it writes the file and the record (two synced writes), and
+// does per-alert work bounded by the batch's slots, not the backlog (S4):
+// each decoy alert's last-use note, the body's encoding and the file's
+// write (sized by the alerts sent), and each alert's recipients, an
+// in-memory lookup per (scope, subject) (alertUnsent counts the alerts
+// with none); the queues left waiting are cloned and the decoy index
+// rebuilt (sized by the decoy backlog, members × decoys). The alerts are
 // signed, mailed and logged by s.post, after s.mu is released (T8-9),
 // which then marks the batch delivered (R5: at load an unmarked latest
 // batch is mailed again). Call with s.mu held, after genesis.

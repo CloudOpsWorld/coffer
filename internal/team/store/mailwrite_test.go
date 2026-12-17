@@ -47,7 +47,8 @@ func within(t *testing.T, what string, release chan struct{}, f func()) {
 // (a version read, a chain append, the mailbox's own reads) complete; the
 // item counts toward the cap (a second delivery at limit 1 is refused)
 // but is not served, and MailNext stops at it. Once written it is served.
-// An item acked while being written has its file removed once written.
+// An ack past an item being written stops at it (S3); an item dropped
+// while being written has its file removed once written.
 func TestMailWriteOutsideLock(t *testing.T) {
 	dir := t.TempDir()
 	s := open(t, dir, key32(t))
@@ -63,7 +64,7 @@ func TestMailWriteOutsideLock(t *testing.T) {
 	}
 	first := make(chan res, 1)
 	go func() {
-		seq, err := s.DeliverTagged(m, node, proto.MailAlert, 2, []byte("alert"), 1, true)
+		seq, _, err := s.DeliverTagged(m, node, proto.MailAlert, 2, []byte("alert"), 1, true)
 		first <- res{seq, err}
 	}()
 	<-entered
@@ -80,7 +81,7 @@ func TestMailWriteOutsideLock(t *testing.T) {
 		if n, next := s.MailCount(m), s.MailNext(m); n != 1 || next != 0 {
 			t.Errorf("count %d, next %d", n, next)
 		}
-		if _, err := s.DeliverTagged(m, node, proto.MailAlert, 3, []byte("other"), 1, true); !errors.Is(err, ErrFull) {
+		if _, _, err := s.DeliverTagged(m, node, proto.MailAlert, 3, []byte("other"), 1, true); !errors.Is(err, ErrFull) {
 			t.Errorf("a second alert at the cap: %v", err)
 		}
 	})
@@ -98,8 +99,9 @@ func TestMailWriteOutsideLock(t *testing.T) {
 		seq, err := s.Deliver(m, 1, []byte("late"), 0, false)
 		first <- res{seq, err}
 	}()
-	tmp := <-entered
-	if err := s.Ack(m, r.seq+2); err != nil {
+	<-entered
+	// S3: an ack past an item being written stops at it.
+	if err := s.Ack(m, r.seq+2); err != nil { // the whole mailbox
 		t.Fatal(err)
 	}
 	close(release)
@@ -107,10 +109,140 @@ func TestMailWriteOutsideLock(t *testing.T) {
 	if r.err != nil {
 		t.Fatal(r.err)
 	}
+	if ms, err := s.Mailbox(m, 0, 10, 1<<20); err != nil || len(ms) != 1 || string(ms[0].Body) != "late" {
+		t.Fatalf("an item acked past while written: %v %v", ms, err)
+	}
+	if err := s.Ack(m, r.seq+1); err != nil || s.MailCount(m) != 0 {
+		t.Fatalf("ack once written: %v, count %d", err, s.MailCount(m))
+	}
+
+	// DropFrom while written: the file is removed once written.
+	entered, release = holdMailWrites(t)
+	go func() {
+		seq, err := s.DeliverFrom(m, node, proto.MailAlert, []byte("dropped"), 0, true)
+		first <- res{seq, err}
+	}()
+	tmp := <-entered
+	if n, err := s.DropFrom(m, node, proto.MailAlert); err != nil || n != 1 {
+		t.Fatalf("dropped %d: %v", n, err)
+	}
+	close(release)
+	r = <-first
+	if r.err != nil {
+		t.Fatal(r.err)
+	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(tmp), num(r.seq))); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("an acked item's file kept: %v", err)
+		t.Fatalf("a dropped item's file kept: %v", err)
 	}
 	if s.MailCount(m) != 0 {
 		t.Fatalf("count %d", s.MailCount(m))
+	}
+}
+
+// failMailWrites makes every mail item's file write fail at point
+// (pointTemp: before its rename; pointRename: after it).
+func failMailWrites(t *testing.T, point string) {
+	testHook = func(p string, _ *os.File, tmp string) error {
+		if p == point && filepath.Base(filepath.Dir(filepath.Dir(tmp))) == "mail" {
+			return errors.New("injected")
+		}
+		return nil
+	}
+	t.Cleanup(func() { testHook = nil })
+}
+
+// TestMailEvictRestoredOnFailure (S1): a delivery at the cap that evicts
+// an older alert and then fails to write puts the evicted one back, file
+// and all, so nothing is lost for an item not delivered; on success the
+// evicted count is reported (the caller counts it dropped) and its file
+// removed.
+func TestMailEvictRestoredOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir, key32(t))
+	m, node := [32]byte{7}, [32]byte{9}
+	old, _, err := s.DeliverTagged(m, node, proto.MailAlert, 2, []byte("old"), 1, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failMailWrites(t, pointTemp)
+	if _, n, err := s.DeliverTagged(m, node, proto.MailAlert, 3, []byte("new"), 1, true); err == nil || n != 0 {
+		t.Fatalf("a failed write: %d evicted, %v", n, err)
+	}
+	testHook = nil
+	check := func(s *Store) {
+		t.Helper()
+		ms, err := s.Mailbox(m, 0, 10, 1<<20)
+		if err != nil || len(ms) != 1 || ms[0].Seq != old || string(ms[0].Body) != "old" || s.HeldFrom(m, node) != 1 {
+			t.Fatalf("after a failed write: %v %v", ms, err)
+		}
+	}
+	check(s)
+	s.Close()
+	s = open(t, dir, key32(t))
+	defer s.Close()
+	check(s)
+	seq, n, err := s.DeliverTagged(m, node, proto.MailAlert, 3, []byte("new"), 1, true)
+	if err != nil || n != 1 {
+		t.Fatalf("%d evicted: %v", n, err)
+	}
+	if ms, err := s.Mailbox(m, 0, 10, 1<<20); err != nil || len(ms) != 1 || ms[0].Seq != seq {
+		t.Fatalf("after the eviction: %v %v", ms, err)
+	}
+	if _, err := os.Stat(s.mailPath(m, old)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the evicted file kept: %v", err)
+	}
+}
+
+// TestMailEvictAckedNotRestored (S1): an evicted item acked past while
+// the failed write ran is not put back.
+func TestMailEvictAckedNotRestored(t *testing.T) {
+	s := open(t, t.TempDir(), key32(t))
+	defer s.Close()
+	m, node := [32]byte{7}, [32]byte{9}
+	if _, _, err := s.DeliverTagged(m, node, proto.MailAlert, 2, []byte("old"), 1, true); err != nil {
+		t.Fatal(err)
+	}
+	var acked atomic.Bool
+	testHook = func(p string, _ *os.File, tmp string) error {
+		if p == pointTemp && filepath.Base(filepath.Dir(filepath.Dir(tmp))) == "mail" && acked.CompareAndSwap(false, true) {
+			if err := s.Ack(m, 1); err != nil {
+				t.Error(err)
+			}
+			return errors.New("injected")
+		}
+		return nil
+	}
+	t.Cleanup(func() { testHook = nil })
+	if _, _, err := s.DeliverTagged(m, node, proto.MailAlert, 3, []byte("new"), 1, true); err == nil {
+		t.Fatal("no error")
+	}
+	if n := s.MailCount(m); n != 0 {
+		t.Fatalf("%d held", n)
+	}
+	if _, err := os.Stat(s.mailPath(m, 0)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the acked evicted file kept: %v", err)
+	}
+}
+
+// TestMailRenamedThenFailed (S2): a mail write whose rename happened but
+// whose directory sync then failed is reported failed and leaves no file,
+// so it does not come back at the next Open.
+func TestMailRenamedThenFailed(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir, key32(t))
+	m := [32]byte{7}
+	failMailWrites(t, pointRename)
+	if _, err := s.Deliver(m, 1, []byte("x"), 0, false); err == nil {
+		t.Fatal("no error")
+	}
+	testHook = nil
+	if n := s.MailCount(m); n != 0 {
+		t.Fatalf("%d held", n)
+	}
+	s.Close()
+	s = open(t, dir, key32(t))
+	defer s.Close()
+	if n := s.MailCount(m); n != 0 {
+		t.Fatalf("%d held after Open", n)
 	}
 }

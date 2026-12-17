@@ -1035,8 +1035,11 @@ func TestRefusalConcurrentTick(t *testing.T) {
 
 // TestRefusalFloodBounded (Review Focus 2, F5, P6-12): 100 000 refusals
 // from 5000 sources (20 each, N lowered to 10) keep the table at
-// MaxRefusalSources. The walk of the due sources under s.mu takes under
-// 50 ms, each tick under 100 ms (median); each source alerted on
+// MaxRefusalSources. The work under s.mu is bounded structurally
+// (T8-11, refusalWorkHook): a tick walks at most MaxRefusalSources due
+// sources, an O(1) cooldown check each, and raises at most
+// MaxRefusalAlertsPerTick alerts, whatever the flood (one loose
+// wall-clock sanity check stays on the walk); each source alerted on
 // has its own alert (the cooldown key holds Source); each team admin holds
 // at most the held-alert cap (lowered to 16), and Dropped plus the held
 // ones account for every alert raised. Every source over N is accounted
@@ -1059,9 +1062,13 @@ func TestRefusalFloodBounded(t *testing.T) {
 		}
 	}
 	lost := sources - MaxRefusalSources
-	// The first tick walks all 4096 due sources under s.mu, one O(1)
-	// cooldown check each: that walk, with no alert budget (no signature,
-	// no write), takes under 50 ms on its own. The sources go back.
+	type work struct{ walked, raised int }
+	var works []work
+	refusalWorkHook = func(walked, raised int) { works = append(works, work{walked, raised}) }
+	t.Cleanup(func() { refusalWorkHook = nil })
+	// The first flush walks all 4096 due sources under s.mu, one O(1)
+	// cooldown check each, with no alert budget (no signature, no write).
+	// The sources go back.
 	due, lostN := f.s.takeRefusals()
 	f.s.mu.Lock()
 	f.s.maxRefusalAlerts = 0
@@ -1071,25 +1078,28 @@ func TestRefusalFloodBounded(t *testing.T) {
 	f.s.maxRefusalAlerts = MaxRefusalAlertsPerTick
 	f.s.mu.Unlock()
 	f.s.returnRefusals(left)
-	if len(left) != MaxRefusalSources || int(lostN) != lost || walk > 50*time.Millisecond {
+	// The one wall-clock check, loose (a sanity bound: about 1 ms alone,
+	// 2 s leaves room for any CPU contention).
+	if len(left) != MaxRefusalSources || int(lostN) != lost || walk > 2*time.Second {
 		t.Fatalf("the walk of %d due sources (%d lost) took %v; %d returned", len(due), lostN, walk, len(left))
 	}
-	// A tick signs and writes at most MaxRefusalAlertsPerTick alerts
-	// whatever the flood: its time is that of a quiet tick plus theirs,
-	// fsynced writes that the walk above leaves out. About 20 ms alone;
-	// about 51 ms (median) under the full suite's parallel disk load, so
-	// the bound here is 100 ms (the median: one slow write does not fail
-	// the test), and no tick takes over 500 ms.
-	const ticks = 24
-	var took []time.Duration
-	for range ticks {
-		start := time.Now()
-		f.s.tick(f.clk.Add(TickInterval))
-		took = append(took, time.Since(start))
+	if len(works) != 1 || works[0] != (work{MaxRefusalSources, 0}) {
+		t.Fatalf("the walk's work: %+v", works)
 	}
-	slices.Sort(took)
-	if took[ticks/2] > 100*time.Millisecond || took[ticks-1] > 500*time.Millisecond {
-		t.Fatalf("ticks took %v", took)
+	// A tick walks at most the table and signs and writes at most
+	// MaxRefusalAlertsPerTick alerts, whatever the flood.
+	const ticks = 24
+	works = nil
+	for range ticks {
+		f.s.tick(f.clk.Add(TickInterval))
+	}
+	if len(works) != ticks {
+		t.Fatalf("%d flushes in %d ticks", len(works), ticks)
+	}
+	for i, w := range works {
+		if w.walked > MaxRefusalSources || w.raised != MaxRefusalAlertsPerTick {
+			t.Fatalf("tick %d: walked %d, raised %d (bounds %d, %d)", i, w.walked, w.raised, MaxRefusalSources, MaxRefusalAlertsPerTick)
+		}
 	}
 	var raised []proto.Alert
 	for _, a := range f.alertRecs(from) {

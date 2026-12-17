@@ -747,5 +747,15 @@ func (s *Server) flushRefusals(now time.Time, due []refDue, lost uint32) (left [
 		s.raise(a, true)
 	}
 	sum()
+	if refusalWorkHook != nil {
+		refusalWorkHook(len(due), s.maxRefusalAlerts-budget)
+	}
 	return left
 }
+
+// refusalWorkHook, when set (tests), is called at the end of each
+// flushRefusals, under s.mu, with the work it did there: the due sources
+// it walked (an O(1) cooldown check each) and the alerts it raised
+// (signed and written). T8-11: a flood's cost under s.mu is bounded by
+// these counts, which tests check in place of wall-clock limits.
+var refusalWorkHook func(walked, raised int)

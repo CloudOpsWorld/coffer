@@ -1324,11 +1324,11 @@ func TestAlertEvictionPriority(t *testing.T) {
 	dir := t.TempDir()
 	s := open(t, dir, nil)
 	m, node, member := [32]byte{1}, [32]byte{0xee}, [32]byte{0xa}
-	if _, err := s.DeliverTagged(m, node, proto.MailAlert, 7, []byte("lone"), 0, true); err != nil {
+	if _, _, err := s.DeliverTagged(m, node, proto.MailAlert, 7, []byte("lone"), 0, true); err != nil {
 		t.Fatal(err)
 	}
 	for i := range 5 {
-		if _, err := s.DeliverTagged(m, node, proto.MailAlert, 9, []byte{byte(i)}, 0, true); err != nil {
+		if _, _, err := s.DeliverTagged(m, node, proto.MailAlert, 9, []byte{byte(i)}, 0, true); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1345,7 +1345,7 @@ func TestAlertEvictionPriority(t *testing.T) {
 	}
 	// Full at 4 items: lone, two of tag 9 and the request; one more of
 	// tag 9 evicts the older of tag 9.
-	if _, err := s.DeliverTagged(m, node, proto.MailAlert, 9, []byte("new"), 4, true); err != nil {
+	if _, _, err := s.DeliverTagged(m, node, proto.MailAlert, 9, []byte("new"), 4, true); err != nil {
 		t.Fatal(err)
 	}
 	ms, _ := s.Mailbox(m, 0, 10, 1<<20)
@@ -1364,7 +1364,7 @@ func TestAlertEvictionPriority(t *testing.T) {
 	if len(ms) != 2 || string(ms[0].Body) != "req" || string(ms[1].Body) != "new" {
 		t.Fatalf("after ties: %+v", ms)
 	}
-	if _, err := s.DeliverTagged(m, node, proto.MailAlert, store128(), nil, 0, true); err == nil {
+	if _, _, err := s.DeliverTagged(m, node, proto.MailAlert, store128(), nil, 0, true); err == nil {
 		t.Fatal("a tag over MaxMailTag accepted")
 	}
 	if n, err := s.DropFrom(m, node, proto.MailAlert); n != 1 || err != nil {
