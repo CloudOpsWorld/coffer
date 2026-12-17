@@ -18,7 +18,9 @@ import (
 // PostAudit) or a version it fetched (KindVersion, GetVersion). Sync
 // checks each one against the co-signed chain until it is confirmed or
 // reported missing. Made is this computer's clock at the action, in Unix
-// seconds.
+// seconds. Scope is a version's scope as its signed version gives it
+// (never the server's unsigned metadata), "" for an event or when not
+// known: only it decides that the member left the scope (F27).
 type Receipt struct {
 	Index  uint64
 	Kind   chain.Kind
@@ -26,6 +28,7 @@ type Receipt struct {
 	Item   [16]byte
 	V      uint64
 	Made   int64
+	Scope  string
 }
 
 // MaxReceipts caps the receipts kept: past it the oldest is dropped, and
@@ -35,6 +38,12 @@ const MaxReceipts = 4096
 // ReceiptGrace is how long a record may stay out of every co-signed head
 // the client accepts before it is reported missing.
 const ReceiptGrace = 15 * time.Minute
+
+// maxCheckFailures is how many checks of a covered receipt may fail (the
+// server refused ChainProofs with CodeInternal or CodeUnavailable, or the
+// connection broke) before, once past ReceiptGrace, it is reported
+// missing: a server cannot keep a record unchecked for ever by failing.
+const maxCheckFailures = 3
 
 // maxPathBytes is the server's bound on one encoded Merkle path (its count
 // and 64 hashes), as it budgets a ChainProofs answer.
@@ -119,34 +128,26 @@ func (c *Client) removeReceipts(done []Receipt) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.receipts = slices.DeleteFunc(c.receipts, func(r Receipt) bool { return gone[r] })
+	for _, r := range done {
+		delete(c.checkFails, r)
+	}
 }
 
-// noteItemScope remembers the scope of an item whose version was fetched
-// (for dropReceiptsLeft).
-func (c *Client) noteItemScope(item [16]byte, scope string) {
+// failedCheck counts a failed check of the covered receipt r; it reports
+// whether r is now missing (maxCheckFailures failures and past the grace).
+func (c *Client) failedCheck(r Receipt, now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.itemScope == nil || len(c.itemScope) >= MaxReceipts {
-		c.itemScope = map[[16]byte]string{}
+	if c.checkFails == nil {
+		c.checkFails = map[Receipt]int{}
 	}
-	c.itemScope[item] = scope
+	c.checkFails[r]++
+	return c.checkFails[r] >= maxCheckFailures && pastGrace(r, now)
 }
 
-// scopeOfLocked is the scope of item, from a version fetched since the
-// unlock, the item list or a held grant. Call with c.mu held.
-func (c *Client) scopeOfLocked(item [16]byte) (string, bool) {
-	if s, ok := c.itemScope[item]; ok {
-		return s, true
-	}
-	if it, ok := c.items[item]; ok {
-		return it.Scope, true
-	}
-	for _, g := range c.cfg.Cache.List() {
-		if g.ItemID == item {
-			return g.Scope, true
-		}
-	}
-	return "", false
+// pastGrace reports whether r was made more than ReceiptGrace before now.
+func pastGrace(r Receipt, now time.Time) bool {
+	return now.Sub(time.Unix(r.Made, 0)) > ReceiptGrace
 }
 
 // readsScope reports whether me may read the version records of scope on
@@ -164,23 +165,19 @@ func readsScope(st *teamlog.State, me [32]byte, scope string) bool {
 }
 
 // dropReceiptsLeft drops the version receipts of the scopes this member
-// may no longer read on st (F27): the server no longer shows their
-// records, which is not a missing record. A receipt whose item's scope is
-// unknown is dropped when lost (some scope became unreadable in the
-// entries just applied).
-func (c *Client) dropReceiptsLeft(st *teamlog.State, lost bool) {
+// may no longer read on st, the verified state (F27): the server no longer
+// shows their records, which is not a missing record. The scope is the
+// receipt's own, from the signed version; a receipt without one is kept.
+func (c *Client) dropReceiptsLeft(st *teamlog.State) {
 	me := c.cfg.Keys.KeyID()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.receipts = slices.DeleteFunc(c.receipts, func(r Receipt) bool {
-		if r.Kind != chain.KindVersion {
+		if r.Kind != chain.KindVersion || r.Scope == "" || readsScope(st, me, r.Scope) {
 			return false
 		}
-		scope, ok := c.scopeOfLocked(r.Item)
-		if !ok {
-			return lost
-		}
-		return !readsScope(st, me, scope)
+		delete(c.checkFails, r)
+		return true
 	})
 }
 
@@ -209,8 +206,11 @@ func logChainRef(h teamlog.TreeHead, team [16]byte) chain.Ref {
 // and stay listed (Sync removes them once the head is committed, so a
 // sync that fails after this reports them again next time). A connection
 // failure, or a refusal an honest server can give (CodeInternal,
-// CodeUnavailable), returns the error and changes nothing; any other
-// refusal or a malformed answer counts that batch's receipts missing.
+// CodeUnavailable), stops the checks and is returned with what was found
+// so far: the receipts not covered past the grace are still missing, and
+// each covered one left unchecked counts a failure (failedCheck), missing
+// at maxCheckFailures once past the grace. Any other refusal or a
+// malformed answer counts that batch's receipts missing.
 func (c *Client) checkReceipts(ctx context.Context, s *session, ref chain.Ref, now time.Time) (confirmed int, missing []Receipt, err error) {
 	me := c.cfg.Keys.KeyID()
 	byIndex := map[uint64][]Receipt{}
@@ -222,19 +222,32 @@ func (c *Client) checkReceipts(ctx context.Context, s *session, ref chain.Ref, n
 				indices = append(indices, r.Index)
 			}
 			byIndex[r.Index] = append(byIndex[r.Index], r)
-		case now.Sub(time.Unix(r.Made, 0)) > ReceiptGrace:
+		case pastGrace(r, now):
 			missing = append(missing, r)
 		}
 	}
 	slices.Sort(indices)
 	var done []Receipt
-	for batch := range slices.Chunk(indices, receiptBatch) {
-		if err := ctx.Err(); err != nil {
-			return 0, nil, err
+	for k := 0; k < len(indices); k += receiptBatch {
+		batch := indices[k:min(k+receiptBatch, len(indices))]
+		berr := ctx.Err()
+		var served map[uint64]proto.ChainLeaf
+		if berr == nil {
+			served, berr = c.chainProofs(s, ref, batch)
 		}
-		served, berr := c.chainProofs(s, ref, batch)
-		if berr != nil {
+		if errors.Is(berr, ErrLocked) {
 			return 0, nil, berr
+		}
+		if berr != nil {
+			for _, i := range indices[k:] {
+				for _, r := range byIndex[i] {
+					if c.failedCheck(r, now) {
+						missing = append(missing, r)
+					}
+				}
+			}
+			c.confirmReceipts(done)
+			return len(done), missing, berr
 		}
 		for _, i := range batch {
 			l, ok := served[i]
@@ -325,9 +338,8 @@ func receiptMatches(rec chain.Record, r Receipt, me [32]byte) bool {
 
 // memberChanges says what one log entry (old to ns) changed of me's scope
 // memberships, group memberships and admin roles, one line each, sorted
-// (e.g. "added to group ops/oncall"); lost reports that a scope me could
-// read the version records of became unreadable.
-func memberChanges(old, ns *teamlog.State, me [32]byte) (lines []string, lost bool) {
+// (e.g. "added to group ops/oncall").
+func memberChanges(old, ns *teamlog.State, me [32]byte) (lines []string) {
 	if old.TeamAdmins[me] != ns.TeamAdmins[me] {
 		lines = append(lines, either(ns.TeamAdmins[me], "made team admin", "no longer team admin"))
 	}
@@ -337,15 +349,10 @@ func memberChanges(old, ns *teamlog.State, me [32]byte) (lines []string, lost bo
 			lines = append(lines, "added to scope "+sc)
 		}
 	}
-	scopes := map[string]bool{}
 	for _, sc := range was {
-		scopes[sc] = true
 		if !slices.Contains(is, sc) {
 			lines = append(lines, "removed from scope "+sc)
 		}
-	}
-	for sc := range old.Scopes {
-		scopes[sc] = true
 	}
 	for sc := range ns.Scopes {
 		if a, b := old.Scopes[sc][me], ns.Scopes[sc][me]; a != b {
@@ -357,11 +364,6 @@ func memberChanges(old, ns *teamlog.State, me [32]byte) (lines []string, lost bo
 			lines = append(lines, "no longer admin of scope "+sc)
 		}
 	}
-	for sc := range scopes {
-		if readsScope(old, me, sc) && !readsScope(ns, me, sc) {
-			lost = true
-		}
-	}
 	for id, g := range ns.Groups {
 		o := old.Groups[id]
 		a, b := !o.Deleted && o.Members[me], !g.Deleted && g.Members[me]
@@ -370,7 +372,7 @@ func memberChanges(old, ns *teamlog.State, me [32]byte) (lines []string, lost bo
 		}
 	}
 	slices.Sort(lines)
-	return lines, lost
+	return lines
 }
 
 // either is yes when b holds, else no.

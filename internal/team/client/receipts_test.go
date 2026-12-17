@@ -24,8 +24,11 @@ import (
 // rewrite Sync responses (heads) and rewrite ChainProofs answers.
 type chainTap struct {
 	offline atomic.Bool
-	sync    atomic.Pointer[func(r *proto.SyncResp)]
-	proofs  atomic.Pointer[func(r *proto.ChainProofs)]
+	// proofsFail answers every ChainProofs request with CodeInternal.
+	proofsFail atomic.Bool
+	items      atomic.Pointer[func(r *proto.ItemList)]
+	sync       atomic.Pointer[func(r *proto.SyncResp)]
+	proofs     atomic.Pointer[func(r *proto.ChainProofs)]
 }
 
 func (ct *chainTap) dial(ctx context.Context, addr string, s crypto.Signer, node ed25519.PublicKey, knock []byte) (Conn, error) {
@@ -60,7 +63,17 @@ func (t *tapped) ReadFrame() (uint16, []byte, error) {
 				b = r.Marshal()
 			}
 		}
+	case proto.Resp(proto.TypeListItems):
+		if f := t.ct.items.Load(); f != nil && *f != nil {
+			if r, derr := proto.UnmarshalItemList(b); derr == nil {
+				(*f)(&r)
+				b = r.Marshal()
+			}
+		}
 	case proto.Resp(proto.TypeChainProofs):
+		if t.ct.proofsFail.Load() {
+			return proto.TypeError, (&proto.Error{Code: proto.CodeInternal, Msg: "internal"}).Marshal(), nil
+		}
 		if f := t.ct.proofs.Load(); f != nil && *f != nil {
 			if r, derr := proto.UnmarshalChainProofs(b); derr == nil {
 				(*f)(&r)
@@ -128,7 +141,7 @@ func TestReceiptConfirmed(t *testing.T) {
 		t.Fatal(err)
 	}
 	rs := carol.Receipts()
-	if len(rs) != 2 || rs[1].Kind != chain.KindVersion || rs[1].Item != item || rs[1].V != ver.V {
+	if len(rs) != 2 || rs[1].Kind != chain.KindVersion || rs[1].Item != item || rs[1].V != ver.V || rs[1].Scope != "ops" || rs[0].Scope != "" {
 		t.Fatalf("receipts %+v", rs)
 	}
 	if ev.Made != tm.f.Clock.Now().Unix() {
@@ -400,7 +413,7 @@ func TestReceiptsBounded(t *testing.T) {
 func TestReceiptsCodec(t *testing.T) {
 	rs := []Receipt{
 		{Index: 7, Kind: chain.KindEvent, Digest: [32]byte{1}, Made: 100},
-		{Index: 9, Kind: chain.KindVersion, Digest: [32]byte{2}, Item: [16]byte{3}, V: 4, Made: -1},
+		{Index: 9, Kind: chain.KindVersion, Digest: [32]byte{2}, Item: [16]byte{3}, V: 4, Made: -1, Scope: "ops"},
 	}
 	b := EncodeReceipts(rs)
 	got, err := DecodeReceipts(b)
@@ -440,5 +453,86 @@ func TestReceiptBatchFitsBudget(t *testing.T) {
 	}
 	if n := len(r.Marshal()); n > proto.MaxFrame {
 		t.Fatalf("a full batch is %d bytes", n)
+	}
+}
+
+// TestReceiptProofsAlwaysFail (security review 1): a server that answers
+// every ChainProofs request with CodeInternal does not keep receipts
+// pending for ever: once past ReceiptGrace, a covered receipt whose check
+// failed maxCheckFailures times is reported missing, and so is one no
+// head covers.
+func TestReceiptProofsAlwaysFail(t *testing.T) {
+	tm, ct := receiptTeam(t)
+	ev := tm.postEvent("carol", "covered")
+	tm.cover()
+	tm.sync("carol")
+	if n := len(tm.cl["carol"].Receipts()); n != 0 {
+		t.Fatalf("setup: %d receipts", n)
+	}
+	tm.cl["carol"].SetReceipts([]Receipt{ev})
+	ct.proofsFail.Store(true)
+	late := tm.postEvent("carol", "never covered")
+	tm.staleChain(ct, logRef(tm.headOf("carol"), tm.teamID))
+	for i := range maxCheckFailures {
+		tm.f.Advance(time.Minute)
+		if r := tm.sync("carol"); len(r.Missing) != 0 || r.Confirmed != 0 {
+			t.Fatalf("sync %d within the grace: confirmed %d, missing %+v", i, r.Confirmed, r.Missing)
+		}
+	}
+	tm.f.Advance(ReceiptGrace)
+	r := tm.sync("carol")
+	if len(r.Missing) != 2 || !slices.Contains(r.Missing, ev) || !slices.Contains(r.Missing, late) {
+		t.Fatalf("past the grace: missing %+v (want %+v and %+v)", r.Missing, ev, late)
+	}
+	if n := len(tm.cl["carol"].Receipts()); n != 0 {
+		t.Fatalf("%d receipts left", n)
+	}
+}
+
+// headOf is name's accepted head.
+func (tm *team) headOf(name string) teamlog.TreeHead {
+	h, _ := tm.cl[name].Head()
+	return h.Head
+}
+
+// TestReceiptScopeNotFromItemList (security review 2): the server's item
+// list relabelling an item into a scope carol is not in does not drop her
+// receipt of the version she fetched: its scope comes from the signed
+// version, and the receipt is confirmed.
+func TestReceiptScopeNotFromItemList(t *testing.T) {
+	tm, ct := receiptTeam(t)
+	tm.scope("dev")
+	item := tm.put(items.TierStandard, "s3cret")
+	carol := tm.cl["carol"]
+	if _, err := carol.Version(ctx(t), item); err != nil {
+		t.Fatal(err)
+	}
+	ct.items.Store(ptr(func(r *proto.ItemList) {
+		for i := range r.Items {
+			r.Items[i].Scope = "dev"
+		}
+	}))
+	if l, err := carol.ListItems(ctx(t)); err != nil || len(l) != 1 || l[0].Scope != "dev" {
+		t.Fatalf("relabelled list %+v %v", l, err)
+	}
+	tm.cover()
+	r := tm.sync("carol")
+	if r.Confirmed != 1 || len(r.Missing) != 0 {
+		t.Fatalf("confirmed %d, missing %+v", r.Confirmed, r.Missing)
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
+
+// TestReceiptsUnknownScopeKept (security review 2): a version receipt
+// without a verified scope (one persisted without it) is never dropped as
+// a scope left.
+func TestReceiptsUnknownScopeKept(t *testing.T) {
+	tm, _ := receiptTeam(t)
+	r := Receipt{Index: 1 << 40, Kind: chain.KindVersion, Item: [16]byte{9}, V: 1, Made: tm.f.Clock.Now().Unix()}
+	tm.cl["carol"].SetReceipts([]Receipt{r})
+	tm.cl["carol"].dropReceiptsLeft(tm.cl["carol"].State())
+	if rs := tm.cl["carol"].Receipts(); len(rs) != 1 {
+		t.Fatalf("receipts %+v", rs)
 	}
 }
