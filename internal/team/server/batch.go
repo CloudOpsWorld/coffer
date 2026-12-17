@@ -2,6 +2,7 @@ package server
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -375,8 +376,9 @@ func (s *Server) checkLastBatch() {
 }
 
 // alertBatchOf reads the batch of KindAlertBatch record i and checks it
-// against the record's digest: the server-side reader of batches (Task
-// 11's report). Call with s.mu held.
+// against the record's digest: the server-side reader of batches (the
+// report, chainRecords). It reads the store only (records and batch
+// files are written once), so it needs no s.mu.
 func (s *Server) alertBatchOf(i uint64) (proto.AlertBatch, error) {
 	r, err := s.chainRecord(i)
 	if err != nil {
@@ -390,10 +392,18 @@ func (s *Server) alertBatchOf(i uint64) (proto.AlertBatch, error) {
 		return proto.AlertBatch{}, err
 	}
 	if sha256.Sum256(b) != r.Digest {
-		return proto.AlertBatch{}, fmt.Errorf("server: alert batch %d does not match its chain record", i)
+		return proto.AlertBatch{}, fmt.Errorf("%w: alert batch %d does not match its chain record", errBatchChanged, i)
 	}
-	return proto.UnmarshalAlertBatch(b)
+	ab, err := proto.UnmarshalAlertBatch(b)
+	if err != nil {
+		return proto.AlertBatch{}, fmt.Errorf("%w: alert batch %d: %w", errBatchChanged, i, err)
+	}
+	return ab, nil
 }
+
+// errBatchChanged: an alert batch's file no longer matches its chain
+// record, or does not decode (alertBatchOf).
+var errBatchChanged = errors.New("server: alert batch changed")
 
 // decoyUse is a chain record that names a member's use of an item (its
 // fetch, request, approval to it, release or new version), past the last alert

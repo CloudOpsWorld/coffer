@@ -4463,7 +4463,7 @@ func (s *Server) teamOps() map[string]func(context.Context, policy.Requester, *R
 		"team-policy": s.opTeamPolicy, "team-groups": s.opTeamGroups, "team-alerts": s.opTeamAlerts,
 		"team-alert-rules": s.opTeamAlertRules, "team-alert-rules-set": s.opTeamAlertRulesSet,
 		"team-decoys": s.opTeamDecoys, "team-decoy-set": s.opTeamDecoySet,
-		"team-rotate-list": s.opTeamRotateList,
+		"team-rotate-list": s.opTeamRotateList, "team-report": s.opTeamReport, "team-report-verify": s.opTeamReportVerify,
 	}
 }
 
@@ -5332,6 +5332,234 @@ func (s *Server) opTeamRotateList(ctx context.Context, r policy.Requester, q *Re
 			info.Member, info.Fingerprint = hw.CleanText(n), identity.Fingerprint(st.TeamID, p)
 		}
 		out = append(out, info)
+	}
+	return okData(out)
+}
+
+// ---- signed audit reports (Task 11) ----
+
+// reportFilter is the chain filter of a team-report request: Arg by
+// (item, member or scope) and ref (an item id, a member's name or key id,
+// a scope's name), and since (seconds back from now; "" or 0: all).
+func reportFilter(st *teamlog.State, now time.Time, args map[string]string) (chain.Filter, error) {
+	var f chain.Filter
+	ref := args["ref"]
+	switch args["by"] {
+	case "item":
+		id, err := parseItemID(ref)
+		if err != nil {
+			return f, err
+		}
+		f.By, f.Item = chain.ByItem, id
+	case "member":
+		id, ok := memberKey(st, ref)
+		if !ok {
+			return f, badRequest("ref: no member %q", hw.CleanText(ref))
+		}
+		f.By, f.Member = chain.ByMember, id
+	case "scope":
+		if ref == "" {
+			return f, badRequest("ref: a scope")
+		}
+		f.By, f.Scope = chain.ByScope, ref
+	default:
+		return f, badRequest("by: item, member or scope")
+	}
+	if sv := args["since"]; sv != "" && sv != "0" {
+		n, err := strconv.ParseInt(sv, 10, 64)
+		if err != nil || n <= 0 || n > 100*365*24*3600 {
+			return f, badRequest("since: a number of seconds")
+		}
+		f.Since = now.Unix() - n
+	}
+	if _, err := chain.UnmarshalFilter(f.Marshal()); err != nil {
+		return f, badRequest("ref: %v", err)
+	}
+	return f, nil
+}
+
+// opTeamReport makes a signed report (client.Report) of the chain records
+// one filter selects (reportFilter) that the caller may read, after a
+// sync (once more if the server's head moved past it meanwhile). A caller
+// who is neither a team admin nor an admin of some scope is refused before
+// any request (F25). No presence prompt: the report holds what this
+// member may read anyway; it is audited (team-log). Data: the report's
+// bytes (base64; ReportCounts counts them).
+func (s *Server) opTeamReport(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, _, closes, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	st := ts.c.State()
+	if st == nil {
+		return teamFail(client.ErrNoHead)
+	}
+	me := ts.c.Keys().KeyID()
+	if !st.TeamAdmins[me] && len(adminScopes(st, me)) == 0 {
+		return teamFail(fmt.Errorf("%w: reports are made by team admins and scope admins", client.ErrNotAdmin))
+	}
+	f, err := reportFilter(st, ts.c.Now(), q.Args)
+	if err != nil {
+		return fail(err)
+	}
+	var rep []byte
+	for try := 0; ; try++ {
+		if _, err = s.teamSyncNow(ctx, ts, &r); err != nil {
+			return teamFail(err)
+		}
+		rep, err = ts.c.Report(ctx, f)
+		if !errors.Is(err, client.ErrReportStale) || try == 2 {
+			break
+		}
+	}
+	if err != nil {
+		return teamFail(err)
+	}
+	n, _ := ReportCounts(rep)
+	err = s.teamCommit(ts, closes, func(*vault.Vault) error {
+		e := event(audit.KindTeamLog, &r)
+		e.Decision = "allow"
+		e.Method = hw.CleanText(fmt.Sprintf("report by=%s ref=%s records=%d", q.Args["by"], q.Args["ref"], n))
+		return s.appendKeyed(e)
+	})
+	if err != nil {
+		return teamFail(err)
+	}
+	return okData(rep)
+}
+
+// ReportCounts is how many records and alerts the signed report b holds
+// and its head's log size (zeros for what does not decode).
+func ReportCounts(b []byte) (records int, logSize uint64) {
+	sg, err := wire.UnmarshalSigned(b)
+	if err != nil {
+		return 0, 0
+	}
+	body, err := proto.UnmarshalReportBody(sg.Body)
+	if err != nil {
+		return 0, 0
+	}
+	records = len(body.Records)
+	for _, rb := range body.Batches {
+		records += len(rb.Alerts)
+	}
+	if ch, err := proto.UnmarshalCoSigned(body.Head); err == nil {
+		logSize = ch.Head.Size
+	}
+	return records, logSize
+}
+
+// ReportLine is one record of a verified report: its index in the chain,
+// time (Unix seconds), kind, actor and subject (names where this vault
+// knows them, else key ids; "server" for the log node), scope, item (name
+// where known, and id), version and grant (id, or "").
+type ReportLine struct {
+	Index   uint64 `json:"index"`
+	Time    int64  `json:"time"`
+	Kind    string `json:"kind"`
+	Actor   string `json:"actor"`
+	Subject string `json:"subject,omitempty"`
+	Scope   string `json:"scope,omitempty"`
+	Item    string `json:"item,omitempty"`
+	ItemID  string `json:"item_id,omitempty"`
+	V       uint64 `json:"v,omitempty"`
+	Grant   string `json:"grant,omitempty"`
+}
+
+// ReportAlert is an alert, a lost or changed alert batch, or an overflow
+// count of a verified report: the server's word, signed by the report's
+// maker, not proven against the chain (client.VerifiedReport).
+type ReportAlert struct {
+	Batch    uint64 `json:"batch"`
+	Gap      string `json:"gap,omitempty"` // "lost" or "changed"
+	Time     int64  `json:"time,omitempty"`
+	Rule     string `json:"rule,omitempty"`
+	Subject  string `json:"subject,omitempty"`
+	Scope    string `json:"scope,omitempty"`
+	ItemID   string `json:"item_id,omitempty"`
+	Note     string `json:"note,omitempty"`
+	Overflow string `json:"overflow,omitempty"` // "RULE: N not named"
+}
+
+// ReportInfo is a verified report: its signer, when it was made, the
+// head's log size and the chain's size there, the records and the
+// server-reported alerts.
+type ReportInfo struct {
+	Signer    string        `json:"signer"`
+	SignerID  string        `json:"signer_id"`
+	Made      int64         `json:"made"`
+	LogSize   uint64        `json:"log_size"`
+	ChainSize uint64        `json:"chain_size"`
+	Records   []ReportLine  `json:"records"`
+	Alerts    []ReportAlert `json:"alerts,omitempty"`
+}
+
+// opTeamReportVerify checks a report (Secret: its bytes) offline against
+// the log this vault verified (client.VerifyReport; once more after a sync
+// when the report's head is ahead of it) and returns what it holds
+// (ReportInfo).
+func (s *Server) opTeamReportVerify(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, _, _, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	var rep []byte // not a secret: a copy out of the request's box
+	if err := q.withSecret(func() error { rep = bytes.Clone(q.Secret); return nil }); err != nil {
+		return teamFail(err)
+	}
+	if len(rep) == 0 {
+		return fail(badRequest("the report's bytes"))
+	}
+	v, err := ts.c.VerifyReport(rep)
+	if errors.Is(err, client.ErrReportStale) {
+		if _, err = s.teamSyncNow(ctx, ts, &r); err != nil {
+			return teamFail(err)
+		}
+		v, err = ts.c.VerifyReport(rep)
+	}
+	if err != nil {
+		return teamFail(err)
+	}
+	who := func(name string, id [32]byte) string {
+		if id == ([32]byte{}) {
+			return ""
+		}
+		if name != "" {
+			return hw.CleanText(name)
+		}
+		return hex.EncodeToString(id[:])
+	}
+	out := ReportInfo{Signer: who(v.SignerName, v.Signer), SignerID: hex.EncodeToString(v.Signer[:]), Made: v.Made.Unix(),
+		LogSize: v.Head.Size, ChainSize: v.ChainSize, Records: []ReportLine{}}
+	for _, rec := range v.Records {
+		l := ReportLine{Index: rec.Index, Time: rec.Time, Kind: rec.Kind.String(), Actor: who(rec.ActorName, rec.Actor),
+			Subject: who(rec.SubjectName, rec.Subject), Scope: hw.CleanText(rec.Scope), Item: hw.CleanText(rec.ItemName), V: rec.V}
+		if rec.Item != ([16]byte{}) {
+			l.ItemID = hex.EncodeToString(rec.Item[:])
+		}
+		if rec.Grant != ([16]byte{}) {
+			l.Grant = hex.EncodeToString(rec.Grant[:])
+		}
+		out.Records = append(out.Records, l)
+	}
+	for _, b := range v.Batches {
+		switch b.Gap {
+		case proto.GapLost:
+			out.Alerts = append(out.Alerts, ReportAlert{Batch: b.Index, Gap: "lost"})
+		case proto.GapChanged:
+			out.Alerts = append(out.Alerts, ReportAlert{Batch: b.Index, Gap: "changed"})
+		}
+		for _, a := range b.Alerts {
+			ra := ReportAlert{Batch: b.Index, Time: a.Time, Rule: proto.RuleName(a.Rule), Subject: who(ts.c.MemberName(a.Subject), a.Subject),
+				Scope: hw.CleanText(a.Scope), Note: hw.CleanText(a.Note)}
+			if a.Item != ([16]byte{}) {
+				ra.ItemID = hex.EncodeToString(a.Item[:])
+			}
+			out.Alerts = append(out.Alerts, ra)
+		}
+		for _, rule := range slices.Sorted(maps.Keys(b.Overflow)) {
+			out.Alerts = append(out.Alerts, ReportAlert{Batch: b.Index, Overflow: fmt.Sprintf("%s: %d not named", proto.RuleName(rule), b.Overflow[rule])})
+		}
 	}
 	return okData(out)
 }

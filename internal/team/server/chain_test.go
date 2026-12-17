@@ -5,6 +5,10 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"testing"
@@ -1126,5 +1130,446 @@ func TestChainNoRecordMailboxFull(t *testing.T) {
 	}
 	if _, _, err := f.s.st.Request(r.RequestID); err == nil {
 		t.Fatal("a request no mailbox can take was stored")
+	}
+}
+
+// ---- reports (TypeChainRecords, Task 11) ----
+
+// pagedRecords is one member's whole ChainRecords answer for a filter:
+// the records (each proof checked against its page's head) with their
+// indices, the batches (a batch over two pages merged), and the pages.
+type pagedRecords struct {
+	idx     []uint64
+	recs    []chain.Record
+	batches []proto.ReportBatch
+	pages   [][]byte
+}
+
+// kinds is the records' kinds, in order.
+func (p pagedRecords) kinds() []chain.Kind {
+	var out []chain.Kind
+	for _, r := range p.recs {
+		out = append(out, r.Kind)
+	}
+	return out
+}
+
+// alerts is every batch alert, in order.
+func (p pagedRecords) alerts() []proto.Alert {
+	var out []proto.Alert
+	for _, b := range p.batches {
+		out = append(out, b.Alerts...)
+	}
+	return out
+}
+
+// chainRecordsOf pages through id's ChainRecords answer for flt from the
+// start, checking each page: the head decodes, every proof verifies at
+// its chain reference, indices ascend across pages, and the cursor moves.
+func (f *fx) chainRecordsOf(id *identity.Identity, flt chain.Filter) pagedRecords {
+	f.t.Helper()
+	var out pagedRecords
+	q := proto.ChainRecordsReq{Filter: flt}
+	for range 10000 {
+		b := f.ok(f.sess(id), proto.TypeChainRecords, q.Marshal())
+		out.pages = append(out.pages, b)
+		l, err := proto.UnmarshalChainRecordList(b)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		ch, err := proto.UnmarshalCoSigned(l.Head)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		var ref chain.Ref
+		for _, r := range ch.Head.Chains {
+			if r.Shard == f.logChain() {
+				ref = r
+			}
+		}
+		for _, r := range l.Records {
+			if len(out.idx) > 0 && r.Index <= out.idx[len(out.idx)-1] || r.Index < q.After {
+				f.t.Fatalf("record %d after %v (cursor %d)", r.Index, out.idx, q.After)
+			}
+			if err := merkle.VerifyInclusion(r.Index, ref.Size, chain.LeafHash(r.Leaf), r.Proof, ref.Root); err != nil {
+				f.t.Fatalf("record %d: %v", r.Index, err)
+			}
+			rec, err := chain.Unmarshal(r.Leaf)
+			if err != nil {
+				f.t.Fatal(err)
+			}
+			out.idx, out.recs = append(out.idx, r.Index), append(out.recs, rec)
+		}
+		for _, b := range l.Batches {
+			if n := len(out.batches); n > 0 && out.batches[n-1].Index == b.Index {
+				out.batches[n-1].Alerts = append(out.batches[n-1].Alerts, b.Alerts...)
+				if b.Overflow != nil || b.Gap != 0 {
+					f.t.Fatalf("batch %d's second part carries counts or a gap", b.Index)
+				}
+				continue
+			}
+			out.batches = append(out.batches, b)
+		}
+		if !l.More {
+			return out
+		}
+		if l.Next < q.After || l.Next == q.After && l.NextSkip <= q.Skip {
+			f.t.Fatalf("the cursor does not move: %d/%d after %d/%d", l.Next, l.NextSkip, q.After, q.Skip)
+		}
+		q.After, q.Skip = l.Next, l.NextSkip
+	}
+	f.t.Fatal("pages do not end")
+	return out
+}
+
+// TestChainRecordsFilterAndAccess (Task 11, ruling 1): ChainRecords
+// returns, by item, member or scope, only the records canRead lets the
+// caller read, filtered before paging: a plain member its own actions and
+// the version records it fetched, never an alert, denial or setting about
+// it, a flag, or a batch; a scope admin its scopes' records only; a team
+// admin all but batches; a member asking by member for someone else it
+// shares no record with gets an empty list. Paging (by size, and by the
+// window, whose empty pages still move on) returns every record exactly
+// once; a witness may not ask.
+func TestChainRecordsFilterAndAccess(t *testing.T) {
+	f := settingsFx(t) // m1 an admin of ops; f1, f2 team admins
+	f.addMember(f.m3, "m3", "eng")
+	opsItem, engItem := [16]byte{0x71}, [16]byte{0x72}
+	f.putItem(opsItem, "ops", items.TierStandard)
+	f.putItem(engItem, "eng", items.TierStandard)
+	m1, m2, m3 := kid(f.m1), kid(f.m2), kid(f.m3)
+	if _, perr := f.getVersion(f.m2, opsItem); perr != nil {
+		t.Fatal(perr)
+	}
+	event := func(id *identity.Identity, body string) {
+		f.ok(f.sess(id), proto.TypePostAudit, proto.Blob{Data: wire.Sign(id.Sign, proto.DomainAudit, []byte(body)).Marshal()}.Marshal())
+	}
+	event(f.m2, string(proto.AuditEvent{Kind: "team-use", ItemID: opsItem, V: 1}.Marshal())) // under the item
+	event(f.m3, "m3's event")
+	at := f.clk.Now().Unix()
+	alert := f.s.AppendChainForTest(chain.Record{Kind: chain.KindAlert, Time: at, Actor: f.s.nodeID, Subject: m2, Scope: "ops", Item: opsItem})
+	deny := f.s.AppendChainForTest(chain.Record{Kind: chain.KindDeny, Time: at, Actor: m1, Subject: m2, Scope: "ops", Item: opsItem})
+	setting := f.s.AppendChainForTest(chain.Record{Kind: chain.KindSetting, Time: at, Actor: kid(f.f1), Scope: "ops", Item: opsItem})
+	flag := f.s.AppendChainForTest(chain.Record{Kind: chain.KindFlag, Time: at, Actor: f.s.nodeID, Subject: m2})
+	f.s.FlushAlertsForTest()
+	f.s.mu.Lock()
+	f.s.alertBatch()
+	f.s.mu.Unlock()
+	f.publishChain()
+
+	byItem := chain.Filter{By: chain.ByItem, Item: opsItem}
+	all := f.chainRecordsOf(f.f1, byItem)
+	if got, want := all.kinds(), []chain.Kind{chain.KindVersion, chain.KindFetch, chain.KindEvent, chain.KindAlert, chain.KindDeny, chain.KindSetting}; !slices.Equal(got, want) {
+		t.Fatalf("team admin, by item: %v, want %v", got, want)
+	}
+	// m2's event is its own and the team admins' (scope ""), not ops's.
+	if got := f.chainRecordsOf(f.m1, byItem); !slices.Equal(got.idx, slices.Delete(slices.Clone(all.idx), 2, 3)) {
+		t.Fatalf("ops admin, by item: %v, want %v but the event", got.idx, all.idx)
+	}
+	if got, want := f.chainRecordsOf(f.m2, byItem).kinds(), []chain.Kind{chain.KindVersion, chain.KindFetch, chain.KindEvent}; !slices.Equal(got, want) {
+		t.Fatalf("m2, by an item it fetched: %v, want %v", got, want)
+	}
+	if got := f.chainRecordsOf(f.m3, byItem); len(got.recs) != 0 || len(got.pages) != 1 {
+		t.Fatalf("m3, by an item of another scope: %v", got.kinds())
+	}
+	self := f.chainRecordsOf(f.m2, chain.Filter{By: chain.ByMember, Member: m2})
+	for _, r := range self.recs {
+		if r.Actor != m2 || r.Kind == chain.KindAlert || r.Kind == chain.KindDeny || r.Kind == chain.KindFlag {
+			t.Fatalf("m2 by itself reads %+v", r)
+		}
+	}
+	if len(self.recs) != 2 || len(self.batches) != 0 {
+		t.Fatalf("m2 by itself: %v", self.kinds())
+	}
+	if got := f.chainRecordsOf(f.m2, chain.Filter{By: chain.ByMember, Member: m3}); len(got.recs) != 0 {
+		t.Fatalf("m2 by m3: %v", got.kinds())
+	}
+	byF1 := f.chainRecordsOf(f.m1, chain.Filter{By: chain.ByMember, Member: kid(f.f1)})
+	for _, r := range byF1.recs {
+		if r.Scope != "ops" {
+			t.Fatalf("ops admin by f1 reads a record of scope %q: %+v", r.Scope, r)
+		}
+	}
+	if !slices.Contains(byF1.kinds(), chain.KindSetting) {
+		t.Fatalf("ops admin by f1: %v", byF1.kinds())
+	}
+	team := f.chainRecordsOf(f.f1, chain.Filter{By: chain.ByScope})
+	if !slices.Contains(team.idx, flag) || slices.Contains(team.kinds(), chain.KindAlertBatch) {
+		t.Fatalf("team admin, scope \"\": %v", team.kinds())
+	}
+	if got := f.chainRecordsOf(f.m1, chain.Filter{By: chain.ByScope}); slices.Contains(got.idx, flag) {
+		t.Fatal("a scope admin reads a flag")
+	}
+	if got := f.chainRecordsOf(f.m1, chain.Filter{By: chain.ByScope, Scope: "eng"}); len(got.recs) != 0 {
+		t.Fatalf("ops admin, scope eng: %v", got.kinds())
+	}
+	if got := f.chainRecordsOf(f.m1, chain.Filter{By: chain.ByScope, Scope: "ops"}); !slices.Contains(got.idx, alert) ||
+		!slices.Contains(got.idx, deny) || !slices.Contains(got.idx, setting) {
+		t.Fatalf("ops admin, scope ops: %v", got.kinds())
+	}
+	if got := f.chainRecordsOf(f.f1, chain.Filter{By: chain.ByItem, Item: opsItem, Since: at + 1}); len(got.recs) != 0 {
+		t.Fatalf("since after every record: %v", got.kinds())
+	}
+
+	// Paging: 600 events by m2, with an alert about it among them.
+	from := f.s.ChainLen()
+	for i := range 600 {
+		event(f.m2, fmt.Sprint("event ", i))
+		if i == 300 {
+			f.s.AppendChainForTest(chain.Record{Kind: chain.KindAlert, Time: at, Actor: f.s.nodeID, Subject: m2, Scope: "ops"})
+		}
+	}
+	last := f.s.ChainLen() - 1
+	f.publishChain()
+	mine := f.chainRecordsOf(f.m2, chain.Filter{By: chain.ByMember, Member: m2})
+	if len(mine.recs) != 602 || len(mine.pages) != 3 || mine.idx[len(mine.idx)-1] != last {
+		t.Fatalf("m2's %d records in %d pages", len(mine.recs), len(mine.pages))
+	}
+	if n := len(f.chainRecordsOf(f.f1, chain.Filter{By: chain.ByMember, Member: m2}).recs); n != 602+4 {
+		t.Fatalf("team admin by m2: %d records", n)
+	}
+	defer func(w uint64) { chainWindow = w }(chainWindow)
+	chainWindow = 64
+	windowed := f.chainRecordsOf(f.m2, chain.Filter{By: chain.ByMember, Member: m2})
+	if !slices.Equal(windowed.idx, mine.idx) || len(windowed.pages) <= int(f.s.ChainLen()-from)/64 {
+		t.Fatalf("windowed: %d records in %d pages", len(windowed.recs), len(windowed.pages))
+	}
+	other := f.chainRecordsOf(f.m3, chain.Filter{By: chain.ByMember, Member: m2})
+	if len(other.recs) != 0 || len(other.pages) != int((f.s.ChainLen()+63)/64) {
+		t.Fatalf("m3 by m2: %d records in %d pages", len(other.recs), len(other.pages))
+	}
+	f.closed(newSession(f.wit.pub), proto.TypeChainRecords, proto.ChainRecordsReq{Filter: byItem}.Marshal())
+	// A member's event naming a version that does not exist is its own
+	// claim: indexed under the item for reports, never as a version
+	// written (a flag's resolution, P6-16) or a version touched.
+	event(f.m2, string(proto.AuditEvent{Kind: "team-use", ItemID: opsItem, V: 9}.Marshal()))
+	f.s.mu.Lock()
+	_, written := f.s.chainIdx.byVersion[itemV{opsItem, 9}]
+	touched := f.s.chainIdx.touched[memberV{m2, opsItem, 9}]
+	f.s.mu.Unlock()
+	if written || touched != 0 {
+		t.Fatalf("an event made version 9 written (%v) or touched (%v)", written, touched)
+	}
+}
+
+// batchFile is the path of alert batch i's file.
+func (f *fx) batchFile(i uint64) string {
+	f.t.Helper()
+	body, err := f.s.st.AlertBatch(i)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	var path string
+	filepath.WalkDir(f.dir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && filepath.Base(filepath.Dir(p)) == "alertbatch" {
+			if got, _ := os.ReadFile(p); bytes.Equal(got, body) {
+				path = p
+			}
+		}
+		return nil
+	})
+	if path == "" {
+		f.t.Fatalf("no file for batch %d", i)
+	}
+	return path
+}
+
+// batchOf queues each alert (with its exclusions, ex[i]) and writes one
+// batch of them; it returns the batch's index.
+func (f *fx) batchOf(alerts []proto.Alert, ex ...[][32]byte) uint64 {
+	f.t.Helper()
+	f.s.mu.Lock()
+	defer f.s.mu.Unlock()
+	for i, a := range alerts {
+		var x [][32]byte
+		if i < len(ex) {
+			x = ex[i]
+		}
+		f.s.raiseKeyed(a, false, uint64(len(f.s.chainLeaves)), 0, x)
+	}
+	f.s.alertBatch()
+	return uint64(len(f.s.chainLeaves)) - 1
+}
+
+// TestChainRecordsBatchAlerts (Task 11, rulings T8-7, R3, R9): an
+// admin's report holds the alerts about members it may see, read from
+// the batches in chain order through alertBatchOf: never its subject's
+// nor one it is excluded from, a scope admin only its scopes'; the
+// filter selects them by item, subject or scope; a batch file lost or
+// changed is a gap in the report, which goes on; a team admin gets each
+// batch's overflow counts, a scope admin none; a plain member no batch.
+func TestChainRecordsBatchAlerts(t *testing.T) {
+	f := settingsFx(t) // m1 an admin of ops
+	f.addMember(f.m3, "m3", "ops")
+	m1, m2, m3 := kid(f.m1), kid(f.m2), kid(f.m3)
+	x := [16]byte{0x7a}
+	a1 := proto.Alert{Rule: proto.RuleOffHours, Scope: "ops", Subject: m2, Count: 1, Note: "a1"}
+	a2 := proto.Alert{Rule: proto.RuleDecoy, Scope: "ops", Subject: m1, Item: x, Count: 1, Note: "a2"}
+	a3 := proto.Alert{Rule: proto.RuleRequestBurst, Scope: "eng", Subject: m3, Count: 1, Note: "a3"}
+	f.s.mu.Lock()
+	f.s.alertOverflow[proto.RuleLateUse] = 4
+	f.s.mu.Unlock()
+	b1 := f.batchOf([]proto.Alert{a1, a2, a3}, [][32]byte{m1})
+	f.s.mu.Lock()
+	clear(f.s.alertOverflow)
+	f.s.mu.Unlock()
+	b2 := f.batchOf([]proto.Alert{{Rule: proto.RuleOffHours, Scope: "ops", Subject: m2, Count: 1, Note: "lost"}})
+	b3 := f.batchOf([]proto.Alert{{Rule: proto.RuleOffHours, Scope: "ops", Subject: m2, Count: 1, Note: "changed"}})
+	b4 := f.batchOf([]proto.Alert{{Rule: proto.RuleOffHours, Scope: "ops", Subject: m3, Count: 1, Note: "a4"}})
+	f.publishChain()
+	if err := os.Remove(f.batchFile(b2)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.batchFile(b3), []byte("not the batch"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	notes := func(p pagedRecords) []string {
+		var out []string
+		for _, a := range p.alerts() {
+			if a.Chain == proto.NoChain || !slices.ContainsFunc(p.batches, func(b proto.ReportBatch) bool { return b.Index == a.Chain }) {
+				t.Fatalf("alert %q names batch %d", a.Note, a.Chain)
+			}
+			out = append(out, a.Note)
+		}
+		return out
+	}
+	gaps := func(p pagedRecords) map[uint64]uint8 {
+		out := map[uint64]uint8{}
+		for _, b := range p.batches {
+			if b.Gap != 0 {
+				out[b.Index] = b.Gap
+			}
+		}
+		return out
+	}
+	ops := chain.Filter{By: chain.ByScope, Scope: "ops"}
+	team := f.chainRecordsOf(f.f1, ops)
+	if got := notes(team); !slices.Equal(got, []string{"a2", "a1", "a4"}) { // decoy alerts first in a batch
+		t.Fatalf("team admin, scope ops: %v", got)
+	}
+	if want := map[uint64]uint8{b2: proto.GapLost, b3: proto.GapChanged}; !reflect.DeepEqual(gaps(team), want) {
+		t.Fatalf("gaps %v, want %v", gaps(team), want)
+	}
+	if team.batches[0].Index != b1 || team.batches[0].Overflow[proto.RuleLateUse] != 4 {
+		t.Fatalf("the first batch: %+v", team.batches[0])
+	}
+	admin := f.chainRecordsOf(f.m1, ops)
+	if got := notes(admin); !slices.Equal(got, []string{"a4"}) || admin.alerts()[0].Chain != b4 {
+		t.Fatalf("ops admin (a1 kept from it, a2 about it): %v", got)
+	}
+	for _, b := range admin.batches {
+		if b.Overflow != nil || b.Index == b1 {
+			t.Fatalf("ops admin gets %+v", b)
+		}
+	}
+	if !reflect.DeepEqual(gaps(admin), gaps(team)) {
+		t.Fatalf("ops admin's gaps %v", gaps(admin))
+	}
+	if got := f.chainRecordsOf(f.m2, ops); len(got.batches) != 0 {
+		t.Fatalf("a plain member gets batches %+v", got.batches)
+	}
+	if got := notes(f.chainRecordsOf(f.f1, chain.Filter{By: chain.ByMember, Member: m2})); !slices.Equal(got, []string{"a1"}) {
+		t.Fatalf("team admin, by m2: %v", got)
+	}
+	if got := notes(f.chainRecordsOf(f.f1, chain.Filter{By: chain.ByItem, Item: x})); !slices.Equal(got, []string{"a2"}) {
+		t.Fatalf("team admin, by the item: %v", got)
+	}
+	if got := notes(f.chainRecordsOf(f.f1, chain.Filter{By: chain.ByScope, Scope: "eng"})); !slices.Equal(got, []string{"a3"}) {
+		t.Fatalf("team admin, scope eng: %v", got)
+	}
+	if got := notes(f.chainRecordsOf(f.m1, chain.Filter{By: chain.ByScope, Scope: "eng"})); len(got) != 0 {
+		t.Fatalf("ops admin, scope eng: %v", got)
+	}
+}
+
+// TestChainRecordsBatchSplit: a batch whose alerts run past a page is
+// split over pages, each alert served exactly once and its counts once;
+// and with maxPageBatches batches a page, every batch is still walked.
+func TestChainRecordsBatchSplit(t *testing.T) {
+	f := settingsFx(t)
+	var alerts []proto.Alert
+	for i := range 600 {
+		alerts = append(alerts, proto.Alert{Rule: proto.RuleDecoy, Scope: "ops", Subject: [32]byte{byte(i), byte(i >> 8), 1}, Item: [16]byte{9}, Count: 1})
+	}
+	f.s.mu.Lock()
+	f.s.alertOverflow[proto.RuleOffHours] = 2
+	f.s.mu.Unlock()
+	b := f.batchOf(alerts)
+	f.publishChain()
+	p := f.chainRecordsOf(f.f1, chain.Filter{By: chain.ByItem, Item: [16]byte{9}})
+	// Later batches (the heads' ticks write them) carry the counts still
+	// not named, and no alert.
+	if len(p.pages) != 3 || p.batches[0].Index != b || len(p.batches[0].Alerts) != 600 || p.batches[0].Overflow[proto.RuleOffHours] != 2 ||
+		len(p.alerts()) != 600 {
+		t.Fatalf("%d pages, %d batches", len(p.pages), len(p.batches))
+	}
+	seen := map[[32]byte]bool{}
+	for _, a := range p.alerts() {
+		if seen[a.Subject] {
+			t.Fatalf("alert about %x twice", a.Subject[:3])
+		}
+		seen[a.Subject] = true
+	}
+	defer func(n int) { maxPageBatches = n }(maxPageBatches)
+	maxPageBatches = 2
+	var want []uint64
+	for i := range 5 {
+		want = append(want, f.batchOf([]proto.Alert{{Rule: proto.RuleOffHours, Scope: "ops", Subject: [32]byte{byte(i), 2}, Count: 1}}))
+	}
+	f.publishChain()
+	p = f.chainRecordsOf(f.f1, chain.Filter{By: chain.ByScope, Scope: "ops"})
+	var got []uint64
+	for _, b := range p.batches {
+		if len(b.Alerts) > 0 && b.Alerts[0].Rule == proto.RuleOffHours {
+			got = append(got, b.Index)
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("batches %v, want %v", got, want)
+	}
+}
+
+// TestChainRecordsDecoyParity (Task 11, ruling 3): a plain member that
+// fetched a decoy and a normal item the same way gets the same answer
+// for each, but for their ids: the same records, sizes and pages; the
+// decoy's mark and its alert reach it in no report.
+func TestChainRecordsDecoyParity(t *testing.T) {
+	f := settingsFx(t)
+	f.putItem(baitItem, "ops", items.TierStandard)
+	f.putItem(realItem, "ops", items.TierStandard)
+	f.mark(baitItem, 1, true)
+	for _, item := range [][16]byte{baitItem, realItem} {
+		if _, perr := f.getVersion(f.m2, item); perr != nil {
+			t.Fatal(perr)
+		}
+	}
+	f.s.FlushAlertsForTest()
+	if l := f.decoyAlerts(f.f1); len(l) != 1 || l[0].Subject != kid(f.m2) {
+		t.Fatalf("decoy alerts %+v", l)
+	}
+	f.publishChain()
+	bait := f.chainRecordsOf(f.m2, chain.Filter{By: chain.ByItem, Item: baitItem})
+	real := f.chainRecordsOf(f.m2, chain.Filter{By: chain.ByItem, Item: realItem})
+	if !slices.Equal(bait.kinds(), real.kinds()) || len(bait.recs) != 2 || len(bait.pages) != len(real.pages) {
+		t.Fatalf("decoy %v, normal %v", bait.kinds(), real.kinds())
+	}
+	for i := range bait.pages {
+		if len(bait.pages[i]) != len(real.pages[i]) {
+			t.Fatalf("page %d: %d bytes for the decoy, %d for the normal item", i, len(bait.pages[i]), len(real.pages[i]))
+		}
+		lb, _ := proto.UnmarshalChainRecordList(bait.pages[i])
+		lr, _ := proto.UnmarshalChainRecordList(real.pages[i])
+		if lb.More != lr.More || lb.Next != lr.Next || !bytes.Equal(lb.Head, lr.Head) {
+			t.Fatalf("page %d differs: %+v / %+v", i, lb, lr)
+		}
+	}
+	for _, flt := range []chain.Filter{{By: chain.ByMember, Member: kid(f.m2)}, {By: chain.ByScope, Scope: "ops"}} {
+		p := f.chainRecordsOf(f.m2, flt)
+		if slices.Contains(p.kinds(), chain.KindSetting) || len(p.batches) != 0 {
+			t.Fatalf("m2 reads the mark or its alert: %v", p.kinds())
+		}
+	}
+	if got := f.chainRecordsOf(f.f1, chain.Filter{By: chain.ByItem, Item: baitItem}); len(got.alerts()) != 1 || got.alerts()[0].Subject != kid(f.m2) {
+		t.Fatalf("team admin, by the decoy: %+v", got.alerts())
 	}
 }

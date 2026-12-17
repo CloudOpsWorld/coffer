@@ -215,6 +215,12 @@ func init() {
 			"list the item versions to re-version (`coffer team edit`) because a member, an admin or a group member who could open them " +
 				"was removed; --all also lists those re-versioned since; --released lists instead every version released in the last 90 days " +
 				"(admins of SCOPE; team admins: every scope)", teamRotateList},
+		{"report verify", "FILE",
+			"check a signed report offline against the team log this vault verified (its signer, its head's signatures, " +
+				"every record's inclusion proof) and print its records, one a line", teamReportVerify},
+		{"report", "(--item SCOPE/NAME | --member MEMBER | --scope SCOPE) [--since DUR] --out FILE",
+			"write a signed report of the team server's records about an item, a member or a scope that you may read " +
+				"(admins), as of the newest co-signed head, to a new file readable only by you; --since DUR: only the last DUR", teamReport},
 		{"emergency-stop", "",
 			"stop the team in an emergency: needs two team admins' security keys, which this version does not support (refused)", teamEmergencyStop},
 		{"get", "SCOPE/NAME [FIELD] [--force|--reveal]",
@@ -2490,4 +2496,167 @@ func teamRotateList(e *Env, args []string) error {
 			time.Unix(f.Time, 0).UTC().Format(time.RFC3339), state)
 	}
 	return tw.Flush()
+}
+
+// ---- signed audit reports (Task 11) ----
+
+// maxReportFile bounds a report file read for team report verify: what
+// the agent takes as a request's Secret (a file field and 64 KiB). A
+// report may be up to proto.MaxReportBytes (8 MiB); a larger one than this
+// is made but cannot be verified through the agent (a known limit).
+const maxReportFile = vault.MaxFileValue + 64<<10
+
+func teamReport(e *Env, args []string) error {
+	fs := teamFlags(e, "report")
+	item := fs.String("item", "", "report on this team `item` (SCOPE/NAME, or its id)")
+	member := fs.String("member", "", "report on this `member` (a name, or a key id)")
+	scope := fs.String("scope", "", "report on this `scope`")
+	since := fs.String("since", "", "only the records of the last `DUR` (like 30d or 12h)")
+	out := fs.String("out", "", "write the report to this new `file` (readable only by you)")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	set := 0
+	for _, v := range []string{*item, *member, *scope} {
+		if v != "" {
+			set++
+		}
+	}
+	if len(pos) > 0 || set != 1 || *out == "" {
+		return teamUsage("report")
+	}
+	a := map[string]string{}
+	if *since != "" {
+		d, err := teamDuration(*since)
+		if err != nil || d < time.Second {
+			return usagef("--since wants a positive duration like 30d, 12h or 90m, got %q", *since)
+		}
+		a["since"] = strconv.FormatInt(int64(d/time.Second), 10)
+	}
+	c, err := teamConnect(e)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	switch {
+	case *item != "":
+		if !validRef(*item) {
+			return usagef("--item wants SCOPE/NAME or an item id, got %q", clean(*item))
+		}
+		it, _, err := resolveItem(c, *item)
+		if err != nil {
+			return err
+		}
+		a["by"], a["ref"] = "item", it.ID
+	case *member != "":
+		a["by"], a["ref"] = "member", *member
+	default:
+		a["by"], a["ref"] = "scope", *scope
+	}
+	// The file is made new (refusing an existing one) before the report.
+	f, err := store.CreatePrivate(*out)
+	if err != nil {
+		if _, serr := os.Lstat(*out); serr == nil {
+			return fmt.Errorf("%s exists: refusing to overwrite it (give a new file)", *out)
+		}
+		return fmt.Errorf("cannot create %s: %w", *out, err)
+	}
+	var rep []byte
+	if _, err := c.Team("team-report", a, nil, &rep); err != nil {
+		f.Close()
+		os.Remove(*out)
+		return err
+	}
+	_, err = f.Write(rep)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(*out)
+		return fmt.Errorf("cannot write the report to %s: %w", *out, err)
+	}
+	n, size := agent.ReportCounts(rep)
+	fmt.Fprintf(e.Stdout, "%d records, head size %d, signed by you: %s (readable only by you).\n", n, size, *out)
+	if len(rep) > maxReportFile {
+		fmt.Fprintf(e.Stderr, "warning: the report is %d bytes; `coffer team report verify` takes at most %d: narrow it with --since\n",
+			len(rep), maxReportFile)
+	}
+	return nil
+}
+
+func teamReportVerify(e *Env, args []string) error {
+	pos, err := parse(teamFlags(e, "report verify"), args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return teamUsage("report verify")
+	}
+	f, err := os.Open(pos[0])
+	if err != nil {
+		return err
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxReportFile+1))
+	f.Close()
+	if err != nil {
+		return err
+	}
+	if len(b) > maxReportFile {
+		return fmt.Errorf("%s is larger than the %d bytes this version can verify (make a narrower report, with --since)", pos[0], maxReportFile)
+	}
+	var info agent.ReportInfo
+	if _, err := teamDo(e, "team-report-verify", nil, b, &info); err != nil {
+		return err
+	}
+	fmt.Fprintf(e.Stdout, "Report signed by %s (key %s) on %s, at log size %d (chain size %d): %d records, each proven.\n",
+		clean(info.Signer), clean(info.SignerID), time.Unix(info.Made, 0).Local().Format(time.RFC3339), info.LogSize, info.ChainSize,
+		len(info.Records))
+	if len(info.Records) > 0 {
+		tw := tabwriter.NewWriter(e.Stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "TIME\tKIND\tACTOR\tSCOPE\tITEM\tV\tGRANT")
+		for _, r := range info.Records {
+			item := r.Item
+			if item == "" {
+				item = r.ItemID
+			}
+			v := ""
+			if r.V != 0 {
+				v = strconv.FormatUint(r.V, 10)
+			}
+			actor := r.Actor
+			if r.Subject != "" {
+				actor += " -> " + r.Subject
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", time.Unix(r.Time, 0).Local().Format(time.RFC3339), clean(r.Kind),
+				clean(dash(actor)), clean(dash(r.Scope)), clean(dash(item)), dash(v), clean(dash(r.Grant)))
+		}
+		tw.Flush()
+	}
+	if len(info.Alerts) > 0 {
+		fmt.Fprintln(e.Stdout, "Alerts about members, as the server reported them (signed by the report's maker, not proven by the chain):")
+		for _, a := range info.Alerts {
+			switch {
+			case a.Gap != "":
+				fmt.Fprintf(e.Stdout, "  batch %d: %s (its alerts cannot be shown)\n", a.Batch, clean(a.Gap))
+			case a.Overflow != "":
+				fmt.Fprintf(e.Stdout, "  batch %d: %s\n", a.Batch, clean(a.Overflow))
+			default:
+				fmt.Fprintf(e.Stdout, "  %s  %s  about %s  scope %s  item %s  %s\n", time.Unix(a.Time, 0).Local().Format(time.RFC3339),
+					clean(a.Rule), clean(dash(a.Subject)), clean(dash(a.Scope)), clean(dash(a.ItemID)), clean(a.Note))
+			}
+		}
+	}
+	return nil
+}
+
+// dash is s, or "-" when empty.
+func dash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
 }

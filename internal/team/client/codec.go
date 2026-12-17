@@ -186,40 +186,16 @@ func UnmarshalInbox(b []byte) (Inbox, error) {
 
 // AuditEvent is a member's signed audit event sent to the server with
 // PostAudit (spec §11.1: each use is on record on both sides).
-type AuditEvent struct {
-	Kind    string
-	ItemID  [16]byte
-	GrantID [16]byte
-	V       uint64
-	Time    int64
-	Detail  string
-}
+type AuditEvent = proto.AuditEvent
 
-func (a AuditEvent) Marshal() []byte {
-	var e wire.Enc
-	e.U8(1)
-	e.String(a.Kind)
-	e.Fixed(a.ItemID[:])
-	e.Fixed(a.GrantID[:])
-	e.U64(a.V)
-	e.U64(uint64(a.Time))
-	e.String(a.Detail)
-	return e.Out()
-}
-
+// UnmarshalAuditEvent decodes an AuditEvent (ErrContent for an unknown
+// format).
 func UnmarshalAuditEvent(b []byte) (AuditEvent, error) {
-	d := wire.NewDec(b, proto.MaxAuditEvent)
-	var a AuditEvent
-	if d.U8() != 1 {
+	a, err := proto.UnmarshalAuditEvent(b)
+	if err != nil && len(b) > 0 && b[0] != 1 {
 		return a, ErrContent
 	}
-	a.Kind = d.String(64)
-	copy(a.ItemID[:], d.Fixed(16))
-	copy(a.GrantID[:], d.Fixed(16))
-	a.V = d.U64()
-	a.Time = int64(d.U64())
-	a.Detail = d.String(1024)
-	return a, d.Done()
+	return a, err
 }
 
 // MaxNames caps the item names a member keeps (MaxNames full-length names

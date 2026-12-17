@@ -58,6 +58,15 @@ func checkRoles(t *testing.T, h *RoleHistory, states []*State, ks []key, lo, hi 
 			if got := h.TeamAdminAt(k.kid(), n); got != want {
 				t.Errorf("TeamAdminAt(%x, %d) = %v, want %v", kidShort(k), n, got, want)
 			}
+			admin := want
+			if in {
+				for s := range states[n].Scopes {
+					admin = admin || slices.Contains(states[n].ScopeAdmins(s), k.kid())
+				}
+			}
+			if got := h.AdminAt(k.kid(), n); got != admin {
+				t.Errorf("AdminAt(%x, %d) = %v, want %v", kidShort(k), n, got, admin)
+			}
 		}
 	}
 }

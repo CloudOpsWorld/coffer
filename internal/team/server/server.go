@@ -1110,7 +1110,7 @@ var allowed = map[class]map[uint16]bool{
 		proto.TypeGroupGrants: true, proto.TypeGetGroupKey: true, proto.TypeGroupJobs: true, proto.TypePutGroupKey: true,
 		proto.TypePutGroupWraps: true, proto.TypePutRewraps: true, proto.TypeChainProofs: true,
 		proto.TypePostSetting: true, proto.TypeSettings: true, proto.TypeDeny: true, proto.TypeReportBad: true,
-		proto.TypeRotateList: true,
+		proto.TypeRotateList: true, proto.TypeChainRecords: true,
 	},
 	classWitness: {
 		proto.TypeGetLog: true, proto.TypeGetHead: true, proto.TypeGetProofs: true, proto.TypeCoSign: true,
@@ -1172,6 +1172,8 @@ func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []b
 		s.job, perr = s.getProofs(ss, body)
 	case proto.TypeChainProofs:
 		s.job, perr = s.chainProofs(ss, body)
+	case proto.TypeChainRecords:
+		s.job, perr = s.chainRecords(ss, body)
 	case proto.TypeSync:
 		resp, perr = s.sync(ss, body)
 	case proto.TypePutVersion:

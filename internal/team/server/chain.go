@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sort"
 
 	"coffer/internal/team/chain"
 	"coffer/internal/team/merkle"
@@ -31,6 +32,9 @@ type chainIndex struct {
 	touched   map[memberV]uint8
 	settingAt map[[16]byte]uint64
 	uses      []decoyUse
+	// batches is every KindAlertBatch record, in chain order: the report
+	// walks them (chainRecords), never the batch files' directory.
+	batches []batchAt
 	// lastBatch is the index and the batch digest of the latest
 	// KindAlertBatch record (hasBatch false while there is none).
 	lastBatch       uint64
@@ -47,6 +51,12 @@ type chainIndex struct {
 	// lastExclude is their exclusions (nil, or one per alert).
 	lastExclude [][][32]byte
 	batchErr    error
+}
+
+// batchAt is an alert batch record's index and time.
+type batchAt struct {
+	index uint64
+	time  int64
 }
 
 // memberV names one version of an item a member touched.
@@ -90,6 +100,7 @@ func newChainIndex() chainIndex {
 // alert batch's High.
 func (x *chainIndex) add(i uint64, r chain.Record, loading bool) {
 	if r.Kind == chain.KindAlertBatch {
+		x.batches = append(x.batches, batchAt{i, r.Time})
 		x.lastBatch, x.lastBatchDigest, x.hasBatch = i, r.Digest, true
 		_, err := proto.UnmarshalAlertBatchRecord(r.Body)
 		x.lastHighOK = err == nil
@@ -273,8 +284,11 @@ func (s *Server) versionRecord(item [16]byte, v uint64, signed []byte) (uint64, 
 // it is judged at no state at all until a later head covers it, so a
 // demotion not yet co-signed grants no read of what follows it. No head
 // published: no rights.
-func (s *Server) canRead(id [32]byte, r chain.Record) bool {
-	st := s.pub
+func (s *Server) canRead(id [32]byte, r chain.Record) bool { return s.canReadAt(s.pub, id, r) }
+
+// canReadAt is canRead judged at st (a published state: chainRecords
+// keeps the one its page started at). Call with s.mu held.
+func (s *Server) canReadAt(st *teamlog.State, id [32]byte, r chain.Record) bool {
 	if st == nil {
 		return false
 	}
@@ -428,4 +442,292 @@ func (s *Server) chainProofs(ss *session, body []byte) (func() ([]byte, *proto.E
 		}
 		return out.Marshal(), nil
 	}, nil
+}
+
+// Report pages (TypeChainRecords, Task 11); vars for tests.
+var (
+	// chainWindow is how many chain indices one page looks at, at most:
+	// the page's work is bounded by it, never by the records it leaves
+	// out, and where a page stops says nothing of those (it stops at the
+	// window's end, or after a record or alert it holds).
+	chainWindow uint64 = 1 << 14
+	// maxPageBatches is how many alert batch files one page reads, at
+	// most (an admin's page: the window ends before the next one).
+	maxPageBatches = 64
+)
+
+// recordsChunk is how many records a page reads (without s.mu) before it
+// judges them (with it).
+const recordsChunk = 256
+
+// recordsPage is what one ChainRecords page works from, taken under s.mu:
+// the caller, the published state and head the page is judged and proven
+// at, the filter and cursor, the range [after, end) it looks at, the
+// record indices the filter's index lists in it (cands) and, for an
+// admin, the alert batches in it.
+type recordsPage struct {
+	id        [32]byte
+	st        *teamlog.State
+	f         chain.Filter
+	head      []byte
+	size      uint64
+	leaves    [][32]byte
+	after     uint64
+	skip      uint32
+	end       uint64
+	cands     []uint64
+	batches   []uint64
+	teamAdmin bool
+}
+
+// chainRecords answers a ChainRecordsReq (Task 11): from After on, the
+// records of the server's chain the filter selects (from the chain
+// index: byItem, byMember or byScope) that the caller may read
+// (canRead), each with its inclusion proof at the published head's chain
+// size, below which alone it looks; and, for an admin (a team admin or an
+// admin of some scope, at that head's state), the alert batches of the
+// range in chain order (s.chainIdx.batches, never the directory), each
+// read through alertBatchOf (checked against its record's digest):
+// the alerts the caller may see (reportBatch), a gap for a file lost or
+// changed, and for a team admin the batch's overflow counts.
+//
+// canRead filters before anything is counted or paged: a page holds at
+// most proto.MaxChainPage records and alerts and
+// proto.MaxChainPageBytes of them, and looks at chainWindow indices (or
+// up to maxPageBatches batches) at most; it stops at the window's end
+// or before a record or alert it holds no room for, so its length, its
+// cursor and its size depend only on what the caller reads (a decoy's
+// records look like any item's, ruling T8-5). A plain member reads no
+// batch, so its page costs what it costs whatever alerts there are.
+//
+// The index lists and the batches are taken under s.mu; the records and
+// batch files are read without it, the records judged under it again a
+// chunk at a time (against the state taken here), and the proofs
+// computed without it, on the leaves as of the head.
+func (s *Server) chainRecords(ss *session, body []byte) (func() ([]byte, *proto.Error), *proto.Error) {
+	r, err := proto.UnmarshalChainRecordsReq(body)
+	if err != nil {
+		return nil, malformed("chain records", err)
+	}
+	if s.published == nil || s.pub == nil {
+		return nil, proto.Errf(proto.CodeNotFound, "chain records: no published head")
+	}
+	size := s.chainSize(s.published)
+	p := recordsPage{id: ss.id, st: s.pub, f: r.Filter, head: proto.MarshalCoSigned(*s.published), size: size,
+		leaves: s.chainLeaves[:size:size], after: r.After, skip: r.Skip, end: max(size, r.After)}
+	if r.After < size && size-r.After > chainWindow {
+		p.end = r.After + chainWindow
+	}
+	if _, member := p.st.Members[p.id]; !member || r.After >= size {
+		return func() ([]byte, *proto.Error) { return s.recordsPage(p) }, nil
+	}
+	p.teamAdmin = p.st.TeamAdmins[p.id]
+	if p.teamAdmin || adminsSome(p.st, p.id) {
+		bl := s.chainIdx.batches
+		for k := sort.Search(len(bl), func(k int) bool { return bl[k].index >= r.After }); k < len(bl) && bl[k].index < p.end; k++ {
+			if bl[k].time < r.Filter.Since {
+				continue // its alerts are all older
+			}
+			if len(p.batches) == maxPageBatches {
+				p.end = bl[k].index
+				break
+			}
+			p.batches = append(p.batches, bl[k].index)
+		}
+	}
+	var list []uint64
+	switch r.Filter.By {
+	case chain.ByItem:
+		list = s.chainIdx.byItem[r.Filter.Item]
+	case chain.ByMember:
+		list = s.chainIdx.byMember[r.Filter.Member]
+	case chain.ByScope:
+		list = s.chainIdx.byScope[r.Filter.Scope]
+	}
+	lo := sort.Search(len(list), func(i int) bool { return list[i] >= r.After })
+	hi := sort.Search(len(list), func(i int) bool { return list[i] >= p.end })
+	if lo < hi {
+		p.cands = slices.Clone(list[lo:hi])
+	}
+	return func() ([]byte, *proto.Error) { return s.recordsPage(p) }, nil
+}
+
+// adminsSome reports whether id is an admin of some scope of st.
+func adminsSome(st *teamlog.State, id [32]byte) bool {
+	for sc := range st.Scopes {
+		if slices.Contains(st.ScopeAdmins(sc), id) {
+			return true
+		}
+	}
+	return false
+}
+
+// recordsPage builds the page p describes (chainRecords), records and
+// batches in chain order. Called without s.mu.
+func (s *Server) recordsPage(p recordsPage) ([]byte, *proto.Error) {
+	out := proto.ChainRecordList{Head: p.head}
+	budget := min(proto.MaxChainPageBytes, proto.MaxFrame-len(p.head)-64)
+	n, used := 0, 0
+	// full reports that an entry of cost bytes does not fit; the first
+	// always does, so every page but the last moves the cursor on.
+	full := func(cost int) bool { return n > 0 && (n+1 > proto.MaxChainPage || used+cost > budget) }
+	var readable map[uint64][]byte // the judged chunk's records the caller reads
+	judged := 0                    // p.cands[:judged] are judged
+	ci, bi := 0, 0
+	cut := false
+	for !cut && (ci < len(p.cands) || bi < len(p.batches)) {
+		if bi == len(p.batches) || ci < len(p.cands) && p.cands[ci] < p.batches[bi] {
+			i := p.cands[ci]
+			if ci == judged {
+				chunk := p.cands[judged:min(len(p.cands), judged+recordsChunk)]
+				var perr *proto.Error
+				if readable, perr = s.judgeRecords(p, chunk); perr != nil {
+					return nil, perr
+				}
+				judged += len(chunk)
+			}
+			ci++
+			leaf, ok := readable[i]
+			if !ok {
+				continue
+			}
+			cost := 8 + 4 + len(leaf) + maxPathBytes
+			if full(cost) {
+				out.Next, cut = i, true
+				break
+			}
+			out.Records = append(out.Records, proto.ChainLeaf{Index: i, Leaf: leaf})
+			n, used = n+1, used+cost
+			continue
+		}
+		i := p.batches[bi]
+		bi++
+		rb, perr := s.reportBatch(p, i)
+		if perr != nil {
+			return nil, perr
+		}
+		skip := 0
+		if i == p.after {
+			skip = int(p.skip)
+		}
+		alerts := rb.Alerts[min(skip, len(rb.Alerts)):]
+		part := proto.ReportBatch{Index: i, Gap: rb.Gap}
+		if skip == 0 {
+			part.Overflow = rb.Overflow // with the batch's first part only
+		}
+		if part.Gap == 0 && len(part.Overflow) == 0 && len(alerts) == 0 {
+			continue
+		}
+		if c := part.Size(); full(c) {
+			out.Next, out.NextSkip, cut = i, uint32(skip), true
+			break
+		} else {
+			used += c
+		}
+		for k, a := range alerts {
+			cost := 4 + len(a.Marshal())
+			if full(cost) {
+				out.Next, out.NextSkip, cut = i, uint32(skip+k), true
+				break
+			}
+			part.Alerts = append(part.Alerts, a)
+			n, used = n+1, used+cost
+		}
+		// A part cut before its first alert is left to the next page
+		// whole (its overflow counts then go with it, once).
+		if cut && len(part.Alerts) == 0 {
+			break
+		}
+		out.Batches = append(out.Batches, part)
+	}
+	if cut {
+		out.More = true
+	} else {
+		out.Next, out.More = p.end, p.end < p.size
+	}
+	for j := range out.Records {
+		proof, err := merkle.InclusionProof(out.Records[j].Index, p.leaves)
+		if err != nil {
+			return nil, proto.Errf(proto.CodeInternal, "chain records: %v", err)
+		}
+		out.Records[j].Proof = proof
+	}
+	return out.Marshal(), nil
+}
+
+// judgeRecords reads the records at chunk (without s.mu) and returns
+// those p's caller reads (canReadAt p's state) that p's filter selects,
+// by index (judged under s.mu).
+func (s *Server) judgeRecords(p recordsPage, chunk []uint64) (map[uint64][]byte, *proto.Error) {
+	leaves := make([][]byte, len(chunk))
+	recs := make([]chain.Record, len(chunk))
+	for j, i := range chunk {
+		b, err := s.st.ChainRecord(i)
+		if err != nil {
+			return nil, internal("chain records", err)
+		}
+		if recs[j], err = chain.Unmarshal(b); err != nil {
+			return nil, internal("chain records", err)
+		}
+		leaves[j] = b
+	}
+	out := make(map[uint64][]byte, len(chunk))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for j, i := range chunk {
+		if p.f.Match(recs[j]) && s.canReadAt(p.st, p.id, recs[j]) {
+			out[i] = leaves[j]
+		}
+	}
+	return out, nil
+}
+
+// reportBatch is what p's caller gets of alert batch i, read through
+// alertBatchOf (its file checked against its record's digest): a gap
+// for a file lost (GapLost) or changed or unreadable (GapChanged), else
+// the alerts it may see (reportSees) that p's filter selects and, for a
+// team admin, the batch's overflow counts. Any other read failure is
+// CodeInternal (the page is asked again).
+func (s *Server) reportBatch(p recordsPage, i uint64) (proto.ReportBatch, *proto.Error) {
+	rb := proto.ReportBatch{Index: i}
+	ab, err := s.alertBatchOf(i)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		rb.Gap = proto.GapLost
+		return rb, nil
+	case errors.Is(err, errBatchChanged), errors.Is(err, store.ErrCorrupt):
+		rb.Gap = proto.GapChanged
+		return rb, nil
+	case err != nil:
+		return rb, internal("chain records", err)
+	}
+	for j, a := range ab.Alerts {
+		var ex [][32]byte
+		if ab.Exclude != nil {
+			ex = ab.Exclude[j]
+		}
+		if reportSees(p, a, ex) && proto.AlertMatches(p.f, a) {
+			rb.Alerts = append(rb.Alerts, a)
+		}
+	}
+	if p.teamAdmin {
+		rb.Overflow = ab.Overflow
+	}
+	return rb, nil
+}
+
+// reportSees reports whether p's caller may see batch alert a, kept from
+// the members ex (T9-3): never its subject or one of ex; a team admin
+// any other, an admin of a's scope (on p's state) one of that scope. The
+// recipients alertRecipients mails, judged at the published state as
+// canRead judges.
+func reportSees(p recordsPage, a proto.Alert, ex [][32]byte) bool {
+	if a.Subject == p.id || slices.Contains(ex, p.id) {
+		return false
+	}
+	if p.teamAdmin {
+		return true
+	}
+	_, ok := p.st.Scopes[a.Scope]
+	return a.Scope != "" && ok && slices.Contains(p.st.ScopeAdmins(a.Scope), p.id)
 }

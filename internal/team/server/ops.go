@@ -1601,8 +1601,9 @@ func (s *Server) fetchW(ss *session, body []byte, now time.Time) ([]byte, *proto
 // ---- audit, invites, joins, knock key ----
 
 // postAudit records a member's signed audit event in the chain (KindEvent,
-// the event as its body) and stores it (spec §11.1); it answers the
-// record's index (P6-6: the client's receipt).
+// the event as its body, under the item, grant and version it names) and
+// stores it (spec §11.1); it answers the record's index (P6-6: the
+// client's receipt).
 func (s *Server) postAudit(ss *session, body []byte) ([]byte, *proto.Error) {
 	b, err := proto.UnmarshalBlob(body, proto.MaxAuditEvent)
 	if err != nil {
@@ -1622,7 +1623,15 @@ func (s *Server) postAudit(ss *session, body []byte) ([]byte, *proto.Error) {
 	if !s.st.AuditFits(ss.id, len(b.Data), s.maxAuditBytes) {
 		return nil, full
 	}
-	i, perr := s.record(chain.Record{Kind: chain.KindEvent, Actor: ss.id, Digest: sha256.Sum256(b.Data), Body: recordBody(b.Data)})
+	// An event that names an item, grant or version is recorded under them
+	// (a report by item lists it, Task 11): the member's own claim, signed
+	// by it. Its scope stays "": its readers are still its author and the
+	// team admins (canRead).
+	rec := chain.Record{Kind: chain.KindEvent, Actor: ss.id, Digest: sha256.Sum256(b.Data), Body: recordBody(b.Data)}
+	if a, err := proto.UnmarshalAuditEvent(ev.Body); err == nil {
+		rec.Item, rec.Grant, rec.V = a.ItemID, a.GrantID, a.V
+	}
+	i, perr := s.record(rec)
 	if perr != nil {
 		return nil, perr
 	}

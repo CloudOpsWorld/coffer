@@ -214,6 +214,7 @@ var maxBody = map[uint16]int{
 	TypeDeny:          4 + MaxBodyDeny,
 	TypeReportBad:     4 + MaxBodyBadReport,
 	TypeRotateList:    rotateListReqSize,
+	TypeChainRecords:  chainRecordsReqSize,
 }
 
 // MaxBody returns the size cap of request type t, and false for a type that

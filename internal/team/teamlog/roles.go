@@ -176,6 +176,29 @@ func (h *RoleHistory) TeamAdminAt(id [32]byte, n uint64) bool {
 	return h.Covers(n) && h.held(roleKey{kind: roleTeamAdmin, id: id}, n)
 }
 
+// AdminAt reports whether id held an admin role at log size n: a team
+// admin, or an admin of a scope that existed then; false for a size h
+// does not cover.
+func (h *RoleHistory) AdminAt(id [32]byte, n uint64) bool {
+	if !h.Covers(n) {
+		return false
+	}
+	if h.held(roleKey{kind: roleTeamAdmin, id: id}, n) {
+		return true
+	}
+	seen := make(map[string]bool)
+	for _, e := range h.ev {
+		if e.key.kind != roleScopeAdmin || e.key.id != id || seen[e.key.scope] {
+			continue
+		}
+		seen[e.key.scope] = true
+		if h.ScopeAdminAt(e.key.scope, id, n) {
+			return true
+		}
+	}
+	return false
+}
+
 // ScopeAdminAt reports whether id was one of scope's admins at log size n
 // (State.ScopeAdmins then: the scope existed, and id was a team admin or
 // an admin of the scope; every admin is a member, R8); false for a size

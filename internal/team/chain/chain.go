@@ -311,39 +311,55 @@ func (f Filter) Match(r Record) bool {
 	return false
 }
 
-// maxFilter bounds an encoded Filter.
-const maxFilter = 1 + 16 + 32 + 4 + MaxScope + 8
+// MaxFilter bounds an encoded Filter.
+const MaxFilter = 1 + 16 + 32 + 4 + MaxScope + 8
 
 // Marshal is U8 by ‖ item[16] ‖ member[32] ‖ Bytes(scope) ‖ U64 since.
 func (f Filter) Marshal() []byte {
 	var e wire.Enc
+	f.Encode(&e)
+	return e.Out()
+}
+
+// Encode appends f's encoding (Marshal) to e, for a message that
+// carries a filter among other fields.
+func (f Filter) Encode(e *wire.Enc) {
 	e.U8(f.By)
 	e.Fixed(f.Item[:])
 	e.Fixed(f.Member[:])
 	e.String(f.Scope)
 	e.U64(uint64(f.Since))
-	return e.Out()
 }
 
-// UnmarshalFilter strictly decodes a Filter; a By other than the three
-// above is refused, and so is ByMember with a zero Member, which would
-// match every record with no subject.
-func UnmarshalFilter(b []byte) (Filter, error) {
-	d := wire.NewDec(b, maxFilter)
+// DecodeFilter reads a filter from d as UnmarshalFilter does, failing d
+// on a filter UnmarshalFilter refuses.
+func DecodeFilter(d *wire.Dec) Filter {
 	var f Filter
 	f.By = d.U8()
 	copy(f.Item[:], d.Fixed(16))
 	copy(f.Member[:], d.Fixed(32))
 	f.Scope = d.String(MaxScope)
 	f.Since = int64(d.U64())
+	if d.Err() != nil {
+		return Filter{}
+	}
+	switch {
+	case f.By < ByItem || f.By > ByScope:
+		d.Fail(fmt.Errorf("%w: by %d", ErrFilter, f.By))
+	case f.By == ByMember && f.Member == ([32]byte{}):
+		d.Fail(fmt.Errorf("%w: no member", ErrFilter))
+	}
+	return f
+}
+
+// UnmarshalFilter strictly decodes a Filter; a By other than the three
+// above is refused, and so is ByMember with a zero Member, which would
+// match every record with no subject.
+func UnmarshalFilter(b []byte) (Filter, error) {
+	d := wire.NewDec(b, MaxFilter)
+	f := DecodeFilter(d)
 	if err := d.Done(); err != nil {
 		return Filter{}, err
-	}
-	if f.By < ByItem || f.By > ByScope {
-		return Filter{}, fmt.Errorf("%w: by %d", ErrFilter, f.By)
-	}
-	if f.By == ByMember && f.Member == ([32]byte{}) {
-		return Filter{}, fmt.Errorf("%w: no member", ErrFilter)
 	}
 	return f, nil
 }
