@@ -355,12 +355,14 @@ func moduleRoot(t *testing.T) string {
 	}
 }
 
-// TestCombineOnlyInGrantKey (PF-6, PF3-8): no code outside items.GrantKey
-// and items.GroupGrantKey combines shares into a_v. Every non-test Go file
-// of the module is parsed. Each reference to Combine of
+// TestCombineOnlyInGrantKey (PF-6, PF3-8, P6-15): no code outside
+// items.GrantKey, items.GroupGrantKey and the commitment check inside
+// items.NewRewraps combines shares into a_v. Every non-test Go file of the
+// module is parsed. Each reference to Combine of
 // coffer/internal/team/shamir (whatever its import name) must sit in func
 // combine of internal/team/items/grant.go, and each reference to that
-// combine (in package items) in func GrantKey or func GroupGrantKey.
+// combine (in package items) in func GrantKey, GroupGrantKey or
+// NewRewraps.
 func TestCombineOnlyInGrantKey(t *testing.T) {
 	root := moduleRoot(t)
 	const shamirPath = "coffer/internal/team/shamir"
@@ -409,8 +411,8 @@ func TestCombineOnlyInGrantKey(t *testing.T) {
 						if fn != nil && fn.Name == id && fn.Recv == nil {
 							return true // the declaration itself
 						}
-						if fn == nil || fn.Recv != nil || (fn.Name.Name != "GrantKey" && fn.Name.Name != "GroupGrantKey") {
-							t.Errorf("items.combine referenced outside GrantKey and GroupGrantKey: %s", fset.Position(n.Pos()))
+						if fn == nil || fn.Recv != nil || (fn.Name.Name != "GrantKey" && fn.Name.Name != "GroupGrantKey" && fn.Name.Name != "NewRewraps") {
+							t.Errorf("items.combine referenced outside GrantKey, GroupGrantKey and NewRewraps: %s", fset.Position(n.Pos()))
 						} else {
 							calls[fn.Name.Name] = true
 						}
@@ -441,7 +443,7 @@ func TestCombineOnlyInGrantKey(t *testing.T) {
 	if hits == 0 {
 		t.Fatal("found no shamir.Combine reference at all: the scan is not looking at the module")
 	}
-	if !calls["GrantKey"] || !calls["GroupGrantKey"] {
-		t.Fatalf("combine callers found: %v; want GrantKey and GroupGrantKey", calls)
+	if !calls["GrantKey"] || !calls["GroupGrantKey"] || !calls["NewRewraps"] {
+		t.Fatalf("combine callers found: %v; want GrantKey, GroupGrantKey and NewRewraps", calls)
 	}
 }

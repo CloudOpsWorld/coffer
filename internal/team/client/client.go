@@ -281,6 +281,9 @@ type Client struct {
 	// newer ones are only counted (pendDropped, DroppedChanges).
 	pendChanges []string
 	pendDropped int
+	// reports: bad-wrap reports waiting to be sent, and those sent
+	// (P6-15, groupjobs.go); its own mutex.
+	reports badReports
 }
 
 // New returns a client. It takes ownership of cfg.Keys and cfg.Cache
@@ -2013,17 +2016,28 @@ func (c *Client) useGrant(ctx context.Context, item [16]byte, minV uint64, picke
 		return nil, false, c.corrupt(ctx, ver, grant, err, nil)
 	}
 	if !ok {
-		// A group grant: its wrap and shares are checked first (P3-12:
-		// the member's wrap fetched and opened now, a_v rebuilt and wiped
-		// at once, M-1), so a key that does not open costs no use; a_v is
-		// rebuilt after the W fetch, inside the key store.
+		// The shares are checked first, against the version's commitment
+		// (P6-15), so a bad set of shares costs no use: a_v is rebuilt and
+		// wiped at once, before the W fetch (wipe before I/O; M-1 for a
+		// group grant, whose wrap is fetched and opened now too, P3-12;
+		// F17 for a personal one), and rebuilt after it inside the key
+		// store.
 		var a []byte
 		var gop *groupOpen
 		var blame *groupBlame
-		wipeA := secmem.Wipe
-		if pick.Group != ([16]byte{}) {
-			wipeA = wipeSeed
+		wipeA := wipeSeed
+		if pick.Group == ([16]byte{}) {
+			err := c.cfg.Keys.With(func(id *identity.Identity) error {
+				chk, err := items.GrantKey(ver, grant, id)
+				wipeA(chk) // only a check: nothing is held across the W fetch
+				return err
+			})
+			if err != nil {
+				return nil, false, c.corrupt(ctx, ver, grant, err, nil)
+			}
+		} else {
 			if gop, blame, err = c.groupGrantKey(ctx, st, ver, grant); err != nil {
+				c.sendReportsNow(ctx)
 				after, lag := stateLag(err)
 				switch {
 				case lag && *refreshed:

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"coffer/internal/team/chain"
@@ -1070,4 +1072,110 @@ func (s *Server) tickGroups(now time.Time) {
 		s.checkGroupKeyDone(gid, grp.Rekey, now)
 		s.retryOrphans(grp, now)
 	}
+}
+
+// ---- bad-wrap reports (P6-15) ----
+
+// reportBad takes a member's report of a wrap or re-wraps that did not
+// open for it (TypeReportBad: a Blob of a proto.BadReport signed by the
+// session's member). The server cannot open a wrap, so it cannot judge
+// the report: it checks only that the reporter is a current member of
+// the report's live group, that the report is no newer than the group's
+// re-key count, that a reported grant is one of that group's, and that
+// each signer was a member of the team at some time (its key history,
+// everMember). Then it records the report (KindBadReport, the signed
+// report as its body) and raises bad-wrap to the admins of the scope (the
+// group's, or the grant's): Subject the reporter, its note naming the
+// reporter and the signers, and saying blame is not established, for a
+// report may be false (Review Focus 5). The alert's cooldown key is the
+// (reporter, item, version) of a re-wrap, or the (reporter, group, re-key
+// count) of a wrap (raiseKeyed), so a member cannot flood alerts with
+// repeats. It never abandons an attempt and changes no access.
+//
+// A report naming a grant names its item: noteDecoy runs as soon as the
+// grant is found, before any check that could refuse.
+func (s *Server) reportBad(ss *session, body []byte, now time.Time) *proto.Error {
+	b, err := proto.UnmarshalBlob(body, proto.MaxBodyBadReport)
+	if err != nil {
+		return malformed("bad report", err)
+	}
+	sd, err := wire.UnmarshalSigned(b.Data)
+	if err != nil {
+		return malformed("bad report", err)
+	}
+	m, ok := s.cur.Members[ss.id]
+	if !ok || sd.Signer != ss.id {
+		return proto.Errf(proto.CodeRefused, "bad report: not signed by this member")
+	}
+	r, err := proto.VerifyBadReport(s.cur.TeamID, sd, m.Public.Sign)
+	if err != nil {
+		return malformed("bad report", err)
+	}
+	grp, ok := s.cur.Group(r.Group)
+	if !ok || !grp.Members[ss.id] {
+		return proto.Errf(proto.CodeRefused, "bad report: not a member of the group")
+	}
+	// The record names the grant's item and version; the cooldown key
+	// (key) is the version, or for a wrap the re-key count.
+	scope, item, v, key := grp.Scope, [16]byte{}, uint64(0), uint64(r.Rekey)
+	if r.What == proto.BadRewrap {
+		g, err := s.st.Grant(r.Grant)
+		if errors.Is(err, store.ErrNotFound) || err == nil && g.Group != r.Group {
+			return proto.Errf(proto.CodeNotFound, "bad report: no such grant of the group")
+		}
+		if err != nil {
+			return internal("bad report", err)
+		}
+		s.noteDecoy(ss.id, g.ItemID, "bad re-wrap report", now)
+		scope, item, v, key = g.Scope, g.ItemID, g.V, g.V
+	}
+	if r.Rekey > grp.Rekey {
+		return proto.Errf(proto.CodeRefused, "bad report: rekey %d, the group is at %d", r.Rekey, grp.Rekey)
+	}
+	for _, sg := range r.Signers {
+		if !s.everMember[sg] {
+			return proto.Errf(proto.CodeRefused, "bad report: signer %x was never a member of the team", sg[:4])
+		}
+	}
+	src := uint64(len(s.chainLeaves))
+	if _, perr := s.record(chain.Record{Kind: chain.KindBadReport, Actor: ss.id, Scope: scope, Item: item, V: v,
+		Grant: r.Grant, Group: r.Group, Digest: sha256.Sum256(b.Data), Body: recordBody(b.Data)}); perr != nil {
+		return perr
+	}
+	s.raiseKeyed(proto.Alert{Rule: proto.RuleBadWrap, Scope: scope, Subject: ss.id, Item: item, Grant: r.Grant, Group: r.Group,
+		Count: 1, Note: badReportNote(ss.id, r.Signers)}, true, src, key)
+	return nil
+}
+
+// badReportNote is "reported by <reporter>; signers <ids>; blame not
+// established", each id its first 4 bytes in hex; signers that do not
+// fit proto.MaxAlertNote are counted ("and N more").
+func badReportNote(reporter [32]byte, signers [][32]byte) string {
+	head, tail := fmt.Sprintf("reported by %x; signers ", reporter[:4]), "; blame not established"
+	var ids []string
+	for i, sg := range signers {
+		id := fmt.Sprintf("%x", sg[:4])
+		more := ""
+		if left := len(signers) - i - 1; left > 0 {
+			more = fmt.Sprintf(", and %d more", left)
+		}
+		if len(head)+len(strings.Join(append(ids, id), ", "))+len(more)+len(tail) > proto.MaxAlertNote {
+			return head + strings.Join(ids, ", ") + fmt.Sprintf(", and %d more", len(signers)-i) + tail
+		}
+		ids = append(ids, id)
+	}
+	return head + strings.Join(ids, ", ") + tail
+}
+
+// badReportNames reports whether the KindBadReport record body b (the
+// signed report) names id as a signer: such a record is never shown to
+// id (canRead), as an alert is never shown to its subject. A body that
+// does not decode names no one.
+func badReportNames(b []byte, id [32]byte) bool {
+	sd, err := wire.UnmarshalSigned(b)
+	if err != nil {
+		return false
+	}
+	r, err := proto.UnmarshalBadReport(sd.Body)
+	return err == nil && slices.Contains(r.Signers, id)
 }

@@ -43,14 +43,23 @@ const (
 // in any case (alertCooldown).
 func alertKeyShare(total int) int { return max(64, total/numRules) }
 
-// alertKey is a rate-rule alert's cooldown key. Source is part of it
-// (F5), so each refusing source gets its own alert.
+// alertKey is an alert's cooldown key. Source is part of it (F5), so
+// each refusing source gets its own alert; group and ver are a bad-wrap
+// report's (P6-15): one key per (reporter, item, version), or per
+// (reporter, group, re-key count) for a group key's wrap.
 type alertKey struct {
 	rule    uint8
 	scope   string
 	subject [32]byte
 	item    [16]byte
 	source  string
+	group   [16]byte
+	ver     uint64
+}
+
+// keyOf is a's cooldown key, with ver (0 but for a bad-wrap report).
+func keyOf(a proto.Alert, ver uint64) alertKey {
+	return alertKey{a.Rule, a.Scope, a.Subject, a.Item, a.Source, a.Group, ver}
 }
 
 // alertCool is one key's cooldown: when its last alert was raised and
@@ -98,8 +107,12 @@ type alertCool struct {
 // alert within AlertCooldown is only counted; the next alert of that key
 // carries the count in Suppressed (alertCooldown, which also bounds the
 // keys). The cooldown is applied when the alert is raised, not when it is
-// sent. The event rules (7, 9, 10, 11) pass false and are raised each
-// time. Counts a rule could not carry (alertOverflow) go in the note of
+// sent. The event rules (7, 9, 11) pass false and are raised each time.
+// Rule 10 (bad-wrap) passes true, keyed per (reporter, item, version) or
+// (reporter, group, re-key count) (raiseKeyed): a member cannot flood its
+// reports into alerts (P6-15); within its rule's key share, and each
+// waits in the batch's queue like any non-decoy alert (at most
+// proto.AlertBatchSlots a batch, the rest carried or counted). Counts a rule could not carry (alertOverflow) go in the note of
 // its next alert raised.
 //
 // An alert sent at once is recorded first (a KindAlert record whose Body
@@ -125,6 +138,11 @@ func (s *Server) raise(a proto.Alert, cooldown bool) {
 // High stays at or below the src of every alert it carries over, so a
 // restart re-derives a carried decoy alert from its record.
 func (s *Server) raiseAt(a proto.Alert, cooldown bool, src uint64) {
+	s.raiseKeyed(a, cooldown, src, 0)
+}
+
+// raiseKeyed is raiseAt with ver in a's cooldown key (keyOf).
+func (s *Server) raiseKeyed(a proto.Alert, cooldown bool, src, ver uint64) {
 	if s.cur == nil {
 		return
 	}
@@ -144,7 +162,7 @@ func (s *Server) raiseAt(a proto.Alert, cooldown bool, src uint64) {
 		s.logf("alert %s: not raised, it does not encode: %v", proto.RuleName(a.Rule), err)
 		return
 	}
-	if cooldown && !s.alertCooldown(&a, now) {
+	if cooldown && !s.alertCooldown(&a, now, ver) {
 		return
 	}
 	if a.Subject != ([32]byte{}) {
@@ -198,8 +216,8 @@ func (s *Server) addOverflow(a *proto.Alert) {
 // raised alert carries its own key's count in Suppressed and its rule's
 // overflow (the counts under other keys: refused, or left by expired
 // keys) in its Note, so no count is lost.
-func (s *Server) alertCooldown(a *proto.Alert, now time.Time) bool {
-	k := alertKey{a.Rule, a.Scope, a.Subject, a.Item, a.Source}
+func (s *Server) alertCooldown(a *proto.Alert, now time.Time, ver uint64) bool {
+	k := keyOf(*a, ver)
 	if c, ok := s.alertCools[k]; ok {
 		if now.Sub(c.last) < AlertCooldown {
 			c.suppressed = satAdd(c.suppressed, 1)
@@ -246,7 +264,7 @@ const (
 func (s *Server) alertFateOf(a proto.Alert, now time.Time) alertFate {
 	a.Scope = cleanAlertText(a.Scope, chain.MaxScope)
 	a.Source = cleanAlertText(a.Source, proto.MaxAlertSource)
-	if c, ok := s.alertCools[alertKey{a.Rule, a.Scope, a.Subject, a.Item, a.Source}]; ok {
+	if c, ok := s.alertCools[keyOf(a, 0)]; ok {
 		if now.Sub(c.last) < AlertCooldown {
 			return alertCounted
 		}

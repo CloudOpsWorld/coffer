@@ -11,6 +11,12 @@
 //   - W_v = AES-256-GCM(HKDF-SHA-256(a_v, info = "coffer team wrap" ‖
 //     team-id ‖ item-id ‖ U64(v)), D_v), which only the server stores.
 //
+// The signed version also carries ACommit = ACommitFor(team, item, v,
+// a_v), a commitment to a_v (P6-15): shares combined into a_v are checked
+// against it before W_v is fetched (GrantKey, GroupGrantKey) and before
+// they are re-wrapped onward (NewRewraps), so a bad set of shares costs
+// no use and never travels.
+//
 // Opening needs a_v and W_v of the same version. The signed version body
 // carries SHA-256(W_v), never W_v itself, so a client that holds the signed
 // version (every admin does) does not hold W_v.
@@ -74,8 +80,9 @@ var (
 	// scope with more than MaxShares admins (R26: a signed version must
 	// fit one transport frame).
 	ErrTooLarge = errors.New("items: item too large (content over MaxContent or more than MaxShares admins)")
-	// ErrSharesCorrupt: W matches the version's WSum but the wrap key does
-	// not open it, so the a_v combined from the shares is wrong (P2-17).
+	// ErrSharesCorrupt: the a_v combined from the shares is wrong (P2-17):
+	// it does not match the version's commitment (ACommit, P6-15), or W
+	// matches the version's WSum but the wrap key does not open it.
 	ErrSharesCorrupt = errors.New("items: the combined shares do not open the version (a share is corrupt)")
 )
 
@@ -102,7 +109,7 @@ const (
 	maxShares  = MaxShares
 	maxScope   = 256
 	maxReason  = 1024
-	maxBody    = 2*16 + 4 + maxScope + 8 + 1 + 4 + maxCipher + 32 + 32
+	maxBody    = 2*16 + 4 + maxScope + 8 + 1 + 4 + maxCipher + 32 + 32 + 32
 	// MaxSignedVersion is the largest encoded wire.Signed of a version
 	// body: alg, signer, domain, body and signature with their prefixes.
 	MaxSignedVersion = 1 + 32 + 4 + len(DomainVersion) + 4 + maxBody + 4 + 64
@@ -114,11 +121,13 @@ const (
 	contentAAD = "coffer team content\x00"
 	shareInfo  = "coffer team item share\x00"
 	grantInfo  = "coffer team grant share\x00"
+	aCommitTag = "coffer-team a-commit"
 )
 
 // Version is one version of a team item. W is the server part; it is not
 // in the signed body, which carries WSum = SHA-256(W) instead. The shares
-// of a_v are not in it either: they travel in share records (shares.go).
+// of a_v are not in it either: they travel in share records (shares.go);
+// the body carries ACommit, a commitment to a_v (ACommitFor, P6-15).
 type Version struct {
 	TeamID     [16]byte
 	ItemID     [16]byte
@@ -128,8 +137,41 @@ type Version struct {
 	Ciphertext []byte
 	W          []byte
 	WSum       [32]byte
+	ACommit    [32]byte
 	Author     [32]byte
 }
+
+// ACommitFor is the commitment to a_v of version v of item (P6-15):
+// SHA-256("coffer-team a-commit" ‖ team ‖ item ‖ U64(v) ‖ a). a_v is 32
+// random bytes, so the commitment reveals nothing of it.
+func ACommitFor(teamID, itemID [16]byte, v uint64, a []byte) [32]byte {
+	h := sha256.New()
+	h.Write([]byte(aCommitTag))
+	h.Write(teamID[:])
+	h.Write(itemID[:])
+	var e wire.Enc
+	e.U64(v)
+	h.Write(e.Out())
+	h.Write(a)
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+// checkACommit reports whether a is the a_v ver commits to (constant
+// time). On a mismatch it wipes a (wipeA) and returns ErrSharesCorrupt;
+// the caller then drops a.
+func checkACommit(ver *Version, a []byte) error {
+	c := ACommitFor(ver.TeamID, ver.ItemID, ver.V, a)
+	if subtle.ConstantTimeCompare(c[:], ver.ACommit[:]) != 1 {
+		wipeA(a)
+		return fmt.Errorf("%w: they do not match the version's commitment", ErrSharesCorrupt)
+	}
+	return nil
+}
+
+// wipeA wipes a combined a_v (a var so tests can see each wipe).
+var wipeA = secmem.Wipe
 
 // Built is a new version as its author uploads it: the version (with W),
 // its signed body, the epoch-0 share def and one author-signed share record
@@ -316,6 +358,7 @@ func NewVersion(teamID, itemID [16]byte, scope string, v uint64, tier Tier, cont
 		return Built{}, err
 	}
 	ver.WSum = sha256.Sum256(ver.W)
+	ver.ACommit = ACommitFor(teamID, itemID, v, a)
 	sv, err := ver.Sign(author)
 	if err != nil {
 		return Built{}, err
@@ -395,7 +438,8 @@ func CheckW(ver Version, w []byte) error {
 }
 
 // Marshal is the canonical body that the author signs: TeamID ‖ ItemID ‖
-// String(Scope) ‖ U64(V) ‖ U8(Tier) ‖ Bytes(Ciphertext) ‖ WSum ‖ Author.
+// String(Scope) ‖ U64(V) ‖ U8(Tier) ‖ Bytes(Ciphertext) ‖ WSum ‖ ACommit ‖
+// Author.
 // W itself is not in it, nor are the shares (share records bind to the
 // body by VersionHash).
 func (ver Version) Marshal() []byte {
@@ -407,6 +451,7 @@ func (ver Version) Marshal() []byte {
 	e.U8(uint8(ver.Tier))
 	e.Bytes(ver.Ciphertext)
 	e.Fixed(ver.WSum[:])
+	e.Fixed(ver.ACommit[:])
 	e.Fixed(ver.Author[:])
 	return e.Out()
 }
@@ -424,6 +469,7 @@ func UnmarshalVersion(b []byte) (Version, error) {
 	ver.Tier = Tier(d.U8())
 	ver.Ciphertext = d.Bytes(maxCipher)
 	copy(ver.WSum[:], d.Fixed(32))
+	copy(ver.ACommit[:], d.Fixed(32))
 	copy(ver.Author[:], d.Fixed(32))
 	if err := d.Done(); err != nil {
 		return Version{}, fmt.Errorf("%w: version: %w", ErrMalformed, err)

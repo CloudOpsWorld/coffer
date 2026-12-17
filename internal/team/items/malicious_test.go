@@ -154,11 +154,12 @@ func TestMaliciousClientCannotOpenK2(t *testing.T) {
 		if _, err := OpenVersion(ver, a, ver.W); err == nil {
 			t.Fatal("grantee opened with one of two shares and W")
 		}
-		// A grant edited to claim K 1 combines, but does not open.
+		// A grant edited to claim K 1 combines, but not to a_v: the
+		// commitment check refuses it (P6-15), and that a does not open.
 		forced := g
 		forced.K, forced.Need = 1, 1
-		if a, err = GrantKey(ver, forced, w.m1); err != nil {
-			t.Fatal(err)
+		if _, err = GrantKey(ver, forced, w.m1); !errors.Is(err, ErrSharesCorrupt) {
+			t.Fatalf("a grant claiming K 1: %v", err)
 		}
 		if _, err := OpenVersion(ver, a, ver.W); err == nil {
 			t.Fatal("grantee opened with a grant claiming K 1")
@@ -477,5 +478,49 @@ func TestMaliciousClientGroup(t *testing.T) {
 	// Nor can it re-wrap them to itself.
 	if _, err := NewRewraps(ver, g, oldM3, rewraps, k2, gw.m3); err == nil {
 		t.Fatal("removed member re-wrapped the grant")
+	}
+}
+
+// wipes records every a_v wiped by a commitment check (wipeA) until the
+// test ends.
+func wipes(t *testing.T) *[][]byte {
+	var got [][]byte
+	wipeA = func(b []byte) {
+		secmem.Wipe(b)
+		got = append(got, b)
+	}
+	t.Cleanup(func() { wipeA = secmem.Wipe })
+	return &got
+}
+
+func allZero(b []byte) bool { return len(b) > 0 && bytes.Count(b, []byte{0}) == len(b) }
+
+// TestGrantKeyChecksCommit (P6-15): a grant whose approvals carry the
+// shares of another version of the same item (a forked build of version
+// 1: same context, another a_v) combines, but does not match the
+// version's commitment: GrantKey gives ErrSharesCorrupt, before any W is
+// fetched, and wipes the a_v it combined.
+func TestGrantKeyChecksCommit(t *testing.T) {
+	w := newWorld(t)
+	real := w.version(t, 1, TierStandard, []byte("real"))
+	fork := w.version(t, 1, TierStandard, []byte("fork"))
+	nb, na := window(time.Hour)
+	app := approve(t, fork, w.sa, w.m1.Public(), Approval{RequestID: [16]byte{1}, NotBefore: nb, NotAfter: na, Uses: 1, Rights: RightsUse, ReasonC: rc("r")})
+	g, err := ValidGrant(w.st, fork.Version, []wire.Signed{app}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, err := GrantKey(fork.Version, g, w.m1); err != nil {
+		t.Fatal(err)
+	} else {
+		secmem.Wipe(a)
+	}
+	wiped := wipes(t)
+	a, err := GrantKey(real.Version, g, w.m1)
+	if !errors.Is(err, ErrSharesCorrupt) || a != nil {
+		t.Fatalf("shares of another version: %v", err)
+	}
+	if len(*wiped) != 1 || !allZero((*wiped)[0]) {
+		t.Fatalf("a_v wiped %d times", len(*wiped))
 	}
 }

@@ -108,6 +108,12 @@ const (
 	// told, and the request stays for the other admins.
 	TypeDeny uint16 = 40
 
+	// TypeReportBad sends a member's report of a group key wrap or a
+	// grant's re-wraps that did not open for it (P6-15, report.go): a Blob
+	// of a signed BadReport (empty response). The server records it and
+	// alerts the scope's admins; it changes no access.
+	TypeReportBad uint16 = 43
+
 	// TypeError is the type of every refusal (body: Error).
 	TypeError uint16 = 0xffff
 	respBit   uint16 = 0x8000
@@ -206,6 +212,7 @@ var maxBody = map[uint16]int{
 	TypePostSetting:   4 + MaxBodySetting,
 	TypeSettings:      settingsReqSize,
 	TypeDeny:          4 + MaxBodyDeny,
+	TypeReportBad:     4 + MaxBodyBadReport,
 }
 
 // MaxBody returns the size cap of request type t, and false for a type that

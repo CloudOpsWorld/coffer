@@ -55,7 +55,7 @@ const (
 	KindSetting                    // a setting changed
 	KindAlert                      // the server's own alert
 	KindFlag                       // the server's own flag
-	KindBadReport                  // a report the server refused
+	KindBadReport                  // a member's report of a bad wrap or re-wrap (P6-15)
 	KindAlertBatch                 // the server's alerts about members, one batch per interval
 	KindFetch                      // a member's first fetch of a version
 )

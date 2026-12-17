@@ -377,8 +377,10 @@ type Grant struct {
 // is refused (ErrOpen): GroupGrantKey opens those. A grant with fewer
 // approvals than its K or Need, or more than MaxShares, is refused
 // (ErrOpen) before anything is opened. A wrong share shows as
-// ErrSharesCorrupt: here when two shares have one x, otherwise in
-// OpenVersion. The caller wipes the result.
+// ErrSharesCorrupt, here: when two shares have one x, or when the
+// combined a_v does not match ver.ACommit (checkACommit, P6-15; a is
+// wiped), so a client checks the shares before it fetches W. The caller
+// wipes the result.
 func GrantKey(ver Version, g Grant, id *identity.Identity) ([]byte, error) {
 	if g.Group != ([16]byte{}) {
 		return nil, fmt.Errorf("%w: a group grant", ErrOpen)
@@ -402,7 +404,14 @@ func GrantKey(ver Version, g Grant, id *identity.Identity) ([]byte, error) {
 		}
 		shares = append(shares, s)
 	}
-	return combine(shares)
+	a, err := combine(shares)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkACommit(&ver, a); err != nil {
+		return nil, err
+	}
+	return a, nil
 }
 
 // checkCount refuses (ErrOpen) a grant with fewer approvals than its K or
@@ -417,8 +426,8 @@ func checkCount(g Grant) error {
 
 // combine rebuilds a_v from shares (shamir.Combine), reporting a failure
 // as ErrSharesCorrupt (P2-20: two shares of one x mean a wrong share). Its
-// only callers are GrantKey and GroupGrantKey (PF3-8); the caller wipes
-// the shares and the result.
+// only callers are GrantKey, GroupGrantKey and the check inside
+// NewRewraps (PF3-8, P6-15); the caller wipes the shares and the result.
 func combine(shares [][]byte) ([]byte, error) {
 	a, err := shamir.Combine(shares)
 	if err != nil {

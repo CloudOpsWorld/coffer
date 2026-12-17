@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"coffer/internal/team/chain"
 	"coffer/internal/team/groupkey"
 	"coffer/internal/team/identity"
 	"coffer/internal/team/items"
@@ -795,5 +797,149 @@ func TestGroupRevokeByRequesterInGroup(t *testing.T) {
 	f.ok(f.sess(f.m1), proto.TypeRevoke, proto.GrantID{ID: id}.Marshal())
 	if g, err := f.s.st.Grant(id); err != nil || !g.Revoked {
 		t.Fatalf("not revoked: %v", err)
+	}
+}
+
+// reportBody is the TypeReportBad body of r signed by id.
+func reportBody(id *identity.Identity, r proto.BadReport) []byte {
+	r.TeamID = testTeam
+	return proto.Blob{Data: wire.Sign(id.Sign, proto.DomainBadReport, r.Marshal()).Marshal()}.Marshal()
+}
+
+// short is the short id alert notes name a member by.
+func short(id *identity.Identity) string { k := kid(id); return fmt.Sprintf("%x", k[:4]) }
+
+// TestBadReportAlert (P6-15): a group member's report of a bad re-wrap is
+// recorded (KindBadReport, read by the reporter and the admins of the
+// scope, never by a member it names) and raises bad-wrap to the scope's
+// admins, Subject the reporter, its note naming the reporter and the
+// signers and blaming no one. A repeat of the same (reporter, item,
+// version) within the cooldown is only counted. A report by a member
+// outside the group, one naming a signer never in the team, and one
+// naming a grant of another group are refused.
+func TestBadReportAlert(t *testing.T) {
+	f, ver, gk := groupFx(t, 1, true)
+	id := f.groupGrant(ver, f.m1, gk, 0)
+	from := f.s.ChainLen()
+	r := proto.BadReport{What: proto.BadRewrap, Group: oncall, Rekey: 0, Grant: id, Signers: [][32]byte{kid(f.f1), kid(f.m2)}}
+	at := f.s.ChainLen()
+	f.ok(f.sess(f.m1), proto.TypeReportBad, reportBody(f.m1, r))
+	recs := f.chainRecs(at)
+	if len(recs) != 1 || recs[0].Kind != chain.KindBadReport || recs[0].Actor != kid(f.m1) || recs[0].Scope != "ops" ||
+		recs[0].Item != gItem || recs[0].V != 1 || recs[0].Grant != id || recs[0].Group != oncall {
+		t.Fatalf("records: %+v", recs)
+	}
+	for _, admin := range []*identity.Identity{f.f1, f.f2} {
+		as := f.ruleAlerts(admin, proto.RuleBadWrap)
+		want := fmt.Sprintf("reported by %s; signers %s, %s; blame not established", short(f.m1), short(f.f1), short(f.m2))
+		if len(as) != 1 || as[0].Subject != kid(f.m1) || as[0].Scope != "ops" || as[0].Grant != id || as[0].Item != gItem ||
+			as[0].Group != oncall || as[0].Note != want {
+			t.Fatalf("%s's bad-wrap alerts: %+v, want note %q", short(admin), as, want)
+		}
+	}
+	if n := len(f.ruleAlerts(f.m1, proto.RuleBadWrap)) + len(f.ruleAlerts(f.m2, proto.RuleBadWrap)); n != 0 {
+		t.Fatalf("members got %d bad-wrap alerts", n)
+	}
+	// The record: the reporter and the unnamed admin read it; f1 and m2,
+	// named, do not.
+	if got := f.chainRead(f.sess(f.m1), at); !slices.Equal(got, []uint64{at}) {
+		t.Fatalf("the reporter reads %v", got)
+	}
+	if got := f.chainRead(f.sess(f.f2), at); !slices.Equal(got, []uint64{at}) {
+		t.Fatalf("an admin reads %v", got)
+	}
+	for _, named := range []*identity.Identity{f.f1, f.m2} {
+		if got := f.chainRead(f.sess(named), at); len(got) != 0 {
+			t.Fatalf("%s, named in the report, reads it", short(named))
+		}
+	}
+	// The same report again: only counted.
+	f.ok(f.sess(f.m1), proto.TypeReportBad, reportBody(f.m1, r))
+	if as := f.ruleAlerts(f.f2, proto.RuleBadWrap); len(as) != 1 {
+		t.Fatalf("a repeat within the cooldown alerted: %d", len(as))
+	}
+	// A bad wrap of the group key (no grant) is its own key.
+	f.ok(f.sess(f.m1), proto.TypeReportBad, reportBody(f.m1, proto.BadReport{What: proto.BadWrap, Group: oncall, Rekey: 0, Signers: [][32]byte{kid(f.m2)}}))
+	if as := f.ruleAlerts(f.f2, proto.RuleBadWrap); len(as) != 2 || as[1].Grant != ([16]byte{}) || as[1].Group != oncall {
+		t.Fatalf("a bad wrap's alert: %+v", as)
+	}
+	// Refusals.
+	f.addMember(f.m3, "m3", "ops")
+	f.refused(f.sess(f.m3), proto.TypeReportBad, reportBody(f.m3, r), proto.CodeRefused)
+	f.refused(f.sess(f.m1), proto.TypeReportBad, reportBody(f.m2, r), proto.CodeRefused)
+	never := r
+	never.Signers = [][32]byte{{0xee}}
+	f.refused(f.sess(f.m1), proto.TypeReportBad, reportBody(f.m1, never), proto.CodeRefused)
+	other := r
+	other.Grant = [16]byte{0x99}
+	f.refused(f.sess(f.m1), proto.TypeReportBad, reportBody(f.m1, other), proto.CodeNotFound)
+	f.refused(f.sess(f.m1), proto.TypeReportBad, []byte{1, 2, 3}, proto.CodeMalformed)
+	n := 0
+	for _, r := range f.chainRecs(from) {
+		if r.Kind == chain.KindBadReport {
+			n++
+		}
+	}
+	if n != 3 {
+		t.Fatalf("%d bad-report records, want the 3 accepted", n)
+	}
+}
+
+// TestFalseBadReport (Review Focus 5): a malicious member, m2, reports a
+// good wrap of an attempt in progress. One alert names m2 and the signer
+// and says blame is not established. The attempt is not abandoned, its
+// wraps are kept, the group's grant still opens for m1, and m2's own
+// access is unchanged.
+func TestFalseBadReport(t *testing.T) {
+	f, ver, gk := groupFx(t, 1, true)
+	f.holdWraps(gk, f.m1, f.m2)
+	id := f.groupGrant(ver, f.m1, gk, 0)
+	f.addMember(f.m3, "m3", "ops")
+	f.groupMembers(oncall, []*identity.Identity{f.m3}, nil)
+	f.groupMembers(oncall, nil, []*identity.Identity{f.m3}) // re-keys to 1
+	k1 := PutGroupKeyForTest(t, f.s, oncall, 1, false)
+	f.holdWraps(k1, f.m1, f.m2)
+	wraps := f.s.st.GroupWrapCount(oncall, 1)
+	f.ok(f.sess(f.m2), proto.TypeReportBad, reportBody(f.m2, proto.BadReport{What: proto.BadWrap, Group: oncall, Rekey: 1,
+		Signers: [][32]byte{k1.Generator}, Note: "my wrap does not open"}))
+	f.s.Tick()
+	as := f.ruleAlerts(f.f1, proto.RuleBadWrap)
+	want := fmt.Sprintf("reported by %s; signers %x; blame not established", short(f.m2), k1.Generator[:4])
+	if len(as) != 1 || as[0].Subject != kid(f.m2) || as[0].Note != want {
+		t.Fatalf("alerts: %+v, want one noting %q", as, want)
+	}
+	rec, err := f.s.st.GroupKey(oncall, 1)
+	if err != nil || rec.KeyHash != k1.Hash() || rec.Complete {
+		t.Fatalf("the attempt: %+v %v", rec, err)
+	}
+	if n := f.s.st.GroupWrapCount(oncall, 1); n != wraps {
+		t.Fatalf("%d wraps, %d before the report", n, wraps)
+	}
+	for _, m := range []*identity.Identity{f.m1, f.m2} {
+		if _, perr := f.fetchW(m, id); perr != nil {
+			t.Fatalf("%s's FetchW after the report: %v", short(m), perr)
+		}
+	}
+	if !f.s.cur.InGroup(oncall, kid(f.m2)) {
+		t.Fatal("the reporter left the group")
+	}
+}
+
+// TestBadReportNoteFits: a report naming the most signers gets a note
+// within proto.MaxAlertNote that still says blame is not established and
+// counts the signers left out.
+func TestBadReportNoteFits(t *testing.T) {
+	var signers [][32]byte
+	for i := range proto.MaxBadSigners {
+		signers = append(signers, [32]byte{byte(i + 1)})
+	}
+	n := badReportNote([32]byte{0xaa}, signers)
+	if len(n) > proto.MaxAlertNote || !strings.HasPrefix(n, "reported by aa000000; signers 01000000, ") ||
+		!strings.HasSuffix(n, " more; blame not established") {
+		t.Fatalf("note %q (%d bytes)", n, len(n))
+	}
+	shown := strings.Count(n, ", ") // ids after the first, and the "and N more"
+	if !strings.Contains(n, fmt.Sprintf("and %d more", proto.MaxBadSigners-shown)) {
+		t.Fatalf("note %q does not count the rest", n)
 	}
 }
