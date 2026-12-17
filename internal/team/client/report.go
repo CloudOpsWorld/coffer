@@ -190,7 +190,8 @@ func (c *Client) readReport(s *session, b snapshot, f chain.Filter, limit int) (
 
 // pageChain checks a report's pages in order (readReport as it reads
 // them, VerifyReport from the report): each signed by one of nodes (the
-// log nodes at the head's size) under DomainReportPage with its request
+// log nodes at the head's size: newPageChain keeps the RoleLog ones of
+// the nodes it is given, as CheckHeadSigners does, T11-7) under DomainReportPage with its request
 // (the last page's cursor: the first page's the start), its records and
 // batches each in order (checkReportRecord, checkReportBatch: every
 // alert proven, T11-5), the cursor moving on, and (done) the last page
@@ -213,7 +214,13 @@ type pageChain struct {
 }
 
 func newPageChain(body proto.ReportBody, ref chain.Ref, nodes []teamlog.Node) *pageChain {
-	return &pageChain{body: body, ref: ref, nodes: nodes, lastRec: -1}
+	var logs []teamlog.Node
+	for _, n := range nodes {
+		if n.Role == teamlog.RoleLog {
+			logs = append(logs, n)
+		}
+	}
+	return &pageChain{body: body, ref: ref, nodes: logs, lastRec: -1}
 }
 
 func (pc *pageChain) add(p proto.ReportPage) error {

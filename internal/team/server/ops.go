@@ -1640,16 +1640,42 @@ func (s *Server) postAudit(ss *session, body []byte) ([]byte, *proto.Error) {
 	return proto.Index{Index: i}.Marshal(), nil
 }
 
+// Events indexed by item (T11-7): at most maxItemEvents of one member's
+// events are recorded under one item version each eventWindow; the rest
+// are recorded with no item, grant or version (by member only). A member
+// that once fetched a version so adds at most maxItemEvents records of
+// at most proto.MaxAuditEvent bytes (about 6 KB each in a report, with
+// the record's header and proof) to that item's reports a window: about
+// 96 KB a day, so flooding one version past agent.MaxReportSize (about
+// 1.06 MB) takes eleven days of it, which a by-member report shows, and
+// a report --since a few days stays below it. Vars for tests.
+var (
+	maxItemEvents uint16 = 16
+	eventWindow          = 24 * time.Hour
+)
+
 // corroborated is the item, grant and version a member's audit event is
 // recorded under (T11-1): an event names them on the member's own word,
 // so they are kept only when the server can corroborate them: the grant
 // it names is of that item and version and the member holds it
 // (holdsGrant: its grantee, or a member of its group); or, with no grant
 // named or one that does not, the member fetched or requested that
-// version (touched). Otherwise all three are zero: the event is read by
-// its author and the team admins by member, and a member cannot fill
-// another item's reports with its claims. Call with s.mu held.
+// version (touched); and only while fewer than maxItemEvents of its
+// events are indexed under that version in this event window (T11-7).
+// Otherwise all three are zero: the event is read by its author and the
+// team admins by member, and a member can neither fill another item's
+// reports with its claims nor flood those of an item it touched. Call
+// with s.mu held.
 func (s *Server) corroborated(id [32]byte, a proto.AuditEvent) (item, grant [16]byte, v uint64) {
+	item, grant, v = s.corroboratedClaim(id, a)
+	if item != ([16]byte{}) && s.chainIdx.eventsIndexed(memberV{id, item, v}, s.now().Unix()) >= maxItemEvents {
+		return [16]byte{}, [16]byte{}, 0
+	}
+	return item, grant, v
+}
+
+// corroboratedClaim is corroborated without the cap.
+func (s *Server) corroboratedClaim(id [32]byte, a proto.AuditEvent) (item, grant [16]byte, v uint64) {
 	if a.ItemID == ([16]byte{}) {
 		return
 	}

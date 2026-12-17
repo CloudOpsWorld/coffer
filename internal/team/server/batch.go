@@ -1,12 +1,15 @@
 package server
 
 import (
+	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"coffer/internal/team/chain"
@@ -32,11 +35,18 @@ import (
 // commits to the batch.
 //
 // At the batch instant, under s.mu, the server writes the batch file and
-// the record (two synced writes, whatever the batch holds). Per-alert work
-// also remains under s.mu (S4), all in memory but the file: each decoy
-// alert's last-use note, the batch body's encoding and the file's write
-// (both sized by the alert count, at most proto.MaxBodyAlertBatch), and
-// each alert's recipients (a lookup per (scope, subject), memoized). The
+// the record (two synced writes, whatever the batch holds). The batch's
+// commitment (its tree's root, T11-5: about 130 hashes for a small
+// batch, some 19 ms in a decoy flood) is built just before, without s.mu
+// (prebuildAlertBatch, T11-7), and used only if the batch is still
+// byte for byte the one it was built from when s.mu is held again; else
+// it is built again, up to maxBatchBuilds times, and the last time under
+// s.mu (a server busy enough to change every build: the bound before).
+// Per-alert work also remains under s.mu (S4), all in memory but the
+// file: each decoy alert's last-use note, the batch body's encoding and
+// the file's write (both sized by the alert count, at most
+// proto.MaxBodyAlertBatch), and each alert's recipients (a lookup per
+// (scope, subject), memoized). The
 // signatures and mail writes run after s.mu is released (s.post), so no
 // request waits on them. With an empty or small batch that work is
 // negligible; it is bounded by the batch's slots (maxBatchDecoys +
@@ -182,12 +192,62 @@ func nextAlertBatch(now time.Time) time.Time {
 // tickAlertBatch writes the alert batch when it is due (tickLocked): at
 // most one a tick, none to catch up after a gap. Call with s.mu held,
 // after genesis.
-func (s *Server) tickAlertBatch(now time.Time) {
+// pre, from prebuildAlertBatch, is used if it is still the batch due.
+func (s *Server) tickAlertBatch(now time.Time, pre *builtBatch) {
 	if now.Before(s.alertBatchAt) {
 		return
 	}
 	s.alertBatchAt = nextAlertBatch(now)
-	s.alertBatch()
+	s.alertBatchFrom(pre)
+}
+
+// builtBatch is an alert batch built without s.mu: its seed, its body
+// and its commitment's root.
+type builtBatch struct {
+	seed [32]byte
+	body []byte
+	root [32]byte
+}
+
+// maxBatchBuilds is how many times prebuildAlertBatch builds a batch
+// that changed while it was built.
+const maxBatchBuilds = 3
+
+// alertBuildHook, when set (tests), runs as prebuildAlertBatch builds a
+// batch's root, without s.mu.
+var alertBuildHook func()
+
+// prebuildAlertBatch builds the commitment of the alert batch due at now
+// (nil if none is) without s.mu: it takes the batch under s.mu, builds
+// its root with s.mu released, and takes s.mu again; if the batch
+// changed meanwhile (a record, an alert queued or coalesced: its body
+// differs), it builds it again, at most maxBatchBuilds times in all.
+// alertBatchFrom uses the result only if the batch it writes is still
+// that body. Call with s.mu held, after genesis; it holds it again on
+// return (released in between).
+func (s *Server) prebuildAlertBatch(now time.Time) *builtBatch {
+	if now.Before(s.alertBatchAt) {
+		return nil
+	}
+	pre := &builtBatch{}
+	// The batch's secret: its commitment's slots, salts and pads (T11-5).
+	// crypto/rand does not fail (Go 1.24).
+	_, _ = rand.Read(pre.seed[:])
+	for k := range maxBatchBuilds {
+		b, _, _, _ := s.planAlertBatch(pre.seed)
+		body := b.Marshal()
+		if k > 0 && bytes.Equal(body, pre.body) {
+			break
+		}
+		s.mu.Unlock()
+		if alertBuildHook != nil {
+			alertBuildHook()
+		}
+		root := b.Root()
+		s.mu.Lock()
+		pre.body, pre.root = body, root
+	}
+	return pre
 }
 
 // maxBatchDecoys is proto.MaxBatchDecoys (a var for tests).
@@ -220,41 +280,35 @@ var alertBatchHook func()
 // Under s.mu it writes the file and the record (two synced writes), and
 // does per-alert work bounded by the batch's slots, not the backlog (S4):
 // each decoy alert's last-use note, the body's encoding and the file's
-// write (sized by the alerts sent), and each alert's recipients, an
+// write (sized by the alerts sent), the root only when it was not built
+// without s.mu (alertBatchFrom), and each alert's recipients, an
 // in-memory lookup per (scope, subject) (alertUnsent counts the alerts
 // with none); the queues left waiting are cloned and the decoy index
 // rebuilt (sized by the decoy backlog, members × decoys). The alerts are
 // signed, mailed and logged by s.post, after s.mu is released (T8-9),
 // which then marks the batch delivered (R5: at load an unmarked latest
 // batch is mailed again). Call with s.mu held, after genesis.
-func (s *Server) alertBatch() {
+func (s *Server) alertBatch() { s.alertBatchFrom(nil) }
+
+// alertBatchFrom is alertBatch with the root pre built without s.mu
+// (prebuildAlertBatch), used if the batch is still pre's body; nil, or a
+// batch that changed since, is built here.
+func (s *Server) alertBatchFrom(pre *builtBatch) {
 	idx := uint64(len(s.chainLeaves))
-	nd := min(len(s.decoyQueue), maxBatchDecoys)
-	no := min(len(s.alertQueue), proto.AlertBatchSlots)
-	sent := append(slices.Clone(s.decoyQueue[:nd]), s.alertQueue[:no]...)
-	for i := range sent[:nd] {
-		sent[i].a.Note = lastUseNote(sent[i])
+	var seed [32]byte
+	if pre != nil {
+		seed = pre.seed
+	} else {
+		_, _ = rand.Read(seed[:]) // the batch's secret (T11-5)
 	}
-	decoyRest, otherRest := s.decoyQueue[nd:], s.alertQueue[no:]
-	b := proto.AlertBatch{High: idx, Carried: uint32(len(decoyRest) + len(otherRest)), Log: s.cur.Seq, Overflow: maps.Clone(s.alertOverflow)}
-	// The batch's secret: its commitment's slots, salts and pads (T11-5).
-	// crypto/rand does not fail (Go 1.24).
-	_, _ = rand.Read(b.Seed[:])
-	for _, q := range decoyRest {
-		b.High, b.Log = min(b.High, q.src), min(b.Log, q.log)
-	}
-	for i := range sent {
-		sent[i].a.Chain = idx
-		b.Alerts = append(b.Alerts, sent[i].a)
-		if len(sent[i].ex.ids) > 0 {
-			if b.Exclude == nil {
-				b.Exclude = make([][][32]byte, len(sent))
-			}
-			b.Exclude[i] = sent[i].ex.ids
-		}
-	}
+	b, sent, decoyRest, otherRest := s.planAlertBatch(seed)
 	body := b.Marshal()
-	digest := b.Root() // the commitment (T11-5): one alert provable alone
+	var digest [32]byte // the commitment (T11-5): one alert provable alone
+	if pre != nil && bytes.Equal(pre.body, body) {
+		digest = pre.root
+	} else {
+		digest = b.Root()
+	}
 	var err error
 	if storeFail != nil && storeFail("alert-batch") {
 		err = fmt.Errorf("injected")
@@ -306,6 +360,37 @@ func (s *Server) alertBatch() {
 			}
 		}
 	})
+}
+
+// planAlertBatch is the alert batch the queues make now, with seed as
+// its secret (alertBatch): the alerts sent (each decoy alert's last-use
+// note made, Chain the next record's index) and the queues left
+// waiting. It changes nothing. Call with s.mu held.
+func (s *Server) planAlertBatch(seed [32]byte) (b proto.AlertBatch, sent, decoyRest, otherRest []queuedAlert) {
+	idx := uint64(len(s.chainLeaves))
+	nd := min(len(s.decoyQueue), maxBatchDecoys)
+	no := min(len(s.alertQueue), proto.AlertBatchSlots)
+	sent = append(slices.Clone(s.decoyQueue[:nd]), s.alertQueue[:no]...)
+	for i := range sent[:nd] {
+		sent[i].a.Note = lastUseNote(sent[i])
+	}
+	decoyRest, otherRest = s.decoyQueue[nd:], s.alertQueue[no:]
+	b = proto.AlertBatch{High: idx, Carried: uint32(len(decoyRest) + len(otherRest)), Log: s.cur.Seq, Overflow: maps.Clone(s.alertOverflow),
+		Seed: seed}
+	for _, q := range decoyRest {
+		b.High, b.Log = min(b.High, q.src), min(b.Log, q.log)
+	}
+	for i := range sent {
+		sent[i].a.Chain = idx
+		b.Alerts = append(b.Alerts, sent[i].a)
+		if len(sent[i].ex.ids) > 0 {
+			if b.Exclude == nil {
+				b.Exclude = make([][][32]byte, len(sent))
+			}
+			b.Exclude[i] = sent[i].ex.ids
+		}
+	}
+	return b, sent, decoyRest, otherRest
 }
 
 // batchDeliveries is each alert's deliveries, its recipients looked up
@@ -390,8 +475,20 @@ func (s *Server) alertBatchOf(i uint64) (proto.AlertBatch, error) {
 }
 
 // alertBatchTree is alertBatchOf with the batch's commitment tree (built
-// to check it, kept for its proofs) and its record's leaf.
+// to check it, kept for its proofs) and its record's leaf. The record and
+// the file are read each time; the tree is taken from s.batchTrees when
+// both are the bytes it was built from (T11-7), else built and checked
+// again. A read, decode or check that fails drops the batch's entry. The
+// batch returned may be shared: callers do not change it.
 func (s *Server) alertBatchTree(i uint64) (proto.AlertBatch, batchTree, error) {
+	ab, bt, err := s.readBatchTree(i)
+	if err != nil {
+		s.batchTrees.drop(i)
+	}
+	return ab, bt, err
+}
+
+func (s *Server) readBatchTree(i uint64) (proto.AlertBatch, batchTree, error) {
 	leaf, err := s.st.ChainRecord(i)
 	if err != nil {
 		return proto.AlertBatch{}, batchTree{}, err
@@ -407,15 +504,125 @@ func (s *Server) alertBatchTree(i uint64) (proto.AlertBatch, batchTree, error) {
 	if err != nil {
 		return proto.AlertBatch{}, batchTree{}, err
 	}
+	sum := sha256.Sum256(b)
+	if ab, bt, ok := s.batchTrees.get(i, leaf, sum); ok {
+		return ab, bt, nil
+	}
 	ab, err := proto.UnmarshalAlertBatch(b)
 	if err != nil {
 		return proto.AlertBatch{}, batchTree{}, fmt.Errorf("%w: alert batch %d: %w", errBatchChanged, i, err)
+	}
+	if batchTreeHook != nil {
+		batchTreeHook(i)
 	}
 	t := ab.Tree()
 	if t.Root() != r.Digest {
 		return proto.AlertBatch{}, batchTree{}, fmt.Errorf("%w: alert batch %d does not match its chain record", errBatchChanged, i)
 	}
-	return ab, batchTree{tree: t, leaf: leaf}, nil
+	bt := batchTree{tree: t, leaf: leaf}
+	s.batchTrees.put(i, sum, len(b), len(ab.Alerts), ab, bt)
+	return ab, bt, nil
+}
+
+// batchTreeHook, when set (tests), is called as each batch tree is built
+// by alertBatchTree, with its index.
+var batchTreeHook func(i uint64)
+
+// The batch tree cache's bounds (T11-7): at most maxCachedBatches
+// batches, and maxCachedBatchBytes by its estimate (cachedBatchCost);
+// a batch costing more alone is not kept. A report page reads at most
+// maxPageBatches batches; the cache saves the trees a page cut in a
+// batch, a page asked again, and another admin's report read again.
+const (
+	maxCachedBatches    = 16
+	maxCachedBatchBytes = 32 << 20
+)
+
+// cachedBatchCost estimates the memory of a cached batch of n alerts
+// whose file is size bytes: the decoded batch (about its file's size)
+// and its tree's nodes (BatchTreeDepth map entries of about 80 bytes for
+// each alert, the overflow counts and the rest).
+func cachedBatchCost(size, n int) int { return size + (n+2)*proto.BatchTreeDepth*80 }
+
+// batchTreeCache is the least recently used alert batches' trees, by
+// batch index (batch files are written once): each with its record's
+// leaf and its file's SHA-256, which a hit must match. Its own lock:
+// report pages read it without s.mu.
+type batchTreeCache struct {
+	mu      sync.Mutex
+	entries map[uint64]*cachedBatch
+	order   []uint64 // least recently used first
+	bytes   int
+}
+
+type cachedBatch struct {
+	file [32]byte
+	cost int
+	ab   proto.AlertBatch
+	bt   batchTree
+}
+
+func (c *batchTreeCache) get(i uint64, leaf []byte, file [32]byte) (proto.AlertBatch, batchTree, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.entries[i]
+	if !ok || e.file != file || !bytes.Equal(e.bt.leaf, leaf) {
+		return proto.AlertBatch{}, batchTree{}, false
+	}
+	c.touch(i)
+	return e.ab, e.bt, true
+}
+
+func (c *batchTreeCache) put(i uint64, file [32]byte, size, n int, ab proto.AlertBatch, bt batchTree) {
+	cost := cachedBatchCost(size, n)
+	if cost > maxCachedBatchBytes {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[uint64]*cachedBatch)
+	}
+	c.remove(i)
+	for len(c.order) > 0 && (len(c.order) >= maxCachedBatches || c.bytes+cost > maxCachedBatchBytes) {
+		c.remove(c.order[0])
+	}
+	c.entries[i] = &cachedBatch{file: file, cost: cost, ab: ab, bt: bt}
+	c.order = append(c.order, i)
+	c.bytes += cost
+}
+
+func (c *batchTreeCache) drop(i uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.remove(i)
+}
+
+// len is the number of batches cached.
+func (c *batchTreeCache) len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.entries)
+}
+
+// touch moves i to the most recently used end. Call with c.mu held.
+func (c *batchTreeCache) touch(i uint64) {
+	if k := slices.Index(c.order, i); k >= 0 {
+		c.order = append(slices.Delete(c.order, k, k+1), i)
+	}
+}
+
+// remove drops i, if cached. Call with c.mu held.
+func (c *batchTreeCache) remove(i uint64) {
+	e, ok := c.entries[i]
+	if !ok {
+		return
+	}
+	delete(c.entries, i)
+	c.bytes -= e.cost
+	if k := slices.Index(c.order, i); k >= 0 {
+		c.order = slices.Delete(c.order, k, k+1)
+	}
 }
 
 // batchTree is a batch's commitment tree and its chain record's leaf.

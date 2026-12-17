@@ -84,3 +84,57 @@ func TestEventsCorroborated(t *testing.T) {
 		t.Fatalf("a fetched version's event: %+v", r)
 	}
 }
+
+// TestItemEventsCapped (T11-7): a member's events about an item version
+// it holds a grant of are indexed under that item only up to
+// maxItemEvents an event window; the rest are recorded by member only.
+// The count is the chain's: a restart rebuilds it, and a new window
+// starts it again.
+func TestItemEventsCapped(t *testing.T) {
+	defer func(n uint16) { maxItemEvents = n }(maxItemEvents)
+	maxItemEvents = 3
+	f := settingsFx(t)
+	ver := f.putItem(dbItem, "ops", items.TierStandard)
+	g := f.longGrant(ver, f.clk.Now().Add(-time.Minute).Unix(), 72*time.Hour)
+	f.release(g)
+	var posted []uint64
+	post := func() chain.Record {
+		t.Helper()
+		a := proto.AuditEvent{Kind: "team-use", ItemID: dbItem, GrantID: g, V: 1, Time: f.clk.Now().Unix()}
+		b := wire.Sign(f.m2.Sign, proto.DomainAudit, a.Marshal()).Marshal()
+		x, err := proto.UnmarshalIndex(f.ok(f.sess(f.m2), proto.TypePostAudit, proto.Blob{Data: b}.Marshal()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		posted = append(posted, x.Index)
+		return f.chainRecs(x.Index)[0]
+	}
+	for k := range 5 {
+		r := post()
+		if k < 3 && (r.Item != dbItem || r.Grant != g || r.V != 1) {
+			t.Fatalf("event %d (under the cap) recorded under %x/%x/%d", k, r.Item, r.Grant, r.V)
+		}
+		if k >= 3 && (r.Item != ([16]byte{}) || r.Grant != ([16]byte{}) || r.V != 0) {
+			t.Fatalf("event %d (past the cap) recorded under %x/%x/%d", k, r.Item, r.Grant, r.V)
+		}
+	}
+	f.reopen()
+	if r := post(); r.Item != ([16]byte{}) {
+		t.Fatalf("after a restart, an event past the cap is recorded under %x", r.Item)
+	}
+	f.clk.Add(eventWindow)
+	if r := post(); r.Item != dbItem {
+		t.Fatal("an event in the next window is not recorded under its item")
+	}
+	f.publishChain()
+	byItem := f.chainRecordsOf(f.f1, chain.Filter{By: chain.ByItem, Item: dbItem})
+	byMember := f.chainRecordsOf(f.f1, chain.Filter{By: chain.ByMember, Member: kid(f.m2)})
+	for k, i := range posted {
+		if in := slices.Contains(byItem.idx, i); in != (k < 3 || k == 6) {
+			t.Fatalf("event %d (index %d) in the item's report: %v", k, i, in)
+		}
+		if !slices.Contains(byMember.idx, i) {
+			t.Fatalf("event %d (index %d) not in the member's report", k, i)
+		}
+	}
+}

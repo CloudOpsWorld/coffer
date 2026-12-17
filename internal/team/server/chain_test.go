@@ -1630,9 +1630,13 @@ func TestChainRecordsBatchSplit(t *testing.T) {
 // TestChainRecordsDecoyParity (Task 11, ruling 3): a plain member that
 // fetched a decoy and a normal item the same way gets the same answer
 // for each, but for their ids: the same records, sizes and pages; the
-// decoy's mark and its alert reach it in no report.
+// decoy's mark and its alert reach it in no report. An admin of another
+// scope reads the same from disk for each too (T11-7), and the decoy's
+// scope admin still reads its mark.
 func TestChainRecordsDecoyParity(t *testing.T) {
 	f := settingsFx(t)
+	f.addMember(f.m3, "m3", "eng")
+	f.scopeAdmin(f.m3, "eng", true)
 	f.putItem(baitItem, "ops", items.TierStandard)
 	f.putItem(realItem, "ops", items.TierStandard)
 	f.mark(baitItem, 1, true)
@@ -1678,5 +1682,104 @@ func TestChainRecordsDecoyParity(t *testing.T) {
 	}
 	if got := f.chainRecordsOf(f.f1, chain.Filter{By: chain.ByItem, Item: baitItem}); len(got.alerts()) != 1 || got.alerts()[0].Subject != kid(f.m2) {
 		t.Fatalf("team admin, by the decoy: %+v", got.alerts())
+	}
+	reads = 0
+	judgeHook = func(n int) { reads += n }
+	engBait := f.chainRecordsOf(f.m3, chain.Filter{By: chain.ByItem, Item: baitItem})
+	baitReads = reads
+	reads = 0
+	engReal := f.chainRecordsOf(f.m3, chain.Filter{By: chain.ByItem, Item: realItem})
+	judgeHook = nil
+	if baitReads != reads || len(engBait.recs) != len(engReal.recs) {
+		t.Fatalf("eng admin: %d records read from disk for the decoy, %d for the normal item (%d, %d records)", baitReads, reads,
+			len(engBait.recs), len(engReal.recs))
+	}
+	if k := f.chainRecordsOf(f.m1, chain.Filter{By: chain.ByItem, Item: baitItem}).kinds(); !slices.Contains(k, chain.KindSetting) {
+		t.Fatalf("the ops admin does not read the decoy's mark: %v", k)
+	}
+}
+
+// TestBatchTreeCache (T11-7): a batch's tree is built once and reused
+// while its record and file are the bytes it was built from; a file
+// changed or lost after it was cached is still a gap, and drops it.
+func TestBatchTreeCache(t *testing.T) {
+	f := settingsFx(t)
+	builds := 0
+	var b uint64
+	batchTreeHook = func(i uint64) {
+		if i == b {
+			builds++
+		}
+	}
+	defer func() { batchTreeHook = nil }()
+	b = f.batchOf([]proto.Alert{{Rule: proto.RuleOffHours, Scope: "ops", Subject: kid(f.m2), Count: 1, Note: "cached"}})
+	f.publishChain()
+	ops := chain.Filter{By: chain.ByScope, Scope: "ops"}
+	gapOf := func() (uint8, int) {
+		t.Helper()
+		for _, rb := range f.chainRecordsOf(f.f1, ops).batches {
+			if rb.Index == b {
+				return rb.Gap, len(rb.Alerts)
+			}
+		}
+		return 0, 0
+	}
+	for range 3 {
+		if gap, n := gapOf(); gap != 0 || n != 1 {
+			t.Fatalf("batch %d: gap %d, %d alerts", b, gap, n)
+		}
+	}
+	if _, _, err := f.s.alertBatchTree(b); err != nil || builds != 1 {
+		t.Fatalf("%d builds of one batch read four times (%v)", builds, err)
+	}
+	path := f.batchFile(b)
+	orig, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(slices.Clone(orig[:len(orig)-1]), orig[len(orig)-1]^1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if gap, _ := gapOf(); gap != proto.GapChanged || f.s.batchTrees.entries[b] != nil {
+		t.Fatalf("a file changed after it was cached: gap %d, still cached", gap)
+	}
+	before := builds
+	if err := os.WriteFile(path, orig, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if gap, n := gapOf(); gap != 0 || n != 1 || builds != before+1 {
+		t.Fatalf("the file restored: gap %d, %d alerts, %d builds", gap, n, builds)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if gap, _ := gapOf(); gap != proto.GapLost || f.s.batchTrees.entries[b] != nil {
+		t.Fatalf("a file lost after it was cached: gap %d, still cached", gap)
+	}
+}
+
+// TestBatchTreeCacheBounded (T11-7): the cache keeps at most
+// maxCachedBatches batches, the least recently used dropped first.
+func TestBatchTreeCacheBounded(t *testing.T) {
+	var c batchTreeCache
+	for i := range uint64(maxCachedBatches + 4) {
+		c.put(i, [32]byte{byte(i)}, 10, 1, proto.AlertBatch{}, batchTree{leaf: []byte{byte(i)}})
+		if i == maxCachedBatches-1 {
+			if _, _, ok := c.get(0, []byte{0}, [32]byte{0}); !ok {
+				t.Fatal("batch 0 not cached")
+			}
+		}
+	}
+	if c.len() != maxCachedBatches || c.bytes != maxCachedBatches*cachedBatchCost(10, 1) {
+		t.Fatalf("%d cached, %d bytes", c.len(), c.bytes)
+	}
+	for i, want := range map[uint64]bool{0: true, 1: false, 2: false, 3: false, 4: false, 5: true, maxCachedBatches + 3: true} {
+		if _, _, ok := c.get(i, []byte{byte(i)}, [32]byte{byte(i)}); ok != want {
+			t.Errorf("batch %d cached: %v, want %v", i, ok, want)
+		}
+	}
+	c.put(99, [32]byte{99}, maxCachedBatchBytes, 0, proto.AlertBatch{}, batchTree{})
+	if _, _, ok := c.get(99, nil, [32]byte{99}); ok {
+		t.Fatal("a batch past the byte bound is cached")
 	}
 }

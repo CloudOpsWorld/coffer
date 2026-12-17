@@ -655,7 +655,7 @@ func TestPageChainSplitBatch(t *testing.T) {
 		return []proto.ReportPage{p1, p2}
 	}
 	run := func(pages []proto.ReportPage) (*pageChain, error) {
-		pc := newPageChain(body, ref, []teamlog.Node{{Key: pub}})
+		pc := newPageChain(body, ref, []teamlog.Node{{Key: pub, Role: teamlog.RoleLog}})
 		for _, p := range pages {
 			if err := pc.add(p); err != nil {
 				return pc, err
@@ -683,6 +683,24 @@ func TestPageChainSplitBatch(t *testing.T) {
 	} {
 		if _, err := run(pages); err == nil {
 			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+// TestPageSignersLogOnly (T11-7): a report page is accepted only when a
+// node of role RoleLog signed it, as CheckHeadSigners requires of heads;
+// a front or shard node's signature over the same page is refused.
+func TestPageSignersLogOnly(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(nil)
+	body := proto.ReportBody{TeamID: [16]byte{1}, Requester: [32]byte{2}, Filter: chain.Filter{By: chain.ByScope, Scope: "ops"}, Head: []byte("head")}
+	ref := chain.Ref{Size: 7}
+	p := proto.ReportPage{Next: ref.Size}
+	sum := proto.PageSummary(body.TeamID, body.Requester, body.Filter, body.Head, 0, nil, p)
+	p.Sig = wire.Sign(priv, proto.DomainReportPage, sum).Sig
+	for _, role := range []uint8{teamlog.RoleLog, teamlog.RoleFront, teamlog.RoleShard} {
+		err := newPageChain(body, ref, []teamlog.Node{{Key: pub, Role: role}}).add(p)
+		if (err == nil) != (role == teamlog.RoleLog) {
+			t.Errorf("a page signed by a node of role %d: %v", role, err)
 		}
 	}
 }

@@ -250,6 +250,9 @@ type Server struct {
 	decoyQIdx    map[decoyKey]int // decoyQueue's index by (subject, item)
 	alertQueue   []queuedAlert
 	alertBatchAt time.Time
+	// batchTrees caches the alert batches' trees report pages prove
+	// alerts with (alertBatchTree; its own lock).
+	batchTrees batchTreeCache
 	// rederiveLog, while rederiveDecoys runs, is the log size its alerts
 	// are queued with (queueLog).
 	rederiveLog *uint64
@@ -1002,14 +1005,19 @@ func (s *Server) Tick() { s.tick(s.now()) }
 
 // tick runs the timers at now: knock rotation (every 30 days, and after a
 // removal), dropping lapsed knock keys, the alert batch (one per
-// AlertBatchInterval, batch.go) and head republication (R18). It also
+// AlertBatchInterval, batch.go: its root built first, with s.mu released
+// while it hashes, prebuildAlertBatch) and head republication (R18). It also
 // alerts on the sources due in rule 5's table: taken under refMu
 // before s.mu, so the table is never walked under s.mu, and those the
 // tick's alert budget did not reach are put back after (flushRefusals).
 func (s *Server) tick(now time.Time) {
 	due, lost := s.takeRefusals()
 	s.mu.Lock()
-	s.tickLocked(now)
+	var pre *builtBatch
+	if s.cur != nil {
+		pre = s.prebuildAlertBatch(now) // releases s.mu while it hashes
+	}
+	s.tickLocked(now, pre)
 	left := s.flushRefusals(now, due, lost)
 	post := s.post
 	s.post = nil
@@ -1018,7 +1026,9 @@ func (s *Server) tick(now time.Time) {
 	s.returnRefusals(left)
 }
 
-func (s *Server) tickLocked(now time.Time) {
+// pre is the alert batch's root built without s.mu (prebuildAlertBatch),
+// or nil.
+func (s *Server) tickLocked(now time.Time, pre *builtBatch) {
 	if s.cur == nil {
 		return
 	}
@@ -1026,9 +1036,9 @@ func (s *Server) tickLocked(now time.Time) {
 	s.retryOutbox()
 	s.planReshare(now) // retries a job change that failed
 	s.dropStaleGrants(now)
-	s.tickGroups(now)     // group key attempts: abandon, complete, orphaned grants (P3-9, P3-19)
-	s.completeReady(now)  // a completion a crash or a full notice queue interrupted
-	s.tickAlertBatch(now) // before a new candidate, which then covers it
+	s.tickGroups(now)          // group key attempts: abandon, complete, orphaned grants (P3-9, P3-19)
+	s.completeReady(now)       // a completion a crash or a full notice queue interrupted
+	s.tickAlertBatch(now, pre) // before a new candidate, which then covers it
 	cur := s.knock[len(s.knock)-1]
 	if !now.Before(time.Unix(cur.Created, 0).Add(KnockRotation)) || (!s.rotateDue.IsZero() && !now.Before(s.rotateDue)) {
 		s.rotateKnock(now) // on failure, retried at the next tick

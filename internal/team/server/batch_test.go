@@ -600,3 +600,51 @@ func TestDecoyRederivedPromotedMember(t *testing.T) {
 		t.Fatalf("re-derived %+v", queued)
 	}
 }
+
+// TestAlertBatchRootOutsideLock (T11-7, P6-8): at the batch instant the
+// batch's commitment is built with s.mu released; a batch that changed
+// while it was built (a record written meanwhile) is built again, and
+// one that changes at every build is built the last time under s.mu.
+// Every batch written matches its record, its alerts naming it.
+func TestAlertBatchRootOutsideLock(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	for _, tc := range []struct {
+		name   string
+		writes int // records written by the hook, one a build
+		builds int
+	}{{"quiet", 0, 1}, {"one record meanwhile", 1, 2}, {"a record at every build", maxBatchBuilds, maxBatchBuilds}} {
+		f.s.mu.Lock()
+		f.s.raise(proto.Alert{Rule: proto.RuleDecoy, Scope: "ops", Subject: kid(f.m2), Item: [16]byte{0x5a}, Count: 1, Note: tc.name}, false)
+		f.s.mu.Unlock()
+		builds, writes := 0, tc.writes
+		var held []bool
+		alertBuildHook = func() {
+			builds++
+			ok := f.s.mu.TryLock()
+			held = append(held, !ok)
+			if !ok {
+				return
+			}
+			if writes > 0 {
+				writes--
+				if _, perr := f.s.record(chain.Record{Kind: chain.KindEvent, Actor: kid(f.m2)}); perr != nil {
+					t.Error(perr)
+				}
+			}
+			f.s.mu.Unlock()
+		}
+		b := f.toNextBatch()
+		alertBuildHook = nil
+		if builds != tc.builds || slices.Contains(held, true) {
+			t.Fatalf("%s: %d builds, want %d; s.mu held: %v", tc.name, builds, tc.builds, held)
+		}
+		ab, err := f.s.alertBatchOf(b)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if len(ab.Alerts) != 1 || ab.Alerts[0].Note != tc.name || ab.Alerts[0].Chain != b {
+			t.Fatalf("%s: batch %d holds %+v", tc.name, b, ab.Alerts)
+		}
+	}
+}

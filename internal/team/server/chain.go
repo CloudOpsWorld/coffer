@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"time"
 
 	"coffer/internal/team/chain"
 	"coffer/internal/team/merkle"
@@ -34,15 +35,26 @@ type chainIndex struct {
 	byVersion map[itemV]versionRec
 	touched   map[memberV]uint8
 	settingAt map[[16]byte]uint64
-	uses      []decoyUse
+	// events counts the KindEvent records indexed under each (member,
+	// item, version) in the event window eventWin (the record's time
+	// over eventWindow): corroborated indexes at most maxItemEvents of
+	// them a window (T11-7). Only the current window is kept.
+	eventWin int64
+	events   map[memberV]uint16
+	uses     []decoyUse
 	// batches is every KindAlertBatch record, in chain order: the report
 	// walks them (chainRecords), never the batch files' directory.
 	batches []batchAt
-	// kinds is every record's kind, by index (one byte a record): a
-	// report drops, from the index, the candidates of kinds its caller
-	// can never read, before any is read from disk (Minor 5: a decoy's
-	// mark and alert cost a plain member's page nothing).
-	kinds []chain.Kind
+	// kinds is every record's kind, and scopes its scope (interned in
+	// scopeNames), by index: a report drops, from the index, the
+	// candidates its caller can never read by their kind and scope,
+	// before any is read from disk (Minor 5, T11-7: a decoy's mark and
+	// alert cost the page of a plain member, or of an admin of another
+	// scope, nothing).
+	kinds      []chain.Kind
+	scopes     []uint32
+	scopeNames []string
+	scopeNum   map[string]uint32
 	// lastBatch is the index and the batch digest of the latest
 	// KindAlertBatch record (hasBatch false while there is none).
 	lastBatch       uint64
@@ -99,7 +111,7 @@ type itemV struct {
 func newChainIndex() chainIndex {
 	return chainIndex{byItem: make(map[[16]byte][]uint64), byMember: make(map[[32]byte][]uint64),
 		byScope: make(map[string][]uint64), byVersion: make(map[itemV]versionRec), touched: make(map[memberV]uint8),
-		settingAt: make(map[[16]byte]uint64)}
+		settingAt: make(map[[16]byte]uint64), events: make(map[memberV]uint16), scopeNum: make(map[string]uint32)}
 }
 
 // add indexes record i: under its item (none for a zero item), its Actor
@@ -108,6 +120,13 @@ func newChainIndex() chainIndex {
 // alert batch's High.
 func (x *chainIndex) add(i uint64, r chain.Record, loading bool) {
 	x.kinds = append(x.kinds, r.Kind)
+	sc, ok := x.scopeNum[r.Scope]
+	if !ok {
+		sc = uint32(len(x.scopeNames))
+		x.scopeNum[r.Scope] = sc
+		x.scopeNames = append(x.scopeNames, r.Scope)
+	}
+	x.scopes = append(x.scopes, sc)
 	if r.Kind == chain.KindAlertBatch {
 		x.batches = append(x.batches, batchAt{i, r.Time})
 		x.lastBatch, x.lastBatchDigest, x.hasBatch = i, r.Digest, true
@@ -136,6 +155,10 @@ func (x *chainIndex) add(i uint64, r chain.Record, loading bool) {
 		if r.Item != ([16]byte{}) {
 			x.settingAt[r.Item] = i
 		}
+	case chain.KindEvent:
+		if r.Item != ([16]byte{}) {
+			x.countEvent(memberV{r.Actor, r.Item, r.V}, r.Time)
+		}
 	}
 	if !loading {
 		return
@@ -150,6 +173,30 @@ func (x *chainIndex) add(i uint64, r chain.Record, loading bool) {
 		x.uses = append(x.uses, u)
 	}
 }
+
+// countEvent counts an event indexed under k at time t (Unix seconds) in
+// its event window; a new window starts the counts again.
+func (x *chainIndex) countEvent(k memberV, t int64) {
+	if w := eventWindowOf(t); w != x.eventWin {
+		clear(x.events)
+		x.eventWin = w
+	}
+	if n := x.events[k]; n < maxItemEvents {
+		x.events[k] = n + 1
+	}
+}
+
+// eventsIndexed is how many events are indexed under k in the event
+// window of t.
+func (x *chainIndex) eventsIndexed(k memberV, t int64) uint16 {
+	if eventWindowOf(t) != x.eventWin {
+		return 0
+	}
+	return x.events[k]
+}
+
+// eventWindowOf is the event window of time t (Unix seconds).
+func eventWindowOf(t int64) int64 { return t / int64(eventWindow/time.Second) }
 
 // loadChain reads the chain's leaves and rebuilds its index from every
 // stored record (the store checked at Open that each one decodes).
@@ -561,19 +608,22 @@ func (s *Server) chainRecords(ss *session, body []byte) (func() ([]byte, *proto.
 	}
 	lo := sort.Search(len(list), func(i int) bool { return list[i] >= r.After })
 	hi := sort.Search(len(list), func(i int) bool { return list[i] >= p.end })
+	admins := scopesAdministered(p.st, p.id)
 	for _, i := range list[lo:max(lo, hi)] {
-		if !neverReads(admin, s.chainIdx.kinds[i]) {
+		sc := s.chainIdx.scopeNames[s.chainIdx.scopes[i]]
+		if !neverReads(s.chainIdx.kinds[i], p.teamAdmin || sc != "" && admins[sc]) {
 			p.cands = append(p.cands, i)
 		}
 	}
 	return func() ([]byte, *proto.Error) { return s.recordsPage(p) }, nil
 }
 
-// neverReads reports whether a caller (an admin of some scope or the
-// team, or not) can never read a record of kind k, whatever it holds
-// (canReadAt): an alert batch no one; an alert, a setting, a flag or a
-// denial no one but admins.
-func neverReads(admin bool, k chain.Kind) bool {
+// neverReads reports whether a caller can never read a record of kind
+// k, whatever it holds (canReadAt): an alert batch no one; an alert, a
+// setting, a flag or a denial no one but the admins of its scope
+// (admin: the caller is a team admin, or an admin of the record's
+// scope, not ""). It refuses only what canReadAt refuses.
+func neverReads(k chain.Kind, admin bool) bool {
 	switch k {
 	case chain.KindAlertBatch:
 		return true
@@ -581,6 +631,18 @@ func neverReads(admin bool, k chain.Kind) bool {
 		return !admin
 	}
 	return false
+}
+
+// scopesAdministered is the scopes of st id is an admin of (canReadAt's
+// scopeAdmin).
+func scopesAdministered(st *teamlog.State, id [32]byte) map[string]bool {
+	out := map[string]bool{}
+	for sc := range st.Scopes {
+		if slices.Contains(st.ScopeAdmins(sc), id) {
+			out[sc] = true
+		}
+	}
+	return out
 }
 
 // judgeHook, when set (tests), is called with the number of records each
