@@ -134,6 +134,10 @@ const (
 	// admin's mailbox. An alarm is critical mail (never evicted); a
 	// witness raises one and then stops, so a few are plenty.
 	MaxHeldAlarms = 4
+	// RotationWindow is how far back the server keeps each member's
+	// release history (detect.go, s.rel; F9): the rotation lists read all
+	// of it, the off-hours rule its last 30 days.
+	RotationWindow = 90 * 24 * time.Hour
 )
 
 // Config configures a server.
@@ -233,6 +237,21 @@ type Server struct {
 	// (fed by the replay at load and by appendEntry): a setting's
 	// signers are judged at its LogSize on it.
 	roles teamlog.RoleHistory
+	// The behaviour rules' state (detect.go), memory only (P6-23):
+	// reqTimes each member's request times within rule 1's Window;
+	// denials each member's counted denials (rule 4); rel each member's
+	// releases of the last RotationWindow, rebuilt at load (rules 2 and 3,
+	// and the rotation lists); lateDone the grants late-use was raised
+	// for, until their window ends.
+	reqTimes map[[32]byte][]int64
+	denials  map[[32]byte][]denialRec
+	rel      map[[32]byte][]relRec
+	lateDone map[[16]byte]int64
+	// refMu guards ref, rule 5's refused-connection table: never s.mu
+	// (NoteRefusal runs on the listener's goroutines); s.mu is taken
+	// before refMu when both are.
+	refMu sync.Mutex
+	ref   refTable
 
 	view atomic.Pointer[peerView]
 	keys atomic.Pointer[[][]byte]
@@ -257,6 +276,7 @@ type Server struct {
 	maxAlertKeys     int           // MaxAlertKeys (tests lower it)
 	alertKeysPerRule int           // alertKeyShare(MaxAlertKeys) (tests lower it)
 	maxAuditBytes    uint64        // MaxAuditBytes (tests lower it)
+	maxRefusalAlerts int           // MaxRefusalAlertsPerTick (tests change it)
 	closing          bool
 }
 
@@ -310,6 +330,11 @@ func New(cfg Config) (*Server, error) {
 		alertKeys:     make(map[uint8]int),
 		alertOverflow: make(map[uint8]uint32),
 		alertDropped:  make(map[[32]byte]uint32),
+		reqTimes:      make(map[[32]byte][]int64),
+		denials:       make(map[[32]byte][]denialRec),
+		rel:           make(map[[32]byte][]relRec),
+		lateDone:      make(map[[16]byte]int64),
+		ref:           newRefTable(),
 
 		maxStrangers:     MaxStrangerSessions,
 		strangerLifetime: StrangerLifetime,
@@ -319,6 +344,7 @@ func New(cfg Config) (*Server, error) {
 		maxAlertKeys:     MaxAlertKeys,
 		alertKeysPerRule: alertKeyShare(MaxAlertKeys),
 		maxAuditBytes:    MaxAuditBytes,
+		maxRefusalAlerts: MaxRefusalAlertsPerTick,
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -351,6 +377,7 @@ func (s *Server) load() error {
 	if err := s.loadSettings(); err != nil {
 		return err
 	}
+	s.setRefusalRule()
 	n := s.st.LogLen()
 	entries, err := s.st.LogRange(0, n)
 	if err != nil {
@@ -427,6 +454,7 @@ func (s *Server) load() error {
 		_ = s.scheduleRotation(later(s.now(), coverBy)) // on failure, load sees it again
 	}
 	s.handovers = hs
+	s.loadReleases(s.now())
 	s.rebuildJobs(s.now())
 	if s.cur != nil {
 		// A crash between the last upload of a group key attempt and its
@@ -908,20 +936,27 @@ func (s *Server) tryPublish(now time.Time) (bool, error) {
 func (s *Server) Tick() { s.tick(s.now()) }
 
 // tick runs the timers at now: knock rotation (every 30 days, and after a
-// removal), dropping lapsed knock keys, and head republication (R18).
+// removal), dropping lapsed knock keys, and head republication (R18). It
+// also alerts on the sources due in rule 5's table: taken under refMu
+// before s.mu, so the table is never walked under s.mu, and those the
+// tick's alert budget did not reach are put back after (flushRefusals).
 func (s *Server) tick(now time.Time) {
+	due, lost := s.takeRefusals()
 	s.mu.Lock()
 	s.tickLocked(now)
+	left := s.flushRefusals(now, due, lost)
 	post := s.post
 	s.post = nil
 	s.mu.Unlock()
 	runPost(post)
+	s.returnRefusals(left)
 }
 
 func (s *Server) tickLocked(now time.Time) {
 	if s.cur == nil {
 		return
 	}
+	s.pruneDetect(now)
 	s.retryOutbox()
 	s.planReshare(now) // retries a job change that failed
 	s.dropStaleGrants(now)
@@ -1011,7 +1046,7 @@ var allowed = map[class]map[uint16]bool{
 		proto.TypeReshareJobs: true, proto.TypePostSubShares: true, proto.TypeGetSubShares: true, proto.TypePostShare: true,
 		proto.TypeGroupGrants: true, proto.TypeGetGroupKey: true, proto.TypeGroupJobs: true, proto.TypePutGroupKey: true,
 		proto.TypePutGroupWraps: true, proto.TypePutRewraps: true, proto.TypeChainProofs: true,
-		proto.TypePostSetting: true, proto.TypeSettings: true,
+		proto.TypePostSetting: true, proto.TypeSettings: true, proto.TypeDeny: true,
 	},
 	classWitness: {
 		proto.TypeGetLog: true, proto.TypeGetHead: true, proto.TypeGetProofs: true, proto.TypeCoSign: true,
@@ -1141,6 +1176,8 @@ func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []b
 		resp, perr = s.postSetting(ss, body, now)
 	case proto.TypeSettings:
 		resp, perr = s.settings(ss, body, now)
+	case proto.TypeDeny:
+		perr = s.deny(ss, body, now)
 	}
 	// A stranger session carries one attempt: a Bootstrap (which, if it
 	// succeeds, allows one AppendLog) or a JoinRequest; it ends after it

@@ -98,9 +98,15 @@ const (
 	// Settings held by the server (P6-14, setting.go). TypePostSetting posts
 	// an admin's signed Setting (Blob; response: SettingResult);
 	// TypeSettings lists the settings of a kind (SettingsReq; response:
-	// SettingList). Types 39 and 40 are Tasks 11 and 7's.
+	// SettingList). Type 39 is Task 11's.
 	TypePostSetting uint16 = 41
 	TypeSettings    uint16 = 42
+
+	// TypeDeny tells the server an admin denied an access request (P6-11):
+	// a Blob of a signed items.Deny (empty response). The server records
+	// it and counts it for the after-denial rule; the requester is never
+	// told, and the request stays for the other admins.
+	TypeDeny uint16 = 40
 
 	// TypeError is the type of every refusal (body: Error).
 	TypeError uint16 = 0xffff
@@ -149,7 +155,9 @@ const (
 	MaxBodyCoSignSig    = maxSig
 	// MaxBodyAlarm caps the signed alarm inside an Alarm request's Blob.
 	MaxBodyAlarm = 4<<10 - 4
-	maxMsg       = 256
+	// MaxBodyDeny caps the signed deny inside a Deny request's Blob.
+	MaxBodyDeny = 1 << 10
+	maxMsg      = 256
 	// maxSig caps a wire.Signed head signature: the largest head
 	// (teamlog.MaxTreeHead) and the signature's own fields, generously.
 	maxSig = 1024 + teamlog.MaxTreeHead
@@ -197,6 +205,7 @@ var maxBody = map[uint16]int{
 	TypeChainProofs:   chainProofsReqSize,
 	TypePostSetting:   4 + MaxBodySetting,
 	TypeSettings:      1 + 4 + chain.MaxScope,
+	TypeDeny:          4 + MaxBodyDeny,
 }
 
 // MaxBody returns the size cap of request type t, and false for a type that

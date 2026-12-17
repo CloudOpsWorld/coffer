@@ -156,7 +156,7 @@ func (s *Server) versionRecord(item [16]byte, v uint64, signed []byte) (uint64, 
 // amended, F2): a team admin every record; an admin of a scope every
 // record of it; any other member the records it acted in or that are
 // about it, and the version records of its scopes' items, except alert,
-// setting and flag records and another member's bad-wrap report, which
+// setting, flag and deny records and another member's bad-wrap report, which
 // only the admins of their scope (team admins for scope "") read; an
 // alert record is never read by its own subject, an admin included
 // (ruling a of the Task 5 review: no alert tips off its subject). A
@@ -189,7 +189,7 @@ func (s *Server) canRead(id [32]byte, r chain.Record) bool {
 		return true
 	}
 	switch r.Kind {
-	case chain.KindAlert, chain.KindSetting, chain.KindFlag:
+	case chain.KindAlert, chain.KindSetting, chain.KindFlag, chain.KindDeny:
 		return false
 	case chain.KindBadReport:
 		return r.Actor == id

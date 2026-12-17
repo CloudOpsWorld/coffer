@@ -475,6 +475,48 @@ func TestPendingGrantStore(t *testing.T) {
 	}
 }
 
+// TestEachGrant (F9): EachGrant lists every grant, complete and pending,
+// once each, without approvals, and f may call the store; returning false
+// stops it.
+func TestEachGrant(t *testing.T) {
+	s := open(t, t.TempDir(), nil)
+	defer s.Close()
+	a := StoredApproval{Signed: signedBy(t, "one")}
+	done, pend := [16]byte{1}, [16]byte{2}
+	for i, id := range [][16]byte{done, pend} {
+		g := grantMeta0(2000)
+		g.Created += int64(i)
+		if _, err := s.AddApproval(id, g, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.MarkComplete(done); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RecordRelease(done, [32]byte{5}, 1, time.Unix(1_800_000_000, 0)); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[[16]byte]int{}
+	s.EachGrant(func(g Grant) bool {
+		seen[g.ID]++
+		if g.Approvals != nil || g.Count != 1 || g.Complete != (g.ID == done) {
+			t.Errorf("grant %x: %+v", g.ID[:1], g)
+		}
+		if rs, err := s.Releases(g.ID); err != nil || len(rs) != int(g.Uses) {
+			t.Errorf("releases of %x from f: %v %v", g.ID[:1], rs, err)
+		}
+		return true
+	})
+	if len(seen) != 2 || seen[done] != 1 || seen[pend] != 1 {
+		t.Fatalf("listed %v", seen)
+	}
+	n := 0
+	s.EachGrant(func(Grant) bool { n++; return false })
+	if n != 1 {
+		t.Fatalf("f returned false and was called %d times", n)
+	}
+}
+
 // TestGrantFirstApprovalCrash: a first approval whose meta was never
 // written is no grant; Open removes its directory.
 func TestGrantFirstApprovalCrash(t *testing.T) {

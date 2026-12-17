@@ -1575,3 +1575,18 @@ func TestTeamAlertRules(t *testing.T) {
 		}
 	}
 }
+
+// TestTeamDenyNotTold (F15, P6-11): when the agent could not tell the
+// server (Data server "not told"), the CLI says the denial is local;
+// when it did, it says only that the request was denied.
+func TestTeamDenyNotTold(t *testing.T) {
+	f := newFakeTeam()
+	f.data["team-deny"] = agent.DenyInfo{Server: "not told"}
+	if code, out, errs := teamRun(t, f, false, "deny", "r1"); code != 0 || out != "Request denied (the server was not told: offline)\n" {
+		t.Fatalf("not told: %d %q %q", code, out, errs)
+	}
+	f.data["team-deny"] = agent.DenyInfo{Server: "told"}
+	if code, out, errs := teamRun(t, f, false, "deny", "r1"); code != 0 || out != "Request denied.\n" {
+		t.Fatalf("told: %d %q %q", code, out, errs)
+	}
+}

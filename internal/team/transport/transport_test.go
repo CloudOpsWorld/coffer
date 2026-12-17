@@ -945,3 +945,114 @@ func TestVerifyStateCurve(t *testing.T) {
 		t.Fatalf("X25519 key exchange: %v, want ErrPeer", err)
 	}
 }
+
+// refusal is one OnRefuse call: its stage, and whether the test's own end
+// of the connection had seen it closed before the call went on (closed).
+type refusal struct {
+	src    netip.Addr
+	stage  RefuseStage
+	closed bool
+}
+
+// refuseEnv is newEnv with an OnRefuse that reports each call on calls.
+// When gate is set, each call first waits (up to 5 s) for the test to
+// send on it, which the test does once its end of the connection read
+// EOF: a call made before the close would wait in vain (closed false).
+func refuseEnv(t *testing.T, lim limits, gate chan struct{}) (*env, chan refusal) {
+	calls := make(chan refusal, 16)
+	lim.onRefuse = func(src netip.Addr, stage RefuseStage) {
+		r := refusal{src: src, stage: stage, closed: true}
+		if gate != nil {
+			select {
+			case <-gate:
+			case <-time.After(5 * time.Second):
+				r.closed = false
+			}
+		}
+		calls <- r
+	}
+	return newEnv(t, &lim), calls
+}
+
+// awaitClose reads c until it is closed (EOF or reset), then opens gate.
+func awaitClose(t *testing.T, c net.Conn, gate chan struct{}) {
+	t.Helper()
+	c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, err := io.Copy(io.Discard, c)
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		t.Fatal("the server did not close the connection")
+	}
+	gate <- struct{}{}
+}
+
+func wantRefusal(t *testing.T, calls chan refusal, stage RefuseStage) {
+	t.Helper()
+	select {
+	case r := <-calls:
+		if r.stage != stage || !r.closed || r.src != netip.MustParseAddr("127.0.0.1") {
+			t.Fatalf("OnRefuse %+v, want stage %d after the close, from 127.0.0.1", r, stage)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("no OnRefuse for stage %d", stage)
+	}
+	select {
+	case r := <-calls:
+		t.Fatalf("a second OnRefuse: %+v", r)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// TestOnRefuseStages (P6-12): a bad knock, a TLS client with an unknown
+// key and a bad bind each call OnRefuse once with their stage and the
+// source, after the connection is closed. A connection closed by the rate
+// limit, and a good one, do not call it.
+func TestOnRefuseStages(t *testing.T) {
+	lim := defaultLimits()
+	lim.perSource, lim.rate, lim.burst = lim.maxPending, 1e6, 1e6
+	gate := make(chan struct{}, 1)
+	e, calls := refuseEnv(t, lim, gate)
+
+	random := make([]byte, knock.Size)
+	rand.Read(random)
+	awaitClose(t, rawKnock(t, e.addr(), random), gate)
+	wantRefusal(t, calls, RefuseKnock)
+
+	b, _ := e.session(t)
+	bad := make([]byte, 32)
+	_ = writeFrame(b, 0, bad)
+	expectClosedNoFrame(t, b)
+	gate <- struct{}{}
+	wantRefusal(t, calls, RefuseBind)
+
+	if _, err := e.dial(t, ClientTLS(newKey(t), allow(pubOf(e.srv), nil))); !errors.Is(err, ErrPeer) {
+		t.Fatalf("an unknown client: %v", err)
+	}
+	gate <- struct{}{} // Dial closed its end: the server's linger ends
+	wantRefusal(t, calls, RefuseTLS)
+
+	c, err := e.dial(t, e.clientCfg())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	e.expectAccept(t)
+	select {
+	case r := <-calls:
+		t.Fatalf("a good connection called OnRefuse: %+v", r)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	rl := defaultLimits()
+	rl.perSource, rl.rate, rl.burst = 100, 0.001, 1
+	e2, calls2 := refuseEnv(t, rl, nil)
+	first := silentConn(t, e2.addr())
+	limited := rawKnock(t, e2.addr(), random)
+	expectClosedWithin(t, limited, time.Second)
+	first.Close()
+	select {
+	case r := <-calls2:
+		t.Fatalf("a rate-limited or silent connection called OnRefuse: %+v", r)
+	case <-time.After(300 * time.Millisecond):
+	}
+}

@@ -1330,6 +1330,25 @@ func (s *Store) PendingGrants() []Grant {
 	return out
 }
 
+// EachGrant calls f with the metadata of every stored grant, complete and
+// pending, revoked ones included (no approvals; Count set), once each, in
+// no set order, until f returns false. It reads the in-memory grant
+// index: the list is taken under the store's lock, and f runs without
+// it, so f may call the store (Releases).
+func (s *Store) EachGrant(f func(Grant) bool) {
+	s.mu.Lock()
+	all := make([]Grant, 0, len(s.grants))
+	for id, m := range s.grants {
+		all = append(all, m.grant(id))
+	}
+	s.mu.Unlock()
+	for _, g := range all {
+		if !f(g) {
+			return
+		}
+	}
+}
+
 // Grant returns a stored grant with its approvals and its state.
 func (s *Store) Grant(id [16]byte) (Grant, error) {
 	s.mu.Lock()

@@ -3717,8 +3717,17 @@ func (s *Server) opTeamApprove(ctx context.Context, r policy.Requester, q *Reque
 	return okData(map[string]any{"grant": hex.EncodeToString(app.GrantID[:]), "approvals": n, "need": need})
 }
 
+// DenyInfo is team-deny's Data: Server is "told" when the server
+// recorded the denial (P6-11), "not told" when it could not be reached or
+// refused it: the denial is then local only.
+type DenyInfo struct {
+	Server string `json:"server"`
+}
+
 // opTeamDeny: Arg request. The request leaves the inbox; the requester is
-// not told (no grant ever arrives).
+// not told (no grant ever arrives). Then the server is told (client.Deny),
+// which records the denial and counts it for the after-denial rule; if it
+// cannot be, the local deny stands and Data says so (DenyInfo).
 func (s *Server) opTeamDeny(ctx context.Context, r policy.Requester, q *Request) Response {
 	ts, _, closes, err := s.teamBegin(r, q)
 	if err != nil {
@@ -3738,7 +3747,17 @@ func (s *Server) opTeamDeny(ctx context.Context, r policy.Requester, q *Request)
 		e.Method = fmt.Sprintf("team-deny request %x by %s (%s)", pr.Request.RequestID[:8], pr.Name, pr.Fingerprint)
 		return s.appendKeyed(e)
 	})
-	return teamFail(err)
+	if err != nil {
+		return teamFail(err)
+	}
+	info := DenyInfo{Server: "told"}
+	if err := ts.c.Deny(ctx, pr); err != nil {
+		if errors.Is(err, client.ErrLocked) {
+			return teamFail(err)
+		}
+		info.Server = "not told"
+	}
+	return okData(info)
 }
 
 // opTeamRevoke: Arg grant (an admin of its scope, or its grantee while it

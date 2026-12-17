@@ -2940,6 +2940,31 @@ func (c *Client) Revoke(ctx context.Context, grant [16]byte) error {
 	return err
 }
 
+// Deny tells the server this admin denied pr (P6-11): in one session it
+// reads the item's current version for its scope, then posts a deny
+// signed under items.DomainDeny (TypeDeny). The server records it and
+// counts it for the after-denial rule; the requester is never told, and
+// the request stays for the other admins.
+func (c *Client) Deny(ctx context.Context, pr PendingRequest) error {
+	if c.State() == nil {
+		return ErrNoHead
+	}
+	return c.do(ctx, func(s *session) error {
+		ver, _, err := s.getVersion(pr.Request.ItemID, 0)
+		if err != nil {
+			return err
+		}
+		d := items.Deny{TeamID: c.cfg.TeamID, RequestID: pr.Request.RequestID, ItemID: pr.Request.ItemID,
+			Scope: ver.Scope, Requester: pr.Request.Requester}
+		sd, err := c.cfg.Keys.Sign(items.DomainDeny, d.Marshal())
+		if err != nil {
+			return err
+		}
+		_, err = s.call(proto.TypeDeny, proto.Blob{Data: sd.Marshal()}.Marshal())
+		return err
+	})
+}
+
 // PostAudit sends a signed audit event to the server (spec §11.1).
 func (c *Client) PostAudit(ctx context.Context, ev AuditEvent) error {
 	s, err := c.cfg.Keys.Sign(proto.DomainAudit, ev.Marshal())

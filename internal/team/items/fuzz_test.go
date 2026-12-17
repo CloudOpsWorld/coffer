@@ -57,6 +57,13 @@ func FuzzSignedObjects(f *testing.F) {
 	f.Add(append([]byte{2}, grs.Body...))
 	f.Add(append([]byte{4}, gas.Marshal()...))
 	f.Add(append([]byte{5}, grs.Marshal()...))
+	// A deny (P6-11, F14).
+	ds, err := NewDeny(w.sa, Deny{TeamID: testTeam, RequestID: [16]byte{1}, ItemID: testItem, Scope: testScope, Requester: kid(w.m1)})
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Add(append([]byte{11}, ds.Body...))
+	f.Add(append([]byte{12}, ds.Marshal()...))
 	f.Add([]byte{})
 	f.Add([]byte{0, 0, 0, 0})
 
@@ -66,7 +73,7 @@ func FuzzSignedObjects(f *testing.F) {
 		}
 		b := in[1:]
 		def, shares := bb.Def, bb.Shares
-		switch in[0] % 11 {
+		switch in[0] % 13 {
 		case 0:
 			if v, err := UnmarshalVersion(b); err == nil && !bytes.Equal(v.Marshal(), b) {
 				t.Fatalf("version not canonical")
@@ -119,6 +126,14 @@ func FuzzSignedObjects(f *testing.F) {
 						}
 					}
 				}
+			}
+		case 11:
+			if d, err := UnmarshalDeny(b); err == nil && !bytes.Equal(d.Marshal(), b) {
+				t.Fatalf("deny not canonical")
+			}
+		case 12:
+			if s, err := wire.UnmarshalSigned(b); err == nil {
+				_, _ = VerifyDeny(w.st, s)
 			}
 		}
 	})

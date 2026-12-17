@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -337,4 +338,51 @@ func writeGenesis(t *testing.T, dir string, node ed25519.PublicKey) *teamlog.Sta
 		t.Fatal(err)
 	}
 	return st
+}
+
+// TestServeWiresRefusals (P6-12): serve's listener reports a refused knock
+// to the server, which counts its source.
+func TestServeWiresRefusals(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "srv")
+	addr := freePort(t)
+	if err := run([]string{"init", "--dir", dir, "--listen", addr}, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan *server.Server, 1)
+	serveHook = func(s *server.Server) { got <- s }
+	t.Cleanup(func() { serveHook = nil })
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- serve(ctx, dir, &syncBuf{}) }()
+	defer func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("serve did not stop")
+		}
+	}()
+	var srv *server.Server
+	select {
+	case srv = <-got:
+	case err := <-done:
+		t.Fatalf("serve: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("serve did not start")
+	}
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.Write(bytes.Repeat([]byte{0x5a}, 96)) // a knock that does not check
+	c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	io.Copy(io.Discard, c)
+	deadline := time.Now().Add(5 * time.Second)
+	for srv.RefusalSources() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d sources counted, want 1", srv.RefusalSources())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }

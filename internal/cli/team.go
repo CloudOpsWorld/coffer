@@ -192,7 +192,7 @@ func init() {
 			"grant a request: one use by default (--once); --unlimited allows any number of uses until it ends; --edit also allows new versions. " +
 				"Where the policy needs several admins, each runs it: give no --once, --unlimited or --edit to join a grant another admin " +
 				"started, on its terms (a flag that differs is refused); the grant is delivered once enough admins approved", teamApprove},
-		{"deny", "REQID", "deny a request (the requester is not told)", teamOneArg("team-deny", "request", "Request denied.")},
+		{"deny", "REQID", "deny a request (the requester is not told)", teamDeny},
 		{"revoke", "GRANTID", "revoke a grant (one you requested and still hold, or one on an item of a scope you administer)", teamOneArg("team-revoke", "grant", "Grant revoked.")},
 		{"grants", "", "list the grants this vault holds", teamSimple("team-grants", teamPrintGrants)},
 		{"alerts", "[--clear]",
@@ -327,6 +327,28 @@ func teamOneArg(op, arg, done string) func(*Env, []string) error {
 		fmt.Fprintln(e.Stdout, done)
 		return nil
 	}
+}
+
+// teamDeny denies a request: the agent drops it and tells the server
+// (P6-11); when the server could not be told, the output says so (F15).
+func teamDeny(e *Env, args []string) error {
+	pos, err := parse(teamFlags(e, "deny"), args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 || pos[0] == "" {
+		return teamUsage("deny")
+	}
+	var info agent.DenyInfo
+	if _, err := teamDo(e, "team-deny", map[string]string{"request": pos[0]}, nil, &info); err != nil {
+		return err
+	}
+	if info.Server == "not told" {
+		fmt.Fprintln(e.Stdout, "Request denied (the server was not told: offline)")
+		return nil
+	}
+	fmt.Fprintln(e.Stdout, "Request denied.")
+	return nil
 }
 
 // ---- durations and tiers ----

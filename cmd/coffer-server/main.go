@@ -426,6 +426,13 @@ func readPrivate(path string, n int) ([]byte, error) {
 	return b, nil
 }
 
+// serveHook, if set (tests), is given the server serve runs, once its
+// listener is up.
+var serveHook func(*server.Server)
+
+// serve runs the server in dir until ctx is done. The listener reports
+// every connection it refuses at the knock, TLS or the bind to the server
+// (NoteRefusal: the refused-connections rule, P6-12).
 func serve(ctx context.Context, dir string, out io.Writer) error {
 	seed, err := readPrivate(filepath.Join(dir, nodeKeyFile), ed25519.SeedSize)
 	if err != nil {
@@ -452,9 +459,13 @@ func serve(ctx context.Context, dir string, out io.Writer) error {
 		return err
 	}
 	defer srv.Close()
-	ln, err := transport.Listen(addr, srv.TLSConfig(), knock.NewChecker(srv.KnockKeys))
+	ln, err := transport.ListenWith(addr, srv.TLSConfig(), knock.NewChecker(srv.KnockKeys),
+		transport.ListenOptions{OnRefuse: srv.NoteRefusal})
 	if err != nil {
 		return err
+	}
+	if serveHook != nil {
+		serveHook(srv)
 	}
 	fmt.Fprintf(out, "serving on %s\n", ln.Addr())
 	return srv.Serve(ctx, ln)

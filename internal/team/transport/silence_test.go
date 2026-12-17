@@ -70,3 +70,41 @@ func TestSilence(t *testing.T) {
 	}
 	t.Cleanup(func() { e.expectNoAccept(t, 0) })
 }
+
+// TestOnRefuseStaysSilent (§10.2): with an OnRefuse callback set, a
+// garbage knock still reads 0 bytes and is closed within its deadline;
+// the callback is told.
+func TestOnRefuseStaysSilent(t *testing.T) {
+	lim := defaultLimits()
+	lim.perSource, lim.rate, lim.burst = lim.maxPending, 1e6, 1e6
+	e, calls := refuseEnv(t, lim, nil)
+	random := make([]byte, knock.Size)
+	rand.Read(random)
+	c, err := net.Dial("tcp", e.addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	start := time.Now()
+	if _, err := c.Write(random); err != nil {
+		t.Fatal(err)
+	}
+	c.SetReadDeadline(start.Add(KnockDeadline + time.Second))
+	buf := make([]byte, 4096)
+	n, err := c.Read(buf)
+	if n != 0 {
+		t.Fatalf("server wrote %d bytes: %x", n, buf[:n])
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() || err == nil {
+		t.Fatalf("server did not close within KnockDeadline+1s: %v", err)
+	}
+	select {
+	case r := <-calls:
+		if r.stage != RefuseKnock {
+			t.Fatalf("OnRefuse %+v", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnRefuse not called")
+	}
+}

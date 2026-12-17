@@ -66,11 +66,20 @@ type alertCool struct {
 //
 // Hold time: raise signs (one Ed25519 signature for the chain and one per
 // recipient) and writes to the store (one chain record, one mail file per
-// recipient) under s.mu: disk only, never network I/O. That is accepted
-// while every raise follows a member's or an admin's authenticated action.
-// Task 7's rule 5 (refused connections) lets an outside peer trigger
-// raises and must revisit this (defer the signing and the writes, as
-// s.post does for the knock seals).
+// recipient) under s.mu: disk only, never network I/O. Rules 1-4 and the
+// event rules raise only after a member's or an admin's authenticated
+// action, so their cost under s.mu follows those actions. Rule 5
+// (refused connections) is driven by outside peers, and is kept off s.mu
+// but for a bounded batch (Task 7): NoteRefusal counts under its own
+// mutex (refMu) in O(1), into a table of at most MaxRefusalSources; tick
+// takes the sources due under refMu before it takes s.mu; under s.mu each
+// due source costs one cooldown check (alertWouldSign, O(1)) and, if only
+// counted, nothing more; at most MaxRefusalAlertsPerTick rule-5 alerts a
+// tick are signed and delivered, the rest wait in the table for the next
+// tick (flushRefusals, detect.go). The chain record stays under s.mu (its
+// index is the alert's Chain); so do the per-recipient signatures and
+// mail writes, which the per-tick budget bounds: about one write per
+// admin, plus one, per budgeted alert every TickInterval.
 //
 // With cooldown (the rate rules 1-5) an alert whose key (alertKey) had an
 // alert within AlertCooldown is only counted; the next alert of that key
@@ -167,6 +176,25 @@ func (s *Server) alertCooldown(a *proto.Alert, now time.Time) bool {
 		delete(s.alertOverflow, a.Rule)
 	}
 	return true
+}
+
+// alertWouldSign reports whether raising a, with cooldown, at now would
+// sign and deliver it, rather than only count it: its key has had no
+// alert within AlertCooldown, and a new key finds room (after dropping
+// the expired keys, as alertCooldown does). Call with s.mu held.
+func (s *Server) alertWouldSign(a proto.Alert, now time.Time) bool {
+	a.Scope = cleanAlertText(a.Scope, chain.MaxScope)
+	a.Source = cleanAlertText(a.Source, proto.MaxAlertSource)
+	if c, ok := s.alertCools[alertKey{a.Rule, a.Scope, a.Subject, a.Item, a.Source}]; ok {
+		return now.Sub(c.last) >= AlertCooldown
+	}
+	full := func() bool {
+		return s.alertKeys[a.Rule] >= s.alertKeysPerRule || len(s.alertCools) >= s.maxAlertKeys
+	}
+	if full() {
+		s.sweepAlertKeys(now)
+	}
+	return !full()
 }
 
 // overflowNote is note with "N more alerts of this rule were counted,

@@ -466,6 +466,7 @@ func (s *Server) applySetting(actor [32]byte, set proto.Setting, body []byte, si
 		before = append(before, old[r.Rule])
 		s.rules[r.Rule] = r
 	}
+	s.setRefusalRule()
 	s.raise(proto.Alert{Rule: proto.RuleSettingChanged, Note: rulesNote(set.Seq, before, set.Rules)}, false)
 	return nil
 }

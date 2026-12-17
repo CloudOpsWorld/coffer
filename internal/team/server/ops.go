@@ -879,6 +879,9 @@ func (s *Server) postRequest(ss *session, body []byte, now time.Time) *proto.Err
 		}
 		return proto.Errf(proto.CodeFull, "request: no admin mailbox accepted it (full, or too many of yours waiting)")
 	}
+	if added { // a repeat of the same bytes is not counted again
+		s.noteRequest(ss.id, ver.Scope, req.ItemID, now)
+	}
 	return nil
 }
 
@@ -1517,6 +1520,9 @@ func (s *Server) fetchW(ss *session, body []byte, now time.Time) ([]byte, *proto
 		V: app.V, Grant: r.ID, Group: g.Group}); perr != nil {
 		return nil, perr
 	}
+	// Rules 2 and 3, and the release history (detect.go).
+	nb, na := grantWindow(apps)
+	s.noteRelease(ss.id, g, nb, na, now)
 	m := s.cur.Members[ss.id] // a member: ValidGrant checked the grantee, holdsGrant a group's
 	sealed, err := identity.SealTo(m.Public.Enc, proto.InfoW, sv.W)
 	if err != nil {

@@ -944,6 +944,57 @@ func TestTeamRequestsList(t *testing.T) {
 	}
 }
 
+// downDial dials the server until down is set, then fails as offline.
+type downDial struct {
+	mu   sync.Mutex
+	down bool
+}
+
+func (d *downDial) dial(ctx context.Context, addr string, sg crypto.Signer, node ed25519.PublicKey, knock []byte) (client.Conn, error) {
+	d.mu.Lock()
+	down := d.down
+	d.mu.Unlock()
+	if down {
+		return nil, errors.New("offline")
+	}
+	return client.Dial(ctx, addr, sg, node, knock)
+}
+
+// TestAgentDenyTellsServer (P6-11): with the server up, team-deny drops
+// the request and tells the server (Data server "told"); with it down,
+// the deny still drops the request and says "not told".
+func TestAgentDenyTellsServer(t *testing.T) {
+	w := newTeamWorld(t)
+	d := &downDial{}
+	w.dials["alice"] = d.dial
+	w.found()
+	w.admit("carol", nil)
+	item := w.put("k", "x")
+	var r1, r2 map[string]string
+	w.do("carol", "team-request", map[string]string{"item": item, "duration": "2h"}, nil, &r1)
+	w.do("carol", "team-request", map[string]string{"item": item, "duration": "3h"}, nil, &r2)
+	w.sync("alice")
+	var info DenyInfo
+	w.do("alice", "team-deny", map[string]string{"request": r1["request"]}, nil, &info)
+	if info.Server != "told" {
+		t.Fatalf("server up: %+v", info)
+	}
+	d.mu.Lock()
+	d.down = true
+	d.mu.Unlock()
+	info = DenyInfo{}
+	w.do("alice", "team-deny", map[string]string{"request": r2["request"]}, nil, &info)
+	if info.Server != "not told" {
+		t.Fatalf("server down: %+v", info)
+	}
+	if l := w.session("alice").c.Inbox().Requests; len(l) != 0 {
+		t.Fatalf("%d requests left in the inbox", len(l))
+	}
+	if evs := eventsOf(w.eventsLocked("alice"), audit.KindTeamDeny, "deny"); len(evs) != 2 {
+		t.Fatalf("deny audits %+v", evs)
+	}
+}
+
 // tcontent is team item content (items.EncodeContent) with one secret
 // field "value".
 func tcontent(v string) []byte {
