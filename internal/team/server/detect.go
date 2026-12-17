@@ -36,6 +36,9 @@ const (
 	// maxDenials caps the denials kept per member for the after-denial
 	// rule; the oldest go first.
 	maxDenials = 1024
+	// maxRelPerMember caps the releases kept per member (s.rel); the
+	// oldest go first.
+	maxRelPerMember = 4096
 	// MaxRefusalSources caps the refused-connection table (P6-12): past
 	// it the oldest source is evicted.
 	MaxRefusalSources = 4096
@@ -62,6 +65,34 @@ func relCmp(a, b relRec) int {
 	return cmp.Or(cmp.Compare(a.Time, b.Time), slices.Compare(a.Grant[:], b.Grant[:]), cmp.Compare(a.V, b.V))
 }
 
+// reqRec is one counted request (rule 1): its id and its time.
+type reqRec struct {
+	ID   [16]byte
+	Time int64
+}
+
+// grantUse is rule 3's count of one grant whose window has not ended
+// (P6-10): its uses by any member, those in the last Part % of its window
+// (judged by the Part in force at each use), the window's end, and
+// whether late-use was raised for it (once per grant).
+type grantUse struct {
+	uses, late uint32
+	end        int64
+	done       bool
+}
+
+// lateCut is the start of the last part % of the window [nb, na).
+func lateCut(nb, na time.Time, part uint8) int64 {
+	b, a := nb.Unix(), na.Unix()
+	return a - (a-b)*int64(part)/100
+}
+
+// lateMet reports whether u meets rule 3 (r): at least N uses, Share % or
+// more of them late.
+func lateMet(u *grantUse, r proto.RuleSetting) bool {
+	return u.uses >= r.N && uint64(u.late)*100 >= uint64(r.Share)*uint64(u.uses)
+}
+
 // denialRec is one counted denial (P6-11): of request Request, for Item,
 // by Admin, at Time (server time).
 type denialRec struct {
@@ -71,11 +102,13 @@ type denialRec struct {
 }
 
 // loadReleases builds s.rel from every complete grant's recorded releases
-// of the last RotationWindow (P6-23), so no rule walks the release files
-// under s.mu later. A grant whose releases do not read is logged and
-// skipped. Call before the server is shared.
+// of the last RotationWindow, and s.use from those of every grant whose
+// window has not ended (P6-23), so no rule walks the release files under
+// s.mu later. A grant whose releases do not read is logged and skipped.
+// Call before the server is shared, after the thresholds are loaded.
 func (s *Server) loadReleases(now time.Time) {
 	s.rel = make(map[[32]byte][]relRec)
+	s.use = make(map[[16]byte]*grantUse)
 	from := now.Add(-RotationWindow).Unix()
 	s.st.EachGrant(func(g store.Grant) bool {
 		if !g.Complete || g.Uses == 0 {
@@ -91,16 +124,54 @@ func (s *Server) loadReleases(now time.Time) {
 				s.rel[r.Member] = append(s.rel[r.Member], relRec{Grant: g.ID, Item: g.ItemID, V: r.V, Scope: g.Scope, Time: r.Time})
 			}
 		}
+		s.loadUse(g, rs, now)
 		return true
 	})
-	for _, l := range s.rel {
+	for m, l := range s.rel {
 		slices.SortFunc(l, relCmp)
+		if len(l) > maxRelPerMember {
+			s.rel[m] = slices.Clone(l[len(l)-maxRelPerMember:])
+		}
 	}
 }
 
+// loadUse rebuilds rule 3's count of grant g from its releases rs, if its
+// window has not ended at now. A count that meets the rule already is
+// marked raised: it met it at its last use, before the restart.
+func (s *Server) loadUse(g store.Grant, rs []store.Release, now time.Time) {
+	if g.NotAfter != 0 && now.Unix() >= g.NotAfter {
+		return
+	}
+	full, err := s.st.Grant(g.ID)
+	if err != nil {
+		s.logf("late-use count of grant %x: %v", g.ID[:4], err)
+		return
+	}
+	apps, err := signedApprovals(full)
+	if err != nil {
+		s.logf("late-use count of grant %x: %v", g.ID[:4], err)
+		return
+	}
+	nb, na := grantWindow(apps)
+	if !na.After(nb) || now.Unix() >= na.Unix() {
+		return
+	}
+	r3 := s.rules[proto.RuleLateUse]
+	cut := lateCut(nb, na, r3.Part)
+	u := &grantUse{end: na.Unix()}
+	for _, r := range rs {
+		u.uses = satAdd(u.uses, 1)
+		if r.Time >= cut {
+			u.late = satAdd(u.late, 1)
+		}
+	}
+	u.done = lateMet(u, r3)
+	s.use[g.ID] = u
+}
+
 // pruneDetect drops what the rules no longer read: releases older than
-// RotationWindow, request times and denials outside their rule's window,
-// and the late-use marks of grants whose window has ended. Called by
+// RotationWindow, requests and denials outside their rule's window, and
+// the late-use counts of grants whose window has ended. Called by
 // tickLocked. Call with s.mu held.
 func (s *Server) pruneDetect(now time.Time) {
 	from := now.Add(-RotationWindow).Unix()
@@ -129,30 +200,39 @@ func (s *Server) pruneDetect(now time.Time) {
 			s.denials[m] = l
 		}
 	}
-	for g, end := range s.lateDone {
-		if now.Unix() >= end {
-			delete(s.lateDone, g)
+	for g, u := range s.use {
+		if now.Unix() >= u.end {
+			delete(s.use, g)
 		}
 	}
 }
 
-// keepFrom is the times of l (ascending) at or after from.
-func keepFrom(l []int64, from int64) []int64 {
-	i, _ := slices.BinarySearch(l, from)
+// keepFrom is the requests of l (by time, ascending) at or after from.
+func keepFrom(l []reqRec, from int64) []reqRec {
+	i, _ := slices.BinarySearchFunc(l, from, func(r reqRec, t int64) int { return cmp.Compare(r.Time, t) })
 	return l[i:]
 }
 
-// noteRequest runs rules 1 and 4 for a newly stored request of member for
-// item (of scope), at now (server time). Call with s.mu held.
+// noteRequest runs rules 1 and 4 for member's verified request (id
+// request) for item (of scope), at now (server time), whether or not it
+// is then stored: postRequest calls it before its capacity refusals, so
+// requests into full mailboxes count too. A request id counted within
+// rule 1's Window is not counted again (a repeat post). Call with s.mu
+// held.
 //
 // Rule 1 (request-burst): the member's requests over the rule's Window
 // are counted, sliding; at N or more it raises (scope, subject, count).
 // Rule 4 (after-denial): a request for an item the member's requests for
 // which were denied N times or more within the rule's Window (each
 // (request, admin) once) raises (scope, subject, item, count).
-func (s *Server) noteRequest(member [32]byte, scope string, item [16]byte, now time.Time) {
+func (s *Server) noteRequest(member [32]byte, scope string, item, request [16]byte, now time.Time) {
 	r1 := s.rules[proto.RuleRequestBurst]
-	l := append(keepFrom(s.reqTimes[member], now.Unix()-int64(r1.Window)), now.Unix())
+	l := keepFrom(s.reqTimes[member], now.Unix()-int64(r1.Window))
+	if slices.ContainsFunc(l, func(r reqRec) bool { return r.ID == request }) {
+		s.reqTimes[member] = l
+		return
+	}
+	l = append(l, reqRec{ID: request, Time: now.Unix()})
 	if len(l) > maxBurstTimes {
 		l = l[len(l)-maxBurstTimes:]
 	}
@@ -191,17 +271,17 @@ func (s *Server) noteDenial(member, admin [32]byte, request, item [16]byte, now 
 	return true
 }
 
-// noteRelease runs rules 2 and 3 for a release of grant g to member at
-// now (server time), the grant's window [notBefore, notAfter), then adds
-// the release to s.rel. Call with s.mu held.
+// noteRelease runs rules 2 and 3 for a release of version v of grant g
+// to member at now (server time), the grant's window [notBefore,
+// notAfter), then adds the release to s.rel. Call with s.mu held.
 //
 // Rule 2 (off-hours, P6-10): when the member has at least N releases in
 // the 30 days before this one, and those in this release's UTC hour and
 // the hours on either side (23 and 0 are neighbours) are below Share %
-// of them, it raises. Rule 3 (late-use): once the member's uses of g
-// (this one included) are at least N and Share % of them fell in the last
-// Part % of the window, it raises, once per grant.
-func (s *Server) noteRelease(member [32]byte, g store.Grant, notBefore, notAfter, now time.Time) {
+// of them, it raises. Rule 3 (late-use): once the uses of g by any member
+// (this one included; s.use) are at least N and Share % of them fell in
+// the last Part % of the window, it raises, once per grant.
+func (s *Server) noteRelease(member [32]byte, g store.Grant, v uint64, notBefore, notAfter, now time.Time) {
 	hist := s.rel[member]
 	t := now.Unix()
 
@@ -223,34 +303,33 @@ func (s *Server) noteRelease(member [32]byte, g store.Grant, notBefore, notAfter
 	}
 
 	r3 := s.rules[proto.RuleLateUse]
-	if _, done := s.lateDone[g.ID]; !done && notAfter.After(notBefore) {
-		nb, na := notBefore.Unix(), notAfter.Unix()
-		cut := na - (na-nb)*int64(r3.Part)/100
-		uses, late := 1, 0
-		if t >= cut {
-			late++
+	if notAfter.After(notBefore) {
+		u := s.use[g.ID]
+		if u == nil {
+			u = &grantUse{end: notAfter.Unix()}
+			s.use[g.ID] = u
 		}
-		for _, x := range hist {
-			if x.Grant == g.ID {
-				uses++
-				if x.Time >= cut {
-					late++
-				}
-			}
+		u.uses = satAdd(u.uses, 1)
+		if t >= lateCut(notBefore, notAfter, r3.Part) {
+			u.late = satAdd(u.late, 1)
 		}
-		if uses >= int(r3.N) && late*100 >= int(r3.Share)*uses {
-			s.lateDone[g.ID] = na
-			s.raise(proto.Alert{Rule: proto.RuleLateUse, Scope: g.Scope, Subject: member, Item: g.ItemID, Grant: g.ID, Count: uint32(uses),
-				Note: fmt.Sprintf("%d of %d uses in the last %d%% of the grant's window", late, uses, r3.Part)}, true)
+		if !u.done && lateMet(u, r3) {
+			u.done = true
+			s.raise(proto.Alert{Rule: proto.RuleLateUse, Scope: g.Scope, Subject: member, Item: g.ItemID, Grant: g.ID, Count: u.uses,
+				Note: fmt.Sprintf("%d of %d uses in the last %d%% of the grant's window", u.late, u.uses, r3.Part)}, true)
 		}
 	}
 
-	rec := relRec{Grant: g.ID, Item: g.ItemID, V: g.V, Scope: g.Scope, Time: t}
+	rec := relRec{Grant: g.ID, Item: g.ItemID, V: v, Scope: g.Scope, Time: t}
 	i := len(hist)
 	for i > 0 && relCmp(hist[i-1], rec) > 0 {
 		i--
 	}
-	s.rel[member] = slices.Insert(hist, i, rec)
+	hist = slices.Insert(hist, i, rec)
+	if len(hist) > maxRelPerMember {
+		hist = slices.Clone(hist[len(hist)-maxRelPerMember:])
+	}
+	s.rel[member] = hist
 }
 
 // grantWindow is the window a grant's approvals all allow: the latest
@@ -282,8 +361,11 @@ func grantWindow(apps []wire.Signed) (notBefore, notAfter time.Time) {
 // item's current version is of that scope (CodeRefused). A first denial
 // of the request by this admin is recorded (KindDeny) and counted for
 // rule 4; a repeat is answered the same, and neither recorded nor counted
-// again. The request stays for the other admins, and the requester is
-// not told (canRead keeps the record from it).
+// again. That check is on s.denials, memory only (P6-23): after a restart,
+// or once the denial has left rule 4's Window or the member's
+// maxDenials, a repeat is recorded and counted again. The request stays
+// for the other admins, and the requester is not told (canRead keeps the
+// record from it, even when it is an admin of the scope).
 func (s *Server) deny(ss *session, body []byte, now time.Time) *proto.Error {
 	b, err := proto.UnmarshalBlob(body, proto.MaxBodyDeny)
 	if err != nil {
@@ -338,14 +420,42 @@ func (s *Server) deny(ss *session, body []byte, now time.Time) *proto.Error {
 
 // ---- rule 5: refused connections ----
 
-// refEntry is one source's refused connections: how many since first,
-// the start of its count, and whether it is due (its count reached the
-// rule's N within its Window: waiting for its alert).
+// refEntry is one source's refused connections. Counting, it holds a
+// sliding-window estimate in two buckets of the rule's Window each,
+// aligned on the Unix epoch: cur the refusals in bucket epoch, prev those
+// in the bucket before; the estimate over the last Window is cur plus prev
+// weighted by the part of the previous bucket still inside it. Due (its
+// estimate reached the rule's N), it waits for its alert, and count holds
+// its refusals: the estimate when it became due, plus each since.
 type refEntry struct {
-	src   netip.Addr
-	count uint32
-	first time.Time
-	due   bool
+	src       netip.Addr
+	epoch     int64
+	cur, prev uint32
+	count     uint32
+	due       bool
+}
+
+// roll moves e's buckets to the bucket of now (window w): the current
+// becomes the previous one after one bucket; both empty after more, or if
+// the clock went back.
+func (e *refEntry) roll(now time.Time, w time.Duration) {
+	ep := now.UnixNano() / int64(w)
+	switch ep {
+	case e.epoch:
+		return
+	case e.epoch + 1:
+		e.prev, e.cur = e.cur, 0
+	default:
+		e.prev, e.cur = 0, 0
+	}
+	e.epoch = ep
+}
+
+// estimate is e's refusals within the Window w before now (after roll).
+func (e *refEntry) estimate(now time.Time, w time.Duration) uint32 {
+	into := now.UnixNano() - e.epoch*int64(w)
+	weight := float64(int64(w)-into) / float64(w)
+	return satAdd(e.cur, uint32(min(float64(e.prev)*weight, float64(^uint32(0)))))
 }
 
 // refDue is a due source, as a tick takes it.
@@ -356,11 +466,12 @@ type refDue struct {
 
 // refTable is rule 5's state, under Server.refMu (never s.mu): every
 // source tracked (bySrc, at most max: MaxRefusalSources), each in one of
-// two lists, oldest first: counting, or due. A new source at the cap
-// evicts the oldest counting one, or, if every source is due, the oldest
-// due one, which is lost: lost counts those, carried into the rule's
-// overflow at the next tick. n and window are the thresholds in force,
-// copied from s.rules whenever they change (setRefusalRule).
+// two lists: counting (least recently refused first), or due (oldest
+// first). A new source at the cap evicts the least recently refused
+// counting one, or, if every source is due, the oldest due one, which is
+// lost: lost counts those, summed into the rule's next aggregate alert
+// (flushRefusals). n and window are the thresholds in force, copied from
+// s.rules whenever they change (setRefusalRule).
 type refTable struct {
 	bySrc    map[netip.Addr]*list.Element // of *refEntry, in counting or due
 	counting *list.List
@@ -377,8 +488,9 @@ func newRefTable() refTable {
 		n: r.N, window: time.Duration(r.Window) * time.Second, max: MaxRefusalSources}
 }
 
-// makeRoom evicts one source if the table is full: the oldest counting,
-// else the oldest due (lost). Call with refMu held.
+// makeRoom evicts one source if the table is full: the least recently
+// refused counting one, else the oldest due one (lost). Call with refMu
+// held.
 func (t *refTable) makeRoom() {
 	if len(t.bySrc) < t.max {
 		return
@@ -419,18 +531,17 @@ func sourceText(src netip.Addr) string {
 func (s *Server) setRefusalRule() {
 	r := s.rules[proto.RuleRefusedConnections]
 	s.refMu.Lock()
-	s.ref.n, s.ref.window = r.N, time.Duration(r.Window)*time.Second
+	s.ref.n, s.ref.window = r.N, max(time.Duration(r.Window)*time.Second, time.Second)
 	s.refMu.Unlock()
 }
 
 // NoteRefusal counts a connection the listener refused (P6-12;
 // transport.ListenOptions.OnRefuse): from src, keyed by its /64 (IPv6) or
 // address (IPv4), at stage. It takes refMu only, never s.mu, and does
-// O(1) work: a counting source whose count started more than the rule's
-// Window ago starts again; a new source at MaxRefusalSources evicts the
-// oldest (makeRoom); a source reaching the rule's N becomes due, and the
-// next tick alerts on it (flushRefusals), a due source counting on until
-// then.
+// O(1) work: a new source at MaxRefusalSources evicts another
+// (makeRoom); a counting source's sliding-window estimate (refEntry) that
+// reaches the rule's N makes it due, and the next tick alerts on it
+// (flushRefusals), a due source counting on until then.
 func (s *Server) NoteRefusal(src netip.Addr, stage transport.RefuseStage) {
 	src = refusalSource(src)
 	now := s.now()
@@ -440,18 +551,20 @@ func (s *Server) NoteRefusal(src netip.Addr, stage transport.RefuseStage) {
 	el, ok := t.bySrc[src]
 	if !ok {
 		t.makeRoom()
-		el = t.counting.PushBack(&refEntry{src: src, first: now})
+		el = t.counting.PushBack(&refEntry{src: src, epoch: now.UnixNano() / int64(t.window)})
 		t.bySrc[src] = el
 	}
 	e := el.Value.(*refEntry)
-	if !e.due && now.Sub(e.first) >= t.window {
-		e.count, e.first = 0, now
-		t.counting.MoveToBack(el)
+	if e.due {
+		e.count = satAdd(e.count, 1)
+		return
 	}
-	e.count = satAdd(e.count, 1)
-	if !e.due && e.count >= t.n {
+	e.roll(now, t.window)
+	e.cur = satAdd(e.cur, 1)
+	t.counting.MoveToBack(el)
+	if est := e.estimate(now, t.window); est >= t.n {
 		t.counting.Remove(el)
-		e.due = true
+		e.due, e.count = true, est
 		t.bySrc[src] = t.due.PushBack(e)
 	}
 }
@@ -485,8 +598,9 @@ func (s *Server) takeRefusals() ([]refDue, uint32) {
 
 // returnRefusals puts back, due and ahead of those due since, the sources
 // a tick had no budget left for (refMu). One counting again since is
-// merged in; the table keeps its cap: a counting source is evicted for
-// one put back, and with none, the one put back is lost.
+// merged in (the counts summed); the table keeps its cap: a counting
+// source is evicted for one put back, and with none, the one put back is
+// lost.
 func (s *Server) returnRefusals(left []refDue) {
 	if len(left) == 0 {
 		return
@@ -499,10 +613,11 @@ func (s *Server) returnRefusals(left []refDue) {
 		count := d.count
 		if el, ok := t.bySrc[d.src]; ok {
 			e := el.Value.(*refEntry)
-			count = satAdd(count, e.count)
 			if e.due {
+				count = satAdd(count, e.count)
 				t.due.Remove(el)
 			} else {
+				count = satAdd(count, e.cur+e.prev)
 				t.counting.Remove(el)
 			}
 			delete(t.bySrc, d.src)
@@ -525,31 +640,55 @@ func (s *Server) returnRefusals(left []refDue) {
 
 // flushRefusals raises rule 5 (refused-connections) for each due source,
 // with Scope "" (the team admins), Source the source and Count its
-// refusals (P6-12). Lost sources go to the rule's overflow, carried in the
-// note of its next alert. Each source has its own cooldown key (F5): a
-// raise that is only counted (cooldown, or the rule's key share full)
-// costs O(1); at most s.maxRefusalAlerts raises a tick are signed and
-// delivered, and the sources after the budget is spent are returned, for
-// the next tick. Call with s.mu held.
+// refusals (P6-12). Each source has its own cooldown key (F5): a raise
+// only counted (its cooldown) costs O(1); at most s.maxRefusalAlerts
+// alerts a tick are signed and delivered, and the sources after the
+// budget is spent are returned, for the next tick. A source with no key
+// (the rule's key share full) and a source the full table lost are summed
+// (s.refOver) into one alert, Source "", Count the sources, at most one a
+// tick and within the budget: raised first when a tick starts with some,
+// else after the sources if budget is left. Before genesis there is no
+// one to tell: the sources are dropped, and logged. Call with s.mu held.
 func (s *Server) flushRefusals(now time.Time, due []refDue, lost uint32) (left []refDue) {
 	if s.cur == nil {
+		if len(due) > 0 || lost > 0 {
+			s.logf("refused connections: %d sources over the threshold before the team exists; not alerted on", uint64(len(due))+uint64(lost))
+		}
 		return nil
 	}
-	if lost > 0 {
-		s.alertOverflow[proto.RuleRefusedConnections] = satAdd(s.alertOverflow[proto.RuleRefusedConnections], lost)
-	}
+	r := s.rules[proto.RuleRefusedConnections]
+	window := time.Duration(r.Window) * time.Second
+	s.refOver = satAdd(s.refOver, lost)
 	budget := s.maxRefusalAlerts
-	window := time.Duration(s.rules[proto.RuleRefusedConnections].Window) * time.Second
-	for i, d := range due {
+	summed := false
+	sum := func() {
+		if summed || s.refOver == 0 || budget == 0 {
+			return
+		}
+		budget--
+		summed = true
+		n := s.refOver
+		s.refOver = 0
+		s.raise(proto.Alert{Rule: proto.RuleRefusedConnections, Count: n,
+			Note: fmt.Sprintf("%d sources over threshold (%d refused connections within %v), not alerted on one by one", n, r.N, window)}, false)
+	}
+	sum()
+	for _, d := range due {
 		a := proto.Alert{Rule: proto.RuleRefusedConnections, Source: sourceText(d.src), Count: d.count,
 			Note: fmt.Sprintf("%d refused connections within %v", d.count, window)}
-		if s.alertWouldSign(a, now) {
+		switch s.alertFateOf(a, now) {
+		case alertNoKey:
+			s.refOver = satAdd(s.refOver, 1)
+			continue
+		case alertSigns:
 			if budget == 0 {
-				return due[i:]
+				left = append(left, d)
+				continue
 			}
 			budget--
 		}
 		s.raise(a, true)
 	}
-	return nil
+	sum()
+	return left
 }

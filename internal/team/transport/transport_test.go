@@ -1003,6 +1003,24 @@ func wantRefusal(t *testing.T, calls chan refusal, stage RefuseStage) {
 	}
 }
 
+// TestOnRefuseAfterClose (P6-12): a refusal is reported while the
+// listener is open, and not once it is closed (its Close cut the
+// connection short).
+func TestOnRefuseAfterClose(t *testing.T) {
+	e, calls := refuseEnv(t, defaultLimits(), nil)
+	src := netip.MustParseAddr("192.0.2.7")
+	e.l.refused(src, RefuseKnock)
+	if len(calls) != 1 {
+		t.Fatalf("%d reports while open", len(calls))
+	}
+	<-calls
+	e.l.Close()
+	e.l.refused(src, RefuseTLS)
+	if len(calls) != 0 {
+		t.Fatalf("a report after Close: %+v", <-calls)
+	}
+}
+
 // TestOnRefuseStages (P6-12): a bad knock, a TLS client with an unknown
 // key and a bad bind each call OnRefuse once with their stage and the
 // source, after the connection is closed. A connection closed by the rate

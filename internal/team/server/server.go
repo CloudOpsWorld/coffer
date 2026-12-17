@@ -238,15 +238,15 @@ type Server struct {
 	// signers are judged at its LogSize on it.
 	roles teamlog.RoleHistory
 	// The behaviour rules' state (detect.go), memory only (P6-23):
-	// reqTimes each member's request times within rule 1's Window;
+	// reqTimes each member's counted requests within rule 1's Window;
 	// denials each member's counted denials (rule 4); rel each member's
-	// releases of the last RotationWindow, rebuilt at load (rules 2 and 3,
-	// and the rotation lists); lateDone the grants late-use was raised
-	// for, until their window ends.
-	reqTimes map[[32]byte][]int64
+	// releases of the last RotationWindow, rebuilt at load (rule 2, and
+	// the rotation lists); use each grant's uses until its window ends,
+	// rebuilt at load (rule 3).
+	reqTimes map[[32]byte][]reqRec
 	denials  map[[32]byte][]denialRec
 	rel      map[[32]byte][]relRec
-	lateDone map[[16]byte]int64
+	use      map[[16]byte]*grantUse
 	// refMu guards ref, rule 5's refused-connection table: never s.mu
 	// (NoteRefusal runs on the listener's goroutines); s.mu is taken
 	// before refMu when both are.
@@ -278,6 +278,10 @@ type Server struct {
 	maxAuditBytes    uint64        // MaxAuditBytes (tests lower it)
 	maxRefusalAlerts int           // MaxRefusalAlertsPerTick (tests change it)
 	closing          bool
+	// refOver is rule 5's sources over the threshold not yet alerted on
+	// one by one (no key left, or lost by the full table): the next
+	// aggregate alert's Count (flushRefusals). Under s.mu.
+	refOver uint32
 }
 
 // Init prepares a new server directory: the bootstrap token (only its
@@ -330,10 +334,10 @@ func New(cfg Config) (*Server, error) {
 		alertKeys:     make(map[uint8]int),
 		alertOverflow: make(map[uint8]uint32),
 		alertDropped:  make(map[[32]byte]uint32),
-		reqTimes:      make(map[[32]byte][]int64),
+		reqTimes:      make(map[[32]byte][]reqRec),
 		denials:       make(map[[32]byte][]denialRec),
 		rel:           make(map[[32]byte][]relRec),
-		lateDone:      make(map[[16]byte]int64),
+		use:           make(map[[16]byte]*grantUse),
 		ref:           newRefTable(),
 
 		maxStrangers:     MaxStrangerSessions,

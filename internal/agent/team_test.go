@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -946,14 +947,18 @@ func TestTeamRequestsList(t *testing.T) {
 
 // downDial dials the server until down is set, then fails as offline.
 type downDial struct {
-	mu   sync.Mutex
-	down bool
+	mu     sync.Mutex
+	down   bool
+	locked bool // dial fails with client.ErrLocked (the session locked meanwhile)
 }
 
 func (d *downDial) dial(ctx context.Context, addr string, sg crypto.Signer, node ed25519.PublicKey, knock []byte) (client.Conn, error) {
 	d.mu.Lock()
-	down := d.down
+	down, locked := d.down, d.locked
 	d.mu.Unlock()
+	if locked {
+		return nil, fmt.Errorf("dial: %w", client.ErrLocked)
+	}
 	if down {
 		return nil, errors.New("offline")
 	}
@@ -962,7 +967,8 @@ func (d *downDial) dial(ctx context.Context, addr string, sg crypto.Signer, node
 
 // TestAgentDenyTellsServer (P6-11): with the server up, team-deny drops
 // the request and tells the server (Data server "told"); with it down,
-// the deny still drops the request and says "not told".
+// or the client locked before it could tell it, the deny still drops the
+// request, is audited, and says "not told" (it succeeded locally).
 func TestAgentDenyTellsServer(t *testing.T) {
 	w := newTeamWorld(t)
 	d := &downDial{}
@@ -970,9 +976,10 @@ func TestAgentDenyTellsServer(t *testing.T) {
 	w.found()
 	w.admit("carol", nil)
 	item := w.put("k", "x")
-	var r1, r2 map[string]string
+	var r1, r2, r3 map[string]string
 	w.do("carol", "team-request", map[string]string{"item": item, "duration": "2h"}, nil, &r1)
 	w.do("carol", "team-request", map[string]string{"item": item, "duration": "3h"}, nil, &r2)
+	w.do("carol", "team-request", map[string]string{"item": item, "duration": "4h"}, nil, &r3)
 	w.sync("alice")
 	var info DenyInfo
 	w.do("alice", "team-deny", map[string]string{"request": r1["request"]}, nil, &info)
@@ -987,10 +994,18 @@ func TestAgentDenyTellsServer(t *testing.T) {
 	if info.Server != "not told" {
 		t.Fatalf("server down: %+v", info)
 	}
+	d.mu.Lock()
+	d.down, d.locked = false, true
+	d.mu.Unlock()
+	info = DenyInfo{}
+	w.do("alice", "team-deny", map[string]string{"request": r3["request"]}, nil, &info)
+	if info.Server != "not told" {
+		t.Fatalf("locked before the server was told: %+v", info)
+	}
 	if l := w.session("alice").c.Inbox().Requests; len(l) != 0 {
 		t.Fatalf("%d requests left in the inbox", len(l))
 	}
-	if evs := eventsOf(w.eventsLocked("alice"), audit.KindTeamDeny, "deny"); len(evs) != 2 {
+	if evs := eventsOf(w.eventsLocked("alice"), audit.KindTeamDeny, "deny"); len(evs) != 3 {
 		t.Fatalf("deny audits %+v", evs)
 	}
 }

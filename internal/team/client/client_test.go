@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	"coffer/internal/team/proto"
 	"coffer/internal/team/server/servertest"
 	"coffer/internal/team/teamlog"
+	"coffer/internal/team/transport"
 	"coffer/internal/team/wire"
 	"coffer/internal/team/witness"
 )
@@ -1367,5 +1369,42 @@ func TestClientRefusesChainShrink(t *testing.T) {
 	edit = withChain(4)
 	if _, err := c.Sync(ctx(t)); err != nil {
 		t.Fatalf("chain size 4: %v", err)
+	}
+}
+
+// TestSyncRulesLastPage (T7 minor 12): a team admin's Sync reads the
+// alert thresholds on the last page of its mail only: a page with more
+// after it reads none (RulesRead false); the last page reads them.
+func TestSyncRulesLastPage(t *testing.T) {
+	tm := newTeam(t)
+	tm.sync("alice")
+	// More than proto.MaxMail alerts for alice: refused-connection
+	// sources, two a tick (the server's budget), each its own alert.
+	for i := range proto.MaxMail/2 + 2 {
+		for j := range 2 {
+			src := netip.AddrFrom4([4]byte{10, byte(i >> 8), byte(i), byte(j + 1)})
+			for range 50 { // the default N
+				tm.f.Server.NoteRefusal(src, transport.RefuseKnock)
+			}
+		}
+		tm.f.Tick()
+	}
+	r, err := tm.cl["alice"].Sync(ctx(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.More || r.RulesRead {
+		t.Fatalf("a page with more after it: More %v, RulesRead %v", r.More, r.RulesRead)
+	}
+	for r.More {
+		if err := tm.cl["alice"].Ack(ctx(t), r.Next); err != nil {
+			t.Fatal(err)
+		}
+		if r, err = tm.cl["alice"].Sync(ctx(t)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !r.RulesRead {
+		t.Fatal("the last page did not read the thresholds")
 	}
 }

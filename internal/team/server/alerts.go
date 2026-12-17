@@ -73,10 +73,11 @@ type alertCool struct {
 // but for a bounded batch (Task 7): NoteRefusal counts under its own
 // mutex (refMu) in O(1), into a table of at most MaxRefusalSources; tick
 // takes the sources due under refMu before it takes s.mu; under s.mu each
-// due source costs one cooldown check (alertWouldSign, O(1)) and, if only
+// due source costs one cooldown check (alertFateOf, O(1)) and, if only
 // counted, nothing more; at most MaxRefusalAlertsPerTick rule-5 alerts a
 // tick are signed and delivered, the rest wait in the table for the next
-// tick (flushRefusals, detect.go). The chain record stays under s.mu (its
+// tick; once the rule's key share is full, the sources with no key are
+// summed into one alert a tick (flushRefusals, detect.go). The chain record stays under s.mu (its
 // index is the alert's Chain); so do the per-recipient signatures and
 // mail writes, which the per-tick budget bounds: about one write per
 // admin, plus one, per budgeted alert every TickInterval.
@@ -158,13 +159,7 @@ func (s *Server) alertCooldown(a *proto.Alert, now time.Time) bool {
 		a.Suppressed = c.suppressed
 		c.last, c.suppressed = now, 0
 	} else {
-		full := func() bool {
-			return s.alertKeys[a.Rule] >= s.alertKeysPerRule || len(s.alertCools) >= s.maxAlertKeys
-		}
-		if full() {
-			s.sweepAlertKeys(now)
-		}
-		if full() {
+		if !s.alertKeyRoom(a.Rule, now) {
 			s.alertOverflow[a.Rule] = satAdd(s.alertOverflow[a.Rule], 1)
 			return false
 		}
@@ -178,23 +173,44 @@ func (s *Server) alertCooldown(a *proto.Alert, now time.Time) bool {
 	return true
 }
 
-// alertWouldSign reports whether raising a, with cooldown, at now would
-// sign and deliver it, rather than only count it: its key has had no
-// alert within AlertCooldown, and a new key finds room (after dropping
-// the expired keys, as alertCooldown does). Call with s.mu held.
-func (s *Server) alertWouldSign(a proto.Alert, now time.Time) bool {
-	a.Scope = cleanAlertText(a.Scope, chain.MaxScope)
-	a.Source = cleanAlertText(a.Source, proto.MaxAlertSource)
-	if c, ok := s.alertCools[alertKey{a.Rule, a.Scope, a.Subject, a.Item, a.Source}]; ok {
-		return now.Sub(c.last) >= AlertCooldown
-	}
+// alertKeyRoom reports whether a new cooldown key of rule fits: the rule
+// holds fewer than its share (alertKeysPerRule) and the table fewer than
+// maxAlertKeys, after one sweep of the expired keys when either is full.
+// alertCooldown and alertFateOf share it. Call with s.mu held.
+func (s *Server) alertKeyRoom(rule uint8, now time.Time) bool {
 	full := func() bool {
-		return s.alertKeys[a.Rule] >= s.alertKeysPerRule || len(s.alertCools) >= s.maxAlertKeys
+		return s.alertKeys[rule] >= s.alertKeysPerRule || len(s.alertCools) >= s.maxAlertKeys
 	}
 	if full() {
 		s.sweepAlertKeys(now)
 	}
 	return !full()
+}
+
+// alertFate is what raising an alert with cooldown would do.
+type alertFate uint8
+
+const (
+	alertSigns   alertFate = iota // signed and delivered
+	alertCounted                  // only counted: its key's cooldown runs
+	alertNoKey                    // only counted: no room for its new key
+)
+
+// alertFateOf is what raising a, with cooldown, at now would do
+// (alertCooldown), without doing it. Call with s.mu held.
+func (s *Server) alertFateOf(a proto.Alert, now time.Time) alertFate {
+	a.Scope = cleanAlertText(a.Scope, chain.MaxScope)
+	a.Source = cleanAlertText(a.Source, proto.MaxAlertSource)
+	if c, ok := s.alertCools[alertKey{a.Rule, a.Scope, a.Subject, a.Item, a.Source}]; ok {
+		if now.Sub(c.last) < AlertCooldown {
+			return alertCounted
+		}
+		return alertSigns
+	}
+	if !s.alertKeyRoom(a.Rule, now) {
+		return alertNoKey
+	}
+	return alertSigns
 }
 
 // overflowNote is note with "N more alerts of this rule were counted,

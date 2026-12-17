@@ -430,6 +430,10 @@ func readPrivate(path string, n int) ([]byte, error) {
 // listener is up.
 var serveHook func(*server.Server)
 
+// refuseHook, set by tests, is called after the server has counted each
+// connection the listener refused.
+var refuseHook func(netip.Addr, transport.RefuseStage)
+
 // serve runs the server in dir until ctx is done. The listener reports
 // every connection it refuses at the knock, TLS or the bind to the server
 // (NoteRefusal: the refused-connections rule, P6-12).
@@ -459,8 +463,15 @@ func serve(ctx context.Context, dir string, out io.Writer) error {
 		return err
 	}
 	defer srv.Close()
+	onRefuse := srv.NoteRefusal
+	if hook := refuseHook; hook != nil {
+		onRefuse = func(src netip.Addr, stage transport.RefuseStage) {
+			srv.NoteRefusal(src, stage)
+			hook(src, stage)
+		}
+	}
 	ln, err := transport.ListenWith(addr, srv.TLSConfig(), knock.NewChecker(srv.KnockKeys),
-		transport.ListenOptions{OnRefuse: srv.NoteRefusal})
+		transport.ListenOptions{OnRefuse: onRefuse})
 	if err != nil {
 		return err
 	}

@@ -3750,11 +3750,11 @@ func (s *Server) opTeamDeny(ctx context.Context, r policy.Requester, q *Request)
 	if err != nil {
 		return teamFail(err)
 	}
+	// The deny is committed and audited: a failure to tell the server,
+	// ErrLocked included (the session locked meanwhile), is reported in
+	// Data, not as a failure of the deny.
 	info := DenyInfo{Server: "told"}
 	if err := ts.c.Deny(ctx, pr); err != nil {
-		if errors.Is(err, client.ErrLocked) {
-			return teamFail(err)
-		}
 		info.Server = "not told"
 	}
 	return okData(info)

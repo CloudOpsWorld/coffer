@@ -815,6 +815,10 @@ func (s *Server) postRequest(ss *session, body []byte, now time.Time) *proto.Err
 			return itemErr(err, false)
 		}
 	}
+	// Rules 1 and 4 count the verified request before any capacity
+	// refusal: a burst while the admins' mailboxes are full is still seen.
+	// A repeat of the same request id is counted once (noteRequest).
+	s.noteRequest(ss.id, ver.Scope, req.ItemID, req.RequestID, now)
 	// At most maxHeldRequests of one member's requests wait in one
 	// admin's mailbox (M4), and a full mailbox takes no request. The
 	// admins who can take it are found before anything is stored or
@@ -878,9 +882,6 @@ func (s *Server) postRequest(ss *session, body []byte, now time.Time) *proto.Err
 			}
 		}
 		return proto.Errf(proto.CodeFull, "request: no admin mailbox accepted it (full, or too many of yours waiting)")
-	}
-	if added { // a repeat of the same bytes is not counted again
-		s.noteRequest(ss.id, ver.Scope, req.ItemID, now)
 	}
 	return nil
 }
@@ -1522,7 +1523,7 @@ func (s *Server) fetchW(ss *session, body []byte, now time.Time) ([]byte, *proto
 	}
 	// Rules 2 and 3, and the release history (detect.go).
 	nb, na := grantWindow(apps)
-	s.noteRelease(ss.id, g, nb, na, now)
+	s.noteRelease(ss.id, g, app.V, nb, na, now)
 	m := s.cur.Members[ss.id] // a member: ValidGrant checked the grantee, holdsGrant a group's
 	sealed, err := identity.SealTo(m.Public.Enc, proto.InfoW, sv.W)
 	if err != nil {

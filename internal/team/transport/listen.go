@@ -306,7 +306,10 @@ func (l *Listener) establish(c net.Conn, src netip.Addr) *Conn {
 	c.SetDeadline(time.Now().Add(l.lim.knockDeadline))
 	var pkt [knock.Size]byte
 	if _, err := io.ReadFull(c, pkt[:]); err != nil {
-		c.Close() // silent or short: not a knock to judge
+		// Silent or short: not a knock to judge, and not reported to
+		// OnRefuse: a port scan's connect-and-close and a client that
+		// gave up look the same, and neither was refused by a check.
+		c.Close()
 		return nil
 	}
 	nonce, key, ok := l.kc.Check(pkt, src)

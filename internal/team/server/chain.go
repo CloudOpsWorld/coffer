@@ -183,7 +183,9 @@ func (s *Server) canRead(id [32]byte, r chain.Record) bool {
 	}
 	m, member := st.Members[id]
 	switch {
-	case !member, r.Kind == chain.KindAlert && r.Subject == id:
+	// An alert about a member, or a denial of its request, is never
+	// shown to it, even when it is an admin of the record's scope (P6-11).
+	case !member, r.Kind == chain.KindAlert && r.Subject == id, r.Kind == chain.KindDeny && r.Subject == id:
 		return false
 	case st.TeamAdmins[id], r.Scope != "" && scopeAdmin(r.Scope):
 		return true

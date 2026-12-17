@@ -1124,14 +1124,15 @@ func (c *Client) Sync(ctx context.Context) (*SyncResult, error) {
 			}
 		}
 		// A team admin's alert thresholds, last and in this session (no
-		// second handshake): a failure here fails nothing else.
-		if v.st.TeamAdmins[me] {
-			b, err := s.call(proto.TypeSettings, rulesReq.Marshal())
+		// second handshake), on the last page only: a failure here fails
+		// nothing else.
+		if v.st.TeamAdmins[me] && !r.More {
+			sb, err := s.call(proto.TypeSettings, rulesReq.Marshal())
 			if errors.Is(err, ErrLocked) {
 				return err
 			}
 			if err == nil {
-				if l, err := proto.UnmarshalSettingList(b); err == nil {
+				if l, err := proto.UnmarshalSettingList(sb); err == nil {
 					rulesList, rulesRead = l.Entries, true
 				}
 			}

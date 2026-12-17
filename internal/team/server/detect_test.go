@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -217,6 +218,45 @@ func TestDenialCountedOnce(t *testing.T) {
 	}
 }
 
+// TestDenyHiddenFromAdminRequester (P6-11): a requester who is an admin
+// of the item's scope reads no deny record of its own request, though it
+// reads another member's.
+func TestDenyHiddenFromAdminRequester(t *testing.T) {
+	f := settingsFx(t)
+	f.putItem(dbItem, "ops", items.TierStandard)
+	from := f.s.ChainLen()
+	rid := f.newRequest(f.m1, dbItem)
+	if perr := f.deny(f.f1, f.m1, rid, dbItem, "ops"); perr != nil {
+		t.Fatal(perr)
+	}
+	other := f.newRequest(f.m2, dbItem)
+	if perr := f.deny(f.f1, f.m2, other, dbItem, "ops"); perr != nil {
+		t.Fatal(perr)
+	}
+	var own, its *chain.Record
+	for _, r := range f.chainRecs(from) {
+		if r.Kind == chain.KindDeny {
+			switch r.Subject {
+			case kid(f.m1):
+				own = &r
+			case kid(f.m2):
+				its = &r
+			}
+		}
+	}
+	if own == nil || its == nil {
+		t.Fatal("deny records missing")
+	}
+	f.s.mu.Lock()
+	defer f.s.mu.Unlock()
+	if f.s.canRead(kid(f.m1), *own) {
+		t.Fatal("a scope admin reads the denial of its own request")
+	}
+	if !f.s.canRead(kid(f.m1), *its) {
+		t.Fatal("a scope admin does not read another member's denial")
+	}
+}
+
 // longGrant gives m2 a complete one-approval grant on ver, valid from
 // notBefore for d from now, unlimited uses; it returns its id.
 func (f *fx) longGrant(ver items.Built, notBefore int64, d time.Duration) [16]byte {
@@ -237,15 +277,20 @@ func (f *fx) release(g [16]byte) {
 
 // seedHours gives m2 n releases in the 30 days before now, each at an
 // hour from 09 to 17 UTC.
-func (f *fx) seedHours(n int) {
+func (f *fx) seedHours(n int) { f.seedAt(n, func(k int) int { return 9 + k%9 }) }
+
+// seedAt gives m2 n releases in the 30 days before now, the k-th (n down
+// to 1) at hour(k) UTC.
+func (f *fx) seedAt(n int, hour func(k int) int) {
 	f.s.mu.Lock()
 	defer f.s.mu.Unlock()
 	day := f.clk.Now().UTC().Truncate(24 * time.Hour)
 	var l []relRec
 	for k := n; k >= 1; k-- {
-		at := day.Add(-time.Duration(k) * 24 * time.Hour).Add(time.Duration(9+k%9) * time.Hour)
+		at := day.Add(-time.Duration(k) * 24 * time.Hour).Add(time.Duration(hour(k)) * time.Hour)
 		l = append(l, relRec{Grant: [16]byte{byte(k)}, Item: [16]byte{0xee}, V: 1, Scope: "ops", Time: at.Unix()})
 	}
+	slices.SortFunc(l, relCmp)
 	f.s.rel[kid(f.m2)] = l
 }
 
@@ -285,6 +330,36 @@ func TestOffHours(t *testing.T) {
 			}
 			if len(l) != 1 || l[0].Subject != kid(f.m2) || l[0].Grant != g || l[0].Item != dbItem || l[0].Count != uint32(c.history) {
 				t.Fatalf("alerts %+v", l)
+			}
+		})
+	}
+}
+
+// TestOffHoursNeighbours (rule 2, P6-10): the hours on either side of a
+// release count as near, 23 and 00 included: a release at 18:00 after a
+// history at 09-17 (17 is near) raises nothing, nor one at 00:00 after a
+// history at 23:00; one at 02:00 after that history raises.
+func TestOffHoursNeighbours(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		hist   func(k int) int
+		hour   int
+		raised bool
+	}{
+		{"09-17 then 18:00", func(k int) int { return 9 + k%9 }, 18, false},
+		{"23 then 00:00", func(int) int { return 23 }, 0, false},
+		{"00 then 23:00", func(int) int { return 0 }, 23, false},
+		{"23 then 02:00", func(int) int { return 23 }, 2, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := settingsFx(t)
+			f.atHour(c.hour)
+			ver := f.putItem(dbItem, "ops", items.TierStandard)
+			g := f.longGrant(ver, f.clk.Now().Add(-time.Minute).Unix(), time.Hour)
+			f.seedAt(30, c.hist)
+			f.release(g)
+			if l := f.ruleAlerts(f.f1, proto.RuleOffHours); (len(l) == 1) != c.raised || len(l) > 1 {
+				t.Fatalf("raised %v: %+v", c.raised, l)
 			}
 		})
 	}
@@ -340,6 +415,178 @@ func TestLateUse(t *testing.T) {
 	}
 }
 
+// TestLateUseOnce (rule 3): late-use is raised once per grant, also after
+// its cooldown: with a 10-day grant (its last 10 %: one day), 5 late uses
+// raise it; a late use more than AlertCooldown later raises nothing; nor
+// does one after a restart.
+func TestLateUseOnce(t *testing.T) {
+	f := settingsFx(t)
+	ver := f.putItem(dbItem, "ops", items.TierStandard)
+	g := f.longGrant(ver, f.clk.Now().Unix(), 10*24*time.Hour)
+	f.clk.Add(9*24*time.Hour + time.Hour)
+	for range 5 {
+		f.release(g)
+		f.clk.Add(time.Minute)
+	}
+	if l := f.ruleAlerts(f.f1, proto.RuleLateUse); len(l) != 1 {
+		t.Fatalf("after 5 late uses: %+v", l)
+	}
+	f.clk.Add(AlertCooldown + time.Hour)
+	f.release(g)
+	if l := f.ruleAlerts(f.f1, proto.RuleLateUse); len(l) != 1 {
+		t.Fatalf("a late use after the cooldown: %+v", l)
+	}
+	f.reopen()
+	f.release(g)
+	if l := f.ruleAlerts(f.f1, proto.RuleLateUse); len(l) != 1 {
+		t.Fatalf("a late use after a restart: %+v", l)
+	}
+}
+
+// TestLateUseGroupSplit (rule 3, P6-10): uses of one group grant are
+// counted per grant: m1's 3 late uses and m2's 2, each below N (5),
+// raise late-use on the fifth.
+func TestLateUseGroupSplit(t *testing.T) {
+	f, ver, gk := groupFx(t, 1, true)
+	id := f.groupGrant(ver, f.m1, gk, 0)
+	f.clk.Add(groupGrantLife - 5*time.Minute) // in the last 10 % of the window
+	for i, m := range []*identity.Identity{f.m1, f.m2, f.m1, f.m2, f.m1} {
+		if l := f.ruleAlerts(f.f1, proto.RuleLateUse); len(l) != 0 {
+			t.Fatalf("raised after %d uses: %+v", i, l)
+		}
+		if _, perr := f.fetchW(m, id); perr != nil {
+			t.Fatal(perr)
+		}
+	}
+	l := f.ruleAlerts(f.f1, proto.RuleLateUse)
+	if len(l) != 1 || l[0].Grant != id || l[0].Subject != kid(f.m1) || l[0].Count != 5 {
+		t.Fatalf("after 5 uses split between two members: %+v", l)
+	}
+}
+
+// TestLateUseReload (rule 3, P6-23): the per-grant count is rebuilt at
+// load: 4 late uses, a restart, and a fifth raises late-use.
+func TestLateUseReload(t *testing.T) {
+	f := settingsFx(t)
+	ver := f.putItem(dbItem, "ops", items.TierStandard)
+	g := f.longGrant(ver, f.clk.Now().Unix(), 10*time.Hour)
+	f.clk.Add(9*time.Hour + 10*time.Minute)
+	for range 4 {
+		f.release(g)
+	}
+	f.reopen()
+	if l := f.ruleAlerts(f.f1, proto.RuleLateUse); len(l) != 0 {
+		t.Fatalf("raised before 5 uses: %+v", l)
+	}
+	f.release(g)
+	if l := f.ruleAlerts(f.f1, proto.RuleLateUse); len(l) != 1 || l[0].Count != 5 {
+		t.Fatalf("the fifth use after a restart: %+v", l)
+	}
+}
+
+// TestRequestBurstAdminsAway (rule 1, T7-2): at the default thresholds
+// (N 20 in an hour), 20 requests while no admin takes any (their
+// mailboxes fill: the last are refused CodeFull) raise request-burst.
+func TestRequestBurstAdminsAway(t *testing.T) {
+	f := settingsFx(t)
+	f.putItem(dbItem, "ops", items.TierStandard)
+	full := 0
+	for range 20 {
+		var rid [16]byte
+		rand.Read(rid[:])
+		if perr := f.postRequest(f.m2, dbItem, rid); perr != nil {
+			if perr.Code != proto.CodeFull {
+				t.Fatal(perr)
+			}
+			full++
+		}
+		f.clk.Add(time.Minute)
+	}
+	if full == 0 {
+		t.Fatal("no request was refused: the test does not test the capacity path")
+	}
+	l := f.ruleAlerts(f.f1, proto.RuleRequestBurst)
+	if len(l) != 1 || l[0].Subject != kid(f.m2) || l[0].Count != 20 {
+		t.Fatalf("20 requests, %d refused: %+v", full, l)
+	}
+}
+
+// TestRequestCountedOnce (rule 1): a request posted twice counts once.
+func TestRequestCountedOnce(t *testing.T) {
+	f := settingsFx(t)
+	f.tighten(burst(3))
+	f.putItem(dbItem, "ops", items.TierStandard)
+	rid := f.newRequest(f.m2, dbItem)
+	if perr := f.postRequest(f.m2, dbItem, rid); perr != nil {
+		t.Fatal(perr)
+	}
+	f.newRequest(f.m2, dbItem)
+	if l := f.ruleAlerts(f.f1, proto.RuleRequestBurst); len(l) != 0 {
+		t.Fatalf("a repeat counted: %+v", l)
+	}
+	f.newRequest(f.m2, dbItem)
+	if l := f.ruleAlerts(f.f1, proto.RuleRequestBurst); len(l) != 1 || l[0].Count != 3 {
+		t.Fatalf("a third request: %+v", l)
+	}
+}
+
+// TestRequestsAgeOut (rule 1): requests older than the Window are not
+// counted: 2, then a third 61 minutes later, raise nothing (no tick runs
+// between: noteRequest drops them itself).
+func TestRequestsAgeOut(t *testing.T) {
+	f := settingsFx(t)
+	f.tighten(burst(3))
+	f.putItem(dbItem, "ops", items.TierStandard)
+	f.newRequest(f.m2, dbItem)
+	f.newRequest(f.m2, dbItem)
+	f.clk.Add(61 * time.Minute)
+	f.newRequest(f.m2, dbItem)
+	if l := f.ruleAlerts(f.f1, proto.RuleRequestBurst); len(l) != 0 {
+		t.Fatalf("requests out of the window counted: %+v", l)
+	}
+}
+
+// TestDenialsAgeOut (rule 4): denials older than the Window (7 days) are
+// not counted (no tick runs between).
+func TestDenialsAgeOut(t *testing.T) {
+	f := settingsFx(t)
+	f.putItem(dbItem, "ops", items.TierStandard)
+	rid := f.newRequest(f.m2, dbItem)
+	for _, admin := range []*identity.Identity{f.f1, f.m1} {
+		if perr := f.deny(admin, f.m2, rid, dbItem, "ops"); perr != nil {
+			t.Fatal(perr)
+		}
+	}
+	f.clk.Add(7*24*time.Hour + time.Minute)
+	f.newRequest(f.m2, dbItem)
+	if l := f.ruleAlerts(f.f1, proto.RuleAfterDenial); len(l) != 0 {
+		t.Fatalf("denials out of the window counted: %+v", l)
+	}
+}
+
+// TestReleaseHistoryCapped: a member's history holds at most
+// maxRelPerMember releases; a new one drops the oldest.
+func TestReleaseHistoryCapped(t *testing.T) {
+	f := settingsFx(t)
+	ver := f.putItem(dbItem, "ops", items.TierStandard)
+	g := f.longGrant(ver, f.clk.Now().Add(-time.Minute).Unix(), time.Hour)
+	f.s.mu.Lock()
+	l := make([]relRec, maxRelPerMember)
+	for i := range l {
+		l[i] = relRec{Grant: [16]byte{0xee}, V: 1, Scope: "ops", Time: f.clk.Now().Add(-time.Duration(maxRelPerMember-i) * time.Minute).Unix()}
+	}
+	second := l[1]
+	f.s.rel[kid(f.m2)] = l
+	f.s.mu.Unlock()
+	f.release(g)
+	f.s.mu.Lock()
+	defer f.s.mu.Unlock()
+	h := f.s.rel[kid(f.m2)]
+	if len(h) != maxRelPerMember || h[0] != second || h[len(h)-1].Grant != g {
+		t.Fatalf("%d releases, first %+v, last %+v", len(h), h[0], h[len(h)-1])
+	}
+}
+
 // TestHistoryReload (P6-23): after a restart, s.rel equals the live one,
 // and both drop what is older than RotationWindow.
 func TestHistoryReload(t *testing.T) {
@@ -378,14 +625,258 @@ func TestHistoryReload(t *testing.T) {
 	}
 }
 
+// refuse counts n refusals from src (an address).
+func (f *fx) refuse(src string, n int) {
+	a := netip.MustParseAddr(src)
+	for range n {
+		f.s.NoteRefusal(a, transport.RefuseKnock)
+	}
+}
+
+// refusalAlerts is the rule-5 alerts recorded from chain index from.
+func (f *fx) refusalAlerts(from uint64) []proto.Alert {
+	f.t.Helper()
+	var out []proto.Alert
+	for _, a := range f.alertRecs(from) {
+		if a.Rule == proto.RuleRefusedConnections {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// toBucket moves the clock to d before the next multiple of the rule-5
+// Window (10 minutes): a bucket boundary of the sliding window.
+func (f *fx) toBucket(d time.Duration) {
+	const w = 10 * time.Minute
+	now := f.clk.Now()
+	next := now.Truncate(w).Add(w)
+	if next.Add(-d).Before(now) {
+		next = next.Add(w)
+	}
+	f.clk.Add(next.Add(-d).Sub(now))
+}
+
+// TestRefusalSlidingWindow (rule 5, P6-12): N 10 within 10 minutes,
+// sliding. 6 refusals a minute before a bucket boundary and 6 a minute
+// after (12 within 2 minutes) raise one alert; 6 and 6 more than a window
+// apart, or 6 and 3 a minute apart, raise nothing.
+func TestRefusalSlidingWindow(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		gap    time.Duration
+		second int
+		raised bool
+	}{
+		{"across a boundary", 2 * time.Minute, 6, true},
+		{"a window apart", 12 * time.Minute, 6, false},
+		{"under N", 2 * time.Minute, 3, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := settingsFx(t)
+			f.tighten(func(rs []proto.RuleSetting) { rs[4].N = 10 })
+			from := f.s.ChainLen()
+			f.toBucket(time.Minute)
+			f.refuse("192.0.2.7", 6)
+			f.clk.Add(c.gap)
+			f.refuse("192.0.2.7", c.second)
+			f.s.tick(f.clk.Now())
+			l := f.refusalAlerts(from)
+			if !c.raised {
+				if len(l) != 0 {
+					t.Fatalf("raised: %+v", l)
+				}
+				return
+			}
+			if len(l) != 1 || l[0].Source != "192.0.2.7" || l[0].Count < 10 {
+				t.Fatalf("alerts %+v", l)
+			}
+		})
+	}
+}
+
+// TestRefusalIPv6Prefix (rule 5): refusals from 10 addresses of one IPv6
+// /64 count as one source, named by its /64; another /64 is another.
+func TestRefusalIPv6Prefix(t *testing.T) {
+	f := settingsFx(t)
+	f.tighten(func(rs []proto.RuleSetting) { rs[4].N = 10 })
+	from := f.s.ChainLen()
+	for i := range 10 {
+		f.refuse(fmt.Sprintf("2001:db8:0:1::%x", i+1), 1)
+	}
+	f.refuse("2001:db8:0:2::1", 9)
+	if n := f.s.RefusalSources(); n != 2 {
+		t.Fatalf("%d sources", n)
+	}
+	f.s.tick(f.clk.Now())
+	l := f.refusalAlerts(from)
+	if len(l) != 1 || l[0].Source != "2001:db8:0:1::/64" || l[0].Count != 10 {
+		t.Fatalf("alerts %+v", l)
+	}
+}
+
+// TestRefusalPutBack (rule 5): a due source the tick puts back is merged
+// with one counting again since (the counts summed), into one entry at
+// the front of the due list, ahead of one due since.
+func TestRefusalPutBack(t *testing.T) {
+	f := settingsFx(t)
+	f.tighten(func(rs []proto.RuleSetting) { rs[4].N = 10 })
+	f.refuse("192.0.2.1", 10)
+	due, lost := f.s.takeRefusals()
+	if len(due) != 1 || lost != 0 || f.s.RefusalSources() != 0 {
+		t.Fatalf("took %+v, lost %d, %d left", due, lost, f.s.RefusalSources())
+	}
+	f.refuse("192.0.2.1", 3)
+	f.refuse("192.0.2.2", 10)
+	f.s.returnRefusals(due)
+	if n := f.s.RefusalSources(); n != 2 {
+		t.Fatalf("%d sources after the put-back", n)
+	}
+	again, _ := f.s.takeRefusals()
+	want := []refDue{{src: netip.MustParseAddr("192.0.2.1"), count: 13}, {src: netip.MustParseAddr("192.0.2.2"), count: 10}}
+	if !slices.Equal(again, want) {
+		t.Fatalf("due after the put-back %+v, want %+v", again, want)
+	}
+}
+
+// TestRefusalPutBackLost (rule 5): a source put back into a full table of
+// due sources is lost, and summed in the next tick's aggregate alert.
+func TestRefusalPutBackLost(t *testing.T) {
+	f := settingsFx(t)
+	f.tighten(func(rs []proto.RuleSetting) { rs[4].N = 10 })
+	f.s.refMu.Lock()
+	f.s.ref.max = 2
+	f.s.refMu.Unlock()
+	from := f.s.ChainLen()
+	f.refuse("192.0.2.1", 10)
+	due, _ := f.s.takeRefusals()
+	f.refuse("192.0.2.2", 10)
+	f.refuse("192.0.2.3", 10)
+	f.s.returnRefusals(due)
+	f.s.refMu.Lock()
+	_, held := f.s.ref.bySrc[netip.MustParseAddr("192.0.2.1")]
+	n, lost := len(f.s.ref.bySrc), f.s.ref.lost
+	f.s.refMu.Unlock()
+	if held || n != 2 || lost != 1 {
+		t.Fatalf("put back into a full table: held %v, %d sources, %d lost", held, n, lost)
+	}
+	f.s.maxRefusalAlerts = 3
+	f.s.tick(f.clk.Now())
+	l := f.refusalAlerts(from)
+	if len(l) != 3 || l[0].Source != "" || l[0].Count != 1 || l[1].Source != "192.0.2.2" || l[2].Source != "192.0.2.3" {
+		t.Fatalf("alerts %+v", l)
+	}
+}
+
+// TestRefusalAggregate (rule 5, T7-5): once the rule's key share is full,
+// the sources with no key are summed into one alert a tick: "N sources
+// over threshold".
+func TestRefusalAggregate(t *testing.T) {
+	f := settingsFx(t)
+	f.tighten(func(rs []proto.RuleSetting) { rs[4].N = 10 })
+	f.s.alertKeysPerRule = 2
+	f.s.maxRefusalAlerts = 4
+	from := f.s.ChainLen()
+	for i := range 5 {
+		f.refuse(fmt.Sprintf("192.0.2.%d", i+1), 10)
+	}
+	f.s.tick(f.clk.Now())
+	l := f.refusalAlerts(from)
+	if len(l) != 3 || l[0].Source != "192.0.2.1" || l[1].Source != "192.0.2.2" || l[2].Source != "" || l[2].Count != 3 ||
+		!strings.HasPrefix(l[2].Note, "3 sources over threshold") {
+		t.Fatalf("first tick: %+v", l)
+	}
+	from = f.s.ChainLen()
+	for i := range 4 {
+		f.refuse(fmt.Sprintf("198.51.100.%d", i+1), 10)
+	}
+	f.s.tick(f.clk.Add(TickInterval))
+	if l := f.refusalAlerts(from); len(l) != 1 || l[0].Source != "" || l[0].Count != 4 {
+		t.Fatalf("second tick: %+v", l)
+	}
+	from = f.s.ChainLen()
+	f.s.tick(f.clk.Add(TickInterval))
+	if l := f.refusalAlerts(from); len(l) != 0 {
+		t.Fatalf("a quiet tick: %+v", l)
+	}
+}
+
+// TestRefusalBeforeGenesis (rule 5): before the team exists a source due
+// is dropped, with a log line.
+func TestRefusalBeforeGenesis(t *testing.T) {
+	f := newFx(t)
+	var mu sync.Mutex
+	var logs []string
+	f.logf = func(format string, a ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		logs = append(logs, fmt.Sprintf(format, a...))
+	}
+	f.reopen()
+	f.refuse("192.0.2.7", 50) // the default N
+	f.s.tick(f.clk.Now())
+	if n := f.s.RefusalSources(); n != 0 {
+		t.Fatalf("%d sources held", n)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.ContainsFunc(logs, func(l string) bool { return strings.Contains(l, "1 sources over the threshold before the team exists") }) {
+		t.Fatalf("not logged: %q", logs)
+	}
+}
+
+// TestRefusalConcurrentTick (rule 5; run with -race): NoteRefusal from
+// several goroutines while ticks take, alert on and put back sources.
+func TestRefusalConcurrentTick(t *testing.T) {
+	f := settingsFx(t)
+	f.tighten(func(rs []proto.RuleSetting) { rs[4].N = 10 })
+	f.s.refMu.Lock()
+	f.s.ref.max = 64
+	f.s.refMu.Unlock()
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for g := range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				// 8 sources each refused often, and a new one now and
+				// then (evicting the least recently refused).
+				src := netip.AddrFrom4([4]byte{10, byte(g), 0, byte(i % 8)})
+				if i%16 == 0 {
+					src = netip.AddrFrom4([4]byte{10, byte(g), byte(i >> 16), byte(i >> 8)})
+				}
+				f.s.NoteRefusal(src, transport.RefuseTLS)
+			}
+		}()
+	}
+	for range 20 {
+		f.s.tick(f.clk.Add(TickInterval))
+	}
+	close(stop)
+	wg.Wait()
+	f.s.tick(f.clk.Add(TickInterval))
+	if n := f.s.RefusalSources(); n > 64 {
+		t.Fatalf("%d sources held", n)
+	}
+	if len(f.refusalAlerts(0)) == 0 {
+		t.Fatal("no refusal alert")
+	}
+}
+
 // TestRefusalFloodBounded (Review Focus 2, F5, P6-12): 100 000 refusals
 // from 5000 sources (20 each, N lowered to 10) keep the table at
 // MaxRefusalSources. Each tick takes under 50 ms; each source alerted on
 // has its own alert (the cooldown key holds Source); each team admin holds
 // at most the held-alert cap (lowered to 16), and Dropped plus the held
 // ones account for every alert raised. Every source over N is accounted
-// for: raised, still due in the table, or counted in the first alert's
-// note (the 904 the full table lost).
+// for: raised, still due in the table, or summed in the first tick's
+// aggregate alert (the 904 the full table lost).
 func TestRefusalFloodBounded(t *testing.T) {
 	f := settingsFx(t)
 	f.tighten(func(rs []proto.RuleSetting) { rs[4].N = 10 })
@@ -403,6 +894,21 @@ func TestRefusalFloodBounded(t *testing.T) {
 		}
 	}
 	lost := sources - MaxRefusalSources
+	// The first tick walks all 4096 due sources under s.mu, one O(1)
+	// cooldown check each: that walk, with no alert budget (no signature,
+	// no write), takes under 50 ms on its own. The sources go back.
+	due, lostN := f.s.takeRefusals()
+	f.s.mu.Lock()
+	f.s.maxRefusalAlerts = 0
+	start := time.Now()
+	left := f.s.flushRefusals(f.clk.Now(), due, lostN)
+	walk := time.Since(start)
+	f.s.maxRefusalAlerts = MaxRefusalAlertsPerTick
+	f.s.mu.Unlock()
+	f.s.returnRefusals(left)
+	if len(left) != MaxRefusalSources || int(lostN) != lost || walk > 50*time.Millisecond {
+		t.Fatalf("the walk of %d due sources (%d lost) took %v; %d returned", len(due), lostN, walk, len(left))
+	}
 	// A tick signs and writes at most MaxRefusalAlertsPerTick alerts
 	// whatever the flood: its time is that of a quiet tick plus theirs.
 	// Under 50 ms (the median, so one slow disk write does not fail the
@@ -427,17 +933,18 @@ func TestRefusalFloodBounded(t *testing.T) {
 	if len(raised) != ticks*MaxRefusalAlertsPerTick {
 		t.Fatalf("%d alerts raised in %d ticks", len(raised), ticks)
 	}
+	sum := raised[0]
+	if want := fmt.Sprintf("%d sources over threshold", lost); sum.Source != "" || sum.Count != uint32(lost) || !strings.HasPrefix(sum.Note, want) {
+		t.Fatalf("first alert %+v, want the aggregate %q", sum, want)
+	}
 	srcs := map[string]bool{}
-	for _, a := range raised {
-		if srcs[a.Source] || a.Count != 20 || a.Scope != "" {
+	for _, a := range raised[1:] {
+		if a.Source == "" || srcs[a.Source] || a.Count != 20 || a.Scope != "" {
 			t.Fatalf("alert %+v", a)
 		}
 		srcs[a.Source] = true
 	}
-	if want := fmt.Sprintf("%d more alerts of this rule were counted, not sent", lost); !strings.Contains(raised[0].Note, want) {
-		t.Fatalf("first note %q, want %q", raised[0].Note, want)
-	}
-	if n := len(raised) + f.s.RefusalSources() + lost; n != sources {
+	if n := len(raised) - 1 + f.s.RefusalSources() + lost; n != sources {
 		t.Fatalf("accounted for %d of %d sources", n, sources)
 	}
 	// Only refusal alerts are evicted (the rule with the most waiting):

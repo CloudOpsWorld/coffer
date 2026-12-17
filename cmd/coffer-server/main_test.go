@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -21,6 +22,7 @@ import (
 	"coffer/internal/team/server"
 	tstore "coffer/internal/team/store"
 	"coffer/internal/team/teamlog"
+	"coffer/internal/team/transport"
 	"coffer/internal/team/wire"
 	"coffer/internal/team/witness"
 )
@@ -350,7 +352,9 @@ func TestServeWiresRefusals(t *testing.T) {
 	}
 	got := make(chan *server.Server, 1)
 	serveHook = func(s *server.Server) { got <- s }
-	t.Cleanup(func() { serveHook = nil })
+	refused := make(chan struct{}, 1)
+	refuseHook = func(netip.Addr, transport.RefuseStage) { refused <- struct{}{} }
+	t.Cleanup(func() { serveHook, refuseHook = nil, nil })
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- serve(ctx, dir, &syncBuf{}) }()
@@ -378,11 +382,12 @@ func TestServeWiresRefusals(t *testing.T) {
 	c.Write(bytes.Repeat([]byte{0x5a}, 96)) // a knock that does not check
 	c.SetReadDeadline(time.Now().Add(5 * time.Second))
 	io.Copy(io.Discard, c)
-	deadline := time.Now().Add(5 * time.Second)
-	for srv.RefusalSources() != 1 {
-		if time.Now().After(deadline) {
-			t.Fatalf("%d sources counted, want 1", srv.RefusalSources())
-		}
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-refused:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the refused knock was not reported")
+	}
+	if n := srv.RefusalSources(); n != 1 {
+		t.Fatalf("%d sources counted, want 1", n)
 	}
 }
