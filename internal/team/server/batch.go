@@ -29,8 +29,9 @@ import (
 // The batch itself (proto.AlertBatch: the alerts, High, Carried, the
 // rules' overflow counts) is kept by the server in its own file
 // (store.PutAlertBatch), written and synced before the record; the record
-// holds only High, Carried and the batch's SHA-256
-// (proto.AlertBatchRecord, 44 bytes). No one reads a batch through the
+// holds only High and the batch's commitment root (AlertBatch.Root,
+// T11-5) (proto.AlertBatchRecord, 40 bytes; Carried is in the batch's
+// salted rest). No one reads a batch through the
 // chain, so nothing a member or witness checks is lost; the leaf still
 // commits to the batch.
 //
@@ -55,9 +56,9 @@ import (
 //
 // The interval is the head interval, RepublishAfter: a batch lands in
 // the next co-signed head within one more interval. Its cost is one
-// chain record of 228 bytes (the header, the 44-byte body) and one
-// 32-byte leaf in memory per interval, 360 a day: about 83 KB of records
-// and 11.5 KB of leaves a day, 30 MB and 4.2 MB a year; plus one batch
+// chain record of 224 bytes (the header, the 40-byte body) and one
+// 32-byte leaf in memory per interval, 360 a day: about 81 KB of records
+// and 11.5 KB of leaves a day, 29 MB and 4.2 MB a year; plus one batch
 // file and delivered mark per interval (the file 14 bytes when empty,
 // about 600 bytes an alert, at most proto.MaxBodyAlertBatch, about
 // 2.4 MB), server-only, which a retention period may prune apart from the
