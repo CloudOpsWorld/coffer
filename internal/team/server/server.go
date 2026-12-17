@@ -223,9 +223,12 @@ type Server struct {
 	// setting applies; settingSeq each setting target's applied sequence;
 	// settingPend the settings waiting for a second signature, in memory
 	// only (settings.go; P6-22, P6-23: rebuilt from the store at load).
-	rules       map[uint8]proto.RuleSetting
-	settingSeq  map[settingTarget]uint64
-	settingPend map[settingTarget]*pendingSetting
+	rules      map[uint8]proto.RuleSetting
+	settingSeq map[settingTarget]uint64
+	// settingLogSize: each target's applied setting's LogSize (the floor
+	// of the next one's).
+	settingLogSize map[settingTarget]uint64
+	settingPend    map[settingTarget]*pendingSetting
 	// roles is when each key held each admin role, from the genesis
 	// (fed by the replay at load and by appendEntry): a setting's
 	// signers are judged at its LogSize on it.

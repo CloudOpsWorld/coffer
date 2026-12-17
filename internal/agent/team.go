@@ -103,6 +103,9 @@ type teamSession struct {
 	// (alertRulesSeenField): the high-water mark a served setting must not
 	// fall below (T6-1).
 	rulesSeen []byte
+	// rulesAudited (s.mu) is the last rollback a sync audited: a sync
+	// audits one only when it changes.
+	rulesAudited string
 	// persisted is a digest of the identity item's mutable fields as last
 	// written, and changed whether the vault needs saving after the last
 	// persist (B10): it wrote something, or an earlier write is not saved
@@ -1099,7 +1102,26 @@ func (s *Server) teamSyncNow(ctx context.Context, ts *teamSession, r *policy.Req
 			break
 		}
 	}
+	s.syncRules(ctx, ts, r)
 	return last, nil
+}
+
+// syncRules, after a sync, reads a team admin's thresholds: verified ones
+// newer than the high-water mark advance it, a rollback is audited
+// (once while it lasts). Best effort: a failure changes nothing.
+func (s *Server) syncRules(ctx context.Context, ts *teamSession, r *policy.Requester) {
+	st := ts.c.State()
+	if st == nil || !st.TeamAdmins[ts.c.Keys().KeyID()] {
+		return
+	}
+	s.lockMu()
+	closes := s.closes.Load()
+	s.mu.Unlock()
+	rv, err := s.alertRules(ctx, ts)
+	if err != nil {
+		return
+	}
+	_ = s.noteRules(ctx, ts, closes, r, rv, true)
 }
 
 // auditMissing audits each receipt a sync reported missing (P6-6: the
@@ -4623,6 +4645,8 @@ func (s *Server) alertRules(ctx context.Context, ts *teamSession) (*rulesView, e
 // built on anyway.
 func rulesRollback(seen *proto.Setting, seenBody []byte, applied *client.VerifiedSetting) string {
 	switch {
+	case applied != nil && applied.BelowFloor:
+		return applied.Reason
 	case seen == nil:
 		return ""
 	case applied == nil:
@@ -4636,6 +4660,8 @@ func rulesRollback(seen *proto.Setting, seenBody []byte, applied *client.Verifie
 		return fmt.Sprintf("the server holds seq %d; this computer verified seq %d", a.Seq, seen.Seq)
 	case a.Seq == seen.Seq && !bytes.Equal(applied.Body, seenBody):
 		return fmt.Sprintf("the server holds another setting at seq %d than the one this computer verified", a.Seq)
+	case a.LogSize < seen.LogSize:
+		return fmt.Sprintf("seq %d is signed at log size %d, before seq %d this computer verified (log size %d)", a.Seq, a.LogSize, seen.Seq, seen.LogSize)
 	}
 	for i, r := range a.Rules {
 		if i < len(seen.Rules) && !proto.MoreSensitive(seen.Rules[i], r) {
@@ -4646,15 +4672,23 @@ func rulesRollback(seen *proto.Setting, seenBody []byte, applied *client.Verifie
 }
 
 // noteRules records what alertRules found: a rollback is audited
-// (team-sync, decision rollback); a newer verified setting becomes the
-// high-water mark, persisted and saved (unless a newer one already is).
-func (s *Server) noteRules(ts *teamSession, closes uint64, r policy.Requester, rv *rulesView) error {
+// (team-sync, decision rollback), by an op's real run (never its
+// preview) and by a sync when it differs from the last a sync audited;
+// a newer verified setting becomes the high-water mark, persisted and
+// saved (unless a newer one already is).
+func (s *Server) noteRules(ctx context.Context, ts *teamSession, closes uint64, r *policy.Requester, rv *rulesView, sync bool) error {
 	if rv.rollback == "" && rv.advance == nil {
 		return nil
 	}
 	return s.teamCommit(ts, closes, func(v *vault.Vault) error {
 		if rv.rollback != "" {
-			e := event(audit.KindTeamSync, &r)
+			if ctx.Value(previewKey{}) != nil || sync && ts.rulesAudited == rv.rollback {
+				return nil
+			}
+			if sync {
+				ts.rulesAudited = rv.rollback
+			}
+			e := event(audit.KindTeamSync, r)
 			e.Item, e.Decision = "team alert thresholds", "rollback"
 			e.Method = hw.CleanText("team-alert-rules: " + rv.rollback)
 			return s.appendKeyed(e)
@@ -4782,7 +4816,7 @@ func (s *Server) opTeamAlertRules(ctx context.Context, r policy.Requester, q *Re
 	if err != nil {
 		return teamFail(err)
 	}
-	if err := s.noteRules(ts, closes, r, rv); err != nil {
+	if err := s.noteRules(ctx, ts, closes, &r, rv, false); err != nil {
 		return teamFail(err)
 	}
 	applied, pending := rv.applied, rv.pending
@@ -4873,7 +4907,7 @@ func (s *Server) opTeamAlertRulesSet(ctx context.Context, r policy.Requester, q 
 	if err != nil {
 		return teamFail(err)
 	}
-	if err := s.noteRules(ts, closes, r, rv); err != nil {
+	if err := s.noteRules(ctx, ts, closes, &r, rv, false); err != nil {
 		return teamFail(err)
 	}
 	cur, seq, baseNote, err := rulesBase(rv)

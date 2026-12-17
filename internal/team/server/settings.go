@@ -39,10 +39,16 @@ import (
 // waits.
 //
 // An eligible admin's setting that is refused, for any reason but a
-// storage error, is alerted to the other team admins (setting-changed,
-// its subject the signer: never alerted to, nor read by, the signer),
-// with the alert's chain record, at most one per signer per
-// AlertCooldown. Unmarking a decoy is alerted to the team admins.
+// storage error or a decoy item that does not exist in the scope (a name
+// the signer chooses, so never alerted), is alerted to the other team
+// admins (setting-changed, its subject the signer: never alerted to, nor
+// read by, the signer; no item, the item's id in the note), with the
+// alert's chain record, at most one per signer per AlertCooldown (the
+// cooldown is keyed on the signer alone). Unmarking a decoy is alerted
+// to the team admins.
+//
+// A setting's LogSize is at least the one of the last setting applied to
+// its target: a signature cannot be backdated past it.
 const (
 	// MaxPendingSettings caps the decoy marks waiting for a signature in
 	// the team, MaxPendingSettingsPerScope those of one scope, and
@@ -98,6 +104,7 @@ func (s *Server) loadSettings() error {
 		s.rules[r.Rule] = r
 	}
 	s.settingSeq = make(map[settingTarget]uint64)
+	s.settingLogSize = make(map[settingTarget]uint64)
 	s.settingPend = make(map[settingTarget]*pendingSetting)
 	for _, kind := range []uint8{proto.SettingDecoy, proto.SettingAlertRules} {
 		for _, ss := range s.st.Settings(kind) {
@@ -106,6 +113,7 @@ func (s *Server) loadSettings() error {
 				return err
 			}
 			s.settingSeq[targetOf(set)] = set.Seq
+			s.settingLogSize[targetOf(set)] = set.LogSize
 			if kind == proto.SettingAlertRules {
 				for _, r := range set.Rules {
 					s.rules[r.Rule] = r
@@ -266,6 +274,13 @@ func (s *Server) postSetting(ss *session, body []byte, now time.Time) ([]byte, *
 		}
 		return nil, proto.Errf(proto.CodeNotAdmin, "setting: alert thresholds need team admins")
 	}
+	if set.Kind == proto.SettingDecoy {
+		// Its admins are the scope's: the scope must be the item's own.
+		// Not alerted: the item is the signer's choice.
+		if ver, ok := s.currentVersion(set.Item); !ok || ver.Scope != set.Scope {
+			return nil, proto.Errf(proto.CodeNotFound, "setting: no such item in scope %q", set.Scope)
+		}
+	}
 	out, perr := s.postAdminSetting(ss, sg, set, now)
 	if perr != nil && perr.Code != proto.CodeInternal {
 		s.settingRefused(ss.id, set, perr)
@@ -285,13 +300,10 @@ func (s *Server) postAdminSetting(ss *session, sg wire.Signed, set proto.Setting
 		}
 		return nil, proto.Errf(proto.CodeNotAdmin, "setting: not an eligible admin at log size %d", set.LogSize)
 	}
-	if set.Kind == proto.SettingDecoy {
-		// Its admins are the scope's: the scope must be the item's own.
-		if ver, ok := s.currentVersion(set.Item); !ok || ver.Scope != set.Scope {
-			return nil, proto.Errf(proto.CodeNotFound, "setting: no such item in scope %q", set.Scope)
-		}
-	}
 	t := targetOf(set)
+	if last := s.settingLogSize[t]; set.LogSize < last {
+		return nil, proto.Errf(proto.CodeRefused, "setting: signed at log size %d, before the last applied one (%d); sign it again at the current head", set.LogSize, last)
+	}
 	if next := s.settingSeq[t] + 1; set.Seq != next {
 		return nil, proto.Errf(proto.CodeRefused, "setting: sequence %d, the next one is %d (an applied or skipped sequence is refused)", set.Seq, next)
 	}
@@ -365,19 +377,21 @@ func (s *Server) decoyRoom(scope string, signer [32]byte) *proto.Error {
 // settingRefused alerts the other team admins that an eligible admin's
 // setting was refused (perr): setting-changed with the signer as its
 // subject (so the signer is neither alerted nor reads its record), scope
-// "" (team admins only, a decoy mark's too), with cooldown (one per
-// signer and item per AlertCooldown, the rest counted). Its chain record
+// "" (team admins only, a decoy mark's too), no item (the item's id is
+// in the note), so the cooldown is keyed on the signer alone: one per
+// signer per AlertCooldown, the rest counted. Its chain record
 // (KindAlert) is the record of the refusal. Call with s.mu held.
 func (s *Server) settingRefused(signer [32]byte, set proto.Setting, perr *proto.Error) {
 	what := "alert thresholds"
 	if set.Kind == proto.SettingDecoy {
-		what = fmt.Sprintf("decoy mark in scope %q", set.Scope)
+		verb := "mark"
 		if !set.Decoy {
-			what = fmt.Sprintf("decoy unmark in scope %q", set.Scope)
+			verb = "unmark"
 		}
+		what = fmt.Sprintf("decoy %s of item %x in scope %q", verb, set.Item, set.Scope)
 	}
-	s.raise(proto.Alert{Rule: proto.RuleSettingChanged, Subject: signer, Item: set.Item,
-		Note: fmt.Sprintf("refused seq %d %s: %s", set.Seq, what, perr.Msg)}, true)
+	s.raise(proto.Alert{Rule: proto.RuleSettingChanged, Subject: signer,
+		Note: fmt.Sprintf("refused seq %d %s (may be a race): %s", set.Seq, what, perr.Msg)}, true)
 }
 
 // checkChange refuses a setting that changes nothing, and (P6-9) a rules
@@ -435,6 +449,7 @@ func (s *Server) applySetting(actor [32]byte, set proto.Setting, body []byte, si
 		return internal("setting", err)
 	}
 	s.settingSeq[t] = set.Seq
+	s.settingLogSize[t] = set.LogSize
 	if set.Kind != proto.SettingAlertRules {
 		// Decoy marks take effect in Task 8. Unmarking one weakens
 		// detection: the team admins are told (scope "": not the

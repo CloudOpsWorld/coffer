@@ -243,6 +243,29 @@ func TestSettingsSurviveTurnover(t *testing.T) {
 			t.Errorf("%s: %+v", name, v)
 		}
 	}
+	// N2: thresholds looser than the defaults, signed at a log size where
+	// both signers were team admins (alice, since removed, and bob): a
+	// dishonest server serving them to a client is refused (BelowFloor).
+	loose := rulesSetting(3, 30)
+	loose.TeamID, loose.LogSize = tm.teamID, early
+	lb := loose.Marshal()
+	edit = func(l *proto.SettingList) {
+		l.Entries = []proto.SettingEntry{{Body: lb, Sigs: sortedSigs(
+			wire.Sign(tm.ids["alice"].Sign, proto.DomainSetting, lb), wire.Sign(tm.ids["bob"].Sign, proto.DomainSetting, lb))}}
+	}
+	if v := appliedRules(t, bob); !v.Unverified || !v.BelowFloor || !strings.Contains(v.Reason, "request-burst is looser than its default") {
+		t.Fatalf("looser than the defaults: %+v", v)
+	}
+	fine := loose
+	fine.Rules = rulesSetting(3, 8).Rules
+	fb := fine.Marshal()
+	edit = func(l *proto.SettingList) {
+		l.Entries = []proto.SettingEntry{{Body: fb, Sigs: sortedSigs(
+			wire.Sign(tm.ids["alice"].Sign, proto.DomainSetting, fb), wire.Sign(tm.ids["bob"].Sign, proto.DomainSetting, fb))}}
+	}
+	if v := appliedRules(t, bob); v.Unverified {
+		t.Fatalf("the same signers, stricter than the defaults: %+v", v)
+	}
 	edit = nil
 
 	// The roles forgotten (a state loaded without its history): the

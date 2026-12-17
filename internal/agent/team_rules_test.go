@@ -139,6 +139,17 @@ func TestAgentAlertRulesRollback(t *testing.T) {
 	d.mu.Lock()
 	d.replay = old
 	d.mu.Unlock()
+	// N3: the CLI's preview of a change does not audit the rollback; the
+	// real run does.
+	rollbacks := func() int { return len(eventsOf(w.eventsLocked("alice"), audit.KindTeamSync, "rollback")) }
+	before := rollbacks()
+	if _, err := w.cl["alice"].Team("team-preview", map[string]string{"op": "team-alert-rules-set", "rule": "request-burst", "n": "8"}, nil, nil); err == nil ||
+		!strings.Contains(err.Error(), "rolled back") {
+		t.Fatalf("preview of a change on a rollback: %v", err)
+	}
+	if rollbacks() != before {
+		t.Fatal("the preview audited the rollback")
+	}
 	for range 2 {
 		var info AlertRulesInfo
 		w.do("alice", "team-alert-rules", nil, nil, &info)
@@ -159,6 +170,41 @@ func TestAgentAlertRulesRollback(t *testing.T) {
 		}
 		w.relock("alice") // the high-water mark is kept in the vault
 		w.sync("alice")
+	}
+}
+
+// TestAgentRulesMarkOnSync (N2): the high-water mark advances on a sync
+// whenever the thresholds verify, not only when the member runs a
+// thresholds command; a rollback a sync sees is audited once while it
+// lasts.
+func TestAgentRulesMarkOnSync(t *testing.T) {
+	w := newTeamWorld(t)
+	d := &settingsDial{}
+	w.dials["bob"] = d.dial
+	w.found()
+	w.tighten("alice", "bob", map[string]string{"rule": "request-burst", "n": "10"})
+	if w.session("bob").rulesSeen != nil {
+		t.Fatal("a mark before bob saw the applied thresholds")
+	}
+	w.sync("bob")
+	d.mu.Lock()
+	old := d.last
+	d.mu.Unlock()
+	if seen, err := proto.UnmarshalSetting(w.session("bob").rulesSeen); err != nil || seen.Seq != 1 {
+		t.Fatalf("bob's mark after a sync: %+v %v", seen, err)
+	}
+	w.tighten("alice", "bob", map[string]string{"rule": "request-burst", "n": "9"})
+	w.sync("bob")
+	if seen, err := proto.UnmarshalSetting(w.session("bob").rulesSeen); err != nil || seen.Seq != 2 {
+		t.Fatalf("bob's mark after the next: %+v %v", seen, err)
+	}
+	d.mu.Lock()
+	d.replay = old
+	d.mu.Unlock()
+	w.sync("bob")
+	w.sync("bob")
+	if evs := eventsOf(w.eventsLocked("bob"), audit.KindTeamSync, "rollback"); len(evs) != 1 {
+		t.Fatalf("rollback audits by two syncs: %+v", evs)
 	}
 }
 
@@ -208,6 +254,16 @@ func TestRulesBase(t *testing.T) {
 		if _, _, _, err := rulesBase(c.rv); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: %v, want %q", name, err, c.want)
 		}
+	}
+	floor := *verified
+	floor.Unverified, floor.BelowFloor, floor.Reason = true, true, "request-burst is looser than its default"
+	if r := rulesRollback(nil, nil, &floor); r != floor.Reason {
+		t.Fatalf("below the floor, no mark: %q", r)
+	}
+	back := *verified
+	back.Setting.Seq, back.Setting.LogSize = 4, 4
+	if r := rulesRollback(&seen, seenBody, &back); !strings.Contains(r, "signed at log size 4, before seq 3") {
+		t.Fatalf("backdated past the mark: %q", r)
 	}
 	other := *verified
 	other.Body = append(slices.Clone(seenBody[:len(seenBody)-1]), seenBody[len(seenBody)-1]^1)

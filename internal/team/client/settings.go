@@ -28,6 +28,7 @@ type VerifiedSetting struct {
 	Pending    bool
 	Unverified bool
 	NoHistory  bool
+	BelowFloor bool // Unverified: thresholds looser than the defaults (never legitimate before plan 4)
 	Reason     string
 }
 
@@ -121,7 +122,8 @@ func (c *Client) Settings(ctx context.Context, kind uint8, scope string) ([]Veri
 // scope for a decoy mark), and, for a waiting one, still eligible on st;
 // an applied entry has proto.SettingSigners of them, a pending one
 // fewer. An applied setting stays verified when a signer is demoted or
-// removed later. A LogSize roles does not cover: NoHistory.
+// removed later. A LogSize roles does not cover: NoHistory. Thresholds
+// with any rule looser than its default: BelowFloor.
 func (c *Client) verifySetting(st *teamlog.State, roles *teamlog.RoleHistory, q proto.SettingsReq, e proto.SettingEntry) VerifiedSetting {
 	v := VerifiedSetting{Body: e.Body, Pending: e.Pending}
 	bad := func(format string, a ...any) VerifiedSetting {
@@ -140,6 +142,18 @@ func (c *Client) verifySetting(st *teamlog.State, roles *teamlog.RoleHistory, q 
 		return bad("a setting of another kind or scope than asked for")
 	case set.LogSize > st.Seq:
 		return bad("signed at log size %d, past this computer's verified log (%d): sync and look again", set.LogSize, st.Seq)
+	}
+	if set.Kind == proto.SettingAlertRules {
+		// The floor (P6-9): until plan 4 thresholds only tighten from the
+		// defaults, so a looser one is never genuine, whoever signed it
+		// (two keys once admins, signing with an old LogSize).
+		for i, r := range set.Rules {
+			if d := proto.DefaultRules()[i]; !proto.MoreSensitive(d, r) {
+				v = bad("%s is looser than its default (thresholds only tighten until plan 4)", proto.RuleName(r.Rule))
+				v.BelowFloor = true
+				return v
+			}
+		}
 	}
 	known := roles.Covers(set.LogSize)
 	for _, sg := range e.Sigs {

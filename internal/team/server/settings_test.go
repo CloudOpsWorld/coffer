@@ -1,7 +1,9 @@
 package server
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -243,14 +245,16 @@ func TestSettingDemotedAdmin(t *testing.T) {
 		t.Fatalf("applied with %+v", l)
 	}
 	// f1, demoted at the co-signed head, promoted again by an entry not
-	// co-signed yet: its signature at log size 1, where it was an admin,
-	// does not count until a head covers the promotion.
+	// co-signed yet: its signature at st's log size, where it was an
+	// admin, does not count until a head covers the promotion.
 	h = f.header()
 	h.Proposer = kid(f.f2)
 	f.apply(mkEntry(teamlog.KindTeamAdminAdd, teamlog.TeamAdminChange{Header: h, Key: kid(f.f1)}.Marshal(), f.f2, f.m2))
-	f.wantRefused(f.f1, rulesAt(2, burst(9)), proto.CodeNotAdmin)
+	again := rulesAt(2, burst(9))
+	again.LogSize = st.LogSize
+	f.wantRefused(f.f1, again, proto.CodeNotAdmin)
 	f.publish()
-	f.wantResult(f.f1, rulesAt(2, burst(9)), false, 1)
+	f.wantResult(f.f1, again, false, 1)
 }
 
 // TestSettingLogSize (T6-1): a setting is signed at a log size no later
@@ -286,11 +290,19 @@ func TestSettingLogSize(t *testing.T) {
 	f.s.roles = teamlog.RoleHistory{}
 	f.s.mu.Unlock()
 	next := rulesAt(2, burst(9))
-	if perr := f.wantRefused(f.f1, next, proto.CodeRefused); !strings.Contains(perr.Msg, "no roles known at log size 1") {
+	next.LogSize = st.LogSize
+	if perr := f.wantRefused(f.f1, next, proto.CodeRefused); !strings.Contains(perr.Msg, "no roles known at log size") {
 		t.Fatalf("an uncovered size: %q", perr.Msg)
 	}
 	f.reopen()
 	f.publish()
+	// N2: the applied setting's log size is the floor of the next one's,
+	// also after a restart.
+	back := next
+	back.LogSize = st.LogSize - 1
+	if perr := f.wantRefused(f.f1, back, proto.CodeRefused); !strings.Contains(perr.Msg, "before the last applied one") {
+		t.Fatalf("an older log size: %q", perr.Msg)
+	}
 	f.wantResult(f.f1, next, false, 1)
 }
 
@@ -523,7 +535,7 @@ func TestSettingRefusedAlerted(t *testing.T) {
 	f.wantRefused(f.f1, rulesAt(1, burst(21)), proto.CodeNotImplemented)
 	l := f.alertsOf(f.f2)
 	if len(l) != 1 || l[0].Rule != proto.RuleSettingChanged || l[0].Subject != kid(f.f1) || l[0].Scope != "" ||
-		!strings.HasPrefix(l[0].Note, "refused seq 1 alert thresholds: ") || !strings.Contains(l[0].Note, "loosening") {
+		!strings.HasPrefix(l[0].Note, "refused seq 1 alert thresholds (may be a race): ") || !strings.Contains(l[0].Note, "loosening") {
 		t.Fatalf("f2's alerts %+v", l)
 	}
 	for _, id := range []*identity.Identity{f.f1, f.m1, f.m2} {
@@ -559,9 +571,17 @@ func TestSettingRefusedAlerted(t *testing.T) {
 	if l := f.alertsOf(f.f1); len(l) != 0 {
 		t.Fatalf("f1's alerts after a non-admin's refusal: %+v", l)
 	}
-	// Another refusal (a decoy mark of no such item) by f2: f1 is told.
+	// A decoy mark of no such item (a name the signer chooses): refused,
+	// not alerted. Another refusal by f2 (an unmark of an item not
+	// marked): f1 is told, with the item's id in the note, no item.
 	f.wantRefused(f.f2, f.decoyAt(1, "ops", [16]byte{0xee}, true), proto.CodeNotFound)
-	if l := f.alertsOf(f.f1); len(l) != 1 || l[0].Subject != kid(f.f2) || !strings.Contains(l[0].Note, `decoy mark in scope "ops"`) {
+	if l := f.alertsOf(f.f1); len(l) != 0 {
+		t.Fatalf("a decoy of no such item alerted: %+v", l)
+	}
+	item := f.putItem([16]byte{0xbe}, "ops", items.TierStandard).Version.ItemID
+	f.wantRefused(f.f2, f.decoyAt(1, "ops", item, false), proto.CodeRefused) // changes nothing
+	if l := f.alertsOf(f.f1); len(l) != 1 || l[0].Subject != kid(f.f2) || l[0].Item != ([16]byte{}) ||
+		!strings.Contains(l[0].Note, fmt.Sprintf(`decoy unmark of item %x in scope "ops"`, item)) {
 		t.Fatalf("f1's alerts %+v", l)
 	}
 	if l := f.alertsOf(f.m1); len(l) != 0 {
@@ -598,5 +618,32 @@ func TestDecoyUnmarkAlerted(t *testing.T) {
 		if l := f.alertsOf(id); len(l) != 0 {
 			t.Fatalf("an unmark alerted %x: %+v", kid(id), l)
 		}
+	}
+}
+
+// TestSettingRefusedNoFlood (N1): one admin's refused settings naming
+// many items, existing or not, alert the other team admins at most once
+// per AlertCooldown: the cooldown is keyed on the signer alone.
+func TestSettingRefusedNoFlood(t *testing.T) {
+	f := settingsFx(t)
+	var real [][16]byte
+	for i := range 10 {
+		real = append(real, f.putItem([16]byte{0xc0, byte(i)}, "ops", items.TierStandard).Version.ItemID)
+	}
+	for i := range 50 {
+		var item [16]byte
+		if _, err := rand.Read(item[:]); err != nil {
+			t.Fatal(err)
+		}
+		f.wantRefused(f.m1, f.decoyAt(1, "ops", item, true), proto.CodeNotFound)
+		f.wantRefused(f.m1, f.decoyAt(1, "ops", real[i%len(real)], false), proto.CodeRefused) // changes nothing
+	}
+	if l := f.alertsOf(f.f1); len(l) != 1 || l[0].Subject != kid(f.m1) {
+		t.Fatalf("alerts after 100 refusals in one window: %d %+v", len(l), l)
+	}
+	f.clk.Add(AlertCooldown)
+	f.wantRefused(f.m1, f.decoyAt(1, "ops", real[0], false), proto.CodeRefused)
+	if l := f.alertsOf(f.f1); len(l) != 2 || l[1].Suppressed == 0 {
+		t.Fatalf("alerts in the next window: %+v", l)
 	}
 }
