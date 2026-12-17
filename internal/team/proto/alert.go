@@ -186,7 +186,8 @@ const MaxBatchDecoys = 4096
 const MaxBatchAlerts = AlertBatchSlots + MaxBatchDecoys
 
 // MaxBodyAlertBatch caps an encoded AlertBatch (about 2.4 MB).
-const MaxBodyAlertBatch = 8 + 4 + 8 + 2 + MaxBatchAlerts*(4+MaxAlertSize) + 1 + int(RuleLast)*(1+4)
+const MaxBodyAlertBatch = 8 + 4 + 8 + 2 + MaxBatchAlerts*(4+MaxAlertSize) + 1 + int(RuleLast)*(1+4) +
+	1 + AlertBatchSlots*(2+1+MaxBadSigners*32)
 
 // AlertBatch is the alerts about members the server sends in one batch
 // interval (P6-8 as amended), each as raised (Dropped 0, Chain the
@@ -204,19 +205,30 @@ const MaxBodyAlertBatch = 8 + 4 + 8 + 2 + MaxBatchAlerts*(4+MaxAlertSize) + 1 + 
 // alerts waited for the next batch when this one was full. Overflow is,
 // by rule, the alerts only counted so far (a full queue, or no cooldown
 // key left) and not yet named in a sent alert's note.
+//
+// Exclude is, by alert (nil, or one entry per alert), the members the
+// alert must not reach besides its subject: a bad-wrap report's named
+// signers (review I1), in full, so that a batch mailed again at load
+// keeps them from it exactly. At most AlertBatchSlots alerts have any,
+// each at most MaxBadSigners, distinct and non-zero. The batch body is
+// the server's own: it is never served.
 type AlertBatch struct {
 	High     uint64
 	Carried  uint32
 	Log      uint64
 	Alerts   []Alert
 	Overflow map[uint8]uint32
+	Exclude  [][][32]byte
 }
 
 // Marshal is U64 high ‖ U32 carried ‖ U64 log ‖ U16 n ‖ n × Bytes(alert) ‖ U8 m ‖
-// m × (U8 rule ‖ U32 count), the rules ascending and each count non-zero.
-// It panics past MaxBatchAlerts alerts (the server never builds one).
+// m × (U8 rule ‖ U32 count), the rules ascending and each count non-zero ‖
+// U8 x ‖ x × (U16 alert index ‖ U8 k ‖ k × 32-byte id), the indexes
+// ascending, each with a non-empty Exclude. It panics past MaxBatchAlerts
+// alerts, or past AlertBatchSlots alerts with exclusions or
+// MaxBadSigners in one (the server never builds one).
 func (b AlertBatch) Marshal() []byte {
-	if len(b.Alerts) > MaxBatchAlerts {
+	if len(b.Alerts) > MaxBatchAlerts || (b.Exclude != nil && len(b.Exclude) != len(b.Alerts)) {
 		panic("proto: alert batch over its slots")
 	}
 	var e wire.Enc
@@ -238,6 +250,26 @@ func (b AlertBatch) Marshal() []byte {
 	for _, r := range rules {
 		e.U8(r)
 		e.U32(b.Overflow[r])
+	}
+	var with []int
+	for i, ex := range b.Exclude {
+		if len(ex) > MaxBadSigners {
+			panic("proto: alert batch exclusions over their cap")
+		}
+		if len(ex) > 0 {
+			with = append(with, i)
+		}
+	}
+	if len(with) > AlertBatchSlots {
+		panic("proto: alert batch exclusions over their slots")
+	}
+	e.U8(uint8(len(with)))
+	for _, i := range with {
+		e.U16(uint16(i))
+		e.U8(uint8(len(b.Exclude[i])))
+		for _, id := range b.Exclude[i] {
+			e.Fixed(id[:])
+		}
 	}
 	return e.Out()
 }
@@ -281,6 +313,35 @@ func UnmarshalAlertBatch(b []byte) (AlertBatch, error) {
 			out.Overflow = make(map[uint8]uint32)
 		}
 		out.Overflow[r], last = c, r
+	}
+	x := int(d.U8())
+	if x > AlertBatchSlots {
+		return AlertBatch{}, fmt.Errorf("alert batch: %d alerts with exclusions", x)
+	}
+	prev := -1
+	for range x {
+		i, k := int(d.U16()), int(d.U8())
+		if d.Err() != nil {
+			return AlertBatch{}, d.Err()
+		}
+		if i <= prev || i >= n || k == 0 || k > MaxBadSigners {
+			return AlertBatch{}, fmt.Errorf("alert batch: exclusions of alert %d (%d ids)", i, k)
+		}
+		if out.Exclude == nil {
+			out.Exclude = make([][][32]byte, n)
+		}
+		for range k {
+			var id [32]byte
+			copy(id[:], d.Fixed(32))
+			if d.Err() != nil {
+				return AlertBatch{}, d.Err()
+			}
+			if id == ([32]byte{}) || slices.Contains(out.Exclude[i], id) {
+				return AlertBatch{}, fmt.Errorf("alert batch: exclusions of alert %d", i)
+			}
+			out.Exclude[i] = append(out.Exclude[i], id)
+		}
+		prev = i
 	}
 	if err := d.Done(); err != nil {
 		return AlertBatch{}, err

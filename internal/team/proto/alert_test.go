@@ -2,6 +2,7 @@ package proto
 
 import (
 	"maps"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -101,8 +102,17 @@ func TestAlertBatch(t *testing.T) {
 	for r := RuleRequestBurst; r <= RuleLast; r++ {
 		all[r] = uint32(r) * 1000
 	}
+	// The most exclusions: AlertBatchSlots alerts, MaxBadSigners each.
+	fullEx := make([][][32]byte, MaxBatchAlerts)
+	for i := range AlertBatchSlots {
+		for j := range MaxBadSigners {
+			fullEx[MaxBatchDecoys+i] = append(fullEx[MaxBatchDecoys+i], [32]byte{byte(i + 1), byte(j + 1)})
+		}
+	}
+	someEx := [][][32]byte{nil, {{1}, {2}}}
 	for _, b := range []AlertBatch{{}, {High: 7, Carried: 2, Log: 4, Alerts: []Alert{testAlert(), {Rule: RuleDecoy}}, Overflow: map[uint8]uint32{2: 3}},
-		{High: 9, Carried: 1 << 20, Alerts: full, Overflow: all}} {
+		{High: 7, Alerts: []Alert{testAlert(), testAlert()}, Exclude: someEx},
+		{High: 9, Carried: 1 << 20, Alerts: full, Overflow: all, Exclude: fullEx}} {
 		enc := b.Marshal()
 		if len(enc) > MaxBodyAlertBatch {
 			t.Fatalf("%d bytes > MaxBodyAlertBatch %d", len(enc), MaxBodyAlertBatch)
@@ -115,13 +125,40 @@ func TestAlertBatch(t *testing.T) {
 			if got.Alerts[i] != b.Alerts[i] {
 				t.Fatalf("alert %d: %+v", i, got.Alerts[i])
 			}
+			var want, have [][32]byte
+			if b.Exclude != nil {
+				want = b.Exclude[i]
+			}
+			if got.Exclude != nil {
+				have = got.Exclude[i]
+			}
+			if !slices.Equal(want, have) {
+				t.Fatalf("alert %d's exclusions: %x, want %x", i, have, want)
+			}
 		}
 	}
-	if len((AlertBatch{High: 9, Carried: 1 << 20, Alerts: full, Overflow: all}).Marshal()) != MaxBodyAlertBatch {
+	if len((AlertBatch{High: 9, Carried: 1 << 20, Alerts: full, Overflow: all, Exclude: fullEx}).Marshal()) != MaxBodyAlertBatch {
 		t.Fatal("MaxBodyAlertBatch is not the largest batch")
 	}
+	exGood := AlertBatch{Alerts: []Alert{testAlert(), testAlert()}, Exclude: [][][32]byte{{{1}}, {{2}}}}.Marshal()
+	exEnd := len(exGood) // ... ‖ U8 2 ‖ U16 0 ‖ U8 1 ‖ id ‖ U16 1 ‖ U8 1 ‖ id
+	for name, mk := range map[string]func() []byte{
+		"exclusions unsorted": func() []byte { b := append([]byte{}, exGood...); b[exEnd-34] = 0; return b },
+		"no ids":              func() []byte { b := append([]byte{}, exGood...); b[exEnd-33] = 0; return b },
+		"zero id":             func() []byte { b := append([]byte{}, exGood...); b[exEnd-32] = 0; return b },
+		"index past":          func() []byte { b := append([]byte{}, exGood...); b[exEnd-34] = 2; return b },
+		"too many ids": func() []byte {
+			b := append([]byte{}, exGood...)
+			b[exEnd-33] = MaxBadSigners + 1
+			return b
+		},
+	} {
+		if _, err := UnmarshalAlertBatch(mk()); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
 	good := AlertBatch{High: 1, Alerts: []Alert{testAlert()}, Overflow: map[uint8]uint32{2: 1, 4: 1}}.Marshal()
-	end := len(good)
+	end := len(good) - 1 // the overflow ends before the (empty) exclusions
 	for name, mk := range map[string]func() []byte{
 		"count past": func() []byte {
 			b := append([]byte{}, good...)
@@ -135,7 +172,7 @@ func TestAlertBatch(t *testing.T) {
 		"repeated rule":  func() []byte { b := append([]byte{}, good...); b[end-5] = 2; return b },
 		"zero count":     func() []byte { b := append([]byte{}, good...); b[end-1] = 0; return b },
 		"trailing":       func() []byte { return append(append([]byte{}, good...), 0) },
-		"truncated":      func() []byte { return good[:end-1] },
+		"truncated":      func() []byte { return good[:end] },
 		"over the bound": func() []byte { return make([]byte, MaxBodyAlertBatch+1) },
 	} {
 		if _, err := UnmarshalAlertBatch(mk()); err == nil {

@@ -44,7 +44,9 @@ type chainIndex struct {
 	// lastAlerts is the latest batch's alerts, batchErr why its file
 	// could not be used (lost, changed: checkLastBatch).
 	lastAlerts []proto.Alert
-	batchErr   error
+	// lastExclude is their exclusions (nil, or one per alert).
+	lastExclude [][][32]byte
+	batchErr    error
 }
 
 // memberV names one version of an item a member touched.
@@ -156,7 +158,7 @@ func (s *Server) loadChain() error {
 			}
 		}
 		if x.batchErr == nil {
-			x.batchLog, x.batchLogOK, x.lastAlerts = ab.Log, x.lastHighOK, ab.Alerts
+			x.batchLog, x.batchLogOK, x.lastAlerts, x.lastExclude = ab.Log, x.lastHighOK, ab.Alerts, ab.Exclude
 		}
 	}
 	return nil

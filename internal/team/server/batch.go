@@ -110,7 +110,7 @@ func sameAlert(a, b proto.Alert) bool {
 // repeat of a waiting alert adds its Count (at least 1) and Suppressed to
 // it, keeping the earliest time and src; past maxAlertQueue it is only
 // counted in its rule's overflow. ex is who it must not reach besides
-// its subject; a merged repeat keeps both's. Call with s.mu held.
+// its subject: a repeat is one with the same ex. Call with s.mu held.
 func (s *Server) queueAlert(a proto.Alert, src uint64, ex alertExclude) {
 	if a.Rule == proto.RuleDecoy {
 		s.queueDecoy(a, src)
@@ -118,11 +118,10 @@ func (s *Server) queueAlert(a proto.Alert, src uint64, ex alertExclude) {
 	}
 	for i := range s.alertQueue {
 		q := &s.alertQueue[i]
-		if sameAlert(q.a, a) {
+		if sameAlert(q.a, a) && q.ex.same(ex) {
 			q.a.Count = satAdd(max(q.a.Count, 1), max(a.Count, 1))
 			q.a.Suppressed = satAdd(q.a.Suppressed, a.Suppressed)
 			q.a.Time, q.src, q.log = min(q.a.Time, a.Time), min(q.src, src), min(q.log, s.queueLog())
-			q.ex = q.ex.union(ex)
 			return
 		}
 	}
@@ -242,6 +241,12 @@ func (s *Server) alertBatch() {
 	for i := range sent {
 		sent[i].a.Chain = idx
 		b.Alerts = append(b.Alerts, sent[i].a)
+		if len(sent[i].ex.ids) > 0 {
+			if b.Exclude == nil {
+				b.Exclude = make([][][32]byte, len(sent))
+			}
+			b.Exclude[i] = sent[i].ex.ids
+		}
 	}
 	body := b.Marshal()
 	digest := sha256.Sum256(body)
@@ -349,11 +354,10 @@ func (s *Server) checkLastBatch() {
 	if err != nil || done {
 		return
 	}
-	// The exclusions of its bad-wrap alerts are read back from their
-	// notes (excludeOfNote): the batch holds the alerts as sent.
+	// Each alert's exclusions are in the batch body, in full.
 	exs := make([]alertExclude, len(x.lastAlerts))
-	for i, a := range x.lastAlerts {
-		exs[i] = excludeOfNote(a)
+	for i := range x.lastExclude {
+		exs[i] = alertExclude{ids: x.lastExclude[i]}
 	}
 	ds, unsent := s.batchDeliveries(x.lastAlerts, exs)
 	for _, a := range unsent {

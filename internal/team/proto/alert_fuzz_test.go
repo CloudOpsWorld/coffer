@@ -7,7 +7,8 @@ func FuzzUnmarshalAlert(f *testing.F) {
 }
 
 func FuzzUnmarshalAlertBatch(f *testing.F) {
-	fuzzRoundTrip(f, [][]byte{AlertBatch{High: 3, Carried: 1, Alerts: []Alert{testAlert()}, Overflow: map[uint8]uint32{1: 2}}.Marshal(), AlertBatch{}.Marshal(), nil},
+	fuzzRoundTrip(f, [][]byte{AlertBatch{High: 3, Carried: 1, Alerts: []Alert{testAlert()}, Overflow: map[uint8]uint32{1: 2}}.Marshal(), AlertBatch{}.Marshal(),
+		AlertBatch{Alerts: []Alert{testAlert(), testAlert()}, Exclude: [][][32]byte{nil, {{1}, {2}}}}.Marshal(), nil},
 		UnmarshalAlertBatch)
 }
 

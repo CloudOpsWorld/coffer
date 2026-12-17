@@ -928,9 +928,7 @@ func TestBadReportRecordOnce(t *testing.T) {
 
 // TestBadReportExclude (review I1): the recipients of an alert are its
 // scope's and the team's admins less its subject and those its
-// exclusions name; with none left it is counted unsent. At a restart
-// re-mail the exclusions are read back from a bad-wrap alert's note: by
-// short id, all when the note was cut short or does not parse.
+// exclusions name; with none left it is counted unsent.
 func TestBadReportExclude(t *testing.T) {
 	f, _, _ := groupFx(t, 1, false)
 	f.s.mu.Lock()
@@ -954,19 +952,44 @@ func TestBadReportExclude(t *testing.T) {
 	if len(ds) != len(all)-1 {
 		t.Fatalf("%d deliveries, want %d", len(ds), len(all)-1)
 	}
-	ex := excludeOfNote(a)
-	if !ex.has(kid(f.f1)) || ex.has(kid(f.f2)) || ex.all {
-		t.Fatalf("exclusions read from the note: %+v", ex)
-	}
-	cut := a
-	cut.Note = fmt.Sprintf("reported by %s; signers %s, and 3 more; blame not established", short(f.m1), short(f.f1))
-	if !excludeOfNote(cut).all {
-		t.Fatal("a cut note does not exclude every recipient")
-	}
-	odd := a
-	odd.Note = "something else"
-	if !excludeOfNote(odd).all || excludeOfNote(proto.Alert{Rule: proto.RuleDecoy, Note: "x"}).has(kid(f.f1)) {
-		t.Fatal("the exclusions of an odd note or another rule")
+}
+
+// TestBadReportExcludeRemailed (review I1, concern 2): a batch mailed
+// again at load keeps each alert's exclusions exactly, as full key ids
+// stored in the batch body: f2, whose id shares its first 4 bytes (the
+// note's short id) with a named signer, still gets the alert; f1, named,
+// does not; and a note cut short ("and N more") changes nothing.
+func TestBadReportExcludeRemailed(t *testing.T) {
+	f, _, _ := groupFx(t, 1, false)
+	twin := kid(f.f2)
+	twin[31] ^= 1 // f2's short id, another key
+	for _, note := range []string{
+		fmt.Sprintf("reported by %s; signers %s, %x; blame not established", short(f.m1), short(f.f1), twin[:4]),
+		fmt.Sprintf("reported by %s; signers %s, %x, and 3 more; blame not established", short(f.m1), short(f.f1), twin[:4]),
+	} {
+		before := len(f.ruleAlerts(f.f2, proto.RuleBadWrap))
+		f.s.mu.Lock()
+		f.s.raiseKeyed(proto.Alert{Rule: proto.RuleBadWrap, Scope: "ops", Subject: kid(f.m1), Count: 1, Note: note},
+			false, uint64(len(f.s.chainLeaves)), 0, [][32]byte{kid(f.f1), twin})
+		i := uint64(len(f.s.chainLeaves))
+		f.s.alertBatch()
+		f.s.post = nil // the crash: no mail sent
+		f.s.mu.Unlock()
+		b, err := f.s.st.AlertBatch(i)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ab, err := proto.UnmarshalAlertBatch(b)
+		if err != nil || len(ab.Exclude) != 1 || !slices.Equal(ab.Exclude[0], [][32]byte{kid(f.f1), twin}) {
+			t.Fatalf("the batch's exclusions: %x %v", ab.Exclude, err)
+		}
+		f.reopen()
+		if as := f.ruleAlerts(f.f2, proto.RuleBadWrap); len(as) != before+1 || as[len(as)-1].Note != note {
+			t.Fatalf("f2 after the re-mail (note %q): %+v", note, as)
+		}
+		if as := f.ruleAlerts(f.f1, proto.RuleBadWrap); len(as) != 0 {
+			t.Fatalf("f1, named, got the re-mailed alert: %+v", as)
+		}
 	}
 }
 

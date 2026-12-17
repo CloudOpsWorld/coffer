@@ -380,69 +380,37 @@ func (s *Server) signAlert(a proto.Alert) []byte {
 // or the team but those named), the alert is recorded only and counted
 // in alertUnsent.
 //
-// ids is the exact set. A batch re-mailed at load (checkLastBatch) has
-// only the alerts as sent, so excludeOfNote reads a bad-wrap alert's
-// signers back from its note: by their short ids (prefixes, which can
-// only exclude more admins than named), and all when the note was cut
-// short ("and N more": who the rest are is not known).
+// ids are full key ids, at most proto.MaxBadSigners. A batch keeps each
+// alert's in its body (proto.AlertBatch.Exclude, never served), so a
+// batch mailed again at load (checkLastBatch) keeps them exactly.
 type alertExclude struct {
-	ids      [][32]byte
-	prefixes []string
-	all      bool
+	ids [][32]byte
 }
 
 // has reports whether ex keeps id from an alert.
-func (ex alertExclude) has(id [32]byte) bool {
-	return ex.all || slices.Contains(ex.ids, id) || slices.Contains(ex.prefixes, fmt.Sprintf("%x", id[:4]))
-}
+func (ex alertExclude) has(id [32]byte) bool { return slices.Contains(ex.ids, id) }
 
 // filter is to without the ids ex keeps an alert from.
 func (ex alertExclude) filter(to [][32]byte) [][32]byte {
-	if !ex.all && len(ex.ids) == 0 && len(ex.prefixes) == 0 {
+	if len(ex.ids) == 0 {
 		return to
 	}
 	return slices.DeleteFunc(slices.Clone(to), ex.has)
 }
 
-// union is the ids either keeps an alert from (a repeat merged into a
-// waiting alert, queueAlert).
-func (ex alertExclude) union(o alertExclude) alertExclude {
-	out := alertExclude{ids: slices.Clone(ex.ids), prefixes: slices.Clone(ex.prefixes), all: ex.all || o.all}
+// same reports whether ex and o keep an alert from the same members: a
+// repeat is merged into a waiting alert only then (queueAlert), so an
+// alert's exclusions never grow past one report's.
+func (ex alertExclude) same(o alertExclude) bool {
+	if len(ex.ids) != len(o.ids) {
+		return false
+	}
 	for _, id := range o.ids {
-		if !slices.Contains(out.ids, id) {
-			out.ids = append(out.ids, id)
+		if !ex.has(id) {
+			return false
 		}
 	}
-	for _, p := range o.prefixes {
-		if !slices.Contains(out.prefixes, p) {
-			out.prefixes = append(out.prefixes, p)
-		}
-	}
-	return out
-}
-
-// excludeOfNote is the exclusions of a bad-wrap alert as read back from
-// its note (badReportNote: "reported by R; signers A, B[, and N more];
-// blame not established"); none for another rule. A note that does not
-// parse keeps the alert from every recipient.
-func excludeOfNote(a proto.Alert) alertExclude {
-	if a.Rule != proto.RuleBadWrap {
-		return alertExclude{}
-	}
-	_, rest, ok := strings.Cut(a.Note, "; signers ")
-	list, _, ok2 := strings.Cut(rest, "; blame not established")
-	if !ok || !ok2 {
-		return alertExclude{all: true}
-	}
-	var ex alertExclude
-	for _, p := range strings.Split(list, ", ") {
-		if strings.HasPrefix(p, "and ") && strings.HasSuffix(p, " more") {
-			ex.all = true
-			continue
-		}
-		ex.prefixes = append(ex.prefixes, p)
-	}
-	return ex
+	return true
 }
 
 // alertRecipients is who gets an alert of scope about subject: the
