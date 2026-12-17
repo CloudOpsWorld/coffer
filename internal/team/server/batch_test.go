@@ -504,3 +504,27 @@ func TestAlertBatchFile(t *testing.T) {
 	}
 	f.open()
 }
+
+// TestDecoyRederivedPromotedMember (N4): a member who uses a decoy and is
+// made an admin of its scope before a crash that lost the alert is still
+// alerted on at the restart: re-derivation judges admin status at the
+// last batch's log size (from the roles history) as well as at load. An
+// admin then and now (m1) is not.
+func TestDecoyRederivedPromotedMember(t *testing.T) {
+	f := decoyFx(t)
+	f.putItem(baitItem, "ops", items.TierStandard)
+	f.mark(baitItem, 1, true)
+	f.toNextBatch()
+	f.newRequest(f.m2, baitItem)
+	if _, perr := f.getVersion(f.m1, baitItem); perr != nil {
+		t.Fatal(perr)
+	}
+	f.scopeAdmin(f.m2, "ops", true)
+	f.reopen()
+	f.s.mu.Lock()
+	queued := slices.Clone(f.s.decoyQueue)
+	f.s.mu.Unlock()
+	if len(queued) != 1 || queued[0].a.Subject != kid(f.m2) || queued[0].a.Note != "request" {
+		t.Fatalf("re-derived %+v", queued)
+	}
+}

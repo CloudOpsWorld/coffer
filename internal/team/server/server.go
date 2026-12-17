@@ -234,6 +234,9 @@ type Server struct {
 	decoyQueue   []queuedAlert
 	alertQueue   []queuedAlert
 	alertBatchAt time.Time
+	// rederiveLog, while rederiveDecoys runs, is the log size its alerts
+	// are queued with (queueLog).
+	rederiveLog *uint64
 	// rules are the alert thresholds in force: the defaults until a rules
 	// setting applies; settingSeq each setting target's applied sequence;
 	// settingPend the settings waiting for a second signature, in memory

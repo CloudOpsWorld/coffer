@@ -170,7 +170,7 @@ const MaxAlertSize = 16 + 1 + 8 + 4 + chain.MaxScope + 32 + 3*16 + 4 + MaxAlertS
 const AlertBatchSlots = 8
 
 // MaxBodyAlertBatch caps an encoded AlertBatch.
-const MaxBodyAlertBatch = 8 + 4 + 1 + AlertBatchSlots*(4+MaxAlertSize) + 1 + int(RuleSettingChanged)*(1+4)
+const MaxBodyAlertBatch = 8 + 4 + 8 + 1 + AlertBatchSlots*(4+MaxAlertSize) + 1 + int(RuleSettingChanged)*(1+4)
 
 // AlertBatch is the alerts about members the server sends in one batch
 // interval (P6-8 as amended), each as raised (Dropped 0, Chain the
@@ -181,18 +181,22 @@ const MaxBodyAlertBatch = 8 + 4 + 1 + AlertBatchSlots*(4+MaxAlertSize) + 1 + int
 //
 // High is the chain index below which every record's decoy alerts are in
 // this or an earlier batch: a server re-derives the decoy alerts of the
-// records from High on at load (a crash loses none). Carried is how many
+// records from High on at load (a crash loses none). Log is a log size at
+// or below that of every action High's re-derived alerts can be about:
+// the re-derivation judges a member's admin roles from it (N4). Carried
+// is how many
 // alerts waited for the next batch when this one was full. Overflow is,
 // by rule, the alerts only counted so far (a full queue, or no cooldown
 // key left) and not yet named in a sent alert's note.
 type AlertBatch struct {
 	High     uint64
 	Carried  uint32
+	Log      uint64
 	Alerts   []Alert
 	Overflow map[uint8]uint32
 }
 
-// Marshal is U64 high ‖ U32 carried ‖ U8 n ‖ n × Bytes(alert) ‖ U8 m ‖
+// Marshal is U64 high ‖ U32 carried ‖ U64 log ‖ U8 n ‖ n × Bytes(alert) ‖ U8 m ‖
 // m × (U8 rule ‖ U32 count), the rules ascending and each count non-zero.
 // It panics past AlertBatchSlots alerts (the server never builds one).
 func (b AlertBatch) Marshal() []byte {
@@ -202,6 +206,7 @@ func (b AlertBatch) Marshal() []byte {
 	var e wire.Enc
 	e.U64(b.High)
 	e.U32(b.Carried)
+	e.U64(b.Log)
 	e.U8(uint8(len(b.Alerts)))
 	for _, a := range b.Alerts {
 		e.Bytes(a.Marshal())
@@ -230,6 +235,7 @@ func UnmarshalAlertBatch(b []byte) (AlertBatch, error) {
 	var out AlertBatch
 	out.High = d.U64()
 	out.Carried = d.U32()
+	out.Log = d.U64()
 	n := int(d.U8())
 	if n > AlertBatchSlots {
 		return AlertBatch{}, fmt.Errorf("alert batch: %d alerts", n)

@@ -29,11 +29,10 @@ import (
 // chain, so nothing a member or witness checks is lost; the leaf still
 // commits to the batch.
 //
-// The batch instant is the same work whatever the batch holds: under s.mu
-// the server writes the batch file and the record (two synced writes)
-// and works out each alert's recipients in memory; the signatures and
-// mail writes run after s.mu is released (s.post), so no request waits on
-// them and none can time how many alerts were sent.
+// At the batch instant, under s.mu, the server writes the batch file and
+// the record (two synced writes, whatever the batch holds) and works out
+// each alert's recipients in memory; the signatures and mail writes run
+// after s.mu is released (s.post), so no request waits on them.
 //
 // The interval is the head interval, RepublishAfter: a batch lands in
 // the next co-signed head within one more interval. Its cost is one
@@ -56,12 +55,27 @@ const AlertBatchInterval = RepublishAfter
 // counts not yet named). Decoy alerts are never dropped (decoyQueue).
 const maxAlertQueue = 4 * proto.AlertBatchSlots
 
-// queuedAlert is an alert waiting for its batch, and the chain index of
-// the record of the action it is about (or the chain's size then, for an
-// action with no record of its own).
+// queuedAlert is an alert waiting for its batch, the chain index of the
+// record of the action it is about (or the chain's size then, for an
+// action with no record of its own), and a log size at or below the one
+// at that action (the batch's Log, N4).
 type queuedAlert struct {
 	a   proto.Alert
 	src uint64
+	log uint64
+}
+
+// queueLog is the log size to queue an alert with: the log's size now,
+// or, while rederiveDecoys runs, the last batch's Log (the action was at
+// that size or later).
+func (s *Server) queueLog() uint64 {
+	if s.rederiveLog != nil {
+		return *s.rederiveLog
+	}
+	if s.cur == nil {
+		return 0
+	}
+	return s.cur.Seq
 }
 
 // sameAlert reports whether a and b are the same alert but for their
@@ -87,7 +101,7 @@ func (s *Server) queueAlert(a proto.Alert, src uint64) {
 		if sameAlert(q.a, a) {
 			q.a.Count = satAdd(max(q.a.Count, 1), max(a.Count, 1))
 			q.a.Suppressed = satAdd(q.a.Suppressed, a.Suppressed)
-			q.a.Time, q.src = min(q.a.Time, a.Time), min(q.src, src)
+			q.a.Time, q.src, q.log = min(q.a.Time, a.Time), min(q.src, src), min(q.log, s.queueLog())
 			return
 		}
 	}
@@ -96,7 +110,7 @@ func (s *Server) queueAlert(a proto.Alert, src uint64) {
 		return
 	}
 	s.addOverflow(&a)
-	s.alertQueue = append(s.alertQueue, queuedAlert{a, src})
+	s.alertQueue = append(s.alertQueue, queuedAlert{a, src, s.queueLog()})
 }
 
 // queueDecoy queues decoy alert a (T8-8). Decoy alerts are never dropped
@@ -113,13 +127,13 @@ func (s *Server) queueDecoy(a proto.Alert, src uint64) {
 			continue
 		}
 		q.a.Count = satAdd(max(q.a.Count, 1), max(a.Count, 1))
-		q.a.Time, q.src = min(q.a.Time, a.Time), min(q.src, src)
+		q.a.Time, q.src, q.log = min(q.a.Time, a.Time), min(q.src, src), min(q.log, s.queueLog())
 		if !slices.Contains(strings.Split(q.a.Note, ", "), a.Note) {
 			q.a.Note = cleanAlertText(q.a.Note+", "+a.Note, proto.MaxAlertNote)
 		}
 		return
 	}
-	s.decoyQueue = append(s.decoyQueue, queuedAlert{a, src})
+	s.decoyQueue = append(s.decoyQueue, queuedAlert{a, src, s.queueLog()})
 }
 
 // nextAlertBatch is when the batch after now is due: the next multiple of
@@ -162,19 +176,20 @@ var alertBatchHook func()
 // the chain stays the last batch's, so a restart re-derives their decoy
 // alerts (sent twice, never lost).
 //
-// Under s.mu it only writes the file and the record and finds each
-// alert's recipients (alertUnsent counts those with none); the alerts are
-// signed and mailed by s.post, after s.mu is released (T8-9). Call with
-// s.mu held, after genesis.
+// Under s.mu it only writes the file and the record (two synced writes)
+// and finds each alert's recipients, an in-memory lookup over at most
+// proto.AlertBatchSlots alerts (alertUnsent counts those with none); the
+// alerts are signed, mailed and logged by s.post, after s.mu is released
+// (T8-9). Call with s.mu held, after genesis.
 func (s *Server) alertBatch() {
 	idx := uint64(len(s.chainLeaves))
 	nd := min(len(s.decoyQueue), proto.AlertBatchSlots)
 	no := min(len(s.alertQueue), proto.AlertBatchSlots-nd)
 	sent := append(slices.Clone(s.decoyQueue[:nd]), s.alertQueue[:no]...)
 	decoyRest, otherRest := s.decoyQueue[nd:], s.alertQueue[no:]
-	b := proto.AlertBatch{High: idx, Carried: uint32(len(decoyRest) + len(otherRest)), Overflow: maps.Clone(s.alertOverflow)}
+	b := proto.AlertBatch{High: idx, Carried: uint32(len(decoyRest) + len(otherRest)), Log: s.cur.Seq, Overflow: maps.Clone(s.alertOverflow)}
 	for _, q := range decoyRest {
-		b.High = min(b.High, q.src)
+		b.High, b.Log = min(b.High, q.src), min(b.Log, q.log)
 	}
 	for i := range sent {
 		sent[i].a.Chain = idx
@@ -204,11 +219,12 @@ func (s *Server) alertBatch() {
 	}
 	s.decoyQueue, s.alertQueue = slices.Clone(decoyRest), slices.Clone(otherRest)
 	var ds []delivery
+	var unsent []proto.Alert
 	for _, q := range sent {
 		to := s.alertRecipients(q.a.Scope, q.a.Subject)
 		if len(to) == 0 {
 			s.alertUnsent = satAdd(s.alertUnsent, 1)
-			s.logf("alert %s (scope %q): no admin but its subject; recorded only", proto.RuleName(q.a.Rule), q.a.Scope)
+			unsent = append(unsent, q.a)
 		}
 		for _, admin := range to {
 			ds = append(ds, delivery{admin, q.a})
@@ -220,6 +236,9 @@ func (s *Server) alertBatch() {
 	s.post = append(s.post, func() {
 		if alertBatchHook != nil {
 			alertBatchHook()
+		}
+		for _, a := range unsent {
+			s.logf("alert %s (scope %q): no admin but its subject; recorded only", proto.RuleName(a.Rule), a.Scope)
 		}
 		for _, d := range ds {
 			s.deliverAlert(d.admin, d.a)
@@ -288,17 +307,32 @@ func decoyUseOf(i uint64, r chain.Record) (decoyUse, bool) {
 // its record (one carried over before it) is sent again. Call with s.mu
 // held.
 //
-// Admin status is judged at load, on the current state (N4): a chain
-// record carries no log size, so the state at the use is not known from
-// it. A member who used a decoy and was made an admin of its scope before
-// the crash is not alerted on again; one who was an admin then and is not
-// now is (an extra alert, never a missing one).
+// Admin status (N4): a chain record carries no log size, so the state at
+// a use is not known exactly. The last batch's Log is a log size at or
+// below every re-derived use's, and the roles history (s.roles) knows who
+// held which admin role then: a member is exempt only if an admin of the
+// scope both then and at load. So a member made an admin of the scope
+// between its use and the crash is still alerted on; so is one demoted
+// (an extra alert, never a missing one). A member demoted and made an
+// admin again within the window is not (judged an admin throughout).
+// Where the history does not cover Log (a batch record that does not
+// decode, a history restarted past it), it is judged at load.
 func (s *Server) rederiveDecoys() {
+	log, ok := s.chainIdx.batchLog, s.chainIdx.batchLogOK && s.roles.Covers(s.chainIdx.batchLog)
+	s.rederiveLog = &log
+	defer func() { s.rederiveLog = nil }()
 	for _, u := range s.chainIdx.uses {
 		if at, ok := s.chainIdx.settingAt[u.item]; ok && u.index <= at {
 			continue // used before the mark that holds now
 		}
-		s.noteDecoyAt(u.member, u.item, u.what, u.time, u.index)
+		if !s.decoys[u.item] {
+			continue
+		}
+		scope := s.decoyScopeOf(u.item)
+		if s.isAdminOf(u.member, scope) && (!ok || s.roles.ScopeAdminAt(scope, u.member, log)) {
+			continue
+		}
+		s.raiseAt(proto.Alert{Rule: proto.RuleDecoy, Time: u.time, Scope: scope, Subject: u.member, Item: u.item, Count: 1, Note: u.what}, false, u.index)
 	}
 	s.chainIdx.uses = nil
 }

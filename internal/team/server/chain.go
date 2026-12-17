@@ -36,6 +36,11 @@ type chainIndex struct {
 	lastBatch       uint64
 	lastBatchDigest [32]byte
 	hasBatch        bool
+	// batchLog is the latest batch's Log, when its record decoded (the
+	// High uses were dropped by) and its file was read (batchLogOK).
+	batchLog   uint64
+	batchLogOK bool
+	lastHighOK bool
 }
 
 // memberV names one version of an item a member touched.
@@ -77,6 +82,8 @@ func newChainIndex() chainIndex {
 func (x *chainIndex) add(i uint64, r chain.Record, loading bool) {
 	if r.Kind == chain.KindAlertBatch {
 		x.lastBatch, x.lastBatchDigest, x.hasBatch = i, r.Digest, true
+		_, err := proto.UnmarshalAlertBatchRecord(r.Body)
+		x.lastHighOK = err == nil
 	}
 	if r.Item != ([16]byte{}) {
 		x.byItem[r.Item] = append(x.byItem[r.Item], i)
@@ -130,7 +137,7 @@ func (s *Server) loadChain() error {
 	// The latest batch's file must match its record (T8-10): the batch is
 	// kept apart from the chain, and a store that lost or changed it is
 	// refused, as a changed chain record is.
-	if x := s.chainIdx; x.hasBatch {
+	if x := &s.chainIdx; x.hasBatch {
 		b, err := s.st.AlertBatch(x.lastBatch)
 		if err != nil {
 			return fmt.Errorf("server: alert batch %d: %w", x.lastBatch, err)
@@ -138,9 +145,11 @@ func (s *Server) loadChain() error {
 		if sha256.Sum256(b) != x.lastBatchDigest {
 			return fmt.Errorf("%w: alert batch %d does not match its chain record", store.ErrCorrupt, x.lastBatch)
 		}
-		if _, err := proto.UnmarshalAlertBatch(b); err != nil {
+		ab, err := proto.UnmarshalAlertBatch(b)
+		if err != nil {
 			return fmt.Errorf("%w: alert batch %d: %v", store.ErrCorrupt, x.lastBatch, err)
 		}
+		x.batchLog, x.batchLogOK = ab.Log, x.lastHighOK
 	}
 	return nil
 }

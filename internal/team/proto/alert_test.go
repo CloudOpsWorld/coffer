@@ -101,14 +101,14 @@ func TestAlertBatch(t *testing.T) {
 	for r := RuleRequestBurst; r <= RuleSettingChanged; r++ {
 		all[r] = uint32(r) * 1000
 	}
-	for _, b := range []AlertBatch{{}, {High: 7, Carried: 2, Alerts: []Alert{testAlert(), {Rule: RuleDecoy}}, Overflow: map[uint8]uint32{2: 3}},
+	for _, b := range []AlertBatch{{}, {High: 7, Carried: 2, Log: 4, Alerts: []Alert{testAlert(), {Rule: RuleDecoy}}, Overflow: map[uint8]uint32{2: 3}},
 		{High: 9, Carried: 1 << 20, Alerts: full, Overflow: all}} {
 		enc := b.Marshal()
 		if len(enc) > MaxBodyAlertBatch {
 			t.Fatalf("%d bytes > MaxBodyAlertBatch %d", len(enc), MaxBodyAlertBatch)
 		}
 		got, err := UnmarshalAlertBatch(enc)
-		if err != nil || got.High != b.High || got.Carried != b.Carried || len(got.Alerts) != len(b.Alerts) || !maps.Equal(got.Overflow, b.Overflow) {
+		if err != nil || got.High != b.High || got.Carried != b.Carried || got.Log != b.Log || len(got.Alerts) != len(b.Alerts) || !maps.Equal(got.Overflow, b.Overflow) {
 			t.Fatalf("round trip: %+v %v", got, err)
 		}
 		for i := range b.Alerts {
@@ -123,9 +123,9 @@ func TestAlertBatch(t *testing.T) {
 	good := AlertBatch{High: 1, Alerts: []Alert{testAlert()}, Overflow: map[uint8]uint32{2: 1, 4: 1}}.Marshal()
 	end := len(good)
 	for name, mk := range map[string]func() []byte{
-		"count 9":        func() []byte { b := append([]byte{}, good...); b[12] = AlertBatchSlots + 1; return b },
-		"count 2":        func() []byte { b := append([]byte{}, good...); b[12] = 2; return b },
-		"bad alert":      func() []byte { b := append([]byte{}, good...); b[13+4+16] = 0; return b },
+		"count 9":        func() []byte { b := append([]byte{}, good...); b[20] = AlertBatchSlots + 1; return b },
+		"count 2":        func() []byte { b := append([]byte{}, good...); b[20] = 2; return b },
+		"bad alert":      func() []byte { b := append([]byte{}, good...); b[21+4+16] = 0; return b },
 		"rule 0":         func() []byte { b := append([]byte{}, good...); b[end-10] = 0; return b },
 		"unsorted rules": func() []byte { b := append([]byte{}, good...); b[end-5] = 1; return b },
 		"repeated rule":  func() []byte { b := append([]byte{}, good...); b[end-5] = 2; return b },
