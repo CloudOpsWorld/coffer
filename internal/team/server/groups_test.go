@@ -812,16 +812,20 @@ func short(id *identity.Identity) string { k := kid(id); return fmt.Sprintf("%x"
 // TestBadReportAlert (P6-15): a group member's report of a bad re-wrap is
 // recorded (KindBadReport, read by the reporter and the admins of the
 // scope, never by a member it names) and raises bad-wrap to the scope's
-// admins, Subject the reporter, its note naming the reporter and the
-// signers and blaming no one. A repeat of the same (reporter, item,
-// version) within the cooldown is only counted. A report by a member
-// outside the group, one naming a signer never in the team, and one
-// naming a grant of another group are refused.
+// admins but those it names (review I1: f1, the grant's approver and the
+// version's author, gets nothing), Subject the reporter, its note naming
+// the reporter and the signers and blaming no one. A repeat of the same
+// (reporter, item, version) within the cooldown is only counted, and not
+// recorded again (review I4). Refused: a report by a member outside the
+// group, one naming a signer who made none of the reported bytes (review
+// I2: one never in the team, or m2, a member with no part in them), one
+// naming a grant of another group, and a bad wrap by a member holding no
+// wrap of that key.
 func TestBadReportAlert(t *testing.T) {
 	f, ver, gk := groupFx(t, 1, true)
 	id := f.groupGrant(ver, f.m1, gk, 0)
 	from := f.s.ChainLen()
-	r := proto.BadReport{What: proto.BadRewrap, Group: oncall, Rekey: 0, Grant: id, Signers: [][32]byte{kid(f.f1), kid(f.m2)}}
+	r := proto.BadReport{What: proto.BadRewrap, Group: oncall, Rekey: 0, Grant: id, Signers: [][32]byte{kid(f.f1)}}
 	at := f.s.ChainLen()
 	f.ok(f.sess(f.m1), proto.TypeReportBad, reportBody(f.m1, r))
 	recs := f.chainRecs(at)
@@ -829,47 +833,51 @@ func TestBadReportAlert(t *testing.T) {
 		recs[0].Item != gItem || recs[0].V != 1 || recs[0].Grant != id || recs[0].Group != oncall {
 		t.Fatalf("records: %+v", recs)
 	}
-	for _, admin := range []*identity.Identity{f.f1, f.f2} {
-		as := f.ruleAlerts(admin, proto.RuleBadWrap)
-		want := fmt.Sprintf("reported by %s; signers %s, %s; blame not established", short(f.m1), short(f.f1), short(f.m2))
-		if len(as) != 1 || as[0].Subject != kid(f.m1) || as[0].Scope != "ops" || as[0].Grant != id || as[0].Item != gItem ||
-			as[0].Group != oncall || as[0].Note != want {
-			t.Fatalf("%s's bad-wrap alerts: %+v, want note %q", short(admin), as, want)
+	as := f.ruleAlerts(f.f2, proto.RuleBadWrap)
+	want := fmt.Sprintf("reported by %s; signers %s; blame not established", short(f.m1), short(f.f1))
+	if len(as) != 1 || as[0].Subject != kid(f.m1) || as[0].Scope != "ops" || as[0].Grant != id || as[0].Item != gItem ||
+		as[0].Group != oncall || as[0].Note != want {
+		t.Fatalf("f2's bad-wrap alerts: %+v, want note %q", as, want)
+	}
+	for _, m := range []*identity.Identity{f.f1, f.m1, f.m2} {
+		if as := f.ruleAlerts(m, proto.RuleBadWrap); len(as) != 0 {
+			t.Fatalf("%s got %d bad-wrap alerts", short(m), len(as))
 		}
 	}
-	if n := len(f.ruleAlerts(f.m1, proto.RuleBadWrap)) + len(f.ruleAlerts(f.m2, proto.RuleBadWrap)); n != 0 {
-		t.Fatalf("members got %d bad-wrap alerts", n)
-	}
-	// The record: the reporter and the unnamed admin read it; f1 and m2,
-	// named, do not.
+	// The record: the reporter and the unnamed admin read it; f1, named,
+	// does not.
 	if got := f.chainRead(f.sess(f.m1), at); !slices.Equal(got, []uint64{at}) {
 		t.Fatalf("the reporter reads %v", got)
 	}
 	if got := f.chainRead(f.sess(f.f2), at); !slices.Equal(got, []uint64{at}) {
 		t.Fatalf("an admin reads %v", got)
 	}
-	for _, named := range []*identity.Identity{f.f1, f.m2} {
-		if got := f.chainRead(f.sess(named), at); len(got) != 0 {
-			t.Fatalf("%s, named in the report, reads it", short(named))
-		}
+	if got := f.chainRead(f.sess(f.f1), at); len(got) != 0 {
+		t.Fatal("f1, named in the report, reads it")
 	}
-	// The same report again: only counted.
+	// The same report again: only counted, not recorded.
 	f.ok(f.sess(f.m1), proto.TypeReportBad, reportBody(f.m1, r))
 	if as := f.ruleAlerts(f.f2, proto.RuleBadWrap); len(as) != 1 {
 		t.Fatalf("a repeat within the cooldown alerted: %d", len(as))
 	}
-	// A bad wrap of the group key (no grant) is its own key.
-	f.ok(f.sess(f.m1), proto.TypeReportBad, reportBody(f.m1, proto.BadReport{What: proto.BadWrap, Group: oncall, Rekey: 0, Signers: [][32]byte{kid(f.m2)}}))
+	// A bad wrap of the group key (no grant) is its own key; its makers
+	// are the key's generator and the wrapper of the reporter's wrap.
+	f.holdWraps(gk, f.m1)
+	f.ok(f.sess(f.m1), proto.TypeReportBad, reportBody(f.m1, proto.BadReport{What: proto.BadWrap, Group: oncall, Rekey: 0, Signers: [][32]byte{gk.Generator}}))
 	if as := f.ruleAlerts(f.f2, proto.RuleBadWrap); len(as) != 2 || as[1].Grant != ([16]byte{}) || as[1].Group != oncall {
 		t.Fatalf("a bad wrap's alert: %+v", as)
 	}
 	// Refusals.
+	f.refused(f.sess(f.m2), proto.TypeReportBad, reportBody(f.m2, proto.BadReport{What: proto.BadWrap, Group: oncall, Rekey: 0,
+		Signers: [][32]byte{gk.Generator}}), proto.CodeRefused) // m2 holds no wrap
 	f.addMember(f.m3, "m3", "ops")
 	f.refused(f.sess(f.m3), proto.TypeReportBad, reportBody(f.m3, r), proto.CodeRefused)
 	f.refused(f.sess(f.m1), proto.TypeReportBad, reportBody(f.m2, r), proto.CodeRefused)
-	never := r
-	never.Signers = [][32]byte{{0xee}}
-	f.refused(f.sess(f.m1), proto.TypeReportBad, reportBody(f.m1, never), proto.CodeRefused)
+	for _, sg := range [][32]byte{{0xee}, kid(f.m2)} {
+		bad := r
+		bad.Signers = [][32]byte{kid(f.f1), sg}
+		f.refused(f.sess(f.m1), proto.TypeReportBad, reportBody(f.m1, bad), proto.CodeRefused)
+	}
 	other := r
 	other.Grant = [16]byte{0x99}
 	f.refused(f.sess(f.m1), proto.TypeReportBad, reportBody(f.m1, other), proto.CodeNotFound)
@@ -880,8 +888,85 @@ func TestBadReportAlert(t *testing.T) {
 			n++
 		}
 	}
-	if n != 3 {
-		t.Fatalf("%d bad-report records, want the 3 accepted", n)
+	if n != 2 {
+		t.Fatalf("%d bad-report records, want the 2 raised", n)
+	}
+}
+
+// TestBadReportRecordOnce (review I4): a member repeating one report
+// past the cooldown has it recorded once (its bytes are the same:
+// badSeen), and a new report under a key whose cooldown runs is not
+// recorded; each is still raised: the repeat past the cooldown alerts,
+// carrying the one held back in Suppressed.
+func TestBadReportRecordOnce(t *testing.T) {
+	f, ver, gk := groupFx(t, 1, true)
+	id := f.groupGrant(ver, f.m1, gk, 0)
+	from := f.s.ChainLen()
+	r := proto.BadReport{What: proto.BadRewrap, Group: oncall, Rekey: 0, Grant: id, Signers: [][32]byte{kid(f.f1)}}
+	f.ok(f.sess(f.m1), proto.TypeReportBad, reportBody(f.m1, r))
+	r2 := r
+	r2.Note = "again, worded otherwise" // other bytes, the same cooldown key
+	f.ok(f.sess(f.m1), proto.TypeReportBad, reportBody(f.m1, r2))
+	if as := f.ruleAlerts(f.f2, proto.RuleBadWrap); len(as) != 1 {
+		t.Fatalf("%d alerts before the cooldown ends", len(as))
+	}
+	f.clk.Add(AlertCooldown)
+	f.ok(f.sess(f.m1), proto.TypeReportBad, reportBody(f.m1, r))
+	n := 0
+	for _, rec := range f.chainRecs(from) {
+		if rec.Kind == chain.KindBadReport {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d bad-report records, want 1", n)
+	}
+	if as := f.ruleAlerts(f.f2, proto.RuleBadWrap); len(as) != 2 || as[1].Suppressed < 1 {
+		t.Fatalf("the repeat past the cooldown: %+v", as)
+	}
+}
+
+// TestBadReportExclude (review I1): the recipients of an alert are its
+// scope's and the team's admins less its subject and those its
+// exclusions name; with none left it is counted unsent. At a restart
+// re-mail the exclusions are read back from a bad-wrap alert's note: by
+// short id, all when the note was cut short or does not parse.
+func TestBadReportExclude(t *testing.T) {
+	f, _, _ := groupFx(t, 1, false)
+	f.s.mu.Lock()
+	defer f.s.mu.Unlock()
+	a := proto.Alert{Rule: proto.RuleBadWrap, Scope: "ops", Subject: kid(f.m1),
+		Note: fmt.Sprintf("reported by %s; signers %s; blame not established", short(f.m1), short(f.f1))}
+	all := f.s.alertRecipients("ops", kid(f.m1))
+	if !slices.Contains(all, kid(f.f1)) || !slices.Contains(all, kid(f.f2)) {
+		t.Fatalf("recipients %x", all)
+	}
+	unsent := f.s.alertUnsent
+	ds, none := f.s.batchDeliveries([]proto.Alert{a, a}, []alertExclude{{ids: [][32]byte{kid(f.f1)}}, {ids: all}})
+	if len(none) != 1 || f.s.alertUnsent != unsent+1 {
+		t.Fatalf("an alert with every admin excluded: %d unsent", len(none))
+	}
+	for _, d := range ds {
+		if d.admin == kid(f.f1) {
+			t.Fatal("an excluded admin is a recipient")
+		}
+	}
+	if len(ds) != len(all)-1 {
+		t.Fatalf("%d deliveries, want %d", len(ds), len(all)-1)
+	}
+	ex := excludeOfNote(a)
+	if !ex.has(kid(f.f1)) || ex.has(kid(f.f2)) || ex.all {
+		t.Fatalf("exclusions read from the note: %+v", ex)
+	}
+	cut := a
+	cut.Note = fmt.Sprintf("reported by %s; signers %s, and 3 more; blame not established", short(f.m1), short(f.f1))
+	if !excludeOfNote(cut).all {
+		t.Fatal("a cut note does not exclude every recipient")
+	}
+	odd := a
+	odd.Note = "something else"
+	if !excludeOfNote(odd).all || excludeOfNote(proto.Alert{Rule: proto.RuleDecoy, Note: "x"}).has(kid(f.f1)) {
+		t.Fatal("the exclusions of an odd note or another rule")
 	}
 }
 
@@ -942,4 +1027,33 @@ func TestBadReportNoteFits(t *testing.T) {
 	if !strings.Contains(n, fmt.Sprintf("and %d more", proto.MaxBadSigners-shown)) {
 		t.Fatalf("note %q does not count the rest", n)
 	}
+}
+
+// TestBadWrapSigners (review I2): the makers of a reported wrap are the
+// key's generator and the wrapper of the reporter's own wrap. m2 made the
+// key and m1 wrapped it to m2, so m2's report may name m2 and m1, not f1;
+// a member holding no wrap of the key cannot report one.
+func TestBadWrapSigners(t *testing.T) {
+	f, _, _ := groupFx(t, 1, false)
+	sk, p := f.newKey(f.m2, oncall)
+	k := p.Key()
+	if err := f.s.st.PutGroupKey(oncall, store.GroupKeyRec{Rekey: 0, KeyHash: k.Hash(), Signed: sk.Marshal(), Generator: kid(f.m2),
+		Started: f.clk.Now().Unix()}); err != nil {
+		t.Fatal(err)
+	}
+	w, err := groupkey.NewWrap(p, f.m1, f.m2.Public()) // m1 wraps the key to m2
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.st.PutGroupWraps(oncall, 0, k.Hash(), map[[32]byte][]byte{kid(f.m2): w.Marshal()}); err != nil {
+		t.Fatal(err)
+	}
+	report := func(signers ...[32]byte) []byte {
+		return reportBody(f.m2, proto.BadReport{What: proto.BadWrap, Group: oncall, Rekey: 0, Signers: signers})
+	}
+	f.ok(f.sess(f.m2), proto.TypeReportBad, report(kid(f.m1)))            // the wrapper
+	f.ok(f.sess(f.m2), proto.TypeReportBad, report(kid(f.m2), kid(f.m1))) // the generator and the wrapper
+	f.refused(f.sess(f.m2), proto.TypeReportBad, report(kid(f.m1), kid(f.f1)), proto.CodeRefused)
+	f.refused(f.sess(f.m1), proto.TypeReportBad, reportBody(f.m1, proto.BadReport{What: proto.BadWrap, Group: oncall, Rekey: 0,
+		Signers: [][32]byte{kid(f.m2)}}), proto.CodeRefused) // m1 holds no wrap
 }

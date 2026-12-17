@@ -474,7 +474,8 @@ func UnmarshalVersion(b []byte) (Version, error) {
 	if err := d.Done(); err != nil {
 		return Version{}, fmt.Errorf("%w: version: %w", ErrMalformed, err)
 	}
-	if !validText(ver.Scope, maxScope, false) || len(ver.Ciphertext) < nonceSize+tagSize || ver.WSum == ([32]byte{}) {
+	if !validText(ver.Scope, maxScope, false) || len(ver.Ciphertext) < nonceSize+tagSize || ver.WSum == ([32]byte{}) ||
+		ver.ACommit == ([32]byte{}) {
 		return Version{}, fmt.Errorf("%w: version fields", ErrMalformed)
 	}
 	return ver, nil

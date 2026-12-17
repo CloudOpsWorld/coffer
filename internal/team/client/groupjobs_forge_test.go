@@ -69,11 +69,13 @@ func (tm *team) short(name string) string { k := tm.kid(name); return fmt.Sprint
 // with garbage shares at rekey 1 and leaves. m2's use through them is
 // refused before W is fetched, as corrupt shares naming m1 as re-wrapper
 // and as the key's generator. m2's key job refuses to re-wrap that grant
-// onward (the shares do not match the version's commitment): the key is
-// made, but no re-wrap of the grant is sent, so the junk never reaches
-// rekey 2; the refusal is audited naming m1, and one report is sent
-// (another job sends none). The scope's admins get one bad-wrap alert,
-// about m2 the reporter, naming m1 and blaming no one.
+// onward (the shares do not match the version's commitment) and uploads
+// nothing, no key, no wrap and no re-wrap (review C1), so the junk never
+// reaches rekey 2; the refusal is audited naming m1, and one report is
+// sent (another job sends none). The admins it does not name get one
+// bad-wrap alert, about m2 the reporter, naming m1 and blaming no one;
+// alice, the grant's approver and the version's author, is named and
+// gets none (review I1).
 func TestForgedRewrapReported(t *testing.T) {
 	tm, item, id := rekeyChain(t, 5, forgeRewraps, false)
 	tm.sync("m2")
@@ -83,11 +85,13 @@ func TestForgedRewrapReported(t *testing.T) {
 		t.Fatalf("use of forged re-wraps: %v", err)
 	}
 	r := tm.groupJobs("m2")
-	if len(r.Keys) != 1 || r.Keys[0].Rekey != 2 || r.Keys[0].Rewrapped != 0 {
-		t.Fatalf("m2's re-key: %+v", r)
+	if len(r.Keys) != 0 || len(r.Wraps) != 0 {
+		t.Fatalf("m2's re-key over a bad grant: %+v", r)
 	}
-	if n, f := tp.count(proto.TypePutRewraps), tp.count(proto.TypeFetchW); n != 0 || f != 0 {
-		t.Fatalf("%d re-wrap uploads, %d W fetches", n, f)
+	for _, typ := range []uint16{proto.TypePutGroupKey, proto.TypePutGroupWraps, proto.TypePutRewraps, proto.TypeFetchW} {
+		if n := tp.count(typ); n != 0 {
+			t.Fatalf("%d frames of type %d", n, typ)
+		}
 	}
 	if n := tp.count(proto.TypeReportBad); n != 1 {
 		t.Fatalf("%d reports sent", n)
@@ -105,19 +109,81 @@ func TestForgedRewrapReported(t *testing.T) {
 	if n := tp.count(proto.TypeReportBad); n != 1 {
 		t.Fatalf("%d reports sent after a second job", n)
 	}
-	as := tm.badWrapAlerts("alice")
+	as := tm.badWrapAlerts("bob")
 	if len(as) != 1 || as[0].Subject != tm.kid("m2") || as[0].Grant != id || as[0].Item != item ||
 		!strings.Contains(as[0].Note, "reported by "+tm.short("m2")) || !strings.Contains(as[0].Note, tm.short("m1")) ||
-		!strings.HasSuffix(as[0].Note, "blame not established") {
-		t.Fatalf("alice's bad-wrap alerts: %+v", as)
+		!strings.Contains(as[0].Note, tm.short("alice")) || !strings.HasSuffix(as[0].Note, "blame not established") {
+		t.Fatalf("bob's bad-wrap alerts: %+v", as)
+	}
+	if as := tm.badWrapAlerts("alice"); len(as) != 0 {
+		t.Fatalf("alice, named in the report, got its alert: %+v", as)
+	}
+}
+
+// TestForgedRewrapFallsBack (review C1): the junk re-wraps of
+// TestForgedRewrapReported, with two holders of the key at rekey 1 (m2
+// and m4). Each one's key job meets the bad grant and uploads nothing, so
+// no attempt restarts the fallback's wait (I-1): an hour after the first
+// offer the key job falls back to a fresh key, which m2 makes and which
+// completes at rekey 2 with no re-wrap, and the bad grant is revoked (m2,
+// its requester, is told).
+func TestForgedRewrapFallsBack(t *testing.T) {
+	tm, item := groupTeam(t, "m1", "m2", "m3")
+	tm.admit("m4", "ops")
+	tm.groupChange(true, []string{"m4"}, nil)
+	tm.groupJobs("m1")
+	tm.sync("m2")
+	rid, err := tm.cl["m2"].Request(ctx(t), item, testGroup, 4*time.Hour, "on call") // outlives the wait
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := tm.cl["alice"].Approve(ctx(t), tm.prepare("alice", rid), 4*time.Hour, 5, items.RightsUse, "ok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := app.GrantID
+	tm.groupChange(true, nil, []string{"m3"})
+	forgeRewraps(t)
+	if r := tm.groupJobs("m1"); len(r.Keys) != 1 || r.Keys[0].Rekey != 1 || r.Keys[0].Rewrapped != 1 {
+		t.Fatalf("m1's re-key: %+v", r)
+	}
+	newRewraps = items.NewRewraps
+	tm.groupChange(true, nil, []string{"m1"})
+	tp2, tp4 := tm.tap("m2"), tm.tap("m4")
+	for range 2 { // the holders take turns, as T7-4 has them
+		for _, m := range []string{"m2", "m4"} {
+			if r := tm.groupJobs(m); len(r.Keys) != 0 {
+				t.Fatalf("%s's key job over a bad grant: %+v", m, r)
+			}
+		}
+		tm.f.Advance(server.GroupKeyLife / 2)
+	}
+	if n := tp2.count(proto.TypePutGroupKey) + tp4.count(proto.TypePutGroupKey); n != 0 {
+		t.Fatalf("%d keys uploaded over a bad grant", n)
+	}
+	// Each holder met the bad grant (not just went unoffered): each sent
+	// its own report, once.
+	if n2, n4 := tp2.count(proto.TypeReportBad), tp4.count(proto.TypeReportBad); n2 != 1 || n4 != 1 {
+		t.Fatalf("reports sent: m2 %d, m4 %d", n2, n4)
+	}
+	r := tm.groupJobs("m2")
+	if len(r.Keys) != 1 || r.Keys[0].Rekey != 2 || r.Keys[0].Rewrapped != 0 {
+		t.Fatalf("m2's key job after the fallback: %+v", r)
+	}
+	if res := tm.sync("m2"); !has(res.Removed, id) {
+		t.Fatalf("the bad grant was not revoked: %+v", res.Removed)
+	}
+	if !anyContains(tm.auditDetails("team-group-key", "refused"), "nothing is uploaded at this re-key count") {
+		t.Fatalf("no refusal audited: %v", tm.auditDetails("team-group-key", "refused"))
 	}
 }
 
 // TestForgedRewrapCachedRefused (T8-3, P6-15): m2 used an unlimited grant
 // (its W cached); m1 re-wraps it with garbage shares at rekey 1 and
 // leaves. m2's key job refuses to re-wrap it onward just the same (the
-// commitment needs no W): no W fetched, no re-wrap sent, audited naming
-// m1 as re-wrapper and generator.
+// commitment needs no W), and stores no key (review C1): no W fetched, no
+// key, wrap or re-wrap sent, audited naming m1 as re-wrapper and
+// generator.
 func TestForgedRewrapCachedRefused(t *testing.T) {
 	tm, _, id := rekeyChain(t, 0, forgeRewraps, true)
 	tm.sync("m2")
@@ -126,10 +192,10 @@ func TestForgedRewrapCachedRefused(t *testing.T) {
 	}
 	tp := tm.tap("m2")
 	r, err := tm.cl["m2"].GroupJobs(ctx(t))
-	if err != nil || len(r.Keys) != 1 || r.Keys[0].Rewrapped != 0 {
+	if err != nil || len(r.Keys) != 0 || len(r.Wraps) != 0 {
 		t.Fatalf("m2's key job over forged re-wraps: %+v %v", r, err)
 	}
-	for _, typ := range []uint16{proto.TypeFetchW, proto.TypePutRewraps} {
+	for _, typ := range []uint16{proto.TypeFetchW, proto.TypePutGroupKey, proto.TypePutGroupWraps, proto.TypePutRewraps} {
 		if n := tp.count(typ); n != 0 {
 			t.Fatalf("%d frames of type %d", n, typ)
 		}
@@ -293,11 +359,94 @@ func TestUseWipesBeforeFetch(t *testing.T) {
 		tm.sync("carol")
 		check(t, tm, "carol", item, "s3cret")
 	})
+	// The group path also wipes the group key's seed (32 bytes) before
+	// the fetch, so the count above would pass without a_v wiped (review
+	// I3): the exact slice GroupGrantKey returned before the fetch must be
+	// the one wiped then, and zero.
 	t.Run("group", func(t *testing.T) {
 		tm, item := groupTeam(t, "m1", "m2")
 		tm.groupJobs("m1")
 		tm.groupGrant("m2", item, 1)
 		tm.sync("m2")
-		check(t, tm, "m2", item, "s3cret")
+		tp := tm.tap("m2")
+		var mu sync.Mutex
+		var pre [][]byte // a_v as GroupGrantKey returned it before the fetch
+		wiped := map[*byte]bool{}
+		groupGrantKeyOf = func(ver items.Version, g items.Grant, gp *groupkey.Private, rws []items.Rewrap) ([]byte, error) {
+			a, err := items.GroupGrantKey(ver, g, gp, rws)
+			if err == nil && tp.count(proto.TypeFetchW) == 0 {
+				mu.Lock()
+				pre = append(pre, a)
+				mu.Unlock()
+			}
+			return a, err
+		}
+		wipeSeed = func(b []byte) {
+			if len(b) > 0 && tp.count(proto.TypeFetchW) == 0 {
+				mu.Lock()
+				wiped[&b[0]] = true
+				mu.Unlock()
+			}
+			secmem.Wipe(b)
+		}
+		t.Cleanup(func() { groupGrantKeyOf, wipeSeed = items.GroupGrantKey, secmem.Wipe })
+		tm.use("m2", item, "s3cret")
+		mu.Lock()
+		defer mu.Unlock()
+		if len(pre) == 0 || tp.count(proto.TypeFetchW) != 1 {
+			t.Fatalf("%d a_v rebuilt before the W fetch, %d fetches", len(pre), tp.count(proto.TypeFetchW))
+		}
+		for _, a := range pre {
+			if !wiped[&a[0]] || !allZero(a) {
+				t.Fatal("a_v was not wiped before the W fetch")
+			}
+		}
 	})
+}
+
+// TestReportSentOnce (review m6): a report one sendReports is sending is
+// not taken by another meanwhile (Use's and GroupJobs' sends race): it is
+// sent once.
+func TestReportSentOnce(t *testing.T) {
+	tm, _ := groupTeam(t, "m1", "m2")
+	tm.groupJobs("m1")
+	c := tm.cl["m2"]
+	tm.sync("m2")
+	c.queueReport(proto.BadReport{What: proto.BadWrap, Group: testGroup, Rekey: 0, Signers: [][32]byte{tm.kid("m1")}})
+	tp := tm.tap("m2")
+	nested := false
+	reportSendHook = func(proto.BadReport) error {
+		if !nested {
+			nested = true
+			c.sendReportsNow(ctx(t)) // another send while this one is in flight
+		}
+		return nil
+	}
+	t.Cleanup(func() { reportSendHook = nil })
+	c.sendReportsNow(ctx(t))
+	if !nested {
+		t.Fatal("the report was not sent")
+	}
+	if n := tp.count(proto.TypeReportBad); n != 1 || c.reportsWaiting() {
+		t.Fatalf("%d sends, waiting %v", n, c.reportsWaiting())
+	}
+}
+
+// TestReportFailureKeepsJobs (review m7): a report that fails to send at
+// the start of a job round does not stop the jobs: the key is made, the
+// failure audited, and the report still waits.
+func TestReportFailureKeepsJobs(t *testing.T) {
+	tm, _ := groupTeam(t, "m1", "m2")
+	c := tm.cl["m1"]
+	c.queueReport(proto.BadReport{What: proto.BadWrap, Group: testGroup, Rekey: 0, Signers: [][32]byte{tm.kid("m2")}})
+	reportSendHook = func(proto.BadReport) error { return errors.New("injected") }
+	t.Cleanup(func() { reportSendHook = nil })
+	tm.sync("m1")
+	r, err := c.GroupJobs(ctx(t))
+	if err != nil || len(r.Keys) != 1 {
+		t.Fatalf("m1's jobs with a report failing: %+v %v", r, err)
+	}
+	if !c.reportsWaiting() || len(tm.auditDetails("team-group-key", "report-unsent")) == 0 {
+		t.Fatal("the failed report was dropped or not audited")
+	}
 }

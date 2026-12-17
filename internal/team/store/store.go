@@ -72,6 +72,10 @@ const (
 // write stops at once and nothing is cleaned up.
 var testHook func(point string, f *os.File, tmp string) error
 
+// mailDirSync syncs a mailbox's directory after a removal (a var for
+// tests).
+var mailDirSync = fsx.SyncDir
+
 const tempPrefix = ".tmp-"
 
 func isTemp(name string) bool { return strings.HasPrefix(name, tempPrefix) }
@@ -259,6 +263,18 @@ type mailbox struct {
 	// acked is the highest bound Ack applied since Open: an item evicted
 	// by a delivery whose write then failed is put back only above it.
 	acked uint64
+	// dropGen counts DropFrom calls since Open, and dropped holds, per
+	// (sender, kind), the count after its last one: an item evicted by a
+	// delivery whose write then failed is not put back when its (sender,
+	// kind) was dropped meanwhile (review m4: DropFrom cannot see it).
+	dropGen uint64
+	dropped map[dropKey]uint64
+}
+
+// dropKey is what DropFrom drops: a sender's items of a kind.
+type dropKey struct {
+	from [32]byte
+	kind uint8
 }
 
 func (mb *mailbox) add(e mailEntry) {
@@ -1788,6 +1804,7 @@ func (s *Store) DeliverTagged(member, sender [32]byte, kind, tag uint8, body []b
 
 	s.mu.Lock()
 	mb := s.box(member)
+	gen := mb.dropGen
 	var out []mailEntry
 	if limit > 0 && uint64(len(mb.entries)) >= limit {
 		var i int
@@ -1816,7 +1833,11 @@ func (s *Store) DeliverTagged(member, sender [32]byte, kind, tag uint8, body []b
 	path := s.mailPath(member, seq)
 	renamed, err := writeAtomicR(path, e.Out())
 	if err != nil && renamed {
-		os.Remove(path) // S2: not held, so not to come back at Open
+		// S2: not held, so not to come back at Open; the removal made
+		// durable as best it can be (review m5).
+		if os.Remove(path) == nil {
+			_ = mailDirSync(filepath.Dir(path))
+		}
 	}
 
 	s.mu.Lock()
@@ -1829,7 +1850,7 @@ func (s *Store) DeliverTagged(member, sender [32]byte, kind, tag uint8, body []b
 	}
 	var gone []uint64 // evicted files to remove
 	for _, o := range out {
-		if err == nil || o.seq < mb.acked {
+		if err == nil || o.seq < mb.acked || mb.dropped[dropKey{o.from, o.kind}] > gen {
 			gone = append(gone, o.seq)
 			continue
 		}
@@ -1912,6 +1933,11 @@ func (s *Store) DropFrom(member, sender [32]byte, kind uint8) (int, error) {
 	if mb == nil {
 		return 0, nil
 	}
+	mb.dropGen++
+	if mb.dropped == nil {
+		mb.dropped = make(map[dropKey]uint64)
+	}
+	mb.dropped[dropKey{sender, kind}] = mb.dropGen
 	n := 0
 	for i := 0; i < len(mb.entries); {
 		if e := mb.entries[i]; e.kind != kind || e.from != sender {

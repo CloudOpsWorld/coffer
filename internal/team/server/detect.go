@@ -733,7 +733,7 @@ func (s *Server) flushRefusals(now time.Time, due []refDue, lost uint32) (left [
 	for _, d := range due {
 		a := proto.Alert{Rule: proto.RuleRefusedConnections, Source: sourceText(d.src), Count: d.count,
 			Note: fmt.Sprintf("%d refused connections within %v", d.count, window)}
-		switch s.alertFateOf(a, now) {
+		switch s.alertFateOf(a, now, 0) {
 		case alertNoKey:
 			s.refOver = satAdd(s.refOver, 1)
 			continue

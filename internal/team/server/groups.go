@@ -1082,15 +1082,22 @@ func (s *Server) tickGroups(now time.Time) {
 // the report: it checks only that the reporter is a current member of
 // the report's live group, that the report is no newer than the group's
 // re-key count, that a reported grant is one of that group's, and that
-// each signer was a member of the team at some time (its key history,
-// everMember). Then it records the report (KindBadReport, the signed
-// report as its body) and raises bad-wrap to the admins of the scope (the
-// group's, or the grant's): Subject the reporter, its note naming the
-// reporter and the signers, and saying blame is not established, for a
-// report may be false (Review Focus 5). The alert's cooldown key is the
-// (reporter, item, version) of a re-wrap, or the (reporter, group, re-key
-// count) of a wrap (raiseKeyed), so a member cannot flood alerts with
-// repeats. It never abandons an attempt and changes no access.
+// each signer made some of the reported bytes (badSigners, review I2): a
+// reporter cannot name a member who had no part in them. Then it
+// records the report (KindBadReport, the signed report as its body) and
+// raises bad-wrap to the admins of the scope (the group's, or the
+// grant's) but those the report names (review I1; the team admins when
+// none of the scope's is left, and none: recorded only): Subject the
+// reporter, its note naming the reporter and the signers, and saying
+// blame is not established, for a report may be false (Review Focus 5).
+// The alert's cooldown key is the (reporter, item, version) of a
+// re-wrap, or the (reporter, group, re-key count) of a wrap (raiseKeyed),
+// so a member cannot flood alerts with repeats; nor records (review I4):
+// a report is recorded only when its key's cooldown lets its alert be
+// raised, and never twice by its (reporter, digest) (badSeen). A report
+// not recorded is still answered with success and raised all the same
+// (counted in its key's Suppressed within the cooldown, alerted after
+// it). It never abandons an attempt and changes no access.
 //
 // A report naming a grant names its item: noteDecoy runs as soon as the
 // grant is found, before any check that could refuse.
@@ -1132,19 +1139,115 @@ func (s *Server) reportBad(ss *session, body []byte, now time.Time) *proto.Error
 	if r.Rekey > grp.Rekey {
 		return proto.Errf(proto.CodeRefused, "bad report: rekey %d, the group is at %d", r.Rekey, grp.Rekey)
 	}
-	for _, sg := range r.Signers {
-		if !s.everMember[sg] {
-			return proto.Errf(proto.CodeRefused, "bad report: signer %x was never a member of the team", sg[:4])
-		}
-	}
-	src := uint64(len(s.chainLeaves))
-	if _, perr := s.record(chain.Record{Kind: chain.KindBadReport, Actor: ss.id, Scope: scope, Item: item, V: v,
-		Grant: r.Grant, Group: r.Group, Digest: sha256.Sum256(b.Data), Body: recordBody(b.Data)}); perr != nil {
+	made, perr := s.badSigners(ss.id, r)
+	if perr != nil {
 		return perr
 	}
-	s.raiseKeyed(proto.Alert{Rule: proto.RuleBadWrap, Scope: scope, Subject: ss.id, Item: item, Grant: r.Grant, Group: r.Group,
-		Count: 1, Note: badReportNote(ss.id, r.Signers)}, true, src, key)
+	for _, sg := range r.Signers {
+		if !made[sg] {
+			return proto.Errf(proto.CodeRefused, "bad report: signer %x made none of the reported bytes", sg[:4])
+		}
+	}
+	digest := sha256.Sum256(b.Data)
+	seen := badSeenKey{ss.id, digest}
+	a := proto.Alert{Rule: proto.RuleBadWrap, Scope: scope, Subject: ss.id, Item: item, Grant: r.Grant, Group: r.Group,
+		Count: 1, Note: badReportNote(ss.id, r.Signers)}
+	src := uint64(len(s.chainLeaves))
+	if !s.badSeen[seen] && s.alertFateOf(a, now, key) == alertSigns {
+		if _, perr := s.record(chain.Record{Kind: chain.KindBadReport, Actor: ss.id, Scope: scope, Item: item, V: v,
+			Grant: r.Grant, Group: r.Group, Digest: digest, Body: recordBody(b.Data)}); perr != nil {
+			return perr
+		}
+		if s.badSeen == nil || len(s.badSeen) >= maxBadSeen {
+			s.badSeen = make(map[badSeenKey]bool)
+		}
+		s.badSeen[seen] = true
+	}
+	s.raiseKeyed(a, true, src, key, r.Signers)
 	return nil
+}
+
+// badSeenKey is a recorded bad-wrap report: its reporter and the digest
+// of its signed bytes (Ed25519 signs a repeat to the same bytes).
+type badSeenKey struct {
+	reporter [32]byte
+	digest   [32]byte
+}
+
+// maxBadSeen bounds badSeen.
+const maxBadSeen = 4096
+
+// badSigners is who made the bytes report r (by reporter) is about, as
+// the server stored them (review I2):
+//   - a wrap: the generator of the group's key at r.Rekey and the wrapper
+//     of the reporter's own wrap of it (refused when either is not
+//     stored: the reporter holds no such wrap);
+//   - re-wraps: the grant's approvers, the author of its version (who
+//     made the commitment the shares failed), and the re-wrappers of its
+//     re-wraps stored at r.Rekey (none when it was approved there).
+//
+// Call with s.mu held.
+func (s *Server) badSigners(reporter [32]byte, r proto.BadReport) (map[[32]byte]bool, *proto.Error) {
+	made := make(map[[32]byte]bool)
+	signerOf := func(b []byte) ([]byte, bool) {
+		sd, err := wire.UnmarshalSigned(b)
+		return sd.Body, err == nil
+	}
+	if r.What == proto.BadWrap {
+		k, err := s.st.GroupKey(r.Group, r.Rekey)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, proto.Errf(proto.CodeNotFound, "bad report: no key of the group at rekey %d", r.Rekey)
+		}
+		if err != nil {
+			return nil, internal("bad report", err)
+		}
+		made[k.Generator] = true
+		wb, err := s.st.GroupWrap(r.Group, r.Rekey, reporter)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, proto.Errf(proto.CodeRefused, "bad report: the reporter holds no wrap of the key at rekey %d", r.Rekey)
+		}
+		if err != nil {
+			return nil, internal("bad report", err)
+		}
+		if body, ok := signerOf(wb); ok {
+			if w, err := groupkey.UnmarshalWrap(body); err == nil {
+				made[w.Wrapper] = true
+			}
+		}
+		return made, nil
+	}
+	g, err := s.st.Grant(r.Grant)
+	if err != nil {
+		return nil, internal("bad report", err)
+	}
+	for _, sa := range g.Approvals {
+		if body, ok := signerOf(sa.Signed); ok {
+			if a, err := items.UnmarshalApproval(body); err == nil {
+				made[a.Approver] = true
+			}
+		}
+	}
+	ver, err := s.st.GetVersion(g.ItemID, g.V)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, internal("bad report", err)
+	}
+	if err == nil {
+		if sv, err := wire.UnmarshalSigned(ver.Signed); err == nil {
+			made[sv.Signer] = true // the author: the stored version was checked signed by it
+		}
+	}
+	rws, err := s.st.Rewraps(g.ID, r.Rekey)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, internal("bad report", err)
+	}
+	for _, b := range rws {
+		if body, ok := signerOf(b); ok {
+			if rw, err := items.UnmarshalRewrap(body); err == nil {
+				made[rw.Rewrapper] = true
+			}
+		}
+	}
+	return made, nil
 }
 
 // badReportNote is "reported by <reporter>; signers <ids>; blame not

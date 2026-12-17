@@ -155,14 +155,11 @@ func TestMaliciousClientCannotOpenK2(t *testing.T) {
 			t.Fatal("grantee opened with one of two shares and W")
 		}
 		// A grant edited to claim K 1 combines, but not to a_v: the
-		// commitment check refuses it (P6-15), and that a does not open.
+		// commitment check refuses it (P6-15) before anything is opened.
 		forced := g
 		forced.K, forced.Need = 1, 1
 		if _, err = GrantKey(ver, forced, w.m1); !errors.Is(err, ErrSharesCorrupt) {
 			t.Fatalf("a grant claiming K 1: %v", err)
-		}
-		if _, err := OpenVersion(ver, a, ver.W); err == nil {
-			t.Fatal("grantee opened with a grant claiming K 1")
 		}
 	}
 	// Both shares and W open.

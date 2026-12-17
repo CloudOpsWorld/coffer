@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -71,9 +72,10 @@ type GroupJobResult struct{ Keys, Wraps []GroupJobDone }
 // opens From, makes the new key (groupkey.New), wraps it to every member
 // of the verified state, checks that its own wrap opens and re-wraps the
 // kept grants (items.NewRewraps), wiping both seeds. A grant whose shares
-// do not match its version's commitment is not re-wrapped: it is audited
-// refused and reported to the server (P6-15, reportSkipped), and the job
-// goes on with the others. Then it uploads the
+// do not match its version's commitment is not re-wrapped: it is reported
+// to the server (P6-15), and the job is refused, audited, uploading
+// nothing (reportSkipped, review C1), so the key job falls back to a
+// fresh key after GroupKeyLife (I-1). Otherwise it uploads the
 // key, a first wrap batch led by this member's own wrap, the middle
 // batches, the re-wraps, and the last batch (the key completes with it).
 //
@@ -168,7 +170,7 @@ type jobPass struct {
 func (c *Client) groupJobRounds(ctx context.Context, st *teamlog.State, p *jobPass, res *GroupJobResult) error {
 	return c.do(ctx, func(s *session) error {
 		for range maxGroupJobRounds {
-			if err := s.sendReports(); err != nil {
+			if err := s.trySendReports(); err != nil {
 				return err
 			}
 			b, err := s.callIO(proto.TypeGroupJobs, nil)
@@ -214,11 +216,24 @@ func (c *Client) groupJobRounds(ctx context.Context, st *teamlog.State, p *jobPa
 				}
 			}
 			if !did {
-				return s.sendReports()
+				return s.trySendReports()
 			}
 		}
-		return s.sendReports()
+		return s.trySendReports()
 	})
+}
+
+// trySendReports is sendReports for the job rounds: a report that fails
+// to send waits for the next round, audited (review m7), and does not
+// hold back the jobs or fail GroupJobs; only ErrLocked is returned.
+func (s *session) trySendReports() error {
+	err := s.sendReports()
+	if err != nil && !errors.Is(err, ErrLocked) {
+		s.c.audit(Event{Kind: "team-group-key", Decision: "report-unsent",
+			Detail: fmt.Sprintf("a bad-wrap report was not sent (%v); it waits for the next job round", err)})
+		return nil
+	}
+	return err
 }
 
 // attemptRef names one attempt at a group's key: the group, the re-key
@@ -360,7 +375,9 @@ func (s *session) wrapJob(st *teamlog.State, g teamlog.Group, j proto.GroupJob, 
 	case err != nil:
 		return done, fmt.Errorf("%w: wraps: %v", errGroupSkip, err)
 	}
-	plan.reportSkipped(c, st, g)
+	if err := plan.reportSkipped(c, st, g); err != nil {
+		return done, err
+	}
 	// The re-wraps first: the key's completion comes with the last wrap.
 	if done.Rewrapped, err = s.putRewraps(g, plan.todo, rewraps); err != nil {
 		return done, err
@@ -405,12 +422,12 @@ type rewrapPlan struct {
 	bad     rewrapTodo
 	openErr bool
 	// set by make: the grants whose shares do not match the version's
-	// commitment (P6-15), each skipped (not re-wrapped onward, its entry
-	// in make's result nil) with the signers of its bytes.
+	// commitment (P6-15), each with the signers of its bytes: the job
+	// uploads nothing (reportSkipped).
 	skipped []skippedRewrap
 }
 
-// skippedRewrap is a grant a key job did not re-wrap: its shares at From
+// skippedRewrap is a grant a key job cannot re-wrap: its shares at From
 // do not match the version's commitment (NewRewraps'
 // *items.RewrapCorruptError, whose Signers it keeps).
 type skippedRewrap struct {
@@ -456,10 +473,10 @@ func (s *session) planRewraps(st *teamlog.State, g teamlog.Group, from uint32) (
 
 // make, inside Keys.With: opens the From key and re-wraps every grant to
 // to (newRewraps), the From seed wiped before it returns. A grant whose
-// shares do not match its version's commitment is skipped (p.skipped,
-// its entry nil): nothing of it travels to the new key (P6-15), and the
-// job goes on with the others (the caller audits and reports it,
-// reportSkipped).
+// shares do not match its version's commitment is collected in p.skipped
+// (its entry nil), the others still re-wrapped so that every bad grant
+// is reported at once: nothing of it travels to the new key (P6-15), and
+// the caller uploads nothing (reportSkipped).
 func (p *rewrapPlan) make(to groupkey.Key, id *identity.Identity) ([][][]byte, error) {
 	if len(p.todo) == 0 {
 		return nil, nil
@@ -511,13 +528,23 @@ func (p *rewrapPlan) failure(c *Client, st *teamlog.State, g teamlog.Group, err 
 		errGroupSkip, g.ID[:4], g.Rekey, p.bad.g.ID[:8], p.from, err, src)
 }
 
-// reportSkipped audits each grant make skipped (its shares do not match
-// the version's commitment) as a refused team-group-key, naming who made
-// the bytes, and queues a BadRewrap report of it (queueReport, sent by
-// the job rounds): its re-wrappers first, then the approvers whose
-// shares were used, and the key's generator, at most
-// proto.MaxBadSigners.
-func (p *rewrapPlan) reportSkipped(c *Client, st *teamlog.State, g teamlog.Group) {
+// reportSkipped is the job's refusal when make found grants whose shares
+// do not match the version's commitment (nil when it found none): each
+// is queued as a BadRewrap report (queueReport, sent by the job rounds)
+// with NewRewraps' signers (the approvers first, the version's author,
+// then the re-wrappers, at most proto.MaxBadSigners), and the error
+// (errGroupSkip, audited once by the rounds) names who made the bytes.
+//
+// The job then uploads nothing, no key and no wraps (review C1): an
+// attempt that leaves a live grant behind never completes, and a stored
+// one would restart the wait of the fallback (I-1) at every holder's
+// try. With no attempt stored, the job falls back to a fresh key after
+// GroupKeyLife, whose completion revokes the grants it cannot carry.
+func (p *rewrapPlan) reportSkipped(c *Client, st *teamlog.State, g teamlog.Group) error {
+	if len(p.skipped) == 0 {
+		return nil
+	}
+	var each []string
 	for _, sk := range p.skipped {
 		var by [][32]byte
 		for _, r := range sk.t.rewraps {
@@ -527,14 +554,14 @@ func (p *rewrapPlan) reportSkipped(c *Client, st *teamlog.State, g teamlog.Group
 		if len(by) > 0 {
 			made = fmt.Sprintf("re-wrapped to the group key at rekey %d by %s", p.from, c.namesIn(st, by))
 		}
-		c.audit(Event{Kind: "team-group-key", Decision: "refused", Detail: fmt.Sprintf("group %x rekey %d: %v: the shares of grant %x "+
-			"%s (the key made by %s) do not open the version; that grant is not re-wrapped onward, and the scope's admins are "+
-			"told (remove the member who sent bad data from the group, then request access again)", g.ID[:4], g.Rekey, sk.err,
-			sk.t.g.ID[:8], made, c.namesIn(st, [][32]byte{p.key.Key.Generator}))})
-		signers := append(slices.Clone(by), sk.signers...)
-		signers = append(signers, p.key.Key.Generator)
-		c.queueReport(proto.BadReport{What: proto.BadRewrap, Group: g.ID, Rekey: p.from, Grant: sk.t.g.ID, Signers: signers})
+		each = append(each, fmt.Sprintf("%v: the shares of grant %x %s (the key made by %s) do not open the version", sk.err,
+			sk.t.g.ID[:8], made, c.namesIn(st, [][32]byte{p.key.Key.Generator})))
+		c.queueReport(proto.BadReport{What: proto.BadRewrap, Group: g.ID, Rekey: p.from, Grant: sk.t.g.ID, Signers: sk.signers})
 	}
+	return fmt.Errorf("%w: group %x rekey %d: %s; nothing is uploaded at this re-key count (a key that leaves that grant behind "+
+		"never completes): the key job falls back to a fresh key once no member stored one for an hour, and the grants it cannot carry are revoked; the "+
+		"scope's admins are told (remove the member who sent bad data from the group, then request access again)",
+		errGroupSkip, g.ID[:4], g.Rekey, strings.Join(each, "; "))
 }
 
 // putRewraps uploads each grant's re-wraps to g's current re-key count,
@@ -546,9 +573,6 @@ func (s *session) putRewraps(g teamlog.Group, todo []rewrapTodo, rewraps [][][]b
 	for i, t := range todo {
 		if s.c.life.Err() != nil {
 			return moved, ErrLocked
-		}
-		if rewraps[i] == nil {
-			continue // skipped: its shares do not match the version's commitment
 		}
 		_, err := s.callIO(proto.TypePutRewraps, proto.RewrapList{Grant: t.g.ID, Rekey: g.Rekey, Rewraps: rewraps[i]}.Marshal())
 		switch {
@@ -634,7 +658,9 @@ func (s *session) keyJob(st *teamlog.State, g teamlog.Group, j proto.GroupJob, d
 	case err != nil:
 		return done, skip("%v", err)
 	}
-	plan.reportSkipped(c, st, g)
+	if err := plan.reportSkipped(c, st, g); err != nil {
+		return done, err
+	}
 	// The uploads: no secret is held from here on.
 	if _, err := s.callIO(proto.TypePutGroupKey, proto.Blob{Data: key.Marshal()}.Marshal()); err != nil {
 		if isCode(err, proto.CodeConflict) {
@@ -801,12 +827,15 @@ func keyOfReport(r proto.BadReport) reportKey {
 }
 
 // badReports is the client's reports waiting to be sent, oldest first,
-// and those sent (or refused by the server) since the unlock. Use and
-// GroupJobs reach it from their own goroutines: mu guards it.
+// those one sendReports is sending now (inflight, still in pending: no
+// other sendReports takes them, review m6), and those sent (or refused
+// by the server) since the unlock. Use and GroupJobs reach it from
+// their own goroutines: mu guards it.
 type badReports struct {
-	mu      sync.Mutex
-	pending []proto.BadReport
-	sent    map[reportKey]bool
+	mu       sync.Mutex
+	pending  []proto.BadReport
+	inflight map[reportKey]bool
+	sent     map[reportKey]bool
 }
 
 // queueReport queues r (its signers made distinct, non-zero and at most
@@ -849,31 +878,74 @@ func (c *Client) reportDone(r proto.BadReport) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.pending = slices.DeleteFunc(q.pending, func(p proto.BadReport) bool { return keyOfReport(p) == k })
+	delete(q.inflight, k)
 	if q.sent == nil || len(q.sent) >= maxReportsSent {
 		q.sent = make(map[reportKey]bool)
 	}
 	q.sent[k] = true
 }
 
+// takeReports marks the waiting reports no other sendReports is sending
+// as in flight and returns them.
+func (c *Client) takeReports() []proto.BadReport {
+	q := &c.reports
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var out []proto.BadReport
+	for _, r := range q.pending {
+		if k := keyOfReport(r); !q.inflight[k] {
+			if q.inflight == nil {
+				q.inflight = make(map[reportKey]bool)
+			}
+			q.inflight[k] = true
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// untakeReports puts rs, taken but not sent, back to waiting.
+func (c *Client) untakeReports(rs []proto.BadReport) {
+	q := &c.reports
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for _, r := range rs {
+		delete(q.inflight, keyOfReport(r))
+	}
+}
+
+// reportSendHook, when set, runs before each report is sent (tests); an
+// error it returns is taken as a failed send.
+var reportSendHook func(proto.BadReport) error
+
 // sendReports sends the waiting reports (TypeReportBad), each signed
-// now. One the server refuses is dropped, audited; on a connection
-// failure the rest wait for the next job round (the error is returned).
+// now, but those another sendReports is sending (takeReports: Use and
+// GroupJobs never both send one). One the server refuses is dropped,
+// audited; on a connection failure the rest wait for the next job round
+// (the error is returned).
 func (s *session) sendReports() error {
 	c := s.c
-	c.reports.mu.Lock()
-	todo := slices.Clone(c.reports.pending)
-	c.reports.mu.Unlock()
-	for _, r := range todo {
+	todo := c.takeReports()
+	for i, r := range todo {
 		if c.life.Err() != nil {
+			c.untakeReports(todo[i:])
 			return ErrLocked
+		}
+		if reportSendHook != nil {
+			if err := reportSendHook(r); err != nil {
+				c.untakeReports(todo[i:])
+				return err
+			}
 		}
 		r.TeamID = c.cfg.TeamID
 		sig, err := c.cfg.Keys.Sign(proto.DomainBadReport, r.Marshal())
 		if err != nil {
+			c.untakeReports(todo[i:])
 			return err
 		}
 		_, err = s.callIO(proto.TypeReportBad, proto.Blob{Data: sig.Marshal()}.Marshal())
 		if se := (*ServerError)(nil); err != nil && !errors.As(err, &se) {
+			c.untakeReports(todo[i:])
 			return err
 		}
 		if err != nil {

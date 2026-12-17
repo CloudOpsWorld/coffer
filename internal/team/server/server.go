@@ -224,6 +224,10 @@ type Server struct {
 	alertSweepAt  time.Time
 	alertDropped  map[[32]byte]uint32
 	alertUnsent   uint32
+	// badSeen is the bad-wrap reports recorded, by (reporter, digest),
+	// at most maxBadSeen (then started afresh): a repeat is not recorded
+	// again (reportBad, review I4). Memory only.
+	badSeen map[badSeenKey]bool
 	// alertMu guards alertDropped and serializes deliverAlert, which a
 	// batch runs without s.mu (s.post). Taken with or without s.mu, never
 	// before it.

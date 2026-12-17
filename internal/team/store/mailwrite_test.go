@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	fsx "coffer/internal/store"
 	"coffer/internal/team/proto"
 )
 
@@ -244,5 +245,70 @@ func TestMailRenamedThenFailed(t *testing.T) {
 	defer s.Close()
 	if n := s.MailCount(m); n != 0 {
 		t.Fatalf("%d held after Open", n)
+	}
+}
+
+// TestMailEvictDroppedNotRestored (review m4): an item evicted by a
+// delivery whose write then fails is not put back when DropFrom dropped
+// its sender's items of its kind meanwhile (an admin demoted while the
+// write ran: the alert must not come back to it).
+func TestMailEvictDroppedNotRestored(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir, key32(t))
+	m, node, other := [32]byte{7}, [32]byte{9}, [32]byte{8}
+	old, _, err := s.DeliverTagged(m, node, proto.MailAlert, 2, []byte("old"), 2, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Deliver(m, 1, []byte("keep"), 0, false); err != nil {
+		t.Fatal(err)
+	}
+	var dropped atomic.Bool
+	testHook = func(p string, _ *os.File, tmp string) error {
+		if p == pointTemp && filepath.Base(filepath.Dir(filepath.Dir(tmp))) == "mail" && dropped.CompareAndSwap(false, true) {
+			if _, err := s.DropFrom(m, other, proto.MailAlert); err != nil { // another sender: no effect
+				t.Error(err)
+			}
+			if _, err := s.DropFrom(m, node, proto.MailAlert); err != nil {
+				t.Error(err)
+			}
+			return errors.New("injected")
+		}
+		return nil
+	}
+	t.Cleanup(func() { testHook = nil })
+	if _, _, err := s.DeliverTagged(m, node, proto.MailAlert, 3, []byte("new"), 2, true); err == nil {
+		t.Fatal("no error")
+	}
+	testHook = nil
+	if n := s.HeldFrom(m, node); n != 0 {
+		t.Fatalf("%d alerts held after a drop", n)
+	}
+	if _, err := os.Stat(s.mailPath(m, old)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("the dropped alert's file kept: %v", err)
+	}
+	s.Close()
+	s = open(t, dir, key32(t))
+	defer s.Close()
+	if n, k := s.HeldFrom(m, node), s.MailCount(m); n != 0 || k != 1 {
+		t.Fatalf("after Open: %d alerts, %d items", n, k)
+	}
+}
+
+// TestMailRenamedThenFailedSynced (review m5): the file of a write that
+// failed after its rename is removed and its directory synced.
+func TestMailRenamedThenFailedSynced(t *testing.T) {
+	s := open(t, t.TempDir(), key32(t))
+	defer s.Close()
+	m := [32]byte{7}
+	var synced []string
+	mailDirSync = func(dir string) error { synced = append(synced, dir); return nil }
+	t.Cleanup(func() { mailDirSync = fsx.SyncDir })
+	failMailWrites(t, pointRename)
+	if _, err := s.Deliver(m, 1, []byte("x"), 0, false); err == nil {
+		t.Fatal("no error")
+	}
+	if want := filepath.Dir(s.mailPath(m, 0)); len(synced) != 1 || synced[0] != want {
+		t.Fatalf("synced %q, want %q", synced, want)
 	}
 }

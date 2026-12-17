@@ -71,6 +71,8 @@ type queuedAlert struct {
 	a   proto.Alert
 	src uint64
 	log uint64
+	// ex: who it must not reach besides its subject (alertExclude).
+	ex alertExclude
 	// last is the latest use a coalesced decoy alert counts (a.Time is
 	// the earliest; R7), 0 for one use.
 	last int64
@@ -107,8 +109,9 @@ func sameAlert(a, b proto.Alert) bool {
 // Subject). A decoy alert goes to decoyQueue (queueDecoy). Any other: a
 // repeat of a waiting alert adds its Count (at least 1) and Suppressed to
 // it, keeping the earliest time and src; past maxAlertQueue it is only
-// counted in its rule's overflow. Call with s.mu held.
-func (s *Server) queueAlert(a proto.Alert, src uint64) {
+// counted in its rule's overflow. ex is who it must not reach besides
+// its subject; a merged repeat keeps both's. Call with s.mu held.
+func (s *Server) queueAlert(a proto.Alert, src uint64, ex alertExclude) {
 	if a.Rule == proto.RuleDecoy {
 		s.queueDecoy(a, src)
 		return
@@ -119,6 +122,7 @@ func (s *Server) queueAlert(a proto.Alert, src uint64) {
 			q.a.Count = satAdd(max(q.a.Count, 1), max(a.Count, 1))
 			q.a.Suppressed = satAdd(q.a.Suppressed, a.Suppressed)
 			q.a.Time, q.src, q.log = min(q.a.Time, a.Time), min(q.src, src), min(q.log, s.queueLog())
+			q.ex = q.ex.union(ex)
 			return
 		}
 	}
@@ -127,7 +131,7 @@ func (s *Server) queueAlert(a proto.Alert, src uint64) {
 		return
 	}
 	s.addOverflow(&a)
-	s.alertQueue = append(s.alertQueue, queuedAlert{a: a, src: src, log: s.queueLog()})
+	s.alertQueue = append(s.alertQueue, queuedAlert{a: a, src: src, log: s.queueLog(), ex: ex})
 }
 
 // queueDecoy queues decoy alert a (T8-8). Decoy alerts are never dropped
@@ -268,10 +272,11 @@ func (s *Server) alertBatch() {
 		s.decoyQIdx[decoyKey{q.a.Subject, q.a.Item}] = i
 	}
 	alerts := make([]proto.Alert, len(sent))
+	exs := make([]alertExclude, len(sent))
 	for i, q := range sent {
-		alerts[i] = q.a
+		alerts[i], exs[i] = q.a, q.ex
 	}
-	ds, unsent := s.batchDeliveries(alerts)
+	ds, unsent := s.batchDeliveries(alerts, exs)
 	// An admin demoted between here and the delivery still gets the
 	// alerts of this batch, raised while it was one (a window of one
 	// unlock; dropDemotedAlerts takes back only what waits).
@@ -294,21 +299,23 @@ func (s *Server) alertBatch() {
 }
 
 // batchDeliveries is each alert's deliveries, its recipients looked up
-// once per (scope, subject), and the alerts with no recipient
-// (alertUnsent counts them). Call with s.mu held.
-func (s *Server) batchDeliveries(alerts []proto.Alert) (ds []delivery, unsent []proto.Alert) {
+// once per (scope, subject) less those exs[i] keeps alert i from, and
+// the alerts with no recipient (alertUnsent counts them). Call with s.mu
+// held.
+func (s *Server) batchDeliveries(alerts []proto.Alert, exs []alertExclude) (ds []delivery, unsent []proto.Alert) {
 	type key struct {
 		scope   string
 		subject [32]byte
 	}
 	memo := map[key][][32]byte{}
-	for _, a := range alerts {
+	for i, a := range alerts {
 		k := key{a.Scope, a.Subject}
 		to, ok := memo[k]
 		if !ok {
 			to = s.alertRecipients(a.Scope, a.Subject)
 			memo[k] = to
 		}
+		to = exs[i].filter(to)
 		if len(to) == 0 {
 			s.alertUnsent = satAdd(s.alertUnsent, 1)
 			unsent = append(unsent, a)
@@ -342,7 +349,13 @@ func (s *Server) checkLastBatch() {
 	if err != nil || done {
 		return
 	}
-	ds, unsent := s.batchDeliveries(x.lastAlerts)
+	// The exclusions of its bad-wrap alerts are read back from their
+	// notes (excludeOfNote): the batch holds the alerts as sent.
+	exs := make([]alertExclude, len(x.lastAlerts))
+	for i, a := range x.lastAlerts {
+		exs[i] = excludeOfNote(a)
+	}
+	ds, unsent := s.batchDeliveries(x.lastAlerts, exs)
 	for _, a := range unsent {
 		s.logf("alert %s (scope %q): no admin but its subject; recorded only", proto.RuleName(a.Rule), a.Scope)
 	}

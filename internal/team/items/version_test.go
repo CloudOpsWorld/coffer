@@ -283,4 +283,11 @@ func TestACommit(t *testing.T) {
 	if _, err := VerifyStored(testTeam, b.Signed, w.sa.Public().Sign); err != nil {
 		t.Fatal(err)
 	}
+	// A zero commitment is never made: the strict decoder refuses it
+	// (review m3).
+	zero := bytes.Clone(b.Signed.Body)
+	clear(zero[at : at+32])
+	if _, err := UnmarshalVersion(zero); !errors.Is(err, ErrMalformed) {
+		t.Fatalf("a zero commitment decodes: %v", err)
+	}
 }

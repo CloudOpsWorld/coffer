@@ -861,7 +861,9 @@ func TestVerifyOldRewrap(t *testing.T) {
 // garbage, the other honest). It verifies (VerifyOldRewrap: nothing
 // vouches for a share) but NewRewraps, moving the grant on to rekey 2,
 // combines the shares, finds they do not match the version's commitment
-// and refuses: *RewrapCorruptError naming m3 (and the approvers), no
+// and refuses: *RewrapCorruptError naming the approvers, the version's
+// author, then the re-wrappers m3 and m1 (approvers first: they fit
+// proto.MaxBadSigners whatever the re-wrappers), no
 // re-wrap sealed, a_v wiped. GroupGrantKey refuses them the same way.
 func TestNewRewrapsRefusesGarbage(t *testing.T) {
 	c := newChain(t)
@@ -889,9 +891,17 @@ func TestNewRewrapsRefusesGarbage(t *testing.T) {
 	if !errors.As(err, &rc) || !errors.Is(err, ErrSharesCorrupt) || out != nil {
 		t.Fatalf("junk re-wrapped onward: %d re-wraps, %v", len(out), err)
 	}
-	want := []([32]byte){c.g.Approvals[0].Approver, c.g.Approvals[1].Approver, kid(c.gw.m3), kid(c.gw.m1)}
+	want := []([32]byte){c.g.Approvals[0].Approver, c.g.Approvals[1].Approver}
+	if !slices.Contains(want, ver.Author) {
+		want = append(want, ver.Author)
+	}
+	for _, id := range []([32]byte){kid(c.gw.m3), kid(c.gw.m1)} {
+		if !slices.Contains(want, id) {
+			want = append(want, id)
+		}
+	}
 	if !slices.Equal(rc.Signers, want) {
-		t.Fatalf("signers %x, want the approvers, m3 and m1", rc.Signers)
+		t.Fatalf("signers %x, want the approvers, the author, m3 and m1", rc.Signers)
 	}
 	if len(*wiped) != 1 || !allZero((*wiped)[0]) {
 		t.Fatalf("a_v wiped %d times", len(*wiped))

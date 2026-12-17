@@ -138,11 +138,13 @@ func (s *Server) raise(a proto.Alert, cooldown bool) {
 // High stays at or below the src of every alert it carries over, so a
 // restart re-derives a carried decoy alert from its record.
 func (s *Server) raiseAt(a proto.Alert, cooldown bool, src uint64) {
-	s.raiseKeyed(a, cooldown, src, 0)
+	s.raiseKeyed(a, cooldown, src, 0, nil)
 }
 
-// raiseKeyed is raiseAt with ver in a's cooldown key (keyOf).
-func (s *Server) raiseKeyed(a proto.Alert, cooldown bool, src, ver uint64) {
+// raiseKeyed is raiseAt with ver in a's cooldown key (keyOf), and ex
+// kept from its recipients as its subject is (alertExclude: a bad-wrap
+// report's named signers, review I1).
+func (s *Server) raiseKeyed(a proto.Alert, cooldown bool, src, ver uint64, ex [][32]byte) {
 	if s.cur == nil {
 		return
 	}
@@ -166,7 +168,7 @@ func (s *Server) raiseKeyed(a proto.Alert, cooldown bool, src, ver uint64) {
 		return
 	}
 	if a.Subject != ([32]byte{}) {
-		s.queueAlert(a, src)
+		s.queueAlert(a, src, alertExclude{ids: ex})
 		return
 	}
 	s.addOverflow(&a)
@@ -178,14 +180,14 @@ func (s *Server) raiseKeyed(a proto.Alert, cooldown bool, src, ver uint64) {
 			a.Chain = proto.NoChain
 		}
 	}
-	s.sendAlert(a)
+	s.sendAlert(a, alertExclude{ids: ex})
 }
 
 // sendAlert delivers a, recorded, to each of its recipients
-// (alertRecipients), or counts it in alertUnsent when it has none. Call
-// with s.mu held.
-func (s *Server) sendAlert(a proto.Alert) {
-	to := s.alertRecipients(a.Scope, a.Subject)
+// (alertRecipients) but those ex names, or counts it in alertUnsent when
+// it has none. Call with s.mu held.
+func (s *Server) sendAlert(a proto.Alert, ex alertExclude) {
+	to := ex.filter(s.alertRecipients(a.Scope, a.Subject))
 	if len(to) == 0 {
 		s.alertUnsent = satAdd(s.alertUnsent, 1)
 		s.logf("alert %s (scope %q): no admin but its subject; recorded only", proto.RuleName(a.Rule), a.Scope)
@@ -259,12 +261,13 @@ const (
 	alertNoKey                    // only counted: no room for its new key
 )
 
-// alertFateOf is what raising a, with cooldown, at now would do
-// (alertCooldown), without doing it. Call with s.mu held.
-func (s *Server) alertFateOf(a proto.Alert, now time.Time) alertFate {
+// alertFateOf is what raising a, with cooldown and ver in its key
+// (raiseKeyed), at now would do (alertCooldown), without doing it. Call
+// with s.mu held.
+func (s *Server) alertFateOf(a proto.Alert, now time.Time, ver uint64) alertFate {
 	a.Scope = cleanAlertText(a.Scope, chain.MaxScope)
 	a.Source = cleanAlertText(a.Source, proto.MaxAlertSource)
-	if c, ok := s.alertCools[keyOf(a, 0)]; ok {
+	if c, ok := s.alertCools[keyOf(a, ver)]; ok {
 		if now.Sub(c.last) < AlertCooldown {
 			return alertCounted
 		}
@@ -368,6 +371,78 @@ func (s *Server) deliverAlert(admin [32]byte, a proto.Alert) {
 // signAlert is a signed with the node key under proto.DomainAlert.
 func (s *Server) signAlert(a proto.Alert) []byte {
 	return wire.Sign(s.cfg.NodeKey, proto.DomainAlert, a.Marshal()).Marshal()
+}
+
+// alertExclude is who an alert must not reach besides its subject: the
+// signers a bad-wrap report names (review I1), whom the report's record
+// is hidden from as well (canRead), so the alert does not tip them off
+// either. When the exclusions leave no recipient (no admin of the scope
+// or the team but those named), the alert is recorded only and counted
+// in alertUnsent.
+//
+// ids is the exact set. A batch re-mailed at load (checkLastBatch) has
+// only the alerts as sent, so excludeOfNote reads a bad-wrap alert's
+// signers back from its note: by their short ids (prefixes, which can
+// only exclude more admins than named), and all when the note was cut
+// short ("and N more": who the rest are is not known).
+type alertExclude struct {
+	ids      [][32]byte
+	prefixes []string
+	all      bool
+}
+
+// has reports whether ex keeps id from an alert.
+func (ex alertExclude) has(id [32]byte) bool {
+	return ex.all || slices.Contains(ex.ids, id) || slices.Contains(ex.prefixes, fmt.Sprintf("%x", id[:4]))
+}
+
+// filter is to without the ids ex keeps an alert from.
+func (ex alertExclude) filter(to [][32]byte) [][32]byte {
+	if !ex.all && len(ex.ids) == 0 && len(ex.prefixes) == 0 {
+		return to
+	}
+	return slices.DeleteFunc(slices.Clone(to), ex.has)
+}
+
+// union is the ids either keeps an alert from (a repeat merged into a
+// waiting alert, queueAlert).
+func (ex alertExclude) union(o alertExclude) alertExclude {
+	out := alertExclude{ids: slices.Clone(ex.ids), prefixes: slices.Clone(ex.prefixes), all: ex.all || o.all}
+	for _, id := range o.ids {
+		if !slices.Contains(out.ids, id) {
+			out.ids = append(out.ids, id)
+		}
+	}
+	for _, p := range o.prefixes {
+		if !slices.Contains(out.prefixes, p) {
+			out.prefixes = append(out.prefixes, p)
+		}
+	}
+	return out
+}
+
+// excludeOfNote is the exclusions of a bad-wrap alert as read back from
+// its note (badReportNote: "reported by R; signers A, B[, and N more];
+// blame not established"); none for another rule. A note that does not
+// parse keeps the alert from every recipient.
+func excludeOfNote(a proto.Alert) alertExclude {
+	if a.Rule != proto.RuleBadWrap {
+		return alertExclude{}
+	}
+	_, rest, ok := strings.Cut(a.Note, "; signers ")
+	list, _, ok2 := strings.Cut(rest, "; blame not established")
+	if !ok || !ok2 {
+		return alertExclude{all: true}
+	}
+	var ex alertExclude
+	for _, p := range strings.Split(list, ", ") {
+		if strings.HasPrefix(p, "and ") && strings.HasSuffix(p, " more") {
+			ex.all = true
+			continue
+		}
+		ex.prefixes = append(ex.prefixes, p)
+	}
+	return ex
 }
 
 // alertRecipients is who gets an alert of scope about subject: the

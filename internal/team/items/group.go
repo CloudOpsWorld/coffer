@@ -237,8 +237,9 @@ func UnmarshalRewrap(b []byte) (Rewrap, error) {
 // group, inside items, as the open check of a cached unlimited grant
 // does (T8-3a); no agent rebuilds a_v for a re-share job (§17). A
 // mismatch is *RewrapCorruptError (ErrSharesCorrupt), naming the
-// approvers whose shares were used and the re-wrappers of fromRewraps, and
-// no re-wrap is made: bad shares never travel to the next key.
+// approvers whose shares were used, the version's author (who made the
+// commitment) and the re-wrappers of fromRewraps, in that order, and no
+// re-wrap is made: bad shares never travel to the next key.
 //
 // g must come from ValidGrant, to from groupkey.VerifyKey and fromRewraps
 // from VerifyRewrap, all on me's verified state. NewRewraps checks no
@@ -274,6 +275,9 @@ func NewRewraps(ver Version, g Grant, from *groupkey.Private, fromRewraps []Rewr
 		for _, app := range g.Approvals {
 			e.Signers = append(e.Signers, app.Approver)
 		}
+		if !slices.Contains(e.Signers, ver.Author) {
+			e.Signers = append(e.Signers, ver.Author)
+		}
 		for _, r := range fromRewraps {
 			if !slices.Contains(e.Signers, r.Rewrapper) {
 				e.Signers = append(e.Signers, r.Rewrapper)
@@ -295,8 +299,9 @@ func NewRewraps(ver Version, g Grant, from *groupkey.Private, fromRewraps []Rewr
 
 // RewrapCorruptError is NewRewraps' refusal of shares that do not match
 // the version's commitment (it wraps ErrSharesCorrupt). Signers are the
-// approvers whose shares were used and the re-wrappers of the re-wraps
-// they were opened from: whose bytes went in, none of them blamed.
+// approvers whose shares were used, the version's author, and the
+// re-wrappers of the re-wraps they were opened from, in that order,
+// distinct: whose bytes went in, none of them blamed.
 type RewrapCorruptError struct {
 	Signers [][32]byte
 	err     error
