@@ -1146,7 +1146,7 @@ func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []b
 	case proto.TypePutVersion:
 		resp, perr = s.putVersion(ss, body, now)
 	case proto.TypeGetVersion:
-		resp, perr = s.getVersion(ss, body)
+		resp, perr = s.getVersion(ss, body, now)
 	case proto.TypeGetShare:
 		resp, perr = s.getShare(ss, body)
 	case proto.TypePostRequest:

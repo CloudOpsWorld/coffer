@@ -5150,15 +5150,18 @@ func (s *Server) opTeamDecoySet(ctx context.Context, r policy.Requester, q *Requ
 	if len(adminScopes(st, me)) == 0 {
 		return teamFail(fmt.Errorf("%w: marking a decoy needs two admins of its scope", client.ErrNotAdmin))
 	}
-	l, err := ts.c.ListItems(ctx)
+	// The scope is the item's current verified one (T6-5, I4): that of
+	// its signed current version (Version checks the author's
+	// signature), never the server's unsigned item list. An admin's
+	// fetch raises no alert.
+	cv, err := ts.c.Version(ctx, item)
+	if errors.Is(err, client.ErrNotFound) {
+		return teamFail(fmt.Errorf("%w: no team item %x in your scopes", client.ErrNotFound, item[:8]))
+	}
 	if err != nil {
 		return teamFail(err)
 	}
-	i := slices.IndexFunc(l, func(it proto.ItemInfo) bool { return it.ItemID == item })
-	if i < 0 {
-		return teamFail(fmt.Errorf("%w: no team item %x in your scopes", client.ErrNotFound, item[:8]))
-	}
-	scope := l[i].Scope
+	scope := cv.Scope
 	if !slices.Contains(st.ScopeAdmins(scope), me) {
 		return teamFail(fmt.Errorf("%w: marking a decoy needs two admins of its scope", client.ErrNotAdmin))
 	}
@@ -5208,7 +5211,7 @@ func (s *Server) opTeamDecoySet(ctx context.Context, r policy.Requester, q *Requ
 	label := itemLabel(ts, item, scope)
 	change, reason := "change: mark as decoy", "mark a team item as a decoy: any use by a non-admin alerts the admins"
 	if !mark {
-		change, reason = "change: unmark decoy", "unmark a decoy team item (the team admins are alerted)"
+		change, reason = "change: unmark decoy", "unmark a decoy team item (the scope's admins and the team admins are alerted)"
 	}
 	details := []string{change, "scope: " + scope, "item: " + hex.EncodeToString(item[:]), fmt.Sprintf("seq: %d", next.Seq)}
 	if applied != nil && applied.NoHistory {

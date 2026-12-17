@@ -6,9 +6,11 @@ import (
 	"maps"
 	"net/netip"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -977,20 +979,28 @@ func TestRefusalBeforeGenesis(t *testing.T) {
 }
 
 // TestRefusalConcurrentTick (rule 5; run with -race): NoteRefusal from
-// several goroutines while ticks take, alert on and put back sources.
+// several goroutines while ticks take, alert on and put back sources. The
+// ticks start once every goroutine has refused at least 16·N times (a
+// barrier: under load the goroutines may not have run at all), so each of
+// its 8 hot sources is past N whatever the scheduling.
 func TestRefusalConcurrentTick(t *testing.T) {
+	const goroutines, n = 4, 10
 	f := settingsFx(t)
-	f.tighten(func(rs []proto.RuleSetting) { rs[4].N = 10 })
+	f.tighten(func(rs []proto.RuleSetting) { rs[4].N = n })
 	f.s.refMu.Lock()
 	f.s.ref.max = 64
 	f.s.refMu.Unlock()
 	var wg sync.WaitGroup
+	var warm atomic.Int32 // goroutines past 16·n refusals
 	stop := make(chan struct{})
-	for g := range 4 {
+	for g := range goroutines {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for i := 0; ; i++ {
+				if i == 16*n {
+					warm.Add(1)
+				}
 				select {
 				case <-stop:
 					return
@@ -1005,6 +1015,9 @@ func TestRefusalConcurrentTick(t *testing.T) {
 				f.s.NoteRefusal(src, transport.RefuseTLS)
 			}
 		}()
+	}
+	for warm.Load() < goroutines {
+		runtime.Gosched()
 	}
 	for range 20 {
 		f.s.tick(f.clk.Add(TickInterval))

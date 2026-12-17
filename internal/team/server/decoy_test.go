@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -431,5 +432,60 @@ func TestDecoyFollowsScope(t *testing.T) {
 	}
 	if l := f.settingsOf(f.m1, proto.SettingDecoy, "ops"); len(l) != 0 {
 		t.Fatalf("the old scope's admin reads %d marks", len(l))
+	}
+}
+
+// TestDecoyRefusedProbeAlerted (C2): a member probing an item id of its
+// scope that its list leaves out, with a request bound to refuse (a group
+// of another scope), gets the same error bytes for a decoy as for a
+// normal item, and the decoy's probe raises one alert. A non-admin's
+// out-of-turn version for either item gets the same error bytes, with no
+// version number, and the decoy's is alerted as an edit; an admin of the
+// scope is told the current version.
+func TestDecoyRefusedProbeAlerted(t *testing.T) {
+	f := decoyFx(t)
+	f.addMember(f.m2, "m2", "eng")
+	eng := [16]byte{0xe0, 0x01}
+	f.groupCreate(eng, "eng", "engs")
+	f.groupMembers(eng, []*identity.Identity{f.m2}, nil)
+	f.publish()
+	f.putItem(baitItem, "ops", items.TierStandard)
+	f.putItem(realItem, "ops", items.TierStandard)
+	f.mark(baitItem, 1, true)
+	probe := func(item [16]byte) []byte {
+		t.Helper()
+		s, _ := f.groupRequestSigned(f.m2, item, eng)
+		_, perr, _ := call(t, f.s, f.sess(f.m2), proto.TypePostRequest, proto.Reasoned{Signed: s.Marshal()}.Marshal())
+		if perr == nil || perr.Code != proto.CodeRefused {
+			t.Fatalf("probe: %v", perr)
+		}
+		return perr.Marshal()
+	}
+	if b, r := probe(baitItem), probe(realItem); !bytes.Equal(b, r) {
+		t.Fatalf("decoy %q, normal %q", b, r)
+	}
+	if l := f.decoyAlerts(f.f1); len(l) != 1 || l[0].Note != "request" || l[0].Subject != kid(f.m2) {
+		t.Fatalf("decoy alerts after the probe %+v", l)
+	}
+	put := func(id *identity.Identity, item [16]byte) *proto.Error {
+		t.Helper()
+		_, perr, _ := call(t, f.s, f.sess(id), proto.TypePutVersion, f.putReq(f.newVersion(item, "ops", 5, items.TierStandard, []byte("x"), id), nil))
+		if perr == nil || perr.Code != proto.CodeConflict {
+			t.Fatalf("out-of-turn version: %v", perr)
+		}
+		return perr
+	}
+	b, r := put(f.m2, baitItem), put(f.m2, realItem)
+	if !bytes.Equal(b.Marshal(), r.Marshal()) || strings.Contains(b.Msg, "1") {
+		t.Fatalf("decoy %q, normal %q", b.Msg, r.Msg)
+	}
+	if other := put(f.m2, [16]byte{0x77}); !bytes.Equal(other.Marshal(), r.Marshal()) {
+		t.Fatalf("no such item %q, an existing one %q", other.Msg, r.Msg)
+	}
+	if l := f.decoyAlerts(f.f1); len(l) != 2 || l[1].Note != "edit" {
+		t.Fatalf("decoy alerts after the edit %+v", l)
+	}
+	if a := put(f.m1, realItem); a.Msg != "put version: the current version is 1" {
+		t.Fatalf("an admin is told %q", a.Msg)
 	}
 }

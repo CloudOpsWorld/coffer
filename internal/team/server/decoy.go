@@ -36,10 +36,7 @@ import (
 // setting's own if the item has no version) and returns that scope. Call
 // with s.mu held.
 func (s *Server) indexDecoy(set proto.Setting) string {
-	scope := set.Scope
-	if ver, ok := s.currentVersion(set.Item); ok {
-		scope = ver.Scope
-	}
+	scope := s.itemScope(set.Item, set.Scope)
 	if set.Decoy {
 		s.decoys[set.Item] = true
 	} else {
@@ -84,6 +81,15 @@ func (s *Server) moveDecoy(item [16]byte, scope string) {
 	}
 }
 
+// itemScope is item's current scope: its current version's, or scope
+// when it has none. Call with s.mu held.
+func (s *Server) itemScope(item [16]byte, scope string) string {
+	if ver, ok := s.currentVersion(item); ok {
+		return ver.Scope
+	}
+	return scope
+}
+
 // decoyScopeOf is the current scope of decoy item (s.decoyScope). Call
 // with s.mu held.
 func (s *Server) decoyScopeOf(item [16]byte) string { return s.decoyScope[item] }
@@ -114,7 +120,8 @@ func (s *Server) noteDecoyAt(caller [32]byte, item [16]byte, what string, at int
 
 // decoySettings is TypeSettings' answer for the decoys of q.Scope: for
 // each item above q.After filed under that scope (s.decoyIdx) or with a
-// mark waiting in it, by ascending id, its applied setting then its
+// mark waiting whose item is now in it (its current version's scope, the
+// mark's own for an item with no version: T6-5), by ascending id, its applied setting then its
 // waiting one (with the signatures that still count). A page ends
 // between items, before one whose entries would pass maxSettingPage
 // (proto.MaxSettingList; More). Call with s.mu held, the caller an
@@ -122,7 +129,7 @@ func (s *Server) noteDecoyAt(caller [32]byte, item [16]byte, what string, at int
 func (s *Server) decoySettings(q proto.SettingsReq) ([]byte, *proto.Error) {
 	pend := make(map[[16]byte]*pendingSetting)
 	for t, p := range s.settingPend {
-		if p.set.Kind == proto.SettingDecoy && p.set.Scope == q.Scope {
+		if p.set.Kind == proto.SettingDecoy && s.itemScope(p.set.Item, p.set.Scope) == q.Scope {
 			pend[t.target] = p
 		}
 	}

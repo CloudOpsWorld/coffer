@@ -209,7 +209,7 @@ func init() {
 				"use or fetch of it by a non-admin alerts the scope's admins (the member is not told); " +
 				"a second admin of SCOPE runs the same command", teamDecoySet(true)},
 		{"decoy unmark", "SCOPE/NAME",
-			"unmark a decoy (the team admins are alerted); a second admin of SCOPE runs the same command", teamDecoySet(false)},
+			"unmark a decoy (the scope's admins and the team admins are alerted); a second admin of SCOPE runs the same command", teamDecoySet(false)},
 		{"decoys", "[SCOPE]", "list the decoys of the scopes you administer, and the changes waiting for a second admin", teamDecoys},
 		{"get", "SCOPE/NAME [FIELD] [--force|--reveal]",
 			"write a field (default: the main one) of a team item you hold a grant for to stdout: --force to a pipe or file, --reveal to a terminal", teamGet},

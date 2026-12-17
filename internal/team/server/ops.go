@@ -417,8 +417,21 @@ func (s *Server) storeVersion(ss *session, body []byte, now time.Time) (uint64, 
 	// unused in every scope (the store indexes items by id alone).
 	var prev *items.Version
 	curV := s.st.CurrentV(ver.ItemID)
+	if curV > 0 {
+		if cur, ok := s.currentVersion(ver.ItemID); ok && s.inScope(ss.id, cur.Scope) {
+			// A non-admin's write of a decoy (an edit) is alerted as soon
+			// as it names the item, before any check (C2, M5).
+			s.noteDecoy(ss.id, ver.ItemID, "edit", now)
+		}
+	}
 	if ver.V != curV+1 {
-		return 0, proto.Errf(proto.CodeConflict, "put version: the current version is %d", curV)
+		// The current version's number goes only to who may write the
+		// item (an admin of its scope): to anyone else the answer is the
+		// same whether the item exists, in which scope, or is a decoy.
+		if cur, ok := s.currentVersion(ver.ItemID); ok && s.isAdminOf(ss.id, cur.Scope) {
+			return 0, proto.Errf(proto.CodeConflict, "put version: the current version is %d", curV)
+		}
+		return 0, proto.Errf(proto.CodeConflict, "put version: not the next version of the item")
 	}
 	if curV > 0 {
 		stored, err := s.st.GetVersion(ver.ItemID, curV)
@@ -571,7 +584,7 @@ func (s *Server) isAdminOf(id [32]byte, scope string) bool { return s.scopeAdmin
 // (P6-6: the client's receipt). A member's first fetch of a version is
 // recorded (KindFetch, recordFetch) before the answer: it is what lets the
 // member read that version record (canRead).
-func (s *Server) getVersion(ss *session, body []byte) ([]byte, *proto.Error) {
+func (s *Server) getVersion(ss *session, body []byte, now time.Time) ([]byte, *proto.Error) {
 	r, err := proto.UnmarshalGetVersion(body)
 	if err != nil {
 		return nil, malformed("get version", err)
@@ -597,11 +610,11 @@ func (s *Server) getVersion(ss *session, body []byte) ([]byte, *proto.Error) {
 	if !s.inScope(ss.id, body2.Scope) {
 		return nil, notFound
 	}
+	s.noteDecoy(ss.id, body2.ItemID, "version fetch", now) // first, whatever follows (C2)
 	i, perr := s.versionRecord(body2.ItemID, body2.V, ver.Signed)
 	if perr != nil {
 		return nil, perr
 	}
-	s.noteDecoy(ss.id, body2.ItemID, "version fetch", s.now())
 	if perr := s.recordFetch(ss.id, body2, ver.Signed); perr != nil {
 		return nil, perr
 	}
@@ -827,6 +840,10 @@ func (s *Server) postRequest(ss *session, body []byte, now time.Time) *proto.Err
 	if !ok || !s.inScope(ss.id, ver.Scope) {
 		return proto.Errf(proto.CodeNotFound, "request: no such item")
 	}
+	// A decoy's request is alerted as soon as it names the item, before
+	// any check that could refuse it (C2): however it is then answered.
+	// The checks before this one do not depend on the item.
+	s.noteDecoy(ss.id, req.ItemID, "request", now)
 	// A group request names a live group (VerifyRequest) of the item's
 	// scope, for a tier that has group grants (P3-1, P3-6).
 	if req.Group != ([16]byte{}) {
@@ -845,8 +862,6 @@ func (s *Server) postRequest(ss *session, body []byte, now time.Time) *proto.Err
 	stored, _, serr := s.st.Request(req.RequestID)
 	repeat := serr == nil && bytes.Equal(stored, b.Signed)
 	s.noteRequest(ss.id, ver.Scope, req.ItemID, req.RequestID, sha256.Sum256(b.Signed), repeat, now)
-	// A decoy's request is alerted, however it is then answered (P6-13).
-	s.noteDecoy(ss.id, req.ItemID, "request", now)
 	// At most maxHeldRequests of one member's requests wait in one
 	// admin's mailbox (M4), and a full mailbox takes no request. The
 	// admins who can take it are found before anything is stored or
@@ -1053,8 +1068,9 @@ func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Er
 	// lacks its record (a repeat of a stored one is not recorded again);
 	// one whose record fails is refused and not stored. The record body is
 	// the signed approval, never the envelopes.
-	if _, perr := s.record(chain.Record{Kind: chain.KindApproval, Actor: ss.id, Subject: app.Grantee, Scope: ver.Scope, Item: app.ItemID,
-		V: app.V, Grant: app.GrantID, Group: app.Group, Digest: sha256.Sum256(b.Signed), Body: recordBody(b.Signed)}); perr != nil {
+	ai, perr := s.record(chain.Record{Kind: chain.KindApproval, Actor: ss.id, Subject: app.Grantee, Scope: ver.Scope, Item: app.ItemID,
+		V: app.V, Grant: app.GrantID, Group: app.Group, Digest: sha256.Sum256(b.Signed), Body: recordBody(b.Signed)})
+	if perr != nil {
 		return perr
 	}
 	if _, err := s.st.AddApproval(app.GrantID, meta, store.StoredApproval{Signed: b.Signed, Envelopes: envs.Out()}); err != nil {
@@ -1068,7 +1084,8 @@ func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Er
 	}
 	// Approvers are admins of the scope: what a decoy alerts on is the
 	// grantee (F4; a group grant's is its requester), when it is not one.
-	s.noteDecoy(app.Grantee, app.ItemID, "approval", now)
+	// The approval's record is what re-derives it after a crash.
+	s.noteDecoyAt(app.Grantee, app.ItemID, "approval", now.Unix(), ai)
 	if storeFail != nil && storeFail("approval-stored") {
 		return internal("approval", errors.New("injected after the approval was stored"))
 	}
@@ -1548,15 +1565,17 @@ func (s *Server) fetchW(ss *session, body []byte, now time.Time) ([]byte, *proto
 	// The release is in the chain before W is sealed: if the record
 	// cannot be written, W is not sent and the use stays counted (fail
 	// closed).
-	if _, perr := s.record(chain.Record{Kind: chain.KindRelease, Actor: ss.id, Subject: ss.id, Scope: g.Scope, Item: app.ItemID,
-		V: app.V, Grant: r.ID, Group: g.Group}); perr != nil {
+	ri, perr := s.record(chain.Record{Kind: chain.KindRelease, Actor: ss.id, Subject: ss.id, Scope: g.Scope, Item: app.ItemID,
+		V: app.V, Grant: r.ID, Group: g.Group})
+	if perr != nil {
 		return nil, perr
 	}
 	// Rules 2 and 3, and the release history (detect.go); a decoy's
 	// release is alerted (P6-13).
 	nb, na := grantWindow(apps)
 	s.noteRelease(ss.id, g, app.V, nb, na, now)
-	s.noteDecoy(ss.id, app.ItemID, "release", now)
+	// A decoy's release is alerted; ri re-derives it after a crash.
+	s.noteDecoyAt(ss.id, app.ItemID, "release", now.Unix(), ri)
 	m := s.cur.Members[ss.id] // a member: ValidGrant checked the grantee, holdsGrant a group's
 	sealed, err := identity.SealTo(m.Public.Enc, proto.InfoW, sv.W)
 	if err != nil {

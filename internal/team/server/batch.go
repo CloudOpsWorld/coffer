@@ -128,7 +128,7 @@ func (s *Server) alertBatch() {
 }
 
 // decoyUse is a chain record that names a member's use of an item (its
-// fetch, request, approval to it or release), past the last alert
+// fetch, request, approval to it, release or new version), past the last alert
 // batch's High: loadChain keeps them, and rederiveDecoys queues their
 // decoy alerts once the decoys are known.
 type decoyUse struct {
@@ -151,13 +151,15 @@ func decoyUseOf(i uint64, r chain.Record) (decoyUse, bool) {
 		u.what = "release"
 	case chain.KindApproval:
 		u.member, u.what = r.Subject, "approval"
+	case chain.KindVersion:
+		u.what = "edit" // an admin's own version is not alerted (noteDecoyAt)
 	default:
 		return decoyUse{}, false
 	}
 	return u, r.Item != ([16]byte{})
 }
 
-// rederiveDecoys queues the decoy alert of each use past the last
+// rederiveDecoys raises the decoy alert of each use past the last
 // batch's High (s.chainIdx.uses) of a decoy item, marked before the use,
 // by a member who is not an admin of its scope: the alerts a crash may
 // have lost before their batch was written (load, after the replay and
