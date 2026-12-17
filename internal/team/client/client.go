@@ -1669,11 +1669,13 @@ func (c *Client) ListItems(ctx context.Context) ([]proto.ItemInfo, error) {
 	return out, nil
 }
 
-// maxRotatePages caps the pages of one RotateList listing.
-const maxRotatePages = 1024
+// maxRotatePages caps the pages of one RotateList listing (a var for
+// tests).
+var maxRotatePages = 1024
 
 // RotateList lists the rotation flags the server holds (P6-16) for q
-// (q.After is ignored: every page is read): those of q.Scope, or of every
+// (q.After is ignored: every page is read, each asked strictly after the
+// last flag read, a key cursor): those of q.Scope, or of every
 // scope this member administers when it is empty; with q.All the
 // resolved ones too; with q.Released every version released in the last
 // 90 days instead (Reason 0). A member who administers none gets none.
@@ -1681,7 +1683,7 @@ const maxRotatePages = 1024
 // order (chain.CompareFlags, strictly ascending across pages), repeats,
 // or pages past maxRotatePages is refused (it could loop or repeat).
 func (c *Client) RotateList(ctx context.Context, q proto.RotateListReq) ([]proto.FlagView, error) {
-	q.After = 0
+	q.After = nil
 	if _, err := proto.UnmarshalRotateListReq(q.Marshal()); err != nil {
 		return nil, err
 	}
@@ -1716,7 +1718,8 @@ func (c *Client) RotateList(ctx context.Context, q proto.RotateListReq) ([]proto
 			if len(l.Flags) == 0 {
 				return fmt.Errorf("%w: the server's rotation list page is empty but says more follow", ErrRefused)
 			}
-			q.After += uint32(len(l.Flags))
+			last := out[len(out)-1].Flag
+			q.After = &last
 		}
 		return fmt.Errorf("%w: the server's rotation list runs past %d pages", ErrRefused, maxRotatePages)
 	})

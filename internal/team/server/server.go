@@ -45,6 +45,7 @@ import (
 
 	"coffer/internal/secmem"
 	"coffer/internal/team/chain"
+	"coffer/internal/team/flagset"
 	"coffer/internal/team/identity"
 	"coffer/internal/team/merkle"
 	"coffer/internal/team/proto"
@@ -282,9 +283,16 @@ type Server struct {
 	// rot is the rotation data: each member's released (item, version)
 	// of the last RotationWindow, with its latest time and its scope,
 	// rebuilt at load (F9; the rotation lists, rotation.go). Bounded by
-	// the items' versions, not by the releases. rotPruned is when pruneDetect last walked it.
+	// the items' versions, not by the releases. rotIdx holds the same
+	// releases by scope, ordered (Reason 0: the Released list's pages).
+	// rotPruned is when pruneDetect last walked them. rotPages counts the
+	// rotation list pages built, rotSteps the releases they visited
+	// (tests).
 	rot       map[[32]byte]map[relKey]rotRel
+	rotIdx    map[string]*flagset.Set
 	rotPruned int64
+	rotPages  int
+	rotSteps  int
 	use       map[[16]byte]*grantUse
 	// refMu guards ref, rule 5's refused-connection table: never s.mu
 	// (NoteRefusal runs on the listener's goroutines); s.mu is taken
@@ -378,6 +386,7 @@ func New(cfg Config) (*Server, error) {
 		alertDropped:  make(map[[32]byte]uint32),
 		reqTimes:      make(map[[32]byte][]reqRec),
 		rot:           make(map[[32]byte]map[relKey]rotRel),
+		rotIdx:        make(map[string]*flagset.Set),
 		denials:       make(map[[32]byte][]denialRec),
 		rel:           make(map[[32]byte][]relRec),
 		use:           make(map[[16]byte]*grantUse),

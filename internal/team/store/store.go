@@ -40,6 +40,7 @@ import (
 	"coffer/internal/secmem"
 	fsx "coffer/internal/store"
 	"coffer/internal/team/chain"
+	"coffer/internal/team/flagset"
 	"coffer/internal/team/items"
 	"coffer/internal/team/proto"
 	"coffer/internal/team/teamlog"
@@ -341,11 +342,16 @@ type Store struct {
 	groups map[[16]byte]*groupState
 	// settings indexes the latest applied setting of each target (settings.go).
 	settings map[settingKey]*settingState
-	// flags holds the rotation flags, each once, flagIdx where each is,
-	// and flagN the next flags file's number (flags.go).
-	flags   []chain.Flag
-	flagIdx map[flagKey]int
-	flagN   uint64
+	// The rotation flags (flags.go): each once (flagAll), ordered by
+	// scope (flagSets: all; flagOpen: those not resolved), the open ones'
+	// keys by item (flagByItem); flagN is the next flags file's number,
+	// flagSteps the flags FlagPage visited (tests).
+	flagAll    map[flagKey]chain.Flag
+	flagSets   map[string]*flagset.Set
+	flagOpen   map[string]*flagset.Set
+	flagByItem map[[16]byte][]flagKey
+	flagN      uint64
+	flagSteps  int
 
 	chainLeaves [][32]byte // the Merkle leaf of each chain record, in order
 }
@@ -377,8 +383,11 @@ func Open(dir string) (*Store, error) {
 		epochs: make(map[epochKey]*epochState),
 		groups: make(map[[16]byte]*groupState),
 
-		settings: make(map[settingKey]*settingState),
-		flagIdx:  make(map[flagKey]int),
+		settings:   make(map[settingKey]*settingState),
+		flagAll:    make(map[flagKey]chain.Flag),
+		flagSets:   make(map[string]*flagset.Set),
+		flagOpen:   make(map[string]*flagset.Set),
+		flagByItem: make(map[[16]byte][]flagKey),
 	}
 	if err := s.index(); err != nil {
 		unlock()
@@ -943,6 +952,7 @@ func (s *Store) PutVersion(ver Version, expectPrev uint64) error {
 		return err // the version file may be in place (load reads it)
 	}
 	s.items[ver.ItemID] = ver.V
+	s.resolveFlagsLocked(ver.ItemID, ver.V)
 	return nil
 }
 

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"coffer/internal/team/chain"
+	"coffer/internal/team/flagset"
 	"coffer/internal/team/proto"
 	"coffer/internal/team/store"
 	"coffer/internal/team/teamlog"
@@ -34,13 +35,21 @@ type flagID struct {
 // old to ns (P6-16), at now, from memory only (no release file is read):
 //   - a key that left the team: each version released to it within
 //     RotationWindow (s.rot) is flagged FlagReleased, FlagAdminReleased
-//     if it held an admin role on old or before it (s.roles: an admin
-//     loses its roles before it can be removed); a key that left a scope
-//     (and stayed in the team): the same, for the versions of that scope;
+//     if it was an admin of the version's scope (or a team admin) when
+//     it was released (s.roles at the release's log size); when the
+//     history does not cover the release (one read back at load, or
+//     compacted away), if it held an admin role on old or any the
+//     history covers (an admin loses its roles before it can be
+//     removed); a key that left a scope (and stayed in the team): the
+//     same, for the versions of that scope;
 //   - a key that lost the admin role of a scope (left the team, demoted,
 //     or the scope deleted): each current version of that scope whose
 //     epoch-0 K is 1 (the job index's bornK: every admin of its time
-//     held a_v) is flagged FlagAdminK1;
+//     held a_v) is flagged FlagAdminK1. A scope deleted takes the role
+//     from each of its admins, team admins included, so each is flagged
+//     for each such version: over-flagging, accepted (review minor 3):
+//     the versions are listed once per admin, and one new version
+//     resolves them all;
 //   - a key that left a group (removed from it, the group deleted, or
 //     with its scope or the team): each version of a complete grant to
 //     the group whose [created, notAfter] overlaps RotationWindow (the
@@ -77,14 +86,20 @@ func (s *Server) removalFlags(old, ns *teamlog.State, now time.Time) []chain.Fla
 				continue
 			}
 		}
-		reason := chain.FlagReleased
-		if wasAdmin(old, id) || s.roles.HeldAdmin(id) {
-			reason = chain.FlagAdminReleased
-		}
+		everAdmin := wasAdmin(old, id) || s.roles.HeldAdmin(id) // the label when the history does not cover a release
 		for k, r := range s.rot[id] {
-			if r.Time >= from && (!still || lost[r.Scope]) {
-				add(chain.Flag{Item: k.Item, V: k.V, Scope: r.Scope, Reason: reason, Member: id, Time: r.Time})
+			if r.Time < from || still && !lost[r.Scope] {
+				continue
 			}
+			admin := everAdmin
+			if r.Seq != 0 && s.roles.Covers(r.Seq) {
+				admin = s.roles.ScopeAdminAt(r.Scope, id, r.Seq)
+			}
+			reason := chain.FlagReleased
+			if admin {
+				reason = chain.FlagAdminReleased
+			}
+			add(chain.Flag{Item: k.Item, V: k.V, Scope: r.Scope, Reason: reason, Member: id, Time: r.Time})
 		}
 	}
 	for id := range old.Members {
@@ -193,48 +208,46 @@ func (s *Server) storeFlags(fs []chain.Flag) *proto.Error {
 // rotateList answers TypeRotateList (P6-16): the flags of the scopes the
 // caller administers (a team admin: every scope, a deleted one included),
 // of r.Scope only when it is set, each with its item's current version;
-// without All only those not resolved (Current ≤ V). With Released, every
-// (item, version, member) released within RotationWindow (s.rot), Reason
-// 0. Sorted by scope, item, version, member and reason; the page starts
-// at r.After and holds at most proto.MaxRotateList. Anyone who
-// administers none of the scopes gets an empty list.
+// without All only those not resolved. With Released, every (item,
+// version, member) released within RotationWindow (s.rotIdx), Reason 0.
+// Sorted by scope, item, version, member and reason; the page starts
+// strictly after r.After's key and holds at most proto.MaxRotateList.
+//
+// A caller who administers none of the scopes gets the empty page at
+// once, the same bytes as an admin with nothing to list, before any
+// index is read (review I2). A page costs O(page + log n): the store's
+// FlagPage, or flagset.Page over s.rotIdx, plus the releases past the
+// window that the hourly prune has not yet taken (one hour's at most).
 func (s *Server) rotateList(ss *session, body []byte, now time.Time) ([]byte, *proto.Error) {
 	r, err := proto.UnmarshalRotateListReq(body)
 	if err != nil {
 		return nil, malformed("rotate list", err)
 	}
-	sees := func(scope string) bool {
-		return (r.Scope == "" || scope == r.Scope) && (s.cur.TeamAdmins[ss.id] || s.isAdminOf(ss.id, scope))
+	var scopes []string // nil: every scope (a team admin)
+	switch {
+	case !s.cur.TeamAdmins[ss.id]:
+		for sc := range s.cur.Scopes {
+			if (r.Scope == "" || sc == r.Scope) && s.isAdminOf(ss.id, sc) {
+				scopes = append(scopes, sc)
+			}
+		}
+		if len(scopes) == 0 {
+			return proto.RotateList{}.Marshal(), nil
+		}
+	case r.Scope != "":
+		scopes = []string{r.Scope}
 	}
-	var all []proto.FlagView
+	s.rotPages++
+	var out proto.RotateList
 	if r.Released {
 		from := now.Add(-RotationWindow).Unix()
-		for m, rs := range s.rot {
-			for k, rr := range rs {
-				if rr.Time >= from && sees(rr.Scope) {
-					all = append(all, proto.FlagView{Flag: chain.Flag{Item: k.Item, V: k.V, Scope: rr.Scope, Member: m, Time: rr.Time},
-						Current: s.st.CurrentV(k.Item)})
-				}
-			}
+		fs, more := flagset.Page(s.rotIdx, scopes, r.After, proto.MaxRotateList, func(f chain.Flag) bool { return f.Time >= from }, &s.rotSteps)
+		for _, f := range fs {
+			out.Flags = append(out.Flags, proto.FlagView{Flag: f, Current: s.st.CurrentV(f.Item)})
 		}
+		out.More = more
 	} else {
-		for _, f := range s.st.Flags() {
-			if !sees(f.Scope) {
-				continue
-			}
-			if v := (proto.FlagView{Flag: f, Current: s.st.CurrentV(f.Item)}); r.All || !v.Resolved() {
-				all = append(all, v)
-			}
-		}
-	}
-	slices.SortFunc(all, func(a, b proto.FlagView) int { return chain.CompareFlags(a.Flag, b.Flag) })
-	var out proto.RotateList
-	if int64(r.After) < int64(len(all)) {
-		all = all[r.After:]
-		if len(all) > proto.MaxRotateList {
-			all, out.More = all[:proto.MaxRotateList], true
-		}
-		out.Flags = all
+		out.Flags, out.More = s.st.FlagPage(scopes, r.After, r.All, proto.MaxRotateList)
 	}
 	return out.Marshal(), nil
 }

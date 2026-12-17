@@ -116,7 +116,7 @@ func TestRemovalFlagsMember(t *testing.T) {
 	}
 	// m1, an admin of ops, demoted then removed.
 	f.s.mu.Lock()
-	f.s.noteRot(kid(f.m1), dbItem, 1, "ops", f.clk.Now().Unix())
+	f.s.noteRot(kid(f.m1), dbItem, 1, "ops", f.clk.Now().Unix(), f.s.cur.Seq) // while an admin of ops
 	f.s.mu.Unlock()
 	f.scopeAdmin(f.m1, "ops", false)
 	f.leave(f.m1)
@@ -138,8 +138,8 @@ func TestRemovalFlagsScope(t *testing.T) {
 	f.team()
 	f.s.mu.Lock()
 	now := f.clk.Now().Unix()
-	f.s.noteRot(kid(f.m2), dbItem, 1, "ops", now)
-	f.s.noteRot(kid(f.m2), webItem, 1, "eng", now)
+	f.s.noteRot(kid(f.m2), dbItem, 1, "ops", now, 0)
+	f.s.noteRot(kid(f.m2), webItem, 1, "eng", now, 0)
 	f.s.mu.Unlock()
 	f.addMember(f.m2, "m2", "eng")
 	f.removeMember(f.m2, "ops")
@@ -290,9 +290,9 @@ func TestRotateListReleased(t *testing.T) {
 	f := settingsFx(t) // m1 an admin of ops only
 	now := f.clk.Now()
 	f.s.mu.Lock()
-	f.s.noteRot(kid(f.m2), dbItem, 1, "ops", now.Unix())
-	f.s.noteRot(kid(f.m2), webItem, 3, "eng", now.Add(-time.Hour).Unix())
-	f.s.noteRot(kid(f.m2), otherItem, 1, "ops", now.Add(-RotationWindow-time.Second).Unix()) // too old
+	f.s.noteRot(kid(f.m2), dbItem, 1, "ops", now.Unix(), 0)
+	f.s.noteRot(kid(f.m2), webItem, 3, "eng", now.Add(-time.Hour).Unix(), 0)
+	f.s.noteRot(kid(f.m2), otherItem, 1, "ops", now.Add(-RotationWindow-time.Second).Unix(), 0) // too old
 	f.s.mu.Unlock()
 	ops := proto.FlagView{Flag: chain.Flag{Item: dbItem, V: 1, Scope: "ops", Member: kid(f.m2), Time: now.Unix()}}
 	eng := proto.FlagView{Flag: chain.Flag{Item: webItem, V: 3, Scope: "eng", Member: kid(f.m2), Time: now.Add(-time.Hour).Unix()}}
@@ -314,18 +314,18 @@ func TestRotateListReleased(t *testing.T) {
 	// Paging.
 	f.s.mu.Lock()
 	for i := range proto.MaxRotateList + 5 {
-		f.s.noteRot(kid(f.m1), [16]byte{0xf0, byte(i >> 8), byte(i)}, 1, "ops", now.Unix())
+		f.s.noteRot(kid(f.m1), [16]byte{0xf0, byte(i >> 8), byte(i)}, 1, "ops", now.Unix(), 0)
 	}
 	f.s.mu.Unlock()
 	p1 := f.rotateList(f.f1, proto.RotateListReq{Released: true})
-	p2 := f.rotateList(f.f1, proto.RotateListReq{Released: true, After: proto.MaxRotateList})
+	p2 := f.rotateList(f.f1, proto.RotateListReq{Released: true, After: &p1.Flags[len(p1.Flags)-1].Flag})
 	if len(p1.Flags) != proto.MaxRotateList || !p1.More || len(p2.Flags) != 7 || p2.More {
 		t.Fatalf("pages of %d (more %v) and %d (more %v)", len(p1.Flags), p1.More, len(p2.Flags), p2.More)
 	}
 	if chain.CompareFlags(p1.Flags[len(p1.Flags)-1].Flag, p2.Flags[0].Flag) >= 0 {
 		t.Fatal("the second page does not follow the first")
 	}
-	if l := f.rotateList(f.f1, proto.RotateListReq{Released: true, After: 1 << 31}); len(l.Flags) != 0 || l.More {
+	if l := f.rotateList(f.f1, proto.RotateListReq{Released: true, After: &chain.Flag{Scope: "zz"}}); len(l.Flags) != 0 || l.More {
 		t.Fatalf("past the end: %+v", l)
 	}
 }
@@ -372,4 +372,178 @@ func TestEmergencyStopRefusedServer(t *testing.T) {
 		t.Fatalf("load: %v", err)
 	}
 	f.s = nil
+}
+
+// manyFlags stores n open flags of scope, items 0xf0‖i (no such item: open).
+func (f *fx) manyFlags(scope string, n int) {
+	f.t.Helper()
+	var fs []chain.Flag
+	for i := range n {
+		fs = append(fs, chain.Flag{Item: [16]byte{0xf0, byte(i >> 8), byte(i)}, V: 1, Scope: scope, Reason: chain.FlagReleased,
+			Member: kid(f.m2), Time: f.clk.Now().Unix()})
+	}
+	f.s.mu.Lock()
+	defer f.s.mu.Unlock()
+	if err := f.s.st.AddFlags(fs); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// TestRotateListCursor (review I1): pages resume strictly after the last
+// flag's key. db's flag, first on page 1, resolved before page 2 skips
+// nothing (page 2 starts at page 1's successor); a flag added before the
+// cursor between pages is not served (so never out of order), one added
+// after it is; the pages together hold every flag open throughout, each
+// once, in order.
+func TestRotateListCursor(t *testing.T) {
+	f := settingsFx(t)
+	f.putItem(dbItem, "ops", items.TierStandard)
+	f.s.mu.Lock()
+	err := f.s.st.AddFlags([]chain.Flag{{Item: dbItem, V: 1, Scope: "ops", Reason: chain.FlagReleased, Member: kid(f.m2), Time: 1}})
+	f.s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.manyFlags("ops", proto.MaxRotateList+6)
+	p1 := f.rotateList(f.f1, proto.RotateListReq{})
+	if len(p1.Flags) != proto.MaxRotateList || !p1.More || p1.Flags[0].Item != dbItem {
+		t.Fatalf("page 1: %d flags, more %v", len(p1.Flags), p1.More)
+	}
+	f.putV(dbItem, "ops", 2, f.f1) // resolves db's flag, on page 1
+	early := chain.Flag{Item: [16]byte{0x01}, V: 1, Scope: "ops", Reason: chain.FlagReleased, Member: kid(f.m2), Time: 1}
+	late := chain.Flag{Item: [16]byte{0xff}, V: 1, Scope: "ops", Reason: chain.FlagReleased, Member: kid(f.m2), Time: 1}
+	f.s.mu.Lock()
+	err = f.s.st.AddFlags([]chain.Flag{early, late})
+	f.s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur := p1.Flags[len(p1.Flags)-1].Flag
+	p2 := f.rotateList(f.f1, proto.RotateListReq{After: &cur})
+	if len(p2.Flags) != 8 || p2.More || p2.Flags[len(p2.Flags)-1].Item != late.Item {
+		t.Fatalf("page 2: %d flags (want the 7 after the cursor and the late one), more %v", len(p2.Flags), p2.More)
+	}
+	if chain.CompareFlags(cur, p2.Flags[0].Flag) >= 0 {
+		t.Fatal("page 2 does not follow the cursor")
+	}
+	next := cur
+	next.Item[1], next.Item[2] = byte((int(cur.Item[1])<<8|int(cur.Item[2])+1)>>8), byte(int(cur.Item[2])+1)
+	if p2.Flags[0].Item != next.Item {
+		t.Fatalf("page 2 starts at %x, want %x (nothing skipped)", p2.Flags[0].Item, next.Item)
+	}
+	seen := map[[16]byte]bool{}
+	for _, l := range [][]proto.FlagView{p1.Flags, p2.Flags} {
+		for _, v := range l {
+			if seen[v.Item] || v.Item == early.Item {
+				t.Fatalf("flag %x served twice, or the early one served", v.Item)
+			}
+			seen[v.Item] = true
+		}
+	}
+	if len(seen) != 1+proto.MaxRotateList+6+1 {
+		t.Fatalf("%d flags served", len(seen))
+	}
+}
+
+// TestRotateListBounded (review I2): a member who administers no scope
+// gets the empty page without any page being built, whatever it asks; a
+// Released page visits at most the page and one more release, however
+// many are held; the hourly prune deletes the resolved flags older than
+// RotationWindow (not the open ones) and the releases past it.
+func TestRotateListBounded(t *testing.T) {
+	f := settingsFx(t) // m1 an admin of ops; m2 a plain member
+	f.manyFlags("ops", 10)
+	now := f.clk.Now().Unix()
+	f.s.mu.Lock()
+	for i := range 3 * proto.MaxRotateList {
+		f.s.noteRot(kid(f.m2), [16]byte{0xe0, byte(i >> 8), byte(i)}, 1, "ops", now, 0)
+	}
+	pages := f.s.rotPages
+	f.s.mu.Unlock()
+	empty := proto.RotateList{}.Marshal()
+	for _, q := range []proto.RotateListReq{{}, {All: true}, {Released: true}, {Released: true, Scope: "ops"}, {After: &chain.Flag{Scope: "ops"}}} {
+		if b := f.ok(f.sess(f.m2), proto.TypeRotateList, q.Marshal()); string(b) != string(empty) {
+			t.Fatalf("plain member %+v: %x", q, b)
+		}
+	}
+	f.s.mu.Lock()
+	if f.s.rotPages != pages {
+		f.s.mu.Unlock()
+		t.Fatal("a plain member's request built a page")
+	}
+	f.s.mu.Unlock()
+	// An admin's page of ops costs the page, whichever page.
+	var after *chain.Flag
+	for range 3 {
+		f.s.mu.Lock()
+		before := f.s.rotSteps
+		f.s.mu.Unlock()
+		p := f.rotateList(f.m1, proto.RotateListReq{Released: true, After: after})
+		f.s.mu.Lock()
+		steps := f.s.rotSteps - before
+		f.s.mu.Unlock()
+		if len(p.Flags) != proto.MaxRotateList || steps > len(p.Flags)+1 {
+			t.Fatalf("a page of %d visited %d releases", len(p.Flags), steps)
+		}
+		after = &p.Flags[len(p.Flags)-1].Flag
+	}
+	// The prune: db's flag resolved, then RotationWindow and an hour on.
+	db := f.putItem(dbItem, "ops", items.TierStandard)
+	f.release(f.longGrant(db, f.clk.Now().Add(-time.Minute).Unix(), 4*time.Hour))
+	f.leave(f.m2)
+	f.putV(dbItem, "ops", 2, f.f1)
+	hasDB := func(fs []chain.Flag) bool {
+		for _, fl := range fs {
+			if fl.Item == dbItem {
+				return true
+			}
+		}
+		return false
+	}
+	f.s.mu.Lock()
+	all := f.s.st.Flags()
+	f.s.mu.Unlock()
+	if !hasDB(all) {
+		t.Fatal("db's flag missing before the prune")
+	}
+	f.clk.Add(RotationWindow + 2*time.Hour)
+	f.s.tick(f.clk.Now())
+	f.s.mu.Lock()
+	after2 := f.s.st.Flags()
+	f.s.mu.Unlock()
+	if hasDB(after2) || len(after2) != len(all)-1 {
+		t.Fatalf("after the prune: %d flags of %d, db's kept %v (want only the resolved one gone)", len(after2), len(all), hasDB(after2))
+	}
+	f.s.mu.Lock()
+	n := len(f.s.rotIdx)
+	f.s.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("releases past the window still indexed in %d scopes", n)
+	}
+}
+
+// TestRemovalFlagsAdminAtRelease (review minor 2): the admin label is
+// judged at the release: m1, an admin of eng long ago (demoted), released
+// db of ops later while an admin of nothing, is flagged FlagReleased; a
+// release the history does not cover (Seq 0: read back at load) keeps
+// the label from any admin role held.
+func TestRemovalFlagsAdminAtRelease(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	f.addMember(f.m1, "m1", "eng")
+	f.scopeAdmin(f.m1, "eng", true)
+	f.scopeAdmin(f.m1, "eng", false)
+	f.s.mu.Lock()
+	now := f.clk.Now().Unix()
+	f.s.noteRot(kid(f.m1), dbItem, 1, "ops", now, f.s.cur.Seq)
+	f.s.noteRot(kid(f.m1), webItem, 1, "ops", now, 0)
+	f.s.mu.Unlock()
+	f.leave(f.m1)
+	want := []chain.Flag{ // by item
+		{Item: webItem, V: 1, Scope: "ops", Reason: chain.FlagAdminReleased, Member: kid(f.m1), Time: now},
+		{Item: dbItem, V: 1, Scope: "ops", Reason: chain.FlagReleased, Member: kid(f.m1), Time: now},
+	}
+	if got := f.s.st.Flags(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("flags %+v, want %+v", got, want)
+	}
 }

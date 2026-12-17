@@ -2,20 +2,28 @@ package store
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
-	"slices"
 
 	"coffer/internal/team/chain"
+	"coffer/internal/team/flagset"
+	"coffer/internal/team/proto"
 	"coffer/internal/team/wire"
 )
 
 // Rotation flags (P6-16): at a removal the server flags the item versions
 // the removed key could open. Each batch of flags is one file,
 // flags/<num(i)>, written in one atomic step; Open reads them all into
-// memory, where a flag repeated (the same item, version, member and
-// reason) is kept once, with its latest time. Flags are never deleted: a
-// flag is resolved by a newer version of its item, which the server
-// judges when it lists them.
+// memory, where a flag repeated (the same scope, item, version, member
+// and reason) is kept once, with its latest time. A flag is resolved when
+// a newer version of its item is written (PutVersion); a resolved flag
+// older than the rotation window is pruned (PruneFlags), the files then
+// rewritten.
+//
+// In memory each flag is in flagAll and, by scope, in flagSets (every
+// flag, ordered) and, while open, in flagOpen (ordered) and flagByItem:
+// a page of a rotation list (FlagPage) costs O(page + log n), and a
+// version written moves only its item's open flags.
 
 // maxFlagBatch caps the flags of one file; AddFlags splits a larger batch.
 const maxFlagBatch = 1 << 16
@@ -23,15 +31,26 @@ const maxFlagBatch = 1 << 16
 // maxFlagFile caps a flags file: its count, then each flag as Bytes.
 const maxFlagFile = 4 + maxFlagBatch*(4+chain.MaxFlag)
 
-// flagKey is what makes two flags the same.
+// flagKey is what makes two flags the same (chain.CompareFlags' key).
 type flagKey struct {
+	scope  string
 	item   [16]byte
 	v      uint64
 	member [32]byte
 	reason uint8
 }
 
-func keyOfFlag(f chain.Flag) flagKey { return flagKey{f.Item, f.V, f.Member, f.Reason} }
+func keyOfFlag(f chain.Flag) flagKey { return flagKey{f.Scope, f.Item, f.V, f.Member, f.Reason} }
+
+// flagSetOf returns by[scope], made when missing.
+func flagSetOf(by map[string]*flagset.Set, scope string) *flagset.Set {
+	set := by[scope]
+	if set == nil {
+		set = new(flagset.Set)
+		by[scope] = set
+	}
+	return set
+}
 
 func (s *Store) flagsDir() string { return filepath.Join(s.dir, "flags") }
 
@@ -68,18 +87,51 @@ func decodeFlags(b []byte) ([]chain.Flag, error) {
 	return out, nil
 }
 
-// addFlagLocked indexes f, merged with a flag the same but for its time.
+// addFlagLocked indexes f, merged with a flag the same but for its time
+// (the latest kept); it is open unless its item has a newer version.
 // s.mu held.
 func (s *Store) addFlagLocked(f chain.Flag) {
 	k := keyOfFlag(f)
-	if i, ok := s.flagIdx[k]; ok {
-		if f.Time > s.flags[i].Time {
-			s.flags[i] = f
-		}
+	cur, had := s.flagAll[k]
+	if had && f.Time <= cur.Time {
 		return
 	}
-	s.flagIdx[k] = len(s.flags)
-	s.flags = append(s.flags, f)
+	s.flagAll[k] = f
+	flagSetOf(s.flagSets, f.Scope).Put(f)
+	if s.items[f.Item] > f.V {
+		return // resolved
+	}
+	flagSetOf(s.flagOpen, f.Scope).Put(f)
+	if !had {
+		s.flagByItem[f.Item] = append(s.flagByItem[f.Item], k)
+	}
+}
+
+// resolveFlagsLocked closes item's open flags of versions before v (a
+// version v was written). s.mu held.
+func (s *Store) resolveFlagsLocked(item [16]byte, v uint64) {
+	ks := s.flagByItem[item]
+	if len(ks) == 0 {
+		return
+	}
+	keep := ks[:0]
+	for _, k := range ks {
+		if k.v >= v {
+			keep = append(keep, k)
+			continue
+		}
+		if set := s.flagOpen[k.scope]; set != nil {
+			set.Delete(s.flagAll[k])
+			if set.Len() == 0 {
+				delete(s.flagOpen, k.scope)
+			}
+		}
+	}
+	if len(keep) == 0 {
+		delete(s.flagByItem, item)
+	} else {
+		s.flagByItem[item] = keep
+	}
 }
 
 // indexFlags reads every flags file (Open).
@@ -139,13 +191,81 @@ func (s *Store) AddFlags(fs []chain.Flag) error {
 	return nil
 }
 
-// Flags returns every stored flag, each once (merged by item, version,
-// member and reason, with the latest time), in chain.CompareFlags order.
-// The slice is a copy.
+// Flags returns every stored flag, each once (merged by scope, item,
+// version, member and reason, with the latest time), in
+// chain.CompareFlags order. It walks every flag: for tests and
+// diagnostics; a listing uses FlagPage.
 func (s *Store) Flags() []chain.Flag {
 	s.mu.Lock()
-	out := slices.Clone(s.flags)
-	s.mu.Unlock()
-	slices.SortFunc(out, chain.CompareFlags)
+	defer s.mu.Unlock()
+	out, _ := flagset.Page(s.flagSets, nil, nil, len(s.flagAll), nil, nil)
 	return out
+}
+
+// FlagPage is one page of a rotation list (P6-16): the flags of scopes
+// (nil: every scope), in chain.CompareFlags order, strictly after after's
+// key (nil: from the start), only the open ones unless all, at most n,
+// each with its item's current version; more is set when a flag follows.
+// It costs O(page + log n) (flagset.Page), however many flags are held.
+func (s *Store) FlagPage(scopes []string, after *chain.Flag, all bool, n int) (page []proto.FlagView, more bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	by := s.flagOpen
+	if all {
+		by = s.flagSets
+	}
+	fs, more := flagset.Page(by, scopes, after, n, nil, &s.flagSteps)
+	for _, f := range fs {
+		page = append(page, proto.FlagView{Flag: f, Current: s.items[f.Item]})
+	}
+	return page, more
+}
+
+// PruneFlags deletes the resolved flags of a time before before (the
+// rotation window's start): the remaining flags are written anew, one
+// file per maxFlagBatch, then the older files removed (a crash between
+// leaves both, merged at Open: the pruned flags back, to be pruned
+// again). It walks every resolved flag: call it rarely (hourly). It
+// returns the number pruned; on error nothing is pruned in memory.
+func (s *Store) PruneFlags(before int64) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	gone := make(map[flagKey]bool)
+	for k, f := range s.flagAll {
+		if f.Time < before && s.items[f.Item] > f.V {
+			gone[k] = true
+		}
+	}
+	if len(gone) == 0 {
+		return 0, nil
+	}
+	old, err := names(s.flagsDir())
+	if err != nil {
+		return 0, err
+	}
+	rest, _ := flagset.Page(s.flagSets, nil, nil, len(s.flagAll), func(f chain.Flag) bool { return !gone[keyOfFlag(f)] }, nil)
+	for len(rest) > 0 {
+		part := rest[:min(len(rest), maxFlagBatch)]
+		rest = rest[len(part):]
+		if err := writeAtomic(filepath.Join(s.flagsDir(), num(s.flagN)), encodeFlags(part)); err != nil {
+			return 0, err // the old files hold every flag still
+		}
+		s.flagN++
+	}
+	for k := range gone {
+		f := s.flagAll[k]
+		delete(s.flagAll, k)
+		if set := s.flagSets[k.scope]; set != nil {
+			set.Delete(f)
+			if set.Len() == 0 {
+				delete(s.flagSets, k.scope)
+			}
+		}
+	}
+	for _, n := range old {
+		if err := os.Remove(filepath.Join(s.flagsDir(), n)); err != nil && !os.IsNotExist(err) {
+			return len(gone), err
+		}
+	}
+	return len(gone), nil
 }

@@ -29,36 +29,63 @@ var errRotate = errors.New("proto: malformed rotation list")
 // RotateListReq asks for the flags of Scope ("": every scope the caller
 // administers): those not resolved, or with All every one, or with
 // Released (not with All) every (item, version, member) released in the
-// last 90 days. After is the number of flags of the list the caller has
-// already read (the page's start).
+// last 90 days. After, when set, is the key of the last flag the caller
+// read (its scope, item, version, member and reason; its Time is not
+// sent): the page starts strictly after it in chain.CompareFlags order.
+// A key cursor, not a count: a flag resolved, pruned or added between two
+// pages moves no other flag (review I1).
 type RotateListReq struct {
 	Scope    string
 	Released bool
 	All      bool
-	After    uint32
+	After    *chain.Flag
 }
 
 // rotateListReqSize is the largest encoded RotateListReq.
-const rotateListReqSize = 4 + chain.MaxScope + 1 + 1 + 4
+const rotateListReqSize = 4 + chain.MaxScope + 1 + 1 + 1 + flagKeySize
 
-// Marshal is Bytes(scope) ‖ U8 released ‖ U8 all ‖ U32 after.
+// flagKeySize is the largest encoded flag key (a cursor).
+const flagKeySize = 4 + chain.MaxScope + 16 + 8 + 1 + 32
+
+// Marshal is Bytes(scope) ‖ U8 released ‖ U8 all ‖ U8 has-after, then
+// with After its key: Bytes(scope) ‖ item[16] ‖ U64 v ‖ U8 reason ‖
+// member[32].
 func (r RotateListReq) Marshal() []byte {
 	var e wire.Enc
 	e.String(r.Scope)
 	e.U8(boolByte(r.Released))
 	e.U8(boolByte(r.All))
-	e.U32(r.After)
+	e.U8(boolByte(r.After != nil))
+	if a := r.After; a != nil {
+		e.String(a.Scope)
+		e.Fixed(a.Item[:])
+		e.U64(a.V)
+		e.U8(a.Reason)
+		e.Fixed(a.Member[:])
+	}
 	return e.Out()
 }
 
 // UnmarshalRotateListReq strictly decodes a RotateListReq: a scope of at
-// most chain.MaxScope bytes, flags 0 or 1, and not both Released and All.
+// most chain.MaxScope bytes, flags 0 or 1, not both Released and All, and
+// a cursor (when set) of a scope of at most chain.MaxScope bytes and a
+// reason of 0 (a release) to chain.FlagGroupGrant.
 func UnmarshalRotateListReq(b []byte) (RotateListReq, error) {
 	d := wire.NewDec(b, rotateListReqSize)
 	r := RotateListReq{Scope: d.String(chain.MaxScope)}
 	r.Released = readBool(d, "rotation list released flag")
 	r.All = readBool(d, "rotation list all flag")
-	r.After = d.U32()
+	if readBool(d, "rotation list cursor flag") {
+		a := &chain.Flag{Scope: d.String(chain.MaxScope)}
+		copy(a.Item[:], d.Fixed(16))
+		a.V = d.U64()
+		a.Reason = d.U8()
+		copy(a.Member[:], d.Fixed(32))
+		if a.Reason > chain.FlagGroupGrant {
+			d.Fail(fmt.Errorf("%w: cursor reason %d", errRotate, a.Reason))
+		}
+		r.After = a
+	}
 	if err := d.Done(); err != nil {
 		return RotateListReq{}, err
 	}

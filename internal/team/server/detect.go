@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"coffer/internal/team/chain"
+	"coffer/internal/team/flagset"
 	"coffer/internal/team/items"
 	"coffer/internal/team/proto"
 	"coffer/internal/team/store"
@@ -70,25 +71,51 @@ type relKey struct {
 }
 
 // rotRel is one (member, item, version) of the rotation data: the latest
-// release's time and the scope of the grant it was released under (an
-// item's versions keep their scope).
+// release's time, the scope of the grant it was released under (an
+// item's versions keep their scope), and the log size then (Seq; 0 when
+// not known: a release read back at load), which the removal flags judge
+// the member's admin roles at (s.roles).
 type rotRel struct {
 	Time  int64
 	Scope string
+	Seq   uint64
 }
 
 // noteRot records that member was released version v of item, of scope,
-// at t (Unix seconds) in the rotation data (s.rot): one entry per
-// (member, item, version), its latest time (F9). Call with s.mu held.
-func (s *Server) noteRot(member [32]byte, item [16]byte, v uint64, scope string, t int64) {
+// at t (Unix seconds) and log size seq (0: not known) in the rotation
+// data: one entry per (member, item, version), its latest time (F9), in
+// s.rot by member and in s.rotIdx by scope, ordered (the Released
+// rotation list's pages). Call with s.mu held.
+func (s *Server) noteRot(member [32]byte, item [16]byte, v uint64, scope string, t int64, seq uint64) {
 	m := s.rot[member]
 	if m == nil {
 		m = make(map[relKey]rotRel)
 		s.rot[member] = m
 	}
 	k := relKey{item, v}
-	if old, ok := m[k]; !ok || t > old.Time {
-		m[k] = rotRel{Time: t, Scope: scope}
+	old, ok := m[k]
+	if ok && t <= old.Time {
+		return
+	}
+	if ok && old.Scope != scope {
+		s.rotDelete(member, k, old)
+	}
+	m[k] = rotRel{Time: t, Scope: scope, Seq: seq}
+	set := s.rotIdx[scope]
+	if set == nil {
+		set = new(flagset.Set)
+		s.rotIdx[scope] = set
+	}
+	set.Put(chain.Flag{Item: item, V: v, Scope: scope, Member: member, Time: t})
+}
+
+// rotDelete takes one release out of s.rotIdx (s.rot is the caller's).
+func (s *Server) rotDelete(member [32]byte, k relKey, r rotRel) {
+	if set := s.rotIdx[r.Scope]; set != nil {
+		set.Delete(chain.Flag{Item: k.Item, V: k.V, Scope: r.Scope, Member: member})
+		if set.Len() == 0 {
+			delete(s.rotIdx, r.Scope)
+		}
 	}
 }
 
@@ -142,6 +169,7 @@ type denialRec struct {
 func (s *Server) loadReleases(now time.Time) {
 	s.rel = make(map[[32]byte][]relRec)
 	s.rot = make(map[[32]byte]map[relKey]rotRel)
+	s.rotIdx = make(map[string]*flagset.Set)
 	s.use = make(map[[16]byte]*grantUse)
 	from := now.Add(-RotationWindow).Unix()
 	s.st.EachGrant(func(g store.Grant) bool {
@@ -156,7 +184,7 @@ func (s *Server) loadReleases(now time.Time) {
 		for _, r := range rs {
 			if r.Time >= from {
 				s.rel[r.Member] = append(s.rel[r.Member], relRec{Grant: g.ID, Item: g.ItemID, V: r.V, Scope: g.Scope, Time: r.Time})
-				s.noteRot(r.Member, g.ItemID, r.V, g.Scope, r.Time)
+				s.noteRot(r.Member, g.ItemID, r.V, g.Scope, r.Time, 0)
 			}
 		}
 		s.loadUse(g, rs, now)
@@ -218,14 +246,25 @@ func (s *Server) pruneDetect(now time.Time) {
 			s.rel[m] = slices.Clone(l[i:])
 		}
 	}
-	// The rotation data is walked whole: at most once an hour.
+	// The rotation data and the resolved rotation flags are walked whole:
+	// at most once an hour. A flags prune that fails is retried the next
+	// hour (the flags kept are harmless).
 	if now.Unix()-s.rotPruned >= int64(time.Hour/time.Second) {
 		s.rotPruned = now.Unix()
 		for m, rs := range s.rot {
-			maps.DeleteFunc(rs, func(_ relKey, r rotRel) bool { return r.Time < from })
+			maps.DeleteFunc(rs, func(k relKey, r rotRel) bool {
+				if r.Time < from {
+					s.rotDelete(m, k, r)
+					return true
+				}
+				return false
+			})
 			if len(rs) == 0 {
 				delete(s.rot, m)
 			}
+		}
+		if _, err := s.st.PruneFlags(from); err != nil {
+			s.logf("prune rotation flags: %v", err)
 		}
 	}
 	burst := now.Unix() - int64(s.rules[proto.RuleRequestBurst].Window)
@@ -372,7 +411,7 @@ func (s *Server) noteRelease(member [32]byte, g store.Grant, v uint64, notBefore
 		}
 	}
 
-	s.noteRot(member, g.ItemID, v, g.Scope, t)
+	s.noteRot(member, g.ItemID, v, g.Scope, t, s.cur.Seq)
 	rec := relRec{Grant: g.ID, Item: g.ItemID, V: v, Scope: g.Scope, Time: t}
 	i := len(hist)
 	for i > 0 && relCmp(hist[i-1], rec) > 0 {

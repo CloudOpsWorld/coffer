@@ -7,8 +7,9 @@ import (
 )
 
 func FuzzUnmarshalRotateListReq(f *testing.F) {
-	fuzzRoundTrip(f, [][]byte{RotateListReq{}.Marshal(), RotateListReq{Scope: "ops", Released: true, After: 1024}.Marshal(),
-		RotateListReq{Scope: "db", All: true}.Marshal(), {0, 0, 0, 0, 1, 1, 0, 0, 0, 0}, nil}, UnmarshalRotateListReq)
+	cur := &chain.Flag{Item: [16]byte{1}, V: 2, Scope: "ops", Reason: chain.FlagGroupGrant, Member: [32]byte{3}}
+	fuzzRoundTrip(f, [][]byte{RotateListReq{}.Marshal(), RotateListReq{Scope: "ops", Released: true, After: &chain.Flag{Scope: "ops"}}.Marshal(),
+		RotateListReq{Scope: "db", All: true, After: cur}.Marshal(), {0, 0, 0, 0, 1, 1, 0, 0}, {0, 0, 0, 0, 0, 0, 1}, nil}, UnmarshalRotateListReq)
 }
 
 func FuzzUnmarshalRotateList(f *testing.F) {
@@ -19,22 +20,43 @@ func FuzzUnmarshalRotateList(f *testing.F) {
 	fuzzRoundTrip(f, [][]byte{l.Marshal(), RotateList{}.Marshal(), nil}, UnmarshalRotateList)
 }
 
-// TestRotateListCodec: both round-trip; Released with All, a reason past
-// FlagGroupGrant, a flag byte not 0 or 1, a scope over chain.MaxScope,
-// more than MaxRotateList flags and trailing bytes are refused; a page of
-// MaxRotateList flags of the longest scope fits a frame.
+// TestRotateListCodec: both round-trip, the request with and without its
+// key cursor (the cursor's Time is not sent); Released with All, a reason
+// past FlagGroupGrant (in a flag or a cursor), a flag byte not 0 or 1, a
+// scope over chain.MaxScope (the request's or the cursor's), more than
+// MaxRotateList flags, a cut cursor and trailing bytes are refused; a
+// page of MaxRotateList flags of the longest scope fits a frame.
 func TestRotateListCodec(t *testing.T) {
-	q := RotateListReq{Scope: "ops", Released: true, After: 7}
-	if got, err := UnmarshalRotateListReq(q.Marshal()); err != nil || got != q {
-		t.Fatalf("request round trip: %+v %v", got, err)
+	cur := chain.Flag{Item: [16]byte{7}, V: 9, Scope: "ops", Reason: chain.FlagAdminReleased, Member: [32]byte{8}, Time: 55}
+	for _, q := range []RotateListReq{{Scope: "ops", Released: true}, {All: true, After: &cur}} {
+		got, err := UnmarshalRotateListReq(q.Marshal())
+		if err != nil || got.Scope != q.Scope || got.Released != q.Released || got.All != q.All || (got.After == nil) != (q.After == nil) {
+			t.Fatalf("request round trip: %+v %v", got, err)
+		}
+		if q.After != nil {
+			want := cur
+			want.Time = 0
+			if *got.After != want {
+				t.Fatalf("cursor %+v, want %+v", *got.After, want)
+			}
+		}
 	}
-	if n, _ := MaxBody(TypeRotateList); n != 4+128+1+1+4 || len(RotateListReq{Scope: string(make([]byte, chain.MaxScope)), After: 1}.Marshal()) != n {
+	longest := RotateListReq{Scope: string(make([]byte, chain.MaxScope)), After: &chain.Flag{Scope: string(make([]byte, chain.MaxScope))}}
+	if n, _ := MaxBody(TypeRotateList); n != 4+128+1+1+1+4+128+16+8+1+32 || len(longest.Marshal()) != n {
 		t.Fatalf("request cap %d", n)
 	}
+	badCur := cur
+	badCur.Reason = chain.FlagGroupGrant + 1
+	longCur := chain.Flag{Scope: string(make([]byte, chain.MaxScope+1))}
+	withCur := RotateListReq{After: &cur}.Marshal()
 	for name, b := range map[string][]byte{
 		"released and all": RotateListReq{Released: true, All: true}.Marshal(),
-		"flag byte 2":      {0, 0, 0, 0, 2, 0, 0, 0, 0, 0},
+		"flag byte 2":      {0, 0, 0, 0, 2, 0, 0},
+		"cursor byte 2":    {0, 0, 0, 0, 0, 0, 2},
 		"long scope":       RotateListReq{Scope: string(make([]byte, chain.MaxScope+1))}.Marshal(),
+		"cursor reason 5":  RotateListReq{After: &badCur}.Marshal(),
+		"long cursor":      RotateListReq{After: &longCur}.Marshal(),
+		"cut cursor":       withCur[:len(withCur)-1],
 		"trailing":         append(RotateListReq{}.Marshal(), 0),
 	} {
 		if _, err := UnmarshalRotateListReq(b); err == nil {
