@@ -229,7 +229,7 @@ func TestReceiptForgedRecord(t *testing.T) {
 		name string
 		edit func(r *proto.ChainProofs)
 	}{
-		{"another member's record", func(r *proto.ChainProofs) {
+		{"a changed leaf (another actor)", func(r *proto.ChainProofs) {
 			for i := range r.Records {
 				rec, err := chain.Unmarshal(r.Records[i].Leaf)
 				if err != nil {
@@ -261,6 +261,27 @@ func TestReceiptForgedRecord(t *testing.T) {
 		if n := len(tm.cl["carol"].Receipts()); n != 0 {
 			t.Fatalf("%s: %d receipts left", c.name, n)
 		}
+	}
+}
+
+// TestReceiptOtherRecordAtIndex: an index that holds another member's
+// genuine record (a valid leaf, its valid proof) does not confirm this
+// member's receipt for it: the receipt is reported missing.
+func TestReceiptOtherRecordAtIndex(t *testing.T) {
+	tm, _ := receiptTeam(t)
+	item := tm.put(items.TierStandard, "s3cret")
+	carol := tm.cl["carol"]
+	if _, err := carol.Version(ctx(t), item); err != nil {
+		t.Fatal(err)
+	}
+	rv := carol.Receipts()[0] // alice's version record, which carol may read
+	ev := tm.postEvent("carol", "mine")
+	forged := Receipt{Index: rv.Index, Kind: chain.KindEvent, Digest: ev.Digest, Made: ev.Made}
+	carol.SetReceipts([]Receipt{forged})
+	tm.cover()
+	r := tm.sync("carol")
+	if r.Confirmed != 0 || len(r.Missing) != 1 || r.Missing[0] != forged {
+		t.Fatalf("confirmed %d, missing %+v", r.Confirmed, r.Missing)
 	}
 }
 
