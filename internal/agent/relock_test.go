@@ -478,3 +478,42 @@ func TestDevicePINSerialised(t *testing.T) {
 		t.Fatal("device-pin requests overlapped")
 	}
 }
+
+// F-3: the idle clock starts when an unlock completes. An unlock whose
+// own audit write (under s.mu) outlasts the idle timeout must still
+// succeed; before the fix the timer armed at attach fired during the
+// write, found s.mu busy, wiped the vault, and the unlock answered
+// "locked" (CI: TestIdleRelock on a loaded Windows runner).
+func TestUnlockOutlastsIdleTimeout(t *testing.T) {
+	const idle = 50 * time.Millisecond
+	e := newEnv(t, soft.NewPresence(true), idle, func(s *Server) {
+		s.beforeAppend = func(ev audit.Event) error {
+			if ev.Kind == audit.KindUnlock {
+				<-time.After(6 * idle) // hold the unlock open past the idle timeout
+			}
+			return nil
+		}
+	})
+	c := e.client(t)
+	if _, err := c.Unlock(pass); err != nil {
+		t.Fatalf("an unlock held open past the idle timeout answered %v; want success", err)
+	}
+	// The idle clock then runs from the unlock's end: the vault re-locks.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		st, err := c.Status()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.Unlocked {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("vault not re-locked after the idle timeout that followed the unlock")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if ev, ok := lastOfKind(e.events(t), audit.KindLock); !ok || !strings.HasPrefix(ev.Method, "idle") {
+		t.Fatalf("idle lock event after the unlock: %+v (%v)", ev, ok)
+	}
+}

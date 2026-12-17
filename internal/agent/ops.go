@@ -394,6 +394,7 @@ func (s *Server) opUnlock(r policy.Requester, q *Request) Response {
 		return okData(UnlockInfo{AlreadyUnlocked: true})
 	}
 	s.attach(v)
+	defer s.unlockDone() // runs before the deferred s.mu.Unlock
 	ue := event(audit.KindUnlock, &r)
 	ue.Method = s.unlockMethod(v)
 	if err := s.appendKeyed(ue); err != nil {

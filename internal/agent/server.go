@@ -160,6 +160,12 @@ type Server struct {
 	// installed is s.v, readable without s.mu (idle timer, wipeOutside):
 	// set by attach, cleared by closeVault, both under s.mu.
 	installed atomic.Pointer[vault.Vault]
+	// unlocking is set by attach until the unlock that installed the
+	// vault ends (unlockDone): the idle clock starts only then, so an
+	// unlock's own audit write under s.mu, however slow, is never cut
+	// short by the idle timer (F-3). Set before installed, so an idle
+	// timer that sees the vault installed sees this too.
+	unlocking atomic.Bool
 	// wipe holds every secret a lock wipes without s.mu (wipe.go).
 	wipe wipeSet
 	// settling: the settler (settle) is running.
@@ -532,8 +538,8 @@ func (s *Server) lastUseTime() time.Time { return time.Unix(0, s.lastUse.Load())
 // lastUse are atomic) and locks through lockAll, so an operation stuck in
 // file I/O cannot keep the vault unlocked past its idle timeout.
 func (s *Server) idleCheck() {
-	if s.installed.Load() == nil {
-		return
+	if s.installed.Load() == nil || s.unlocking.Load() {
+		return // locked, or an unlock under way: unlockDone arms the timer
 	}
 	if left := s.IdleTimeout - wallNow().Sub(s.lastUseTime()); left > 0 {
 		s.idle.Reset(left)
@@ -878,14 +884,26 @@ func (s *Server) endLogOpen() {
 }
 
 // attach installs a freshly opened vault whose audit log is open (see
-// openLogUnlocked) and arms the idle timer.
+// openLogUnlocked). The idle timer stays off until the unlock ends:
+// the caller must run unlockDone.
 func (s *Server) attach(v *vault.Vault) {
+	s.unlocking.Store(true) // first: see unlocking
 	s.v, s.vaultID = v, v.ID()
 	s.installed.Store(v)
 	s.lockFails = nil // spec §6: an unlock with the passphrase resets item-lock failures
 	s.epoch++
 	s.touchLocked()
-	s.idle.Reset(s.IdleTimeout)
+	s.idle.Stop()
+}
+
+// unlockDone ends the unlock that attach began, whether it succeeded or
+// not: the idle clock starts now. s.mu held.
+func (s *Server) unlockDone() {
+	s.touchLocked() // first: a stale timer that fires next sees a fresh lastUse
+	s.unlocking.Store(false)
+	if s.v != nil {
+		s.idle.Reset(s.IdleTimeout)
+	}
 }
 
 // Use authorises (policy gate, presence) and reveals the Main field of an
