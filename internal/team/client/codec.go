@@ -3,9 +3,11 @@ package client
 import (
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"slices"
 	"unicode/utf8"
 
+	"coffer/internal/team/chain"
 	"coffer/internal/team/items"
 	"coffer/internal/team/proto"
 	"coffer/internal/team/wire"
@@ -217,4 +219,59 @@ func UnmarshalNames(b []byte) (map[[16]byte]string, error) {
 		}
 	}
 	return out, d.Done()
+}
+
+// receiptsVersion starts an encoded receipt list.
+const receiptsVersion = 1
+
+// receiptSize is one encoded receipt.
+const receiptSize = 8 + 1 + 32 + 16 + 8 + 8
+
+// EncodeReceipts is U8 1 ‖ U32 n ‖ n × (U64 index ‖ U8 kind ‖ digest[32] ‖
+// item[16] ‖ U64 v ‖ U64 made), as kept in the vault.
+func EncodeReceipts(rs []Receipt) []byte {
+	var e wire.Enc
+	e.U8(receiptsVersion)
+	e.U32(uint32(len(rs)))
+	for _, r := range rs {
+		e.U64(r.Index)
+		e.U8(uint8(r.Kind))
+		e.Fixed(r.Digest[:])
+		e.Fixed(r.Item[:])
+		e.U64(r.V)
+		e.U64(uint64(r.Made))
+	}
+	return e.Out()
+}
+
+// DecodeReceipts strictly decodes EncodeReceipts (none from no bytes): it
+// refuses another version, more than MaxReceipts, a kind other than an
+// event or a version, and trailing bytes.
+func DecodeReceipts(b []byte) ([]Receipt, error) {
+	if len(b) == 0 {
+		return nil, nil
+	}
+	d := wire.NewDec(b, 5+MaxReceipts*receiptSize)
+	if d.U8() != receiptsVersion {
+		return nil, ErrContent
+	}
+	n := d.U32()
+	if n > MaxReceipts {
+		return nil, wire.ErrTooLong
+	}
+	var rs []Receipt
+	for i := uint32(0); i < n && d.Err() == nil; i++ {
+		r := Receipt{Index: d.U64(), Kind: chain.Kind(d.U8())}
+		copy(r.Digest[:], d.Fixed(32))
+		copy(r.Item[:], d.Fixed(16))
+		r.V, r.Made = d.U64(), int64(d.U64())
+		if d.Err() == nil && r.Kind != chain.KindEvent && r.Kind != chain.KindVersion {
+			return nil, fmt.Errorf("%w: a receipt of kind %v", ErrContent, r.Kind)
+		}
+		rs = append(rs, r)
+	}
+	if err := d.Done(); err != nil {
+		return nil, err
+	}
+	return rs, nil
 }

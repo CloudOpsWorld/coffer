@@ -850,6 +850,11 @@ func teamPrintStatus(e *Env, c teamAgent) error {
 	if err := tw.Flush(); err != nil {
 		return err
 	}
+	missing := ""
+	if st.ReceiptsMissing > 0 {
+		missing = " (the server did not keep a record of your actions: tell your team admins)"
+	}
+	fmt.Fprintf(e.Stdout, "chain: %d records pending, %d missing%s\n", st.ReceiptsPending, st.ReceiptsMissing, missing)
 	for _, a := range st.Alarms {
 		fmt.Fprintf(e.Stdout, "ALARM: %s\n", clean(a))
 	}

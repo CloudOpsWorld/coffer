@@ -1448,3 +1448,19 @@ func TestPrintRerequestWording(t *testing.T) {
 		t.Errorf("got %q", out.String())
 	}
 }
+
+// TestTeamStatusChain: status prints the chain receipts line; the advice
+// to tell the team admins only when some record is missing.
+func TestTeamStatusChain(t *testing.T) {
+	f := newFakeTeam()
+	f.data["team-status"] = agent.TeamStatus{Team: "acme", Fingerprint: "FP", ReceiptsPending: 3, ReceiptsMissing: 1}
+	code, out, errOut := teamRun(t, f, true, "status")
+	want := "chain: 3 records pending, 1 missing (the server did not keep a record of your actions: tell your team admins)\n"
+	if code != ExitOK || !strings.Contains(out, want) {
+		t.Fatalf("exit %d %q %s", code, out, errOut)
+	}
+	f.data["team-status"] = agent.TeamStatus{Team: "acme", Fingerprint: "FP", ReceiptsPending: 2}
+	if _, out, _ = teamRun(t, f, true, "status"); !strings.Contains(out, "chain: 2 records pending, 0 missing\n") {
+		t.Fatalf("nothing missing: %q", out)
+	}
+}

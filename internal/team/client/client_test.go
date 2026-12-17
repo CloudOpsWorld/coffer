@@ -37,6 +37,10 @@ type team struct {
 	mu      sync.Mutex
 	events  []Event
 	dial    DialFunc
+	// changes and missing: what each member's syncs (sync) listed in
+	// SyncResult.Changes and SyncResult.Missing.
+	changes map[string][]string
+	missing map[string][]Receipt
 }
 
 func ctx(t *testing.T) context.Context {
@@ -135,6 +139,13 @@ func (tm *team) sync(name string) *SyncResult {
 	if err != nil {
 		tm.t.Fatalf("%s sync: %v", name, err)
 	}
+	tm.mu.Lock()
+	if tm.changes == nil {
+		tm.changes, tm.missing = map[string][]string{}, map[string][]Receipt{}
+	}
+	tm.changes[name] = append(tm.changes[name], r.Changes...)
+	tm.missing[name] = append(tm.missing[name], r.Missing...)
+	tm.mu.Unlock()
 	if err := tm.cl[name].Ack(ctx(tm.t), r.Next); err != nil {
 		tm.t.Fatalf("%s ack: %v", name, err)
 	}

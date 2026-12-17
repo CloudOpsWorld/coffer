@@ -44,6 +44,7 @@ import (
 	"coffer/internal/hw"
 	"coffer/internal/policy"
 	"coffer/internal/secmem"
+	"coffer/internal/team/chain"
 	"coffer/internal/team/client"
 	"coffer/internal/team/identity"
 	"coffer/internal/team/items"
@@ -90,6 +91,9 @@ type teamSession struct {
 	// rerequest says which grants a stricter policy dropped since the
 	// unlock (SyncResult.Rerequest): their members must request again.
 	rerequest []string
+	// receiptsMissing counts the receipts reported missing since the
+	// unlock (SyncResult.Missing, each audited once).
+	receiptsMissing int
 	// persisted is a digest of the identity item's mutable fields as last
 	// written, and changed whether the vault needs saving after the last
 	// persist (B10): it wrote something, or an earlier write is not saved
@@ -243,6 +247,11 @@ func (s *Server) loadTeamLocked() (*teamSession, error) {
 		cfg.Names, _ = client.UnmarshalNames(nb)
 		secmem.Wipe(nb)
 	}
+	// The chain records of this member's actions still to check (P6-6);
+	// undecodable ones are dropped (nothing to check them against).
+	rb := reveal(v, it, "receipts")
+	receipts, _ := client.DecodeReceipts(rb)
+	secmem.Wipe(rb)
 	for _, gi := range v.Items() {
 		if gi.Type != vault.TypeTeamGrant {
 			continue
@@ -265,6 +274,7 @@ func (s *Server) loadTeamLocked() (*teamSession, error) {
 		cache.Wipe()
 		return nil, err
 	}
+	c.SetReceipts(receipts)
 	// The registration now wipes through the client (which also cancels
 	// its calls in flight).
 	s.wipe.unpark(ts.parked)
@@ -817,6 +827,7 @@ func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 	defer secmem.Wipe(knock)
 	inbox := c.Inbox().Marshal()
 	names := client.EncodeNames(c.Names())
+	receipts := c.Receipts()
 	defer secmem.Wipe(names)
 	vals := map[string][]byte{
 		"anchor":        b64(c.Anchor().Marshal()),
@@ -830,11 +841,16 @@ func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 	if len(names) > 0 {
 		vals["names"] = names
 	}
+	if len(receipts) > 0 {
+		vals["receipts"] = client.EncodeReceipts(receipts)
+	} else if _, ok := cur.Field("receipts"); ok {
+		clear = append(clear, "receipts")
+	}
 	if c.Anchor().Size == 0 {
 		delete(vals, "anchor")
 	}
 	h := sha256.New()
-	for _, k := range []string{"anchor", "knock-key", "knock-created", "inbox", "names"} {
+	for _, k := range []string{"anchor", "knock-key", "knock-created", "inbox", "names", "receipts"} {
 		h.Write([]byte(k))
 		h.Write([]byte{0})
 		h.Write([]byte(strconv.Itoa(len(vals[k]))))
@@ -972,6 +988,13 @@ func (s *Server) teamSyncNow(ctx context.Context, ts *teamSession, r *policy.Req
 				if len(ts.rerequest) > maxRerequest {
 					ts.rerequest = ts.rerequest[len(ts.rerequest)-maxRerequest:]
 				}
+				// Audited before the receipts are persisted without them:
+				// a failed audit leaves them in the vault, to be reported
+				// after the next unlock.
+				if aerr := s.auditSyncChain(r, res); aerr != nil {
+					return aerr
+				}
+				ts.receiptsMissing += len(res.Missing)
 			}
 			if perr := s.teamPersistLocked(v, ts); perr != nil {
 				return perr
@@ -1019,6 +1042,36 @@ func (s *Server) teamSyncNow(ctx context.Context, ts *teamSession, r *policy.Req
 		}
 	}
 	return last, nil
+}
+
+// auditSyncChain audits what a sync found about this member (s.mu held):
+// each receipt reported missing (P6-6: the server answered for a record
+// of this member's action that the co-signed chain does not hold) as
+// KindTeamSync "chain-missing", and each change the log made to its
+// memberships and roles as KindTeamLog "applied".
+func (s *Server) auditSyncChain(r *policy.Requester, res *client.SyncResult) error {
+	for _, m := range res.Missing {
+		e := event(audit.KindTeamSync, r)
+		e.Decision = "chain-missing"
+		e.Method = fmt.Sprintf("chain record %d (%s) of this member's action is missing from the co-signed chain: the server did not keep it; tell your team admins",
+			m.Index, m.Kind)
+		if m.Kind == chain.KindVersion {
+			e.Item = fmt.Sprintf("%x v%d", m.Item, m.V)
+			e.Method = fmt.Sprintf("chain record %d (%s of item %x v%d) of this member's fetch is missing from the co-signed chain: the server did not keep it; tell your team admins",
+				m.Index, m.Kind, m.Item, m.V)
+		}
+		if err := s.appendKeyed(e); err != nil {
+			return err
+		}
+	}
+	for _, c := range res.Changes {
+		e := event(audit.KindTeamLog, r)
+		e.Decision, e.Action, e.Method = "allow", "applied", hw.CleanText(c)
+		if err := s.appendKeyed(e); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // stuckLines says each stuck tier (P2-7, P2-19), e.g. "scope ops, tier
@@ -3991,6 +4044,11 @@ type TeamStatus struct {
 	// KOneEraUnknown counts those whose k when written is unknown.
 	KOneEra        []string `json:"k1_era,omitempty"`
 	KOneEraUnknown int      `json:"k1_era_unknown,omitempty"`
+	// ReceiptsPending is how many records of this member's actions the
+	// co-signed chain has not confirmed yet, and ReceiptsMissing how many
+	// were reported missing since the unlock (P6-6).
+	ReceiptsPending int `json:"receipts_pending"`
+	ReceiptsMissing int `json:"receipts_missing"`
 }
 
 // opTeamStatus answers from memory (no network I/O).
@@ -4037,7 +4095,9 @@ func (s *Server) opTeamStatus(ctx context.Context, r policy.Requester, q *Reques
 	s.lockMu()
 	out.SyncError = hw.CleanText(ts.lastErr) // B6
 	out.Rerequest = slices.Clone(ts.rerequest)
+	out.ReceiptsMissing = ts.receiptsMissing
 	s.mu.Unlock()
+	out.ReceiptsPending = len(c.Receipts())
 	for _, b := range in.Alarms {
 		a, err := c.VerifyAlarm(b)
 		if err != nil {

@@ -31,6 +31,7 @@ import (
 	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
@@ -41,6 +42,7 @@ import (
 	"time"
 
 	"coffer/internal/secmem"
+	"coffer/internal/team/chain"
 	"coffer/internal/team/groupkey"
 	"coffer/internal/team/identity"
 	"coffer/internal/team/items"
@@ -265,6 +267,18 @@ type Client struct {
 	// (processGroupPass), with the log size they failed at: not fetched
 	// again until the verified state moves (bounded by maxRefused).
 	refused map[[16]byte]uint64
+	// receipts: the chain records of this member's actions not yet
+	// confirmed (receipts.go), oldest first; receiptsDropped: a drop past
+	// MaxReceipts was reported. seenV: the index of each version receipt
+	// confirmed since the unlock (noted once per item version); itemScope:
+	// the scope of each item whose version was fetched since the unlock.
+	receipts        []Receipt
+	receiptsDropped bool
+	seenV           map[[24]byte]uint64
+	itemScope       map[[16]byte]string
+	// pendChanges: the membership changes a refresh applied, for the next
+	// Sync's SyncResult.Changes.
+	pendChanges []string
 }
 
 // New returns a client. It takes ownership of cfg.Keys and cfg.Cache
@@ -290,7 +304,7 @@ func New(cfg Config) (*Client, error) {
 	life, stop := context.WithCancel(context.Background())
 	c := &Client{cfg: cfg, life: life, stop: stop, anchor: cfg.Anchor, inbox: cfg.Inbox,
 		keyHist: map[[32]byte]identity.Public{}, nameHist: map[[32]byte]string{}, witHist: map[[32]byte]ed25519.PublicKey{},
-		items: map[[16]byte]proto.ItemInfo{}, names: maps.Clone(cfg.Names)}
+		items: map[[16]byte]proto.ItemInfo{}, names: maps.Clone(cfg.Names), seenV: map[[24]byte]uint64{}}
 	if c.names == nil {
 		c.names = map[[16]byte]string{}
 	}
@@ -555,6 +569,11 @@ type verified struct {
 	keys           map[[32]byte]identity.Public
 	names          map[[32]byte]string
 	wits           map[[32]byte]ed25519.PublicKey
+	// changes: what the entries past the anchor changed of this member's
+	// memberships and roles (memberChanges), in log order; lost: one of
+	// them made a scope's version records unreadable to it.
+	changes []string
+	lost    bool
 }
 
 // walker verifies a log as its entries arrive (A2: nothing but the
@@ -638,6 +657,13 @@ func (w *walker) add(raw []byte) (stop bool, err error) {
 		return true, nil
 	}
 	w.notePend(e)
+	// Only entries past the anchor were not applied before (a client
+	// replays the log from the genesis after each unlock).
+	if v.st != nil && uint64(seq) >= w.anchor.Size {
+		lines, lost := memberChanges(v.st, ns, c.cfg.Keys.KeyID())
+		v.changes = append(v.changes, lines...)
+		v.lost = v.lost || lost
+	}
 	v.leaves = append(v.leaves, merkle.LeafHash(raw))
 	v.hashes = append(v.hashes, teamlog.EntryHash(e.Kind, e.Body))
 	v.st = ns
@@ -663,7 +689,8 @@ func (w *walker) add(raw []byte) (stop bool, err error) {
 		w.hi++
 		w.acceptPend()
 		w.handed = &verified{st: ns, head: h, leaves: v.leaves[:len(v.leaves):len(v.leaves)],
-			hashes: v.hashes[:len(v.hashes):len(v.hashes)], keys: maps.Clone(v.keys), names: maps.Clone(v.names), wits: maps.Clone(v.wits)}
+			hashes: v.hashes[:len(v.hashes):len(v.hashes)], keys: maps.Clone(v.keys), names: maps.Clone(v.names), wits: maps.Clone(v.wits),
+			changes: slices.Clone(v.changes), lost: v.lost}
 	}
 	return false, nil
 }
@@ -842,6 +869,8 @@ func (c *Client) fetchVerified(s *session, b snapshot, cursor uint64) (*verified
 func (c *Client) fetchPages(s *session, b snapshot, cursor uint64) (*verified, proto.SyncResp, error) {
 	// Key, name and witness history proved by earlier pages.
 	keys, names, wits := map[[32]byte]identity.Public{}, map[[32]byte]string{}, map[[32]byte]ed25519.PublicKey{}
+	var changes []string // and the membership changes, and lost (verified)
+	lost := false
 	total := 0 // log bytes over every page: the cap is per Sync (A2)
 	for range maxHandoverPages {
 		rb, err := s.call(proto.TypeSync, proto.Sync{SinceSize: uint64(len(b.leaves)), Cursor: cursor}.Marshal())
@@ -881,6 +910,7 @@ func (c *Client) fetchPages(s *session, b snapshot, cursor uint64) (*verified, p
 					}
 				}
 				maps.Copy(v.wits, wits)
+				v.changes, v.lost = append(changes, v.changes...), lost || v.lost
 			}
 			return v, r, err
 		}
@@ -892,6 +922,7 @@ func (c *Client) fetchPages(s *session, b snapshot, cursor uint64) (*verified, p
 		maps.Copy(keys, h.keys)
 		maps.Copy(names, h.names)
 		maps.Copy(wits, h.wits)
+		changes, lost = h.changes, h.lost
 		b = snapshot{st: h.st, head: &h.head, leaves: h.leaves, hashes: h.hashes, anchor: b.anchor, cursor: b.cursor}
 		if c.life.Err() != nil {
 			return nil, r, ErrLocked
@@ -927,6 +958,15 @@ type SyncResult struct {
 	// Stuck lists the stuck tiers (fewer than k+1 admins: no new
 	// approvals, P2-7) of the scopes this member administers (P2-19).
 	Stuck []teamlog.StuckTier
+	// Confirmed is how many receipts the accepted head's chain confirmed,
+	// and Missing the receipts reported missing (checkReceipts): each is
+	// reported once, then leaves the list.
+	Confirmed int
+	Missing   []Receipt
+	// Changes is one line for each change a log entry applied by this
+	// sync (or a refresh before it) made to this member's scope or group
+	// memberships or admin roles, e.g. "added to group ops/oncall".
+	Changes []string
 }
 
 // Waiting returns SyncResult.Waiting of the last successful Sync.
@@ -951,6 +991,18 @@ func (c *Client) Sync(ctx context.Context) (*SyncResult, error) {
 		var err error
 		if v, r, err = c.fetchVerified(s, b, b.cursor); err != nil {
 			return err
+		}
+		// This member's chain records (P6-6), against the head just
+		// verified: the receipts of scopes it may no longer read first
+		// (F27). A check that cannot reach the server changes nothing.
+		c.dropReceiptsLeft(v.st, v.lost)
+		var cerr error
+		res.Confirmed, res.Missing, cerr = c.checkReceipts(ctx, s, logChainRef(v.head.Head, c.cfg.TeamID), c.Now())
+		if errors.Is(cerr, ErrLocked) {
+			return cerr
+		}
+		if cerr != nil {
+			res.Confirmed, res.Missing = 0, nil
 		}
 		// N13: a member still on its invite's knock key (created 0) takes
 		// the team's current key over this, its first member session.
@@ -1011,16 +1063,21 @@ func (c *Client) Sync(ctx context.Context) (*SyncResult, error) {
 		if errors.Is(err, ErrTLSRefused) {
 			res.DropParts = c.cfg.Cache.DropParts()
 		}
+		res.Confirmed, res.Missing = 0, nil
 		return res, err
 	}
 	now := c.Now()
 	c.mu.Lock()
 	if c.life.Err() != nil {
 		c.mu.Unlock()
+		res.Confirmed, res.Missing = 0, nil
 		return res, ErrLocked
 	}
 	c.commitLocked(v, now)
+	res.Changes = append(c.pendChanges, v.changes...)
+	c.pendChanges = nil
 	c.mu.Unlock()
+	c.removeReceipts(res.Missing)
 	res.Head = v.head.Head
 	res.Next, res.More = r.Next, r.More
 	if r.LogSize > v.head.Head.Size {
@@ -1054,11 +1111,15 @@ func (c *Client) refresh(ctx context.Context) error {
 		return err
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.life.Err() != nil {
+		c.mu.Unlock()
 		return ErrLocked
 	}
 	c.commitLocked(v, c.Now())
+	// The next Sync starts past these entries: it reports their changes.
+	c.pendChanges = append(c.pendChanges, v.changes...)
+	c.mu.Unlock()
+	c.dropReceiptsLeft(v.st, v.lost)
 	return nil
 }
 
@@ -1563,6 +1624,10 @@ func (s *session) getVersionWith(item [16]byte, v uint64, extra map[[32]byte]ide
 	if ver.ItemID != item || v != 0 && ver.V != v {
 		return items.Version{}, nil, fmt.Errorf("%w: the server returned another version", ErrRefused)
 	}
+	// The fetch is checked against the chain (P6-6): the server named the
+	// version's record.
+	c.noteItemScope(ver.ItemID, ver.Scope)
+	c.addReceipt(Receipt{Index: vr.Chain, Kind: chain.KindVersion, Digest: sha256.Sum256(vr.Signed), Item: ver.ItemID, V: ver.V, Made: c.Now().Unix()})
 	return ver, vr.Signed, nil
 }
 
@@ -2780,11 +2845,16 @@ func (c *Client) PostAudit(ctx context.Context, ev AuditEvent) error {
 		return err
 	}
 	return c.do(ctx, func(ss *session) error {
-		resp, err := ss.call(proto.TypePostAudit, proto.Blob{Data: s.Marshal()}.Marshal())
+		signed := s.Marshal()
+		resp, err := ss.call(proto.TypePostAudit, proto.Blob{Data: signed}.Marshal())
 		if err != nil {
 			return err
 		}
-		_, err = proto.UnmarshalIndex(resp) // the event's chain record (P6-6)
-		return err
+		idx, err := proto.UnmarshalIndex(resp) // the event's chain record (P6-6)
+		if err != nil {
+			return err
+		}
+		c.addReceipt(Receipt{Index: idx.Index, Kind: chain.KindEvent, Digest: sha256.Sum256(signed), Made: c.Now().Unix()})
+		return nil
 	})
 }

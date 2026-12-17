@@ -18,6 +18,7 @@ import (
 	"coffer/internal/audit"
 	"coffer/internal/hw"
 	"coffer/internal/hw/soft"
+	"coffer/internal/team/chain"
 	"coffer/internal/team/client"
 	"coffer/internal/team/items"
 	"coffer/internal/team/proto"
@@ -267,7 +268,7 @@ func TestTeamUseFlow(t *testing.T) {
 		t.Errorf("alice's audit kinds %s, want %s", got, want)
 	}
 	got = strings.Join(kinds(w.env["carol"].events(t), "team-"), ",")
-	if want := "team-join,team-request,team-use"; got != want {
+	if want := "team-join,team-log,team-request,team-use"; got != want { // team-log: "added to scope ops" applied
 		t.Errorf("carol's audit kinds %s, want %s", got, want)
 	}
 	got = strings.Join(kinds(w.env["bob"].events(t), "team-"), ",")
@@ -1027,5 +1028,138 @@ func TestTeamEditPromptShowsScope(t *testing.T) {
 	last := ps[len(ps)-1]
 	if !strings.Contains(last, "scope ops]") {
 		t.Fatalf("edit prompt %q does not name the scope", last)
+	}
+}
+
+// staleDial, once armed, keeps the log chain of every head its client
+// accepts at the chain of the first head it sees after arming (re-signed
+// by the server and the witnesses): the records written after it are
+// never covered.
+type staleDial struct {
+	f     *servertest.Fixture
+	mu    sync.Mutex
+	armed bool
+	ref   *chain.Ref
+}
+
+type staleConn struct {
+	client.Conn
+	d *staleDial
+}
+
+func (c *staleConn) ReadFrame() (uint16, []byte, error) {
+	typ, b, err := c.Conn.ReadFrame()
+	if err != nil || typ != proto.Resp(proto.TypeSync) {
+		return typ, b, err
+	}
+	c.d.mu.Lock()
+	defer c.d.mu.Unlock()
+	r, derr := proto.UnmarshalSyncResp(b)
+	if !c.d.armed || derr != nil || r.Head == nil || len(r.Head.Head.Chains) == 0 {
+		return typ, b, err
+	}
+	h := r.Head.Head
+	h.Chains = slices.Clone(h.Chains)
+	if c.d.ref == nil {
+		ref := h.Chains[0]
+		c.d.ref = &ref
+	}
+	h.Chains[0] = *c.d.ref
+	ch := c.d.f.SignHead(h)
+	r.Head = &ch
+	return typ, r.Marshal(), nil
+}
+
+func (d *staleDial) dial(ctx context.Context, addr string, sg crypto.Signer, node ed25519.PublicKey, knock []byte) (client.Conn, error) {
+	c, err := client.Dial(ctx, addr, sg, node, knock)
+	if err != nil {
+		return nil, err
+	}
+	return &staleConn{Conn: c, d: d}, nil
+}
+
+func (w *teamWorld) status(name string) TeamStatus {
+	w.t.Helper()
+	var st TeamStatus
+	w.do(name, "team-status", nil, nil, &st)
+	return st
+}
+
+func (w *teamWorld) relock(name string) {
+	w.t.Helper()
+	if err := w.cl[name].Lock(); err != nil {
+		w.t.Fatal(err)
+	}
+	if _, err := w.cl[name].Unlock(pass); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+func eventsOf(evs []audit.Event, kind, decision string) []audit.Event {
+	var out []audit.Event
+	for _, e := range evs {
+		if e.Kind == kind && e.Decision == decision {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// TestAgentReceiptsPersist: alice's receipt of her admission's audit event
+// survives a lock and an unlock; once no head covers it 16 minutes on, it
+// is audited missing once (not at every sync), counted in the status
+// until the next unlock, and gone from the list.
+func TestAgentReceiptsPersist(t *testing.T) {
+	w := newTeamWorld(t)
+	sd := &staleDial{f: w.f}
+	w.dials["alice"] = sd.dial
+	w.found()
+	sd.mu.Lock()
+	sd.armed = true
+	sd.mu.Unlock()
+	w.admit("carol", nil) // alice posts the comparison (PostAudit)
+	if st := w.status("alice"); st.ReceiptsPending != 1 || st.ReceiptsMissing != 0 {
+		t.Fatalf("after the admission: %d pending, %d missing", st.ReceiptsPending, st.ReceiptsMissing)
+	}
+	w.relock("alice")
+	if st := w.status("alice"); st.ReceiptsPending != 1 {
+		t.Fatalf("after an unlock: %d pending", st.ReceiptsPending)
+	}
+	w.f.Advance(16 * time.Minute)
+	w.sync("alice")
+	w.sync("alice")
+	missing := eventsOf(w.env["alice"].events(t), audit.KindTeamSync, "chain-missing")
+	if len(missing) != 1 || !strings.Contains(missing[0].Method, "event") {
+		t.Fatalf("chain-missing events %+v", missing)
+	}
+	if st := w.status("alice"); st.ReceiptsPending != 0 || st.ReceiptsMissing != 1 {
+		t.Fatalf("after the report: %d pending, %d missing", st.ReceiptsPending, st.ReceiptsMissing)
+	}
+	w.relock("alice")
+	w.sync("alice")
+	if n := len(eventsOf(w.env["alice"].events(t), audit.KindTeamSync, "chain-missing")); n != 1 {
+		t.Fatalf("reported %d times after an unlock", n)
+	}
+	if st := w.status("alice"); st.ReceiptsPending != 0 || st.ReceiptsMissing != 0 {
+		t.Fatalf("after an unlock: %d pending, %d missing", st.ReceiptsPending, st.ReceiptsMissing)
+	}
+}
+
+// TestAgentMembershipChangeAudited: carol's sync that applies her addition
+// to a group writes one team-log "applied" event naming it.
+func TestAgentMembershipChangeAudited(t *testing.T) {
+	w := newTeamWorld(t)
+	w.found()
+	w.admit("carol", nil)
+	before := len(eventsOf(w.env["carol"].events(t), audit.KindTeamLog, ""))
+	w.makeGroup("carol")
+	var applied []audit.Event
+	for _, e := range w.env["carol"].events(t) {
+		if e.Kind == audit.KindTeamLog && e.Action == "applied" && strings.Contains(e.Method, "group") {
+			applied = append(applied, e)
+		}
+	}
+	if len(applied) != 1 || applied[0].Method != "added to group ops/oncall" {
+		t.Fatalf("applied events %+v (%d team-log before)", applied, before)
 	}
 }
