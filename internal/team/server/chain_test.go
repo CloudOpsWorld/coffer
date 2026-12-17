@@ -15,6 +15,7 @@ import (
 	"coffer/internal/team/items"
 	"coffer/internal/team/merkle"
 	"coffer/internal/team/proto"
+	"coffer/internal/team/store"
 	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
 )
@@ -859,5 +860,161 @@ func TestChainProofsBudget(t *testing.T) {
 		if l.Index != idx[i] {
 			t.Fatalf("record %d is index %d", i, l.Index)
 		}
+	}
+}
+
+// TestRevokeOrphansRecordFailRetried: when the revocation record of a
+// grant a completed key left behind fails, the grant stays unrevoked and
+// the group's orphan mark is kept; a later tick revokes it and records the
+// revocation once, by the server.
+func TestRevokeOrphansRecordFailRetried(t *testing.T) {
+	f, ver, k0, p0, a, b := rekeyFx(t)
+	p1 := f.rekeyOne(ver, p0, a, b)
+	d := f.injectGrant(ver, f.m2, k0)
+	m4 := f.m4()
+	f.addMember(m4, "m4", "ops")
+	f.groupMembers(oncall, []*identity.Identity{m4}, nil)
+	f.groupMembers(oncall, nil, []*identity.Identity{m4})
+	f.mustKeyJob(f.m1, oncall, 2, 1)
+	sk2, p2 := f.newKey(f.m1, oncall)
+	if perr := f.putKey(f.m1, sk2); perr != nil {
+		t.Fatal(perr)
+	}
+	if perr := f.putWraps(f.m1, p2, f.m1, f.m2); perr != nil {
+		t.Fatal(perr)
+	}
+	n := f.s.ChainLen()
+	defer func() { storeFail = nil }()
+	storeFail = func(op string) bool { return op == "chain-revoke" }
+	for _, id := range [][16]byte{a, b} {
+		v, _ := f.getGrant(f.m1, id)
+		if perr := f.putRewraps(f.m1, f.rewrapList(ver, f.m1, id, p1, v.Rewraps, p2.Key())); perr != nil {
+			t.Fatal(perr)
+		}
+	}
+	if !f.keyComplete(oncall, 2) {
+		t.Fatal("rekey 2 not complete")
+	}
+	if must(f.s.st.Grant(d)).Revoked {
+		t.Fatal("revoked without its record")
+	}
+	f.s.mu.Lock()
+	rekey, marked := f.s.orphans[oncall]
+	f.s.mu.Unlock()
+	if !marked || rekey != 2 {
+		t.Fatalf("orphan mark %v at rekey %d", marked, rekey)
+	}
+	f.s.tick(f.clk.Add(time.Second))
+	if must(f.s.st.Grant(d)).Revoked {
+		t.Fatal("revoked without its record at a failing tick")
+	}
+	storeFail = nil
+	f.s.tick(f.clk.Add(time.Second))
+	if !must(f.s.st.Grant(d)).Revoked {
+		t.Fatal("a later tick did not revoke the orphan")
+	}
+	f.s.mu.Lock()
+	_, marked = f.s.orphans[oncall]
+	f.s.mu.Unlock()
+	if marked {
+		t.Fatal("the orphan mark stayed after the revocation")
+	}
+	var revokes []chain.Record
+	for _, r := range f.chainRecs(n) {
+		if r.Kind == chain.KindRevoke {
+			revokes = append(revokes, r)
+		}
+	}
+	if len(revokes) != 1 || revokes[0].Grant != d || revokes[0].Actor != f.s.nodeID {
+		t.Fatalf("revocation records %+v", revokes)
+	}
+}
+
+// TestChainNoRecordPendingFull: the first approval of a new grant while
+// the store holds as many pending grants as it takes is refused with
+// CodeFull before it is recorded.
+func TestChainNoRecordPendingFull(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	ver := f.putItem([16]byte{0x83}, "ops", items.TierSensitive)
+	defer store.SetPendingCapForTest(2)()
+	signed := wire.Sign(f.f2.Sign, proto.DomainAudit, []byte("filler")).Marshal()
+	for i := 0; !f.s.st.PendingFull(); i++ {
+		id := [16]byte{0xf0, byte(i >> 8), byte(i)}
+		meta := store.Grant{ItemID: [16]byte{0x83}, Grantee: kid(f.m2), V: 1, Scope: "ops",
+			NotAfter: f.clk.Now().Add(time.Hour).Unix(), Created: f.clk.Now().Unix()}
+		if _, err := f.s.st.AddApproval(id, meta, store.StoredApproval{Signed: signed}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	app, envs, g := f.mkApprovalEnv(ver, f.f2, f.m1, 0, items.RightsUse, time.Hour)
+	n := f.s.ChainLen()
+	f.refused(f.sess(f.f2), proto.TypePostApproval, postBody(app, envs), proto.CodeFull)
+	if f.s.ChainLen() != n {
+		t.Fatal("an approval refused at the pending cap was recorded")
+	}
+	if _, err := f.s.st.Grant(g); err == nil {
+		t.Fatal("an approval refused at the pending cap was stored")
+	}
+}
+
+// TestChainNoRecordGroupKeyBelowComplete: a key at the group's rekey while
+// a complete key above it is stored is refused before it is recorded or
+// stored. keyJobFrom refuses it first (CodeRefused: it offers no key job
+// while the latest complete key is at or above the group's rekey), so
+// putGroupKey's own below-complete check (CodeConflict) is a backstop no
+// request reaches today; this pins that the refusal leaves no record.
+func TestChainNoRecordGroupKeyBelowComplete(t *testing.T) {
+	f, _, _ := groupFx(t, 1, false)
+	gk := PutGroupKeyForTest(t, f.s, oncall, 3, true)
+	f.holdWraps(gk, f.m1, f.m2)
+	sk, _ := f.newKey(f.m1, oncall) // at the group's rekey, 0
+	n := f.s.ChainLen()
+	perr := f.putKey(f.m1, sk)
+	if perr == nil || perr.Code != proto.CodeRefused {
+		t.Fatalf("a key below the complete rekey: %v", perr)
+	}
+	if f.s.ChainLen() != n {
+		t.Fatal("a refused group key was recorded")
+	}
+	if _, err := f.s.st.GroupKey(oncall, 0); err == nil {
+		t.Fatal("a refused group key was stored")
+	}
+}
+
+// TestChainNoRecordMailboxFull: a request when every admin's mailbox is
+// full (not the per-member held limit) is refused with CodeFull, and is
+// neither recorded nor stored.
+func TestChainNoRecordMailboxFull(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	item := [16]byte{0x84}
+	f.putItem(item, "ops", items.TierSensitive)
+	f.s.maxMailbox = 1
+	f.s.mu.Lock()
+	admins := f.s.scopeAdmins("ops")
+	f.s.mu.Unlock()
+	for id := range admins {
+		for f.s.st.MailCount(id) < f.s.maxMailbox {
+			if _, err := f.s.st.Deliver(id, proto.MailRequest, []byte("filler"), 0, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if f.s.st.HeldFrom(id, kid(f.m1)) >= f.s.maxHeldRequests {
+			t.Fatal("setup: the held limit, not the mailbox, would refuse")
+		}
+	}
+	r := items.Request{RequestID: [16]byte{0x84}, ItemID: item, Want: time.Hour}
+	envs, err := items.SealRequestReason(f.s.cur, testTeam, "ops", kid(f.m1), &r, "deploy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := f.s.ChainLen()
+	f.refused(f.sess(f.m1), proto.TypePostRequest, proto.Reasoned{Signed: must(items.NewRequest(f.m1, r)).Marshal(), Envelopes: envs}.Marshal(), proto.CodeFull)
+	if f.s.ChainLen() != n {
+		t.Fatal("a request no mailbox can take was recorded")
+	}
+	if _, _, err := f.s.st.Request(r.RequestID); err == nil {
+		t.Fatal("a request no mailbox can take was stored")
 	}
 }

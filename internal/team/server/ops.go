@@ -854,6 +854,9 @@ func (s *Server) postRequest(ss *session, body []byte, now time.Time) *proto.Err
 		// No admin holds it (a mailbox write failed): it is not kept (it
 		// would take one of the member's stored requests for nothing). A
 		// request stored by an earlier post of the same bytes stays.
+		// Every refusal but I/O was checked before the record, so only
+		// when every DeliverFrom fails on I/O does the request's record
+		// stay with no request behind it (a stray record, accepted).
 		if added {
 			if err := s.st.DropRequest(req.RequestID); err != nil {
 				return internal("request", err)
@@ -1399,6 +1402,13 @@ func revokeRecord(g store.Grant, actor [32]byte) chain.Record {
 // orphans, are retried at the next tick). The grant cannot be used
 // meanwhile either: a release needs its own record. Revoking a revoked
 // grant again records nothing.
+//
+// The record is written before QueueOut and st.Revoke, so an I/O failure
+// in either leaves a stray KindRevoke record while the grant stays live,
+// and each retry (the member's, or the server's at every tick while the
+// failure lasts) writes another one. That is the I/O-only trade-off of
+// recording before the state change: the grant still cannot release W
+// meanwhile, because a release needs its own record.
 func (s *Server) revokeGrant(g store.Grant, actor [32]byte) *proto.Error {
 	if !g.Revoked {
 		if _, perr := s.record(revokeRecord(g, actor)); perr != nil {
