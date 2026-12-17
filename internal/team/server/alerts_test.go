@@ -379,8 +379,17 @@ func TestOverflowNote(t *testing.T) {
 	if got := overflowNote("tier x", 1); got != "tier x; 1 more alerts of this rule were counted, not sent" {
 		t.Fatalf("note: %q", got)
 	}
-	if got := overflowNote(strings.Repeat("é", proto.MaxAlertNote), ^uint32(0)); len(got) > proto.MaxAlertNote || !strings.HasSuffix(got, "4294967295 more alerts of this rule were counted, not sent") || !utf8.ValidString(got) {
-		t.Fatalf("long note: %d bytes %q", len(got), got)
+	long := overflowNote(strings.Repeat("é", proto.MaxAlertNote), ^uint32(0))
+	if len(long) > proto.MaxAlertNote || !strings.HasSuffix(long, "4294967295 more alerts of this rule were counted, not sent") || !utf8.ValidString(long) {
+		t.Fatalf("long note: %d bytes %q", len(long), long)
+	}
+	// The note is changed after raise's encode self-check: each must
+	// still pass the strict decoder.
+	for _, note := range []string{overflowNote("", 3), overflowNote("tier x", 1), long} {
+		a := proto.Alert{TeamID: [16]byte{1}, Rule: proto.RuleRefusedConnections, Source: "192.0.2.1", Note: note, Chain: proto.NoChain}
+		if _, err := proto.UnmarshalAlert(a.Marshal()); err != nil {
+			t.Fatalf("note %q: %v", note, err)
+		}
 	}
 }
 
