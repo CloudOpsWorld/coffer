@@ -173,6 +173,7 @@ with it:
     | 9 | `decoy` |
     | 10 | `bad-wrap` |
     | 11 | `setting-changed` |
+    | 12 | `alert-batch-lost` (Task 8 fix round 3: the latest alert batch file lost or changed at load) |
   - Every new request type is registered in the same commit as its
     handler: a cap in `proto.maxBody` (a type missing there is unknown,
     and the server closes the session silently) and an entry in the
@@ -680,7 +681,7 @@ with it:
     at most 256 bytes and passes the `validText` rules. `Chain` is the
     alert's own `KindAlert` record. It has `Marshal` and a strict
     `UnmarshalAlert`.
-  - The rule constants `RuleRequestBurst` 1 … `RuleSettingChanged` 11
+  - The rule constants `RuleRequestBurst` 1 … `RuleSettingChanged` 11 (then `RuleAlertBatchLost` 12, `RuleLast`)
     (Global Constraints), and `func RuleName(r uint8) string`.
   - Server constants: `AlertCooldown = time.Hour`, `MaxHeldAlerts = 256`.
   - `func (s *Server) raise(a proto.Alert, cooldown bool)`, under `s.mu`:
