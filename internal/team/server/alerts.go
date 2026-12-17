@@ -116,8 +116,9 @@ type alertCool struct {
 // its next alert raised.
 //
 // An alert sent at once is recorded first (a KindAlert record whose Body
-// is the alert signed with Dropped 0, Chain naming the record itself);
-// a queued one is recorded in its batch's record (Chain naming it), then
+// is the alert signed with Dropped 0, Chain naming the record itself; a
+// refused-connections alert's Source there is only sourceTag's HMAC,
+// T12-8); a queued one is recorded in its batch's record (Chain naming it), then
 // sent (F22's order: queue, batch record, delivery). The action that
 // raised it is already recorded, so a failed record is logged and the
 // alert still delivered, with Chain proto.NoChain (F22).
@@ -172,7 +173,13 @@ func (s *Server) raiseKeyed(a proto.Alert, cooldown bool, src, ver uint64, ex []
 		return
 	}
 	s.addOverflow(&a)
-	signed := s.signAlert(a)
+	rec := a
+	if a.Rule == proto.RuleRefusedConnections {
+		// Its source only as an HMAC in the chain, kept for good (T12-8,
+		// sourcekeys.go); the mail names it.
+		rec.Source = s.sourceTag(a.Source, now)
+	}
+	signed := s.signAlert(rec)
 	if _, perr := s.record(chain.Record{Kind: chain.KindAlert, Actor: s.nodeID, Subject: a.Subject, Scope: a.Scope,
 		Item: a.Item, Grant: a.Grant, Group: a.Group, Digest: sha256.Sum256(signed), Body: signed}); perr != nil {
 		s.logf("alert %s (scope %q): its chain record failed, delivered without one: %v", proto.RuleName(a.Rule), a.Scope, perr)

@@ -98,8 +98,11 @@ type fx struct {
 	m1, m2 *identity.Identity
 	m3     *identity.Identity // never a member
 	m4id   *identity.Identity // made on first use (m4)
-	wits   map[[32]byte]*witness.Witness
-	logf   func(format string, a ...any) // the server's Logf (nil: discarded)
+	// refSrcs is the rule-5 sources refuse counted (sourceText), so
+	// refusalAlerts can name a recorded tag's source (T12-8).
+	refSrcs []string
+	wits    map[[32]byte]*witness.Witness
+	logf    func(format string, a ...any) // the server's Logf (nil: discarded)
 }
 
 func newFx(t *testing.T) *fx {

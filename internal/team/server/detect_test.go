@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/netip"
 	"reflect"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -743,19 +744,45 @@ func TestHistoryReload(t *testing.T) {
 // refuse counts n refusals from src (an address).
 func (f *fx) refuse(src string, n int) {
 	a := netip.MustParseAddr(src)
+	if s := sourceText(refusalSource(a)); !slices.Contains(f.refSrcs, s) {
+		f.refSrcs = append(f.refSrcs, s)
+	}
 	for range n {
 		f.s.NoteRefusal(a, transport.RefuseKnock)
 	}
 }
 
-// refusalAlerts is the rule-5 alerts recorded from chain index from.
+// sourceTagRE is a recorded rule-5 Source (sourceTag, T12-8).
+var sourceTagRE = regexp.MustCompile(`^hmac \d{4}-\d{2} [0-9a-f]{32}$`)
+
+// tagOf is source's tag in the month of t (Unix seconds).
+func (f *fx) tagOf(source string, t int64) string {
+	f.s.mu.Lock()
+	defer f.s.mu.Unlock()
+	return f.s.sourceTag(source, time.Unix(t, 0))
+}
+
+// refusalAlerts is the rule-5 alerts recorded from chain index from,
+// each recorded Source, a tag (T12-8), replaced by the source refuse
+// counted that it is the tag of in its alert's month (a tag of a source
+// counted otherwise is kept).
 func (f *fx) refusalAlerts(from uint64) []proto.Alert {
 	f.t.Helper()
 	var out []proto.Alert
 	for _, a := range f.alertRecs(from) {
-		if a.Rule == proto.RuleRefusedConnections {
-			out = append(out, a)
+		if a.Rule != proto.RuleRefusedConnections {
+			continue
 		}
+		if a.Source != "" && !sourceTagRE.MatchString(a.Source) {
+			f.t.Fatalf("recorded source %q is not a tag", a.Source)
+		}
+		for _, s := range f.refSrcs {
+			if a.Source != "" && f.tagOf(s, a.Time) == a.Source {
+				a.Source = s
+				break
+			}
+		}
+		out = append(out, a)
 	}
 	return out
 }
@@ -1134,7 +1161,7 @@ func TestRefusalFloodBounded(t *testing.T) {
 		if d := int(l[len(l)-1].Dropped); len(l)+d != len(raised) {
 			t.Fatalf("%d held + %d dropped, %d raised", len(l), d, len(raised))
 		}
-		if !slices.ContainsFunc(l, func(a proto.Alert) bool { return a.Source == raised[len(raised)-1].Source }) {
+		if !slices.ContainsFunc(l, func(a proto.Alert) bool { return f.tagOf(a.Source, a.Time) == raised[len(raised)-1].Source }) {
 			t.Fatal("the newest alert was evicted")
 		}
 	}

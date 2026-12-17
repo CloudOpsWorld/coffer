@@ -353,6 +353,12 @@ type Server struct {
 	// AlertCooldown, the count carried to the next). Under s.mu.
 	refOver   uint32
 	refOverAt time.Time
+	// srcKey is the source key of month srcKeyMonth (sourcekeys.go,
+	// T12-8), the latest used. Under s.mu.
+	srcKey      []byte
+	srcKeyMonth string
+	// srcPruned is when the source keys were last pruned. Under s.mu.
+	srcPruned time.Time
 }
 
 // Init prepares a new server directory: the bootstrap token (only its
@@ -455,6 +461,8 @@ func (s *Server) load() error {
 		return err
 	}
 	s.setRefusalRule()
+	s.pruneSourceKeys(s.now())
+	s.srcPruned = s.now()
 	n := s.st.LogLen()
 	entries, err := s.st.LogRange(0, n)
 	if err != nil {
@@ -1032,6 +1040,10 @@ func (s *Server) tick(now time.Time) {
 		pre = s.prebuildAlertBatch(now) // releases s.mu while it hashes
 	}
 	s.tickLocked(now, pre)
+	if now.Sub(s.srcPruned) >= time.Hour || now.Before(s.srcPruned) {
+		s.pruneSourceKeys(now)
+		s.srcPruned = now
+	}
 	left := s.flushRefusals(now, due, lost)
 	post := s.post
 	s.post = nil
