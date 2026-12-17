@@ -138,3 +138,49 @@ func TestItemEventsCapped(t *testing.T) {
 		}
 	}
 }
+
+// TestItemEventsLifetimeCapped (T12-3): besides the cap per event window,
+// at most maxItemEventsAll of a member's events are indexed under one
+// item version in all, whatever the windows; a restart rebuilds the
+// count from the chain. The rest are recorded by member only.
+func TestItemEventsLifetimeCapped(t *testing.T) {
+	defer func(n, all uint16) { maxItemEvents, maxItemEventsAll = n, all }(maxItemEvents, maxItemEventsAll)
+	maxItemEvents, maxItemEventsAll = 2, 3
+	f := settingsFx(t)
+	ver := f.putItem(dbItem, "ops", items.TierStandard)
+	g := f.longGrant(ver, f.clk.Now().Add(-time.Minute).Unix(), 30*24*time.Hour)
+	f.release(g)
+	var posted []uint64
+	var want []bool
+	post := func(indexed bool) {
+		t.Helper()
+		a := proto.AuditEvent{Kind: "team-use", ItemID: dbItem, GrantID: g, V: 1, Time: f.clk.Now().Unix()}
+		b := wire.Sign(f.m2.Sign, proto.DomainAudit, a.Marshal()).Marshal()
+		x, err := proto.UnmarshalIndex(f.ok(f.sess(f.m2), proto.TypePostAudit, proto.Blob{Data: b}.Marshal()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r := f.chainRecs(x.Index)[0]; (r.Item == dbItem) != indexed {
+			t.Fatalf("event %d: recorded under %x, want indexed %v", len(posted), r.Item, indexed)
+		}
+		posted, want = append(posted, x.Index), append(want, indexed)
+	}
+	post(true)
+	post(true)
+	post(false) // the window's cap
+	f.clk.Add(eventWindow)
+	post(true)
+	post(false) // the lifetime cap
+	f.reopen()
+	f.clk.Add(eventWindow)
+	post(false) // a new window, after a restart: still the lifetime cap
+	f.publishChain()
+	byItem := f.chainRecordsOf(f.f1, chain.Filter{By: chain.ByItem, Item: dbItem})
+	byMember := f.chainRecordsOf(f.f1, chain.Filter{By: chain.ByMember, Member: kid(f.m2)})
+	for k, i := range posted {
+		if slices.Contains(byItem.idx, i) != want[k] || !slices.Contains(byMember.idx, i) {
+			t.Fatalf("event %d (index %d): in the item's report %v (want %v), in the member's %v", k, i,
+				slices.Contains(byItem.idx, i), want[k], slices.Contains(byMember.idx, i))
+		}
+	}
+}

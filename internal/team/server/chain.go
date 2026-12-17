@@ -41,7 +41,10 @@ type chainIndex struct {
 	// them a window (T11-7). Only the current window is kept.
 	eventWin int64
 	events   map[memberV]uint16
-	uses     []decoyUse
+	// eventsAll counts them over the whole chain: corroborated indexes
+	// at most maxItemEventsAll of them in all (T12-3).
+	eventsAll map[memberV]uint16
+	uses      []decoyUse
 	// batches is every KindAlertBatch record, in chain order: the report
 	// walks them (chainRecords), never the batch files' directory.
 	batches []batchAt
@@ -111,7 +114,7 @@ type itemV struct {
 func newChainIndex() chainIndex {
 	return chainIndex{byItem: make(map[[16]byte][]uint64), byMember: make(map[[32]byte][]uint64),
 		byScope: make(map[string][]uint64), byVersion: make(map[itemV]versionRec), touched: make(map[memberV]uint8),
-		settingAt: make(map[[16]byte]uint64), events: make(map[memberV]uint16), scopeNum: make(map[string]uint32)}
+		settingAt: make(map[[16]byte]uint64), events: make(map[memberV]uint16), eventsAll: make(map[memberV]uint16), scopeNum: make(map[string]uint32)}
 }
 
 // add indexes record i: under its item (none for a zero item), its Actor
@@ -184,15 +187,16 @@ func (x *chainIndex) countEvent(k memberV, t int64) {
 	if n := x.events[k]; n < maxItemEvents {
 		x.events[k] = n + 1
 	}
+	if n := x.eventsAll[k]; n < maxItemEventsAll {
+		x.eventsAll[k] = n + 1
+	}
 }
 
-// eventsIndexed is how many events are indexed under k in the event
-// window of t.
-func (x *chainIndex) eventsIndexed(k memberV, t int64) uint16 {
-	if eventWindowOf(t) != x.eventWin {
-		return 0
-	}
-	return x.events[k]
+// eventsCapped reports whether no more events may be indexed under k at
+// time t: maxItemEvents are in t's event window, or maxItemEventsAll in
+// all.
+func (x *chainIndex) eventsCapped(k memberV, t int64) bool {
+	return x.eventsAll[k] >= maxItemEventsAll || eventWindowOf(t) == x.eventWin && x.events[k] >= maxItemEvents
 }
 
 // eventWindowOf is the event window of time t (Unix seconds).

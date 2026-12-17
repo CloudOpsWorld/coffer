@@ -1640,18 +1640,19 @@ func (s *Server) postAudit(ss *session, body []byte) ([]byte, *proto.Error) {
 	return proto.Index{Index: i}.Marshal(), nil
 }
 
-// Events indexed by item (T11-7): at most maxItemEvents of one member's
-// events are recorded under one item version each eventWindow; the rest
-// are recorded with no item, grant or version (by member only). A member
-// that once fetched a version so adds at most maxItemEvents records of
-// at most proto.MaxAuditEvent bytes (about 6 KB each in a report, with
-// the record's header and proof) to that item's reports a window: about
-// 96 KB a day, so flooding one version past agent.MaxReportSize (about
-// 1.06 MB) takes eleven days of it, which a by-member report shows, and
-// a report --since a few days stays below it. Vars for tests.
+// Events indexed by item (T11-7, T12-3): at most maxItemEvents of one
+// member's events are recorded under one item version each eventWindow,
+// and at most maxItemEventsAll in all; the rest are recorded with no
+// item, grant or version (by member only). Each is at most
+// proto.MaxAuditEvent bytes (about 6 KB in a report, with the record's
+// header and proof), so one member adds at most about 96 KB a day and
+// about 384 KB in all to one version's item reports, below
+// agent.MaxReportSize (about 1.06 MB); a flood past that shows in a
+// by-member report. Vars for tests.
 var (
-	maxItemEvents uint16 = 16
-	eventWindow          = 24 * time.Hour
+	maxItemEvents    uint16 = 16
+	maxItemEventsAll uint16 = 64
+	eventWindow             = 24 * time.Hour
 )
 
 // corroborated is the item, grant and version a member's audit event is
@@ -1661,14 +1662,15 @@ var (
 // (holdsGrant: its grantee, or a member of its group); or, with no grant
 // named or one that does not, the member fetched or requested that
 // version (touched); and only while fewer than maxItemEvents of its
-// events are indexed under that version in this event window (T11-7).
+// events are indexed under that version in this event window (T11-7),
+// and fewer than maxItemEventsAll in all (T12-3).
 // Otherwise all three are zero: the event is read by its author and the
 // team admins by member, and a member can neither fill another item's
 // reports with its claims nor flood those of an item it touched. Call
 // with s.mu held.
 func (s *Server) corroborated(id [32]byte, a proto.AuditEvent) (item, grant [16]byte, v uint64) {
 	item, grant, v = s.corroboratedClaim(id, a)
-	if item != ([16]byte{}) && s.chainIdx.eventsIndexed(memberV{id, item, v}, s.now().Unix()) >= maxItemEvents {
+	if item != ([16]byte{}) && s.chainIdx.eventsCapped(memberV{id, item, v}, s.now().Unix()) {
 		return [16]byte{}, [16]byte{}, 0
 	}
 	return item, grant, v
