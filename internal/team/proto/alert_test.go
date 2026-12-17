@@ -32,7 +32,7 @@ func TestAlertRoundTrip(t *testing.T) {
 		"padded note":       func(a *Alert) { a.Note = " x" },
 		"long scope":        func(a *Alert) { a.Scope = strings.Repeat("o", 129) },
 		"rule 0":            func(a *Alert) { a.Rule = 0 },
-		"rule 12":           func(a *Alert) { a.Rule = RuleSettingChanged + 1 },
+		"rule 13":           func(a *Alert) { a.Rule = RuleLast + 1 },
 	} {
 		b := testAlert()
 		change(&b)
@@ -60,13 +60,13 @@ func TestAlertRoundTrip(t *testing.T) {
 // TestRuleNames: every rule id has the pinned name (P6-21).
 func TestRuleNames(t *testing.T) {
 	want := []string{"", "request-burst", "off-hours", "late-use", "after-denial", "refused-connections", "top-use",
-		"stuck-tier", "witness-alarm", "decoy", "bad-wrap", "setting-changed"}
-	for r := RuleRequestBurst; r <= RuleSettingChanged; r++ {
+		"stuck-tier", "witness-alarm", "decoy", "bad-wrap", "setting-changed", "alert-batch-lost"}
+	for r := RuleRequestBurst; r <= RuleLast; r++ {
 		if got := RuleName(r); got != want[r] {
 			t.Errorf("rule %d: %q, want %q", r, got, want[r])
 		}
 	}
-	if got := RuleName(12); got != "rule 12" {
+	if got := RuleName(13); got != "rule 13" {
 		t.Errorf("unknown rule: %q", got)
 	}
 	if !CriticalMail(MailAlert) || MailAlert != 8 || DomainAlert != "team/alert" {
@@ -92,13 +92,13 @@ func TestAlertBatch(t *testing.T) {
 	if n := len(largestAlert().Marshal()); n != MaxAlertSize {
 		t.Fatalf("the largest alert is %d bytes, MaxAlertSize %d", n, MaxAlertSize)
 	}
-	full := make([]Alert, AlertBatchSlots)
+	full := make([]Alert, MaxBatchAlerts)
 	for i := range full {
 		full[i] = largestAlert()
 		full[i].Count = uint32(i)
 	}
 	all := map[uint8]uint32{}
-	for r := RuleRequestBurst; r <= RuleSettingChanged; r++ {
+	for r := RuleRequestBurst; r <= RuleLast; r++ {
 		all[r] = uint32(r) * 1000
 	}
 	for _, b := range []AlertBatch{{}, {High: 7, Carried: 2, Log: 4, Alerts: []Alert{testAlert(), {Rule: RuleDecoy}}, Overflow: map[uint8]uint32{2: 3}},
@@ -123,9 +123,13 @@ func TestAlertBatch(t *testing.T) {
 	good := AlertBatch{High: 1, Alerts: []Alert{testAlert()}, Overflow: map[uint8]uint32{2: 1, 4: 1}}.Marshal()
 	end := len(good)
 	for name, mk := range map[string]func() []byte{
-		"count 9":        func() []byte { b := append([]byte{}, good...); b[20] = AlertBatchSlots + 1; return b },
-		"count 2":        func() []byte { b := append([]byte{}, good...); b[20] = 2; return b },
-		"bad alert":      func() []byte { b := append([]byte{}, good...); b[21+4+16] = 0; return b },
+		"count past": func() []byte {
+			b := append([]byte{}, good...)
+			b[20], b[21] = byte((MaxBatchAlerts+1)>>8), byte((MaxBatchAlerts+1)&0xff)
+			return b
+		},
+		"count 2":        func() []byte { b := append([]byte{}, good...); b[21] = 2; return b },
+		"bad alert":      func() []byte { b := append([]byte{}, good...); b[22+4+16] = 0; return b },
 		"rule 0":         func() []byte { b := append([]byte{}, good...); b[end-10] = 0; return b },
 		"unsorted rules": func() []byte { b := append([]byte{}, good...); b[end-5] = 1; return b },
 		"repeated rule":  func() []byte { b := append([]byte{}, good...); b[end-5] = 2; return b },
@@ -152,5 +156,5 @@ func TestAlertBatch(t *testing.T) {
 			t.Error("a batch past its slots encoded")
 		}
 	}()
-	AlertBatch{Alerts: make([]Alert, AlertBatchSlots+1)}.Marshal()
+	AlertBatch{Alerts: make([]Alert, MaxBatchAlerts+1)}.Marshal()
 }

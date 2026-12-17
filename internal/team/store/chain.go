@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 
@@ -110,15 +111,41 @@ func (s *Store) alertBatchPath(i uint64) string { return filepath.Join(s.dir, "a
 // PutAlertBatch stores the body of the alert batch whose KindAlertBatch
 // record will be chain record i (P6-8 as amended: the chain keeps only
 // its digest). It is written and synced before the record, and replaces
-// a body left at i by a batch whose record was never written. The body
-// is server-only: nothing serves it to a member or a witness.
+// a body left at i by a batch whose record was never written (and its
+// delivered mark). The body is server-only: nothing serves it to a member
+// or a witness. A retention prune of batch files, if one is added, must
+// never remove the latest batch's file or mark (load reads them).
+//
+// The batch files are the server's alone, one per index, so they are
+// written without s.mu: no other store call waits on their fsync.
 func (s *Store) PutAlertBatch(i uint64, body []byte) error {
 	if len(body) == 0 || len(body) > proto.MaxBodyAlertBatch {
 		return fmt.Errorf("store: an alert batch of %d bytes", len(body))
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if err := os.Remove(s.alertBatchPath(i) + deliveredSuffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	return writeAtomic(s.alertBatchPath(i), body)
+}
+
+// deliveredSuffix names a batch's delivered mark.
+const deliveredSuffix = ".delivered"
+
+// MarkAlertBatchDelivered records that the alerts of the batch at chain
+// index i were mailed (T8-12, R5): at load a latest batch with no mark is
+// mailed again. Written without s.mu, as PutAlertBatch.
+func (s *Store) MarkAlertBatchDelivered(i uint64) error {
+	return writeAtomic(s.alertBatchPath(i)+deliveredSuffix, []byte{1})
+}
+
+// AlertBatchDelivered reports whether the batch at chain index i has its
+// delivered mark.
+func (s *Store) AlertBatchDelivered(i uint64) (bool, error) {
+	_, err := os.Stat(s.alertBatchPath(i) + deliveredSuffix)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // AlertBatch returns the stored body of the alert batch at chain index i

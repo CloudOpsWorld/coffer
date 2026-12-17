@@ -77,9 +77,10 @@ type alertCool struct {
 // Hold time: raise signs (one Ed25519 signature for the chain and one per
 // recipient) and writes to the store (one chain record, one mail file per
 // recipient) under s.mu: disk only, never network I/O. A queued alert
-// costs one append in memory; its batch costs one record and its
-// recipients' mail writes per AlertBatchInterval, at most
-// proto.AlertBatchSlots alerts each. Rule 5 (refused connections) is
+// costs one append in memory; its batch costs one file and one record
+// under s.mu per AlertBatchInterval, its recipients' signatures and mail
+// writes after s.mu is released (every waiting decoy alert, at most
+// proto.AlertBatchSlots others). Rule 5 (refused connections) is
 // driven by outside peers, and is kept off s.mu but for a bounded batch
 // (Task 7): NoteRefusal counts under its own mutex (refMu) in O(1), into
 // a table of at most MaxRefusalSources; tick takes the sources due under
@@ -303,10 +304,16 @@ func (s *Server) sweepAlertKeys(now time.Time) {
 // (EvictOldestFrom: the oldest of the rule with the most waiting, so a
 // rule that floods evicts its own); with none to evict, or if the
 // eviction fails, the alert is not delivered, so the cap holds (F7: it
-// never takes a request's or an approval's place). Call with s.mu held.
+// never takes a request's or an approval's place).
+//
+// Call with or without s.mu: a batch delivers after s.mu is released
+// (alertBatch's post), an inline alert under it. alertMu serializes the
+// alert deliveries and guards alertDropped. The MailCount and HeldFrom
+// checks and the eviction are not atomic with mail other requests
+// deliver meanwhile (under s.mu, not alertMu); DeliverTagged's own limit
+// check, under the store's lock, still holds the mailbox cap, so a race
+// can only refuse this alert (counted dropped), never pass the cap (R8).
 func (s *Server) deliverAlert(admin [32]byte, a proto.Alert) {
-	// A batch delivers without s.mu (alertBatch): the count is under its
-	// own mutex, and the store is safe for concurrent use.
 	s.alertMu.Lock()
 	defer s.alertMu.Unlock()
 	full := s.maxMailbox > 0 && s.st.MailCount(admin) >= s.maxMailbox

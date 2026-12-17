@@ -41,6 +41,10 @@ type chainIndex struct {
 	batchLog   uint64
 	batchLogOK bool
 	lastHighOK bool
+	// lastAlerts is the latest batch's alerts, batchErr why its file
+	// could not be used (lost, changed: checkLastBatch).
+	lastAlerts []proto.Alert
+	batchErr   error
 }
 
 // memberV names one version of an item a member touched.
@@ -134,22 +138,26 @@ func (s *Server) loadChain() error {
 		}
 		s.chainIdx.add(i, r, true)
 	}
-	// The latest batch's file must match its record (T8-10): the batch is
-	// kept apart from the chain, and a store that lost or changed it is
-	// refused, as a changed chain record is.
+	// The latest batch's file gives its Log (N4) and, unless it is marked
+	// delivered, the alerts to mail again (R5). One that was lost or no
+	// longer matches its record leaves Log unknown and is reported to the
+	// team admins (checkLastBatch, R2); it does not stop the server.
 	if x := &s.chainIdx; x.hasBatch {
 		b, err := s.st.AlertBatch(x.lastBatch)
-		if err != nil {
-			return fmt.Errorf("server: alert batch %d: %w", x.lastBatch, err)
+		var ab proto.AlertBatch
+		switch {
+		case err != nil:
+			x.batchErr = fmt.Errorf("its file: %w", err)
+		case sha256.Sum256(b) != x.lastBatchDigest:
+			x.batchErr = errors.New("its file does not match its chain record")
+		default:
+			if ab, err = proto.UnmarshalAlertBatch(b); err != nil {
+				x.batchErr = fmt.Errorf("its file: %w", err)
+			}
 		}
-		if sha256.Sum256(b) != x.lastBatchDigest {
-			return fmt.Errorf("%w: alert batch %d does not match its chain record", store.ErrCorrupt, x.lastBatch)
+		if x.batchErr == nil {
+			x.batchLog, x.batchLogOK, x.lastAlerts = ab.Log, x.lastHighOK, ab.Alerts
 		}
-		ab, err := proto.UnmarshalAlertBatch(b)
-		if err != nil {
-			return fmt.Errorf("%w: alert batch %d: %v", store.ErrCorrupt, x.lastBatch, err)
-		}
-		x.batchLog, x.batchLogOK = ab.Log, x.lastHighOK
 	}
 	return nil
 }

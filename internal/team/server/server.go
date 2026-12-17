@@ -232,6 +232,7 @@ type Server struct {
 	// the next alert batch, due at alertBatchAt (batch.go): decoy alerts
 	// (never dropped, sent first) and the others.
 	decoyQueue   []queuedAlert
+	decoyQIdx    map[decoyKey]int // decoyQueue's index by (subject, item)
 	alertQueue   []queuedAlert
 	alertBatchAt time.Time
 	// rederiveLog, while rederiveDecoys runs, is the log size its alerts
@@ -493,6 +494,7 @@ func (s *Server) load() error {
 	s.alertBatchAt = nextAlertBatch(s.now())
 	if s.cur != nil {
 		s.rederiveDecoys() // the decoy alerts a crash before their batch lost
+		s.checkLastBatch() // a lost batch file, an unmailed batch
 	}
 	s.loadReleases(s.now())
 	s.rebuildJobs(s.now())

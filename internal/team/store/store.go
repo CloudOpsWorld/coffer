@@ -21,6 +21,7 @@ package store
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -243,10 +244,14 @@ type mailEntry struct {
 	kind uint8
 	tag  uint8 // the sender's class of the item (an alert's rule), 0 for none
 	from [32]byte
+	// pending: its file is being written, outside s.mu (DeliverTagged).
+	// It counts toward the caps but is not served, evicted or acked past
+	// until written.
+	pending bool
 }
 
-// mailbox is a member's held items (ascending seq) and the next sequence
-// number, which never goes back.
+// mailbox is a member's held items (ascending seq, those being written
+// included: pending) and the next sequence number, which never goes back.
 type mailbox struct {
 	next    uint64
 	entries []mailEntry
@@ -1735,30 +1740,21 @@ const MaxMailTag = 127
 
 // DeliverTagged is DeliverFrom with a tag (at most MaxMailTag): the
 // sender's class of the item, which evictPick balances (an alert's rule).
+//
+// The file is written and synced outside s.mu (T8-12): under s.mu the
+// item's place is reserved (its sequence number, a pending entry that
+// counts toward the caps, so they stay exact under concurrent deliveries)
+// and any item it evicts is taken out of the index; the write runs
+// unlocked; then the entry is marked written under s.mu. So no other
+// store call waits on a mail's fsync. A pending item is not served
+// (Mailbox stops before it, keeping the order) and not evicted; one taken
+// out meanwhile (Ack, DropFrom) has its file removed once written. An
+// evicted item's file is removed after s.mu is released: a crash in
+// between leaves it held at the next Open (one over the cap until the
+// next delivery evicts).
 func (s *Store) DeliverTagged(member, sender [32]byte, kind, tag uint8, body []byte, limit uint64, critical bool) (uint64, error) {
 	if tag > MaxMailTag {
 		return 0, fmt.Errorf("store: mail tag %d", tag)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	mb := s.box(member)
-	if limit > 0 && uint64(len(mb.entries)) >= limit {
-		var i int
-		switch {
-		case kind == proto.MailAlert:
-			if i = evictPick(mb, sender, kind); i < 0 {
-				return 0, ErrFull
-			}
-		case critical:
-			i = slices.IndexFunc(mb.entries, func(e mailEntry) bool { return !e.crit })
-		default:
-			return 0, ErrFull
-		}
-		if i >= 0 {
-			if err := s.evictLocked(member, mb, i); err != nil {
-				return 0, err
-			}
-		}
 	}
 	var e wire.Enc
 	flags := tag << 1
@@ -1769,12 +1765,52 @@ func (s *Store) DeliverTagged(member, sender [32]byte, kind, tag uint8, body []b
 	e.U8(kind)
 	e.Fixed(sender[:])
 	e.Bytes(body)
+
+	s.mu.Lock()
+	mb := s.box(member)
+	var evicted []uint64
+	if limit > 0 && uint64(len(mb.entries)) >= limit {
+		var i int
+		switch {
+		case kind == proto.MailAlert:
+			i = evictPick(mb, sender, kind)
+		case critical:
+			i = slices.IndexFunc(mb.entries, func(e mailEntry) bool { return !e.crit && !e.pending })
+		default:
+			i = -2
+		}
+		if i == -2 || (i < 0 && kind == proto.MailAlert) {
+			s.mu.Unlock()
+			return 0, ErrFull
+		}
+		if i >= 0 {
+			evicted = append(evicted, s.unindexLocked(mb, i))
+		}
+	}
 	seq := mb.next
-	if err := writeAtomic(s.mailPath(member, seq), e.Out()); err != nil {
+	mb.next++
+	mb.add(mailEntry{seq: seq, crit: critical, kind: kind, tag: tag, from: sender, pending: true})
+	s.mu.Unlock()
+
+	s.removeMails(member, evicted)
+	err := writeAtomic(s.mailPath(member, seq), e.Out())
+
+	s.mu.Lock()
+	i, held := slices.BinarySearchFunc(mb.entries, seq, func(e mailEntry, seq uint64) int { return cmp.Compare(e.seq, seq) })
+	switch {
+	case held && err != nil:
+		mb.forget(mb.entries[i])
+		mb.entries = slices.Delete(mb.entries, i, i+1)
+	case held:
+		mb.entries[i].pending = false
+	}
+	s.mu.Unlock()
+	if err != nil {
 		return 0, err
 	}
-	mb.next++
-	mb.add(mailEntry{seq: seq, crit: critical, kind: kind, tag: tag, from: sender})
+	if !held { // acked or dropped while written
+		s.removeMails(member, []uint64{seq})
+	}
 	return seq, nil
 }
 
@@ -1790,7 +1826,7 @@ func evictPick(mb *mailbox, sender [32]byte, kind uint8) int {
 	}
 	best := -1
 	for i, e := range mb.entries {
-		if e.kind != kind || e.from != sender {
+		if e.kind != kind || e.from != sender || e.pending {
 			continue
 		}
 		t := e.tag
@@ -1813,21 +1849,24 @@ func evictPick(mb *mailbox, sender [32]byte, kind uint8) int {
 // reports whether there was one: the server makes room for a new alert
 // at its MaxHeldAlerts (never a request or an approval, which come from
 // members).
+//
+// The item leaves the index under s.mu; its file is removed after (as
+// DeliverTagged's evictions).
 func (s *Store) EvictOldestFrom(member, sender [32]byte, kind uint8) (bool, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	mb := s.mail[member]
 	if mb == nil {
+		s.mu.Unlock()
 		return false, nil
 	}
 	i := evictPick(mb, sender, kind)
 	if i < 0 {
+		s.mu.Unlock()
 		return false, nil
 	}
-	if err := s.evictLocked(member, mb, i); err != nil {
-		return false, err
-	}
-	return true, nil
+	seq := s.unindexLocked(mb, i)
+	s.mu.Unlock()
+	return true, s.removeMails(member, []uint64{seq})
 }
 
 // DropFrom deletes every item of kind that member's mailbox holds from
@@ -1851,6 +1890,27 @@ func (s *Store) DropFrom(member, sender [32]byte, kind uint8) (int, error) {
 		n++
 	}
 	return n, nil
+}
+
+// unindexLocked takes member's held item i out of the index and returns
+// its sequence number, for removeMails once s.mu is released. s.mu held.
+func (s *Store) unindexLocked(mb *mailbox, i int) uint64 {
+	seq := mb.entries[i].seq
+	mb.forget(mb.entries[i])
+	mb.entries = slices.Delete(mb.entries, i, i+1)
+	return seq
+}
+
+// removeMails removes member's mail files seqs (taken out of the index),
+// returning the first error. Call without s.mu.
+func (s *Store) removeMails(member [32]byte, seqs []uint64) error {
+	var first error
+	for _, seq := range seqs {
+		if err := s.removeMail(member, seq); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
 }
 
 // evictLocked deletes member's held item i. s.mu held.
@@ -1899,11 +1959,16 @@ func (s *Store) Ack(member [32]byte, upTo uint64) error {
 	return fsx.SyncDir(s.mailDir(member))
 }
 
-// MailNext is the sequence number the next item of member's mailbox gets.
+// MailNext is the sequence number the next item of member's mailbox gets,
+// or, while an item is being written (pending), that item's: Mailbox
+// serves nothing from there on until it is written.
 func (s *Store) MailNext(member [32]byte) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if mb := s.mail[member]; mb != nil {
+		if i := slices.IndexFunc(mb.entries, func(e mailEntry) bool { return e.pending }); i >= 0 {
+			return mb.entries[i].seq
+		}
 		return mb.next
 	}
 	return 0
@@ -1933,6 +1998,9 @@ func (s *Store) Mailbox(member [32]byte, cursor uint64, max int, maxBytes int) (
 	for _, ent := range mb.entries {
 		if ent.seq < cursor {
 			continue
+		}
+		if ent.pending {
+			break // later items wait for it: the order holds
 		}
 		if len(out) >= max {
 			break

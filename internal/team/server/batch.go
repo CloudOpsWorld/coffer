@@ -39,9 +39,10 @@ import (
 // chain record of 228 bytes (the header, the 44-byte body) and one
 // 32-byte leaf in memory per interval, 360 a day: about 83 KB of records
 // and 11.5 KB of leaves a day, 30 MB and 4.2 MB a year; plus one batch
-// file per interval (14 bytes when empty, at most
-// proto.MaxBodyAlertBatch, about 4.8 KB), server-only, which a retention period may
-// prune apart from the chain. It makes no head (chain growth alone makes
+// file and delivered mark per interval (the file 14 bytes when empty,
+// about 600 bytes an alert, at most proto.MaxBodyAlertBatch, about
+// 2.4 MB), server-only, which a retention period may prune apart from the
+// chain, never the latest. It makes no head (chain growth alone makes
 // none, P6-3) and no witness request: a witness checks the chain's growth
 // with one consistency proof per head as before, O(log n) hashes.
 // Receipts never name a batch (no one reads it), so ReceiptGrace needs no
@@ -63,6 +64,15 @@ type queuedAlert struct {
 	a   proto.Alert
 	src uint64
 	log uint64
+	// last is the latest use a coalesced decoy alert counts (a.Time is
+	// the earliest; R7), 0 for one use.
+	last int64
+}
+
+// decoyKey is what decoy alerts are coalesced by.
+type decoyKey struct {
+	subject [32]byte
+	item    [16]byte
 }
 
 // queueLog is the log size to queue an alert with: the log's size now,
@@ -110,22 +120,23 @@ func (s *Server) queueAlert(a proto.Alert, src uint64) {
 		return
 	}
 	s.addOverflow(&a)
-	s.alertQueue = append(s.alertQueue, queuedAlert{a, src, s.queueLog()})
+	s.alertQueue = append(s.alertQueue, queuedAlert{a: a, src: src, log: s.queueLog()})
 }
 
 // queueDecoy queues decoy alert a (T8-8). Decoy alerts are never dropped
 // and go first in every batch: an insider cannot crowd one out with other
 // rules' alerts. They are coalesced per (subject, item): a later use of
 // the same decoy by the same member adds its Count, keeps the earliest
-// time and src, and adds its use to the note ("request, version fetch"),
-// so the queue holds at most one per member and decoy (members × decoys).
-// Call with s.mu held.
+// time and src and the latest time (R7, named in the note when the batch
+// is sent), and adds its use to the note ("request, version fetch"), so
+// the queue holds at most one per member and decoy (members × decoys).
+// decoyQIdx finds the waiting one in constant time (R6). Call with s.mu
+// held.
 func (s *Server) queueDecoy(a proto.Alert, src uint64) {
-	for i := range s.decoyQueue {
+	k := decoyKey{a.Subject, a.Item}
+	if i, ok := s.decoyQIdx[k]; ok {
 		q := &s.decoyQueue[i]
-		if q.a.Subject != a.Subject || q.a.Item != a.Item {
-			continue
-		}
+		q.last = max(q.last, q.a.Time, a.Time)
 		q.a.Count = satAdd(max(q.a.Count, 1), max(a.Count, 1))
 		q.a.Time, q.src, q.log = min(q.a.Time, a.Time), min(q.src, src), min(q.log, s.queueLog())
 		if !slices.Contains(strings.Split(q.a.Note, ", "), a.Note) {
@@ -133,7 +144,21 @@ func (s *Server) queueDecoy(a proto.Alert, src uint64) {
 		}
 		return
 	}
-	s.decoyQueue = append(s.decoyQueue, queuedAlert{a, src, s.queueLog()})
+	if s.decoyQIdx == nil {
+		s.decoyQIdx = make(map[decoyKey]int)
+	}
+	s.decoyQIdx[k] = len(s.decoyQueue)
+	s.decoyQueue = append(s.decoyQueue, queuedAlert{a: a, src: src, log: s.queueLog()})
+}
+
+// lastUseNote adds a coalesced decoy alert's latest use time to its note
+// (R7): the alert's Time is the earliest.
+func lastUseNote(q queuedAlert) string {
+	if q.last == 0 || q.last == q.a.Time {
+		return q.a.Note
+	}
+	add := "; last use " + time.Unix(q.last, 0).UTC().Format(time.RFC3339)
+	return cleanAlertText(q.a.Note, proto.MaxAlertNote-len(add)) + add
 }
 
 // nextAlertBatch is when the batch after now is due: the next multiple of
@@ -153,6 +178,9 @@ func (s *Server) tickAlertBatch(now time.Time) {
 	s.alertBatch()
 }
 
+// maxBatchDecoys is proto.MaxBatchDecoys (a var for tests).
+var maxBatchDecoys = proto.MaxBatchDecoys
+
 // delivery is one alert to one recipient, sent after s.mu is released.
 type delivery struct {
 	admin [32]byte
@@ -163,9 +191,10 @@ type delivery struct {
 // (tests: it checks s.mu is not held).
 var alertBatchHook func()
 
-// alertBatch writes one alert batch: the waiting decoy alerts first, then
-// the others, at most proto.AlertBatchSlots, each with Chain the record's
-// index; the rest wait for the next batch, decoy alerts still first. The
+// alertBatch writes one alert batch: every waiting decoy alert first (up
+// to proto.MaxBatchDecoys, R4), then the others, at most
+// proto.AlertBatchSlots, each with Chain the record's index; the rest
+// wait for the next batch, decoy alerts still first. The
 // batch is written even when the queues are empty: first its file, then
 // its KindAlertBatch record. Its High is the lowest src of the decoy
 // alerts left waiting, or the record's own index: every decoy alert of a
@@ -177,15 +206,19 @@ var alertBatchHook func()
 // alerts (sent twice, never lost).
 //
 // Under s.mu it only writes the file and the record (two synced writes)
-// and finds each alert's recipients, an in-memory lookup over at most
-// proto.AlertBatchSlots alerts (alertUnsent counts those with none); the
-// alerts are signed, mailed and logged by s.post, after s.mu is released
-// (T8-9). Call with s.mu held, after genesis.
+// and finds each alert's recipients, an in-memory lookup per (scope,
+// subject) (alertUnsent counts the alerts with none); the alerts are
+// signed, mailed and logged by s.post, after s.mu is released (T8-9),
+// which then marks the batch delivered (R5: at load an unmarked latest
+// batch is mailed again). Call with s.mu held, after genesis.
 func (s *Server) alertBatch() {
 	idx := uint64(len(s.chainLeaves))
-	nd := min(len(s.decoyQueue), proto.AlertBatchSlots)
-	no := min(len(s.alertQueue), proto.AlertBatchSlots-nd)
+	nd := min(len(s.decoyQueue), maxBatchDecoys)
+	no := min(len(s.alertQueue), proto.AlertBatchSlots)
 	sent := append(slices.Clone(s.decoyQueue[:nd]), s.alertQueue[:no]...)
+	for i := range sent[:nd] {
+		sent[i].a.Note = lastUseNote(sent[i])
+	}
 	decoyRest, otherRest := s.decoyQueue[nd:], s.alertQueue[no:]
 	b := proto.AlertBatch{High: idx, Carried: uint32(len(decoyRest) + len(otherRest)), Log: s.cur.Seq, Overflow: maps.Clone(s.alertOverflow)}
 	for _, q := range decoyRest {
@@ -217,19 +250,17 @@ func (s *Server) alertBatch() {
 			}
 		}
 	}
+	written := uint64(len(s.chainLeaves)) > idx
 	s.decoyQueue, s.alertQueue = slices.Clone(decoyRest), slices.Clone(otherRest)
-	var ds []delivery
-	var unsent []proto.Alert
-	for _, q := range sent {
-		to := s.alertRecipients(q.a.Scope, q.a.Subject)
-		if len(to) == 0 {
-			s.alertUnsent = satAdd(s.alertUnsent, 1)
-			unsent = append(unsent, q.a)
-		}
-		for _, admin := range to {
-			ds = append(ds, delivery{admin, q.a})
-		}
+	clear(s.decoyQIdx)
+	for i, q := range s.decoyQueue {
+		s.decoyQIdx[decoyKey{q.a.Subject, q.a.Item}] = i
 	}
+	alerts := make([]proto.Alert, len(sent))
+	for i, q := range sent {
+		alerts[i] = q.a
+	}
+	ds, unsent := s.batchDeliveries(alerts)
 	// An admin demoted between here and the delivery still gets the
 	// alerts of this batch, raised while it was one (a window of one
 	// unlock; dropDemotedAlerts takes back only what waits).
@@ -243,7 +274,76 @@ func (s *Server) alertBatch() {
 		for _, d := range ds {
 			s.deliverAlert(d.admin, d.a)
 		}
+		if written {
+			if err := s.st.MarkAlertBatchDelivered(idx); err != nil {
+				s.logf("alert batch %d: its delivered mark failed (a restart mails it again): %v", idx, err)
+			}
+		}
 	})
+}
+
+// batchDeliveries is each alert's deliveries, its recipients looked up
+// once per (scope, subject), and the alerts with no recipient
+// (alertUnsent counts them). Call with s.mu held.
+func (s *Server) batchDeliveries(alerts []proto.Alert) (ds []delivery, unsent []proto.Alert) {
+	type key struct {
+		scope   string
+		subject [32]byte
+	}
+	memo := map[key][][32]byte{}
+	for _, a := range alerts {
+		k := key{a.Scope, a.Subject}
+		to, ok := memo[k]
+		if !ok {
+			to = s.alertRecipients(a.Scope, a.Subject)
+			memo[k] = to
+		}
+		if len(to) == 0 {
+			s.alertUnsent = satAdd(s.alertUnsent, 1)
+			unsent = append(unsent, a)
+		}
+		for _, admin := range to {
+			ds = append(ds, delivery{admin, a})
+		}
+	}
+	return ds, unsent
+}
+
+// checkLastBatch finishes the latest alert batch at load (after
+// rederiveDecoys). A batch file that was lost or no longer matches its
+// record (R2) does not stop the server: re-derivation judged admin roles
+// at load (Log unknown), and the team admins get a RuleAlertBatchLost
+// alert saying so. A batch with no delivered mark (a crash between its
+// record and its mail, R5) is mailed again, then marked: its alerts may
+// arrive twice, never not at all. Call with s.mu held, after genesis.
+func (s *Server) checkLastBatch() {
+	x := &s.chainIdx
+	if !x.hasBatch {
+		return
+	}
+	if x.batchErr != nil {
+		s.logf("alert batch %d: %v; decoy uses re-derived with admin roles judged at load", x.lastBatch, x.batchErr)
+		s.raise(proto.Alert{Rule: proto.RuleAlertBatchLost,
+			Note: fmt.Sprintf("alert batch %d (chain record %d) was lost or changed; its alerts may not have been sent", x.lastBatch, x.lastBatch)}, false)
+		return
+	}
+	done, err := s.st.AlertBatchDelivered(x.lastBatch)
+	if err != nil || done {
+		return
+	}
+	ds, unsent := s.batchDeliveries(x.lastAlerts)
+	for _, a := range unsent {
+		s.logf("alert %s (scope %q): no admin but its subject; recorded only", proto.RuleName(a.Rule), a.Scope)
+	}
+	for _, d := range ds {
+		s.deliverAlert(d.admin, d.a)
+	}
+	if err := s.st.MarkAlertBatchDelivered(x.lastBatch); err != nil {
+		s.logf("alert batch %d: its delivered mark failed: %v", x.lastBatch, err)
+	}
+	if len(x.lastAlerts) > 0 {
+		s.logf("alert batch %d: not marked delivered; its %d alerts mailed again", x.lastBatch, len(x.lastAlerts))
+	}
 }
 
 // alertBatchOf reads the batch of KindAlertBatch record i and checks it

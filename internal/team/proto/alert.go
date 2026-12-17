@@ -47,6 +47,11 @@ const (
 	RuleDecoy              uint8 = 9
 	RuleBadWrap            uint8 = 10
 	RuleSettingChanged     uint8 = 11
+	// RuleAlertBatchLost: at load the latest alert batch's file was lost
+	// or no longer matches its chain record (no subject; T8-12).
+	RuleAlertBatchLost uint8 = 12
+	// RuleLast is the highest rule id.
+	RuleLast = RuleAlertBatchLost
 )
 
 var ruleNames = [...]string{
@@ -61,6 +66,7 @@ var ruleNames = [...]string{
 	RuleDecoy:              "decoy",
 	RuleBadWrap:            "bad-wrap",
 	RuleSettingChanged:     "setting-changed",
+	RuleAlertBatchLost:     "alert-batch-lost",
 }
 
 // RuleName is the name of rule r, or "rule N" for an unknown one.
@@ -71,7 +77,7 @@ func RuleName(r uint8) string {
 	return fmt.Sprintf("rule %d", r)
 }
 
-func knownRule(r uint8) bool { return r >= RuleRequestBurst && r <= RuleSettingChanged }
+func knownRule(r uint8) bool { return r >= RuleRequestBurst && r <= RuleLast }
 
 // Alert is what a server signs (under DomainAlert, with its node key) and
 // mails to the admins of Scope and the team admins (team admins only for
@@ -165,12 +171,22 @@ func UnmarshalAlert(b []byte) (Alert, error) {
 // MaxAlertSize is the largest encoded Alert: every text at its cap.
 const MaxAlertSize = 16 + 1 + 8 + 4 + chain.MaxScope + 32 + 3*16 + 4 + MaxAlertSource + 3*4 + 4 + MaxAlertNote + 8
 
-// AlertBatchSlots is how many alerts one AlertBatch holds; the rest wait
-// for the next batch (Carried).
+// AlertBatchSlots is how many alerts other than decoy alerts one
+// AlertBatch holds; the rest wait for the next batch (Carried).
 const AlertBatchSlots = 8
 
-// MaxBodyAlertBatch caps an encoded AlertBatch.
-const MaxBodyAlertBatch = 8 + 4 + 8 + 1 + AlertBatchSlots*(4+MaxAlertSize) + 1 + int(RuleSettingChanged)*(1+4)
+// MaxBatchDecoys is how many decoy alerts one AlertBatch holds. Every
+// waiting decoy alert goes in the next batch (T8-12, R4): they are at
+// most one per (member, decoy), and the batch is server-only, so its size
+// tells no member anything. The cap only bounds a batch file; past it the
+// rest wait for the next batch, still first.
+const MaxBatchDecoys = 4096
+
+// MaxBatchAlerts is how many alerts one AlertBatch holds in all.
+const MaxBatchAlerts = AlertBatchSlots + MaxBatchDecoys
+
+// MaxBodyAlertBatch caps an encoded AlertBatch (about 2.4 MB).
+const MaxBodyAlertBatch = 8 + 4 + 8 + 2 + MaxBatchAlerts*(4+MaxAlertSize) + 1 + int(RuleLast)*(1+4)
 
 // AlertBatch is the alerts about members the server sends in one batch
 // interval (P6-8 as amended), each as raised (Dropped 0, Chain the
@@ -196,18 +212,18 @@ type AlertBatch struct {
 	Overflow map[uint8]uint32
 }
 
-// Marshal is U64 high ‖ U32 carried ‖ U64 log ‖ U8 n ‖ n × Bytes(alert) ‖ U8 m ‖
+// Marshal is U64 high ‖ U32 carried ‖ U64 log ‖ U16 n ‖ n × Bytes(alert) ‖ U8 m ‖
 // m × (U8 rule ‖ U32 count), the rules ascending and each count non-zero.
-// It panics past AlertBatchSlots alerts (the server never builds one).
+// It panics past MaxBatchAlerts alerts (the server never builds one).
 func (b AlertBatch) Marshal() []byte {
-	if len(b.Alerts) > AlertBatchSlots {
+	if len(b.Alerts) > MaxBatchAlerts {
 		panic("proto: alert batch over its slots")
 	}
 	var e wire.Enc
 	e.U64(b.High)
 	e.U32(b.Carried)
 	e.U64(b.Log)
-	e.U8(uint8(len(b.Alerts)))
+	e.U16(uint16(len(b.Alerts)))
 	for _, a := range b.Alerts {
 		e.Bytes(a.Marshal())
 	}
@@ -227,7 +243,7 @@ func (b AlertBatch) Marshal() []byte {
 }
 
 // UnmarshalAlertBatch strictly decodes an AlertBatch of at most
-// MaxBodyAlertBatch bytes: at most AlertBatchSlots alerts each decoding
+// MaxBodyAlertBatch bytes: at most MaxBatchAlerts alerts each decoding
 // (UnmarshalAlert, at most MaxAlertSize), overflow rules known, strictly
 // ascending, each count non-zero; no trailing bytes.
 func UnmarshalAlertBatch(b []byte) (AlertBatch, error) {
@@ -236,8 +252,8 @@ func UnmarshalAlertBatch(b []byte) (AlertBatch, error) {
 	out.High = d.U64()
 	out.Carried = d.U32()
 	out.Log = d.U64()
-	n := int(d.U8())
-	if n > AlertBatchSlots {
+	n := int(d.U16())
+	if n > MaxBatchAlerts {
 		return AlertBatch{}, fmt.Errorf("alert batch: %d alerts", n)
 	}
 	for range n {
