@@ -1245,3 +1245,294 @@ func TestTeamGroupE2E(t *testing.T) {
 	}
 	t.Logf("server log tail:\n%s", tail(srv.p.output(), 5))
 }
+
+// detectWait bounds the waits for an alert batch (one per
+// server.AlertBatchInterval, 4 minutes, at the clock's multiples of it)
+// and for a head covering a member's records (republished when the
+// published one is 4 minutes old), with room for the admins' syncs.
+const detectWait = 6 * time.Minute
+
+var (
+	pendingRE  = regexp.MustCompile(`(?m)^chain: (\d+) records pending, (\d+) missing`)
+	hexIDRE    = regexp.MustCompile(`\b[0-9a-f]{16,}\b`)
+	alertHead  = regexp.MustCompile(`^\S+  (\S+)$`)
+	signedOfRE = regexp.MustCompile(`Signed: 1 of 2 signatures`)
+)
+
+// alertBlocks splits `coffer team alerts` into its blocks, by rule.
+func alertBlocks(out string) map[string][]string {
+	m := map[string][]string{}
+	for _, b := range strings.Split(strings.TrimSpace(out), "\n\n") {
+		if h := alertHead.FindStringSubmatch(strings.SplitN(b, "\n", 2)[0]); h != nil {
+			m[h[1]] = append(m[h[1]], b)
+		}
+	}
+	return m
+}
+
+// naming reports whether one of blocks names member name as its subject
+// and has a chain record (it came in a batch).
+func naming(blocks []string, name string) bool {
+	for _, b := range blocks {
+		if strings.Contains(b, "subject: "+name+" (fingerprint ") && regexp.MustCompile(`(?m)^  chain record \d+$`).MatchString(b) {
+			return true
+		}
+	}
+	return false
+}
+
+// listedID reports whether `coffer team list` output lists item id.
+func listedID(out, id string) bool { return strings.Contains(out, id) }
+
+// itemIDOf returns the ID column of ref (SCOPE/NAME) in `team list`.
+func itemIDOf(t *testing.T, out, ref string) string {
+	t.Helper()
+	for _, l := range strings.Split(out, "\n") {
+		if f := strings.Fields(l); len(f) >= 2 && f[0] == ref {
+			return f[1]
+		}
+	}
+	t.Fatalf("team list has no %s:\n%s", ref, out)
+	return ""
+}
+
+// TestTeamDetectionE2E is plan 6 end to end (Task 12): receipts, alerts
+// reaching the admins through the alert batches without their subject
+// being told, a decoy that looks to a member like any item, tightened
+// alert rules, a signed report verified offline (and a tampered copy
+// refused), the rotation lists after a member's removal, and the
+// emergency stop refused. Real coffer and coffer-server processes and a
+// witness on loopback, dummy secrets, presence by the test hook, every
+// agent syncing every 15 s (COFFER_TEST_TEAM_SYNC).
+//
+// Deviations from the brief:
+//   - The alerts of steps 4 and 5 travel in alert batches, written once
+//     per server.AlertBatchInterval (4 minutes, by the clock), and the
+//     receipts of step 6 are confirmed by a head, republished when the
+//     published one is 4 minutes old. A real server cannot be hurried,
+//     so steps 4 to 6 act first and one wait (detectWait) then checks
+//     both alerts and the receipts: the test takes about 5 to 8
+//     minutes, not under 3 (see the task report).
+//   - Scope ops is created before M joins (a member enters a scope only
+//     by its admission, as in TestTeamEndToEnd).
+//   - M requests and gets db by its id (`team get ID --force`), and B
+//     marks the decoy by its id: a vault learns an item's name only once
+//     it wrote or opened it.
+//   - The rotation list's reason is "released to a removed member", with
+//     M's name in its MEMBER column.
+func TestTeamDetectionE2E(t *testing.T) {
+	start := time.Now()
+	srv := newTeamServer(t)
+	wit := newWitness(t)
+
+	// 1. Founders A and B, scope ops, member M.
+	a := newTeamAdminMachine(t, "a")
+	b := newTeamAdminMachine(t, "b")
+	fc, ans := codeFile(t, "found.code"), codeFile(t, "answer.code")
+	a.ok(srv.boot+"\n", true, "team", "found", "start", "--bootstrap-file", "-", "--name", "acme", "--as", "alice",
+		"--witness", wit.pub, "--quorum", "1", "--out", fc)
+	b.ok("", true, "team", "found", "join", fc, "--as", "bob", "--out", ans)
+	a.ok("", true, "team", "found", "finish", ans)
+	wc := witnessCdRE.FindStringSubmatch(srvRun(t, "", "witness-code", "--dir", srv.dir))
+	if wc == nil {
+		t.Fatal("witness-code printed no code")
+	}
+	wit.run(t, wc[1])
+	size := 1
+	a.waitLog(size)
+	b.waitLog(size)
+	size = govern(t, a, b, size, "scope", "create", "ops")
+	m := newTeamAdminMachine(t, "m") // a plain member; the brief's sync interval
+	admitBoth(t, a, b, "mallory", joinTeam(t, a, m, "mallory"))
+	size++
+	m.ok("", true, "team", "join", "--resume", "--timeout", "60s")
+	for _, x := range []*machine{a, b, m} {
+		x.waitLog(size)
+	}
+
+	// 2. A adds ops/db and ops/bait (sensitive), each from a personal item.
+	const dbVal, baitVal, bait2Val = "e2e-detect-db-value", "e2e-detect-bait-value", "e2e-detect-bait-value-two"
+	a.addToken("db", dbVal)
+	a.addToken("bait", baitVal)
+	a.addToken("bait2", bait2Val)
+	if r := a.ok("", true, "team", "add", "ops/db", "--tier", "standard", "--from", "db"); !strings.Contains(r.stdout, "Added ops/db") {
+		t.Fatalf("team add ops/db: %s", r.stdout)
+	}
+	if r := a.ok("", true, "team", "add", "ops/bait", "--tier", "sensitive", "--from", "bait"); !strings.Contains(r.stdout, "Added ops/bait") {
+		t.Fatalf("team add ops/bait: %s", r.stdout)
+	}
+	la := a.ok("", true, "team", "list").stdout
+	dbID, baitID := itemIDOf(t, la, "ops/db"), itemIDOf(t, la, "ops/bait")
+	if lm := m.ok("", true, "team", "list").stdout; !listedID(lm, dbID) || !listedID(lm, baitID) {
+		t.Fatalf("M's list before the mark lacks db or bait:\n%s", lm)
+	}
+
+	// 3. A and B mark ops/bait a decoy: A's is 1 of 2, B's applies it.
+	// It leaves M's and A's lists; A's decoys show it; A still edits it.
+	if r := a.ok("", true, "team", "decoy", "mark", "ops/bait"); !signedOfRE.MatchString(r.stdout) {
+		t.Fatalf("A's decoy mark: want \"Signed: 1 of 2\":\n%s", r.stdout)
+	}
+	b.ok("", true, "team", "sync")
+	if r := b.ok("", true, "team", "decoy", "mark", baitID); strings.TrimSpace(r.stdout) != "Applied" {
+		t.Fatalf("B's decoy mark: want \"Applied\":\n%s", r.stdout)
+	}
+	a.ok("", true, "team", "sync")
+	m.ok("", true, "team", "sync")
+	if lm := m.ok("", true, "team", "list").stdout; listedID(lm, baitID) || !listedID(lm, dbID) {
+		t.Fatalf("M's list after the mark (bait %s must be gone, db %s kept):\n%s", baitID, dbID, lm)
+	}
+	if la := a.ok("", true, "team", "list").stdout; strings.Contains(la, "ops/bait") || listedID(la, baitID) {
+		t.Fatalf("A's list after the mark still shows bait:\n%s", la)
+	}
+	if r := a.ok("", true, "team", "decoys").stdout; !regexp.MustCompile(`(?m)^ops/bait\s+` + baitID + `\s+decoy\s`).MatchString(r) {
+		t.Fatalf("A's decoys do not show ops/bait as a decoy:\n%s", r)
+	}
+	if r := a.ok("", true, "team", "edit", "ops/bait", "--from", "bait2"); !strings.Contains(r.stdout, "Wrote version 2 of ops/bait") {
+		t.Fatalf("A's edit of the decoy: %s", r.stdout)
+	}
+
+	// 4. M requests the decoy: its answer is any request's.
+	rb := m.ok("", true, "team", "request", baitID, "--for", "1h", "--reason", "r")
+	if requestIDRE.FindStringSubmatch(rb.stdout) == nil {
+		t.Fatalf("M's request of the decoy printed no request id:\n%s", rb.stdout)
+	}
+
+	// 5. A shorter window is a loosening: refused before any prompt, and
+	// nothing is signed. A and B set request-burst's N to 3 (the window
+	// stays 1 hour); M then requests db three times.
+	r := a.run("", "team", "alerts", "rules", "set", "request-burst", "--window", "10m")
+	if r.code == 0 || !strings.Contains(r.stderr, "loosening an alert threshold needs security keys (plan 4)") {
+		t.Fatalf("a shorter window: exit %d, want the loosening refusal\nstdout:\n%s\nstderr:\n%s", r.code, r.stdout, r.stderr)
+	}
+	if r := a.ok("", true, "team", "alerts", "rules").stdout; strings.Contains(r, "waiting") || !regexp.MustCompile(`(?m)^\s+request-burst\s+n 20, window 1h0m0s `).MatchString(r) {
+		t.Fatalf("the refused change left something waiting:\n%s", r)
+	}
+	if r := a.ok("", true, "team", "alerts", "rules", "set", "request-burst", "--n", "3"); !signedOfRE.MatchString(r.stdout) {
+		t.Fatalf("A's rules set: want \"Signed: 1 of 2\":\n%s", r.stdout)
+	}
+	b.ok("", true, "team", "sync")
+	if r := b.ok("", true, "team", "alerts", "rules", "set", "request-burst", "--n", "3"); strings.TrimSpace(r.stdout) != "Applied" {
+		t.Fatalf("B's rules set: want \"Applied\":\n%s", r.stdout)
+	}
+	var dbReqs []string
+	for i := range 3 {
+		r := m.ok("", true, "team", "request", dbID, "--for", "1h", "--reason", "r")
+		id := requestIDRE.FindStringSubmatch(r.stdout)
+		if id == nil {
+			t.Fatalf("M's request %d of db printed no request id:\n%s", i+1, r.stdout)
+		}
+		dbReqs = append(dbReqs, id[1])
+		if i == 0 && hexIDRE.ReplaceAllString(r.stdout, "ID") != hexIDRE.ReplaceAllString(rb.stdout, "ID") {
+			t.Fatalf("M's request of the decoy reads differently from one of db:\n%s\n%s", rb.stdout, r.stdout)
+		}
+	}
+
+	// 6. A approves one db request; M uses it.
+	a.ok("", true, "team", "sync")
+	if r := a.ok("", true, "team", "requests").stdout; !strings.Contains(r, dbReqs[0]) {
+		t.Fatalf("A's inbox lacks M's request %s:\n%s", dbReqs[0], r)
+	}
+	if r := a.ok("", true, "team", "approve", dbReqs[0], "--for", "30m", "--reason", "ok"); grantIDRE.FindStringSubmatch(r.stdout) == nil {
+		t.Fatalf("A's approval printed no grant:\n%s", r.stdout)
+	}
+	m.ok("", true, "team", "sync")
+	mustGet(t, m, dbID, dbVal)
+	t.Logf("steps 1-6 acted after %s", time.Since(start).Round(time.Second))
+
+	// 4-6 checked: within one alert batch, A's alerts hold a decoy alert
+	// and a request-burst alert naming M, each from its batch's record;
+	// M is told of neither; M's receipts are confirmed by a head, none
+	// missing.
+	deadline := time.Now().Add(detectWait)
+	var alerts string
+	for {
+		a.ok("", true, "team", "sync")
+		alerts = a.ok("", true, "team", "alerts").stdout
+		bl := alertBlocks(alerts)
+		if naming(bl["decoy"], "mallory") && naming(bl["request-burst"], "mallory") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no decoy and request-burst alerts naming mallory within %s:\n%s", detectWait, alerts)
+		}
+		time.Sleep(5 * time.Second)
+	}
+	t.Logf("alerts in after %s", time.Since(start).Round(time.Second))
+	m.ok("", true, "team", "sync")
+	if r := m.ok("", true, "team", "alerts").stdout; strings.TrimSpace(r) != "No alerts." {
+		t.Fatalf("M is told of an alert:\n%s", r)
+	}
+	for {
+		m.ok("", true, "team", "sync")
+		st := m.ok("", true, "team", "status").stdout
+		p := pendingRE.FindStringSubmatch(st)
+		if p == nil {
+			t.Fatalf("M's status has no chain line:\n%s", st)
+		}
+		if p[2] != "0" {
+			t.Fatalf("M's receipts: %s missing:\n%s", p[2], st)
+		}
+		if p[1] == "0" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("M's receipts still pending after %s:\n%s", detectWait, st)
+		}
+		time.Sleep(5 * time.Second)
+	}
+	t.Logf("receipts confirmed after %s", time.Since(start).Round(time.Second))
+
+	// 7. A's signed report of M, verified offline; a tampered copy is
+	// refused.
+	rep := filepath.Join(t.TempDir(), "mallory.report")
+	if r := a.ok("", true, "team", "report", "--member", "mallory", "--out", rep); !strings.Contains(r.stdout, "signed by you: "+rep) {
+		t.Fatalf("team report: %s", r.stdout)
+	}
+	v := a.ok("", true, "team", "report", "verify", rep).stdout
+	if !strings.Contains(v, "Report signed by alice") {
+		t.Fatalf("report verify: %s", v)
+	}
+	for _, kind := range []string{"request", "release"} {
+		if !regexp.MustCompile(`(?m)^\S+\s+` + kind + `\s+mallory -> mallory\s+ops\s+db\s`).MatchString(v) {
+			t.Fatalf("the verified report lists no %s record of db by mallory:\n%s", kind, v)
+		}
+	}
+	for _, rule := range []string{"decoy", "request-burst"} {
+		if !regexp.MustCompile(`(?m)^\s+\S+\s+` + rule + `\s+about mallory\s+scope ops\s`).MatchString(v) {
+			t.Fatalf("the verified report holds no proven %s alert about mallory:\n%s", rule, v)
+		}
+	}
+	body, err := os.ReadFile(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body[len(body)/2] ^= 1
+	bad := filepath.Join(t.TempDir(), "tampered.report")
+	if err := os.WriteFile(bad, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if r := a.run("", "team", "report", "verify", bad); r.code == 0 {
+		t.Fatalf("a tampered report verified:\n%s", r.stdout)
+	} else {
+		t.Logf("tampered report refused (exit %d): %s", r.code, strings.TrimSpace(r.stderr))
+	}
+
+	// 8. A and B remove M: db, released to M, is on the rotation list and
+	// on the list of versions released.
+	size = govern(t, a, b, size, "remove", "mallory", "--scope", "ops")
+	rl := a.ok("", true, "team", "rotate-list").stdout
+	if !regexp.MustCompile(`(?m)^db\s+1\s+ops\s+released to a removed member\s+mallory\s`).MatchString(rl) {
+		t.Fatalf("A's rotate-list does not list db released to mallory:\n%s", rl)
+	}
+	if rr := a.ok("", true, "team", "rotate-list", "--released").stdout; !regexp.MustCompile(`(?m)^db\s+1\s+ops\s`).MatchString(rr) {
+		t.Fatalf("A's rotate-list --released does not list db:\n%s", rr)
+	}
+
+	// 9. The emergency stop is refused with plan 4's text, before any
+	// prompt.
+	r = a.run("", "team", "emergency-stop")
+	if r.code == 0 || !strings.Contains(r.stderr, "the emergency stop needs two team admins' security keys, which this version does not support (plan 4)") {
+		t.Fatalf("emergency-stop: exit %d\nstdout:\n%s\nstderr:\n%s", r.code, r.stdout, r.stderr)
+	}
+	t.Logf("TestTeamDetectionE2E took %s; server log tail:\n%s", time.Since(start).Round(time.Second), tail(srv.p.output(), 5))
+}
