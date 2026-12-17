@@ -818,12 +818,6 @@ func (s *Server) recordsPage(p recordsPage) ([]byte, *proto.Error) {
 	return out.Marshal(), nil
 }
 
-// cursorKey is the key of report cursor tokens: derived from the node
-// key, so a token outlives a restart.
-func (s *Server) cursorKey() []byte {
-	k := sha256.Sum256(append([]byte("coffer report cursor\x00"), s.cfg.NodeKey.Seed()...))
-	return k[:]
-}
 
 // cursorBind is what a cursor token is bound to: the caller, the filter
 // and the batch's index.
@@ -845,10 +839,10 @@ func (s *Server) cursorToken(id [32]byte, f chain.Filter, after uint64, skip uin
 		return nil
 	}
 	bind := cursorBind(id, f, after)
-	pad := cursorMAC(s.cursorKey(), "pad", bind, nil)
+	pad := s.cursorMAC("pad", bind, nil)
 	var sk [4]byte
 	binary.BigEndian.PutUint32(sk[:], skip)
-	tag := cursorMAC(s.cursorKey(), "tag", bind, sk[:])
+	tag := s.cursorMAC("tag", bind, sk[:])
 	out := make([]byte, 0, proto.CursorTokenSize)
 	for j := range 4 {
 		out = append(out, sk[j]^pad[j])
@@ -866,18 +860,23 @@ func (s *Server) cursorSkip(id [32]byte, f chain.Filter, after uint64, token []b
 		return 0, false
 	}
 	bind := cursorBind(id, f, after)
-	pad := cursorMAC(s.cursorKey(), "pad", bind, nil)
+	pad := s.cursorMAC("pad", bind, nil)
 	var sk [4]byte
 	for j := range 4 {
 		sk[j] = token[j] ^ pad[j]
 	}
-	tag := cursorMAC(s.cursorKey(), "tag", bind, sk[:])
+	tag := s.cursorMAC("tag", bind, sk[:])
 	skip := binary.BigEndian.Uint32(sk[:])
 	return skip, skip > 0 && hmac.Equal(tag[:16], token[4:])
 }
 
-func cursorMAC(key []byte, label string, bind, extra []byte) []byte {
-	m := hmac.New(sha256.New, key)
+// cursorMAC is the keyed MAC of cursor tokens, under the server's own
+// random cursor key (cursorK; F-1: never the node key, which no request
+// path reads).
+func (s *Server) cursorMAC(label string, bind, extra []byte) []byte {
+	s.cursorMu.RLock()
+	defer s.cursorMu.RUnlock()
+	m := hmac.New(sha256.New, s.cursorK)
 	m.Write([]byte(label))
 	m.Write(bind)
 	m.Write(extra)

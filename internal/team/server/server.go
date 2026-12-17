@@ -330,6 +330,13 @@ type Server struct {
 	view atomic.Pointer[peerView]
 	keys atomic.Pointer[[][]byte]
 
+	// cursorK is the key of report cursor tokens (cursorMAC): 32 random
+	// bytes made in New, never derived from the node key, wiped at Close
+	// (F-1). A token so does not outlive a restart: the report restarts.
+	// cursorMu guards it, as pages are cut without s.mu.
+	cursorMu sync.RWMutex
+	cursorK  []byte
+
 	// post holds work queued under s.mu to run after it is released
 	// (the per-member seals of a knock rotation, R28).
 	post []func()
@@ -444,6 +451,12 @@ func New(cfg Config) (*Server, error) {
 	}
 	s.st = st
 	if err := s.load(); err != nil {
+		st.Close()
+		return nil, err
+	}
+	// Last: no error path leaves the key unwiped.
+	s.cursorK = make([]byte, 32)
+	if _, err := rand.Read(s.cursorK); err != nil {
 		st.Close()
 		return nil, err
 	}
@@ -693,6 +706,9 @@ func (s *Server) Close() error {
 		}
 	}
 	s.mu.Unlock()
+	s.cursorMu.Lock()
+	wipe(s.cursorK)
+	s.cursorMu.Unlock()
 	return s.st.Close()
 }
 
