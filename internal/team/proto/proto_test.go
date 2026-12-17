@@ -404,6 +404,22 @@ func TestGroupListsFitFrame(t *testing.T) {
 	}
 }
 
+// TestAlarmHeadFits: a real co-signed head with one chain reference and
+// three witness signatures (MaxAlarmHead's sizing) fits MaxAlarmHead
+// exactly; one more witness does not.
+func TestAlarmHeadFits(t *testing.T) {
+	ch := head(t, 3)
+	if len(ch.Head.Chains) != 1 {
+		t.Fatal("the head needs one chain reference")
+	}
+	if n := len(MarshalCoSigned(ch)); n != MaxAlarmHead {
+		t.Fatalf("1 ref, 3 witnesses: %d bytes, MaxAlarmHead %d", n, MaxAlarmHead)
+	}
+	if n := len(MarshalCoSigned(head(t, 4))); n <= MaxAlarmHead {
+		t.Fatalf("1 ref, 4 witnesses: %d bytes fit MaxAlarmHead %d", n, MaxAlarmHead)
+	}
+}
+
 // TestChainProofsCaps: the chain proof messages refuse counts and leaves
 // over their caps; the request cap fits the largest request; a co-signed
 // head with chain.MaxRefs references and MaxWitnessSigs witnesses decodes.

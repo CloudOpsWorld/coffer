@@ -2,6 +2,7 @@ package chain
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"strings"
 	"testing"
@@ -191,5 +192,18 @@ func TestFilterRoundTrip(t *testing.T) {
 		if _, err := UnmarshalFilter(bad); err == nil {
 			t.Errorf("%s accepted", name)
 		}
+	}
+}
+
+// TestLogChainID: the log chain's id is SHA-256 of the label and the team
+// id, so it is the same for a team whatever its log node's key, and differs
+// between teams.
+func TestLogChainID(t *testing.T) {
+	a, b := [16]byte{1}, [16]byte{2}
+	if LogChainID(a) != sha256.Sum256(append([]byte("coffer chain log"), a[:]...)) {
+		t.Fatal("not SHA-256(label ‖ team)")
+	}
+	if LogChainID(a) != LogChainID(a) || LogChainID(a) == LogChainID(b) {
+		t.Fatal("not a function of the team id alone")
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 
+	"coffer/internal/team/chain"
 	"coffer/internal/team/groupkey"
 	"coffer/internal/team/items"
 	"coffer/internal/team/teamlog"
@@ -1020,8 +1021,17 @@ const DomainAlarm = "team/witness-alarm"
 const (
 	MaxAlarmReason = 512
 	// MaxAlarmHead caps one encoded co-signed head (MarshalCoSigned): a
-	// head with one chain reference and three witness signatures fits.
-	MaxAlarmHead = 1536
+	// head with alarmRefs chain references, the server's signature and
+	// alarmWits witness signatures. A larger one is left out of the alarm
+	// (the witness keeps it in its log).
+	MaxAlarmHead = 4 + alarmTreeHead + 4 + alarmSig + 2 + alarmWits*(4+alarmSig)
+
+	alarmRefs     = 1
+	alarmWits     = 3
+	alarmTreeHead = teamlog.MaxTreeHead - (chain.MaxRefs-alarmRefs)*chain.RefLen
+	// alarmSig is a wire.Signed head signature over such a head: alg,
+	// signer, Bytes(domain), Bytes(head), Bytes(Ed25519 signature).
+	alarmSig = 1 + 32 + 4 + len(teamlog.HeadDomain) + 4 + alarmTreeHead + 4 + 64
 )
 
 // Alarm is what a witness signs (under DomainAlarm) and sends in an Alarm

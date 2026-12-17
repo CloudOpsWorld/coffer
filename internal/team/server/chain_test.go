@@ -50,7 +50,7 @@ func TestCandidateCarriesChain(t *testing.T) {
 	if !f.cosign(f.wit) {
 		t.Fatal("first head")
 	}
-	if p := f.published(); len(p.Head.Chains) != 1 || p.Head.Chains[0] != (chain.Ref{Shard: f.s.nodeID, Root: merkle.Root(nil)}) {
+	if p := f.published(); len(p.Head.Chains) != 1 || p.Head.Chains[0] != (chain.Ref{Shard: f.logChain(), Root: merkle.Root(nil)}) {
 		t.Fatalf("first head's chains %+v", p.Head.Chains)
 	}
 	leaves := f.appendChain(3)
@@ -62,7 +62,7 @@ func TestCandidateCarriesChain(t *testing.T) {
 	if f.s.cand == nil {
 		t.Fatal("no candidate after RepublishAfter")
 	}
-	want := chain.Ref{Shard: wire.KeyID(f.node.pub), Size: 3, Root: merkle.Root(leaves)}
+	want := chain.Ref{Shard: f.logChain(), Size: 3, Root: merkle.Root(leaves)}
 	if c := f.s.cand.ch.Head.Chains; len(c) != 1 || c[0] != want {
 		t.Fatalf("candidate chains %+v, want %+v", c, want)
 	}
@@ -122,7 +122,7 @@ func TestWitnessChainGrows(t *testing.T) {
 			t.Fatalf("size %d: %d chain proof requests, want %d", c.size, n, c.proofs)
 		}
 		p := f.published()
-		if want := (chain.Ref{Shard: f.s.nodeID, Size: c.size, Root: merkle.Root(leaves)}); len(p.Head.Chains) != 1 || p.Head.Chains[0] != want {
+		if want := (chain.Ref{Shard: f.logChain(), Size: c.size, Root: merkle.Root(leaves)}); len(p.Head.Chains) != 1 || p.Head.Chains[0] != want {
 			t.Fatalf("published chains %+v, want %+v", p.Head.Chains, want)
 		}
 	}
@@ -137,26 +137,26 @@ func TestChainProofs(t *testing.T) {
 	f.team()
 	leaves := f.appendChain(5)
 	m := f.sess(f.m1)
-	pr, err := proto.UnmarshalChainProofs(f.ok(m, proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.s.nodeID, Size: 5, OldSize: 2}.Marshal()))
+	pr, err := proto.UnmarshalChainProofs(f.ok(m, proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.logChain(), Size: 5, OldSize: 2}.Marshal()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := merkle.VerifyConsistency(2, 5, merkle.Root(leaves[:2]), merkle.Root(leaves), pr.Consistency); err != nil {
 		t.Fatal(err)
 	}
-	if pr, err := proto.UnmarshalChainProofs(f.ok(m, proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.s.nodeID, Size: 5}.Marshal())); err != nil || len(pr.Consistency) != 0 {
+	if pr, err := proto.UnmarshalChainProofs(f.ok(m, proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.logChain(), Size: 5}.Marshal())); err != nil || len(pr.Consistency) != 0 {
 		t.Fatalf("old size 0: %v %+v", err, pr)
 	}
-	f.refused(m, proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.s.nodeID, Size: 5, Indices: []uint64{1}}.Marshal(), proto.CodeRefused)
+	f.refused(m, proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.logChain(), Size: 5, Indices: []uint64{1}}.Marshal(), proto.CodeRefused)
 	for _, r := range []proto.ChainProofsReq{
 		{Shard: [32]byte{1}, Size: 5, OldSize: 2},
-		{Shard: f.s.nodeID, Size: 6, OldSize: 2},
-		{Shard: f.s.nodeID, Size: 0},
-		{Shard: f.s.nodeID, Size: 3, OldSize: 4},
+		{Shard: f.logChain(), Size: 6, OldSize: 2},
+		{Shard: f.logChain(), Size: 0},
+		{Shard: f.logChain(), Size: 3, OldSize: 4},
 	} {
 		f.refused(m, proto.TypeChainProofs, r.Marshal(), proto.CodeNotFound)
 	}
-	if _, _, keep := call(t, f.s, newSession(newEd(t).pub), proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.s.nodeID, Size: 5}.Marshal()); keep {
+	if _, _, keep := call(t, f.s, newSession(newEd(t).pub), proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.logChain(), Size: 5}.Marshal()); keep {
 		t.Fatal("a stranger's chain proofs request kept the session")
 	}
 }
@@ -179,7 +179,10 @@ func TestOutgoingWitnessChainCapped(t *testing.T) {
 	}
 	f.appendChain(3)
 	out := newSession(f.wit.pub)
-	f.ok(out, proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.s.nodeID, Size: 2, OldSize: 1}.Marshal())
-	f.refused(out, proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.s.nodeID, Size: 5, OldSize: 2}.Marshal(), proto.CodeNotFound)
-	f.ok(newSession(w2.pub), proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.s.nodeID, Size: 5, OldSize: 2}.Marshal())
+	f.ok(out, proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.logChain(), Size: 2, OldSize: 1}.Marshal())
+	f.refused(out, proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.logChain(), Size: 5, OldSize: 2}.Marshal(), proto.CodeNotFound)
+	f.ok(newSession(w2.pub), proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.logChain(), Size: 5, OldSize: 2}.Marshal())
 }
+
+// logChain is the id of the team's log chain (chain.LogChainID).
+func (f *fx) logChain() [32]byte { return chain.LogChainID(f.st.TeamID) }

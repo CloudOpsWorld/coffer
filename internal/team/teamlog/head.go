@@ -3,6 +3,8 @@ package teamlog
 import (
 	"bytes"
 	"crypto/ed25519"
+	"errors"
+	"fmt"
 	"time"
 
 	"coffer/internal/team/chain"
@@ -35,7 +37,7 @@ const (
 // team, or of another log under the same team id, never verifies here.
 // Time is in Unix seconds.
 //
-// Chains are the shard chains' references (P6-3): each shard's chain size
+// Chains are the chains' references (P6-3): each chain's id (Shard), size
 // and root, strictly ascending by Shard, at most chain.MaxRefs. The one
 // co-signature covers the log and the chains, so there is no separate
 // chain head. A shard's chain only grows (CheckChainGrowth).
@@ -71,8 +73,21 @@ func (h TreeHead) Marshal() []byte {
 // Equal reports whether h and o encode the same head.
 func (h TreeHead) Equal(o TreeHead) bool { return bytes.Equal(h.Marshal(), o.Marshal()) }
 
+// errRefOrder is the decode error for chain references not strictly
+// ascending by Shard.
+var errRefOrder = errors.New("teamlog: chain references not strictly ascending")
+
+// Chain growth refusals (CheckChainGrowth); both wrap ErrHead.
+var (
+	// ErrChainRollback: a chain is missing or shorter than before.
+	ErrChainRollback = fmt.Errorf("%w: chain rollback", ErrHead)
+	// ErrChainFork: a chain has another root at the same size.
+	ErrChainFork = fmt.Errorf("%w: chain fork", ErrHead)
+)
+
 // UnmarshalTreeHead strictly decodes a head: more than chain.MaxRefs
-// references, or references not strictly ascending by Shard, are refused.
+// references (wire.ErrTooLong), or references not strictly ascending by
+// Shard, are refused like any other malformed encoding, not as ErrHead.
 // No references decode to a nil Chains.
 func UnmarshalTreeHead(b []byte) (TreeHead, error) {
 	d := wire.NewDec(b, MaxTreeHead)
@@ -82,18 +97,15 @@ func UnmarshalTreeHead(b []byte) (TreeHead, error) {
 	h.Size = d.U64()
 	copy(h.Root[:], d.Fixed(32))
 	h.Time = int64(d.U64())
-	n := d.U16()
-	if n > chain.MaxRefs {
-		return TreeHead{}, wire.ErrTooLong
-	}
-	for i := uint16(0); i < n && d.Err() == nil; i++ {
+	for i := range decCount(d, chain.MaxRefs) {
 		r, err := chain.UnmarshalRef(d.Fixed(chain.RefLen))
 		if err != nil {
 			d.Fail(err)
 			break
 		}
 		if i > 0 && bytes.Compare(h.Chains[i-1].Shard[:], r.Shard[:]) >= 0 {
-			return TreeHead{}, errf(ErrHead, "chain references not strictly ascending by shard")
+			d.Fail(errRefOrder)
+			break
 		}
 		h.Chains = append(h.Chains, r)
 	}
@@ -107,7 +119,8 @@ func UnmarshalTreeHead(b []byte) (TreeHead, error) {
 // prev: every shard of prev must be in next, at a size at least prev's,
 // and at an equal size with an equal root. A shard may appear; it may
 // never disappear. Proving that a grown chain extends the old one
-// (merkle.VerifyConsistency) is the witnesses' job. Errors wrap ErrHead.
+// (merkle.VerifyConsistency) is the witnesses' job. A missing or shorter
+// chain is ErrChainRollback, another root ErrChainFork; both wrap ErrHead.
 func CheckChainGrowth(prev, next TreeHead) error {
 	refs := make(map[[32]byte]chain.Ref, len(next.Chains))
 	for _, r := range next.Chains {
@@ -117,29 +130,25 @@ func CheckChainGrowth(prev, next TreeHead) error {
 		n, ok := refs[p.Shard]
 		switch {
 		case !ok:
-			return errf(ErrHead, "the chain of shard %x is missing from the head", p.Shard[:4])
+			return errf(ErrChainRollback, "chain %x (size %d) is missing from the head", p.Shard[:4], p.Size)
 		case n.Size < p.Size:
-			return errf(ErrHead, "the chain of shard %x shrank from %d to %d records", p.Shard[:4], p.Size, n.Size)
+			return errf(ErrChainRollback, "chain %x shrank from %d to %d records", p.Shard[:4], p.Size, n.Size)
 		case n.Size == p.Size && n.Root != p.Root:
-			return errf(ErrHead, "the chain of shard %x has a second root at size %d", p.Shard[:4], n.Size)
+			return errf(ErrChainFork, "chain %x has a second root at size %d", p.Shard[:4], n.Size)
 		}
 	}
 	return nil
 }
 
-// CheckChainShards refuses a chain reference whose Shard is not the key id
-// of a node of st with the log or shard role.
-func (st *State) CheckChainShards(refs []chain.Ref) error {
+// CheckChainIDs refuses a chain reference whose id is not a known chain
+// id of st's team: today only chain.LogChainID (P6-2; plan 7 adds the
+// shards' ids). The id does not depend on any node key, so a node set
+// that replaces the log node's key keeps the chain.
+func (st *State) CheckChainIDs(refs []chain.Ref) error {
+	log := chain.LogChainID(st.TeamID)
 	for _, r := range refs {
-		ok := false
-		for _, n := range st.Nodes {
-			if (n.Role == RoleLog || n.Role == RoleShard) && wire.KeyID(n.Key) == r.Shard {
-				ok = true
-				break
-			}
-		}
-		if !ok {
-			return errf(ErrHead, "chain shard %x is not a log or shard node", r.Shard[:4])
+		if r.Shard != log {
+			return errf(ErrHead, "chain %x is not a known chain of this team", r.Shard[:4])
 		}
 	}
 	return nil
@@ -196,7 +205,7 @@ func CheckHandoverHead(prev, cur *State, ch CoSigned, now time.Time) error {
 
 // checkHeadChain checks everything about ch except its time:
 //   - the head is for cur's team and genesis, and Head.Size == cur.Seq;
-//   - each chain reference names a log or shard node of cur;
+//   - each chain reference has a known chain id of cur's team;
 //   - prev (nil, or an earlier state of the same log) relates to cur;
 //   - the server signature is by a node of cur with the log role;
 //   - witness quorum (R17): if the span (prev, cur] contains a
@@ -220,7 +229,7 @@ func checkHeadChain(prev, cur *State, ch CoSigned) error {
 	if h.Size != cur.Seq {
 		return errf(ErrHead, "head size %d, state has %d entries", h.Size, cur.Seq)
 	}
-	if err := cur.CheckChainShards(h.Chains); err != nil {
+	if err := cur.CheckChainIDs(h.Chains); err != nil {
 		return err
 	}
 	sets := []*State{cur}

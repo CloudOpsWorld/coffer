@@ -234,18 +234,20 @@ func TestTreeHeadChains(t *testing.T) {
 			t.Fatalf("%d refs: round trip %v %+v", n, err, got)
 		}
 	}
-	bad := func(name string, rs []chain.Ref) {
+	// Decode refusals are decode errors, like every other malformed
+	// encoding, never ErrHead.
+	bad := func(name string, rs []chain.Ref, want error) {
 		t.Helper()
 		h := base
 		h.Chains = rs
-		if _, err := UnmarshalTreeHead(h.Marshal()); err == nil {
-			t.Fatalf("%s: accepted", name)
+		if _, err := UnmarshalTreeHead(h.Marshal()); !errors.Is(err, want) || errors.Is(err, ErrHead) {
+			t.Fatalf("%s: %v, want %v", name, err, want)
 		}
 	}
 	rs := refs(3)
-	bad("unsorted", []chain.Ref{rs[1], rs[0], rs[2]})
-	bad("duplicate", []chain.Ref{rs[0], rs[1], rs[1]})
-	bad("too many", refs(chain.MaxRefs+1))
+	bad("unsorted", []chain.Ref{rs[1], rs[0], rs[2]}, errRefOrder)
+	bad("duplicate", []chain.Ref{rs[0], rs[1], rs[1]}, errRefOrder)
+	bad("too many", refs(chain.MaxRefs+1), wire.ErrTooLong)
 
 	a, b := chain.Ref{Shard: [32]byte{1}, Size: 2, Root: [32]byte{2}}, chain.Ref{Shard: [32]byte{5}, Size: 4, Root: [32]byte{4}}
 	at := func(rs ...chain.Ref) TreeHead { h := base; h.Chains = rs; return h }
@@ -258,31 +260,39 @@ func TestTreeHeadChains(t *testing.T) {
 	for _, c := range []struct {
 		name       string
 		prev, next TreeHead
-		ok         bool
+		want       error // nil: accepted
 	}{
-		{"same", at(a, b), at(a, b), true},
-		{"growth", at(a, b), at(grown, b), true},
-		{"a new shard", at(a), at(a, b), true},
-		{"from none", at(), at(a), true},
-		{"shrink", at(a, b), at(shrunk, b), false},
-		{"second root at a size", at(a, b), at(forked, b), false},
-		{"missing shard", at(a, b), at(b), false},
+		{"same", at(a, b), at(a, b), nil},
+		{"growth", at(a, b), at(grown, b), nil},
+		{"a new shard", at(a), at(a, b), nil},
+		{"from none", at(), at(a), nil},
+		{"shrink", at(a, b), at(shrunk, b), ErrChainRollback},
+		{"second root at a size", at(a, b), at(forked, b), ErrChainFork},
+		{"missing shard", at(a, b), at(b), ErrChainRollback},
 	} {
-		wantHead(t, c.name, CheckChainGrowth(c.prev, c.next), c.ok)
+		err := CheckChainGrowth(c.prev, c.next)
+		wantHead(t, c.name, err, c.want == nil)
+		if c.want != nil && !errors.Is(err, c.want) {
+			t.Fatalf("%s: %v, want %v", c.name, err, c.want)
+		}
 	}
 }
 
-// TestHeadChainNotANode: CheckHead refuses a head with a chain reference
-// whose shard is not a log or shard node of the state.
-func TestHeadChainNotANode(t *testing.T) {
+// TestHeadChainKnownID: CheckHead accepts a chain reference only with a
+// known chain id of the team: the log chain's id (chain.LogChainID), not
+// a node's key id (P6-2), nor another team's log chain id.
+func TestHeadChainKnownID(t *testing.T) {
 	w := newWorld(t, 1, 1)
 	st := w.start(t)
-	with := func(shard [32]byte) CoSigned {
+	with := func(id [32]byte) CoSigned {
 		h := headAt(st)
-		h.Chains = []chain.Ref{{Shard: shard, Size: 3, Root: [32]byte{1}}}
+		h.Chains = []chain.Ref{{Shard: id, Size: 3, Root: [32]byte{1}}}
 		return cosign(h, w.log.priv, w.wits[0].priv)
 	}
-	wantHead(t, "the log node", checkHead(st, st, with(wire.KeyID(w.log.pub))), true)
-	wantHead(t, "a front node", checkHead(st, st, with(wire.KeyID(w.front.pub))), false)
-	wantHead(t, "not a node", checkHead(st, st, with(wire.KeyID(newEd(t).pub))), false)
+	other := st.TeamID
+	other[0] ^= 1
+	wantHead(t, "the log chain id", checkHead(st, st, with(chain.LogChainID(st.TeamID))), true)
+	wantHead(t, "the log node's key id", checkHead(st, st, with(wire.KeyID(w.log.pub))), false)
+	wantHead(t, "another team's log chain id", checkHead(st, st, with(chain.LogChainID(other))), false)
+	wantHead(t, "an unknown id", checkHead(st, st, with([32]byte{1})), false)
 }

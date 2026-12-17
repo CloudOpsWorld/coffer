@@ -1319,7 +1319,7 @@ func TestClientRefusesChainShrink(t *testing.T) {
 		return &forging{Conn: c, edit: edit}, nil
 	}
 	c := tm.extra("alice", Anchor{})
-	shard := wire.KeyID(tm.f.Node)
+	shard := chain.LogChainID(tm.teamID)
 	withChain := func(size uint64) func(r *proto.SyncResp) {
 		return func(r *proto.SyncResp) {
 			h := r.Head.Head

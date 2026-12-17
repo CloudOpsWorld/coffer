@@ -9,6 +9,7 @@
 package chain
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 
@@ -161,11 +162,23 @@ func Unmarshal(b []byte) (Record, error) {
 // LeafHash is the Merkle leaf of an encoded record.
 func LeafHash(rec []byte) [32]byte { return merkle.LeafHash(rec) }
 
+// logChainLabel separates LogChainID from every other hash of a team id.
+const logChainLabel = "coffer chain log"
+
+// LogChainID is the id of the single server's chain of team (P6-2):
+// SHA-256(logChainLabel ‖ team). It depends on the team only, never on the
+// log node's key, so a node set that replaces that key keeps the chain
+// (its references never disappear from the heads).
+func LogChainID(team [16]byte) [32]byte {
+	return sha256.Sum256(append([]byte(logChainLabel), team[:]...))
+}
+
 // RefLen is the size of an encoded Ref.
 const RefLen = 72
 
-// Ref names a shard's chain at a size: its shard key id, the number of
-// records and the Merkle root over them.
+// Ref names a chain at a size: its chain id (Shard; LogChainID for the
+// single server's chain), the number of records and the Merkle root over
+// them.
 type Ref struct {
 	Shard [32]byte
 	Size  uint64

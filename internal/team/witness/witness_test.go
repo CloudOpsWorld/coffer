@@ -192,7 +192,7 @@ func (f *fake) head() teamlog.CoSigned {
 	h := teamlog.TreeHead{TeamID: f.tm.st.TeamID, GenesisHash: f.tm.st.GenesisHash,
 		Size: uint64(len(es)), Root: merkle.Root(ls), Time: f.now().Unix()}
 	if f.chain != nil {
-		h.Chains = []chain.Ref{{Shard: wire.KeyID(pubOf(f.tm.node)), Size: uint64(len(f.chain)), Root: merkle.Root(f.chain)}}
+		h.Chains = []chain.Ref{{Shard: chain.LogChainID(f.tm.st.TeamID), Size: uint64(len(f.chain)), Root: merkle.Root(f.chain)}}
 	}
 	if f.tamper != nil {
 		f.tamper(&h)
@@ -265,7 +265,7 @@ func (f *fake) handle(typ uint16, body []byte) (uint16, []byte) {
 		return proto.Resp(typ), out.Marshal()
 	case proto.TypeChainProofs:
 		r, err := proto.UnmarshalChainProofsReq(body)
-		if err != nil || r.Shard != wire.KeyID(pubOf(f.tm.node)) || r.Size > uint64(len(f.chain)) {
+		if err != nil || r.Shard != chain.LogChainID(f.tm.st.TeamID) || r.Size > uint64(len(f.chain)) {
 			return perr(proto.CodeNotFound, "chain size")
 		}
 		var out proto.ChainProofs
@@ -1335,9 +1335,9 @@ func chainLeaves(tag string, n int) [][32]byte {
 
 // TestWitnessChainForkAlarms: after the witness co-signed chain size 2,
 // a chain whose record 1 was rewritten (now at size 3) raises "chain
-// fork"; a chain shrunk to 1 raises "chain rollback"; a reference to a
-// shard that is not a node is refused too. The log does not change: the
-// chain is checked on every candidate.
+// fork"; a chain shrunk to 1 raises "chain rollback"; a reference with an
+// id that is not a known chain id of the team raises the alarm too. The
+// log does not change: the chain is checked on every candidate.
 func TestWitnessChainForkAlarms(t *testing.T) {
 	for _, c := range []struct {
 		name  string
@@ -1354,9 +1354,9 @@ func TestWitnessChainForkAlarms(t *testing.T) {
 		{"shard gone", func(f *fake) {
 			f.chain = nil
 		}, "chain rollback"},
-		{"not a node", func(f *fake) {
+		{"unknown chain id", func(f *fake) {
 			f.tamper = func(h *teamlog.TreeHead) { h.Chains[0].Shard[0] ^= 1 }
-		}, "not a log or shard node"},
+		}, "unknown chain"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			wk := newKey(t)
@@ -1394,4 +1394,24 @@ func TestWitnessChainGrowsFake(t *testing.T) {
 		}
 		checkSig(t, f.cosigs[i], wk, f.cand.Head)
 	}
+}
+
+// TestWitnessChainRestartThenShrink: the witness co-signs chain size 2,
+// is closed and opened again from its directory, and then sees the chain
+// shrunk to 1: the chain refs of its persisted head still hold, and it
+// raises "chain rollback".
+func TestWitnessChainRestartThenShrink(t *testing.T) {
+	wk := newKey(t)
+	tm := newTeam(t, 1, pubOf(wk))
+	dir := t.TempDir()
+	w := openWitness(t, dir, wk, tm)
+	f := newFake(t, tm)
+	f.chain = chainLeaves("chain", 2)
+	if err := step(t, w, f); err != nil || len(f.cosigs) != 1 {
+		t.Fatalf("size 2: %v, %d co-signatures", err, len(f.cosigs))
+	}
+	w.Close()
+	w = openWitness(t, dir, wk, tm)
+	f.chain = f.chain[:1]
+	requireAlarm(t, step(t, w, f), f, w, 1, wk, "chain rollback")
 }

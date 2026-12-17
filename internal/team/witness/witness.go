@@ -21,8 +21,8 @@
 //     published head whose root it compares with its own log; the
 //     consistency proof from its last co-signed head to the new one is
 //     checked as well;
-//   - the head's shard chain references (P6-3) name log or shard nodes of
-//     its state, and each chain of its last co-signed head only grew: a
+//   - the head's chain references (P6-3) have known chain ids of its
+//     team, and each chain of its last co-signed head only grew: a
 //     consistency proof from the old size to the new one is checked (the
 //     witness never sees the records);
 //   - the head must carry this team's id and genesis hash (R10, R19), be
@@ -808,48 +808,45 @@ func (w *Witness) cosign(ctx context.Context, c Conn, cand *teamlog.CoSigned, pu
 	return nil
 }
 
-// checkChains checks the shard chain references of h, a server-signed
-// candidate (P6-3): each names a log or shard node of the witness's state,
-// and each chain of the head it co-signed last is still there and only
-// grew. A missing shard or a shorter chain is a rollback; another root at
-// the same size, or no consistency proof from the old size to the new
-// one, is a fork. A chain that was empty, or is new, needs no proof.
+// checkChains checks the chain references of h, a server-signed candidate
+// (P6-3): each has a known chain id of the witness's team, and each chain
+// of the head it co-signed last is still there and only grew
+// (teamlog.CheckChainGrowth: a missing or shorter chain is a rollback,
+// another root at the same size a fork). A grown chain needs a consistency
+// proof from the old size to the new one, or it is a fork; a chain that
+// was empty, or is new, needs none.
 func (w *Witness) checkChains(ctx context.Context, c Conn, h teamlog.TreeHead, seen *teamlog.CoSigned) error {
-	if err := w.st.CheckChainShards(h.Chains); err != nil {
-		return alarmf(seen, "the head names a chain of no log or shard node: %v", err)
+	if err := w.st.CheckChainIDs(h.Chains); err != nil {
+		return alarmf(seen, "the head names an unknown chain: %v", err)
 	}
 	if w.signed == nil {
 		return nil
+	}
+	switch err := teamlog.CheckChainGrowth(w.signed.Head, h); {
+	case errors.Is(err, teamlog.ErrChainRollback):
+		return alarmf(seen, "chain rollback against the head this witness co-signed: %v", err)
+	case err != nil:
+		return alarmf(seen, "chain fork against the head this witness co-signed: %v", err)
 	}
 	next := make(map[[32]byte]chain.Ref, len(h.Chains))
 	for _, r := range h.Chains {
 		next[r.Shard] = r
 	}
 	for _, old := range w.signed.Head.Chains {
-		r, ok := next[old.Shard]
-		switch {
-		case !ok:
-			return alarmf(seen, "chain rollback: the chain of shard %x (co-signed at size %d) is missing from the head", old.Shard[:4], old.Size)
-		case r.Size < old.Size:
-			return alarmf(seen, "chain rollback: the chain of shard %x has %d records, this witness co-signed %d", old.Shard[:4], r.Size, old.Size)
-		case r.Size == old.Size:
-			if r.Root != old.Root {
-				return alarmf(seen, "chain fork: a second root of the chain of shard %x at size %d", old.Shard[:4], r.Size)
-			}
-		case old.Size == 0:
-			// Nothing to prove from an empty chain.
-		default:
-			rb, err := rpc(ctx, c, proto.TypeChainProofs, proto.ChainProofsReq{Shard: old.Shard, Size: r.Size, OldSize: old.Size}.Marshal())
-			if err != nil {
-				return err
-			}
-			pr, err := proto.UnmarshalChainProofs(rb)
-			if err != nil {
-				return fmt.Errorf("witness: bad chain proofs response: %w", err)
-			}
-			if err := merkle.VerifyConsistency(old.Size, r.Size, old.Root, r.Root, pr.Consistency); err != nil {
-				return alarmf(seen, "chain fork: no consistency proof for the chain of shard %x from size %d to %d: %v", old.Shard[:4], old.Size, r.Size, err)
-			}
+		r := next[old.Shard] // present and not shorter: CheckChainGrowth
+		if old.Size == 0 || r.Size == old.Size {
+			continue // nothing to prove from an empty chain; an equal size has an equal root
+		}
+		rb, err := rpc(ctx, c, proto.TypeChainProofs, proto.ChainProofsReq{Shard: old.Shard, Size: r.Size, OldSize: old.Size}.Marshal())
+		if err != nil {
+			return err
+		}
+		pr, err := proto.UnmarshalChainProofs(rb)
+		if err != nil {
+			return fmt.Errorf("witness: bad chain proofs response: %w", err)
+		}
+		if err := merkle.VerifyConsistency(old.Size, r.Size, old.Root, r.Root, pr.Consistency); err != nil {
+			return alarmf(seen, "chain fork: no consistency proof for chain %x from size %d to %d: %v", old.Shard[:4], old.Size, r.Size, err)
 		}
 	}
 	return nil

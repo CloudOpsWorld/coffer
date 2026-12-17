@@ -7,20 +7,24 @@ import (
 	"coffer/internal/team/teamlog"
 )
 
-// chainRef is the reference to the server's chain as it is now: its node
-// key id, its size and its root. Call with s.mu held.
+// chainID is the id of the server's chain: the team's log chain id (P6-2),
+// independent of the node key. Call with s.mu held, after genesis.
+func (s *Server) chainID() [32]byte { return chain.LogChainID(s.cur.TeamID) }
+
+// chainRef is the reference to the server's chain as it is now: its id,
+// its size and its root. Call with s.mu held, after genesis.
 func (s *Server) chainRef() chain.Ref {
-	return chain.Ref{Shard: s.nodeID, Size: uint64(len(s.chainLeaves)), Root: merkle.Root(s.chainLeaves)}
+	return chain.Ref{Shard: s.chainID(), Size: uint64(len(s.chainLeaves)), Root: merkle.Root(s.chainLeaves)}
 }
 
 // chainSize is the size of the server's chain in ch, 0 without ch or a
-// reference to it.
+// reference to it. Call with s.mu held, after genesis.
 func (s *Server) chainSize(ch *teamlog.CoSigned) uint64 {
 	if ch == nil {
 		return 0
 	}
 	for _, r := range ch.Head.Chains {
-		if r.Shard == s.nodeID {
+		if r.Shard == s.chainID() {
 			return r.Size
 		}
 	}
@@ -52,7 +56,7 @@ func (s *Server) chainProofs(ss *session, body []byte) (func() ([]byte, *proto.E
 	if len(r.Indices) > 0 {
 		return nil, proto.Errf(proto.CodeRefused, "chain proofs: chain records are not served")
 	}
-	if r.Shard != s.nodeID {
+	if r.Shard != s.chainID() {
 		return nil, proto.Errf(proto.CodeNotFound, "chain proofs: not this server's chain")
 	}
 	if r.Size == 0 || r.Size > s.chainCap(ss) || r.OldSize > r.Size {
