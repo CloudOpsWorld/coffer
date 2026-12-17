@@ -159,6 +159,17 @@ func (h *RoleHistory) held(key roleKey, n uint64) bool {
 	return false
 }
 
+// HeldAdmin reports whether id held an admin role (team admin, or admin
+// of a scope) at any log size h covers.
+func (h *RoleHistory) HeldAdmin(id [32]byte) bool {
+	for _, e := range h.ev {
+		if e.on && e.key.id == id && e.key.kind != roleScopeLive {
+			return true
+		}
+	}
+	return false
+}
+
 // TeamAdminAt reports whether id was a team admin at log size n; false
 // for a size h does not cover.
 func (h *RoleHistory) TeamAdminAt(id [32]byte, n uint64) bool {

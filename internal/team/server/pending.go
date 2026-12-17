@@ -82,6 +82,11 @@ func (s *Server) propose(ss *session, body []byte, now time.Time) ([]byte, *prot
 	if e.Kind == teamlog.KindGenesis || !e.Kind.Known() {
 		return nil, proto.Errf(proto.CodeRefused, "propose: not a kind that can be proposed")
 	}
+	// A change only security keys could allow (the emergency stop, P6-1)
+	// is never kept pending: Apply would refuse it however many sign.
+	if err := teamlog.CheckProposal(s.cur, e.Kind, e.Body); errors.Is(err, teamlog.ErrNeedsKeyCheck) {
+		return nil, proto.Errf(proto.CodeRefused, "propose: %v", err)
+	}
 	h, err := teamlog.BodyHeader(e.Body)
 	if err != nil {
 		return nil, malformed("propose", err)

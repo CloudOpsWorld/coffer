@@ -69,18 +69,26 @@ type relKey struct {
 	V    uint64
 }
 
-// noteRot records that member was released version v of item at t (Unix
-// seconds) in the rotation data (s.rot): one entry per (member, item,
-// version), its latest time (F9). Call with s.mu held.
-func (s *Server) noteRot(member [32]byte, item [16]byte, v uint64, t int64) {
+// rotRel is one (member, item, version) of the rotation data: the latest
+// release's time and the scope of the grant it was released under (an
+// item's versions keep their scope).
+type rotRel struct {
+	Time  int64
+	Scope string
+}
+
+// noteRot records that member was released version v of item, of scope,
+// at t (Unix seconds) in the rotation data (s.rot): one entry per
+// (member, item, version), its latest time (F9). Call with s.mu held.
+func (s *Server) noteRot(member [32]byte, item [16]byte, v uint64, scope string, t int64) {
 	m := s.rot[member]
 	if m == nil {
-		m = make(map[relKey]int64)
+		m = make(map[relKey]rotRel)
 		s.rot[member] = m
 	}
 	k := relKey{item, v}
-	if old, ok := m[k]; !ok || t > old {
-		m[k] = t
+	if old, ok := m[k]; !ok || t > old.Time {
+		m[k] = rotRel{Time: t, Scope: scope}
 	}
 }
 
@@ -133,7 +141,7 @@ type denialRec struct {
 // Call before the server is shared, after the thresholds are loaded.
 func (s *Server) loadReleases(now time.Time) {
 	s.rel = make(map[[32]byte][]relRec)
-	s.rot = make(map[[32]byte]map[relKey]int64)
+	s.rot = make(map[[32]byte]map[relKey]rotRel)
 	s.use = make(map[[16]byte]*grantUse)
 	from := now.Add(-RotationWindow).Unix()
 	s.st.EachGrant(func(g store.Grant) bool {
@@ -148,7 +156,7 @@ func (s *Server) loadReleases(now time.Time) {
 		for _, r := range rs {
 			if r.Time >= from {
 				s.rel[r.Member] = append(s.rel[r.Member], relRec{Grant: g.ID, Item: g.ItemID, V: r.V, Scope: g.Scope, Time: r.Time})
-				s.noteRot(r.Member, g.ItemID, r.V, r.Time)
+				s.noteRot(r.Member, g.ItemID, r.V, g.Scope, r.Time)
 			}
 		}
 		s.loadUse(g, rs, now)
@@ -214,7 +222,7 @@ func (s *Server) pruneDetect(now time.Time) {
 	if now.Unix()-s.rotPruned >= int64(time.Hour/time.Second) {
 		s.rotPruned = now.Unix()
 		for m, rs := range s.rot {
-			maps.DeleteFunc(rs, func(_ relKey, t int64) bool { return t < from })
+			maps.DeleteFunc(rs, func(_ relKey, r rotRel) bool { return r.Time < from })
 			if len(rs) == 0 {
 				delete(s.rot, m)
 			}
@@ -364,7 +372,7 @@ func (s *Server) noteRelease(member [32]byte, g store.Grant, v uint64, notBefore
 		}
 	}
 
-	s.noteRot(member, g.ItemID, v, t)
+	s.noteRot(member, g.ItemID, v, g.Scope, t)
 	rec := relRec{Grant: g.ID, Item: g.ItemID, V: v, Scope: g.Scope, Time: t}
 	i := len(hist)
 	for i > 0 && relCmp(hist[i-1], rec) > 0 {

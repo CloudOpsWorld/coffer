@@ -181,6 +181,12 @@ func (s *Server) appendEntry(e teamlog.Entry, raw []byte, now time.Time) (uint64
 	if perr := s.reshareGate(ns); perr != nil {
 		return 0, perr
 	}
+	// P6-16: the versions a key the entry takes out could open are
+	// flagged, durably, before the entry is appended (a failure refuses
+	// it; flags of an entry then not appended are harmless).
+	if perr := s.storeFlags(s.removalFlags(s.cur, ns, now)); perr != nil {
+		return 0, perr
+	}
 	if storeFail != nil && storeFail("append-log") {
 		return 0, internal("append", errors.New("injected"))
 	}

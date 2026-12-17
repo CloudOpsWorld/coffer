@@ -1674,3 +1674,71 @@ func TestTeamDecoys(t *testing.T) {
 		t.Fatalf("args %+v", c.args)
 	}
 }
+
+// TestTeamRotateList: team rotate-list prints each flag (the item's name
+// where known, else its id; the member's name and fingerprint, else its
+// key id), marks re-versioned ones, and sends scope, all and released;
+// --all with --released is a usage error, sent nowhere.
+func TestTeamRotateList(t *testing.T) {
+	f := newFakeTeam()
+	id := strings.Repeat("ab", 16)
+	f.data["team-rotate-list"] = []agent.RotateFlagInfo{
+		{Item: id, Name: "db password", V: 1, Scope: "ops", Reason: "released to a removed member", MemberID: strings.Repeat("01", 32),
+			Member: "carol", Fingerprint: "AAAA-BBBB-CCCC-DDDD", Time: 1_800_000_000, Current: 1},
+		{Item: strings.Repeat("cd", 16), V: 3, Scope: "ops", Reason: "granted to a group the member left", MemberID: strings.Repeat("02", 32),
+			Time: 1_800_000_060, Current: 4, Resolved: true},
+	}
+	code, out, errs := teamRun(t, f, false, "rotate-list", "ops", "--all")
+	if code != ExitOK {
+		t.Fatalf("%d %s", code, errs)
+	}
+	for _, want := range []string{"db password", "released to a removed member", "carol", "AAAA-BBBB-CCCC-DDDD", "2027-01-15T08:00:00Z",
+		strings.Repeat("cd", 16), "key " + strings.Repeat("02", 32), "(not a member this vault knows)", "re-versioned (v4)"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output %q lacks %q", out, want)
+		}
+	}
+	if strings.Count(out, "re-versioned") != 1 {
+		t.Fatalf("output %q: only the resolved flag is re-versioned", out)
+	}
+	if c, _ := f.last("team-rotate-list"); c.args["scope"] != "ops" || c.args["all"] != "true" || c.args["released"] != "" {
+		t.Fatalf("args %+v", c.args)
+	}
+	if code, _, _ := teamRun(t, f, false, "rotate-list", "--released"); code != ExitOK {
+		t.Fatal("rotate-list --released")
+	}
+	if c, _ := f.last("team-rotate-list"); c.args["released"] != "true" || c.args["scope"] != "" || c.args["all"] != "" {
+		t.Fatalf("args %+v", c.args)
+	}
+	n := len(f.calls)
+	if code, _, _ := teamRun(t, f, false, "rotate-list", "--all", "--released"); code != ExitUsage || len(f.calls) != n {
+		t.Fatalf("--all --released: %d, calls %+v", code, f.calls[n:])
+	}
+	f.data["team-rotate-list"] = []agent.RotateFlagInfo{}
+	if code, out, _ := teamRun(t, f, false, "rotate-list"); code != ExitOK || !strings.Contains(out, "Nothing to re-version") {
+		t.Fatalf("empty list: %d %q", code, out)
+	}
+}
+
+// TestTeamEmergencyStopRefused (P6-1): team emergency-stop is refused at
+// once with the plan-4 text, which points at rotate-list --released; the
+// agent is not asked (no preview, no op, so no prompt), and the exit code
+// is a refused team change's.
+func TestTeamEmergencyStopRefused(t *testing.T) {
+	f := newFakeTeam()
+	code, out, errs := teamRun(t, f, false, "emergency-stop")
+	want := "refused: the emergency stop needs two team admins' security keys, which this version does not support (plan 4). " +
+		"The versions released in the last 90 days: coffer team rotate-list --released"
+	if !strings.Contains(errs, want) || out != "" {
+		t.Fatalf("stderr %q stdout %q", errs, out)
+	}
+	if len(f.calls) != 0 || len(f.previews) != 0 {
+		t.Fatalf("the agent was asked: calls %+v previews %+v", f.calls, f.previews)
+	}
+	g := newFakeTeam()
+	g.errs["team-preview"] = fmt.Errorf("%w: refused: teamlog: rule violated", agent.ErrTeam)
+	refused, _, _ := teamRun(t, g, false, "scope", "create", "x")
+	if code != refused || code == ExitOK {
+		t.Fatalf("exit %d, a refused team change exits %d", code, refused)
+	}
+}

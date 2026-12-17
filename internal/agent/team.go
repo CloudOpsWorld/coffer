@@ -2857,14 +2857,17 @@ func groupMemberArgs(st *teamlog.State, addArg, removeArg string) (add, remove [
 // opTeamPropose (admins): Args change (scope-create, scope-delete,
 // member-remove, scope-admin-add, scope-admin-remove, team-admin-add,
 // team-admin-remove, policy-set, group-create, group-delete,
-// group-members), scope, member; for policy-set also tier, k, ceiling and
-// reason-required (policyArgs); for group-create group (the name) and id
-// (groupIDArg); for group-delete group; for group-members group, add and
-// remove (groupMemberArgs). Every value a build closes over is resolved
+// group-members, emergency-stop, emergency-resume), scope, member; for
+// policy-set also tier, k, ceiling and reason-required (policyArgs); for
+// group-create group (the name) and id (groupIDArg); for group-delete
+// group; for group-members group, add and remove (groupMemberArgs).
+// Every value a build closes over is resolved
 // once, before the first build. The log's rules are run on the verified
 // state first (teamlog.CheckProposal: a change they refuse, such as a
 // tombstoned group id, is refused without a prompt), then presence, then
-// the entry is posted as pending (7 days) for the other admins.
+// the entry is posted as pending (7 days) for the other admins. The
+// emergency stop and its undoing need security keys (P6-1): the log's
+// rules refuse them, so they are refused here before any prompt.
 func (s *Server) opTeamPropose(ctx context.Context, r policy.Requester, q *Request) Response {
 	ts, v, closes, err := s.teamBegin(r, q)
 	if err != nil {
@@ -2950,9 +2953,15 @@ func (s *Server) opTeamPropose(ctx context.Context, r policy.Requester, q *Reque
 		build = func(h teamlog.Header) []byte {
 			return teamlog.GroupMembers{Header: h, GroupID: g.ID, Add: add, Remove: remove}.Marshal()
 		}
+	case "emergency-stop", "emergency-resume":
+		kind = teamlog.KindEmergencyStop
+		if q.Args["change"] == "emergency-resume" {
+			kind = teamlog.KindEmergencyResume
+		}
+		build = func(h teamlog.Header) []byte { return teamlog.EmergencyStop{Header: h}.Marshal() }
 	default:
 		return fail(badRequest("change: scope-create, scope-delete, member-remove, scope-admin-add, scope-admin-remove, team-admin-add, " +
-			"team-admin-remove, policy-set, group-create, group-delete or group-members"))
+			"team-admin-remove, policy-set, group-create, group-delete, group-members, emergency-stop or emergency-resume"))
 	}
 	desc := ts.c.Describe(st, teamlog.Entry{Kind: kind, Body: build(teamlog.Header{})})
 	// Final review I-3: the log's rules run on the verified state before
@@ -4454,6 +4463,7 @@ func (s *Server) teamOps() map[string]func(context.Context, policy.Requester, *R
 		"team-policy": s.opTeamPolicy, "team-groups": s.opTeamGroups, "team-alerts": s.opTeamAlerts,
 		"team-alert-rules": s.opTeamAlertRules, "team-alert-rules-set": s.opTeamAlertRulesSet,
 		"team-decoys": s.opTeamDecoys, "team-decoy-set": s.opTeamDecoySet,
+		"team-rotate-list": s.opTeamRotateList,
 	}
 }
 
@@ -5235,4 +5245,93 @@ func (s *Server) opTeamDecoySet(ctx context.Context, r policy.Requester, q *Requ
 		return teamFail(err)
 	}
 	return okData(map[string]any{"applied": res.Applied, "have": res.Have, "need": res.Need, "seq": next.Seq})
+}
+
+// ---- rotation lists (P6-16) ----
+
+// RotateFlagInfo is one entry of a rotation list (team-rotate-list): an
+// item version (its name where known here, else only its id), its scope,
+// why it is listed (Reason, in words), the member it is about (its name
+// and fingerprint from the log's key history, removed members included;
+// only its key id when this vault never saw its key), when (Unix
+// seconds: the release, or the removal), the item's current version, and
+// Resolved when a newer version was written (re-versioned).
+type RotateFlagInfo struct {
+	Item        string `json:"item"`
+	Name        string `json:"name,omitempty"`
+	V           uint64 `json:"v"`
+	Scope       string `json:"scope"`
+	Reason      string `json:"reason"`
+	MemberID    string `json:"member_id"`
+	Member      string `json:"member,omitempty"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+	Time        int64  `json:"time"`
+	Current     uint64 `json:"current"`
+	Resolved    bool   `json:"resolved,omitempty"`
+}
+
+// rotateReason is a flag's reason in words.
+func rotateReason(r uint8) string {
+	switch r {
+	case 0:
+		return "released in the last 90 days"
+	case chain.FlagReleased:
+		return "released to a removed member"
+	case chain.FlagAdminReleased:
+		return "released to a removed admin"
+	case chain.FlagAdminK1:
+		return "written while k was 1, and its admin lost the role"
+	case chain.FlagGroupGrant:
+		return "granted to a group the member left"
+	}
+	return fmt.Sprintf("reason %d", r)
+}
+
+// opTeamRotateList (P6-16): Args scope (optional: one scope; else every
+// scope the caller administers), all ("true": the re-versioned flags
+// too) and released ("true": instead, every version released in the last
+// 90 days, the emergency stop's list). The server lists only the scopes
+// the caller administers (a team admin: all); a scope asked for that the
+// caller does not administer on its verified state is refused. Nothing
+// is signed or prompted.
+func (s *Server) opTeamRotateList(ctx context.Context, r policy.Requester, q *Request) Response {
+	ts, _, _, err := s.teamBegin(r, q)
+	if err != nil {
+		return teamFail(err)
+	}
+	st := ts.c.State()
+	if st == nil {
+		return teamFail(client.ErrNoHead)
+	}
+	req := proto.RotateListReq{Scope: q.Args["scope"]}
+	for name, dst := range map[string]*bool{"all": &req.All, "released": &req.Released} {
+		switch q.Args[name] {
+		case "", "false":
+		case "true":
+			*dst = true
+		default:
+			return fail(badRequest("%s: true or false", name))
+		}
+	}
+	if req.All && req.Released {
+		return fail(badRequest("all and released: one or the other"))
+	}
+	if sc := req.Scope; sc != "" && !slices.Contains(adminScopes(st, ts.c.Keys().KeyID()), sc) {
+		return teamFail(fmt.Errorf("%w: rotation lists are listed to the admins of their scope", client.ErrNotAdmin))
+	}
+	l, err := ts.c.RotateList(ctx, req)
+	if err != nil {
+		return teamFail(err)
+	}
+	names := ts.c.Names()
+	out := []RotateFlagInfo{}
+	for _, f := range l {
+		info := RotateFlagInfo{Item: hex.EncodeToString(f.Item[:]), Name: hw.CleanText(names[f.Item]), V: f.V, Scope: hw.CleanText(f.Scope),
+			Reason: rotateReason(f.Reason), MemberID: hex.EncodeToString(f.Member[:]), Time: f.Time, Current: f.Current, Resolved: f.Resolved()}
+		if p, n, ok := ts.c.Member(f.Member); ok {
+			info.Member, info.Fingerprint = hw.CleanText(n), identity.Fingerprint(st.TeamID, p)
+		}
+		out = append(out, info)
+	}
+	return okData(out)
 }

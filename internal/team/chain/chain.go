@@ -9,6 +9,8 @@
 package chain
 
 import (
+	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -244,13 +246,13 @@ func (f Flag) Marshal() []byte {
 	return e.Out()
 }
 
-// maxFlag bounds an encoded Flag.
-const maxFlag = 16 + 8 + 4 + MaxScope + 1 + 32 + 8
+// MaxFlag bounds an encoded Flag.
+const MaxFlag = 16 + 8 + 4 + MaxScope + 1 + 32 + 8
 
 // UnmarshalFlag strictly decodes a Flag; a reason other than the four above
 // is refused.
 func UnmarshalFlag(b []byte) (Flag, error) {
-	d := wire.NewDec(b, maxFlag)
+	d := wire.NewDec(b, MaxFlag)
 	var f Flag
 	copy(f.Item[:], d.Fixed(16))
 	f.V = d.U64()
@@ -265,6 +267,13 @@ func UnmarshalFlag(b []byte) (Flag, error) {
 		return Flag{}, fmt.Errorf("%w: %d", ErrReason, f.Reason)
 	}
 	return f, nil
+}
+
+// CompareFlags orders flags by scope, item, version, member and reason
+// (the order rotation lists are stored, sent and checked in).
+func CompareFlags(a, b Flag) int {
+	return cmp.Or(cmp.Compare(a.Scope, b.Scope), bytes.Compare(a.Item[:], b.Item[:]), cmp.Compare(a.V, b.V),
+		bytes.Compare(a.Member[:], b.Member[:]), cmp.Compare(a.Reason, b.Reason))
 }
 
 // What a Filter selects by.

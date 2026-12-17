@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1435,4 +1436,49 @@ func TestWitnessChainRestartThenShrink(t *testing.T) {
 	w = openWitness(t, dir, wk, tm)
 	f.chain = f.chain[:1]
 	requireAlarm(t, step(t, w, f), f, w, 1, wk, "chain rollback")
+}
+
+// TestWitnessRefusesEmergencyStop (P6-1): an emergency stop or its undoing
+// in the server's log, though signed by both team admins, breaks a rule
+// (it needs security keys): the witness raises the alarm and co-signs
+// nothing. One in the witness's own log does not replay: it does not
+// start.
+func TestWitnessRefusesEmergencyStop(t *testing.T) {
+	for _, k := range []teamlog.Kind{teamlog.KindEmergencyStop, teamlog.KindEmergencyResume} {
+		wk := newKey(t)
+		tm := newTeam(t, 1, pubOf(wk))
+		w := openWitness(t, t.TempDir(), wk, tm)
+		f := newFake(t, tm)
+		if err := step(t, w, f); err != nil {
+			t.Fatal(err)
+		}
+		bad := mkEntry(k, teamlog.EmergencyStop{Header: tm.header()}.Marshal(), tm.f1, tm.f2)
+		f.serve = append(slices.Clone(tm.entries), bad.Marshal())
+		requireAlarm(t, step(t, w, f), f, w, 1, wk, "security keys")
+	}
+
+	wk := newKey(t)
+	tm := newTeam(t, 1, pubOf(wk))
+	dir := t.TempDir()
+	w := openWitness(t, dir, wk, tm)
+	tm.scope("ops")
+	if err := step(t, w, newFake(t, tm)); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	st, err := teamlog.Replay([]teamlog.Entry{mustEntry(t, tm.entries[0])})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := mkEntry(teamlog.KindEmergencyStop, teamlog.EmergencyStop{Header: teamlog.Header{TeamID: st.TeamID, Seq: st.Seq, Prev: st.LastHash,
+		Proposer: kid(tm.f1)}}.Marshal(), tm.f1, tm.f2)
+	if err := os.WriteFile(filepath.Join(dir, logDir, fmt.Sprintf("%020d", 1)), bad.Marshal(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if w2, err := New(dir, wk); err == nil || !strings.Contains(err.Error(), "security keys") {
+		if err == nil {
+			w2.Close()
+		}
+		t.Fatalf("a local log holding an emergency stop: %v", err)
+	}
 }

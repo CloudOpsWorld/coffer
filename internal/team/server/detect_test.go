@@ -683,14 +683,14 @@ func TestRotationData(t *testing.T) {
 	if len(rel) != maxRelPerMember || slices.ContainsFunc(rel, func(r relRec) bool { return r.Item == otherItem }) {
 		t.Fatalf("s.rel: %d releases, the other item's kept: %v", len(rel), slices.ContainsFunc(rel, func(r relRec) bool { return r.Item == otherItem }))
 	}
-	if len(rot) != 2 || rot[b] == 0 || rot[a] != now.Add(5000*time.Second).Unix() {
+	if len(rot) != 2 || rot[b].Time == 0 || rot[a].Time != now.Add(5000*time.Second).Unix() || rot[a].Scope != "ops" {
 		t.Fatalf("rotation data %+v", rot)
 	}
 	f.reopen()
 	f.s.mu.Lock()
 	rot = maps.Clone(f.s.rot[kid(f.m2)])
 	f.s.mu.Unlock()
-	if len(rot) != 2 || rot[a] == 0 || rot[b] == 0 {
+	if len(rot) != 2 || rot[a].Time == 0 || rot[b].Time == 0 || rot[a].Scope != "ops" {
 		t.Fatalf("rotation data after a restart %+v", rot)
 	}
 	f.clk.Add(RotationWindow + time.Hour)

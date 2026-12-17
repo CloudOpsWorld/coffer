@@ -280,10 +280,10 @@ type Server struct {
 	denials  map[[32]byte][]denialRec
 	rel      map[[32]byte][]relRec
 	// rot is the rotation data: each member's released (item, version)
-	// of the last RotationWindow, with its latest time, rebuilt at load
-	// (F9; Task 10's rotation lists). Bounded by the items' versions, not
-	// by the releases. rotPruned is when pruneDetect last walked it.
-	rot       map[[32]byte]map[relKey]int64
+	// of the last RotationWindow, with its latest time and its scope,
+	// rebuilt at load (F9; the rotation lists, rotation.go). Bounded by
+	// the items' versions, not by the releases. rotPruned is when pruneDetect last walked it.
+	rot       map[[32]byte]map[relKey]rotRel
 	rotPruned int64
 	use       map[[16]byte]*grantUse
 	// refMu guards ref, rule 5's refused-connection table: never s.mu
@@ -377,7 +377,7 @@ func New(cfg Config) (*Server, error) {
 		alertOverflow: make(map[uint8]uint32),
 		alertDropped:  make(map[[32]byte]uint32),
 		reqTimes:      make(map[[32]byte][]reqRec),
-		rot:           make(map[[32]byte]map[relKey]int64),
+		rot:           make(map[[32]byte]map[relKey]rotRel),
 		denials:       make(map[[32]byte][]denialRec),
 		rel:           make(map[[32]byte][]relRec),
 		use:           make(map[[16]byte]*grantUse),
@@ -1101,6 +1101,7 @@ var allowed = map[class]map[uint16]bool{
 		proto.TypeGroupGrants: true, proto.TypeGetGroupKey: true, proto.TypeGroupJobs: true, proto.TypePutGroupKey: true,
 		proto.TypePutGroupWraps: true, proto.TypePutRewraps: true, proto.TypeChainProofs: true,
 		proto.TypePostSetting: true, proto.TypeSettings: true, proto.TypeDeny: true, proto.TypeReportBad: true,
+		proto.TypeRotateList: true,
 	},
 	classWitness: {
 		proto.TypeGetLog: true, proto.TypeGetHead: true, proto.TypeGetProofs: true, proto.TypeCoSign: true,
@@ -1234,6 +1235,8 @@ func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []b
 		perr = s.deny(ss, body, now)
 	case proto.TypeReportBad:
 		perr = s.reportBad(ss, body, now)
+	case proto.TypeRotateList:
+		resp, perr = s.rotateList(ss, body, now)
 	}
 	// A stranger session carries one attempt: a Bootstrap (which, if it
 	// succeeds, allows one AppendLog) or a JoinRequest; it ends after it

@@ -39,6 +39,7 @@ import (
 
 	"coffer/internal/secmem"
 	fsx "coffer/internal/store"
+	"coffer/internal/team/chain"
 	"coffer/internal/team/items"
 	"coffer/internal/team/proto"
 	"coffer/internal/team/teamlog"
@@ -54,6 +55,8 @@ var (
 	ErrNoKey    = errors.New("store: no storage key set")
 	ErrFull     = errors.New("store: quota reached")
 	ErrExpired  = errors.New("store: expired")
+	// ErrComplete refuses to delete a complete grant (DropGrant, P6-16).
+	ErrComplete = errors.New("store: a complete grant is never deleted")
 	// ErrNotWritten marks a write that failed before anything reached its
 	// place (PutVersion): the old state is intact. Any other write error
 	// may have left the new data in place (after the rename).
@@ -338,6 +341,11 @@ type Store struct {
 	groups map[[16]byte]*groupState
 	// settings indexes the latest applied setting of each target (settings.go).
 	settings map[settingKey]*settingState
+	// flags holds the rotation flags, each once, flagIdx where each is,
+	// and flagN the next flags file's number (flags.go).
+	flags   []chain.Flag
+	flagIdx map[flagKey]int
+	flagN   uint64
 
 	chainLeaves [][32]byte // the Merkle leaf of each chain record, in order
 }
@@ -370,6 +378,7 @@ func Open(dir string) (*Store, error) {
 		groups: make(map[[16]byte]*groupState),
 
 		settings: make(map[settingKey]*settingState),
+		flagIdx:  make(map[flagKey]int),
 	}
 	if err := s.index(); err != nil {
 		unlock()
@@ -730,6 +739,9 @@ func (s *Store) index() error {
 		return err
 	}
 	if err := s.indexSettings(); err != nil {
+		return err
+	}
+	if err := s.indexFlags(); err != nil {
 		return err
 	}
 	return s.indexPending()
@@ -1308,13 +1320,19 @@ func (s *Store) MarkComplete(id [16]byte) error {
 	return nil
 }
 
-// DropGrant deletes grant id and everything stored with it.
+// DropGrant deletes pending grant id and everything stored with it. A
+// complete grant is never deleted (ErrComplete): its releases are what a
+// removal's rotation flags are read from (P6-16), so a revoked grant, or
+// one of a deleted group or scope, stays.
 func (s *Store) DropGrant(id [16]byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m, ok := s.grants[id]
 	if !ok {
 		return ErrNotFound
+	}
+	if m.complete {
+		return ErrComplete
 	}
 	if err := removeDir(s.grantDir(id)); err != nil {
 		return err

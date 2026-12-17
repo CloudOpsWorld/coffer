@@ -64,6 +64,12 @@ func (c *Client) proposeOnce(ctx context.Context, kind teamlog.Kind, build func(
 	}
 	me := c.cfg.Keys.KeyID()
 	body := build(teamlog.Header{TeamID: st.TeamID, Seq: st.Seq, Prev: st.LastHash, Proposer: me})
+	// A change only security keys could allow (the emergency stop, P6-1)
+	// is refused here, before it is signed or sent: no client can make
+	// one this version would accept.
+	if err := teamlog.CheckProposal(st, kind, body); errors.Is(err, teamlog.ErrNeedsKeyCheck) {
+		return PendingChange{}, fmt.Errorf("%w: %w", ErrRefused, err)
+	}
 	sig, err := c.cfg.Keys.Sign(kind.Domain(), body)
 	if err != nil {
 		return PendingChange{}, err
@@ -348,6 +354,10 @@ func (c *Client) Describe(st *teamlog.State, e teamlog.Entry) string {
 			}
 			return out
 		}
+	case teamlog.KindEmergencyStop:
+		return "emergency stop of the team (needs two team admins' security keys)"
+	case teamlog.KindEmergencyResume:
+		return "undo the team's emergency stop (needs two team admins' security keys)"
 	}
 	return fmt.Sprintf("a %s entry that does not decode", e.Kind)
 }

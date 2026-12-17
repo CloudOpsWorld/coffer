@@ -211,6 +211,12 @@ func init() {
 		{"decoy unmark", "SCOPE/NAME",
 			"unmark a decoy (the scope's admins and the team admins are alerted); a second admin of SCOPE runs the same command", teamDecoySet(false)},
 		{"decoys", "[SCOPE]", "list the decoys of the scopes you administer, and the changes waiting for a second admin", teamDecoys},
+		{"rotate-list", "[SCOPE] [--all|--released]",
+			"list the item versions to re-version (`coffer team edit`) because a member, an admin or a group member who could open them " +
+				"was removed; --all also lists those re-versioned since; --released lists instead every version released in the last 90 days " +
+				"(admins of SCOPE; team admins: every scope)", teamRotateList},
+		{"emergency-stop", "",
+			"stop the team in an emergency: needs two team admins' security keys, which this version does not support (refused)", teamEmergencyStop},
 		{"get", "SCOPE/NAME [FIELD] [--force|--reveal]",
 			"write a field (default: the main one) of a team item you hold a grant for to stdout: --force to a pipe or file, --reveal to a terminal", teamGet},
 		{"copy", "SCOPE/NAME [FIELD] [--no-clear]", "copy a field of a team item to the clipboard (cleared after 30 s)", teamCopy},
@@ -2403,6 +2409,85 @@ func teamDecoys(e *Env, args []string) error {
 		}
 		fmt.Fprintf(tw, "%s/%s\t%s\t%s\t%d\t%s\t%s\n", clean(d.Scope), clean(name), clean(d.Item), state, d.Seq,
 			clean(strings.Join(d.Signers, ", ")), clean(note))
+	}
+	return tw.Flush()
+}
+
+// ---- rotation lists and the emergency stop (P6-16, P6-1) ----
+
+// emergencyStopRefused is `team emergency-stop`'s answer until security
+// keys exist (plan 4, P6-1).
+const emergencyStopRefused = "refused: the emergency stop needs two team admins' security keys, which this version does not support " +
+	"(plan 4). The versions released in the last 90 days: coffer team rotate-list --released"
+
+// teamEmergencyStop refuses at once (P6-1): the stop needs two team
+// admins' security keys, so nothing is asked of the agent and nothing is
+// prompted. The exit code is a refused team change's.
+func teamEmergencyStop(e *Env, args []string) error {
+	pos, err := parse(teamFlags(e, "emergency-stop"), args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return teamUsage("emergency-stop")
+	}
+	return errors.New(emergencyStopRefused)
+}
+
+// teamRotateList prints the rotation list (team-rotate-list): each item
+// version, by name where known here (else its id), its version, scope,
+// why it is listed, the member (name and fingerprint, or its key id),
+// when, and "re-versioned" once a newer version was written.
+func teamRotateList(e *Env, args []string) error {
+	fs := teamFlags(e, "rotate-list")
+	all := fs.Bool("all", false, "also list the versions re-versioned since")
+	released := fs.Bool("released", false, "list every version released in the last 90 days instead")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 1 || *all && *released {
+		return teamUsage("rotate-list")
+	}
+	a := map[string]string{}
+	if len(pos) == 1 {
+		a["scope"] = pos[0]
+	}
+	if *all {
+		a["all"] = "true"
+	}
+	if *released {
+		a["released"] = "true"
+	}
+	var l []agent.RotateFlagInfo
+	if _, err := teamDo(e, "team-rotate-list", a, nil, &l); err != nil {
+		return err
+	}
+	if len(l) == 0 {
+		if *released {
+			fmt.Fprintln(e.Stdout, "No version was released in the last 90 days.")
+		} else {
+			fmt.Fprintln(e.Stdout, "Nothing to re-version.")
+		}
+		return nil
+	}
+	tw := tabwriter.NewWriter(e.Stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "ITEM\tV\tSCOPE\tREASON\tMEMBER\tFINGERPRINT\tTIME\tSTATE")
+	for _, f := range l {
+		item := f.Name
+		if item == "" {
+			item = f.Item
+		}
+		member, fp := f.Member, f.Fingerprint
+		if member == "" {
+			member, fp = "key "+f.MemberID, "(not a member this vault knows)"
+		}
+		state := ""
+		if f.Resolved {
+			state = fmt.Sprintf("re-versioned (v%d)", f.Current)
+		}
+		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\t%s\t%s\t%s\n", clean(item), f.V, clean(f.Scope), clean(f.Reason), clean(member), clean(fp),
+			time.Unix(f.Time, 0).UTC().Format(time.RFC3339), state)
 	}
 	return tw.Flush()
 }

@@ -1669,6 +1669,63 @@ func (c *Client) ListItems(ctx context.Context) ([]proto.ItemInfo, error) {
 	return out, nil
 }
 
+// maxRotatePages caps the pages of one RotateList listing.
+const maxRotatePages = 1024
+
+// RotateList lists the rotation flags the server holds (P6-16) for q
+// (q.After is ignored: every page is read): those of q.Scope, or of every
+// scope this member administers when it is empty; with q.All the
+// resolved ones too; with q.Released every version released in the last
+// 90 days instead (Reason 0). A member who administers none gets none.
+// The flags are the server's notes, not signed: a listing that is out of
+// order (chain.CompareFlags, strictly ascending across pages), repeats,
+// or pages past maxRotatePages is refused (it could loop or repeat).
+func (c *Client) RotateList(ctx context.Context, q proto.RotateListReq) ([]proto.FlagView, error) {
+	q.After = 0
+	if _, err := proto.UnmarshalRotateListReq(q.Marshal()); err != nil {
+		return nil, err
+	}
+	if c.State() == nil {
+		return nil, ErrNoHead
+	}
+	var out []proto.FlagView
+	err := c.do(ctx, func(s *session) error {
+		out = nil
+		q := q
+		for range maxRotatePages {
+			b, err := s.call(proto.TypeRotateList, q.Marshal())
+			if err != nil {
+				return err
+			}
+			l, err := proto.UnmarshalRotateList(b)
+			if err != nil {
+				return err
+			}
+			for _, f := range l.Flags {
+				if len(out) > 0 && chain.CompareFlags(out[len(out)-1].Flag, f.Flag) >= 0 {
+					return fmt.Errorf("%w: the server's rotation list is out of order", ErrRefused)
+				}
+				if q.Released != (f.Reason == 0) {
+					return fmt.Errorf("%w: the server's rotation list mixes releases and flags", ErrRefused)
+				}
+				out = append(out, f)
+			}
+			if !l.More {
+				return nil
+			}
+			if len(l.Flags) == 0 {
+				return fmt.Errorf("%w: the server's rotation list page is empty but says more follow", ErrRefused)
+			}
+			q.After += uint32(len(l.Flags))
+		}
+		return fmt.Errorf("%w: the server's rotation list runs past %d pages", ErrRefused, maxRotatePages)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // getGrant fetches a grant (GetGrant): a complete one of this member's, or
 // any of a scope it administers. Nothing in it is verified here.
 func (s *session) getGrant(id [16]byte) (proto.GrantView, error) {
