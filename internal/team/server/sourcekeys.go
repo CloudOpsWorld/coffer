@@ -24,8 +24,10 @@ import (
 // sourceKeySize random bytes in the server directory's sourceKeyDir,
 // readable by the server's user only, and is deleted sourceKeyLife after
 // its month began (pruneSourceKeys, at load and at the ticks), after
-// which that month's tags name no address anyone can find again
-// (crypto-shredding). The plain source goes only into the alert mailed to
+// which, once every copy of the key is gone (a backup or snapshot of the
+// server directory keeps one: review m-3), that month's tags name no
+// address anyone can find again (crypto-shredding). A key file of the
+// wrong size (a crash before its write was synced) is made again. The plain source goes only into the alert mailed to
 // the admins and the in-memory table of refusals (refTable).
 const (
 	sourceKeyDir  = "source-keys"
@@ -66,6 +68,16 @@ func (s *Server) sourceKey(m string) ([]byte, error) {
 	}
 	p := filepath.Join(dir, m+".key")
 	k, err := readSourceKey(p)
+	if errors.Is(err, errSourceKeySize) {
+		// Left short by a crash before its write was synced (review
+		// m-1): it never held a key that tagged anything, so it is
+		// treated as absent and made again.
+		s.logf("source keys: %v; made again", err)
+		if err := os.Remove(p); err != nil {
+			return nil, err
+		}
+		k, err = nil, os.ErrNotExist
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		k = make([]byte, sourceKeySize)
 		if _, err := rand.Read(k); err != nil {
@@ -76,9 +88,13 @@ func (s *Server) sourceKey(m string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	clear(s.srcKey) // the last month's, no longer used (review m-4)
 	s.srcKey, s.srcKeyMonth = k, m
 	return k, nil
 }
+
+// errSourceKeySize: a key file is not sourceKeySize bytes long.
+var errSourceKeySize = errors.New("a source key file of the wrong size")
 
 // pruneSourceKeys deletes the source keys of months that began more than
 // sourceKeyLife before now, and drops the one in memory if it is one.
@@ -131,7 +147,7 @@ func readSourceKey(p string) ([]byte, error) {
 		return nil, err
 	}
 	if len(k) != sourceKeySize {
-		return nil, fmt.Errorf("%s: %d bytes, want %d", p, len(k), sourceKeySize)
+		return nil, fmt.Errorf("%w: %s: %d bytes, want %d", errSourceKeySize, p, len(k), sourceKeySize)
 	}
 	return k, nil
 }

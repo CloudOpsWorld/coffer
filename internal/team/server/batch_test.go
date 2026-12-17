@@ -684,4 +684,9 @@ func TestHeadIntervalConfig(t *testing.T) {
 	if cand == nil || cand.ch.Head.Time <= old {
 		t.Fatalf("no new head candidate 10 s after the head of %d", old)
 	}
+	// At least a second, whatever the caller sets (review m-7).
+	f.s.cfg.HeadInterval = time.Nanosecond
+	if d := f.s.headInterval(); d != time.Second {
+		t.Fatalf("a 1 ns head interval is %v, want 1s", d)
+	}
 }

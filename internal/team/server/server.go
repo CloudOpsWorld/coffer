@@ -165,13 +165,19 @@ type Config struct {
 	HeadInterval time.Duration
 }
 
-// headInterval is RepublishAfter, or Config.HeadInterval (tests).
+// headInterval is RepublishAfter, or Config.HeadInterval (tests), at
+// least minHeadInterval (review m-7: the server does not rely on its one
+// caller's bound).
 func (s *Server) headInterval() time.Duration {
 	if s.cfg.HeadInterval > 0 {
-		return s.cfg.HeadInterval
+		return max(s.cfg.HeadInterval, minHeadInterval)
 	}
 	return RepublishAfter
 }
+
+// minHeadInterval is the shortest head and batch interval
+// Config.HeadInterval sets.
+const minHeadInterval = time.Second
 
 // candidate is a head the server has signed and asks witnesses to
 // co-sign; state is the log state it covers.

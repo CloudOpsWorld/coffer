@@ -138,3 +138,34 @@ func TestSourceKeyPruneRestart(t *testing.T) {
 		t.Fatal("a kept key tags otherwise after a restart")
 	}
 }
+
+// TestSourceKeyShortRemade (review m-1, m-4): the month's key file left
+// short (a crash before its write was synced) is treated as absent: made
+// again, the tag then a tag and stable. A key replaced in memory at the
+// next month is wiped.
+func TestSourceKeyShortRemade(t *testing.T) {
+	f := settingsFx(t)
+	now := f.clk.Now()
+	dir := filepath.Join(f.dir, sourceKeyDir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, sourceKeyMonth(now)+".key")
+	if err := writeSourceKey(p, []byte("short")); err != nil {
+		t.Fatal(err)
+	}
+	tag := f.tagOf("192.0.2.7", now.Unix())
+	if !sourceTagRE.MatchString(tag) || f.tagOf("192.0.2.7", now.Unix()) != tag {
+		t.Fatalf("tag %q with a short key file", tag)
+	}
+	if k, err := readSourceKey(p); err != nil || len(k) != sourceKeySize {
+		t.Fatalf("the key file made again: %d bytes, %v", len(k), err)
+	}
+	f.s.mu.Lock()
+	old := f.s.srcKey
+	f.s.mu.Unlock()
+	f.tagOf("192.0.2.7", now.AddDate(0, 1, 0).Unix())
+	if !bytes.Equal(old, make([]byte, sourceKeySize)) {
+		t.Fatal("the last month's key is not wiped in memory")
+	}
+}
