@@ -207,12 +207,14 @@ type Server struct {
 	// chainIdx indexes the chain's records (chain.go), rebuilt at load.
 	chainIdx chainIndex
 	// alertCools are the rate rules' alert cooldowns (at most
-	// maxAlertKeys), alertOverflow each rule's count not carried by a key
+	// maxAlertKeys, alertKeysPerRule of a rule; alertKeys counts them per
+	// rule), alertOverflow each rule's count not carried by a key
 	// (dropped or refused at the cap), alertSweepAt when the earliest key
 	// expires, alertDropped each admin's count of alerts evicted or not
 	// delivered and alertUnsent the alerts with no recipient (alerts.go):
 	// memory only (P6-23).
 	alertCools    map[alertKey]*alertCool
+	alertKeys     map[uint8]int
 	alertOverflow map[uint8]uint32
 	alertSweepAt  time.Time
 	alertDropped  map[[32]byte]uint32
@@ -239,6 +241,7 @@ type Server struct {
 	maxHeldRequests  int           // MaxHeldRequests (tests lower it)
 	maxHeldAlerts    int           // MaxHeldAlerts (tests lower it)
 	maxAlertKeys     int           // MaxAlertKeys (tests lower it)
+	alertKeysPerRule int           // alertKeyShare(MaxAlertKeys) (tests lower it)
 	maxAuditBytes    uint64        // MaxAuditBytes (tests lower it)
 	closing          bool
 }
@@ -290,6 +293,7 @@ func New(cfg Config) (*Server, error) {
 		sessions:      make(map[*transport.Conn]*sessInfo),
 		perPeer:       make(map[[32]byte]int),
 		alertCools:    make(map[alertKey]*alertCool),
+		alertKeys:     make(map[uint8]int),
 		alertOverflow: make(map[uint8]uint32),
 		alertDropped:  make(map[[32]byte]uint32),
 
@@ -299,6 +303,7 @@ func New(cfg Config) (*Server, error) {
 		maxHeldRequests:  MaxHeldRequests,
 		maxHeldAlerts:    MaxHeldAlerts,
 		maxAlertKeys:     MaxAlertKeys,
+		alertKeysPerRule: alertKeyShare(MaxAlertKeys),
 		maxAuditBytes:    MaxAuditBytes,
 	}
 	if s.now == nil {

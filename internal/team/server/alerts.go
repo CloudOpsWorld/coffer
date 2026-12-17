@@ -27,11 +27,21 @@ const (
 	// admin's mailbox: past it a waiting alert is evicted for the new one
 	// (the oldest of the rule with the most waiting, Review Focus 2).
 	MaxHeldAlerts = 256
-	// MaxAlertKeys caps the rate rules' cooldown keys (alertCools). At
-	// the cap the expired keys are dropped, and while it stays full a
-	// raise under a new key is only counted (alertOverflow).
+	// MaxAlertKeys caps the rate rules' cooldown keys (alertCools)
+	// overall; each rate rule holds at most its share (alertKeyShare), so
+	// a rule that floods fills only its own. At a rule's share its
+	// expired keys are dropped, and while it stays full a raise under a
+	// new key of that rule is only counted (alertOverflow).
 	MaxAlertKeys = 4096
+	// numRules is how many rules there are (1 to RuleSettingChanged).
+	numRules = int(proto.RuleSettingChanged)
 )
+
+// alertKeyShare is one rule's share of total cooldown keys: max(64,
+// total / the number of rules). The shares sum to at most total once it
+// is 64 rules' worth or more, as MaxAlertKeys is; the overall cap holds
+// in any case (alertCooldown).
+func alertKeyShare(total int) int { return max(64, total/numRules) }
 
 // alertKey is a rate-rule alert's cooldown key. Source is part of it
 // (F5), so each refusing source gets its own alert.
@@ -120,11 +130,15 @@ func (s *Server) raise(a proto.Alert, cooldown bool) {
 
 // alertCooldown applies a rate rule's cooldown to a and reports whether
 // it is raised. A raise within AlertCooldown of its key's last alert is
-// only counted. The table holds at most s.maxAlertKeys keys: a new key at
-// the cap first drops the expired keys (sweepAlertKeys) and, if it is
-// still full, is only counted in its rule's overflow. A raised alert
-// carries its key's count and its rule's overflow in Suppressed, so no
-// count is lost, only attributed to the next alert of the rule.
+// only counted, in its key's Suppressed. Each rule holds at most
+// s.alertKeysPerRule keys and the table at most s.maxAlertKeys: a new key
+// at either cap first drops the expired keys (sweepAlertKeys) and, if it
+// is still full, is only counted in its rule's overflow. One rule's
+// flood fills only its own share, so another rule's new key is still
+// raised (the shares sum to at most the overall cap). A
+// raised alert carries its own key's count in Suppressed and its rule's
+// overflow (the counts under other keys: refused, or left by expired
+// keys) in its Note, so no count is lost.
 func (s *Server) alertCooldown(a *proto.Alert, now time.Time) bool {
 	k := alertKey{a.Rule, a.Scope, a.Subject, a.Item, a.Source}
 	if c, ok := s.alertCools[k]; ok {
@@ -135,18 +149,34 @@ func (s *Server) alertCooldown(a *proto.Alert, now time.Time) bool {
 		a.Suppressed = c.suppressed
 		c.last, c.suppressed = now, 0
 	} else {
-		if len(s.alertCools) >= s.maxAlertKeys {
+		full := func() bool {
+			return s.alertKeys[a.Rule] >= s.alertKeysPerRule || len(s.alertCools) >= s.maxAlertKeys
+		}
+		if full() {
 			s.sweepAlertKeys(now)
 		}
-		if len(s.alertCools) >= s.maxAlertKeys {
+		if full() {
 			s.alertOverflow[a.Rule] = satAdd(s.alertOverflow[a.Rule], 1)
 			return false
 		}
 		s.alertCools[k] = &alertCool{last: now}
+		s.alertKeys[a.Rule]++
 	}
-	a.Suppressed = satAdd(a.Suppressed, s.alertOverflow[a.Rule])
-	delete(s.alertOverflow, a.Rule)
+	if n := s.alertOverflow[a.Rule]; n > 0 {
+		a.Note = overflowNote(a.Note, n)
+		delete(s.alertOverflow, a.Rule)
+	}
 	return true
+}
+
+// overflowNote is note with "N more alerts of this rule were counted,
+// not sent" after it, the note cut to fit proto.MaxAlertNote.
+func overflowNote(note string, n uint32) string {
+	add := fmt.Sprintf("%d more alerts of this rule were counted, not sent", n)
+	if note == "" {
+		return add
+	}
+	return cleanAlertText(note, proto.MaxAlertNote-len(add)-2) + "; " + add
 }
 
 // sweepAlertKeys drops every expired cooldown key, moving its count to
@@ -164,6 +194,9 @@ func (s *Server) sweepAlertKeys(now time.Time) {
 				s.alertOverflow[k.rule] = satAdd(s.alertOverflow[k.rule], c.suppressed)
 			}
 			delete(s.alertCools, k)
+			if s.alertKeys[k.rule]--; s.alertKeys[k.rule] <= 0 {
+				delete(s.alertKeys, k.rule)
+			}
 			continue
 		}
 		if earliest.IsZero() || c.last.Before(earliest) {
@@ -242,6 +275,18 @@ func (s *Server) alertRecipients(scope string, subject [32]byte) [][32]byte {
 	}
 	delete(set, subject)
 	return slices.SortedFunc(maps.Keys(set), func(a, b [32]byte) int { return bytes.Compare(a[:], b[:]) })
+}
+
+// dropsAdmins reports whether a log entry of kind k can take an admin
+// role away (a member removed, a scope or team admin removed, a scope
+// deleted): appendEntry runs dropDemotedAlerts only for these, so no
+// other entry pays its scan of the members and scopes.
+func dropsAdmins(k teamlog.Kind) bool {
+	switch k {
+	case teamlog.KindMemberRemove, teamlog.KindScopeAdminRemove, teamlog.KindTeamAdminRemove, teamlog.KindScopeDelete:
+		return true
+	}
+	return false
 }
 
 // dropDemotedAlerts deletes the waiting alerts of every member of old who

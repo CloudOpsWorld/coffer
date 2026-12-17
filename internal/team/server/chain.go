@@ -157,7 +157,9 @@ func (s *Server) versionRecord(item [16]byte, v uint64, signed []byte) (uint64, 
 // record of it; any other member the records it acted in or that are
 // about it, and the version records of its scopes' items, except alert,
 // setting and flag records and another member's bad-wrap report, which
-// only the admins of their scope (team admins for scope "") read. A
+// only the admins of their scope (team admins for scope "") read; an
+// alert record is never read by its own subject, an admin included
+// (ruling a of the Task 5 review: no alert tips off its subject). A
 // witness or a non-member reads none. Task 8 adds the decoy rule for
 // KindVersion. Call with s.mu held, after genesis.
 //
@@ -181,7 +183,7 @@ func (s *Server) canRead(id [32]byte, r chain.Record) bool {
 	}
 	m, member := st.Members[id]
 	switch {
-	case !member:
+	case !member, r.Kind == chain.KindAlert && r.Subject == id:
 		return false
 	case st.TeamAdmins[id], r.Scope != "" && scopeAdmin(r.Scope):
 		return true

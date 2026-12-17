@@ -198,7 +198,9 @@ func (s *Server) appendEntry(e teamlog.Entry, raw []byte, now time.Time) (uint64
 		// Only now that the entry is appended (F22): a demoted admin's
 		// waiting alerts are taken back, then a tier the entry made stuck
 		// is alerted to the scope's admins of the new state.
-		s.dropDemotedAlerts(old, ns)
+		if dropsAdmins(e.Kind) {
+			s.dropDemotedAlerts(old, ns)
+		}
 		s.alertStuck(old, ns)
 	}
 	// Every pending entry was built on the previous log head (its Header

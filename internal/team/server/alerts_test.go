@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"coffer/internal/team/chain"
 	"coffer/internal/team/identity"
@@ -291,15 +292,16 @@ func TestStuckTierNotAlertedOnFailedAppend(t *testing.T) {
 	}
 }
 
-// TestAlertCooldownBounded (fix round 1, Important 1): churning keys past
-// the cap (lowered to 4) never grows the table past it. A new key at the
-// cap is only counted in its rule's overflow; once the keys expire they
-// are dropped with their counts moved to the overflow, and the next
-// alert of the rule carries every count.
+// TestAlertCooldownBounded (fix round 1, Important 1; fix round 2, B and
+// C): churning keys of one rule past its share (lowered to 4) never grows
+// the rule's keys past it. A new key at the share is only counted in the
+// rule's overflow; once the keys expire they are dropped with their
+// counts moved to the overflow, and the next alert of the rule reports
+// every count in its Note while its Suppressed stays its own key's.
 func TestAlertCooldownBounded(t *testing.T) {
 	f := newFx(t)
 	f.team()
-	f.s.maxAlertKeys = 4
+	f.s.alertKeysPerRule = 4
 	src := func(i int) proto.Alert {
 		return proto.Alert{Rule: proto.RuleRefusedConnections, Source: fmt.Sprintf("203.0.113.%d", i)}
 	}
@@ -307,12 +309,11 @@ func TestAlertCooldownBounded(t *testing.T) {
 		f.raise(src(i), true)
 		f.raise(src(i), true)
 	}
-	for i := 4; i < 10; i++ { // refused at the cap: counted
+	for i := 4; i < 10; i++ { // refused at the share: counted
 		f.raise(src(i), true)
 	}
-	f.raise(proto.Alert{Rule: proto.RuleRequestBurst, Subject: kid(f.m1)}, true) // another rule: refused too
-	if n := len(f.s.alertCools); n != 4 {
-		t.Fatalf("%d keys, want the cap 4", n)
+	if n := f.s.alertKeys[proto.RuleRefusedConnections]; n != 4 || len(f.s.alertCools) != 4 {
+		t.Fatalf("%d keys of the rule (%d in all), want the share 4", n, len(f.s.alertCools))
 	}
 	if n := len(f.alertsOf(f.f1)); n != 4 {
 		t.Fatalf("%d alerts delivered, want 4", n)
@@ -320,22 +321,102 @@ func TestAlertCooldownBounded(t *testing.T) {
 	f.clk.Add(AlertCooldown)
 	for i := 10; i < 30; i++ { // churn: the first sweeps, the rest fill and overflow
 		f.raise(src(i), true)
-		if n := len(f.s.alertCools); n > 4 {
+		if n := f.s.alertKeys[proto.RuleRefusedConnections]; n > 4 || len(f.s.alertCools) > 4 {
 			t.Fatalf("%d keys after source %d", n, i)
 		}
 	}
+	const more = " more alerts of this rule were counted, not sent"
 	l := f.alertsOf(f.f1)
-	if len(l) != 8 || l[4].Suppressed != 4+6 || l[4].Source != "203.0.113.10" {
-		t.Fatalf("after the hour: %d alerts, first new %+v; want Suppressed 10 (4 expired counts, 6 refused)", len(l), l[4])
+	if len(l) != 8 || l[4].Suppressed != 0 || l[4].Note != "10"+more || l[4].Source != "203.0.113.10" {
+		t.Fatalf("after the hour: %d alerts, first new %+v; want Suppressed 0 and the 10 counts (4 expired, 6 refused) in the Note", len(l), l[4])
+	}
+	if l[5].Note != "" {
+		t.Fatalf("the next alert %+v repeats the overflow", l[5])
 	}
 	f.clk.Add(AlertCooldown)
-	f.raise(proto.Alert{Rule: proto.RuleRequestBurst, Subject: kid(f.m1)}, true)
-	if l := f.alertsOf(f.f1); l[len(l)-1].Rule != proto.RuleRequestBurst || l[len(l)-1].Suppressed != 1 {
-		t.Fatalf("request-burst after the churn: %+v, want its refused raise carried", l[len(l)-1])
-	}
 	f.raise(src(99), true)
-	if l := f.alertsOf(f.f1); l[len(l)-1].Suppressed != 16 {
-		t.Fatalf("refused-connections after the churn: %+v, want the 16 refused (sources 14-29) carried", l[len(l)-1])
+	if l := f.alertsOf(f.f1); l[len(l)-1].Suppressed != 0 || l[len(l)-1].Note != "16"+more {
+		t.Fatalf("refused-connections after the churn: %+v, want the 16 refused (sources 14-29) in the Note", l[len(l)-1])
+	}
+}
+
+// TestAlertRuleShare (fix round 2, B): a rule that fills its share of the
+// cooldown keys does not blind another rule: a new request-burst key is
+// still raised, with no overflow of its own, while refused-connections'
+// new keys stay counted. The overall cap still holds across the rules.
+func TestAlertRuleShare(t *testing.T) {
+	if got := alertKeyShare(MaxAlertKeys); got < 64 || got*numRules > MaxAlertKeys {
+		t.Fatalf("share %d of %d keys over %d rules", got, MaxAlertKeys, numRules)
+	}
+	if got := alertKeyShare(10); got != 64 {
+		t.Fatalf("share of 10 keys %d, want the floor 64", got)
+	}
+	f := newFx(t)
+	f.team()
+	f.s.alertKeysPerRule, f.s.maxAlertKeys = 4, 6
+	for i := range 9 { // 4 keys, 5 refused
+		f.raise(proto.Alert{Rule: proto.RuleRefusedConnections, Source: fmt.Sprintf("203.0.113.%d", i)}, true)
+	}
+	f.raise(proto.Alert{Rule: proto.RuleRequestBurst, Subject: kid(f.m1)}, true)
+	l := f.alertsOf(f.f1)
+	if len(l) != 5 || l[4].Rule != proto.RuleRequestBurst || l[4].Note != "" || l[4].Suppressed != 0 {
+		t.Fatalf("%d alerts, last %+v; want request-burst raised with no overflow", len(l), l[len(l)-1])
+	}
+	f.raise(proto.Alert{Rule: proto.RuleRefusedConnections, Source: "198.51.100.1"}, true)
+	f.raise(proto.Alert{Rule: proto.RuleRequestBurst, Subject: kid(f.m2)}, true)
+	f.raise(proto.Alert{Rule: proto.RuleRequestBurst, Subject: kid(f.f2)}, true) // the overall cap 6
+	if n, rc, rb := len(f.alertsOf(f.f1)), f.s.alertOverflow[proto.RuleRefusedConnections], f.s.alertOverflow[proto.RuleRequestBurst]; n != 6 || rc != 6 || rb != 1 || len(f.s.alertCools) != 6 {
+		t.Fatalf("%d alerts, overflow %d and %d, %d keys; want 6, 6, 1, 6", n, rc, rb, len(f.s.alertCools))
+	}
+}
+
+// TestOverflowNote (fix round 2, C): the overflow follows the alert's own
+// note, which is cut so the whole fits MaxAlertNote.
+func TestOverflowNote(t *testing.T) {
+	if got := overflowNote("", 3); got != "3 more alerts of this rule were counted, not sent" {
+		t.Fatalf("empty note: %q", got)
+	}
+	if got := overflowNote("tier x", 1); got != "tier x; 1 more alerts of this rule were counted, not sent" {
+		t.Fatalf("note: %q", got)
+	}
+	if got := overflowNote(strings.Repeat("é", proto.MaxAlertNote), ^uint32(0)); len(got) > proto.MaxAlertNote || !strings.HasSuffix(got, "4294967295 more alerts of this rule were counted, not sent") || !utf8.ValidString(got) {
+		t.Fatalf("long note: %d bytes %q", len(got), got)
+	}
+}
+
+// TestAlertHiddenFromSubject (fix round 2, A): a team admin who is the
+// subject of an alert does not read its chain record; the other admin
+// does, and the subject still reads the alert about someone else.
+func TestAlertHiddenFromSubject(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	f.raise(proto.Alert{Rule: proto.RuleDecoy, Subject: kid(f.f1)}, false)
+	f.raise(proto.Alert{Rule: proto.RuleDecoy, Subject: kid(f.f2)}, false)
+	l := f.alertsOf(f.f2)
+	if len(l) != 1 || l[0].Chain == proto.NoChain {
+		t.Fatalf("f2 holds %+v", l)
+	}
+	about1 := l[0].Chain
+	about2 := f.alertsOf(f.f1)[0].Chain
+	if got := f.chainRead(f.sess(f.f1), about1, about2); !slices.Equal(got, []uint64{about2}) {
+		t.Fatalf("the subject read %v of %d and %d, want only %d", got, about1, about2, about2)
+	}
+	if got := f.chainRead(f.sess(f.f2), about1, about2); !slices.Equal(got, []uint64{about1}) {
+		t.Fatalf("the other admin read %v, want only %d", got, about1)
+	}
+}
+
+// TestDropsAdmins (fix round 2, D): only the entries that can take an
+// admin role away run dropDemotedAlerts.
+func TestDropsAdmins(t *testing.T) {
+	want := map[teamlog.Kind]bool{
+		teamlog.KindMemberRemove: true, teamlog.KindScopeAdminRemove: true,
+		teamlog.KindTeamAdminRemove: true, teamlog.KindScopeDelete: true,
+	}
+	for k := teamlog.KindGenesis; k <= teamlog.KindGroupMembers; k++ {
+		if got := dropsAdmins(k); got != want[k] {
+			t.Errorf("%v: %v, want %v", k, got, want[k])
+		}
 	}
 }
 
