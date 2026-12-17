@@ -18,6 +18,7 @@ import (
 	"coffer/internal/team/store"
 	"coffer/internal/team/teamlog"
 	"coffer/internal/team/transport"
+	"coffer/internal/team/wire"
 	"coffer/internal/team/witness"
 )
 
@@ -285,4 +286,15 @@ func (f *Fixture) Advance(d time.Duration) {
 	f.Clock.Add(d)
 	f.Tick()
 	f.CoSign()
+}
+
+// SignHead signs h with the server's node key and every witness key, as
+// a server and witnesses that agreed to publish it would: for tests of a
+// client facing such a head.
+func (f *Fixture) SignHead(h teamlog.TreeHead) teamlog.CoSigned {
+	ch := teamlog.CoSigned{Head: h, Server: wire.Sign(f.nodeKey, teamlog.HeadDomain, h.Marshal())}
+	for _, wk := range f.Witnesses {
+		ch.Witnesses = append(ch.Witnesses, wire.Sign(wk, teamlog.HeadDomain, h.Marshal()))
+	}
+	return ch
 }

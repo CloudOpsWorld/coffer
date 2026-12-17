@@ -6,8 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"coffer/internal/team/merkle"
-	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
 )
 
@@ -53,21 +51,6 @@ func TestRecordRoundTrip(t *testing.T) {
 	got, err := Unmarshal(r.Marshal())
 	if err != nil || got.Time != -5 || len(got.Body) != 0 {
 		t.Fatalf("empty body: %+v %v", got, err)
-	}
-}
-
-// TestLeafDomainSeparation (F20): a log entry encoding starts with its kind,
-// never the label's first byte, so a chain leaf cannot equal a log leaf.
-func TestLeafDomainSeparation(t *testing.T) {
-	for k := 1; k <= 17; k++ {
-		first := teamlog.Entry{Kind: teamlog.Kind(k)}.Marshal()[0]
-		if first == Label[0] || first == 'c' {
-			t.Errorf("log kind %d encodes with first byte %#x, the label's", k, first)
-		}
-	}
-	rec := sample(KindVersion).Marshal()
-	if LeafHash(rec) != merkle.LeafHash(rec) {
-		t.Error("LeafHash is not merkle.LeafHash")
 	}
 }
 

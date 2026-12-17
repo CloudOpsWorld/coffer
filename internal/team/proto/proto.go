@@ -89,6 +89,11 @@ const (
 	TypePutGroupWraps uint16 = 36
 	TypePutRewraps    uint16 = 37
 
+	// TypeChainProofs asks for proofs about a shard's chain (P6-3):
+	// consistency between two sizes, and records with their inclusion
+	// proofs (ChainProofsReq; response: ChainProofs).
+	TypeChainProofs uint16 = 38
+
 	// TypeError is the type of every refusal (body: Error).
 	TypeError uint16 = 0xffff
 	respBit   uint16 = 0x8000
@@ -137,7 +142,9 @@ const (
 	// MaxBodyAlarm caps the signed alarm inside an Alarm request's Blob.
 	MaxBodyAlarm = 4<<10 - 4
 	maxMsg       = 256
-	maxSig       = 1024 // a wire.Signed head signature, generously
+	// maxSig caps a wire.Signed head signature: the largest head
+	// (teamlog.MaxTreeHead) and the signature's own fields, generously.
+	maxSig = 1024 + teamlog.MaxTreeHead
 )
 
 // maxBody is the cap of each request body; a type not in it is unknown.
@@ -179,6 +186,7 @@ var maxBody = map[uint16]int{
 	TypePutGroupKey:   4 + groupkey.MaxSignedKey,
 	TypePutGroupWraps: maxWrapList,
 	TypePutRewraps:    maxRewrapList,
+	TypeChainProofs:   chainProofsReqSize,
 }
 
 // MaxBody returns the size cap of request type t, and false for a type that
@@ -529,7 +537,7 @@ func UnmarshalSyncResp(b []byte) (SyncResp, error) {
 		return SyncResp{}, wire.ErrTooLong
 	}
 	for i := uint16(0); i < n && d.Err() == nil; i++ {
-		ch, err := UnmarshalCoSigned(d.Bytes(maxCoSigned))
+		ch, err := UnmarshalCoSigned(d.Bytes(MaxCoSigned))
 		if err != nil {
 			d.Fail(err)
 			break
@@ -1011,7 +1019,9 @@ const DomainAlarm = "team/witness-alarm"
 // Caps of an Alarm body.
 const (
 	MaxAlarmReason = 512
-	MaxAlarmHead   = 1024 // one encoded co-signed head (MarshalCoSigned)
+	// MaxAlarmHead caps one encoded co-signed head (MarshalCoSigned): a
+	// head with one chain reference and three witness signatures fits.
+	MaxAlarmHead = 1536
 )
 
 // Alarm is what a witness signs (under DomainAlarm) and sends in an Alarm
@@ -1079,7 +1089,8 @@ func UnmarshalAlarm(b []byte) (Alarm, error) {
 
 // ---- co-signed heads ----
 
-const maxCoSigned = 4 + 96 + 4 + maxSig + 2 + MaxWitnessSigs*(4+maxSig)
+// MaxCoSigned caps an encoded co-signed head (MarshalCoSigned).
+const MaxCoSigned = 4 + teamlog.MaxTreeHead + 4 + maxSig + 2 + MaxWitnessSigs*(4+maxSig)
 
 // MarshalCoSigned encodes a co-signed head: Bytes(head) ‖ Bytes(server
 // signature) ‖ U16 n ‖ n × Bytes(witness signature).
@@ -1097,9 +1108,9 @@ func MarshalCoSigned(ch teamlog.CoSigned) []byte {
 // UnmarshalCoSigned strictly decodes a co-signed head. It verifies nothing
 // (teamlog.CheckHead does).
 func UnmarshalCoSigned(b []byte) (teamlog.CoSigned, error) {
-	d := wire.NewDec(b, maxCoSigned)
+	d := wire.NewDec(b, MaxCoSigned)
 	var ch teamlog.CoSigned
-	h, err := teamlog.UnmarshalTreeHead(d.Bytes(96))
+	h, err := teamlog.UnmarshalTreeHead(d.Bytes(teamlog.MaxTreeHead))
 	if err != nil {
 		d.Fail(err)
 	}
@@ -1140,7 +1151,7 @@ func getOptHead(d *wire.Dec) *teamlog.CoSigned {
 	case 0:
 		return nil
 	case 1:
-		ch, err := UnmarshalCoSigned(d.Bytes(maxCoSigned))
+		ch, err := UnmarshalCoSigned(d.Bytes(MaxCoSigned))
 		if err != nil {
 			d.Fail(err)
 			return nil

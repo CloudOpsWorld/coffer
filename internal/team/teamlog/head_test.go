@@ -3,9 +3,11 @@ package teamlog
 import (
 	"crypto/ed25519"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
+	"coffer/internal/team/chain"
 	"coffer/internal/team/wire"
 )
 
@@ -153,7 +155,7 @@ func TestHeadFreshness(t *testing.T) {
 func TestTreeHeadGenesisRoundTrip(t *testing.T) {
 	h := TreeHead{TeamID: testTeam, GenesisHash: [32]byte{3, 4}, Size: 7, Root: [32]byte{1, 2}, Time: -5}
 	got, err := UnmarshalTreeHead(h.Marshal())
-	if err != nil || got != h {
+	if err != nil || !reflect.DeepEqual(got, h) {
 		t.Fatalf("round trip: %v %+v", err, got)
 	}
 	if _, err := UnmarshalTreeHead(append(h.Marshal(), 0)); err == nil {
@@ -200,4 +202,87 @@ func TestHandoverHeadNeedsOneChange(t *testing.T) {
 	wantHead(t, "two changes", CheckHandoverHead(e0b, e2, cosign(headAt(e2), w.log.priv, all...), headNow), false)
 	wantHead(t, "nil prev", CheckHandoverHead(nil, e1, cosign(headAt(e1), w.log.priv, all...), headNow), false)
 	wantHead(t, "one change", CheckHandoverHead(e0b, e1, cosign(headAt(e1), w.log.priv, all...), headNow), true)
+}
+
+// refs returns n chain references with strictly ascending shards.
+func refs(n int) []chain.Ref {
+	out := make([]chain.Ref, n)
+	for i := range out {
+		out[i] = chain.Ref{Shard: [32]byte{byte(i >> 8), byte(i)}, Size: uint64(i), Root: [32]byte{byte(i), 9}}
+	}
+	return out
+}
+
+// TestTreeHeadChains: the chain references round-trip (0, 1 and
+// chain.MaxRefs of them); unsorted, duplicate and too many are refused;
+// CheckChainGrowth accepts growth and a new shard and refuses a shrink, a
+// second root at a size and a missing shard.
+func TestTreeHeadChains(t *testing.T) {
+	base := TreeHead{TeamID: testTeam, GenesisHash: [32]byte{3}, Size: 7, Root: [32]byte{1}, Time: 99}
+	for _, n := range []int{0, 1, chain.MaxRefs} {
+		h := base
+		h.Chains = refs(n)
+		if n == 0 {
+			h.Chains = nil
+		}
+		b := h.Marshal()
+		if want := 16 + 32 + 8 + 32 + 8 + 2 + n*chain.RefLen; len(b) != want {
+			t.Fatalf("%d refs: %d bytes, want %d", n, len(b), want)
+		}
+		got, err := UnmarshalTreeHead(b)
+		if err != nil || !reflect.DeepEqual(got, h) || !got.Equal(h) {
+			t.Fatalf("%d refs: round trip %v %+v", n, err, got)
+		}
+	}
+	bad := func(name string, rs []chain.Ref) {
+		t.Helper()
+		h := base
+		h.Chains = rs
+		if _, err := UnmarshalTreeHead(h.Marshal()); err == nil {
+			t.Fatalf("%s: accepted", name)
+		}
+	}
+	rs := refs(3)
+	bad("unsorted", []chain.Ref{rs[1], rs[0], rs[2]})
+	bad("duplicate", []chain.Ref{rs[0], rs[1], rs[1]})
+	bad("too many", refs(chain.MaxRefs+1))
+
+	a, b := chain.Ref{Shard: [32]byte{1}, Size: 2, Root: [32]byte{2}}, chain.Ref{Shard: [32]byte{5}, Size: 4, Root: [32]byte{4}}
+	at := func(rs ...chain.Ref) TreeHead { h := base; h.Chains = rs; return h }
+	grown := a
+	grown.Size, grown.Root = 3, [32]byte{3}
+	shrunk := a
+	shrunk.Size = 1
+	forked := a
+	forked.Root[0] ^= 1
+	for _, c := range []struct {
+		name       string
+		prev, next TreeHead
+		ok         bool
+	}{
+		{"same", at(a, b), at(a, b), true},
+		{"growth", at(a, b), at(grown, b), true},
+		{"a new shard", at(a), at(a, b), true},
+		{"from none", at(), at(a), true},
+		{"shrink", at(a, b), at(shrunk, b), false},
+		{"second root at a size", at(a, b), at(forked, b), false},
+		{"missing shard", at(a, b), at(b), false},
+	} {
+		wantHead(t, c.name, CheckChainGrowth(c.prev, c.next), c.ok)
+	}
+}
+
+// TestHeadChainNotANode: CheckHead refuses a head with a chain reference
+// whose shard is not a log or shard node of the state.
+func TestHeadChainNotANode(t *testing.T) {
+	w := newWorld(t, 1, 1)
+	st := w.start(t)
+	with := func(shard [32]byte) CoSigned {
+		h := headAt(st)
+		h.Chains = []chain.Ref{{Shard: shard, Size: 3, Root: [32]byte{1}}}
+		return cosign(h, w.log.priv, w.wits[0].priv)
+	}
+	wantHead(t, "the log node", checkHead(st, st, with(wire.KeyID(w.log.pub))), true)
+	wantHead(t, "a front node", checkHead(st, st, with(wire.KeyID(w.front.pub))), false)
+	wantHead(t, "not a node", checkHead(st, st, with(wire.KeyID(newEd(t).pub))), false)
 }

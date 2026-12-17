@@ -6,6 +6,8 @@ import (
 	"maps"
 	"reflect"
 	"testing"
+
+	"coffer/internal/team/chain"
 )
 
 // headerLen is TeamID[16] ‖ Seq[8] ‖ Prev[32] ‖ Proposer[32].
@@ -188,4 +190,32 @@ func deepClone(st *State) *State {
 		c.Groups[id] = g
 	}
 	return c
+}
+
+// FuzzUnmarshalTreeHead: a head that decodes re-encodes to the same bytes,
+// and its chain references are strictly ascending and at most
+// chain.MaxRefs.
+func FuzzUnmarshalTreeHead(f *testing.F) {
+	h := TreeHead{TeamID: testTeam, GenesisHash: [32]byte{3}, Size: 7, Root: [32]byte{1}, Time: 99}
+	f.Add(h.Marshal())
+	h.Chains = refs(3)
+	f.Add(h.Marshal())
+	f.Add(append(h.Marshal(), 0))
+	f.Fuzz(func(t *testing.T, b []byte) {
+		h, err := UnmarshalTreeHead(b)
+		if err != nil {
+			return
+		}
+		if !bytes.Equal(h.Marshal(), b) {
+			t.Fatal("re-encoding differs")
+		}
+		if len(h.Chains) > chain.MaxRefs {
+			t.Fatalf("%d refs", len(h.Chains))
+		}
+		for i := 1; i < len(h.Chains); i++ {
+			if bytes.Compare(h.Chains[i-1].Shard[:], h.Chains[i].Shard[:]) >= 0 {
+				t.Fatal("refs not strictly ascending")
+			}
+		}
+	})
 }

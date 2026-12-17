@@ -534,6 +534,7 @@ func (c *Client) do(ctx context.Context, fn func(s *session) error) error {
 // snapshot is the verified state a log fetch starts from.
 type snapshot struct {
 	st             *teamlog.State
+	head           *teamlog.CoSigned // the last accepted head (nil: none since this client started)
 	leaves, hashes [][32]byte
 	anchor         Anchor
 	cursor         uint64
@@ -542,7 +543,7 @@ type snapshot struct {
 func (c *Client) snap() snapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return snapshot{st: c.st, leaves: c.leaves[:len(c.leaves):len(c.leaves)],
+	return snapshot{st: c.st, head: c.head, leaves: c.leaves[:len(c.leaves):len(c.leaves)],
 		hashes: c.hashes[:len(c.hashes):len(c.hashes)], anchor: c.anchor, cursor: c.cursor}
 }
 
@@ -566,7 +567,8 @@ type verified struct {
 type walker struct {
 	c         *Client
 	v         *verified
-	prev      *teamlog.State // the state at the last accepted head
+	prev      *teamlog.State    // the state at the last accepted head
+	last      *teamlog.TreeHead // the last accepted head (nil: none known)
 	handovers []teamlog.CoSigned
 	hi        int
 	now       time.Time
@@ -586,6 +588,9 @@ func (c *Client) newWalker(b snapshot, handovers []teamlog.CoSigned, now time.Ti
 	w := &walker{c: c, v: &verified{st: b.st, leaves: b.leaves, hashes: b.hashes, keys: map[[32]byte]identity.Public{},
 		names: map[[32]byte]string{}, wits: map[[32]byte]ed25519.PublicKey{}},
 		prev: b.st, handovers: handovers, now: now, anchor: b.anchor}
+	if b.head != nil {
+		w.last = &b.head.Head
+	}
 	w.resetPend()
 	for w.hi < len(handovers) && handovers[w.hi].Head.Size <= uint64(len(b.leaves)) {
 		w.hi++ // already behind us
@@ -651,7 +656,10 @@ func (w *walker) add(raw []byte) (stop bool, err error) {
 		if err := w.checkAnchor(); err != nil {
 			return false, err
 		}
-		w.prev = ns
+		if err := w.checkChains(h.Head); err != nil {
+			return false, err
+		}
+		w.prev, w.last = ns, &h.Head
 		w.hi++
 		w.acceptPend()
 		w.handed = &verified{st: ns, head: h, leaves: v.leaves[:len(v.leaves):len(v.leaves)],
@@ -673,6 +681,18 @@ func (w *walker) checkAnchor() error {
 	return nil
 }
 
+// checkChains refuses a head whose shard chains shrank or forked since the
+// last head accepted (P6-3).
+func (w *walker) checkChains(h teamlog.TreeHead) error {
+	if w.last == nil {
+		return nil
+	}
+	if err := teamlog.CheckChainGrowth(*w.last, h); err != nil {
+		return headErr("head", err)
+	}
+	return nil
+}
+
 // finish checks the newest head against the full walk.
 func (w *walker) finish(newest teamlog.CoSigned) (*verified, error) {
 	v := w.v
@@ -689,6 +709,9 @@ func (w *walker) finish(newest teamlog.CoSigned) (*verified, error) {
 		return nil, fmt.Errorf("%w: the head's root is not the root of the log received", ErrHead)
 	}
 	if err := w.checkAnchor(); err != nil {
+		return nil, err
+	}
+	if err := w.checkChains(newest.Head); err != nil {
 		return nil, err
 	}
 	w.acceptPend()
@@ -869,7 +892,7 @@ func (c *Client) fetchPages(s *session, b snapshot, cursor uint64) (*verified, p
 		maps.Copy(keys, h.keys)
 		maps.Copy(names, h.names)
 		maps.Copy(wits, h.wits)
-		b = snapshot{st: h.st, leaves: h.leaves, hashes: h.hashes, anchor: b.anchor, cursor: b.cursor}
+		b = snapshot{st: h.st, head: &h.head, leaves: h.leaves, hashes: h.hashes, anchor: b.anchor, cursor: b.cursor}
 		if c.life.Err() != nil {
 			return nil, r, ErrLocked
 		}

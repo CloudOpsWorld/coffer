@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"coffer/internal/team/chain"
+	"coffer/internal/team/merkle"
+	"coffer/internal/team/teamlog"
 )
 
 func chainRec(i int) []byte {
@@ -145,4 +147,66 @@ func TestChainCorruptRefused(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestChainHeadMismatchRefused (F12): a record covered by the stored head's
+// chain reference that is rewritten with another valid record, or a chain
+// shorter than the reference, fails Open with ErrCorrupt; a record past the
+// reference's size is not checked against it.
+func TestChainHeadMismatchRefused(t *testing.T) {
+	setup := func(t *testing.T) string {
+		dir := t.TempDir()
+		s := open(t, dir, nil)
+		var leaves [][32]byte
+		for i := 0; i < 3; i++ {
+			if _, err := s.AppendChain(chainRec(i)); err != nil {
+				t.Fatal(err)
+			}
+			leaves = append(leaves, chain.LeafHash(chainRec(i)))
+		}
+		h := teamlog.TreeHead{TeamID: testTeam, Size: 1, Time: 9,
+			Chains: []chain.Ref{{Shard: [32]byte{1}, Size: 2, Root: merkle.Root(leaves[:2])}}}
+		if err := s.PutHead(teamlog.CoSigned{Head: h}); err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
+		return dir
+	}
+	rewrite := func(dir string, i uint64, rec []byte) {
+		if err := os.WriteFile(filepath.Join(dir, "chain", num(i)), rec, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("intact", func(t *testing.T) {
+		open(t, setup(t), nil).Close()
+	})
+	t.Run("covered record rewritten", func(t *testing.T) {
+		dir := setup(t)
+		rewrite(dir, 1, chainRec(9)) // still decodes
+		if s, err := Open(dir); !errors.Is(err, ErrCorrupt) {
+			if err == nil {
+				s.Close()
+			}
+			t.Fatalf("Open: %v", err)
+		}
+	})
+	t.Run("chain shorter than the head", func(t *testing.T) {
+		dir := setup(t)
+		for _, i := range []uint64{2, 1} {
+			if err := os.Remove(filepath.Join(dir, "chain", num(i))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if s, err := Open(dir); !errors.Is(err, ErrCorrupt) {
+			if err == nil {
+				s.Close()
+			}
+			t.Fatalf("Open: %v", err)
+		}
+	})
+	t.Run("record past the head", func(t *testing.T) {
+		dir := setup(t)
+		rewrite(dir, 2, chainRec(9))
+		open(t, dir, nil).Close()
+	})
 }

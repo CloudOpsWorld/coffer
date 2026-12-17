@@ -372,7 +372,7 @@ func (f *fx) cosign(w edKey) bool {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	return after.Published != nil && after.Published.Head == hs.Candidate.Head
+	return after.Published != nil && after.Published.Head.Equal(hs.Candidate.Head)
 }
 
 func (f *fx) sync(id *identity.Identity, since, cursor uint64) proto.SyncResp {

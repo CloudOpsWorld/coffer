@@ -44,6 +44,7 @@ import (
 	"time"
 
 	"coffer/internal/secmem"
+	"coffer/internal/team/chain"
 	"coffer/internal/team/identity"
 	"coffer/internal/team/merkle"
 	"coffer/internal/team/proto"
@@ -198,6 +199,9 @@ type Server struct {
 	// orphans marks the groups whose grants left behind by a completed
 	// key are still to be revoked (groups.go, retryOrphans).
 	orphans map[[16]byte]uint32
+	// chainLeaves are the leaves of the server's shard chain (chain.go),
+	// loaded from the store and appended to only with it.
+	chainLeaves [][32]byte
 
 	view atomic.Pointer[peerView]
 	keys atomic.Pointer[[][]byte]
@@ -300,6 +304,7 @@ func (s *Server) load() error {
 		return fmt.Errorf("server: knock keys: %w (run init first)", err)
 	}
 	s.knock = ks
+	s.chainLeaves = s.st.ChainLeaves()
 	n := s.st.LogLen()
 	entries, err := s.st.LogRange(0, n)
 	if err != nil {
@@ -798,12 +803,14 @@ func runPost(fs []func()) {
 	}
 }
 
-// newCandidate signs a head over the target state's log at now. Call with s.mu held.
+// newCandidate signs a head over the target state's log and the server's
+// chain as it is now (P6-3), at now. Call with s.mu held.
 func (s *Server) newCandidate(now time.Time) {
 	st := s.target()
 	h := teamlog.TreeHead{
 		TeamID: st.TeamID, GenesisHash: st.GenesisHash,
 		Size: st.Seq, Root: merkle.Root(s.leaves[:st.Seq]), Time: now.Unix(),
+		Chains: []chain.Ref{s.chainRef()},
 	}
 	body := h.Marshal()
 	s.cand = &candidate{
@@ -956,11 +963,11 @@ var allowed = map[class]map[uint16]bool{
 		proto.TypeInviteCancel: true, proto.TypeGetShare: true, proto.TypeGetGrant: true, proto.TypePendingGrants: true,
 		proto.TypeReshareJobs: true, proto.TypePostSubShares: true, proto.TypeGetSubShares: true, proto.TypePostShare: true,
 		proto.TypeGroupGrants: true, proto.TypeGetGroupKey: true, proto.TypeGroupJobs: true, proto.TypePutGroupKey: true,
-		proto.TypePutGroupWraps: true, proto.TypePutRewraps: true,
+		proto.TypePutGroupWraps: true, proto.TypePutRewraps: true, proto.TypeChainProofs: true,
 	},
 	classWitness: {
 		proto.TypeGetLog: true, proto.TypeGetHead: true, proto.TypeGetProofs: true, proto.TypeCoSign: true,
-		proto.TypeKnockKey: true, proto.TypeAlarm: true,
+		proto.TypeKnockKey: true, proto.TypeAlarm: true, proto.TypeChainProofs: true,
 	},
 	classStranger: {proto.TypeJoinRequest: true},
 }
@@ -980,7 +987,7 @@ func (s *Server) handle(ss *session, typ uint16, body []byte) (uint16, []byte, b
 	s.post, s.job = nil, nil
 	s.mu.Unlock()
 	runPost(post)
-	if job != nil { // a response computed without s.mu (GetProofs)
+	if job != nil { // a response computed without s.mu (GetProofs, ChainProofs)
 		resp, perr := job()
 		if perr != nil {
 			return proto.TypeError, perr.Marshal(), keep
@@ -1016,6 +1023,8 @@ func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []b
 		resp = proto.Heads{Published: s.published, Candidate: s.candidateHead()}.Marshal()
 	case proto.TypeGetProofs:
 		s.job, perr = s.getProofs(ss, body)
+	case proto.TypeChainProofs:
+		s.job, perr = s.chainProofs(ss, body)
 	case proto.TypeSync:
 		resp, perr = s.sync(ss, body)
 	case proto.TypePutVersion:

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"coffer/internal/team/chain"
 	"coffer/internal/team/identity"
 	"coffer/internal/team/items"
 	"coffer/internal/team/proto"
@@ -1300,5 +1301,57 @@ func TestServerErrThreshold(t *testing.T) {
 		if !errors.Is(err, want) || !isCode(err, code) {
 			t.Fatalf("code %d: %v", code, err)
 		}
+	}
+}
+
+// TestClientRefusesChainShrink (P6-3): a later head whose shard chain is
+// shorter than in the head the client accepted is refused (ErrHead), even
+// with valid signatures; the client keeps its old anchor and head and
+// audits team-sync refused.
+func TestClientRefusesChainShrink(t *testing.T) {
+	tm := newTeam(t)
+	var edit func(r *proto.SyncResp)
+	tm.dial = func(ctx context.Context, addr string, s crypto.Signer, node ed25519.PublicKey, knock []byte) (Conn, error) {
+		c, err := Dial(ctx, addr, s, node, knock)
+		if err != nil {
+			return nil, err
+		}
+		return &forging{Conn: c, edit: edit}, nil
+	}
+	c := tm.extra("alice", Anchor{})
+	shard := wire.KeyID(tm.f.Node)
+	withChain := func(size uint64) func(r *proto.SyncResp) {
+		return func(r *proto.SyncResp) {
+			h := r.Head.Head
+			h.Chains = []chain.Ref{{Shard: shard, Size: size, Root: [32]byte{byte(size)}}}
+			ch := tm.f.SignHead(h)
+			r.Head = &ch
+		}
+	}
+	edit = withChain(3)
+	if _, err := c.Sync(ctx(t)); err != nil {
+		t.Fatalf("chain size 3: %v", err)
+	}
+	a := c.Anchor()
+	tm.mu.Lock()
+	tm.events = nil
+	tm.mu.Unlock()
+	edit = withChain(2)
+	if _, err := c.Sync(ctx(t)); !errors.Is(err, ErrHead) || !strings.Contains(err.Error(), "shrank") {
+		t.Fatalf("shrunk chain: %v", err)
+	}
+	if c.Anchor() != a {
+		t.Fatal("anchor changed")
+	}
+	if h, _ := c.Head(); h == nil || len(h.Head.Chains) != 1 || h.Head.Chains[0].Size != 3 {
+		t.Fatalf("accepted head changed: %+v", h)
+	}
+	if !tm.audited("team-sync", "refused") {
+		t.Fatal("not audited")
+	}
+	// The chain grown again is accepted.
+	edit = withChain(4)
+	if _, err := c.Sync(ctx(t)); err != nil {
+		t.Fatalf("chain size 4: %v", err)
 	}
 }

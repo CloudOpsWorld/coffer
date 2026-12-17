@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"coffer/internal/crypto/xwing"
+	"coffer/internal/team/chain"
 	"coffer/internal/team/groupkey"
 	"coffer/internal/team/store"
 	"coffer/internal/team/wire"
@@ -87,4 +88,19 @@ func PutGroupKeyForTest(t testing.TB, s *Server, group [16]byte, rekey uint32, c
 		t.Fatal(err)
 	}
 	return k
+}
+
+// AppendChainForTest appends r to s's chain, in the store and in
+// s.chainLeaves under s.mu, and returns its index (F11). Task 3's record
+// replaces it in the production paths.
+func (s *Server) AppendChainForTest(r chain.Record) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec := r.Marshal()
+	i, err := s.st.AppendChain(rec)
+	if err != nil {
+		panic(err)
+	}
+	s.chainLeaves = append(s.chainLeaves, chain.LeafHash(rec))
+	return i
 }

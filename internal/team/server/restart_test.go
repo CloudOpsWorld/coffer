@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"coffer/internal/team/chain"
 	"coffer/internal/team/identity"
 	"coffer/internal/team/items"
 	"coffer/internal/team/merkle"
@@ -627,4 +628,38 @@ func TestOutboxRetryPastBadFile(t *testing.T) {
 	if !found {
 		t.Fatalf("the unreadable outbox file was not logged: %q", logs)
 	}
+}
+
+// TestWitnessChainAcrossRestart (Review Focus 1): the witness co-signs at
+// chain size 4; the server is closed and opened again from its directory,
+// reloads its chain, and the next candidates (size 4, then 6) are
+// co-signed with no alarm.
+func TestWitnessChainAcrossRestart(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	if !f.cosign(f.wit) {
+		t.Fatal("first head")
+	}
+	check := func(leaves [][32]byte) {
+		t.Helper()
+		if !f.cosign(f.wit) {
+			t.Fatalf("head at chain size %d not published", len(leaves))
+		}
+		want := chain.Ref{Shard: f.s.nodeID, Size: uint64(len(leaves)), Root: merkle.Root(leaves)}
+		if c := f.published().Head.Chains; len(c) != 1 || c[0] != want {
+			t.Fatalf("published chains %+v, want %+v", c, want)
+		}
+		if f.wits[wire.KeyID(f.wit.pub)].Alarmed() {
+			t.Fatal("witness alarmed")
+		}
+	}
+	leaves := f.appendChain(4)
+	f.s.tick(f.clk.Add(RepublishAfter))
+	check(leaves)
+	f.reopen()
+	f.s.tick(f.clk.Add(RepublishAfter))
+	check(leaves)
+	leaves = f.appendChain(2)
+	f.s.tick(f.clk.Add(RepublishAfter))
+	check(leaves)
 }

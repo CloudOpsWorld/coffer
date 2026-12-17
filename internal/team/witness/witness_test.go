@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"coffer/internal/team/chain"
 	"coffer/internal/team/identity"
 	"coffer/internal/team/knock"
 	"coffer/internal/team/merkle"
@@ -159,6 +160,9 @@ type fake struct {
 	publish bool
 	// failAlarm makes the Alarm request fail.
 	failAlarm bool
+	// chain, if set, are the leaves of the node's shard chain: the head
+	// carries its reference and ChainProofs serves its proofs.
+	chain [][32]byte
 
 	cand   *teamlog.CoSigned
 	cosigs []wire.Signed
@@ -187,6 +191,9 @@ func (f *fake) head() teamlog.CoSigned {
 	}
 	h := teamlog.TreeHead{TeamID: f.tm.st.TeamID, GenesisHash: f.tm.st.GenesisHash,
 		Size: uint64(len(es)), Root: merkle.Root(ls), Time: f.now().Unix()}
+	if f.chain != nil {
+		h.Chains = []chain.Ref{{Shard: wire.KeyID(pubOf(f.tm.node)), Size: uint64(len(f.chain)), Root: merkle.Root(f.chain)}}
+	}
 	if f.tamper != nil {
 		f.tamper(&h)
 	}
@@ -250,6 +257,20 @@ func (f *fake) handle(typ uint16, body []byte) (uint16, []byte) {
 		var out proto.Proofs
 		if r.OldSize > 0 {
 			p, err := merkle.ConsistencyProof(r.OldSize, ls)
+			if err != nil {
+				return perr(proto.CodeNotFound, err.Error())
+			}
+			out.Consistency = p
+		}
+		return proto.Resp(typ), out.Marshal()
+	case proto.TypeChainProofs:
+		r, err := proto.UnmarshalChainProofsReq(body)
+		if err != nil || r.Shard != wire.KeyID(pubOf(f.tm.node)) || r.Size > uint64(len(f.chain)) {
+			return perr(proto.CodeNotFound, "chain size")
+		}
+		var out proto.ChainProofs
+		if r.OldSize > 0 {
+			p, err := merkle.ConsistencyProof(r.OldSize, f.chain[:r.Size])
 			if err != nil {
 				return perr(proto.CodeNotFound, err.Error())
 			}
@@ -537,7 +558,7 @@ func TestWitnessRefusesRuleBreak(t *testing.T) {
 		t.Fatalf("alarm entry evidence: %v %d %x", a.HasEntry, a.EntryIndex, a.EntryHash)
 	}
 	seen, err := proto.UnmarshalCoSigned(a.Seen)
-	if err != nil || seen.Head.Size != 2 || seen.Head != f.cand.Head {
+	if err != nil || seen.Head.Size != 2 || !seen.Head.Equal(f.cand.Head) {
 		t.Fatalf("alarm seen head: %v %+v", err, seen.Head)
 	}
 	if err := seen.Server.Verify(pubOf(tm.node)); err != nil {
@@ -1299,5 +1320,78 @@ func TestRunRetriesAlarmDelivery(t *testing.T) {
 	defer mu.Unlock()
 	if tries < 2 {
 		t.Fatalf("%d delivery attempts", tries)
+	}
+}
+
+// chainLeaves returns n distinct chain leaves, tagged so that two calls
+// with another tag differ.
+func chainLeaves(tag string, n int) [][32]byte {
+	out := make([][32]byte, n)
+	for i := range out {
+		out[i] = merkle.LeafHash([]byte(fmt.Sprintf("%s record %d", tag, i)))
+	}
+	return out
+}
+
+// TestWitnessChainForkAlarms: after the witness co-signed chain size 2,
+// a chain whose record 1 was rewritten (now at size 3) raises "chain
+// fork"; a chain shrunk to 1 raises "chain rollback"; a reference to a
+// shard that is not a node is refused too. The log does not change: the
+// chain is checked on every candidate.
+func TestWitnessChainForkAlarms(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		after func(f *fake)
+		want  string
+	}{
+		{"rewritten record", func(f *fake) {
+			f.chain = append([][32]byte{f.chain[0]}, chainLeaves("other", 2)...)
+		}, "chain fork"},
+		{"second root at the same size", func(f *fake) {
+			f.chain = [][32]byte{f.chain[0], chainLeaves("other", 1)[0]}
+		}, "chain fork"},
+		{"shrunk", func(f *fake) { f.chain = f.chain[:1] }, "chain rollback"},
+		{"shard gone", func(f *fake) {
+			f.chain = nil
+		}, "chain rollback"},
+		{"not a node", func(f *fake) {
+			f.tamper = func(h *teamlog.TreeHead) { h.Chains[0].Shard[0] ^= 1 }
+		}, "not a log or shard node"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			wk := newKey(t)
+			tm := newTeam(t, 1, pubOf(wk))
+			tm.scope("ops")
+			w := openWitness(t, t.TempDir(), wk, tm)
+			f := newFake(t, tm)
+			f.chain = chainLeaves("chain", 2)
+			if err := step(t, w, f); err != nil || len(f.cosigs) != 1 {
+				t.Fatalf("size 2: %v, %d co-signatures", err, len(f.cosigs))
+			}
+			c.after(f)
+			requireAlarm(t, step(t, w, f), f, w, 1, wk, c.want)
+		})
+	}
+}
+
+// TestWitnessChainGrowsFake: against the scripted server, the chain grows
+// 0 -> 2 -> 5 with the log unchanged; the witness asks for a consistency
+// proof only from a non-empty chain and co-signs each head.
+func TestWitnessChainGrowsFake(t *testing.T) {
+	wk := newKey(t)
+	tm := newTeam(t, 1, pubOf(wk))
+	w := openWitness(t, t.TempDir(), wk, tm)
+	f := newFake(t, tm)
+	all := chainLeaves("chain", 5)
+	for i, n := range []int{0, 2, 5} {
+		f.chain = all[:n:n]
+		f.reqs = nil
+		if err := step(t, w, f); err != nil || len(f.cosigs) != i+1 {
+			t.Fatalf("size %d: %v, %d co-signatures", n, err, len(f.cosigs))
+		}
+		if asked := f.sent(proto.TypeChainProofs); asked != (n == 5) {
+			t.Fatalf("size %d: chain proofs asked %v", n, asked)
+		}
+		checkSig(t, f.cosigs[i], wk, f.cand.Head)
 	}
 }

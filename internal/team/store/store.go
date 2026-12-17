@@ -602,6 +602,9 @@ func (s *Store) index() error {
 	if err := s.indexChain(); err != nil {
 		return err
 	}
+	if err := s.checkChainHead(); err != nil {
+		return err
+	}
 	if err := s.eachHexDir("items", 16, func(id []byte, dir string) error {
 		ns, err := names(dir)
 		if err != nil {
@@ -823,7 +826,7 @@ func (s *Store) PutHead(ch teamlog.CoSigned) error {
 
 // Head returns the newest published head (ErrNotFound if none).
 func (s *Store) Head() (teamlog.CoSigned, error) {
-	b, err := readFile(filepath.Join(s.dir, "heads", "latest"), maxSmallFile)
+	b, err := readFile(filepath.Join(s.dir, "heads", "latest"), proto.MaxCoSigned)
 	if err != nil {
 		return teamlog.CoSigned{}, err
 	}
@@ -853,7 +856,7 @@ func (s *Store) HandoverHeads() ([]teamlog.CoSigned, error) {
 		if !strings.HasPrefix(n, "handover-") {
 			continue
 		}
-		b, err := readFile(filepath.Join(dir, n), maxSmallFile)
+		b, err := readFile(filepath.Join(dir, n), proto.MaxCoSigned)
 		if err != nil {
 			return nil, err
 		}

@@ -1,11 +1,13 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
 
 	"coffer/internal/team/chain"
+	"coffer/internal/team/merkle"
 )
 
 func (s *Store) chainPath(i uint64) string { return filepath.Join(s.dir, "chain", num(i)) }
@@ -29,6 +31,33 @@ func (s *Store) indexChain() error {
 		leaves = append(leaves, chain.LeafHash(b))
 	}
 	s.chainLeaves = leaves
+	return nil
+}
+
+// checkChainHead (F12) refuses a chain that no longer gives the stored
+// published head's chain root: fewer records than a reference's size, or
+// another root over its first Size records (a record rewritten on disk
+// that still decodes). Open fails with ErrCorrupt before any witness can
+// see the changed chain and raise its permanent alarm. The store holds one
+// chain (P6-2), so every reference in the head is checked against it; with
+// no published head there is nothing to check. Records past a reference's
+// size are not checked.
+func (s *Store) checkChainHead() error {
+	h, err := s.Head()
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, r := range h.Head.Chains {
+		if r.Size > uint64(len(s.chainLeaves)) {
+			return fmt.Errorf("%w: the chain has %d records, the published head covers %d", ErrCorrupt, len(s.chainLeaves), r.Size)
+		}
+		if merkle.Root(s.chainLeaves[:r.Size]) != r.Root {
+			return fmt.Errorf("%w: the chain's first %d records do not give the published head's chain root", ErrCorrupt, r.Size)
+		}
+	}
 	return nil
 }
 
