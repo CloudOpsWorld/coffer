@@ -3,10 +3,10 @@ package client
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"time"
 
 	"coffer/internal/team/chain"
@@ -69,6 +69,15 @@ var errHeadMoved = errors.New("team: the server's head moved during the report")
 // maxReportBytes it is refused (ErrReportTooLarge). It returns the
 // wire.Signed report, signed with Keys.Sign.
 func (c *Client) Report(ctx context.Context, f chain.Filter) ([]byte, error) {
+	return c.ReportWithin(ctx, f, maxReportBytes)
+}
+
+// ReportWithin is Report with a report of at most limit bytes (at most
+// proto.MaxReportBytes): a larger one is refused before it is signed
+// (ErrReportTooLarge), so no report is made that its reader cannot take
+// (T11-3: the agent's bound on what it verifies).
+func (c *Client) ReportWithin(ctx context.Context, f chain.Filter, limit int) ([]byte, error) {
+	limit = min(limit, maxReportBytes)
 	if _, err := chain.UnmarshalFilter(f.Marshal()); err != nil {
 		return nil, err
 	}
@@ -84,7 +93,7 @@ func (c *Client) Report(ctx context.Context, f chain.Filter) ([]byte, error) {
 	err := c.do(ctx, func(s *session) error {
 		for range maxReportRestarts + 1 {
 			var err error
-			body, err = c.readReport(s, b, f)
+			body, err = c.readReport(s, b, f, limit)
 			if !errors.Is(err, errHeadMoved) {
 				return err
 			}
@@ -95,14 +104,20 @@ func (c *Client) Report(ctx context.Context, f chain.Filter) ([]byte, error) {
 		return nil, err
 	}
 	out := body.Marshal()
-	if len(out) > maxReportBytes {
+	// The signed report's size, its signature's length (64) included, is
+	// known before signing: none is signed that is refused.
+	sized := wire.Signed{Domain: proto.DomainReport, Body: out, Sig: make([]byte, 64)}
+	if len(sized.Marshal()) > limit {
 		return nil, ErrReportTooLarge
 	}
 	sg, err := c.cfg.Keys.Sign(proto.DomainReport, out)
 	if err != nil {
 		return nil, err
 	}
-	return sg.Marshal(), nil
+	if rep := sg.Marshal(); len(rep) <= limit {
+		return rep, nil
+	}
+	return nil, ErrReportTooLarge
 }
 
 // anyAdmin reports whether id is a team admin or an admin of some scope
@@ -121,7 +136,7 @@ func anyAdmin(st *teamlog.State, id [32]byte) bool {
 
 // readReport reads every page of f's records at one head (errHeadMoved
 // when a page names another).
-func (c *Client) readReport(s *session, b snapshot, f chain.Filter) (proto.ReportBody, error) {
+func (c *Client) readReport(s *session, b snapshot, f chain.Filter, limit int) (proto.ReportBody, error) {
 	out := proto.ReportBody{TeamID: c.cfg.TeamID, Requester: c.cfg.Keys.KeyID(), Filter: f, Made: c.Now().Unix()}
 	var ref chain.Ref
 	q := proto.ChainRecordsReq{Filter: f}
@@ -178,7 +193,7 @@ func (c *Client) readReport(s *session, b snapshot, f chain.Filter) (proto.Repor
 			}
 			n, size = n+len(rb.Alerts), size+rb.Size()
 		}
-		if n > maxReportRecords || size > maxReportBytes {
+		if n > maxReportRecords || size > limit {
 			return out, ErrReportTooLarge
 		}
 		if !l.More {
@@ -285,8 +300,10 @@ type VerifiedReport struct {
 // history, for this team, its Requester is its signer; its head is of
 // this team's log, its size within the log this vault verified
 // (ErrReportStale when ahead: sync first) and its root that log's root
-// at that size; the head's server signature is by a log node, and keys in
-// the witness history (witHist) signed it, at least the current quorum;
+// at that size; the head is signed as the log's heads were at its size (a
+// log node then, and at least that size's quorum of that size's
+// witnesses: the role history's signer set, T11-4); it was not made before
+// its head (MaxHeadSkew allowed);
 // the signer was an admin (a team admin, or an admin of a scope) at the
 // head's log size, by the role history; every record's inclusion proof
 // verifies at the head's chain reference, and the filter selects every
@@ -302,7 +319,6 @@ func (c *Client) VerifyReport(b []byte) (VerifiedReport, error) {
 	c.mu.Lock()
 	st, leaves, roles := c.st, c.leaves[:len(c.leaves):len(c.leaves)], c.roles.Clip()
 	pub, known := c.keyHist[sg.Signer]
-	wits := maps.Clone(c.witHist)
 	names, members := maps.Clone(c.names), maps.Clone(c.nameHist)
 	c.mu.Unlock()
 	if st == nil {
@@ -325,14 +341,19 @@ func (c *Client) VerifyReport(b []byte) (VerifiedReport, error) {
 	if err != nil {
 		return refuse("malformed head: %v", err)
 	}
-	if err := checkReportHeadOffline(st, leaves, wits, ch); err != nil {
+	signers, err := checkReportHeadOffline(st, leaves, &roles, ch)
+	if err != nil {
 		return VerifiedReport{}, err
+	}
+	if body.Made < ch.Head.Time-int64(teamlog.MaxHeadSkew/time.Second) {
+		return refuse("made (%s) before its own head (%s)", time.Unix(body.Made, 0).UTC().Format(time.RFC3339),
+			time.Unix(ch.Head.Time, 0).UTC().Format(time.RFC3339))
 	}
 	if !roles.AdminAt(sg.Signer, ch.Head.Size) {
 		return refuse("its signer was not an admin at log size %d (or this vault's role history does not reach back to it)", ch.Head.Size)
 	}
 	ref := logChainRef(ch.Head, c.cfg.TeamID)
-	node := st.Nodes
+	node := append(slices.Clone(signers.Nodes), st.Nodes...)
 	name := func(id [32]byte) string {
 		if id == ([32]byte{}) {
 			return ""
@@ -365,45 +386,28 @@ func (c *Client) VerifyReport(b []byte) (VerifiedReport, error) {
 
 // checkReportHeadOffline checks a report's head with no server: of this
 // team's log, at a size within leaves (ErrReportStale past them) whose
-// root it is; signed by a log node of st under teamlog.HeadDomain; and
-// signed by at least st's quorum (and one) of the distinct keys in wits
-// (every witness this vault saw): a bad signature by one of them refuses
-// it, a signature by any other key is not counted. No freshness: a
-// report is checked long after it was made.
-func checkReportHeadOffline(st *teamlog.State, leaves [][32]byte, wits map[[32]byte]ed25519.PublicKey, ch teamlog.CoSigned) error {
+// root it is; signed as the log's heads were signed at that size
+// (teamlog.CheckHeadSigners with the role history's signer set there,
+// T11-4): by a log node of that size, and by at least that size's quorum
+// of that size's witnesses (a key removed before it, or added after it,
+// is not counted). It returns that signer set. No freshness: a report is
+// checked long after it was made.
+func checkReportHeadOffline(st *teamlog.State, leaves [][32]byte, roles *teamlog.RoleHistory, ch teamlog.CoSigned) (teamlog.Signers, error) {
 	h := ch.Head
 	switch {
 	case h.TeamID != st.TeamID || h.GenesisHash != st.GenesisHash:
-		return fmt.Errorf("%w: the report's head is of another team or log", ErrHead)
+		return teamlog.Signers{}, fmt.Errorf("%w: the report's head is of another team or log", ErrHead)
 	case h.Size > uint64(len(leaves)):
-		return ErrReportStale
+		return teamlog.Signers{}, ErrReportStale
 	case h.Size == 0 || merkle.Root(leaves[:h.Size]) != h.Root:
-		return fmt.Errorf("%w: the report's head is not of the log this vault verified", ErrHead)
+		return teamlog.Signers{}, fmt.Errorf("%w: the report's head is not of the log this vault verified", ErrHead)
 	}
-	want := h.Marshal()
-	signs := func(s wire.Signed) bool { return s.Domain == teamlog.HeadDomain && bytes.Equal(s.Body, want) }
-	server := false
-	for _, n := range st.Nodes {
-		if n.Role == teamlog.RoleLog && wire.KeyID(n.Key) == ch.Server.Signer && signs(ch.Server) && ch.Server.Verify(n.Key) == nil {
-			server = true
-		}
+	set, ok := roles.SignersAt(h.Size)
+	if !ok {
+		return teamlog.Signers{}, fmt.Errorf("%w: this vault's history of the log's signers does not reach back to the report's head (size %d)", ErrHead, h.Size)
 	}
-	if !server {
-		return fmt.Errorf("%w: the report's head is not signed by the team's log node", ErrHead)
+	if err := teamlog.CheckHeadSigners(ch, set.Nodes, set.Witnesses, set.Quorum); err != nil {
+		return teamlog.Signers{}, fmt.Errorf("%w: the report's head, as the log was signed at size %d: %v", ErrHead, h.Size, err)
 	}
-	counted := map[[32]byte]bool{}
-	for _, s := range ch.Witnesses {
-		pub, ok := wits[s.Signer]
-		if !ok {
-			continue
-		}
-		if !signs(s) || s.Verify(pub) != nil {
-			return fmt.Errorf("%w: the report's head has a bad witness signature", ErrHead)
-		}
-		counted[s.Signer] = true
-	}
-	if len(counted) == 0 || len(counted) < int(st.Quorum) {
-		return fmt.Errorf("%w: the report's head has %d witness signatures, the quorum is %d", ErrHead, len(counted), st.Quorum)
-	}
-	return nil
+	return set, nil
 }

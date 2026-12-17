@@ -2,6 +2,7 @@ package teamlog
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"maps"
 	"slices"
 )
@@ -24,6 +25,50 @@ import (
 type RoleHistory struct {
 	from, at uint64
 	ev       []roleEvent
+	// signers is the log's signer set (nodes, witnesses, quorum) from
+	// each log size on where it changed (T11-4: a head is judged by the
+	// set at its size, SignersAt). It changes only at node- and
+	// witness-set entries, so it stays small; a restart keeps only the
+	// set at the new From.
+	signers []signerEvent
+}
+
+// Signers is the set of keys that sign the log's heads at one log size:
+// the nodes (the log role signs) and the witnesses with their quorum.
+type Signers struct {
+	Nodes     []Node
+	Witnesses []ed25519.PublicKey
+	Quorum    uint8
+}
+
+type signerEvent struct {
+	seq uint64
+	set Signers
+}
+
+func signersOf(st *State) Signers {
+	return Signers{Nodes: slices.Clone(st.Nodes), Witnesses: slices.Clone(st.Witnesses), Quorum: st.Quorum}
+}
+
+func (a Signers) equal(b Signers) bool {
+	return a.Quorum == b.Quorum && slices.EqualFunc(a.Nodes, b.Nodes, func(x, y Node) bool {
+		return x.Role == y.Role && x.Addr == y.Addr && x.Key.Equal(y.Key)
+	}) && slices.EqualFunc(a.Witnesses, b.Witnesses, func(x, y ed25519.PublicKey) bool { return x.Equal(y) })
+}
+
+// SignersAt is the log's signer set at log size n (the state with n
+// entries: the set its heads are signed by, CheckHeadSigners); false for
+// a size h does not cover.
+func (h *RoleHistory) SignersAt(n uint64) (Signers, bool) {
+	if !h.Covers(n) {
+		return Signers{}, false
+	}
+	for i := len(h.signers) - 1; i >= 0; i-- {
+		if h.signers[i].seq <= n {
+			return h.signers[i].set, true
+		}
+	}
+	return Signers{}, false
 }
 
 // MaxRoleEvents caps a RoleHistory's events (a var for tests).
@@ -65,6 +110,7 @@ func (h *RoleHistory) Covers(n uint64) bool { return h.from > 0 && h.from <= n &
 // Clip returns a copy of h whose Notes never write into h's events.
 func (h RoleHistory) Clip() RoleHistory {
 	h.ev = h.ev[:len(h.ev):len(h.ev)]
+	h.signers = h.signers[:len(h.signers):len(h.signers)]
 	return h
 }
 
@@ -82,6 +128,9 @@ func (h *RoleHistory) Note(prev, next *State, k Kind) {
 		return
 	case changesRoles(k):
 		h.diff(prev, next)
+	}
+	if set := signersOf(next); !set.equal(h.signers[len(h.signers)-1].set) {
+		h.signers = append(h.signers, signerEvent{next.Seq, set})
 	}
 	h.at = next.Seq
 	if len(h.ev) > MaxRoleEvents {
@@ -102,6 +151,7 @@ func changesRoles(k Kind) bool {
 // restart forgets h and records the roles of st, covering from st.Seq.
 func (h *RoleHistory) restart(st *State) {
 	h.ev = nil
+	h.signers = []signerEvent{{st.Seq, signersOf(st)}}
 	h.from, h.at = st.Seq, st.Seq
 	for _, id := range sortedIDs(st.TeamAdmins) {
 		h.ev = append(h.ev, roleEvent{key: roleKey{kind: roleTeamAdmin, id: id}, seq: st.Seq, on: true})

@@ -247,7 +247,24 @@ func checkHeadChain(prev, cur *State, ch CoSigned) error {
 		sets = append(sets, prev)
 	}
 
-	want := h.Marshal()
+	for _, st := range sets {
+		if err := CheckHeadSigners(ch, st.Nodes, st.Witnesses, st.Quorum); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CheckHeadSigners checks ch's signatures against one signer set: all
+// under HeadDomain over ch.Head; the server signature by a node with the
+// log role among nodes; at least quorum (and at least one) distinct keys
+// of witnesses signed (a bad signature by one of them refuses the head,
+// a signature by any other key is ignored). It checks nothing about the
+// head itself: checkHeadChain uses it with the states the head is judged
+// at, and a report's verifier (Task 11, T11-4) with the signer set of the
+// log at the head's size (RoleHistory.SignersAt).
+func CheckHeadSigners(ch CoSigned, nodes []Node, witnesses []ed25519.PublicKey, quorum uint8) error {
+	want := ch.Head.Marshal()
 	check := func(s wire.Signed) error {
 		if s.Domain != HeadDomain {
 			return errf(ErrHead, "signature under domain %q", s.Domain)
@@ -261,7 +278,7 @@ func checkHeadChain(prev, cur *State, ch CoSigned) error {
 		return err
 	}
 	var server ed25519.PublicKey
-	for _, n := range cur.Nodes {
+	for _, n := range nodes {
 		if n.Role == RoleLog && wire.KeyID(n.Key) == ch.Server.Signer {
 			server = n.Key
 			break
@@ -281,12 +298,7 @@ func checkHeadChain(prev, cur *State, ch CoSigned) error {
 			return err
 		}
 	}
-	for _, st := range sets {
-		if err := st.witnessQuorum(ch.Witnesses); err != nil {
-			return err
-		}
-	}
-	return nil
+	return (&State{Witnesses: witnesses, Quorum: quorum}).witnessQuorum(ch.Witnesses)
 }
 
 // witnessQuorum checks that at least st.Quorum (and at least one) distinct

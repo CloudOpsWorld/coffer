@@ -22,20 +22,20 @@ func TestFlagsAddReload(t *testing.T) {
 	a := chain.Flag{Item: [16]byte{2}, V: 1, Scope: "ops", Reason: chain.FlagReleased, Member: [32]byte{5}, Time: 100}
 	b := chain.Flag{Item: [16]byte{1}, V: 3, Scope: "ops", Reason: chain.FlagGroupGrant, Member: [32]byte{5}, Time: 100}
 	c := chain.Flag{Item: [16]byte{1}, V: 1, Scope: "db", Reason: chain.FlagAdminK1, Member: [32]byte{6}, Time: 100}
-	if err := s.AddFlags([]chain.Flag{a, b}); err != nil {
+	if err := s.AddFlags([]chain.Flag{a, b}, 0); err != nil {
 		t.Fatal(err)
 	}
 	a2 := a
 	a2.Time = 200 // the same flag, later
-	if err := s.AddFlags([]chain.Flag{c, a2}); err != nil {
+	if err := s.AddFlags([]chain.Flag{c, a2}, 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.AddFlags(nil); err != nil {
+	if err := s.AddFlags(nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	bad := a
 	bad.Reason = 9
-	if err := s.AddFlags([]chain.Flag{b, bad}); err == nil {
+	if err := s.AddFlags([]chain.Flag{b, bad}, 0); err == nil {
 		t.Fatal("a flag with an unknown reason was stored")
 	}
 	want := []chain.Flag{c, b, a2} // by scope, item, version, member, reason
@@ -53,7 +53,7 @@ func TestFlagsAddReload(t *testing.T) {
 	if got := s.Flags(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("after reopen: %+v, want %+v", got, want)
 	}
-	if err := s.AddFlags([]chain.Flag{a}); err != nil {
+	if err := s.AddFlags([]chain.Flag{a}, 0); err != nil {
 		t.Fatal(err)
 	}
 	if ns, _ := names(filepath.Join(dir, "flags")); len(ns) != 3 {
@@ -176,7 +176,7 @@ func TestFlagPage(t *testing.T) {
 	}
 	mine := chain.Flag{Item: testItem, V: 1, Scope: "db", Reason: chain.FlagReleased, Member: [32]byte{5}, Time: 100}
 	fs = append(fs, mine)
-	if err := s.AddFlags(fs); err != nil {
+	if err := s.AddFlags(fs, 0); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.PutVersion(version(1, []byte("w1")), 0); err != nil {
@@ -242,14 +242,14 @@ func TestPruneFlags(t *testing.T) {
 	oldDone := chain.Flag{Item: testItem, V: 1, Scope: "db", Reason: chain.FlagReleased, Member: [32]byte{5}, Time: 100}
 	newDone := chain.Flag{Item: testItem, V: 1, Scope: "db", Reason: chain.FlagGroupGrant, Member: [32]byte{6}, Time: 500}
 	oldOpen := chain.Flag{Item: [16]byte{9}, V: 1, Scope: "db", Reason: chain.FlagReleased, Member: [32]byte{5}, Time: 100}
-	if err := s.AddFlags([]chain.Flag{oldDone, oldOpen}); err != nil {
+	if err := s.AddFlags([]chain.Flag{oldDone, oldOpen}, 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.AddFlags([]chain.Flag{newDone}); err != nil {
+	if err := s.AddFlags([]chain.Flag{newDone}, 0); err != nil {
 		t.Fatal(err)
 	}
 	written := func([16]byte, uint64) (int64, bool) { return 200, true } // the resolving version's time
-	if n, err := s.PruneFlags(300, written); err != nil || n != 0 {
+	if n, err := s.PruneFlags(300, 0, written); err != nil || n != 0 {
 		t.Fatalf("nothing resolved: %d %v", n, err)
 	}
 	for v := uint64(1); v <= 2; v++ {
@@ -257,7 +257,7 @@ func TestPruneFlags(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if n, err := s.PruneFlags(300, written); err != nil || n != 1 {
+	if n, err := s.PruneFlags(300, 0, written); err != nil || n != 1 {
 		t.Fatalf("prune: %d %v", n, err)
 	}
 	want := []chain.Flag{oldOpen, newDone} // by item
@@ -270,7 +270,7 @@ func TestPruneFlags(t *testing.T) {
 	if p, _ := s.FlagPage(nil, nil, true, 10); len(p) != 2 {
 		t.Fatalf("all after the prune: %+v", p)
 	}
-	if n, err := s.PruneFlags(300, written); err != nil || n != 0 {
+	if n, err := s.PruneFlags(300, 0, written); err != nil || n != 0 {
 		t.Fatalf("again: %d %v", n, err)
 	}
 	s.Close()
@@ -292,7 +292,7 @@ func TestPruneFlagsFromResolution(t *testing.T) {
 	defer s.Close()
 	old := chain.Flag{Item: testItem, V: 1, Scope: "db", Reason: chain.FlagReleased, Member: [32]byte{5}, Time: 100}
 	other := chain.Flag{Item: [16]byte{9}, V: 1, Scope: "db", Reason: chain.FlagAdminK1, Member: [32]byte{5}, Time: 700}
-	if err := s.AddFlags([]chain.Flag{old, other}); err != nil {
+	if err := s.AddFlags([]chain.Flag{old, other}, 0); err != nil {
 		t.Fatal(err)
 	}
 	for _, item := range [][16]byte{testItem, other.Item} {
@@ -312,21 +312,70 @@ func TestPruneFlagsFromResolution(t *testing.T) {
 		}
 		return at[item], known
 	}
-	if n, err := s.PruneFlags(300, written); err != nil || n != 0 {
+	if n, err := s.PruneFlags(300, 0, written); err != nil || n != 0 {
 		t.Fatalf("resolved at 500, released at 100, pruned before 300: %d %v", n, err)
 	}
 	known = false
-	if n, err := s.PruneFlags(1000, written); err != nil || n != 0 {
+	if n, err := s.PruneFlags(1000, 0, written); err != nil || n != 0 {
 		t.Fatalf("resolution time unknown: %d %v", n, err)
 	}
 	known = true
-	if n, err := s.PruneFlags(600, written); err != nil || n != 1 {
+	if n, err := s.PruneFlags(600, 0, written); err != nil || n != 1 {
 		t.Fatalf("before 600: %d %v", n, err)
 	}
 	if got := s.Flags(); !reflect.DeepEqual(got, []chain.Flag{other}) {
 		t.Fatalf("resolved at 200, flagged at 700, kept before 600: %+v", got)
 	}
-	if n, err := s.PruneFlags(701, written); err != nil || n != 1 || len(s.Flags()) != 0 {
+	if n, err := s.PruneFlags(701, 0, written); err != nil || n != 1 || len(s.Flags()) != 0 {
 		t.Fatalf("before 701: %d %v", n, err)
+	}
+}
+
+// TestPruneFlagsMadeAndUnknown (Minors 7, 8): a flag ages from the latest
+// of its Time, the time it was stored (kept in its file across a reopen
+// and a prune's rewrite) and its resolution: a release flag stored at a
+// removal long after its version was superseded is kept a window from
+// the removal. A flag whose resolving version's time is not known is
+// pruned once its Time and stored time are before the second bound.
+func TestPruneFlagsMadeAndUnknown(t *testing.T) {
+	dir, k := t.TempDir(), key32(t)
+	s := open(t, dir, k)
+	late := chain.Flag{Item: testItem, V: 1, Scope: "db", Reason: chain.FlagReleased, Member: [32]byte{5}, Time: 100}
+	lost := chain.Flag{Item: [16]byte{9}, V: 1, Scope: "db", Reason: chain.FlagReleased, Member: [32]byte{5}, Time: 100}
+	if err := s.AddFlags([]chain.Flag{late}, 900); err != nil { // stored at a removal at 900
+		t.Fatal(err)
+	}
+	if err := s.AddFlags([]chain.Flag{lost}, 150); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range [][16]byte{testItem, lost.Item} {
+		for v := uint64(1); v <= 2; v++ {
+			ver := version(v, []byte("w"))
+			ver.ItemID = item
+			if err := s.PutVersion(ver, v-1); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	written := func(item [16]byte, v uint64) (int64, bool) {
+		if item == lost.Item {
+			return 0, false // its v2 has no record
+		}
+		return 200, true
+	}
+	if n, err := s.PruneFlags(800, 0, written); err != nil || n != 0 {
+		t.Fatalf("stored at 900, pruned before 800: %d %v", n, err)
+	}
+	s.Close()
+	s = open(t, dir, k) // the stored times are in the files
+	defer s.Close()
+	if n, err := s.PruneFlags(800, 140, written); err != nil || n != 0 {
+		t.Fatalf("after a reopen, before 800 (unknown before 140): %d %v", n, err)
+	}
+	if n, err := s.PruneFlags(800, 151, written); err != nil || n != 1 || !reflect.DeepEqual(s.Flags(), []chain.Flag{late}) {
+		t.Fatalf("unknown resolution, stored at 150, before 151: %d %v %+v", n, err, s.Flags())
+	}
+	if n, err := s.PruneFlags(901, 0, written); err != nil || n != 1 {
+		t.Fatalf("before 901: %d %v", n, err)
 	}
 }

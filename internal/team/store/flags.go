@@ -28,8 +28,9 @@ import (
 // maxFlagBatch caps the flags of one file; AddFlags splits a larger batch.
 const maxFlagBatch = 1 << 16
 
-// maxFlagFile caps a flags file: its count, then each flag as Bytes.
-const maxFlagFile = 4 + maxFlagBatch*(4+chain.MaxFlag)
+// maxFlagFile caps a flags file: its count, then each flag as Bytes with
+// the time it was stored.
+const maxFlagFile = 4 + maxFlagBatch*(4+chain.MaxFlag+8)
 
 // flagKey is what makes two flags the same (chain.CompareFlags' key).
 type flagKey struct {
@@ -54,44 +55,50 @@ func flagSetOf(by map[string]*flagset.Set, scope string) *flagset.Set {
 
 func (s *Store) flagsDir() string { return filepath.Join(s.dir, "flags") }
 
-func encodeFlags(fs []chain.Flag) []byte {
+// encodeFlags is a flags file: U32 n ‖ n × (Bytes(flag) ‖ U64 made),
+// made(f) the time the flag was stored.
+func encodeFlags(fs []chain.Flag, made func(chain.Flag) int64) []byte {
 	var e wire.Enc
 	e.U32(uint32(len(fs)))
 	for _, f := range fs {
 		e.Bytes(f.Marshal())
+		e.U64(uint64(made(f)))
 	}
 	return e.Out()
 }
 
-func decodeFlags(b []byte) ([]chain.Flag, error) {
+func decodeFlags(b []byte) ([]chain.Flag, []int64, error) {
 	d := wire.NewDec(b, maxFlagFile)
 	n := d.U32()
 	if n > maxFlagBatch {
-		return nil, fmt.Errorf("%d flags", n)
+		return nil, nil, fmt.Errorf("%d flags", n)
 	}
 	var out []chain.Flag
+	var made []int64
 	for range n {
 		fb := d.Bytes(chain.MaxFlag)
+		at := int64(d.U64())
 		if d.Err() != nil {
 			break
 		}
 		f, err := chain.UnmarshalFlag(fb)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		out = append(out, f)
+		out, made = append(out, f), append(made, at)
 	}
 	if err := d.Done(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return out, nil
+	return out, made, nil
 }
 
 // addFlagLocked indexes f, merged with a flag the same but for its time
 // (the latest kept); it is open unless its item has a newer version.
 // s.mu held.
-func (s *Store) addFlagLocked(f chain.Flag) {
+func (s *Store) addFlagLocked(f chain.Flag, made int64) {
 	k := keyOfFlag(f)
+	s.flagMade[k] = max(s.flagMade[k], made)
 	cur, had := s.flagAll[k]
 	if had && f.Time <= cur.Time {
 		return
@@ -149,24 +156,27 @@ func (s *Store) indexFlags() error {
 		if err != nil {
 			return fmt.Errorf("%w: flags %s: %v", ErrCorrupt, n, err)
 		}
-		fs, err := decodeFlags(b)
+		fs, made, err := decodeFlags(b)
 		if err != nil {
 			return fmt.Errorf("%w: flags %s: %v", ErrCorrupt, n, err)
 		}
-		for _, f := range fs {
-			s.addFlagLocked(f)
+		for j, f := range fs {
+			s.addFlagLocked(f, made[j])
 		}
 		s.flagN = max(s.flagN, i+1)
 	}
 	return nil
 }
 
-// AddFlags durably stores a batch of flags: one atomic file per batch (a
-// batch over maxFlagBatch takes more than one). A flag the store holds
-// already, but for its time, is merged with it. On error no flag of the
-// file that failed is indexed (files written before it stay: a flag is
-// harmless where it was not needed). An empty batch writes nothing.
-func (s *Store) AddFlags(fs []chain.Flag) error {
+// AddFlags durably stores a batch of flags, stored at made (Unix seconds,
+// kept with each: a flag ages from the latest of its Time, made and its
+// resolution, PruneFlags): one atomic file per batch (a batch over
+// maxFlagBatch takes more than one). A flag the store holds already, but
+// for its time, is merged with it (the later made kept). On error no flag
+// of the file that failed is indexed (files written before it stay: a
+// flag is harmless where it was not needed). An empty batch writes
+// nothing.
+func (s *Store) AddFlags(fs []chain.Flag, made int64) error {
 	for _, f := range fs {
 		if _, err := chain.UnmarshalFlag(f.Marshal()); err != nil {
 			return fmt.Errorf("flag of item %x: %w", f.Item[:4], err)
@@ -180,12 +190,12 @@ func (s *Store) AddFlags(fs []chain.Flag) error {
 		if err := ensureDir(s.flagsDir()); err != nil {
 			return err
 		}
-		if err := writeAtomic(filepath.Join(s.flagsDir(), num(s.flagN)), encodeFlags(part)); err != nil {
+		if err := writeAtomic(filepath.Join(s.flagsDir(), num(s.flagN)), encodeFlags(part, func(chain.Flag) int64 { return made })); err != nil {
 			return err
 		}
 		s.flagN++
 		for _, f := range part {
-			s.addFlagLocked(f)
+			s.addFlagLocked(f, made)
 		}
 	}
 	return nil
@@ -224,24 +234,27 @@ func (s *Store) FlagPage(scopes []string, after *chain.Flag, all bool, n int) (p
 // PruneFlags deletes the resolved flags resolved before before (the
 // rotation window's start): a flag of version v is resolved when version
 // v+1 of its item is written, at written(item, v+1), and its age runs
-// from the later of that and the flag's own Time (a release's flag
-// resolved before the removal that made it runs from its release). A
-// flag whose resolving version's time is not known (written reports
-// false) is kept. The remaining flags are written anew, one file per
+// from the latest of that, the flag's own Time and the time it was stored
+// (a release's flag made at a removal after the release was superseded
+// runs from the removal, Minor 7). A flag whose resolving version's time
+// is not known (written reports false: a version with no chain record)
+// is pruned only when its own Time and stored time are both before
+// unknownBefore (a second window, Minor 8). The remaining flags are written anew, one file per
 // maxFlagBatch, then the older files removed (a crash between leaves
 // both, merged at Open: the pruned flags back, to be pruned again). It
 // walks every resolved flag: call it rarely (hourly). written is called
 // with the store's lock held: it must not call the store. It returns the
 // number pruned; on error nothing is pruned in memory.
-func (s *Store) PruneFlags(before int64, written func(item [16]byte, v uint64) (int64, bool)) (int, error) {
+func (s *Store) PruneFlags(before, unknownBefore int64, written func(item [16]byte, v uint64) (int64, bool)) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	gone := make(map[flagKey]bool)
 	for k, f := range s.flagAll {
-		if f.Time >= before || s.items[f.Item] <= f.V {
+		age := max(f.Time, s.flagMade[k])
+		if age >= before || s.items[f.Item] <= f.V {
 			continue
 		}
-		if at, ok := written(f.Item, f.V+1); ok && at < before {
+		if at, ok := written(f.Item, f.V+1); ok && at < before || !ok && age < unknownBefore {
 			gone[k] = true
 		}
 	}
@@ -256,7 +269,7 @@ func (s *Store) PruneFlags(before int64, written func(item [16]byte, v uint64) (
 	for len(rest) > 0 {
 		part := rest[:min(len(rest), maxFlagBatch)]
 		rest = rest[len(part):]
-		if err := writeAtomic(filepath.Join(s.flagsDir(), num(s.flagN)), encodeFlags(part)); err != nil {
+		if err := writeAtomic(filepath.Join(s.flagsDir(), num(s.flagN)), encodeFlags(part, func(f chain.Flag) int64 { return s.flagMade[keyOfFlag(f)] })); err != nil {
 			return 0, err // the old files hold every flag still
 		}
 		s.flagN++
@@ -264,6 +277,7 @@ func (s *Store) PruneFlags(before int64, written func(item [16]byte, v uint64) (
 	for k := range gone {
 		f := s.flagAll[k]
 		delete(s.flagAll, k)
+		delete(s.flagMade, k)
 		if set := s.flagSets[k.scope]; set != nil {
 			set.Delete(f)
 			if set.Len() == 0 {

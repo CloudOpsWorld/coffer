@@ -2500,12 +2500,6 @@ func teamRotateList(e *Env, args []string) error {
 
 // ---- signed audit reports (Task 11) ----
 
-// maxReportFile bounds a report file read for team report verify: what
-// the agent takes as a request's Secret (a file field and 64 KiB). A
-// report may be up to proto.MaxReportBytes (8 MiB); a larger one than this
-// is made but cannot be verified through the agent (a known limit).
-const maxReportFile = vault.MaxFileValue + 64<<10
-
 func teamReport(e *Env, args []string) error {
 	fs := teamFlags(e, "report")
 	item := fs.String("item", "", "report on this team `item` (SCOPE/NAME, or its id)")
@@ -2579,11 +2573,10 @@ func teamReport(e *Env, args []string) error {
 		os.Remove(*out)
 		return fmt.Errorf("cannot write the report to %s: %w", *out, err)
 	}
-	n, size := agent.ReportCounts(rep)
+	n, alerts, size := agent.ReportCounts(rep)
 	fmt.Fprintf(e.Stdout, "%d records, head size %d, signed by you: %s (readable only by you).\n", n, size, *out)
-	if len(rep) > maxReportFile {
-		fmt.Fprintf(e.Stderr, "warning: the report is %d bytes; `coffer team report verify` takes at most %d: narrow it with --since\n",
-			len(rep), maxReportFile)
+	if alerts > 0 {
+		fmt.Fprintf(e.Stdout, "It also holds %d alerts about members, as the server reported them.\n", alerts)
 	}
 	return nil
 }
@@ -2600,19 +2593,20 @@ func teamReportVerify(e *Env, args []string) error {
 	if err != nil {
 		return err
 	}
-	b, err := io.ReadAll(io.LimitReader(f, maxReportFile+1))
+	b, err := io.ReadAll(io.LimitReader(f, agent.MaxReportSize+1))
 	f.Close()
 	if err != nil {
 		return err
 	}
-	if len(b) > maxReportFile {
-		return fmt.Errorf("%s is larger than the %d bytes this version can verify (make a narrower report, with --since)", pos[0], maxReportFile)
+	if len(b) > agent.MaxReportSize {
+		return fmt.Errorf("%s is larger than the %d bytes this version can verify (make a narrower report, with --since)", pos[0], agent.MaxReportSize)
 	}
 	var info agent.ReportInfo
 	if _, err := teamDo(e, "team-report-verify", nil, b, &info); err != nil {
 		return err
 	}
-	fmt.Fprintf(e.Stdout, "Report signed by %s (key %s) on %s, at log size %d (chain size %d): %d records, each proven.\n",
+	fmt.Fprintf(e.Stdout, "Report signed by %s (key %s) on %s, at log size %d (chain size %d): %d records, each proven in the chain "+
+		"(the server's selection: completeness not proven).\n",
 		clean(info.Signer), clean(info.SignerID), time.Unix(info.Made, 0).Local().Format(time.RFC3339), info.LogSize, info.ChainSize,
 		len(info.Records))
 	if len(info.Records) > 0 {

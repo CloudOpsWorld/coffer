@@ -1623,13 +1623,9 @@ func (s *Server) postAudit(ss *session, body []byte) ([]byte, *proto.Error) {
 	if !s.st.AuditFits(ss.id, len(b.Data), s.maxAuditBytes) {
 		return nil, full
 	}
-	// An event that names an item, grant or version is recorded under them
-	// (a report by item lists it, Task 11): the member's own claim, signed
-	// by it. Its scope stays "": its readers are still its author and the
-	// team admins (canRead).
 	rec := chain.Record{Kind: chain.KindEvent, Actor: ss.id, Digest: sha256.Sum256(b.Data), Body: recordBody(b.Data)}
 	if a, err := proto.UnmarshalAuditEvent(ev.Body); err == nil {
-		rec.Item, rec.Grant, rec.V = a.ItemID, a.GrantID, a.V
+		rec.Item, rec.Grant, rec.V = s.corroborated(ss.id, a)
 	}
 	i, perr := s.record(rec)
 	if perr != nil {
@@ -1642,6 +1638,30 @@ func (s *Server) postAudit(ss *session, body []byte) ([]byte, *proto.Error) {
 		return nil, internal("audit", err)
 	}
 	return proto.Index{Index: i}.Marshal(), nil
+}
+
+// corroborated is the item, grant and version a member's audit event is
+// recorded under (T11-1): an event names them on the member's own word,
+// so they are kept only when the server can corroborate them: the grant
+// it names is of that item and version and the member holds it
+// (holdsGrant: its grantee, or a member of its group); or, with no grant
+// named or one that does not, the member fetched or requested that
+// version (touched). Otherwise all three are zero: the event is read by
+// its author and the team admins by member, and a member cannot fill
+// another item's reports with its claims. Call with s.mu held.
+func (s *Server) corroborated(id [32]byte, a proto.AuditEvent) (item, grant [16]byte, v uint64) {
+	if a.ItemID == ([16]byte{}) {
+		return
+	}
+	if a.GrantID != ([16]byte{}) {
+		if g, err := s.st.Grant(a.GrantID); err == nil && g.ItemID == a.ItemID && g.V == a.V && s.holdsGrant(id, g) {
+			return a.ItemID, a.GrantID, a.V
+		}
+	}
+	if s.chainIdx.touched[memberV{id, a.ItemID, a.V}] != 0 {
+		return a.ItemID, [16]byte{}, a.V
+	}
+	return
 }
 
 // invite registers a one-time invite token under the inviting admin's

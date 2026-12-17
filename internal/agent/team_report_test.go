@@ -78,12 +78,12 @@ func TestAgentReportAudited(t *testing.T) {
 	if w.prompts("alice") != before {
 		t.Fatal("a report prompted")
 	}
-	n, size := ReportCounts(rep)
+	n, alerts, size := ReportCounts(rep)
 	if n < 5 || size == 0 {
 		t.Fatalf("report %d records, log size %d", n, size)
 	}
 	e, ok := lastOfKind(w.env["alice"].events(t), audit.KindTeamLog)
-	want := fmt.Sprintf("report by=item ref=%s records=%d", item, n)
+	want := fmt.Sprintf("report by=item ref=%s records=%d alerts=%d", item, n, alerts)
 	if !ok || e.Method != want || e.Decision != "allow" {
 		t.Fatalf("audit %+v, want %q…", e, want)
 	}
@@ -105,6 +105,14 @@ func TestAgentReportAudited(t *testing.T) {
 			t.Fatalf("no %s in %v", k, kinds)
 		}
 	}
+	// A report larger than the agent verifies is refused when made (T11-3).
+	defer func(n int) { reportLimit = n }(reportLimit)
+	reportLimit = len(rep) - 1
+	if _, err := w.cl["alice"].Team("team-report", map[string]string{"by": "item", "ref": item}, nil, nil); err == nil ||
+		!strings.Contains(err.Error(), "narrow it with --since") {
+		t.Fatalf("a report past the bound: %v", err)
+	}
+	reportLimit = MaxReportSize
 	bad := append([]byte(nil), rep...)
 	bad[len(bad)/2] ^= 1
 	if _, err := w.cl["bob"].Team("team-report-verify", nil, bad, nil); err == nil {

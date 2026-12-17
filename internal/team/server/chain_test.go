@@ -1409,10 +1409,7 @@ func TestChainRecordsBatchAlerts(t *testing.T) {
 	f.s.mu.Lock()
 	f.s.alertOverflow[proto.RuleLateUse] = 4
 	f.s.mu.Unlock()
-	b1 := f.batchOf([]proto.Alert{a1, a2, a3}, [][32]byte{m1})
-	f.s.mu.Lock()
-	clear(f.s.alertOverflow)
-	f.s.mu.Unlock()
+	b1 := f.batchOf([]proto.Alert{a1, a2, a3}, [][32]byte{m1}) // the counts stay in every later batch
 	b2 := f.batchOf([]proto.Alert{{Rule: proto.RuleOffHours, Scope: "ops", Subject: m2, Count: 1, Note: "lost"}})
 	b3 := f.batchOf([]proto.Alert{{Rule: proto.RuleOffHours, Scope: "ops", Subject: m2, Count: 1, Note: "changed"}})
 	b4 := f.batchOf([]proto.Alert{{Rule: proto.RuleOffHours, Scope: "ops", Subject: m3, Count: 1, Note: "a4"}})
@@ -1462,8 +1459,15 @@ func TestChainRecordsBatchAlerts(t *testing.T) {
 			t.Fatalf("ops admin gets %+v", b)
 		}
 	}
-	if !reflect.DeepEqual(gaps(admin), gaps(team)) {
-		t.Fatalf("ops admin's gaps %v", gaps(admin))
+	if len(gaps(admin)) != 0 {
+		t.Fatalf("ops admin's gaps %v (the team admins' only, Minor 4)", gaps(admin))
+	}
+	// Overflow counts go with a batch of alerts the report holds, never
+	// alone: the later batches carrying only counts are not sent.
+	for _, b := range team.batches {
+		if b.Gap == 0 && len(b.Alerts) == 0 {
+			t.Fatalf("team admin gets a batch for its counts alone: %+v", b)
+		}
 	}
 	if got := f.chainRecordsOf(f.m2, ops); len(got.batches) != 0 {
 		t.Fatalf("a plain member gets batches %+v", got.batches)
@@ -1548,8 +1552,17 @@ func TestChainRecordsDecoyParity(t *testing.T) {
 		t.Fatalf("decoy alerts %+v", l)
 	}
 	f.publishChain()
+	reads := 0
+	judgeHook = func(n int) { reads += n }
+	defer func() { judgeHook = nil }()
 	bait := f.chainRecordsOf(f.m2, chain.Filter{By: chain.ByItem, Item: baitItem})
+	baitReads := reads
+	reads = 0
 	real := f.chainRecordsOf(f.m2, chain.Filter{By: chain.ByItem, Item: realItem})
+	if baitReads != reads {
+		t.Fatalf("records read from disk: %d for the decoy, %d for the normal item", baitReads, reads)
+	}
+	judgeHook = nil
 	if !slices.Equal(bait.kinds(), real.kinds()) || len(bait.recs) != 2 || len(bait.pages) != len(real.pages) {
 		t.Fatalf("decoy %v, normal %v", bait.kinds(), real.kinds())
 	}

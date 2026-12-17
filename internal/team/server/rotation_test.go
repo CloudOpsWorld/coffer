@@ -384,7 +384,7 @@ func (f *fx) manyFlags(scope string, n int) {
 	}
 	f.s.mu.Lock()
 	defer f.s.mu.Unlock()
-	if err := f.s.st.AddFlags(fs); err != nil {
+	if err := f.s.st.AddFlags(fs, 0); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -399,7 +399,7 @@ func TestRotateListCursor(t *testing.T) {
 	f := settingsFx(t)
 	f.putItem(dbItem, "ops", items.TierStandard)
 	f.s.mu.Lock()
-	err := f.s.st.AddFlags([]chain.Flag{{Item: dbItem, V: 1, Scope: "ops", Reason: chain.FlagReleased, Member: kid(f.m2), Time: 1}})
+	err := f.s.st.AddFlags([]chain.Flag{{Item: dbItem, V: 1, Scope: "ops", Reason: chain.FlagReleased, Member: kid(f.m2), Time: 1}}, 0)
 	f.s.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
@@ -413,7 +413,7 @@ func TestRotateListCursor(t *testing.T) {
 	early := chain.Flag{Item: [16]byte{0x01}, V: 1, Scope: "ops", Reason: chain.FlagReleased, Member: kid(f.m2), Time: 1}
 	late := chain.Flag{Item: [16]byte{0xff}, V: 1, Scope: "ops", Reason: chain.FlagReleased, Member: kid(f.m2), Time: 1}
 	f.s.mu.Lock()
-	err = f.s.st.AddFlags([]chain.Flag{early, late})
+	err = f.s.st.AddFlags([]chain.Flag{early, late}, 0)
 	f.s.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)

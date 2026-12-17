@@ -210,6 +210,10 @@ type Server struct {
 	// chainLeaves are the leaves of the server's shard chain (chain.go),
 	// loaded from the store and appended to only with it.
 	chainLeaves [][32]byte
+	// chainTree holds chainLeaves with the roots of their complete
+	// subtrees (merkle.Tree), appended to with them, so a root or a proof
+	// costs O(log² n), not O(n) (T11-2).
+	chainTree *merkle.Tree
 	// chainIdx indexes the chain's records (chain.go), rebuilt at load.
 	chainIdx chainIndex
 	// alertCools are the rate rules' alert cooldowns (at most

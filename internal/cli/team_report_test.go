@@ -71,7 +71,7 @@ func TestTeamReportFiles(t *testing.T) {
 	}
 	// A file larger than the agent takes is refused before it is sent.
 	big := filepath.Join(dir, "big.report")
-	os.WriteFile(big, make([]byte, maxReportFile+1), 0o600)
+	os.WriteFile(big, make([]byte, agent.MaxReportSize+1), 0o600)
 	f = newFakeTeam()
 	if rc, _, errOut = teamRun(t, f, false, "report", "verify", big); rc == ExitOK || len(f.calls) != 0 || !strings.Contains(errOut, "--since") {
 		t.Fatalf("big: exit %d, ops %v: %s", rc, f.ops(), errOut)
@@ -95,7 +95,7 @@ func TestTeamReportFiles(t *testing.T) {
 		t.Fatalf("sent %q", c.secret)
 	}
 	lines := strings.Split(strings.TrimSpace(out), "\n")
-	if !strings.Contains(lines[0], "signed by alice") || !strings.Contains(lines[0], "3 records") {
+	if !strings.Contains(lines[0], "signed by alice") || !strings.Contains(lines[0], "3 records") || !strings.Contains(lines[0], "completeness not proven") {
 		t.Fatalf("header %q", lines[0])
 	}
 	var recs []string

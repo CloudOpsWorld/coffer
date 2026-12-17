@@ -1,6 +1,7 @@
 package teamlog
 
 import (
+	"crypto/ed25519"
 	"slices"
 	"testing"
 )
@@ -32,6 +33,9 @@ func rolesWorld(t *testing.T) ([]*State, []Kind, []key) {
 	step(scopeAdminAdd(st, c, "tmp", B, B, m))                                                                       // 10: c is in eng only, but admins any scope
 	step(scopeAdminRemove(st, c, "tmp", B, B, m))                                                                    // 11
 	step(mkEntry(KindScopeDelete, ScopeChange{Header: header(st, B), Scope: "tmp"}.Marshal(), B.id.Sign, m.id.Sign)) // 12
+	wit, _, _ := ed25519.GenerateKey(nil)
+	step(witnessSet(st, append(slices.Clone(st.Witnesses), wit), 2, B, B, m)) // 13: a witness added, the quorum raised (T11-4)
+	step(scopeCreate(st, "eng2", B, B, m))                                    // 14
 	return states, kinds, []key{A, B, m, c}
 }
 
@@ -68,6 +72,10 @@ func checkRoles(t *testing.T, h *RoleHistory, states []*State, ks []key, lo, hi 
 				t.Errorf("AdminAt(%x, %d) = %v, want %v", kidShort(k), n, got, admin)
 			}
 		}
+		set, ok := h.SignersAt(n)
+		if ok != in || in && !set.equal(signersOf(states[n])) {
+			t.Errorf("SignersAt(%d) = %+v %v, want the state's (%d witnesses, quorum %d)", n, set, ok, len(states[n].Witnesses), states[n].Quorum)
+		}
 	}
 }
 
@@ -83,7 +91,7 @@ func TestRoleHistoryMatchesStates(t *testing.T) {
 	}
 	checkRoles(t, &h, states, ks, 1, uint64(len(states)-1))
 	// Only role changes add events (a member added adds none).
-	if h.Len() != 11 { // 2 founders, then 1 per role or scope change
+	if h.Len() != 12 { // 2 founders, then 1 per role or scope change (a witness change adds none)
 		t.Fatalf("%d events for %d entries", h.Len(), len(states)-1)
 	}
 }

@@ -103,6 +103,7 @@ func (s *Server) AppendChainForTest(r chain.Record) uint64 {
 		panic(err)
 	}
 	s.chainLeaves = append(s.chainLeaves, chain.LeafHash(rec))
+	s.chainTree.Append(s.chainLeaves[i])
 	s.chainIdx.add(i, r, false)
 	return i
 }

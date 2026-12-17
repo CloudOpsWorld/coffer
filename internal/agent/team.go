@@ -5338,6 +5338,15 @@ func (s *Server) opTeamRotateList(ctx context.Context, r policy.Requester, q *Re
 
 // ---- signed audit reports (Task 11) ----
 
+// MaxReportSize is the largest report team-report makes: what
+// team-report-verify takes (as a request's Secret, maxRequestSecret), so
+// no report is written that this agent cannot verify (T11-3). A larger one
+// is refused with client.ErrReportTooLarge ("narrow it with --since").
+const MaxReportSize = maxRequestSecret
+
+// reportLimit is MaxReportSize (a var for tests).
+var reportLimit = MaxReportSize
+
 // reportFilter is the chain filter of a team-report request: Arg by
 // (item, member or scope) and ref (an item id, a member's name or key id,
 // a scope's name), and since (seconds back from now; "" or 0: all).
@@ -5407,7 +5416,7 @@ func (s *Server) opTeamReport(ctx context.Context, r policy.Requester, q *Reques
 		if _, err = s.teamSyncNow(ctx, ts, &r); err != nil {
 			return teamFail(err)
 		}
-		rep, err = ts.c.Report(ctx, f)
+		rep, err = ts.c.ReportWithin(ctx, f, reportLimit)
 		if !errors.Is(err, client.ErrReportStale) || try == 2 {
 			break
 		}
@@ -5415,11 +5424,11 @@ func (s *Server) opTeamReport(ctx context.Context, r policy.Requester, q *Reques
 	if err != nil {
 		return teamFail(err)
 	}
-	n, _ := ReportCounts(rep)
+	n, alerts, _ := ReportCounts(rep)
 	err = s.teamCommit(ts, closes, func(*vault.Vault) error {
 		e := event(audit.KindTeamLog, &r)
 		e.Decision = "allow"
-		e.Method = hw.CleanText(fmt.Sprintf("report by=%s ref=%s records=%d", q.Args["by"], q.Args["ref"], n))
+		e.Method = hw.CleanText(fmt.Sprintf("report by=%s ref=%s records=%d alerts=%d", q.Args["by"], q.Args["ref"], n, alerts))
 		return s.appendKeyed(e)
 	})
 	if err != nil {
@@ -5428,25 +5437,26 @@ func (s *Server) opTeamReport(ctx context.Context, r policy.Requester, q *Reques
 	return okData(rep)
 }
 
-// ReportCounts is how many records and alerts the signed report b holds
-// and its head's log size (zeros for what does not decode).
-func ReportCounts(b []byte) (records int, logSize uint64) {
+// ReportCounts is how many chain records and, apart, how many alerts
+// about members the signed report b holds, and its head's log size (zeros
+// for what does not decode).
+func ReportCounts(b []byte) (records, alerts int, logSize uint64) {
 	sg, err := wire.UnmarshalSigned(b)
 	if err != nil {
-		return 0, 0
+		return 0, 0, 0
 	}
 	body, err := proto.UnmarshalReportBody(sg.Body)
 	if err != nil {
-		return 0, 0
+		return 0, 0, 0
 	}
 	records = len(body.Records)
 	for _, rb := range body.Batches {
-		records += len(rb.Alerts)
+		alerts += len(rb.Alerts)
 	}
 	if ch, err := proto.UnmarshalCoSigned(body.Head); err == nil {
 		logSize = ch.Head.Size
 	}
-	return records, logSize
+	return records, alerts, logSize
 }
 
 // ReportLine is one record of a verified report: its index in the chain,

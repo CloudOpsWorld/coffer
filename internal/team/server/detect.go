@@ -269,7 +269,9 @@ func (s *Server) pruneDetect(now time.Time) {
 			r, ok := s.chainIdx.byVersion[itemV{item, v}]
 			return r.time, ok
 		}
-		if _, err := s.st.PruneFlags(from, written); err != nil {
+		// A flag whose resolving version has no record ages a second
+		// window from its own and its storing time (Minor 8).
+		if _, err := s.st.PruneFlags(from, now.Add(-2*RotationWindow).Unix(), written); err != nil {
 			s.logf("prune rotation flags: %v", err)
 		}
 	}

@@ -190,7 +190,7 @@ func (s *Server) storeFlags(fs []chain.Flag) *proto.Error {
 	if storeFail != nil && storeFail("flags") {
 		return internal("append: rotation flags", errors.New("injected"))
 	}
-	if err := s.st.AddFlags(fs); err != nil {
+	if err := s.st.AddFlags(fs, s.now().Unix()); err != nil {
 		return internal("append: rotation flags", err)
 	}
 	var e wire.Enc

@@ -13,7 +13,9 @@ import (
 
 	"coffer/internal/team/chain"
 	"coffer/internal/team/items"
+	"coffer/internal/team/merkle"
 	"coffer/internal/team/proto"
+	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
 )
 
@@ -305,6 +307,19 @@ func TestReportTooLarge(t *testing.T) {
 	if !errors.Is(err, ErrReportTooLarge) || err.Error() != "team: too many records: narrow it with --since" {
 		t.Fatalf("too many: %v", err)
 	}
+	maxReportRecords = 1 << 16
+	// A bound in bytes below the report's size refuses it before signing
+	// (T11-3: the agent's verify bound).
+	full, err := tm.cl["alice"].Report(ctx(t), chain.Filter{By: chain.ByItem, Item: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tm.cl["alice"].ReportWithin(ctx(t), chain.Filter{By: chain.ByItem, Item: id}, len(full)-1); !errors.Is(err, ErrReportTooLarge) {
+		t.Fatalf("past the byte bound: %v", err)
+	}
+	if _, err := tm.cl["alice"].ReportWithin(ctx(t), chain.Filter{By: chain.ByItem, Item: id}, len(full)); err != nil {
+		t.Fatalf("at the byte bound: %v", err)
+	}
 	// Since past every record: an empty report, which verifies.
 	rep, err := tm.cl["alice"].Report(ctx(t), chain.Filter{By: chain.ByItem, Item: id, Since: tm.f.Clock.Now().Unix() + 1})
 	if err != nil {
@@ -312,5 +327,134 @@ func TestReportTooLarge(t *testing.T) {
 	}
 	if v, err := tm.cl["bob"].VerifyReport(rep); err != nil || len(v.Records) != 0 {
 		t.Fatalf("empty report: %+v %v", v, err)
+	}
+}
+
+// signerWorld is a log of 5 states whose signers change: the log node
+// key rotates at 3 (n1 to n2), the witness w1 is replaced by w2 at 4,
+// and at 5 the witnesses are w2 and w3 with quorum 2; a role history fed
+// them, its leaves, and the keys.
+type signerWorld struct {
+	states  []*teamlog.State
+	roles   teamlog.RoleHistory
+	leaves  [][32]byte
+	n1, n2  ed25519.PrivateKey
+	w1, w2  ed25519.PrivateKey
+	w3      ed25519.PrivateKey
+	teamID  [16]byte
+	genesis [32]byte
+}
+
+func newSignerWorld(t *testing.T) *signerWorld {
+	t.Helper()
+	key := func() ed25519.PrivateKey {
+		_, k, err := ed25519.GenerateKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	pub := func(k ed25519.PrivateKey) ed25519.PublicKey { return k.Public().(ed25519.PublicKey) }
+	w := &signerWorld{n1: key(), n2: key(), w1: key(), w2: key(), w3: key(), teamID: [16]byte{7}, genesis: [32]byte{8}}
+	node := func(k ed25519.PrivateKey) []teamlog.Node {
+		return []teamlog.Node{{Key: pub(k), Role: teamlog.RoleLog, Addr: "log"}}
+	}
+	admins := map[[32]byte]bool{{1}: true}
+	mk := func(seq uint64, n ed25519.PrivateKey, wits []ed25519.PublicKey, q uint8) *teamlog.State {
+		return &teamlog.State{TeamID: w.teamID, GenesisHash: w.genesis, Seq: seq, TeamAdmins: admins,
+			Scopes: map[string]map[[32]byte]bool{}, Nodes: node(n), Witnesses: wits, Quorum: q}
+	}
+	w.states = []*teamlog.State{nil,
+		mk(1, w.n1, []ed25519.PublicKey{pub(w.w1)}, 1),
+		mk(2, w.n1, []ed25519.PublicKey{pub(w.w1)}, 1),
+		mk(3, w.n2, []ed25519.PublicKey{pub(w.w1)}, 1),
+		mk(4, w.n2, []ed25519.PublicKey{pub(w.w2)}, 1),
+		mk(5, w.n2, []ed25519.PublicKey{pub(w.w2), pub(w.w3)}, 2),
+	}
+	kinds := []teamlog.Kind{0, teamlog.KindGenesis, teamlog.KindMemberAdd, teamlog.KindNodeSet, teamlog.KindWitnessSet, teamlog.KindWitnessSet}
+	for n := 1; n < len(w.states); n++ {
+		w.roles.Note(w.states[n-1], w.states[n], kinds[n])
+		w.leaves = append(w.leaves, [32]byte{byte(n)})
+	}
+	return w
+}
+
+// head is a head of the log at size n with a fabricated chain reference,
+// signed by node and by wits.
+func (w *signerWorld) head(n uint64, node ed25519.PrivateKey, wits ...ed25519.PrivateKey) teamlog.CoSigned {
+	h := teamlog.TreeHead{TeamID: w.teamID, GenesisHash: w.genesis, Size: n, Root: merkle.Root(w.leaves[:n]), Time: 1,
+		Chains: []chain.Ref{{Shard: chain.LogChainID(w.teamID), Size: 99, Root: [32]byte{9}}}}
+	ch := teamlog.CoSigned{Head: h, Server: wire.Sign(node, teamlog.HeadDomain, h.Marshal())}
+	for _, k := range wits {
+		ch.Witnesses = append(ch.Witnesses, wire.Sign(k, teamlog.HeadDomain, h.Marshal()))
+	}
+	return ch
+}
+
+// TestReportHeadSignersAtSize (T11-4, Minor 6): a report's head is judged
+// by the log's signers at its own size, not today's: an older head signed
+// by the log key since rotated, and by a witness since removed, still
+// verifies; a head at a size after the witness's removal (with any chain
+// reference) does not count its signature, nor a rotated-out log key's;
+// a head at a size before a witness was added does not count the newer
+// one; a 2-of-2 quorum needs both witnesses.
+func TestReportHeadSignersAtSize(t *testing.T) {
+	w := newSignerWorld(t)
+	st := w.states[len(w.states)-1]
+	check := func(ch teamlog.CoSigned) error {
+		_, err := checkReportHeadOffline(st, w.leaves, &w.roles, ch)
+		return err
+	}
+	for name, ch := range map[string]teamlog.CoSigned{
+		"before the rotation":         w.head(2, w.n1, w.w1),
+		"after the rotation":          w.head(3, w.n2, w.w1),
+		"after the witness replaced":  w.head(4, w.n2, w.w2),
+		"2 of 2":                      w.head(5, w.n2, w.w2, w.w3),
+		"2 of 2, a stranger's too":    w.head(5, w.n2, w.w2, w.w3, w.w1),
+		"the removed witness ignored": w.head(4, w.n2, w.w1, w.w2),
+	} {
+		if err := check(ch); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	for name, ch := range map[string]teamlog.CoSigned{
+		"the rotated-out log key":             w.head(4, w.n1, w.w2),
+		"the new log key before its rotation": w.head(2, w.n2, w.w1),
+		"the removed witness, after removal":  w.head(4, w.n2, w.w1),
+		"a witness before it was added":       w.head(3, w.n2, w.w2),
+		"1 of 2":                              w.head(5, w.n2, w.w2),
+		"1 of 2 and a removed one":            w.head(5, w.n2, w.w3, w.w1),
+	} {
+		if err := check(ch); !errors.Is(err, ErrHead) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if err := check(w.head(6, w.n2, w.w2, w.w3)); !errors.Is(err, ErrReportStale) {
+		t.Errorf("past the verified log: %v", err)
+	}
+}
+
+// TestReportTamperedQuorum2 (Minor 6): with two witnesses and a quorum of
+// 2, a report verifies, and one whose head lost one witness signature
+// fails, signed again by its maker or not.
+func TestReportTamperedQuorum2(t *testing.T) {
+	tm := newTeamQuorum(t, 2, 2)
+	rep, err := tm.cl["alice"].Report(ctx(t), chain.Filter{By: chain.ByMember, Member: tm.kid("alice")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tm.cl["bob"].VerifyReport(rep); err != nil {
+		t.Fatal(err)
+	}
+	fewer := func(b *proto.ReportBody) {
+		ch, err := proto.UnmarshalCoSigned(b.Head)
+		if err != nil || len(ch.Witnesses) != 2 {
+			t.Fatalf("head %d witnesses: %v", len(ch.Witnesses), err)
+		}
+		ch.Witnesses = ch.Witnesses[1:]
+		b.Head = proto.MarshalCoSigned(ch)
+	}
+	if _, err := tm.cl["bob"].VerifyReport(signedReport(t, rep, tm.ids["alice"].Sign, fewer)); !errors.Is(err, ErrHead) {
+		t.Fatalf("one witness of two: %v", err)
 	}
 }

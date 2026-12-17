@@ -54,7 +54,13 @@ func ctx(t *testing.T) context.Context {
 // newTeam founds a team: alice and bob are the founders (team admins).
 func newTeam(t *testing.T) *team {
 	t.Helper()
-	tm := &team{t: t, f: servertest.New(t, servertest.NewClock(), 1), ids: map[string]*identity.Identity{},
+	return newTeamQuorum(t, 1, 1)
+}
+
+// newTeamQuorum is newTeam with wits witnesses and a quorum of q.
+func newTeamQuorum(t *testing.T, wits int, q uint8) *team {
+	t.Helper()
+	tm := &team{t: t, f: servertest.New(t, servertest.NewClock(), wits), ids: map[string]*identity.Identity{},
 		pubs: map[string]identity.Public{}, cl: map[string]*Client{}}
 	rand.Read(tm.teamID[:])
 	for _, n := range []string{"alice", "bob"} {
@@ -69,7 +75,7 @@ func newTeam(t *testing.T) *team {
 		},
 		Nodes:     []teamlog.Node{{Key: tm.f.Node, Role: teamlog.RoleLog, Addr: tm.f.Addr}},
 		Witnesses: tm.f.WitnessKeys(),
-		Quorum:    1,
+		Quorum:    q,
 		KnockPort: 1,
 		Created:   tm.f.Clock.Now().Unix(),
 	}

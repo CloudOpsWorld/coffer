@@ -35,6 +35,11 @@ type chainIndex struct {
 	// batches is every KindAlertBatch record, in chain order: the report
 	// walks them (chainRecords), never the batch files' directory.
 	batches []batchAt
+	// kinds is every record's kind, by index (one byte a record): a
+	// report drops, from the index, the candidates of kinds its caller
+	// can never read, before any is read from disk (Minor 5: a decoy's
+	// mark and alert cost a plain member's page nothing).
+	kinds []chain.Kind
 	// lastBatch is the index and the batch digest of the latest
 	// KindAlertBatch record (hasBatch false while there is none).
 	lastBatch       uint64
@@ -99,6 +104,7 @@ func newChainIndex() chainIndex {
 // above by kind. At load (loading) it also keeps the uses past the last
 // alert batch's High.
 func (x *chainIndex) add(i uint64, r chain.Record, loading bool) {
+	x.kinds = append(x.kinds, r.Kind)
 	if r.Kind == chain.KindAlertBatch {
 		x.batches = append(x.batches, batchAt{i, r.Time})
 		x.lastBatch, x.lastBatchDigest, x.hasBatch = i, r.Digest, true
@@ -146,6 +152,7 @@ func (x *chainIndex) add(i uint64, r chain.Record, loading bool) {
 // stored record (the store checked at Open that each one decodes).
 func (s *Server) loadChain() error {
 	s.chainLeaves = s.st.ChainLeaves()
+	s.chainTree = merkle.NewTree(s.chainLeaves)
 	s.chainIdx = newChainIndex()
 	for i := range uint64(len(s.chainLeaves)) {
 		r, err := s.chainRecord(i)
@@ -226,6 +233,7 @@ func (s *Server) record(r chain.Record) (uint64, *proto.Error) {
 		return 0, internal("chain", err)
 	}
 	s.chainLeaves = append(s.chainLeaves, chain.LeafHash(rec))
+	s.chainTree.Append(s.chainLeaves[i])
 	s.chainIdx.add(i, r, false)
 	if storeFail != nil && storeFail("chain-written") {
 		return 0, internal("chain", errors.New("injected after the record was written"))
@@ -326,7 +334,8 @@ func (s *Server) chainID() [32]byte { return chain.LogChainID(s.cur.TeamID) }
 // chainRef is the reference to the server's chain as it is now: its id,
 // its size and its root. Call with s.mu held, after genesis.
 func (s *Server) chainRef() chain.Ref {
-	return chain.Ref{Shard: s.chainID(), Size: uint64(len(s.chainLeaves)), Root: merkle.Root(s.chainLeaves)}
+	root, _ := s.chainTree.Root(s.chainTree.Len())
+	return chain.Ref{Shard: s.chainID(), Size: uint64(len(s.chainLeaves)), Root: root}
 }
 
 // chainSize is the size of the server's chain in ch, 0 without ch or a
@@ -423,7 +432,7 @@ func (s *Server) chainProofs(ss *session, body []byte) (func() ([]byte, *proto.E
 			budget -= cost
 		}
 	}
-	leaves := s.chainLeaves[:r.Size:r.Size]
+	leaves, tree := s.chainLeaves[:r.Size:r.Size], s.chainTree.Snapshot()
 	return func() ([]byte, *proto.Error) {
 		out := proto.ChainProofs{Records: recs}
 		if r.OldSize > 0 {
@@ -434,7 +443,7 @@ func (s *Server) chainProofs(ss *session, body []byte) (func() ([]byte, *proto.E
 			out.Consistency = p
 		}
 		for j := range out.Records {
-			p, err := merkle.InclusionProof(out.Records[j].Index, leaves)
+			p, err := tree.InclusionProof(out.Records[j].Index, r.Size)
 			if err != nil {
 				return nil, proto.Errf(proto.CodeInternal, "chain proofs: %v", err)
 			}
@@ -471,7 +480,7 @@ type recordsPage struct {
 	f         chain.Filter
 	head      []byte
 	size      uint64
-	leaves    [][32]byte
+	tree      *merkle.Tree // a Snapshot, read without s.mu (T11-2)
 	after     uint64
 	skip      uint32
 	end       uint64
@@ -514,7 +523,7 @@ func (s *Server) chainRecords(ss *session, body []byte) (func() ([]byte, *proto.
 	}
 	size := s.chainSize(s.published)
 	p := recordsPage{id: ss.id, st: s.pub, f: r.Filter, head: proto.MarshalCoSigned(*s.published), size: size,
-		leaves: s.chainLeaves[:size:size], after: r.After, skip: r.Skip, end: max(size, r.After)}
+		tree: s.chainTree.Snapshot(), after: r.After, skip: r.Skip, end: max(size, r.After)}
 	if r.After < size && size-r.After > chainWindow {
 		p.end = r.After + chainWindow
 	}
@@ -522,7 +531,8 @@ func (s *Server) chainRecords(ss *session, body []byte) (func() ([]byte, *proto.
 		return func() ([]byte, *proto.Error) { return s.recordsPage(p) }, nil
 	}
 	p.teamAdmin = p.st.TeamAdmins[p.id]
-	if p.teamAdmin || adminsSome(p.st, p.id) {
+	admin := p.teamAdmin || adminsSome(p.st, p.id)
+	if admin {
 		bl := s.chainIdx.batches
 		for k := sort.Search(len(bl), func(k int) bool { return bl[k].index >= r.After }); k < len(bl) && bl[k].index < p.end; k++ {
 			if bl[k].time < r.Filter.Since {
@@ -546,11 +556,31 @@ func (s *Server) chainRecords(ss *session, body []byte) (func() ([]byte, *proto.
 	}
 	lo := sort.Search(len(list), func(i int) bool { return list[i] >= r.After })
 	hi := sort.Search(len(list), func(i int) bool { return list[i] >= p.end })
-	if lo < hi {
-		p.cands = slices.Clone(list[lo:hi])
+	for _, i := range list[lo:max(lo, hi)] {
+		if !neverReads(admin, s.chainIdx.kinds[i]) {
+			p.cands = append(p.cands, i)
+		}
 	}
 	return func() ([]byte, *proto.Error) { return s.recordsPage(p) }, nil
 }
+
+// neverReads reports whether a caller (an admin of some scope or the
+// team, or not) can never read a record of kind k, whatever it holds
+// (canReadAt): an alert batch no one; an alert, a setting, a flag or a
+// denial no one but admins.
+func neverReads(admin bool, k chain.Kind) bool {
+	switch k {
+	case chain.KindAlertBatch:
+		return true
+	case chain.KindAlert, chain.KindSetting, chain.KindFlag, chain.KindDeny:
+		return !admin
+	}
+	return false
+}
+
+// judgeHook, when set (tests), is called with the number of records each
+// judgeRecords reads from disk.
+var judgeHook func(n int)
 
 // adminsSome reports whether id is an admin of some scope of st.
 func adminsSome(st *teamlog.State, id [32]byte) bool {
@@ -646,7 +676,7 @@ func (s *Server) recordsPage(p recordsPage) ([]byte, *proto.Error) {
 		out.Next, out.More = p.end, p.end < p.size
 	}
 	for j := range out.Records {
-		proof, err := merkle.InclusionProof(out.Records[j].Index, p.leaves)
+		proof, err := p.tree.InclusionProof(out.Records[j].Index, p.size)
 		if err != nil {
 			return nil, proto.Errf(proto.CodeInternal, "chain records: %v", err)
 		}
@@ -659,6 +689,9 @@ func (s *Server) recordsPage(p recordsPage) ([]byte, *proto.Error) {
 // those p's caller reads (canReadAt p's state) that p's filter selects,
 // by index (judged under s.mu).
 func (s *Server) judgeRecords(p recordsPage, chunk []uint64) (map[uint64][]byte, *proto.Error) {
+	if judgeHook != nil {
+		judgeHook(len(chunk))
+	}
 	leaves := make([][]byte, len(chunk))
 	recs := make([]chain.Record, len(chunk))
 	for j, i := range chunk {
@@ -684,14 +717,17 @@ func (s *Server) judgeRecords(p recordsPage, chunk []uint64) (map[uint64][]byte,
 
 // reportBatch is what p's caller gets of alert batch i, read through
 // alertBatchOf (its file checked against its record's digest): a gap
-// for a file lost (GapLost) or changed or unreadable (GapChanged), else
-// the alerts it may see (reportSees) that p's filter selects and, for a
-// team admin, the batch's overflow counts. Any other read failure is
+// for a file lost (GapLost) or changed or unreadable (GapChanged), to a
+// team admin only (nothing to anyone else), else the alerts it may see
+// (reportSees) that p's filter selects and, for a team admin and with
+// alerts only, the batch's overflow counts. Any other read failure is
 // CodeInternal (the page is asked again).
 func (s *Server) reportBatch(p recordsPage, i uint64) (proto.ReportBatch, *proto.Error) {
 	rb := proto.ReportBatch{Index: i}
 	ab, err := s.alertBatchOf(i)
 	switch {
+	case (errors.Is(err, store.ErrNotFound) || errors.Is(err, errBatchChanged) || errors.Is(err, store.ErrCorrupt)) && !p.teamAdmin:
+		return rb, nil // a gap is the team admins' (Minor 4): a batch's being tells a scope admin of other scopes' alerts
 	case errors.Is(err, store.ErrNotFound):
 		rb.Gap = proto.GapLost
 		return rb, nil
@@ -710,7 +746,11 @@ func (s *Server) reportBatch(p recordsPage, i uint64) (proto.ReportBatch, *proto
 			rb.Alerts = append(rb.Alerts, a)
 		}
 	}
-	if p.teamAdmin {
+	// The overflow counts (unscoped: team admins only) go with a batch the
+	// report holds alerts of, never alone: a filter selects no count
+	// (Minor 4), and a batch sent for its counts alone would show where
+	// the batches are.
+	if p.teamAdmin && len(rb.Alerts) > 0 {
 		rb.Overflow = ab.Overflow
 	}
 	return rb, nil

@@ -347,6 +347,7 @@ type Store struct {
 	// keys by item (flagByItem); flagN is the next flags file's number,
 	// flagSteps the flags FlagPage visited (tests).
 	flagAll    map[flagKey]chain.Flag
+	flagMade   map[flagKey]int64 // when each was stored (the latest of its adds; 0: not known): PruneFlags, Minor 7
 	flagSets   map[string]*flagset.Set
 	flagOpen   map[string]*flagset.Set
 	flagByItem map[[16]byte][]flagKey
@@ -385,6 +386,7 @@ func Open(dir string) (*Store, error) {
 
 		settings:   make(map[settingKey]*settingState),
 		flagAll:    make(map[flagKey]chain.Flag),
+		flagMade:   make(map[flagKey]int64),
 		flagSets:   make(map[string]*flagset.Set),
 		flagOpen:   make(map[string]*flagset.Set),
 		flagByItem: make(map[[16]byte][]flagKey),
