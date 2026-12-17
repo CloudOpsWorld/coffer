@@ -53,3 +53,26 @@ func FuzzUnmarshalFlag(f *testing.F) {
 		}
 	})
 }
+
+// FuzzUnmarshalRef (T1-m2, ruling T13-1): a Ref is exactly RefLen bytes,
+// and an accepted input re-marshals to itself.
+func FuzzUnmarshalRef(f *testing.F) {
+	f.Add(Ref{}.Marshal())
+	f.Add(Ref{Shard: LogChainID([16]byte{1}), Size: 7, Root: [32]byte{9}}.Marshal())
+	f.Add(Ref{Shard: [32]byte{0xff}, Size: ^uint64(0), Root: [32]byte{0xff}}.Marshal())
+	f.Add(make([]byte, RefLen-1))
+	f.Add(make([]byte, RefLen+1))
+	f.Add([]byte{})
+	f.Fuzz(func(t *testing.T, b []byte) {
+		r, err := UnmarshalRef(b)
+		if err != nil {
+			return
+		}
+		if len(b) != RefLen {
+			t.Fatalf("accepted %d bytes, want %d", len(b), RefLen)
+		}
+		if !bytes.Equal(r.Marshal(), b) {
+			t.Fatal("accepted input does not re-marshal to itself")
+		}
+	})
+}
