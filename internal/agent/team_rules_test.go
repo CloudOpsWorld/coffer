@@ -16,16 +16,26 @@ import (
 )
 
 // settingsDial records its client's TypeSettings answers and, once
-// replaying, serves the recorded one instead of the server's.
+// replaying, serves the recorded one instead of the server's. It also
+// records the request types each session sent.
 type settingsDial struct {
-	mu     sync.Mutex
-	last   []byte // the last answer the server gave
-	replay []byte // served instead, when set
+	mu       sync.Mutex
+	last     []byte     // the last answer the server gave
+	replay   []byte     // served instead, when set
+	sessions [][]uint16 // the request types of each session, in dial order
 }
 
 type settingsConn struct {
 	client.Conn
 	d *settingsDial
+	i int // this session's index in d.sessions
+}
+
+func (c *settingsConn) WriteFrame(typ uint16, b []byte) error {
+	c.d.mu.Lock()
+	c.d.sessions[c.i] = append(c.d.sessions[c.i], typ)
+	c.d.mu.Unlock()
+	return c.Conn.WriteFrame(typ, b)
 }
 
 func (c *settingsConn) ReadFrame() (uint16, []byte, error) {
@@ -47,7 +57,27 @@ func (d *settingsDial) dial(ctx context.Context, addr string, sg crypto.Signer, 
 	if err != nil {
 		return nil, err
 	}
-	return &settingsConn{Conn: c, d: d}, nil
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.sessions = append(d.sessions, nil)
+	return &settingsConn{Conn: c, d: d, i: len(d.sessions) - 1}, nil
+}
+
+// since is the request types of the sessions dialled from session n on.
+func (d *settingsDial) since(n int) [][]uint16 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([][]uint16, 0, len(d.sessions)-n)
+	for _, s := range d.sessions[n:] {
+		out = append(out, slices.Clone(s))
+	}
+	return out
+}
+
+func (d *settingsDial) count() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.sessions)
 }
 
 // tighten has a, then b, run team-alert-rules-set with args: applied.
@@ -205,6 +235,88 @@ func TestAgentRulesMarkOnSync(t *testing.T) {
 	w.sync("bob")
 	if evs := eventsOf(w.eventsLocked("bob"), audit.KindTeamSync, "rollback"); len(evs) != 1 {
 		t.Fatalf("rollback audits by two syncs: %+v", evs)
+	}
+}
+
+// TestAgentSyncRulesOneSession (T6 M1): a team admin's sync reads the
+// thresholds in the sync's own session, never in a session of its own;
+// a member who is no team admin does not read them at all.
+func TestAgentSyncRulesOneSession(t *testing.T) {
+	w := newTeamWorld(t)
+	d := &settingsDial{}
+	w.dials["bob"] = d.dial
+	dc := &settingsDial{}
+	w.dials["carol"] = dc.dial
+	w.found()
+	w.admit("carol", nil)
+	w.tighten("alice", "bob", map[string]string{"rule": "request-burst", "n": "10"})
+	w.sync("carol")
+	n, nc := d.count(), dc.count()
+	w.sync("bob")
+	read := 0
+	for _, types := range d.since(n) {
+		if !slices.Contains(types, proto.TypeSettings) {
+			continue
+		}
+		read++
+		if !slices.Contains(types, proto.TypeSync) {
+			t.Fatalf("a session of bob's sync read the thresholds on its own: %v", types)
+		}
+	}
+	if read == 0 {
+		t.Fatal("bob's sync did not read the thresholds")
+	}
+	if seen, err := proto.UnmarshalSetting(w.session("bob").rulesSeen); err != nil || seen.Seq != 1 {
+		t.Fatalf("bob's mark after a sync: %+v %v", seen, err)
+	}
+	w.sync("carol")
+	for _, types := range dc.since(nc) {
+		if slices.Contains(types, proto.TypeSettings) {
+			t.Fatalf("carol, no team admin, read the thresholds: %v", types)
+		}
+	}
+}
+
+// TestAgentRulesRollbackKind (T6 M2): a sync audits a rollback once per
+// kind: a server that varies its claim within a kind (seq 1, then seq 2,
+// below the mark at seq 3) writes one audit; another kind (no setting
+// at all) a second; one that ends and comes back, a third.
+func TestAgentRulesRollbackKind(t *testing.T) {
+	w := newTeamWorld(t)
+	d := &settingsDial{}
+	w.dials["bob"] = d.dial
+	w.found()
+	var answers [][]byte
+	for _, n := range []string{"10", "9", "8"} {
+		w.tighten("alice", "bob", map[string]string{"rule": "request-burst", "n": n})
+		w.sync("bob")
+		d.mu.Lock()
+		answers = append(answers, d.last)
+		d.mu.Unlock()
+	}
+	if seen, err := proto.UnmarshalSetting(w.session("bob").rulesSeen); err != nil || seen.Seq != 3 {
+		t.Fatalf("bob's mark: %+v %v", seen, err)
+	}
+	rollbacks := func() []audit.Event { return eventsOf(w.eventsLocked("bob"), audit.KindTeamSync, "rollback") }
+	serve := func(b []byte) {
+		d.mu.Lock()
+		d.replay = b
+		d.mu.Unlock()
+		w.sync("bob")
+	}
+	serve(answers[0])
+	serve(answers[1])
+	if evs := rollbacks(); len(evs) != 1 || !strings.Contains(evs[0].Method, "the server holds seq 1") {
+		t.Fatalf("two claims of one kind: %+v", evs)
+	}
+	serve(proto.SettingList{}.Marshal())
+	if evs := rollbacks(); len(evs) != 2 || !strings.Contains(evs[1].Method, "holds no thresholds setting") {
+		t.Fatalf("another kind: %+v", evs)
+	}
+	serve(answers[2]) // the genuine one: the rollback is over
+	serve(answers[1])
+	if evs := rollbacks(); len(evs) != 3 || !strings.Contains(evs[2].Method, "the server holds seq 2") {
+		t.Fatalf("a rollback after one ended: %+v", evs)
 	}
 }
 

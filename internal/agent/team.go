@@ -103,8 +103,10 @@ type teamSession struct {
 	// (alertRulesSeenField): the high-water mark a served setting must not
 	// fall below (T6-1).
 	rulesSeen []byte
-	// rulesAudited (s.mu) is the last rollback a sync audited: a sync
-	// audits one only when it changes.
+	// rulesAudited (s.mu) is the kind of the last rollback a sync
+	// audited (rulesRollback): a sync audits one only when its kind
+	// changes, so a server varying its claim within a kind writes one
+	// audit (T6 M2); "" once a sync sees none.
 	rulesAudited string
 	// persisted is a digest of the identity item's mutable fields as last
 	// written, and changed whether the vault needs saving after the last
@@ -1102,26 +1104,22 @@ func (s *Server) teamSyncNow(ctx context.Context, ts *teamSession, r *policy.Req
 			break
 		}
 	}
-	s.syncRules(ctx, ts, r)
+	s.syncRules(ctx, ts, r, last)
 	return last, nil
 }
 
-// syncRules, after a sync, reads a team admin's thresholds: verified ones
-// newer than the high-water mark advance it, a rollback is audited
-// (once while it lasts). Best effort: a failure changes nothing.
-func (s *Server) syncRules(ctx context.Context, ts *teamSession, r *policy.Requester) {
-	st := ts.c.State()
-	if st == nil || !st.TeamAdmins[ts.c.Keys().KeyID()] {
+// syncRules, after a sync, judges a team admin's thresholds the sync read
+// in its own session (res.Rules; none read: nothing to do): verified ones
+// newer than the high-water mark advance it, a rollback is audited (once
+// per kind while it lasts). Best effort: a failure changes nothing.
+func (s *Server) syncRules(ctx context.Context, ts *teamSession, r *policy.Requester, res *client.SyncResult) {
+	if res == nil || !res.RulesRead {
 		return
 	}
 	s.lockMu()
 	closes := s.closes.Load()
 	s.mu.Unlock()
-	rv, err := s.alertRules(ctx, ts)
-	if err != nil {
-		return
-	}
-	_ = s.noteRules(ctx, ts, closes, r, rv, true)
+	_ = s.noteRules(ctx, ts, closes, r, s.rulesViewOf(ts, res.Rules), true)
 }
 
 // auditMissing audits each receipt a sync reported missing (P6-6: the
@@ -4588,14 +4586,16 @@ const alertRulesSeenField = "alert-rules-seen"
 // rulesView is the thresholds settings the server holds, verified: the
 // applied one (nil: none, the defaults are in force) and those waiting;
 // seen, the high-water mark (nil: none); rollback, why the applied one
-// falls below it ("" if it does not); advance, the applied body to keep
-// as the new high-water mark (nil: none).
+// falls below it ("" if it does not), and rollbackKind its kind
+// (rulesRollback); advance, the applied body to keep as the new
+// high-water mark (nil: none).
 type rulesView struct {
-	applied  *client.VerifiedSetting
-	pending  []client.VerifiedSetting
-	seen     *proto.Setting
-	rollback string
-	advance  []byte
+	applied      *client.VerifiedSetting
+	pending      []client.VerifiedSetting
+	seen         *proto.Setting
+	rollback     string
+	rollbackKind string
+	advance      []byte
 }
 
 // alertRules reads the thresholds settings (rulesView). Only a team admin
@@ -4612,6 +4612,12 @@ func (s *Server) alertRules(ctx context.Context, ts *teamSession) (*rulesView, e
 	if err != nil {
 		return nil, err
 	}
+	return s.rulesViewOf(ts, l), nil
+}
+
+// rulesViewOf builds the rulesView of l, the verified thresholds
+// settings, against ts's high-water mark.
+func (s *Server) rulesViewOf(ts *teamSession, l []client.VerifiedSetting) *rulesView {
 	rv := &rulesView{}
 	for i := range l {
 		switch {
@@ -4629,11 +4635,11 @@ func (s *Server) alertRules(ctx context.Context, ts *teamSession) (*rulesView, e
 			rv.seen = &set
 		}
 	}
-	rv.rollback = rulesRollback(rv.seen, seenBody, rv.applied)
+	rv.rollbackKind, rv.rollback = rollbackOf(rv.seen, seenBody, rv.applied)
 	if a := rv.applied; rv.rollback == "" && a != nil && !a.Unverified && (rv.seen == nil || a.Setting.Seq > rv.seen.Seq) {
 		rv.advance = a.Body
 	}
-	return rv, nil
+	return rv
 }
 
 // rulesRollback is why applied, the thresholds the server holds, fall
@@ -4644,31 +4650,40 @@ func (s *Server) alertRules(ctx context.Context, ts *teamSession) (*rulesView, e
 // roles at its log size (NoHistory); one failing another check is never
 // built on anyway.
 func rulesRollback(seen *proto.Setting, seenBody []byte, applied *client.VerifiedSetting) string {
+	_, why := rollbackOf(seen, seenBody, applied)
+	return why
+}
+
+// rollbackOf is rulesRollback's text with its kind: "below-floor",
+// "none-held", "older-seq", "other-body", "older-log-size" or "looser"
+// ("" with no rollback). The text embeds numbers the server chooses; the
+// kind does not, so a sync audits once per kind (T6 M2).
+func rollbackOf(seen *proto.Setting, seenBody []byte, applied *client.VerifiedSetting) (kind, why string) {
 	switch {
 	case applied != nil && applied.BelowFloor:
-		return applied.Reason
+		return "below-floor", applied.Reason
 	case seen == nil:
-		return ""
+		return "", ""
 	case applied == nil:
-		return fmt.Sprintf("the server holds no thresholds setting; this computer verified seq %d", seen.Seq)
+		return "none-held", fmt.Sprintf("the server holds no thresholds setting; this computer verified seq %d", seen.Seq)
 	case applied.Unverified && !applied.NoHistory:
-		return ""
+		return "", ""
 	}
 	a := applied.Setting
 	switch {
 	case a.Seq < seen.Seq:
-		return fmt.Sprintf("the server holds seq %d; this computer verified seq %d", a.Seq, seen.Seq)
+		return "older-seq", fmt.Sprintf("the server holds seq %d; this computer verified seq %d", a.Seq, seen.Seq)
 	case a.Seq == seen.Seq && !bytes.Equal(applied.Body, seenBody):
-		return fmt.Sprintf("the server holds another setting at seq %d than the one this computer verified", a.Seq)
+		return "other-body", fmt.Sprintf("the server holds another setting at seq %d than the one this computer verified", a.Seq)
 	case a.LogSize < seen.LogSize:
-		return fmt.Sprintf("seq %d is signed at log size %d, before seq %d this computer verified (log size %d)", a.Seq, a.LogSize, seen.Seq, seen.LogSize)
+		return "older-log-size", fmt.Sprintf("seq %d is signed at log size %d, before seq %d this computer verified (log size %d)", a.Seq, a.LogSize, seen.Seq, seen.LogSize)
 	}
 	for i, r := range a.Rules {
 		if i < len(seen.Rules) && !proto.MoreSensitive(seen.Rules[i], r) {
-			return fmt.Sprintf("seq %d has %s looser than seq %d this computer verified", a.Seq, proto.RuleName(r.Rule), seen.Seq)
+			return "looser", fmt.Sprintf("seq %d has %s looser than seq %d this computer verified", a.Seq, proto.RuleName(r.Rule), seen.Seq)
 		}
 	}
-	return ""
+	return "", ""
 }
 
 // noteRules records what alertRules found: a rollback is audited
@@ -4677,16 +4692,21 @@ func rulesRollback(seen *proto.Setting, seenBody []byte, applied *client.Verifie
 // a newer verified setting becomes the high-water mark, persisted and
 // saved (unless a newer one already is).
 func (s *Server) noteRules(ctx context.Context, ts *teamSession, closes uint64, r *policy.Requester, rv *rulesView, sync bool) error {
+	if rv.rollback == "" && sync {
+		s.lockMu()
+		ts.rulesAudited = "" // over: the next rollback is audited again
+		s.mu.Unlock()
+	}
 	if rv.rollback == "" && rv.advance == nil {
 		return nil
 	}
 	return s.teamCommit(ts, closes, func(v *vault.Vault) error {
 		if rv.rollback != "" {
-			if ctx.Value(previewKey{}) != nil || sync && ts.rulesAudited == rv.rollback {
+			if ctx.Value(previewKey{}) != nil || sync && ts.rulesAudited == rv.rollbackKind {
 				return nil
 			}
 			if sync {
-				ts.rulesAudited = rv.rollback
+				ts.rulesAudited = rv.rollbackKind
 			}
 			e := event(audit.KindTeamSync, r)
 			e.Item, e.Decision = "team alert thresholds", "rollback"

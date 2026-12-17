@@ -971,6 +971,13 @@ type SyncResult struct {
 	// this member's scope or group memberships or admin roles, e.g.
 	// "added to group ops/oncall": PendingChanges after the commit.
 	Changes []string
+	// Rules is the alert thresholds settings the server holds, each
+	// checked as Settings checks them, read in the sync's own session
+	// when this member is a team admin on the verified state (T6 M1);
+	// RulesRead is whether they were read (false: not an admin, or the
+	// read failed, which fails nothing else).
+	Rules     []VerifiedSetting
+	RulesRead bool
 }
 
 // PendingChanges returns the membership changes committed (by a Sync or
@@ -1045,6 +1052,9 @@ func (c *Client) Sync(ctx context.Context) (*SyncResult, error) {
 	versions := map[[24]byte][]byte{}
 	views := map[[16]byte]proto.GrantView{}
 	var gp groupPass
+	rulesReq := proto.SettingsReq{Kind: proto.SettingAlertRules}
+	var rulesList []proto.SettingEntry
+	var rulesRead bool
 	err := c.do(ctx, func(s *session) error {
 		var err error
 		if v, r, err = c.fetchVerified(s, b, b.cursor); err != nil {
@@ -1113,6 +1123,19 @@ func (c *Client) Sync(ctx context.Context) (*SyncResult, error) {
 				return gp.err
 			}
 		}
+		// A team admin's alert thresholds, last and in this session (no
+		// second handshake): a failure here fails nothing else.
+		if v.st.TeamAdmins[me] {
+			b, err := s.call(proto.TypeSettings, rulesReq.Marshal())
+			if errors.Is(err, ErrLocked) {
+				return err
+			}
+			if err == nil {
+				if l, err := proto.UnmarshalSettingList(b); err == nil {
+					rulesList, rulesRead = l.Entries, true
+				}
+			}
+		}
 		return nil
 	})
 	if err != nil {
@@ -1132,7 +1155,15 @@ func (c *Client) Sync(ctx context.Context) (*SyncResult, error) {
 	c.commitLocked(v, now)
 	c.addChangesLocked(v.changes)
 	res.Changes = slices.Clone(c.pendChanges)
+	st, roles := c.st, c.roles.Clip()
 	c.mu.Unlock()
+	if rulesRead { // checked on the state just committed, as Settings does
+		res.RulesRead = true
+		res.Rules = make([]VerifiedSetting, 0, len(rulesList))
+		for _, e := range rulesList {
+			res.Rules = append(res.Rules, c.verifySetting(st, &roles, rulesReq, e))
+		}
+	}
 	res.Head = v.head.Head
 	res.Next, res.More = r.Next, r.More
 	if r.LogSize > v.head.Head.Size {
