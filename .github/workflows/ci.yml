@@ -38,7 +38,10 @@ jobs:
     name: linux (unit, race, e2e, swtpm, cross)
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    # 150: the last green run took 50 (linux), 73 (windows) and 81 (macos)
+    # minutes before plan 6 added its tests; per-package -timeout limits
+    # still catch a hang well inside this.
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v7
         with:
@@ -70,7 +73,7 @@ jobs:
     name: windows (unit, e2e)
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: windows-2025
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v7
         with:
@@ -111,7 +114,7 @@ jobs:
     name: macos (unit, e2e)
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v7
         with:
