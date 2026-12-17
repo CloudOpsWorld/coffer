@@ -530,6 +530,56 @@ func TestRequestCountedOnce(t *testing.T) {
 	}
 }
 
+// TestRequestIDReused (rules 1 and 4, N1): a member fills its held
+// requests, so its next request (id R) is refused CodeFull; R posted
+// again, other bytes, for an item with 2 denials of its requests, is a new
+// request for rule 1 and raises after-denial (refused CodeFull again).
+func TestRequestIDReused(t *testing.T) {
+	f := settingsFx(t)
+	f.putItem(dbItem, "ops", items.TierStandard)
+	f.putItem(otherItem, "ops", items.TierStandard)
+	rid := f.newRequest(f.m2, dbItem)
+	for _, admin := range []*identity.Identity{f.f1, f.m1} {
+		if perr := f.deny(admin, f.m2, rid, dbItem, "ops"); perr != nil {
+			t.Fatal(perr)
+		}
+	}
+	for range MaxHeldRequests - 1 {
+		f.newRequest(f.m2, otherItem)
+	}
+	var r [16]byte
+	rand.Read(r[:])
+	f.wantCode(f.postRequest(f.m2, otherItem, r), proto.CodeFull, "a request past the held quota")
+	if l := f.ruleAlerts(f.f2, proto.RuleAfterDenial); len(l) != 0 {
+		t.Fatalf("raised before the repeat: %+v", l)
+	}
+	f.wantCode(f.postRequest(f.m2, dbItem, r), proto.CodeFull, "id R again, for db")
+	l := f.ruleAlerts(f.f2, proto.RuleAfterDenial)
+	if len(l) != 1 || l[0].Item != dbItem || l[0].Subject != kid(f.m2) {
+		t.Fatalf("after-denial on a reused id: %+v", l)
+	}
+	f.s.mu.Lock()
+	n := len(f.s.reqTimes[kid(f.m2)])
+	f.s.mu.Unlock()
+	if n != MaxHeldRequests+2 {
+		t.Fatalf("rule 1 counted %d requests, want %d", n, MaxHeldRequests+2)
+	}
+	// The same bytes once more, an hour on (the alert's cooldown over,
+	// still in rule 1's Window): rule 1 does not count it again, rule 4
+	// judges it and raises again.
+	f.clk.Add(AlertCooldown)
+	f.wantCode(f.postRequest(f.m2, dbItem, r), proto.CodeFull, "the same bytes again")
+	if l := f.ruleAlerts(f.f2, proto.RuleAfterDenial); len(l) != 2 {
+		t.Fatalf("after-denial on a repeat: %+v", l)
+	}
+	f.s.mu.Lock()
+	n = len(f.s.reqTimes[kid(f.m2)])
+	f.s.mu.Unlock()
+	if n != MaxHeldRequests+2 {
+		t.Fatalf("rule 1 counted a repeat: %d", n)
+	}
+}
+
 // TestRequestsAgeOut (rule 1): requests older than the Window are not
 // counted: 2, then a third 61 minutes later, raise nothing (no tick runs
 // between: noteRequest drops them itself).
@@ -584,6 +634,55 @@ func TestReleaseHistoryCapped(t *testing.T) {
 	h := f.s.rel[kid(f.m2)]
 	if len(h) != maxRelPerMember || h[0] != second || h[len(h)-1].Grant != g {
 		t.Fatalf("%d releases, first %+v, last %+v", len(h), h[0], h[len(h)-1])
+	}
+}
+
+// TestRotationData (N2, F9): the rotation data keeps one entry per
+// (member, item, version) released, apart from the rules' capped history:
+// 5000 releases of one item leave another item's single release in it,
+// though they push it out of s.rel. It is rebuilt at load, and dropped
+// after RotationWindow.
+func TestRotationData(t *testing.T) {
+	f := settingsFx(t)
+	va := f.putItem(dbItem, "ops", items.TierStandard)
+	vb := f.putItem(otherItem, "ops", items.TierStandard)
+	ga := f.longGrant(va, f.clk.Now().Add(-time.Minute).Unix(), 4*time.Hour)
+	gb := f.longGrant(vb, f.clk.Now().Add(-time.Minute).Unix(), 4*time.Hour)
+	f.release(gb)
+	f.clk.Add(time.Second)
+	f.release(ga)
+	g, err := f.s.st.Grant(ga)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := relKey{dbItem, va.Version.V}, relKey{otherItem, vb.Version.V}
+	f.s.mu.Lock()
+	now := f.clk.Now()
+	for i := range 5000 {
+		at := now.Add(time.Duration(i+1) * time.Second)
+		f.s.noteRelease(kid(f.m2), g, va.Version.V, now.Add(-time.Hour), now.Add(4*time.Hour), at)
+	}
+	rel, rot := f.s.rel[kid(f.m2)], maps.Clone(f.s.rot[kid(f.m2)])
+	f.s.mu.Unlock()
+	if len(rel) != maxRelPerMember || slices.ContainsFunc(rel, func(r relRec) bool { return r.Item == otherItem }) {
+		t.Fatalf("s.rel: %d releases, the other item's kept: %v", len(rel), slices.ContainsFunc(rel, func(r relRec) bool { return r.Item == otherItem }))
+	}
+	if len(rot) != 2 || rot[b] == 0 || rot[a] != now.Add(5000*time.Second).Unix() {
+		t.Fatalf("rotation data %+v", rot)
+	}
+	f.reopen()
+	f.s.mu.Lock()
+	rot = maps.Clone(f.s.rot[kid(f.m2)])
+	f.s.mu.Unlock()
+	if len(rot) != 2 || rot[a] == 0 || rot[b] == 0 {
+		t.Fatalf("rotation data after a restart %+v", rot)
+	}
+	f.clk.Add(RotationWindow + time.Hour)
+	f.s.tick(f.clk.Now())
+	f.s.mu.Lock()
+	defer f.s.mu.Unlock()
+	if len(f.s.rot) != 0 {
+		t.Fatalf("rotation data after RotationWindow %+v", f.s.rot)
 	}
 }
 
@@ -659,25 +758,30 @@ func (f *fx) toBucket(d time.Duration) {
 
 // TestRefusalSlidingWindow (rule 5, P6-12): N 10 within 10 minutes,
 // sliding. 6 refusals a minute before a bucket boundary and 6 a minute
-// after (12 within 2 minutes) raise one alert; 6 and 6 more than a window
-// apart, or 6 and 3 a minute apart, raise nothing.
+// after (12 within 2 minutes) raise one alert; so do 9 at 9:59 of a
+// bucket and 9 at 19:58 (the next bucket's end: 18 within 10 minutes,
+// N3). 6 and 6 more than a window apart, or 6 and 3 a minute apart,
+// raise nothing.
 func TestRefusalSlidingWindow(t *testing.T) {
 	for _, c := range []struct {
 		name   string
+		before time.Duration // the first burst, before a boundary
+		first  int
 		gap    time.Duration
 		second int
 		raised bool
 	}{
-		{"across a boundary", 2 * time.Minute, 6, true},
-		{"a window apart", 12 * time.Minute, 6, false},
-		{"under N", 2 * time.Minute, 3, false},
+		{"across a boundary", time.Minute, 6, 2 * time.Minute, 6, true},
+		{"bucket ends", time.Second, 9, 10*time.Minute - time.Second, 9, true},
+		{"a window apart", time.Minute, 6, 12 * time.Minute, 6, false},
+		{"under N", time.Minute, 6, 2 * time.Minute, 3, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := settingsFx(t)
 			f.tighten(func(rs []proto.RuleSetting) { rs[4].N = 10 })
 			from := f.s.ChainLen()
-			f.toBucket(time.Minute)
-			f.refuse("192.0.2.7", 6)
+			f.toBucket(c.before)
+			f.refuse("192.0.2.7", c.first)
 			f.clk.Add(c.gap)
 			f.refuse("192.0.2.7", c.second)
 			f.s.tick(f.clk.Now())
@@ -692,6 +796,26 @@ func TestRefusalSlidingWindow(t *testing.T) {
 				t.Fatalf("alerts %+v", l)
 			}
 		})
+	}
+}
+
+// TestRefusalWindowChange (rule 5, N4): a new Window keeps the counting
+// sources' counts: 6 refusals, the Window raised from 10 to 20 minutes,
+// then 4 more raise the alert (N 10).
+func TestRefusalWindowChange(t *testing.T) {
+	f := settingsFx(t)
+	f.tighten(func(rs []proto.RuleSetting) { rs[4].N = 10 })
+	from := f.s.ChainLen()
+	f.toBucket(9 * time.Minute)
+	f.refuse("192.0.2.7", 6)
+	longer := func(rs []proto.RuleSetting) { rs[4].N, rs[4].Window = 10, 1200 }
+	f.wantResult(f.f1, rulesAt(2, longer), false, 1)
+	f.wantResult(f.f2, rulesAt(2, longer), true, 2)
+	f.clk.Add(time.Minute)
+	f.refuse("192.0.2.7", 4)
+	f.s.tick(f.clk.Now())
+	if l := f.refusalAlerts(from); len(l) != 1 || l[0].Source != "192.0.2.7" || l[0].Count != 10 {
+		t.Fatalf("alerts %+v", l)
 	}
 }
 

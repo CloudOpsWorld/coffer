@@ -135,8 +135,9 @@ const (
 	// witness raises one and then stops, so a few are plenty.
 	MaxHeldAlarms = 4
 	// RotationWindow is how far back the server keeps each member's
-	// release history (detect.go, s.rel; F9): the rotation lists read all
-	// of it, the off-hours rule its last 30 days.
+	// releases (detect.go, F9): the rotation lists read s.rot, every
+	// (item, version) each member was released in it; the off-hours rule
+	// reads s.rel's last 30 days.
 	RotationWindow = 90 * 24 * time.Hour
 )
 
@@ -246,7 +247,13 @@ type Server struct {
 	reqTimes map[[32]byte][]reqRec
 	denials  map[[32]byte][]denialRec
 	rel      map[[32]byte][]relRec
-	use      map[[16]byte]*grantUse
+	// rot is the rotation data: each member's released (item, version)
+	// of the last RotationWindow, with its latest time, rebuilt at load
+	// (F9; Task 10's rotation lists). Bounded by the items' versions, not
+	// by the releases. rotPruned is when pruneDetect last walked it.
+	rot       map[[32]byte]map[relKey]int64
+	rotPruned int64
+	use       map[[16]byte]*grantUse
 	// refMu guards ref, rule 5's refused-connection table: never s.mu
 	// (NoteRefusal runs on the listener's goroutines); s.mu is taken
 	// before refMu when both are.
@@ -335,6 +342,7 @@ func New(cfg Config) (*Server, error) {
 		alertOverflow: make(map[uint8]uint32),
 		alertDropped:  make(map[[32]byte]uint32),
 		reqTimes:      make(map[[32]byte][]reqRec),
+		rot:           make(map[[32]byte]map[relKey]int64),
 		denials:       make(map[[32]byte][]denialRec),
 		rel:           make(map[[32]byte][]relRec),
 		use:           make(map[[16]byte]*grantUse),
