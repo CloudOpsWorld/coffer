@@ -40,3 +40,27 @@ func FuzzUnmarshalSettingsReq(f *testing.F) {
 func FuzzUnmarshalSettingResult(f *testing.F) {
 	fuzzRoundTrip(f, [][]byte{SettingResult{Applied: true, Have: 2, Need: 2}.Marshal(), {0, 1, 2}, nil}, UnmarshalSettingResult)
 }
+
+// FuzzUnmarshalSettingEntry: one entry (a chain record's body, Task 11)
+// decodes canonically: what decodes re-encodes to its bytes.
+func FuzzUnmarshalSettingEntry(f *testing.F) {
+	body := testDecoySetting().Marshal()
+	sigs := []wire.Signed{{Alg: wire.AlgEd25519, Signer: [32]byte{1}, Sig: make([]byte, 64)}, {Alg: wire.AlgEd25519, Signer: [32]byte{2}, Sig: make([]byte, 64)}}
+	for _, s := range [][]byte{SettingEntry{Body: body, Sigs: sigs}.Marshal(), SettingEntry{Body: body, Sigs: sigs[:1], Pending: true}.Marshal(), nil} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, b []byte) {
+		e, err := UnmarshalSettingEntry(b)
+		if err != nil {
+			return
+		}
+		if !bytes.Equal(e.Marshal(), b) {
+			t.Fatal("a decoded entry does not re-encode to its bytes")
+		}
+		for _, sg := range e.Sigs {
+			if sg.Domain != DomainSetting || !bytes.Equal(sg.Body, e.Body) {
+				t.Fatal("a signature's implied domain or body is not set")
+			}
+		}
+	})
+}

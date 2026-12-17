@@ -226,6 +226,10 @@ type Server struct {
 	rules       map[uint8]proto.RuleSetting
 	settingSeq  map[settingTarget]uint64
 	settingPend map[settingTarget]*pendingSetting
+	// roles is when each key held each admin role, from the genesis
+	// (fed by the replay at load and by appendEntry): a setting's
+	// signers are judged at its LogSize on it.
+	roles teamlog.RoleHistory
 
 	view atomic.Pointer[peerView]
 	keys atomic.Pointer[[][]byte]
@@ -390,6 +394,7 @@ func (s *Server) load() error {
 		if s.cur != nil && ns.WitnessEpoch != s.cur.WitnessEpoch {
 			s.hand, dropped = ns, lostWitness(s.cur, ns)
 		}
+		s.roles.Note(s.cur, ns, e.Kind)
 		s.cur = ns
 		s.noteMembers(ns)
 		if uint64(i)+1 == pubSize {

@@ -98,6 +98,11 @@ type teamSession struct {
 	// load ("" if they could): audited at the first persist, before it
 	// writes the field again.
 	receiptsLost string
+	// rulesSeen (s.mu) is the newest alert thresholds setting this member
+	// verified (its signed body; nil: none), kept in the identity item
+	// (alertRulesSeenField): the high-water mark a served setting must not
+	// fall below (T6-1).
+	rulesSeen []byte
 	// persisted is a digest of the identity item's mutable fields as last
 	// written, and changed whether the vault needs saving after the last
 	// persist (B10): it wrote something, or an earlier write is not saved
@@ -254,6 +259,14 @@ func (s *Server) loadTeamLocked() (*teamSession, error) {
 	if nb := reveal(v, it, "names"); nb != nil {
 		cfg.Names, _ = client.UnmarshalNames(nb)
 		secmem.Wipe(nb)
+	}
+	// The high-water mark of the alert thresholds: one of this team's
+	// that does not decode is dropped (the next one verified replaces it).
+	if b := reveal(v, it, alertRulesSeenField); b != nil {
+		if set, err := proto.UnmarshalSetting(b); err == nil && set.Kind == proto.SettingAlertRules && set.TeamID == teamID {
+			ts.rulesSeen = bytes.Clone(b)
+		}
+		secmem.Wipe(b)
 	}
 	// The chain records of this member's actions still to check (P6-6);
 	// undecodable ones are dropped (nothing to check them against), which
@@ -875,6 +888,9 @@ func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 	if len(names) > 0 {
 		vals["names"] = names
 	}
+	if len(ts.rulesSeen) > 0 {
+		vals[alertRulesSeenField] = ts.rulesSeen
+	}
 	if len(receipts) > 0 {
 		vals["receipts"] = client.EncodeReceipts(receipts)
 	} else if _, ok := cur.Field("receipts"); ok {
@@ -884,7 +900,7 @@ func (s *Server) teamPersistLocked(v *vault.Vault, ts *teamSession) error {
 		delete(vals, "anchor")
 	}
 	h := sha256.New()
-	for _, k := range []string{"anchor", "knock-key", "knock-created", "inbox", "alerts", "names", "receipts"} {
+	for _, k := range []string{"anchor", "knock-key", "knock-created", "inbox", "alerts", "names", "receipts", alertRulesSeenField} {
 		h.Write([]byte(k))
 		h.Write([]byte{0})
 		h.Write([]byte(strconv.Itoa(len(vals[k]))))
@@ -4543,39 +4559,150 @@ type AlertRulesInfo struct {
 	Pending    []PendingRulesInfo `json:"pending,omitempty"`
 }
 
-// alertRules is the verified thresholds settings the server holds: the
-// applied one (nil: none, the defaults are in force) and those waiting.
-// Only a team admin on the verified state reads them (client.ErrNotAdmin).
-func alertRules(ctx context.Context, ts *teamSession) (applied *client.VerifiedSetting, pending []client.VerifiedSetting, err error) {
+// alertRulesSeenField is the identity item's field holding the alert
+// thresholds high-water mark (teamSession.rulesSeen).
+const alertRulesSeenField = "alert-rules-seen"
+
+// rulesView is the thresholds settings the server holds, verified: the
+// applied one (nil: none, the defaults are in force) and those waiting;
+// seen, the high-water mark (nil: none); rollback, why the applied one
+// falls below it ("" if it does not); advance, the applied body to keep
+// as the new high-water mark (nil: none).
+type rulesView struct {
+	applied  *client.VerifiedSetting
+	pending  []client.VerifiedSetting
+	seen     *proto.Setting
+	rollback string
+	advance  []byte
+}
+
+// alertRules reads the thresholds settings (rulesView). Only a team admin
+// on the verified state reads them (client.ErrNotAdmin).
+func (s *Server) alertRules(ctx context.Context, ts *teamSession) (*rulesView, error) {
 	st := ts.c.State()
 	if st == nil {
-		return nil, nil, client.ErrNoHead
+		return nil, client.ErrNoHead
 	}
 	if !st.TeamAdmins[ts.c.Keys().KeyID()] {
-		return nil, nil, fmt.Errorf("%w: the alert thresholds are for team admins", client.ErrNotAdmin)
+		return nil, fmt.Errorf("%w: the alert thresholds are for team admins", client.ErrNotAdmin)
 	}
 	l, err := ts.c.Settings(ctx, proto.SettingAlertRules, "")
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
+	rv := &rulesView{}
 	for i := range l {
 		switch {
 		case l[i].Pending:
-			pending = append(pending, l[i])
-		case applied == nil || l[i].Setting.Seq > applied.Setting.Seq:
-			applied = &l[i]
+			rv.pending = append(rv.pending, l[i])
+		case rv.applied == nil || l[i].Setting.Seq > rv.applied.Setting.Seq:
+			rv.applied = &l[i]
 		}
 	}
-	return applied, pending, nil
+	s.lockMu()
+	seenBody := bytes.Clone(ts.rulesSeen)
+	s.mu.Unlock()
+	if seenBody != nil {
+		if set, err := proto.UnmarshalSetting(seenBody); err == nil {
+			rv.seen = &set
+		}
+	}
+	rv.rollback = rulesRollback(rv.seen, seenBody, rv.applied)
+	if a := rv.applied; rv.rollback == "" && a != nil && !a.Unverified && (rv.seen == nil || a.Setting.Seq > rv.seen.Seq) {
+		rv.advance = a.Body
+	}
+	return rv, nil
 }
 
-// currentRules is the thresholds in force and their sequence: applied's,
-// or the defaults at 0.
-func currentRules(applied *client.VerifiedSetting) ([]proto.RuleSetting, uint64) {
-	if applied == nil {
-		return proto.DefaultRules(), 0
+// rulesRollback is why applied, the thresholds the server holds, fall
+// below seen (seenBody signed), the newest this member verified: an
+// older sequence, another body at the same one, or a rule less sensitive
+// than seen's (until plan 4 they only tighten, P6-9); "" if they do not.
+// Applied's claim is judged when it verified, or failed only for the
+// roles at its log size (NoHistory); one failing another check is never
+// built on anyway.
+func rulesRollback(seen *proto.Setting, seenBody []byte, applied *client.VerifiedSetting) string {
+	switch {
+	case seen == nil:
+		return ""
+	case applied == nil:
+		return fmt.Sprintf("the server holds no thresholds setting; this computer verified seq %d", seen.Seq)
+	case applied.Unverified && !applied.NoHistory:
+		return ""
 	}
-	return applied.Setting.Rules, applied.Setting.Seq
+	a := applied.Setting
+	switch {
+	case a.Seq < seen.Seq:
+		return fmt.Sprintf("the server holds seq %d; this computer verified seq %d", a.Seq, seen.Seq)
+	case a.Seq == seen.Seq && !bytes.Equal(applied.Body, seenBody):
+		return fmt.Sprintf("the server holds another setting at seq %d than the one this computer verified", a.Seq)
+	}
+	for i, r := range a.Rules {
+		if i < len(seen.Rules) && !proto.MoreSensitive(seen.Rules[i], r) {
+			return fmt.Sprintf("seq %d has %s looser than seq %d this computer verified", a.Seq, proto.RuleName(r.Rule), seen.Seq)
+		}
+	}
+	return ""
+}
+
+// noteRules records what alertRules found: a rollback is audited
+// (team-sync, decision rollback); a newer verified setting becomes the
+// high-water mark, persisted and saved (unless a newer one already is).
+func (s *Server) noteRules(ts *teamSession, closes uint64, r policy.Requester, rv *rulesView) error {
+	if rv.rollback == "" && rv.advance == nil {
+		return nil
+	}
+	return s.teamCommit(ts, closes, func(v *vault.Vault) error {
+		if rv.rollback != "" {
+			e := event(audit.KindTeamSync, &r)
+			e.Item, e.Decision = "team alert thresholds", "rollback"
+			e.Method = hw.CleanText("team-alert-rules: " + rv.rollback)
+			return s.appendKeyed(e)
+		}
+		next, err := proto.UnmarshalSetting(rv.advance)
+		if err != nil {
+			return nil
+		}
+		if cur, err := proto.UnmarshalSetting(ts.rulesSeen); err == nil && cur.Seq >= next.Seq {
+			return nil
+		}
+		ts.rulesSeen = bytes.Clone(rv.advance)
+		if err := s.teamPersistLocked(v, ts); err != nil {
+			return err
+		}
+		return teamSaveLocked(v, ts)
+	})
+}
+
+// rulesBase is what a thresholds change is built on: the verified rules
+// in force and their sequence (the defaults at 0 when none applied).
+// When the applied ones failed only for the roles at their log size
+// (NoHistory), the base is, rule by rule, the stricter of the high-water
+// mark and the defaults, at the server's claimed sequence, and note says
+// so (a prompt line). A rollback, or applied rules that fail another
+// check, are refused: never built on.
+func rulesBase(rv *rulesView) (rules []proto.RuleSetting, seq uint64, note string, err error) {
+	if rv.rollback != "" {
+		return nil, 0, "", fmt.Errorf("%w: the alert thresholds were rolled back (%s); not building a change on them", client.ErrRefused, rv.rollback)
+	}
+	a := rv.applied
+	switch {
+	case a == nil:
+		return proto.DefaultRules(), 0, "", nil
+	case !a.Unverified:
+		return a.Setting.Rules, a.Setting.Seq, "", nil
+	case !a.NoHistory:
+		return nil, 0, "", fmt.Errorf("%w: the alert thresholds in force do not verify (%s); not building a change on them", client.ErrRefused, a.Reason)
+	}
+	rules = proto.DefaultRules()
+	if rv.seen != nil {
+		for i := range rules {
+			if i < len(rv.seen.Rules) {
+				rules[i] = proto.Stricter(rules[i], rv.seen.Rules[i])
+			}
+		}
+	}
+	return rules, a.Setting.Seq, "base: not verified (" + a.Reason + "); the stricter of the defaults and the last thresholds verified here", nil
 }
 
 // ruleField is field f of r (n, window, share or part).
@@ -4644,22 +4771,34 @@ func memberNames(ts *teamSession, ids [][32]byte) []string {
 
 // opTeamAlertRules lists the alert thresholds in force, each rule with
 // its values, and the changes waiting, each verified (a team admin's op).
+// Verified thresholds newer than the high-water mark become it; ones
+// below it are shown Unverified as a rollback, and audited.
 func (s *Server) opTeamAlertRules(ctx context.Context, r policy.Requester, q *Request) Response {
-	ts, _, _, err := s.teamBegin(r, q)
+	ts, _, closes, err := s.teamBegin(r, q)
 	if err != nil {
 		return teamFail(err)
 	}
-	applied, pending, err := alertRules(ctx, ts)
+	rv, err := s.alertRules(ctx, ts)
 	if err != nil {
 		return teamFail(err)
 	}
-	rules, seq := currentRules(applied)
+	if err := s.noteRules(ts, closes, r, rv); err != nil {
+		return teamFail(err)
+	}
+	applied, pending := rv.applied, rv.pending
+	rules, seq := proto.DefaultRules(), uint64(0)
+	if applied != nil {
+		rules, seq = applied.Setting.Rules, applied.Setting.Seq
+	}
 	out := AlertRulesInfo{Seq: seq}
 	if applied != nil {
 		out.Signers = memberNames(ts, applied.Signers)
 		if applied.Unverified {
 			out.Unverified = hw.CleanText(applied.Reason)
 		}
+	}
+	if rv.rollback != "" {
+		out.Unverified = hw.CleanText("rollback: " + rv.rollback)
 	}
 	defs := proto.DefaultRules()
 	for i, x := range rules {
@@ -4686,9 +4825,15 @@ func (s *Server) opTeamAlertRules(ctx context.Context, r policy.Requester, q *Re
 // the same bytes. Refused before the prompt: a caller who is not a team
 // admin, a field the rule lacks or out of its bounds, a change of
 // nothing, a looser threshold (P6-9: until plan 4), thresholds in force
-// that do not verify (they are not built on), another change waiting at
-// that sequence, and one this member signed already. The prompt's
-// details are the change, the rule, each of its fields and the sequence.
+// that do not verify (they are not built on) or fall below the
+// high-water mark (a rollback, audited), another change waiting at that
+// sequence, and one this member signed already. Thresholds in force that
+// fail only for the roles at their log size are built on as rulesBase
+// says, and the prompt says so. The setting's LogSize is this member's
+// verified log size, or the one of the verified change waiting at its
+// sequence (so both admins sign the same bytes). The prompt's details
+// are the change, the rule, each of its fields, the base when it is not
+// verified, and the sequence.
 // Data: applied, have, need, seq and body (the SHA-256 of the signed
 // body, hex).
 func (s *Server) opTeamAlertRulesSet(ctx context.Context, r policy.Requester, q *Request) Response {
@@ -4724,15 +4869,24 @@ func (s *Server) opTeamAlertRulesSet(ctx context.Context, r policy.Requester, q 
 	if len(given) == 0 {
 		return fail(badRequest("give a field to change: %s", strings.Join(fields, ", ")))
 	}
-	applied, pending, err := alertRules(ctx, ts)
+	rv, err := s.alertRules(ctx, ts)
 	if err != nil {
 		return teamFail(err)
 	}
-	if applied != nil && applied.Unverified {
-		return teamFail(fmt.Errorf("%w: the alert thresholds in force do not verify (%s); not building a change on them", client.ErrRefused, applied.Reason))
+	if err := s.noteRules(ts, closes, r, rv); err != nil {
+		return teamFail(err)
 	}
-	cur, seq := currentRules(applied)
-	next := proto.Setting{TeamID: ts.c.TeamID(), Kind: proto.SettingAlertRules, Seq: seq + 1, Rules: slices.Clone(cur)}
+	cur, seq, baseNote, err := rulesBase(rv)
+	if err != nil {
+		return teamFail(err)
+	}
+	pending := rv.pending
+	next := proto.Setting{TeamID: ts.c.TeamID(), Kind: proto.SettingAlertRules, Seq: seq + 1, LogSize: ts.c.State().Seq, Rules: slices.Clone(cur)}
+	for _, p := range pending {
+		if !p.Unverified && p.Setting.Seq == next.Seq {
+			next.LogSize = p.Setting.LogSize // verified: at most this member's log size
+		}
+	}
 	i := slices.IndexFunc(next.Rules, func(x proto.RuleSetting) bool { return x.Rule == rule })
 	if i < 0 {
 		return teamFail(fmt.Errorf("%w: the thresholds in force lack %s", client.ErrRefused, proto.RuleName(rule)))
@@ -4778,6 +4932,9 @@ func (s *Server) opTeamAlertRulesSet(ctx context.Context, r policy.Requester, q 
 	}
 	label := "team alert thresholds"
 	details := append([]string{"change: alert thresholds", "rule: " + proto.RuleName(rule)}, ruleLines(cur[i], next.Rules[i])...)
+	if baseNote != "" {
+		details = append(details, baseNote)
+	}
 	details = append(details, fmt.Sprintf("seq: %d", next.Seq))
 	reason := "tighten the team's alert thresholds of " + proto.RuleName(rule)
 	if err := s.teamConfirm(ctx, v, r, label, reason, details...); err != nil {

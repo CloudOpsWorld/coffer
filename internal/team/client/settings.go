@@ -18,23 +18,38 @@ import (
 // decoded body, the signers whose signatures count, and whether it waits
 // for more. Unverified marks one that failed a check, with Reason; its
 // Setting is then only what the server claims (zero if the body does not
-// decode).
+// decode). NoHistory marks one Unverified only because the roles at its
+// LogSize are not known here (teamlog.RoleHistory does not cover it):
+// every other check passed.
 type VerifiedSetting struct {
 	Setting    proto.Setting
 	Body       []byte
 	Signers    [][32]byte
 	Pending    bool
 	Unverified bool
+	NoHistory  bool
 	Reason     string
 }
 
-// SignSetting signs st (its TeamID set to this team's) and posts it
-// (TypePostSetting). It sends exactly the setting given, once: the user
+// SignSetting signs st (its TeamID set to this team's; a LogSize of 0
+// set to the verified log's size, as the first signer does) and posts it
+// (TypePostSetting). A LogSize past the verified log is refused: this
+// member never vouches for roles it has not verified. It sends exactly the setting given, once: the user
 // confirmed those bytes, so a refusal (CodeRefused for another change
 // waiting at that sequence, F21) is returned, never retried or rebuilt.
 // The answer must count this signature and need proto.SettingSigners.
 func (c *Client) SignSetting(ctx context.Context, st proto.Setting) (proto.SettingResult, error) {
 	st.TeamID = c.cfg.TeamID
+	cur := c.State()
+	if cur == nil {
+		return proto.SettingResult{}, ErrNoHead
+	}
+	if st.LogSize == 0 {
+		st.LogSize = cur.Seq
+	}
+	if st.LogSize > cur.Seq {
+		return proto.SettingResult{}, fmt.Errorf("%w: log size %d is past this computer's verified log (%d)", ErrRefused, st.LogSize, cur.Seq)
+	}
 	body := st.Marshal()
 	if _, err := proto.UnmarshalSetting(body); err != nil {
 		return proto.SettingResult{}, fmt.Errorf("%w: %v", ErrRefused, err)
@@ -86,21 +101,28 @@ func (c *Client) Settings(ctx context.Context, kind uint8, scope string) ([]Veri
 	if err != nil {
 		return nil, err
 	}
-	st := c.State()
+	c.mu.Lock()
+	st, roles := c.st, c.roles.Clip()
+	c.mu.Unlock()
 	out := make([]VerifiedSetting, 0, len(l.Entries))
 	for _, e := range l.Entries {
-		out = append(out, c.verifySetting(st, q, e))
+		out = append(out, c.verifySetting(st, &roles, q, e))
 	}
 	return out, nil
 }
 
-// verifySetting checks a served entry on st: its body is a setting of
-// this team, of q's kind (and scope); each signature (distinct, sorted:
-// the decoder's) is by a member of st, verifies over the body under
-// proto.DomainSetting, and is by an eligible signer (a team admin for the
-// thresholds, an admin of the scope for a decoy mark); an applied entry
-// has proto.SettingSigners of them, a pending one fewer.
-func (c *Client) verifySetting(st *teamlog.State, q proto.SettingsReq, e proto.SettingEntry) VerifiedSetting {
+// verifySetting checks a served entry on st, the verified state, and
+// roles, its role history: its body is a setting of this team, of q's
+// kind (and scope), signed at a log size no later than st's; each
+// signature (distinct, sorted: the decoder's) is by a key the log ever
+// admitted (a member since removed included), verifies over the body
+// under proto.DomainSetting, and is by a signer eligible at the
+// setting's LogSize (a team admin for the thresholds, an admin of the
+// scope for a decoy mark), and, for a waiting one, still eligible on st;
+// an applied entry has proto.SettingSigners of them, a pending one
+// fewer. An applied setting stays verified when a signer is demoted or
+// removed later. A LogSize roles does not cover: NoHistory.
+func (c *Client) verifySetting(st *teamlog.State, roles *teamlog.RoleHistory, q proto.SettingsReq, e proto.SettingEntry) VerifiedSetting {
 	v := VerifiedSetting{Body: e.Body, Pending: e.Pending}
 	bad := func(format string, a ...any) VerifiedSetting {
 		v.Unverified, v.Reason, v.Signers = true, fmt.Sprintf(format, a...), nil
@@ -116,20 +138,28 @@ func (c *Client) verifySetting(st *teamlog.State, q proto.SettingsReq, e proto.S
 		return bad("a setting of another team")
 	case set.Kind != q.Kind || set.Scope != q.Scope:
 		return bad("a setting of another kind or scope than asked for")
+	case set.LogSize > st.Seq:
+		return bad("signed at log size %d, past this computer's verified log (%d): sync and look again", set.LogSize, st.Seq)
 	}
+	known := roles.Covers(set.LogSize)
 	for _, sg := range e.Sigs {
-		m, ok := st.Members[sg.Signer]
+		pub, _, ok := c.Member(sg.Signer)
 		if !ok {
-			return bad("signed by key %x, not a member", sg.Signer[:8])
+			return bad("signed by key %x, never a member", sg.Signer[:8])
 		}
-		if sg.Domain != proto.DomainSetting || sg.Verify(m.Public.Sign) != nil {
+		if sg.Domain != proto.DomainSetting || sg.Verify(pub.Sign) != nil {
 			return bad("the signature of %s does not verify", c.MemberName(sg.Signer))
 		}
 		switch {
-		case set.Kind == proto.SettingAlertRules && !st.TeamAdmins[sg.Signer]:
-			return bad("signed by %s, not a team admin", c.MemberName(sg.Signer))
-		case set.Kind == proto.SettingDecoy && !slices.Contains(st.ScopeAdmins(set.Scope), sg.Signer):
-			return bad("signed by %s, not an admin of %q", c.MemberName(sg.Signer), set.Scope)
+		case !known:
+		case set.Kind == proto.SettingAlertRules && !roles.TeamAdminAt(sg.Signer, set.LogSize):
+			return bad("signed by %s, not a team admin at log size %d", c.MemberName(sg.Signer), set.LogSize)
+		case set.Kind == proto.SettingDecoy && !roles.ScopeAdminAt(set.Scope, sg.Signer, set.LogSize):
+			return bad("signed by %s, not an admin of %q at log size %d", c.MemberName(sg.Signer), set.Scope, set.LogSize)
+		case e.Pending && set.Kind == proto.SettingAlertRules && !st.TeamAdmins[sg.Signer]:
+			return bad("waiting with the signature of %s, no longer a team admin", c.MemberName(sg.Signer))
+		case e.Pending && set.Kind == proto.SettingDecoy && !slices.Contains(st.ScopeAdmins(set.Scope), sg.Signer):
+			return bad("waiting with the signature of %s, no longer an admin of %q", c.MemberName(sg.Signer), set.Scope)
 		}
 		v.Signers = append(v.Signers, sg.Signer)
 	}
@@ -139,6 +169,10 @@ func (c *Client) verifySetting(st *teamlog.State, q proto.SettingsReq, e proto.S
 		return bad("waiting with %d signatures, which is already enough", n)
 	case !e.Pending && n < proto.SettingSigners:
 		return bad("applied with %d of %d signatures", n, proto.SettingSigners)
+	}
+	if !known {
+		v = bad("the admin roles at log size %d are not known on this computer (it knows %d to %d)", set.LogSize, roles.From(), roles.At())
+		v.NoHistory = true
 	}
 	return v
 }

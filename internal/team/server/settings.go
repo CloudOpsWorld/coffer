@@ -23,7 +23,9 @@ import (
 // admins for the thresholds. Its Seq is one above the current one of its
 // target (per item for decoys, one sequence for the thresholds), so a
 // signature binds the team, the target's next sequence and the exact
-// bytes; a replay into another team or sequence is refused.
+// bytes; a replay into another team or sequence is refused. Each signer
+// must be eligible at the setting's LogSize (on s.roles; at most the
+// published head's size) and still now (settingAdmin).
 //
 // A setting with one signature waits in memory for PendingLife (P6-22: a
 // restart drops it, the admins sign again). Once two eligible admins
@@ -35,13 +37,30 @@ import (
 // rule less sensitive than the current one is refused whatever its
 // signatures (CodeNotImplemented), on its first signature, so it never
 // waits.
+//
+// An eligible admin's setting that is refused, for any reason but a
+// storage error, is alerted to the other team admins (setting-changed,
+// its subject the signer: never alerted to, nor read by, the signer),
+// with the alert's chain record, at most one per signer per
+// AlertCooldown. Unmarking a decoy is alerted to the team admins.
 const (
-	// MaxPendingSettings caps the decoy marks waiting for a signature;
-	// MaxPendingSettingsPerSigner caps those one admin started. Each
-	// target has at most one waiting, so the thresholds (one target) have
-	// at most one, outside these caps: decoy marks never crowd them out.
-	MaxPendingSettings          = 64
+	// MaxPendingSettings caps the decoy marks waiting for a signature in
+	// the team, MaxPendingSettingsPerScope those of one scope, and
+	// MaxPendingSettingsPerSigner those one admin started. Each target
+	// has at most one waiting, so the thresholds (one target) have at
+	// most one, outside these caps: decoy marks never crowd them out. A
+	// setting none of whose signers is still eligible counts for nothing
+	// (a demotion drops it at once).
+	MaxPendingSettings          = 1024
+	MaxPendingSettingsPerScope  = 64
 	MaxPendingSettingsPerSigner = 8
+)
+
+// The caps in force (tests lower them).
+var (
+	maxPendingSettings          = MaxPendingSettings
+	maxPendingSettingsPerScope  = MaxPendingSettingsPerScope
+	maxPendingSettingsPerSigner = MaxPendingSettingsPerSigner
 )
 
 // settingTarget is what a setting changes: an item's decoy mark, or the
@@ -141,6 +160,37 @@ func (s *Server) settingAdmin(kind uint8, scope string, id [32]byte) bool {
 	return true
 }
 
+// eligibleAt reports whether id was eligible to sign set at its LogSize
+// (s.roles): a team admin for the thresholds, an admin of the scope for a
+// decoy mark. A size s.roles does not cover: no one. Call with s.mu held.
+func (s *Server) eligibleAt(set proto.Setting, id [32]byte) bool {
+	switch set.Kind {
+	case proto.SettingAlertRules:
+		return s.roles.TeamAdminAt(id, set.LogSize)
+	case proto.SettingDecoy:
+		return s.roles.ScopeAdminAt(set.Scope, id, set.LogSize)
+	}
+	return false
+}
+
+// canSign reports whether id's signature of set counts: eligible at its
+// LogSize and now. Call with s.mu held.
+func (s *Server) canSign(set proto.Setting, id [32]byte) bool {
+	return s.settingAdmin(set.Kind, set.Scope, id) && s.eligibleAt(set, id)
+}
+
+// dropIneligibleSettings drops every waiting setting none of whose
+// signers can still sign it (appendEntry, after an entry that can take
+// an admin role away): a demoted admin's waiting settings go at once.
+// Call with s.mu held.
+func (s *Server) dropIneligibleSettings() {
+	for t, p := range s.settingPend {
+		if len(s.eligibleSigs(p)) == 0 {
+			delete(s.settingPend, t)
+		}
+	}
+}
+
 // prunePendingSettings drops the settings that waited PendingLife. Call
 // with s.mu held.
 func (s *Server) prunePendingSettings(now time.Time) {
@@ -151,12 +201,12 @@ func (s *Server) prunePendingSettings(now time.Time) {
 	}
 }
 
-// eligibleSigs is the signatures of p that count now: their signers are
-// still eligible (settingAdmin). Call with s.mu held.
+// eligibleSigs is the signatures of p that count now: their signers were
+// eligible at its LogSize and still are (canSign). Call with s.mu held.
 func (s *Server) eligibleSigs(p *pendingSetting) map[[32]byte]wire.Signed {
 	out := make(map[[32]byte]wire.Signed, len(p.sigs))
 	for id, sg := range p.sigs {
-		if s.settingAdmin(p.set.Kind, p.set.Scope, id) {
+		if s.canSign(p.set, id) {
 			out[id] = sg
 		}
 	}
@@ -183,9 +233,11 @@ func waitingMsg(kind uint8) string {
 }
 
 // postSetting takes an admin's signature of a setting (TypePostSetting):
-// every check first (a refused one leaves nothing behind), then, with two
-// eligible signers, the record, the store and the change; with one, the
-// setting waits in memory. The same admin signing again changes nothing.
+// every check first (a refused one changes nothing; once the signer is
+// known to be an eligible admin, it is alerted: settingRefused), then,
+// with two eligible signers, the record, the store and the change; with
+// one, the setting waits in memory. The same admin signing again changes
+// nothing.
 func (s *Server) postSetting(ss *session, body []byte, now time.Time) ([]byte, *proto.Error) {
 	b, err := proto.UnmarshalBlob(body, proto.MaxBodySetting)
 	if err != nil {
@@ -214,6 +266,25 @@ func (s *Server) postSetting(ss *session, body []byte, now time.Time) ([]byte, *
 		}
 		return nil, proto.Errf(proto.CodeNotAdmin, "setting: alert thresholds need team admins")
 	}
+	out, perr := s.postAdminSetting(ss, sg, set, now)
+	if perr != nil && perr.Code != proto.CodeInternal {
+		s.settingRefused(ss.id, set, perr)
+	}
+	return out, perr
+}
+
+// postAdminSetting is postSetting's part once the signer is an eligible
+// admin now. Call with s.mu held.
+func (s *Server) postAdminSetting(ss *session, sg wire.Signed, set proto.Setting, now time.Time) ([]byte, *proto.Error) {
+	if set.LogSize > s.pub.Seq {
+		return nil, proto.Errf(proto.CodeRefused, "setting: signed at log size %d, past the published head (%d)", set.LogSize, s.pub.Seq)
+	}
+	if !s.eligibleAt(set, ss.id) {
+		if !s.roles.Covers(set.LogSize) {
+			return nil, proto.Errf(proto.CodeRefused, "setting: no roles known at log size %d; sign it again at the current head", set.LogSize)
+		}
+		return nil, proto.Errf(proto.CodeNotAdmin, "setting: not an eligible admin at log size %d", set.LogSize)
+	}
 	if set.Kind == proto.SettingDecoy {
 		// Its admins are the scope's: the scope must be the item's own.
 		if ver, ok := s.currentVersion(set.Item); !ok || ver.Scope != set.Scope {
@@ -237,18 +308,8 @@ func (s *Server) postSetting(ss *session, body []byte, now time.Time) ([]byte, *
 		return nil, proto.Errf(proto.CodeRefused, "%s", waitingMsg(set.Kind))
 	}
 	if p == nil && set.Kind == proto.SettingDecoy {
-		all, mine := 0, 0
-		for _, q := range s.settingPend {
-			if q.set.Kind != proto.SettingDecoy {
-				continue
-			}
-			all++
-			if q.starter == ss.id {
-				mine++
-			}
-		}
-		if all >= MaxPendingSettings || mine >= MaxPendingSettingsPerSigner {
-			return nil, proto.Errf(proto.CodeFull, "setting: too many settings waiting for a second admin")
+		if perr := s.decoyRoom(set.Scope, ss.id); perr != nil {
+			return nil, perr
 		}
 	}
 	if p == nil {
@@ -266,6 +327,57 @@ func (s *Server) postSetting(ss *session, body []byte, now time.Time) ([]byte, *
 	}
 	delete(s.settingPend, t)
 	return proto.SettingResult{Applied: true, Have: uint8(len(sigs)), Need: proto.SettingSigners}.Marshal(), nil
+}
+
+// decoyRoom refuses a new waiting decoy mark past a cap: in the team, in
+// scope, or of those signer started. A waiting setting none of whose
+// signers can still sign it counts for nothing, and is dropped. Call
+// with s.mu held.
+func (s *Server) decoyRoom(scope string, signer [32]byte) *proto.Error {
+	all, inScope, mine := 0, 0, 0
+	for t, q := range s.settingPend {
+		if q.set.Kind != proto.SettingDecoy {
+			continue
+		}
+		if len(s.eligibleSigs(q)) == 0 {
+			delete(s.settingPend, t)
+			continue
+		}
+		all++
+		if q.set.Scope == scope {
+			inScope++
+		}
+		if q.starter == signer {
+			mine++
+		}
+	}
+	switch {
+	case all >= maxPendingSettings:
+		return proto.Errf(proto.CodeFull, "setting: too many decoy marks waiting for a second admin in the team")
+	case inScope >= maxPendingSettingsPerScope:
+		return proto.Errf(proto.CodeFull, "setting: too many decoy marks waiting for a second admin in scope %q", scope)
+	case mine >= maxPendingSettingsPerSigner:
+		return proto.Errf(proto.CodeFull, "setting: too many decoy marks you started wait for a second admin")
+	}
+	return nil
+}
+
+// settingRefused alerts the other team admins that an eligible admin's
+// setting was refused (perr): setting-changed with the signer as its
+// subject (so the signer is neither alerted nor reads its record), scope
+// "" (team admins only, a decoy mark's too), with cooldown (one per
+// signer and item per AlertCooldown, the rest counted). Its chain record
+// (KindAlert) is the record of the refusal. Call with s.mu held.
+func (s *Server) settingRefused(signer [32]byte, set proto.Setting, perr *proto.Error) {
+	what := "alert thresholds"
+	if set.Kind == proto.SettingDecoy {
+		what = fmt.Sprintf("decoy mark in scope %q", set.Scope)
+		if !set.Decoy {
+			what = fmt.Sprintf("decoy unmark in scope %q", set.Scope)
+		}
+	}
+	s.raise(proto.Alert{Rule: proto.RuleSettingChanged, Subject: signer, Item: set.Item,
+		Note: fmt.Sprintf("refused seq %d %s: %s", set.Seq, what, perr.Msg)}, true)
 }
 
 // checkChange refuses a setting that changes nothing, and (P6-9) a rules
@@ -324,7 +436,14 @@ func (s *Server) applySetting(actor [32]byte, set proto.Setting, body []byte, si
 	}
 	s.settingSeq[t] = set.Seq
 	if set.Kind != proto.SettingAlertRules {
-		return nil // decoy marks take effect in Task 8
+		// Decoy marks take effect in Task 8. Unmarking one weakens
+		// detection: the team admins are told (scope "": not the
+		// scope's admins; no subject: signers who are team admins too).
+		if !set.Decoy {
+			s.raise(proto.Alert{Rule: proto.RuleSettingChanged, Item: set.Item,
+				Note: fmt.Sprintf("seq %d: decoy unmarked in scope %q", set.Seq, set.Scope)}, false)
+		}
+		return nil
 	}
 	old := maps.Clone(s.rules)
 	var before []proto.RuleSetting

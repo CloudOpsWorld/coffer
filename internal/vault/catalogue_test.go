@@ -137,7 +137,7 @@ func TestTeamIdentityHidden(t *testing.T) {
 	}
 	want := map[string]Level{"team-id": LevelSecret, "sign-key": LevelSecret, "enc-seed": LevelSecret, "server": LevelPlain, "team-name": LevelPlain,
 		"node-key": LevelPlain, "genesis": LevelPlain, "knock-key": LevelSecret, "knock-created": LevelPlain, "anchor": LevelPlain,
-		"inbox": LevelSecret, "alerts": LevelSecret, "names": LevelSecret, "receipts": LevelSecret, "founding": LevelSecret, "joining": LevelPlain, "joined-at": LevelPlain}
+		"inbox": LevelSecret, "alerts": LevelSecret, "names": LevelSecret, "receipts": LevelSecret, "alert-rules-seen": LevelSecret, "founding": LevelSecret, "joining": LevelPlain, "joined-at": LevelPlain}
 	if len(ti.Fields) != len(want) {
 		t.Fatalf("fields: %+v", ti.Fields)
 	}

@@ -174,19 +174,19 @@ func TestMoreSensitive(t *testing.T) {
 }
 
 func testRulesSetting() Setting {
-	return Setting{TeamID: [16]byte{7}, Kind: SettingAlertRules, Seq: 3, Rules: withRule(RuleRequestBurst, func(r *RuleSetting) { r.N = 10 })}
+	return Setting{TeamID: [16]byte{7}, Kind: SettingAlertRules, Seq: 3, LogSize: 12, Rules: withRule(RuleRequestBurst, func(r *RuleSetting) { r.N = 10 })}
 }
 
 func testDecoySetting() Setting {
-	return Setting{TeamID: [16]byte{7}, Kind: SettingDecoy, Seq: 1, Scope: "ops", Item: [16]byte{0xbe}, Decoy: true}
+	return Setting{TeamID: [16]byte{7}, Kind: SettingDecoy, Seq: 1, LogSize: 4, Scope: "ops", Item: [16]byte{0xbe}, Decoy: true}
 }
 
 // TestSettingCodec: both kinds round-trip; a malformed setting is refused.
 func TestSettingCodec(t *testing.T) {
-	for _, s := range []Setting{testRulesSetting(), testDecoySetting(), {TeamID: [16]byte{1}, Kind: SettingDecoy, Seq: 9, Scope: "x", Item: [16]byte{1}}} {
+	for _, s := range []Setting{testRulesSetting(), testDecoySetting(), {TeamID: [16]byte{1}, Kind: SettingDecoy, Seq: 9, LogSize: 1, Scope: "x", Item: [16]byte{1}}} {
 		b := s.Marshal()
 		got, err := UnmarshalSetting(b)
-		if err != nil || !slices.Equal(got.Rules, s.Rules) || got.Kind != s.Kind || got.Seq != s.Seq || got.Scope != s.Scope ||
+		if err != nil || !slices.Equal(got.Rules, s.Rules) || got.Kind != s.Kind || got.Seq != s.Seq || got.LogSize != s.LogSize || got.Scope != s.Scope ||
 			got.Item != s.Item || got.Decoy != s.Decoy || got.TeamID != s.TeamID {
 			t.Fatalf("round trip of %+v: %+v %v", s, got, err)
 		}
@@ -198,6 +198,7 @@ func TestSettingCodec(t *testing.T) {
 		"unknown kind":        {Kind: 3, Seq: 1},
 		"kind 0":              {Kind: 0, Seq: 1, Rules: DefaultRules()},
 		"seq 0":               func() Setting { s := testRulesSetting(); s.Seq = 0; return s }(),
+		"log size 0":          func() Setting { s := testDecoySetting(); s.LogSize = 0; return s }(),
 		"rules with a scope":  func() Setting { s := testRulesSetting(); s.Scope = "ops"; return s }(),
 		"rules with an item":  func() Setting { s := testRulesSetting(); s.Item[0] = 1; return s }(),
 		"rules with decoy":    func() Setting { s := testRulesSetting(); s.Decoy = true; return s }(),
@@ -325,5 +326,39 @@ func TestSettingMessages(t *testing.T) {
 	full.Entries = append(full.Entries, big)
 	if _, err := UnmarshalSettingList(full.Marshal()); err == nil {
 		t.Error("a list over MaxSettingList accepted")
+	}
+}
+
+// TestStricter (T6-1): field by field the more sensitive of two rules, in
+// each rule's direction, so it is MoreSensitive than both; another rule
+// leaves the first as it is.
+func TestStricter(t *testing.T) {
+	defs := DefaultRules()
+	for i, d := range defs {
+		a, b := d, d
+		a.N, b.Window = d.N-1, d.Window*2
+		if d.Share > 0 {
+			a.Share, b.Share = d.Share-1, d.Share+1
+		}
+		if d.Part > 0 {
+			b.Part = d.Part + 1
+		}
+		s := Stricter(a, b)
+		if !MoreSensitive(a, s) || !MoreSensitive(b, s) {
+			t.Errorf("%s: %+v is not stricter than %+v and %+v", RuleName(d.Rule), s, a, b)
+		}
+		if s != Stricter(b, a) {
+			t.Errorf("%s: not symmetric", RuleName(d.Rule))
+		}
+		if i > 0 && Stricter(a, defs[0]) != a {
+			t.Errorf("%s: another rule changed it", RuleName(d.Rule))
+		}
+	}
+	// The share's direction: higher for off-hours, lower for late-use.
+	if s := Stricter(RuleSetting{Rule: RuleOffHours, N: 20, Share: 2}, RuleSetting{Rule: RuleOffHours, N: 20, Share: 5}); s.Share != 5 {
+		t.Errorf("off-hours share %d", s.Share)
+	}
+	if s := Stricter(RuleSetting{Rule: RuleLateUse, N: 5, Share: 80, Part: 10}, RuleSetting{Rule: RuleLateUse, N: 5, Share: 70, Part: 10}); s.Share != 70 {
+		t.Errorf("late-use share %d", s.Share)
 	}
 }

@@ -35,13 +35,28 @@ func (f *fx) publish() {
 	}
 }
 
-// rulesAt is an alert-rules setting at seq: the defaults with edit applied.
+// rulesAt is an alert-rules setting at seq: the defaults with edit
+// applied, signed at log size 1 (the genesis: the founders f1 and f2 are
+// its team admins).
 func rulesAt(seq uint64, edit func(rs []proto.RuleSetting)) proto.Setting {
 	rs := proto.DefaultRules()
 	if edit != nil {
 		edit(rs)
 	}
-	return proto.Setting{TeamID: testTeam, Kind: proto.SettingAlertRules, Seq: seq, Rules: rs}
+	return proto.Setting{TeamID: testTeam, Kind: proto.SettingAlertRules, Seq: seq, LogSize: 1, Rules: rs}
+}
+
+// size is the published head's log size.
+func (f *fx) size() uint64 {
+	f.s.mu.Lock()
+	defer f.s.mu.Unlock()
+	return f.s.pub.Seq
+}
+
+// decoyAt is a decoy mark (or unmark) of item in scope at seq, signed at
+// the published head's size.
+func (f *fx) decoyAt(seq uint64, scope string, item [16]byte, mark bool) proto.Setting {
+	return proto.Setting{TeamID: testTeam, Kind: proto.SettingDecoy, Seq: seq, LogSize: f.size(), Scope: scope, Item: item, Decoy: mark}
 }
 
 // burst sets request-burst's N.
@@ -207,13 +222,15 @@ func TestSettingTwoAdmins(t *testing.T) {
 // TestSettingDemotedAdmin: a signer who is no longer a team admin when
 // the second signature arrives does not count; an admin added by an
 // entry not yet co-signed does not count until a head covers it (judged
-// at the co-signed state and the newer one, whichever is stricter).
+// at the co-signed state and the newer one, whichever is stricter), even
+// one who was an admin at the setting's log size.
 func TestSettingDemotedAdmin(t *testing.T) {
 	f := settingsFx(t)
 	f.apply(mkEntry(teamlog.KindTeamAdminAdd, teamlog.TeamAdminChange{Header: f.header(), Key: kid(f.m2)}.Marshal(), f.f1, f.f2))
 	st := rulesAt(1, burst(10))
 	f.wantRefused(f.m2, st, proto.CodeNotAdmin) // not co-signed yet
 	f.publish()
+	st.LogSize = f.size() // m2 is a team admin there
 	f.wantResult(f.f1, st, false, 1)
 	h := f.header()
 	h.Proposer = kid(f.f2)
@@ -225,6 +242,56 @@ func TestSettingDemotedAdmin(t *testing.T) {
 	if len(l) != 1 || len(l[0].Sigs) != 2 || slices.ContainsFunc(l[0].Sigs, func(s wire.Signed) bool { return s.Signer == kid(f.f1) }) {
 		t.Fatalf("applied with %+v", l)
 	}
+	// f1, demoted at the co-signed head, promoted again by an entry not
+	// co-signed yet: its signature at log size 1, where it was an admin,
+	// does not count until a head covers the promotion.
+	h = f.header()
+	h.Proposer = kid(f.f2)
+	f.apply(mkEntry(teamlog.KindTeamAdminAdd, teamlog.TeamAdminChange{Header: h, Key: kid(f.f1)}.Marshal(), f.f2, f.m2))
+	f.wantRefused(f.f1, rulesAt(2, burst(9)), proto.CodeNotAdmin)
+	f.publish()
+	f.wantResult(f.f1, rulesAt(2, burst(9)), false, 1)
+}
+
+// TestSettingLogSize (T6-1): a setting is signed at a log size no later
+// than the published head's; each signer must have been eligible there
+// (and still be now). One signed at a size the server's role history does
+// not cover is refused; the history is rebuilt at load. An applied
+// setting stays listed after a signer is demoted.
+func TestSettingLogSize(t *testing.T) {
+	f := settingsFx(t)
+	st := rulesAt(1, burst(10))
+	st.LogSize = f.size() + 1
+	if perr := f.wantRefused(f.f1, st, proto.CodeRefused); !strings.Contains(perr.Msg, "past the published head") {
+		t.Fatalf("a log size past the head: %q", perr.Msg)
+	}
+	f.apply(mkEntry(teamlog.KindTeamAdminAdd, teamlog.TeamAdminChange{Header: f.header(), Key: kid(f.m2)}.Marshal(), f.f1, f.f2))
+	f.publish()
+	if perr := f.wantRefused(f.m2, rulesAt(1, burst(10)), proto.CodeNotAdmin); !strings.Contains(perr.Msg, "at log size 1") {
+		t.Fatalf("an admin now, not at the log size: %q", perr.Msg)
+	}
+	st.LogSize = f.size()
+	f.wantResult(f.m2, st, false, 1)
+	f.wantResult(f.f1, st, true, 2)
+	// m2 demoted: the applied setting is still listed with both signers.
+	h := f.header()
+	h.Proposer = kid(f.f2)
+	f.apply(mkEntry(teamlog.KindTeamAdminRemove, teamlog.TeamAdminChange{Header: h, Key: kid(f.m2)}.Marshal(), f.f1, f.f2))
+	f.publish()
+	if l := f.settingsOf(f.f1, proto.SettingAlertRules, ""); len(l) != 1 || l[0].Pending || len(l[0].Sigs) != 2 {
+		t.Fatalf("applied after a signer's demotion: %+v", l)
+	}
+	// A size the role history does not cover is refused; a load rebuilds it.
+	f.s.mu.Lock()
+	f.s.roles = teamlog.RoleHistory{}
+	f.s.mu.Unlock()
+	next := rulesAt(2, burst(9))
+	if perr := f.wantRefused(f.f1, next, proto.CodeRefused); !strings.Contains(perr.Msg, "no roles known at log size 1") {
+		t.Fatalf("an uncovered size: %q", perr.Msg)
+	}
+	f.reopen()
+	f.publish()
+	f.wantResult(f.f1, next, false, 1)
 }
 
 // TestSettingPendingExpires (P6-22): a pending setting is gone after
@@ -322,7 +389,7 @@ func TestSettingsAdminsOnly(t *testing.T) {
 	st := rulesAt(1, burst(10))
 	f.wantResult(f.f1, st, false, 1)
 	f.wantResult(f.f2, st, true, 2)
-	decoy := proto.Setting{TeamID: testTeam, Kind: proto.SettingDecoy, Seq: 1, Scope: "ops", Item: ver.Version.ItemID, Decoy: true}
+	decoy := f.decoyAt(1, "ops", ver.Version.ItemID, true)
 	f.wantResult(f.m1, decoy, false, 1)
 	f.wantResult(f.f1, rulesAt(2, burst(9)), false, 1)
 	if l := f.settingsOf(f.m2, proto.SettingAlertRules, ""); len(l) != 0 {
@@ -352,15 +419,36 @@ func TestDecoySettingSigners(t *testing.T) {
 	f.publish()
 	ver := f.putItem([16]byte{0xbe}, "ops", items.TierStandard)
 	item := ver.Version.ItemID
-	decoy := proto.Setting{TeamID: testTeam, Kind: proto.SettingDecoy, Seq: 1, Scope: "ops", Item: item, Decoy: true}
+	decoy := f.decoyAt(1, "ops", item, true)
 	f.wantRefused(f.m2, decoy, proto.CodeNotAdmin) // an admin of another scope
 	wrong := decoy
 	wrong.Scope = "eng"
 	f.wantRefused(f.m2, wrong, proto.CodeNotFound) // not that scope's item
+	from := f.s.ChainLen()
 	f.wantResult(f.m1, decoy, false, 1)
 	f.wantResult(f.f1, decoy, true, 2)
 	if l := f.settingsOf(f.f2, proto.SettingDecoy, "ops"); len(l) != 1 || l[0].Pending {
 		t.Fatalf("applied decoy %+v", l)
+	}
+	// Its record is read by the team admins and the scope's admins only:
+	// not by a plain member of the scope, nor by a member of another.
+	var rec *chain.Record
+	for _, r := range f.chainRecs(from) {
+		if r.Kind == chain.KindSetting {
+			rec = &r
+		}
+	}
+	if rec == nil || rec.Scope != "ops" || rec.Item != item {
+		t.Fatalf("decoy record %+v", rec)
+	}
+	f.addMember(f.m3, "m3", "eng")
+	f.publish()
+	f.s.mu.Lock()
+	reads := []bool{f.s.canRead(kid(f.f2), *rec), f.s.canRead(kid(f.m1), *rec), f.s.canRead(kid(f.m2), *rec), f.s.canRead(kid(f.m3), *rec)}
+	f.s.mu.Unlock()
+	// m2 is an admin of eng, a plain member of ops.
+	if !slices.Equal(reads, []bool{true, true, false, false}) {
+		t.Fatalf("decoy record read by team admin, scope admin, member of the scope, member of another: %v", reads)
 	}
 	if l := f.settingsOf(f.m2, proto.SettingDecoy, "eng"); len(l) != 0 {
 		t.Fatalf("eng's decoys %+v", l)
@@ -373,26 +461,142 @@ func TestDecoySettingSigners(t *testing.T) {
 	f.wantResult(f.m1, d2, false, 1)
 }
 
-// TestPendingSettingsBounded: at most MaxPendingSettings wait, and one
-// signer starts at most MaxPendingSettingsPerSigner of them.
+// TestPendingSettingsBounded (T6-4): waiting decoy marks are capped per
+// signer, per scope and in the team (the caps lowered here); the
+// thresholds' one waiting change is outside them; a demotion drops the
+// demoted admin's waiting marks at once, which frees their room.
 func TestPendingSettingsBounded(t *testing.T) {
+	if MaxPendingSettings != 1024 || MaxPendingSettingsPerScope != 64 || MaxPendingSettingsPerSigner != 8 {
+		t.Fatal("the pinned caps changed")
+	}
+	a, b, c := maxPendingSettings, maxPendingSettingsPerScope, maxPendingSettingsPerSigner
+	defer func() { maxPendingSettings, maxPendingSettingsPerScope, maxPendingSettingsPerSigner = a, b, c }()
+	maxPendingSettings, maxPendingSettingsPerScope, maxPendingSettingsPerSigner = 5, 3, 2
 	f := settingsFx(t)
-	var vers [][16]byte
-	for i := range MaxPendingSettingsPerSigner + 1 {
-		vers = append(vers, f.putItem([16]byte{0xa0, byte(i)}, "ops", items.TierStandard).Version.ItemID)
+	f.scopeAdmin(f.m2, "eng", true)
+	f.publish()
+	var ops, eng [][16]byte
+	for i := range 5 {
+		ops = append(ops, f.putItem([16]byte{0xa0, byte(i)}, "ops", items.TierStandard).Version.ItemID)
+		eng = append(eng, f.putItem([16]byte{0xb0, byte(i)}, "eng", items.TierStandard).Version.ItemID)
 	}
-	mark := func(item [16]byte) proto.Setting {
-		return proto.Setting{TeamID: testTeam, Kind: proto.SettingDecoy, Seq: 1, Scope: "ops", Item: item, Decoy: true}
+	full := func(id *identity.Identity, st proto.Setting, want string) {
+		t.Helper()
+		if perr := f.wantRefused(id, st, proto.CodeFull); !strings.Contains(perr.Msg, want) {
+			t.Fatalf("refusal %q, want %q", perr.Msg, want)
+		}
 	}
-	for _, it := range vers[:MaxPendingSettingsPerSigner] {
-		f.wantResult(f.m1, mark(it), false, 1)
+	f.wantResult(f.m1, f.decoyAt(1, "ops", ops[0], true), false, 1)
+	f.wantResult(f.m1, f.decoyAt(1, "ops", ops[1], true), false, 1)
+	full(f.m1, f.decoyAt(1, "ops", ops[2], true), "you started") // per signer
+	f.wantResult(f.f1, f.decoyAt(1, "ops", ops[2], true), false, 1)
+	full(f.f2, f.decoyAt(1, "ops", ops[3], true), `in scope "ops"`) // per scope
+	f.wantResult(f.m2, f.decoyAt(1, "eng", eng[0], true), false, 1)
+	f.wantResult(f.f2, f.decoyAt(1, "eng", eng[1], true), false, 1)
+	full(f.f1, f.decoyAt(1, "eng", eng[2], true), "in the team") // team-wide
+	f.wantResult(f.f1, rulesAt(1, burst(10)), false, 1)          // the thresholds wait outside the caps
+	pending := func() int {
+		f.s.mu.Lock()
+		defer f.s.mu.Unlock()
+		return len(f.s.settingPend)
 	}
-	f.wantRefused(f.m1, mark(vers[MaxPendingSettingsPerSigner]), proto.CodeFull)
-	f.wantResult(f.f1, mark(vers[MaxPendingSettingsPerSigner]), false, 1)
-	f.s.mu.Lock()
-	n := len(f.s.settingPend)
-	f.s.mu.Unlock()
-	if n != MaxPendingSettingsPerSigner+1 {
+	if n := pending(); n != 6 {
 		t.Fatalf("%d pending", n)
+	}
+	// m1 demoted: its 2 waiting marks are dropped at once.
+	f.scopeAdmin(f.m1, "ops", false)
+	if n := pending(); n != 4 {
+		t.Fatalf("%d pending after m1's demotion", n)
+	}
+	f.publish()
+	f.wantResult(f.f2, f.decoyAt(1, "ops", ops[3], true), false, 1)
+}
+
+// TestSettingRefusedAlerted (T6-2): an eligible admin's refused setting
+// (a loosening, or any other refusal) is alerted to the other team
+// admins, with the signer as its subject: never to the signer, who cannot
+// read its record, nor to a scope admin; at most once per AlertCooldown
+// per signer. A non-admin's refused post alerts no one.
+func TestSettingRefusedAlerted(t *testing.T) {
+	f := settingsFx(t)
+	from := f.s.ChainLen()
+	f.wantRefused(f.f1, rulesAt(1, burst(21)), proto.CodeNotImplemented)
+	l := f.alertsOf(f.f2)
+	if len(l) != 1 || l[0].Rule != proto.RuleSettingChanged || l[0].Subject != kid(f.f1) || l[0].Scope != "" ||
+		!strings.HasPrefix(l[0].Note, "refused seq 1 alert thresholds: ") || !strings.Contains(l[0].Note, "loosening") {
+		t.Fatalf("f2's alerts %+v", l)
+	}
+	for _, id := range []*identity.Identity{f.f1, f.m1, f.m2} {
+		if l := f.alertsOf(id); len(l) != 0 {
+			t.Fatalf("alerted %x: %+v", kid(id), l)
+		}
+	}
+	var rec *chain.Record
+	for _, r := range f.chainRecs(from) {
+		if r.Kind == chain.KindAlert {
+			rec = &r
+		}
+		if r.Kind == chain.KindSetting {
+			t.Fatalf("a refused setting recorded as applied: %+v", r)
+		}
+	}
+	if rec == nil || rec.Subject != kid(f.f1) {
+		t.Fatalf("the refusal's record %+v", rec)
+	}
+	f.publish()
+	f.s.mu.Lock()
+	reads := []bool{f.s.canRead(kid(f.f2), *rec), f.s.canRead(kid(f.f1), *rec), f.s.canRead(kid(f.m1), *rec)}
+	f.s.mu.Unlock()
+	if !slices.Equal(reads, []bool{true, false, false}) {
+		t.Fatalf("the refusal's record read by the other team admin, the signer, a scope admin: %v", reads)
+	}
+	// Within AlertCooldown, another refusal by f1 is counted, not sent.
+	f.wantRefused(f.f1, rulesAt(1, burst(22)), proto.CodeNotImplemented)
+	f.wantRefused(f.m1, rulesAt(1, burst(10)), proto.CodeNotAdmin) // not an admin: nothing
+	if l := f.alertsOf(f.f2); len(l) != 1 {
+		t.Fatalf("f2's alerts after more refusals: %+v", l)
+	}
+	if l := f.alertsOf(f.f1); len(l) != 0 {
+		t.Fatalf("f1's alerts after a non-admin's refusal: %+v", l)
+	}
+	// Another refusal (a decoy mark of no such item) by f2: f1 is told.
+	f.wantRefused(f.f2, f.decoyAt(1, "ops", [16]byte{0xee}, true), proto.CodeNotFound)
+	if l := f.alertsOf(f.f1); len(l) != 1 || l[0].Subject != kid(f.f2) || !strings.Contains(l[0].Note, `decoy mark in scope "ops"`) {
+		t.Fatalf("f1's alerts %+v", l)
+	}
+	if l := f.alertsOf(f.m1); len(l) != 0 {
+		t.Fatalf("the scope admin was alerted: %+v", l)
+	}
+}
+
+// TestDecoyUnmarkAlerted (T6-3): unmarking a decoy takes two admins of
+// its scope, as marking does, and is alerted to the team admins (the
+// signers among them included), not to the scope's other admins;
+// marking alerts no one.
+func TestDecoyUnmarkAlerted(t *testing.T) {
+	f := settingsFx(t)
+	item := f.putItem([16]byte{0xbe}, "ops", items.TierStandard).Version.ItemID
+	f.wantResult(f.m1, f.decoyAt(1, "ops", item, true), false, 1)
+	f.wantResult(f.f1, f.decoyAt(1, "ops", item, true), true, 2)
+	for _, id := range []*identity.Identity{f.f1, f.f2, f.m1, f.m2} {
+		if l := f.alertsOf(id); len(l) != 0 {
+			t.Fatalf("a mark alerted %x: %+v", kid(id), l)
+		}
+	}
+	unmark := f.decoyAt(2, "ops", item, false)
+	f.wantResult(f.m1, unmark, false, 1)
+	f.wantRefused(f.m2, unmark, proto.CodeNotAdmin) // a plain member of ops
+	f.wantResult(f.f1, unmark, true, 2)
+	for _, id := range []*identity.Identity{f.f1, f.f2} {
+		l := f.alertsOf(id)
+		if len(l) != 1 || l[0].Rule != proto.RuleSettingChanged || l[0].Item != item || l[0].Scope != "" ||
+			l[0].Note != `seq 2: decoy unmarked in scope "ops"` {
+			t.Fatalf("team admin %x's alerts %+v", kid(id), l)
+		}
+	}
+	for _, id := range []*identity.Identity{f.m1, f.m2} {
+		if l := f.alertsOf(id); len(l) != 0 {
+			t.Fatalf("an unmark alerted %x: %+v", kid(id), l)
+		}
 	}
 }

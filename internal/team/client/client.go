@@ -246,7 +246,8 @@ type Client struct {
 	syncMu sync.Mutex // one log fetch at a time (held across its I/O; Wipe never takes it)
 
 	mu       sync.Mutex
-	st       *teamlog.State // verified, at head
+	st       *teamlog.State      // verified, at head
+	roles    teamlog.RoleHistory // admin roles by log size, genesis to st (rebuilt with st after each unlock)
 	head     *teamlog.CoSigned
 	leaves   [][32]byte
 	hashes   [][32]byte // EntryHash of each entry
@@ -550,7 +551,8 @@ func (c *Client) do(ctx context.Context, fn func(s *session) error) error {
 // snapshot is the verified state a log fetch starts from.
 type snapshot struct {
 	st             *teamlog.State
-	head           *teamlog.CoSigned // the last accepted head (nil: none since this client started)
+	roles          teamlog.RoleHistory // clipped: a walk's Notes never reach the committed one
+	head           *teamlog.CoSigned   // the last accepted head (nil: none since this client started)
 	leaves, hashes [][32]byte
 	anchor         Anchor
 	cursor         uint64
@@ -559,13 +561,14 @@ type snapshot struct {
 func (c *Client) snap() snapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return snapshot{st: c.st, head: c.head, leaves: c.leaves[:len(c.leaves):len(c.leaves)],
+	return snapshot{st: c.st, roles: c.roles.Clip(), head: c.head, leaves: c.leaves[:len(c.leaves):len(c.leaves)],
 		hashes: c.hashes[:len(c.hashes):len(c.hashes)], anchor: c.anchor, cursor: c.cursor}
 }
 
 // verified is the outcome of checking new log entries and heads.
 type verified struct {
 	st             *teamlog.State
+	roles          teamlog.RoleHistory
 	head           teamlog.CoSigned
 	leaves, hashes [][32]byte
 	keys           map[[32]byte]identity.Public
@@ -604,7 +607,7 @@ type walker struct {
 var maxSyncBytes = 64 << 20
 
 func (c *Client) newWalker(b snapshot, handovers []teamlog.CoSigned, now time.Time) *walker {
-	w := &walker{c: c, v: &verified{st: b.st, leaves: b.leaves, hashes: b.hashes, keys: map[[32]byte]identity.Public{},
+	w := &walker{c: c, v: &verified{st: b.st, roles: b.roles, leaves: b.leaves, hashes: b.hashes, keys: map[[32]byte]identity.Public{},
 		names: map[[32]byte]string{}, wits: map[[32]byte]ed25519.PublicKey{}},
 		prev: b.st, handovers: handovers, now: now, anchor: b.anchor}
 	if b.head != nil {
@@ -664,6 +667,7 @@ func (w *walker) add(raw []byte) (stop bool, err error) {
 	}
 	v.leaves = append(v.leaves, merkle.LeafHash(raw))
 	v.hashes = append(v.hashes, teamlog.EntryHash(e.Kind, e.Body))
+	v.roles.Note(v.st, ns, e.Kind)
 	v.st = ns
 	if w.prev == nil {
 		w.prev = ns // R20: a replay from genesis starts the walk after the genesis
@@ -686,7 +690,7 @@ func (w *walker) add(raw []byte) (stop bool, err error) {
 		w.prev, w.last = ns, &h.Head
 		w.hi++
 		w.acceptPend()
-		w.handed = &verified{st: ns, head: h, leaves: v.leaves[:len(v.leaves):len(v.leaves)],
+		w.handed = &verified{st: ns, roles: v.roles.Clip(), head: h, leaves: v.leaves[:len(v.leaves):len(v.leaves)],
 			hashes: v.hashes[:len(v.hashes):len(v.hashes)], keys: maps.Clone(v.keys), names: maps.Clone(v.names), wits: maps.Clone(v.wits),
 			changes: slices.Clone(v.changes)}
 	}
@@ -811,7 +815,7 @@ func (v *verified) noteKeys(e teamlog.Entry) {
 
 // commit installs a verified log. Call with c.mu held.
 func (c *Client) commitLocked(v *verified, now time.Time) {
-	c.st, c.head, c.leaves, c.hashes = v.st, &v.head, v.leaves, v.hashes
+	c.st, c.roles, c.head, c.leaves, c.hashes = v.st, v.roles, &v.head, v.leaves, v.hashes
 	maps.Copy(c.keyHist, v.keys)
 	maps.Copy(c.nameHist, v.names)
 	maps.Copy(c.witHist, v.wits)
@@ -920,7 +924,7 @@ func (c *Client) fetchPages(s *session, b snapshot, cursor uint64) (*verified, p
 		maps.Copy(names, h.names)
 		maps.Copy(wits, h.wits)
 		changes = h.changes
-		b = snapshot{st: h.st, head: &h.head, leaves: h.leaves, hashes: h.hashes, anchor: b.anchor, cursor: b.cursor}
+		b = snapshot{st: h.st, roles: h.roles.Clip(), head: &h.head, leaves: h.leaves, hashes: h.hashes, anchor: b.anchor, cursor: b.cursor}
 		if c.life.Err() != nil {
 			return nil, r, ErrLocked
 		}

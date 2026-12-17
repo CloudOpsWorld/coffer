@@ -189,6 +189,7 @@ func (s *Server) appendEntry(e teamlog.Entry, raw []byte, now time.Time) (uint64
 		return 0, internal("append", err)
 	}
 	old := s.cur
+	s.roles.Note(old, ns, e.Kind)
 	s.cur = ns
 	if old != nil && ns.WitnessEpoch != old.WitnessEpoch {
 		s.hand = ns // the handover head covers exactly this (R31)
@@ -200,6 +201,7 @@ func (s *Server) appendEntry(e teamlog.Entry, raw []byte, now time.Time) (uint64
 		// is alerted to the scope's admins of the new state.
 		if dropsAdmins(e.Kind) {
 			s.dropDemotedAlerts(old, ns)
+			s.dropIneligibleSettings()
 		}
 		s.alertStuck(old, ns)
 	}

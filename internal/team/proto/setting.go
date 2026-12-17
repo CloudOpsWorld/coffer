@@ -174,29 +174,53 @@ func MoreSensitive(cur, next RuleSetting) bool {
 	return next.Share <= cur.Share
 }
 
+// Stricter is, field by field, the more sensitive of a and b, rules of
+// the same tunable rule (MoreSensitive's directions): it is MoreSensitive
+// than both. Another rule, or one without thresholds: a.
+func Stricter(a, b RuleSetting) RuleSetting {
+	bd, ok := boundsOf(a.Rule)
+	if !ok || b.Rule != a.Rule {
+		return a
+	}
+	out := RuleSetting{Rule: a.Rule, N: min(a.N, b.N), Window: max(a.Window, b.Window), Part: max(a.Part, b.Part)}
+	if bd.shareHigherIsSensitive {
+		out.Share = max(a.Share, b.Share)
+	} else {
+		out.Share = min(a.Share, b.Share)
+	}
+	return out
+}
+
 // Setting is a decoy mark or the alert thresholds, as admins sign it
 // (DomainSetting). Seq is one above the current sequence of its target:
-// per item for a decoy, one sequence for the thresholds. A decoy setting
+// per item for a decoy, one sequence for the thresholds. LogSize is the
+// size of the co-signed log its signers are judged at: each must be
+// eligible at that size (and, for the server, still now), so a signer
+// demoted later does not undo an applied setting. The first signer sets
+// it to its verified head's size; a second one copies it from the
+// verified waiting body, so both sign the same bytes. A decoy setting
 // names its item's scope and item, and has no rules; an alert-rules
 // setting has no scope, no item and every tunable rule exactly once,
 // sorted (CheckRules).
 type Setting struct {
-	TeamID [16]byte
-	Kind   uint8
-	Seq    uint64
-	Scope  string
-	Item   [16]byte
-	Decoy  bool
-	Rules  []RuleSetting
+	TeamID  [16]byte
+	Kind    uint8
+	Seq     uint64
+	LogSize uint64
+	Scope   string
+	Item    [16]byte
+	Decoy   bool
+	Rules   []RuleSetting
 }
 
-// Marshal is team[16] ‖ U8 kind ‖ U64 seq ‖ Bytes(scope) ‖ item[16] ‖ U8
-// decoy ‖ U16 n ‖ n × (U8 rule ‖ U32 n ‖ U32 window ‖ U8 share ‖ U8 part).
+// Marshal is team[16] ‖ U8 kind ‖ U64 seq ‖ U64 log size ‖ Bytes(scope) ‖
+// item[16] ‖ U8 decoy ‖ U16 n ‖ n × (U8 rule ‖ U32 n ‖ U32 window ‖ U8 share ‖ U8 part).
 func (s Setting) Marshal() []byte {
 	var e wire.Enc
 	e.Fixed(s.TeamID[:])
 	e.U8(s.Kind)
 	e.U64(s.Seq)
+	e.U64(s.LogSize)
 	e.String(s.Scope)
 	e.Fixed(s.Item[:])
 	e.U8(boolByte(s.Decoy))
@@ -233,8 +257,8 @@ func readBool(d *wire.Dec, what string) bool {
 var errSetting = errors.New("setting: malformed")
 
 // UnmarshalSetting strictly decodes a Setting of at most MaxBodySetting
-// bytes. It is canonical (one encoding per setting): a known kind; Seq at
-// least 1; the decoy flag 0 or 1; a decoy setting with a scope (at most
+// bytes. It is canonical (one encoding per setting): a known kind; Seq and
+// LogSize at least 1 (a log holds its genesis); the decoy flag 0 or 1; a decoy setting with a scope (at most
 // chain.MaxScope bytes, teamlog.ValidText), a non-zero item and no rules;
 // an alert-rules setting with no scope, a zero item, the flag 0 and rules
 // that pass CheckRules; no trailing bytes.
@@ -244,6 +268,7 @@ func UnmarshalSetting(b []byte) (Setting, error) {
 	copy(s.TeamID[:], d.Fixed(16))
 	s.Kind = d.U8()
 	s.Seq = d.U64()
+	s.LogSize = d.U64()
 	s.Scope = d.String(chain.MaxScope)
 	copy(s.Item[:], d.Fixed(16))
 	s.Decoy = readBool(d, "setting decoy flag")
@@ -257,8 +282,8 @@ func UnmarshalSetting(b []byte) (Setting, error) {
 	if err := d.Done(); err != nil {
 		return Setting{}, err
 	}
-	if s.Seq == 0 {
-		return Setting{}, fmt.Errorf("%w: sequence 0", errSetting)
+	if s.Seq == 0 || s.LogSize == 0 {
+		return Setting{}, fmt.Errorf("%w: sequence or log size 0", errSetting)
 	}
 	switch s.Kind {
 	case SettingDecoy:
