@@ -16,9 +16,9 @@ import (
 // flags/<num(i)>, written in one atomic step; Open reads them all into
 // memory, where a flag repeated (the same scope, item, version, member
 // and reason) is kept once, with its latest time. A flag is resolved when
-// a newer version of its item is written (PutVersion); a resolved flag
-// older than the rotation window is pruned (PruneFlags), the files then
-// rewritten.
+// a newer version of its item is written (PutVersion); a flag resolved
+// longer ago than the rotation window is pruned (PruneFlags), the files
+// then rewritten.
 //
 // In memory each flag is in flagAll and, by scope, in flagSets (every
 // flag, ordered) and, while open, in flagOpen (ordered) and flagByItem:
@@ -221,18 +221,27 @@ func (s *Store) FlagPage(scopes []string, after *chain.Flag, all bool, n int) (p
 	return page, more
 }
 
-// PruneFlags deletes the resolved flags of a time before before (the
-// rotation window's start): the remaining flags are written anew, one
-// file per maxFlagBatch, then the older files removed (a crash between
-// leaves both, merged at Open: the pruned flags back, to be pruned
-// again). It walks every resolved flag: call it rarely (hourly). It
-// returns the number pruned; on error nothing is pruned in memory.
-func (s *Store) PruneFlags(before int64) (int, error) {
+// PruneFlags deletes the resolved flags resolved before before (the
+// rotation window's start): a flag of version v is resolved when version
+// v+1 of its item is written, at written(item, v+1), and its age runs
+// from the later of that and the flag's own Time (a release's flag
+// resolved before the removal that made it runs from its release). A
+// flag whose resolving version's time is not known (written reports
+// false) is kept. The remaining flags are written anew, one file per
+// maxFlagBatch, then the older files removed (a crash between leaves
+// both, merged at Open: the pruned flags back, to be pruned again). It
+// walks every resolved flag: call it rarely (hourly). written is called
+// with the store's lock held: it must not call the store. It returns the
+// number pruned; on error nothing is pruned in memory.
+func (s *Store) PruneFlags(before int64, written func(item [16]byte, v uint64) (int64, bool)) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	gone := make(map[flagKey]bool)
 	for k, f := range s.flagAll {
-		if f.Time < before && s.items[f.Item] > f.V {
+		if f.Time >= before || s.items[f.Item] <= f.V {
+			continue
+		}
+		if at, ok := written(f.Item, f.V+1); ok && at < before {
 			gone[k] = true
 		}
 	}

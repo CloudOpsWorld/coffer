@@ -263,7 +263,13 @@ func (s *Server) pruneDetect(now time.Time) {
 				delete(s.rot, m)
 			}
 		}
-		if _, err := s.st.PruneFlags(from); err != nil {
+		// A resolved flag's age runs from its resolution: the time of
+		// the record of the version that resolved it (Task 10 review).
+		written := func(item [16]byte, v uint64) (int64, bool) {
+			r, ok := s.chainIdx.byVersion[itemV{item, v}]
+			return r.time, ok
+		}
+		if _, err := s.st.PruneFlags(from, written); err != nil {
 			s.logf("prune rotation flags: %v", err)
 		}
 	}

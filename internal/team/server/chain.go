@@ -63,10 +63,13 @@ const (
 )
 
 // versionRec is the latest KindVersion record of an item version: its
-// index and the digest of the signed version it names.
+// index, the digest of the signed version it names and its time (when
+// the version was written: what a rotation flag's prune measures its
+// resolution from).
 type versionRec struct {
 	index  uint64
 	digest [32]byte
+	time   int64
 }
 
 // itemV names one version of an item.
@@ -102,7 +105,7 @@ func (x *chainIndex) add(i uint64, r chain.Record, loading bool) {
 	}
 	x.byScope[r.Scope] = append(x.byScope[r.Scope], i)
 	if r.Kind == chain.KindVersion {
-		x.byVersion[itemV{r.Item, r.V}] = versionRec{i, r.Digest}
+		x.byVersion[itemV{r.Item, r.V}] = versionRec{i, r.Digest, r.Time}
 	}
 	switch r.Kind {
 	case chain.KindFetch:

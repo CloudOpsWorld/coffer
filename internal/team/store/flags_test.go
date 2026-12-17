@@ -248,7 +248,8 @@ func TestPruneFlags(t *testing.T) {
 	if err := s.AddFlags([]chain.Flag{newDone}); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := s.PruneFlags(300); err != nil || n != 0 {
+	written := func([16]byte, uint64) (int64, bool) { return 200, true } // the resolving version's time
+	if n, err := s.PruneFlags(300, written); err != nil || n != 0 {
 		t.Fatalf("nothing resolved: %d %v", n, err)
 	}
 	for v := uint64(1); v <= 2; v++ {
@@ -256,7 +257,7 @@ func TestPruneFlags(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if n, err := s.PruneFlags(300); err != nil || n != 1 {
+	if n, err := s.PruneFlags(300, written); err != nil || n != 1 {
 		t.Fatalf("prune: %d %v", n, err)
 	}
 	want := []chain.Flag{oldOpen, newDone} // by item
@@ -269,7 +270,7 @@ func TestPruneFlags(t *testing.T) {
 	if p, _ := s.FlagPage(nil, nil, true, 10); len(p) != 2 {
 		t.Fatalf("all after the prune: %+v", p)
 	}
-	if n, err := s.PruneFlags(300); err != nil || n != 0 {
+	if n, err := s.PruneFlags(300, written); err != nil || n != 0 {
 		t.Fatalf("again: %d %v", n, err)
 	}
 	s.Close()
@@ -277,5 +278,55 @@ func TestPruneFlags(t *testing.T) {
 	defer s.Close()
 	if got := s.Flags(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("reopened: %+v", got)
+	}
+}
+
+// TestPruneFlagsFromResolution (Task 10 review minor): a resolved flag's
+// age runs from its resolution (the time its item's next version was
+// written), not from its release: a release long past, resolved within
+// the window, is kept until the resolution leaves it; a flag whose
+// resolving version's time is not known is kept; one resolved before the
+// flag's own time runs from that time.
+func TestPruneFlagsFromResolution(t *testing.T) {
+	s := open(t, t.TempDir(), key32(t))
+	defer s.Close()
+	old := chain.Flag{Item: testItem, V: 1, Scope: "db", Reason: chain.FlagReleased, Member: [32]byte{5}, Time: 100}
+	other := chain.Flag{Item: [16]byte{9}, V: 1, Scope: "db", Reason: chain.FlagAdminK1, Member: [32]byte{5}, Time: 700}
+	if err := s.AddFlags([]chain.Flag{old, other}); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range [][16]byte{testItem, other.Item} {
+		for v := uint64(1); v <= 2; v++ {
+			ver := version(v, []byte("w"))
+			ver.ItemID = item
+			if err := s.PutVersion(ver, v-1); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	at := map[[16]byte]int64{testItem: 500, other.Item: 200} // when each v2 was written
+	known := true
+	written := func(item [16]byte, v uint64) (int64, bool) {
+		if v != 2 {
+			t.Fatalf("asked for v%d", v)
+		}
+		return at[item], known
+	}
+	if n, err := s.PruneFlags(300, written); err != nil || n != 0 {
+		t.Fatalf("resolved at 500, released at 100, pruned before 300: %d %v", n, err)
+	}
+	known = false
+	if n, err := s.PruneFlags(1000, written); err != nil || n != 0 {
+		t.Fatalf("resolution time unknown: %d %v", n, err)
+	}
+	known = true
+	if n, err := s.PruneFlags(600, written); err != nil || n != 1 {
+		t.Fatalf("before 600: %d %v", n, err)
+	}
+	if got := s.Flags(); !reflect.DeepEqual(got, []chain.Flag{other}) {
+		t.Fatalf("resolved at 200, flagged at 700, kept before 600: %+v", got)
+	}
+	if n, err := s.PruneFlags(701, written); err != nil || n != 1 || len(s.Flags()) != 0 {
+		t.Fatalf("before 701: %d %v", n, err)
 	}
 }

@@ -547,3 +547,30 @@ func TestRemovalFlagsAdminAtRelease(t *testing.T) {
 		t.Fatalf("flags %+v, want %+v", got, want)
 	}
 }
+
+// TestRotatePruneFromResolution (Task 10 review minor): a resolved flag
+// is pruned a RotationWindow after its resolution (the time the version
+// that resolved it was written), not after its release: released, then
+// m2 removed and the item re-versioned 80 days later, the flag outlives
+// the release's window and goes once the resolution's has passed.
+func TestRotatePruneFromResolution(t *testing.T) {
+	f := settingsFx(t)
+	db := f.putItem(dbItem, "ops", items.TierStandard)
+	f.release(f.longGrant(db, f.clk.Now().Add(-time.Minute).Unix(), 4*time.Hour))
+	f.leave(f.m2)
+	if len(f.s.st.Flags()) != 1 {
+		t.Fatalf("flags %+v", f.s.st.Flags())
+	}
+	f.clk.Add(80 * 24 * time.Hour)
+	f.putV(dbItem, "ops", 2, f.f1)
+	f.clk.Add(20 * 24 * time.Hour) // 100 days after the release
+	f.s.Tick()
+	if l := f.rotateList(f.f1, proto.RotateListReq{All: true}); len(l.Flags) != 1 || !l.Flags[0].Resolved() {
+		t.Fatalf("20 days after its resolution: %+v", l)
+	}
+	f.clk.Add(71 * 24 * time.Hour)
+	f.s.Tick()
+	if l := f.rotateList(f.f1, proto.RotateListReq{All: true}); len(l.Flags) != 0 {
+		t.Fatalf("91 days after its resolution: %+v", l)
+	}
+}

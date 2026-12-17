@@ -3,7 +3,12 @@
 // reason; a flag's Time is not part of its key). It is kept in sorted
 // blocks of at most 2·blockMax flags: Put, Delete, Get and a seek cost
 // O(log n + blockMax), so a page of a rotation list costs O(page + log n)
-// and never walks the set (P6-16).
+// and never walks the set (P6-16). A block that grows past 2·blockMax is
+// split in two; one that shrinks below blockMin (a quarter of the most a
+// block holds) is merged with a neighbour, and split in halves again when
+// that is past 2·blockMax: with more than one block, every block holds at
+// least blockMin flags, so the blocks stay O(n/blockMax) as the set
+// shrinks.
 package flagset
 
 import (
@@ -15,6 +20,10 @@ import (
 
 // blockMax is the size a block is split back to.
 const blockMax = 256
+
+// blockMin is the fewest flags a block keeps while there are others: a
+// quarter of the most it holds (2·blockMax).
+const blockMin = blockMax / 2
 
 // Set is an ordered set of flags. The zero Set is empty and ready.
 type Set struct {
@@ -83,12 +92,30 @@ func (s *Set) Delete(f chain.Flag) bool {
 	}
 	blk := slices.Delete(s.blocks[b], i, i+1)
 	s.n--
-	if len(blk) == 0 {
+	switch {
+	case len(blk) == 0:
 		s.blocks = slices.Delete(s.blocks, b, b+1)
-	} else {
+	case len(blk) < blockMin && len(s.blocks) > 1:
+		s.blocks[b] = blk
+		s.merge(min(b, len(s.blocks)-2))
+	default:
 		s.blocks[b] = blk
 	}
 	return true
+}
+
+// merge joins blocks b and b+1, or splits them in two halves when
+// together they are past 2·blockMax (each half then holds more than
+// blockMax).
+func (s *Set) merge(b int) {
+	joined := append(slices.Clip(s.blocks[b]), s.blocks[b+1]...)
+	if len(joined) <= 2*blockMax {
+		s.blocks[b] = joined
+		s.blocks = slices.Delete(s.blocks, b+1, b+2)
+		return
+	}
+	half := len(joined) / 2
+	s.blocks[b], s.blocks[b+1] = slices.Clip(joined[:half]), slices.Clone(joined[half:])
 }
 
 // Ascend calls fn with each flag whose key is strictly after after's
