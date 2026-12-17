@@ -1094,10 +1094,15 @@ func (s *Server) tickGroups(now time.Time) {
 // re-wrap, or the (reporter, group, re-key count) of a wrap (raiseKeyed),
 // so a member cannot flood alerts with repeats; nor records (review I4):
 // a report is recorded only when its key's cooldown lets its alert be
-// raised, and never twice by its (reporter, digest) (badSeen). A report
-// not recorded is still answered with success and raised all the same
-// (counted in its key's Suppressed within the cooldown, alerted after
-// it). It never abandons an attempt and changes no access.
+// raised, and never twice by its (reporter, digest) (badSeen). When its
+// rule's key share is full (no cooldown key for it, alertNoKey), the
+// first report under each key is recorded all the same (badNoKey), so an
+// accepted report always leaves a record; a repeat under that key, its
+// note worded otherwise, is not (review m-a). A report not recorded is
+// still answered with success and raised all the same (counted in its
+// key's Suppressed within the cooldown, alerted after it, or counted in
+// its rule's overflow). It never abandons an attempt and changes no
+// access.
 //
 // A report naming a grant names its item: noteDecoy runs as soon as the
 // grant is found, before any check that could refuse.
@@ -1153,7 +1158,9 @@ func (s *Server) reportBad(ss *session, body []byte, now time.Time) *proto.Error
 	a := proto.Alert{Rule: proto.RuleBadWrap, Scope: scope, Subject: ss.id, Item: item, Grant: r.Grant, Group: r.Group,
 		Count: 1, Note: badReportNote(ss.id, r.Signers)}
 	src := uint64(len(s.chainLeaves))
-	if !s.badSeen[seen] && s.alertFateOf(a, now, key) == alertSigns {
+	ak := keyOf(a, key)
+	fate := s.alertFateOf(a, now, key)
+	if !s.badSeen[seen] && (fate == alertSigns || fate == alertNoKey && !s.badNoKey[ak]) {
 		if _, perr := s.record(chain.Record{Kind: chain.KindBadReport, Actor: ss.id, Scope: scope, Item: item, V: v,
 			Grant: r.Grant, Group: r.Group, Digest: digest, Body: recordBody(b.Data)}); perr != nil {
 			return perr
@@ -1162,6 +1169,12 @@ func (s *Server) reportBad(ss *session, body []byte, now time.Time) *proto.Error
 			s.badSeen = make(map[badSeenKey]bool)
 		}
 		s.badSeen[seen] = true
+		if fate == alertNoKey {
+			if s.badNoKey == nil || len(s.badNoKey) >= maxBadSeen {
+				s.badNoKey = make(map[alertKey]bool)
+			}
+			s.badNoKey[ak] = true
+		}
 	}
 	s.raiseKeyed(a, true, src, key, r.Signers)
 	return nil
@@ -1174,7 +1187,7 @@ type badSeenKey struct {
 	digest   [32]byte
 }
 
-// maxBadSeen bounds badSeen.
+// maxBadSeen bounds badSeen and badNoKey.
 const maxBadSeen = 4096
 
 // badSigners is who made the bytes report r (by reporter) is about, as

@@ -926,6 +926,39 @@ func TestBadReportRecordOnce(t *testing.T) {
 	}
 }
 
+// TestBadReportRecordedKeysFull (review m-a): with the bad-wrap rule's
+// cooldown keys all taken, an accepted report is still recorded, once
+// per key: a repeat worded otherwise is not recorded again, and the
+// alert is only counted in the rule's overflow.
+func TestBadReportRecordedKeysFull(t *testing.T) {
+	f, ver, gk := groupFx(t, 1, true)
+	id := f.groupGrant(ver, f.m1, gk, 0)
+	f.s.mu.Lock()
+	f.s.alertKeysPerRule = 0 // the rule's share is full: no new key fits
+	f.s.mu.Unlock()
+	from := f.s.ChainLen()
+	r := proto.BadReport{What: proto.BadRewrap, Group: oncall, Rekey: 0, Grant: id, Signers: [][32]byte{kid(f.f1)}}
+	f.ok(f.sess(f.m1), proto.TypeReportBad, reportBody(f.m1, r))
+	r2 := r
+	r2.Note = "again, worded otherwise"
+	f.ok(f.sess(f.m1), proto.TypeReportBad, reportBody(f.m1, r2))
+	var got []chain.Record
+	for _, rec := range f.chainRecs(from) {
+		if rec.Kind == chain.KindBadReport {
+			got = append(got, rec)
+		}
+	}
+	if len(got) != 1 || got[0].Actor != kid(f.m1) || got[0].Grant != id {
+		t.Fatalf("bad-report records with the key share full: %+v, want the first report's only", got)
+	}
+	f.s.mu.Lock()
+	over := f.s.alertOverflow[proto.RuleBadWrap]
+	f.s.mu.Unlock()
+	if over != 2 {
+		t.Fatalf("overflow %d, want both reports counted", over)
+	}
+}
+
 // TestBadReportExclude (review I1): the recipients of an alert are its
 // scope's and the team's admins less its subject and those its
 // exclusions name; with none left it is counted unsent.

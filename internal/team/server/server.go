@@ -228,6 +228,12 @@ type Server struct {
 	// at most maxBadSeen (then started afresh): a repeat is not recorded
 	// again (reportBad, review I4). Memory only.
 	badSeen map[badSeenKey]bool
+	// badNoKey is the cooldown keys a bad-wrap report was recorded under
+	// while its rule's key share was full (no cooldown key held it), at
+	// most maxBadSeen (then started afresh): a repeat under one, its note
+	// worded otherwise, is not recorded again (reportBad, review m-a).
+	// Memory only.
+	badNoKey map[alertKey]bool
 	// alertMu guards alertDropped and serializes deliverAlert, which a
 	// batch runs without s.mu (s.post). Taken with or without s.mu, never
 	// before it.
