@@ -24,7 +24,10 @@ CONCURRENT_PKGS := ./internal/agent ./internal/sshagent ./internal/policy ./inte
 # go test's default -timeout (10m) is per package binary: internal/agent
 # alone takes ~5-7 min a pass on the CI runners, so -count=3 and -race
 # need more. Explicit limits, so a real hang still fails.
-TEST_TIMEOUT  := 20m
+# internal/team/client takes ~6 min alone, ~20 min under the whole
+# ./... (TestRekeyTenThousand, the 10 000-member scale test, is ~5 min
+# of it): 30m (T12-4).
+TEST_TIMEOUT  := 30m
 COUNT_TIMEOUT := 45m
 RACE_TIMEOUT  := 60m
 # Packages for -race: all, less RACE_EXCLUDE (import paths, e.g.
