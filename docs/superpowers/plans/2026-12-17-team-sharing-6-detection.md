@@ -359,8 +359,9 @@ with it:
     count plus the refs. This is a format change in place with no
     migration (P2-1, P6-3): invite codes and stored heads from earlier
     builds no longer decode, and testers re-create their teams.
-  - `checkHeadChain` also refuses a head whose ref `Shard` is not the key
-    id of a node in `cur.Nodes` with role `RoleLog` or `RoleShard`.
+  - `checkHeadChain` also refuses a head whose ref `Shard` is not a known
+    chain id of the team: today only `chain.LogChainID(team)`
+    (`CheckChainIDs`; spec §21 P6-2 as amended).
   - `func CheckChainGrowth(prev, next TreeHead) error`: every shard in
     `prev` is in `next` with `Size` ≥ the old size, and an equal size has
     an equal root. A shard may appear; a shard may never disappear.
@@ -372,7 +373,8 @@ with it:
     decoders are strict, with each leaf capped at `chain.MaxRecord` and
     the response at `MaxFrame`.
   - Server: `func (s *Server) chainRef() chain.Ref` returns
-    `{Shard: s.nodeID, Size, Root}` of the current chain. A candidate
+    `{Shard: chain.LogChainID(team), Size, Root}` of the current chain
+    (spec §21 P6-2: the id depends on the team, not the node key). A candidate
     head carries `[]chain.Ref{s.chainRef()}`.
     `TypeChainProofs` is allowed for members and witnesses, with the
     `maxBody` cap `32 + 8 + 8 + 4 + MaxProofIndices*8`. In this task, a
@@ -398,8 +400,9 @@ with it:
     Unsorted or duplicate refs and 257 refs are refused.
     `CheckChainGrowth` accepts growth and a new shard. It refuses a
     shrink, a different root at the same size, and a missing shard.
-  - teamlog `TestHeadChainNotANode`: a head whose ref shard is not a node
-    of the state is refused by `CheckHead`.
+  - teamlog `TestHeadChainNotANode`: a head whose ref shard is not a known
+    chain id of the team (`chain.LogChainID`, spec §21 P6-2) is refused by
+    `CheckHead`.
   - `FuzzUnmarshalTreeHead` (new in `teamlog/fuzz_test.go`, F13),
     `FuzzUnmarshalChainProofs`, `FuzzUnmarshalChainProofsReq`.
   - witness `TestWitnessChainGrows` (records appended with
@@ -419,7 +422,8 @@ with it:
     is refused (`ErrHead`). The client keeps its old anchor and audits
     `team-sync` refused.
   - server `TestCandidateCarriesChain`: after 3 records, the next
-    candidate's `Chains[0]` equals `{nodeID, 3, merkle.Root(leaves)}`.
+    candidate's `Chains[0]` equals `{chain.LogChainID(team), 3,
+    merkle.Root(leaves)}` (spec §21 P6-2).
 - [ ] **Step 2: Run** `go test ./internal/team/...` and see them fail.
 - [ ] **Step 3: Implement.**
   - The witness keeps the chain refs of the head it last co-signed. For

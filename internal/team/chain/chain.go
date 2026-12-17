@@ -163,7 +163,7 @@ func Unmarshal(b []byte) (Record, error) {
 func LeafHash(rec []byte) [32]byte { return merkle.LeafHash(rec) }
 
 // logChainLabel separates LogChainID from every other hash of a team id.
-const logChainLabel = "coffer chain log"
+const logChainLabel = "coffer chain log\x00"
 
 // LogChainID is the id of the single server's chain of team (P6-2):
 // SHA-256(logChainLabel ‖ team). It depends on the team only, never on the

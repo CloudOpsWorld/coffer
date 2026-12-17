@@ -107,6 +107,10 @@ var AlarmDeliveryWindow = 10 * time.Minute
 // write fail (tests).
 var saveHook func() error
 
+// checkChainGrowth is teamlog.CheckChainGrowth; tests replace it to return
+// an error that is neither a rollback nor a fork.
+var checkChainGrowth = teamlog.CheckChainGrowth
+
 // alarmSaveTries is how often raise tries to write the alarm.
 const alarmSaveTries = 3
 
@@ -822,11 +826,13 @@ func (w *Witness) checkChains(ctx context.Context, c Conn, h teamlog.TreeHead, s
 	if w.signed == nil {
 		return nil
 	}
-	switch err := teamlog.CheckChainGrowth(w.signed.Head, h); {
+	switch err := checkChainGrowth(w.signed.Head, h); {
 	case errors.Is(err, teamlog.ErrChainRollback):
 		return alarmf(seen, "chain rollback against the head this witness co-signed: %v", err)
-	case err != nil:
+	case errors.Is(err, teamlog.ErrChainFork):
 		return alarmf(seen, "chain fork against the head this witness co-signed: %v", err)
+	case err != nil:
+		return alarmf(seen, "chain check failed against the head this witness co-signed: %v", err)
 	}
 	next := make(map[[32]byte]chain.Ref, len(h.Chains))
 	for _, r := range h.Chains {

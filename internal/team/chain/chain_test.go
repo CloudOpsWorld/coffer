@@ -200,7 +200,7 @@ func TestFilterRoundTrip(t *testing.T) {
 // between teams.
 func TestLogChainID(t *testing.T) {
 	a, b := [16]byte{1}, [16]byte{2}
-	if LogChainID(a) != sha256.Sum256(append([]byte("coffer chain log"), a[:]...)) {
+	if LogChainID(a) != sha256.Sum256(append([]byte("coffer chain log\x00"), a[:]...)) {
 		t.Fatal("not SHA-256(label ‖ team)")
 	}
 	if LogChainID(a) != LogChainID(a) || LogChainID(a) == LogChainID(b) {

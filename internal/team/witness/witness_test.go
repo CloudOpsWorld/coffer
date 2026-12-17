@@ -1374,6 +1374,27 @@ func TestWitnessChainForkAlarms(t *testing.T) {
 	}
 }
 
+// TestWitnessChainOtherGrowthError (N2): a growth check error that is
+// neither a rollback nor a fork raises the alarm with a generic reason,
+// never "chain fork".
+func TestWitnessChainOtherGrowthError(t *testing.T) {
+	wk := newKey(t)
+	tm := newTeam(t, 1, pubOf(wk))
+	w := openWitness(t, t.TempDir(), wk, tm)
+	f := newFake(t, tm)
+	f.chain = chainLeaves("chain", 2)
+	if err := step(t, w, f); err != nil || len(f.cosigs) != 1 {
+		t.Fatalf("size 2: %v, %d co-signatures", err, len(f.cosigs))
+	}
+	defer func(g func(prev, next teamlog.TreeHead) error) { checkChainGrowth = g }(checkChainGrowth)
+	checkChainGrowth = func(prev, next teamlog.TreeHead) error { return errors.New("injected") }
+	err := step(t, w, f)
+	requireAlarm(t, err, f, w, 1, wk, "chain check failed")
+	if strings.Contains(err.Error(), "chain fork") {
+		t.Fatalf("alarm %q says chain fork", err)
+	}
+}
+
 // TestWitnessChainGrowsFake: against the scripted server, the chain grows
 // 0 -> 2 -> 5 with the log unchanged; the witness asks for a consistency
 // proof only from a non-empty chain and co-signs each head.
