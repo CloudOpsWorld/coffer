@@ -989,6 +989,10 @@ func (c *Client) ForgetChanges(n int) {
 // keeps failing: the oldest are kept, the newer only counted.
 const MaxPendingChanges = 4096
 
+// pendingChangesCap is MaxPendingChanges; SetPendingChangesCapForTest
+// (testhooks) lowers it for other packages' tests.
+var pendingChangesCap = MaxPendingChanges
+
 // DroppedChanges is how many changes were not kept past
 // MaxPendingChanges since the agent last forgot them
 // (ForgetDroppedChanges): it audits the count in one line.
@@ -1009,7 +1013,7 @@ func (c *Client) ForgetDroppedChanges(n int) {
 // addChangesLocked keeps lines for the agent's audit, up to
 // MaxPendingChanges, and counts the rest. c.mu held.
 func (c *Client) addChangesLocked(lines []string) {
-	room := max(0, MaxPendingChanges-len(c.pendChanges))
+	room := max(0, pendingChangesCap-len(c.pendChanges))
 	keep := min(room, len(lines))
 	c.pendChanges = append(c.pendChanges, lines[:keep]...)
 	c.pendDropped += len(lines) - keep

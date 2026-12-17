@@ -270,7 +270,7 @@ func TestTeamPreviewNotCut(t *testing.T) {
 		t.Fatalf("the description (%d runes) %q: want it whole, with %s", n, words, fp)
 	}
 	a := promptPreview("i", "r", []string{"member fingerprint: " + fp})
-	b := promptPreview("i", "r", []string{"member fingerprint: " + strings.Replace(fp, fp[:1], "Z", 1)})
+	b := promptPreview("i", "r", []string{"member fingerprint: " + otherFirst(fp)})
 	if a.Digest == b.Digest {
 		t.Fatal("the digest does not bind the fingerprint")
 	}
@@ -384,4 +384,14 @@ func TestCosignPreviewSignatures(t *testing.T) {
 	if !w.session("alice").c.State().InGroup(g, carol) {
 		t.Fatal("carol not added")
 	}
+}
+
+// otherFirst returns s with its first byte replaced by one that always
+// differs from it, so the result never equals s.
+func otherFirst(s string) string {
+	c := byte('A')
+	if s[0] == c {
+		c = 'B'
+	}
+	return string(c) + s[1:]
 }

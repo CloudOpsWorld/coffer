@@ -514,8 +514,6 @@ func TestReceiptMissingKeptUntilForgotten(t *testing.T) {
 	}
 }
 
-// TestReceiptsBounded: past MaxReceipts the oldest receipts are dropped,
-// the newest MaxReceipts kept, and the drop is reported once.
 // TestPendingChangesBounded (fix round 2): while the agent's audit keeps
 // failing, at most MaxPendingChanges changes are kept, the oldest; the
 // newer are counted until the agent forgets the count.
@@ -556,6 +554,8 @@ func TestPendingChangesBounded(t *testing.T) {
 	}
 }
 
+// TestReceiptsBounded: past MaxReceipts the oldest receipts are dropped,
+// the newest MaxReceipts kept, and the drop is reported once.
 func TestReceiptsBounded(t *testing.T) {
 	var events []Event
 	id, err := identity.New([16]byte{1})
