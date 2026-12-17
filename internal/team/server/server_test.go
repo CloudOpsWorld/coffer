@@ -1285,7 +1285,7 @@ func TestPutVersionChecksW(t *testing.T) {
 	// GetVersion: a scope member reads it, a member of another scope does not.
 	f.ok(f.sess(f.f1), proto.TypePutVersion, f.putReq(b, nil))
 	resp := f.ok(f.sess(f.m1), proto.TypeGetVersion, proto.GetVersion{ItemID: ver.ItemID}.Marshal())
-	if b, _ := proto.UnmarshalBlob(resp, proto.MaxFrame); !bytes.Equal(b.Data, sv.Marshal()) || bytes.Contains(resp, ver.W) {
+	if vr, err := proto.UnmarshalVersionResp(resp); err != nil || !bytes.Equal(vr.Signed, sv.Marshal()) || bytes.Contains(resp, ver.W) {
 		t.Fatal("GetVersion")
 	}
 	f.addMember(f.m3, "m3", "eng")

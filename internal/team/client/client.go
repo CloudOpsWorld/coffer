@@ -1552,18 +1552,18 @@ func (s *session) getVersionWith(item [16]byte, v uint64, extra map[[32]byte]ide
 		}
 		return items.Version{}, nil, err
 	}
-	bl, err := proto.UnmarshalBlob(b, items.MaxSignedVersion)
+	vr, err := proto.UnmarshalVersionResp(b)
 	if err != nil {
 		return items.Version{}, nil, err
 	}
-	ver, err := c.verifyVersionWith(bl.Data, extra)
+	ver, err := c.verifyVersionWith(vr.Signed, extra)
 	if err != nil {
 		return items.Version{}, nil, err
 	}
 	if ver.ItemID != item || v != 0 && ver.V != v {
 		return items.Version{}, nil, fmt.Errorf("%w: the server returned another version", ErrRefused)
 	}
-	return ver, bl.Data, nil
+	return ver, vr.Signed, nil
 }
 
 // Version fetches and verifies the current version of an item.
@@ -1700,7 +1700,11 @@ func (c *Client) putOnce(ctx context.Context, scope, name string, tier items.Tie
 		if err != nil {
 			return err
 		}
-		_, err = s.call(proto.TypePutVersion, req.Marshal())
+		resp, err := s.call(proto.TypePutVersion, req.Marshal())
+		if err != nil {
+			return err
+		}
+		_, err = proto.UnmarshalIndex(resp) // the version's chain record (P6-6)
 		return err
 	})
 	if err == nil {
@@ -2776,7 +2780,11 @@ func (c *Client) PostAudit(ctx context.Context, ev AuditEvent) error {
 		return err
 	}
 	return c.do(ctx, func(ss *session) error {
-		_, err := ss.call(proto.TypePostAudit, proto.Blob{Data: s.Marshal()}.Marshal())
+		resp, err := ss.call(proto.TypePostAudit, proto.Blob{Data: s.Marshal()}.Marshal())
+		if err != nil {
+			return err
+		}
+		_, err = proto.UnmarshalIndex(resp) // the event's chain record (P6-6)
 		return err
 	})
 }

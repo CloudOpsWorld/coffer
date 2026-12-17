@@ -1,12 +1,18 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"reflect"
+	"slices"
 	"testing"
 	"time"
 
 	"coffer/internal/team/chain"
+	"coffer/internal/team/identity"
+	"coffer/internal/team/items"
 	"coffer/internal/team/merkle"
 	"coffer/internal/team/proto"
 	"coffer/internal/team/teamlog"
@@ -129,7 +135,7 @@ func TestWitnessChainGrows(t *testing.T) {
 }
 
 // TestChainProofs: a member gets a consistency proof between two sizes of
-// the chain; indices (records) are refused in this version; another
+// the chain, and a record it may read (TestChainProofsAccess); another
 // shard, a size past the chain and an old size above the size are not
 // found; a stranger may not ask.
 func TestChainProofs(t *testing.T) {
@@ -147,7 +153,9 @@ func TestChainProofs(t *testing.T) {
 	if pr, err := proto.UnmarshalChainProofs(f.ok(m, proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.logChain(), Size: 5}.Marshal())); err != nil || len(pr.Consistency) != 0 {
 		t.Fatalf("old size 0: %v %+v", err, pr)
 	}
-	f.refused(m, proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.logChain(), Size: 5, Indices: []uint64{1}}.Marshal(), proto.CodeRefused)
+	if pr, err := proto.UnmarshalChainProofs(f.ok(m, proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.logChain(), Size: 5, Indices: []uint64{1}}.Marshal())); err != nil || len(pr.Records) != 1 {
+		t.Fatalf("a version record of the member's scope: %v %+v", err, pr)
+	}
 	for _, r := range []proto.ChainProofsReq{
 		{Shard: [32]byte{1}, Size: 5, OldSize: 2},
 		{Shard: f.logChain(), Size: 6, OldSize: 2},
@@ -186,3 +194,364 @@ func TestOutgoingWitnessChainCapped(t *testing.T) {
 
 // logChain is the id of the team's log chain (chain.LogChainID).
 func (f *fx) logChain() [32]byte { return chain.LogChainID(f.st.TeamID) }
+
+// chainRecs decodes f's chain records from index from on.
+func (f *fx) chainRecs(from uint64) []chain.Record {
+	f.t.Helper()
+	var out []chain.Record
+	for i := from; i < f.s.ChainLen(); i++ {
+		b, err := f.s.st.ChainRecord(i)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		r, err := chain.Unmarshal(b)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// kinds lists the kinds of rs.
+func kinds(rs []chain.Record) []chain.Kind {
+	out := make([]chain.Kind, len(rs))
+	for i, r := range rs {
+		out[i] = r.Kind
+	}
+	return out
+}
+
+// actionFlow runs one grant's life on f's team: f1 stores a version of
+// item in ops, m1 posts a request for it, f2 approves (which completes the
+// grant), m1 fetches W, f2 revokes the grant and m1 posts an audit event.
+// It returns the version, the signed request, approval and event, the
+// grant id and the indices PutVersion and PostAudit answered.
+type flow struct {
+	ver              items.Built
+	req, app, ev     []byte
+	grant            [16]byte
+	verIdx, eventIdx uint64
+}
+
+func (f *fx) actionFlow(item [16]byte) flow {
+	f.t.Helper()
+	var fl flow
+	fl.ver = f.newVersion(item, "ops", 1, items.TierSensitive, []byte("secret content"), f.f1)
+	ix, err := proto.UnmarshalIndex(f.ok(f.sess(f.f1), proto.TypePutVersion, f.putReq(fl.ver, nil)))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	fl.verIdx = ix.Index
+	r := items.Request{RequestID: [16]byte{0x77, item[0]}, ItemID: item, Want: time.Hour}
+	envs, err := items.SealRequestReason(f.s.cur, testTeam, "ops", kid(f.m1), &r, "deploy")
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	req, err := items.NewRequest(f.m1, r)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	fl.req = req.Marshal()
+	f.ok(f.sess(f.m1), proto.TypePostRequest, proto.Reasoned{Signed: fl.req, Envelopes: envs}.Marshal())
+	app, aenvs, g := f.mkApprovalFor(fl.ver, f.f2, f.m1, r.RequestID, f.clk.Now().Add(-time.Minute).Unix(), 0, items.RightsUse, time.Hour)
+	fl.app, fl.grant = app.Marshal(), g
+	f.ok(f.sess(f.f2), proto.TypePostApproval, postBody(app, aenvs))
+	if _, perr := f.fetchW(f.m1, g); perr != nil {
+		f.t.Fatal(perr)
+	}
+	f.ok(f.sess(f.f2), proto.TypeRevoke, proto.GrantID{ID: g}.Marshal())
+	fl.ev = wire.Sign(f.m1.Sign, proto.DomainAudit, []byte("grant used")).Marshal()
+	if ix, err = proto.UnmarshalIndex(f.ok(f.sess(f.m1), proto.TypePostAudit, proto.Blob{Data: fl.ev}.Marshal())); err != nil {
+		f.t.Fatal(err)
+	}
+	fl.eventIdx = ix.Index
+	return fl
+}
+
+// TestChainRecordsActions (P6-4): one grant's life leaves one record per
+// action, in order, each with its actor, subject, item, version and grant,
+// a digest of the signed object it carried, and that object as its body
+// where the table says so; PutVersion and PostAudit answer their record's
+// index.
+func TestChainRecordsActions(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	start := f.s.ChainLen()
+	item := [16]byte{0x61}
+	fl := f.actionFlow(item)
+	rs := f.chainRecs(start)
+	want := []chain.Kind{chain.KindVersion, chain.KindRequest, chain.KindApproval, chain.KindGrant, chain.KindRelease, chain.KindRevoke, chain.KindEvent}
+	if !slices.Equal(kinds(rs), want) {
+		t.Fatalf("kinds %v, want %v", kinds(rs), want)
+	}
+	if fl.verIdx != start || fl.eventIdx != start+6 {
+		t.Fatalf("answered indices %d and %d", fl.verIdx, fl.eventIdx)
+	}
+	m1, f1, f2 := kid(f.m1), kid(f.f1), kid(f.f2)
+	sum := func(b []byte) [32]byte { return sha256.Sum256(b) }
+	for i, c := range []struct {
+		actor, subject [32]byte
+		scope          string
+		item           [16]byte
+		v              uint64
+		grant          [16]byte
+		digest         [32]byte
+		body           []byte
+	}{
+		{f1, [32]byte{}, "ops", item, 1, [16]byte{}, sum(fl.ver.Signed.Marshal()), nil},
+		{m1, m1, "ops", item, 1, [16]byte{}, sum(fl.req), fl.req},
+		{f2, m1, "ops", item, 1, fl.grant, sum(fl.app), fl.app},
+		{f.s.nodeID, m1, "ops", item, 1, fl.grant, [32]byte{}, nil},
+		{m1, m1, "ops", item, 1, fl.grant, [32]byte{}, nil},
+		{f2, m1, "ops", item, 1, fl.grant, [32]byte{}, nil},
+		{m1, [32]byte{}, "", [16]byte{}, 0, [16]byte{}, sum(fl.ev), fl.ev},
+	} {
+		r := rs[i]
+		if r.Actor != c.actor || r.Subject != c.subject || r.Scope != c.scope || r.Item != c.item || r.V != c.v ||
+			r.Grant != c.grant || r.Digest != c.digest || !bytes.Equal(r.Body, c.body) || r.Time != f.clk.Now().Unix() {
+			t.Errorf("record %d (%v): %+v", i, r.Kind, r)
+		}
+	}
+}
+
+// TestChainRecordFailRefuses: when the release record cannot be written,
+// fetchW answers CodeInternal with no sealed W, the use stays counted
+// (fail closed) and nothing is added to the chain; a retry after the
+// failure clears works (an unlimited grant, F28).
+func TestChainRecordFailRefuses(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	ver := f.putItem([16]byte{0x62}, "ops", items.TierSensitive)
+	_, g := f.approve(ver, f.f2, f.m1, 0, items.RightsUse, time.Hour)
+	n := f.s.ChainLen()
+	storeFail = func(op string) bool { return op == "chain" }
+	resp, perr, _ := call(t, f.s, f.sess(f.m1), proto.TypeFetchW, proto.GrantID{ID: g}.Marshal())
+	storeFail = nil
+	if perr == nil || perr.Code != proto.CodeInternal || resp != nil {
+		t.Fatalf("fetch with the chain failing: %v, %d response bytes", perr, len(resp))
+	}
+	if gr := must(f.s.st.Grant(g)); gr.Uses != 1 {
+		t.Fatalf("uses %d after the refused fetch, want 1", gr.Uses)
+	}
+	if f.s.ChainLen() != n {
+		t.Fatal("a record was added although its write failed")
+	}
+	if _, perr := f.fetchW(f.m1, g); perr != nil {
+		t.Fatalf("retry: %v", perr)
+	}
+	if gr := must(f.s.st.Grant(g)); gr.Uses != 2 {
+		t.Fatalf("uses %d after the retry", gr.Uses)
+	}
+	if rs := f.chainRecs(n); len(rs) != 1 || rs[0].Kind != chain.KindRelease || rs[0].Grant != g {
+		t.Fatalf("records after the retry: %+v", rs)
+	}
+}
+
+// TestRevokeActor (F26): an admin's revocation records that admin as
+// Actor; a P3-19 revocation by tickGroups records the server's node id.
+func TestRevokeActor(t *testing.T) {
+	t.Run("admin", func(t *testing.T) {
+		f := newFx(t)
+		f.team()
+		ver := f.putItem([16]byte{0x63}, "ops", items.TierSensitive)
+		_, g := f.approve(ver, f.f2, f.m1, 0, items.RightsUse, time.Hour)
+		n := f.s.ChainLen()
+		f.ok(f.sess(f.f2), proto.TypeRevoke, proto.GrantID{ID: g}.Marshal())
+		rs := f.chainRecs(n)
+		if len(rs) != 1 || rs[0].Kind != chain.KindRevoke || rs[0].Actor != kid(f.f2) || rs[0].Subject != kid(f.m1) || rs[0].Grant != g {
+			t.Fatalf("records %+v", rs)
+		}
+	})
+	t.Run("P3-19", func(t *testing.T) {
+		f, ver, _ := groupFx(t, 1, false)
+		k0, _ := f.firstKey(f.m1, oncall, f.m1, f.m2)
+		a := f.groupGrant(ver, f.m1, k0, 0)
+		m5, m6 := f.m5(), f.m6()
+		f.addMember(m5, "m5", "ops")
+		f.addMember(m6, "m6", "ops")
+		n := f.s.ChainLen()
+		f.groupMembers(oncall, []*identity.Identity{m5, m6}, []*identity.Identity{f.m1, f.m2})
+		f.s.tick(f.clk.Add(time.Second))
+		var got []chain.Record
+		for _, r := range f.chainRecs(n) {
+			if r.Kind == chain.KindRevoke {
+				got = append(got, r)
+			}
+		}
+		if len(got) != 1 || got[0].Actor != f.s.nodeID || got[0].Subject != kid(f.m1) || got[0].Grant != a {
+			t.Fatalf("revocation records %+v", got)
+		}
+	})
+}
+
+// TestChainCrashBetweenRecordAndResponse (Review Focus 1): the server
+// stops after the release record is written and before it answers.
+// Reopened, the chain holds the record and Releases the release, and the
+// witness that co-signed the chain before co-signs the next head, which
+// covers the record, with no alarm.
+func TestChainCrashBetweenRecordAndResponse(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	ver := f.putItem([16]byte{0x64}, "ops", items.TierSensitive)
+	_, g := f.approve(ver, f.f2, f.m1, 0, items.RightsUse, time.Hour)
+	f.s.tick(f.clk.Add(RepublishAfter))
+	if !f.cosign(f.wit) {
+		t.Fatal("head before the crash")
+	}
+	before := f.published().Head.Chains[0].Size
+	if before == 0 {
+		t.Fatal("the co-signed head covers no record")
+	}
+	storeFail = func(op string) bool { return op == "chain-written" }
+	_, perr, _ := call(t, f.s, f.sess(f.m1), proto.TypeFetchW, proto.GrantID{ID: g}.Marshal())
+	storeFail = nil
+	if perr == nil || perr.Code != proto.CodeInternal {
+		t.Fatalf("fetch: %v", perr)
+	}
+	leaves := f.s.st.ChainLeaves()
+	f.reopen()
+	rs := f.chainRecs(0)
+	if uint64(len(rs)) != uint64(len(leaves)) || rs[len(rs)-1].Kind != chain.KindRelease || rs[len(rs)-1].Grant != g {
+		t.Fatalf("chain after the restart: %v", kinds(rs))
+	}
+	if rel, err := f.s.st.Releases(g); err != nil || len(rel) != 1 {
+		t.Fatalf("releases after the restart: %v %d", err, len(rel))
+	}
+	f.s.tick(f.clk.Add(RepublishAfter))
+	want := chain.Ref{Shard: f.logChain(), Size: uint64(len(leaves)), Root: merkle.Root(leaves)}
+	if c := f.s.cand; c == nil || len(c.ch.Head.Chains) != 1 || c.ch.Head.Chains[0] != want {
+		t.Fatal("the next candidate does not cover the record")
+	}
+	if !f.cosign(f.wit) {
+		t.Fatal("the witness did not co-sign the head after the restart")
+	}
+}
+
+// chainRead is the indices of id's ChainProofs answer for indices at the
+// chain's size now, each proof checked against the chain's root.
+func (f *fx) chainRead(ss *session, indices ...uint64) []uint64 {
+	f.t.Helper()
+	leaves := f.s.st.ChainLeaves()
+	size := uint64(len(leaves))
+	pr, err := proto.UnmarshalChainProofs(f.ok(ss, proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.logChain(), Size: size, Indices: indices}.Marshal()))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	var out []uint64
+	for _, l := range pr.Records {
+		if err := merkle.VerifyInclusion(l.Index, size, chain.LeafHash(l.Leaf), l.Proof, merkle.Root(leaves)); err != nil {
+			f.t.Fatalf("record %d: %v", l.Index, err)
+		}
+		out = append(out, l.Index)
+	}
+	return out
+}
+
+// TestChainProofsAccess (P6-7 as amended, F2, F27): a member reads its own
+// event and the version records of its scope's items; another member's
+// event, an index past the chain and a version of another scope are left
+// out and the request still succeeds; so are an alert, a setting and a
+// flag record naming it, and another member's bad-wrap report (its own it
+// reads). A scope admin reads every record of its scope, a team admin
+// every record; a witness gets CodeRefused.
+func TestChainProofsAccess(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	m1, m2 := kid(f.m1), kid(f.m2)
+	ix := func(b []byte) uint64 {
+		i, err := proto.UnmarshalIndex(b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return i.Index
+	}
+	opsV := ix(f.ok(f.sess(f.f1), proto.TypePutVersion, f.putReq(f.newVersion([16]byte{0x65}, "ops", 1, items.TierStandard, []byte("x"), f.f1), nil)))
+	engV := ix(f.ok(f.sess(f.f1), proto.TypePutVersion, f.putReq(f.newVersion([16]byte{0x66}, "eng", 1, items.TierStandard, []byte("x"), f.f1), nil)))
+	ev1 := ix(f.ok(f.sess(f.m1), proto.TypePostAudit, proto.Blob{Data: wire.Sign(f.m1.Sign, proto.DomainAudit, []byte("e1")).Marshal()}.Marshal()))
+	ev2 := ix(f.ok(f.sess(f.m2), proto.TypePostAudit, proto.Blob{Data: wire.Sign(f.m2.Sign, proto.DomainAudit, []byte("e2")).Marshal()}.Marshal()))
+	at := f.clk.Now().Unix()
+	alert := f.s.AppendChainForTest(chain.Record{Kind: chain.KindAlert, Time: at, Actor: f.s.nodeID, Subject: m1, Scope: "ops"})
+	setting := f.s.AppendChainForTest(chain.Record{Kind: chain.KindSetting, Time: at, Actor: kid(f.f1), Subject: m1, Scope: "ops"})
+	flag := f.s.AppendChainForTest(chain.Record{Kind: chain.KindFlag, Time: at, Actor: f.s.nodeID, Subject: m1, Scope: "ops"})
+	bad2 := f.s.AppendChainForTest(chain.Record{Kind: chain.KindBadReport, Time: at, Actor: m2, Subject: m1, Scope: "ops"})
+	bad1 := f.s.AppendChainForTest(chain.Record{Kind: chain.KindBadReport, Time: at, Actor: m1, Scope: "ops"})
+	all := []uint64{ev1, opsV, ev2, f.s.ChainLen() + 5, engV, alert, setting, flag, bad2, bad1}
+
+	if got, want := f.chainRead(f.sess(f.m1), all...), []uint64{ev1, opsV, bad1}; !slices.Equal(got, want) {
+		t.Fatalf("member reads %v, want %v", got, want)
+	}
+	f.scopeAdmin(f.m2, "ops", true)
+	if got, want := f.chainRead(f.sess(f.m2), all...), []uint64{opsV, ev2, alert, setting, flag, bad2, bad1}; !slices.Equal(got, want) {
+		t.Fatalf("scope admin reads %v, want %v", got, want)
+	}
+	if got, want := f.chainRead(f.sess(f.f1), all...), []uint64{ev1, opsV, ev2, engV, alert, setting, flag, bad2, bad1}; !slices.Equal(got, want) {
+		t.Fatalf("team admin reads %v, want %v", got, want)
+	}
+	f.refused(newSession(f.wit.pub), proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.logChain(), Size: f.s.ChainLen(), Indices: []uint64{opsV}}.Marshal(), proto.CodeRefused)
+}
+
+// TestVersionRespChain (P6-6): GetVersion answers the chain index of the
+// version's record, whose leaf is a KindVersion record of the same item
+// and version with the digest of the signed version. A version stored
+// while its record could not be written is recorded when it is read.
+func TestVersionRespChain(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	item := [16]byte{0x67}
+	f.putItem(item, "ops", items.TierStandard)
+	f.ok(f.sess(f.f1), proto.TypePutVersion, f.putReq(f.newVersion(item, "ops", 2, items.TierStandard, []byte("two"), f.f1), nil))
+	check := func(v, wantV uint64) uint64 {
+		t.Helper()
+		vr, err := proto.UnmarshalVersionResp(f.ok(f.sess(f.m1), proto.TypeGetVersion, proto.GetVersion{ItemID: item, V: v}.Marshal()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := f.s.st.ChainRecord(vr.Chain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := chain.Unmarshal(b)
+		if err != nil || r.Kind != chain.KindVersion || r.Item != item || r.V != wantV || r.Digest != sha256.Sum256(vr.Signed) {
+			t.Fatalf("V %d: record %d is %+v (%v)", v, vr.Chain, r, err)
+		}
+		return vr.Chain
+	}
+	check(1, 1)
+	check(0, 2)
+	// Version 3 is stored but its record fails: the put is refused, and
+	// the first read records it.
+	storeFail = func(op string) bool { return op == "chain" }
+	f.refused(f.sess(f.f1), proto.TypePutVersion, f.putReq(f.newVersion(item, "ops", 3, items.TierStandard, []byte("three"), f.f1), nil), proto.CodeInternal)
+	storeFail = nil
+	if f.s.st.CurrentV(item) != 3 {
+		t.Fatal("version 3 not stored")
+	}
+	n := f.s.ChainLen()
+	if i := check(0, 3); i != n {
+		t.Fatalf("version 3 read as record %d, want a new record %d", i, n)
+	}
+	if i := check(3, 3); i != n || f.s.ChainLen() != n+1 {
+		t.Fatal("the second read recorded it again")
+	}
+}
+
+// TestChainIndexesReload: the chain's indexes rebuilt at load equal those
+// built live.
+func TestChainIndexesReload(t *testing.T) {
+	f := newFx(t)
+	f.team()
+	f.actionFlow([16]byte{0x68})
+	f.actionFlow([16]byte{0x69})
+	f.s.AppendChainForTest(chain.Record{Kind: chain.KindAlert, Time: f.clk.Now().Unix(), Actor: f.s.nodeID})
+	f.s.mu.Lock()
+	live := f.s.chainIdx
+	f.s.mu.Unlock()
+	if len(live.byItem) != 2 || len(live.byMember) == 0 || len(live.byScope) != 2 || len(live.byVersion) != 2 {
+		t.Fatalf("live indexes %+v", live)
+	}
+	f.reopen()
+	if !reflect.DeepEqual(live, f.s.chainIdx) {
+		t.Fatalf("reloaded indexes differ:\n%+v\n%+v", live, f.s.chainIdx)
+	}
+}

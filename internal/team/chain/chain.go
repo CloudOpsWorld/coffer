@@ -313,7 +313,8 @@ func (f Filter) Marshal() []byte {
 }
 
 // UnmarshalFilter strictly decodes a Filter; a By other than the three
-// above is refused.
+// above is refused, and so is ByMember with a zero Member, which would
+// match every record with no subject.
 func UnmarshalFilter(b []byte) (Filter, error) {
 	d := wire.NewDec(b, maxFilter)
 	var f Filter
@@ -327,6 +328,9 @@ func UnmarshalFilter(b []byte) (Filter, error) {
 	}
 	if f.By < ByItem || f.By > ByScope {
 		return Filter{}, fmt.Errorf("%w: by %d", ErrFilter, f.By)
+	}
+	if f.By == ByMember && f.Member == ([32]byte{}) {
+		return Filter{}, fmt.Errorf("%w: no member", ErrFilter)
 	}
 	return f, nil
 }

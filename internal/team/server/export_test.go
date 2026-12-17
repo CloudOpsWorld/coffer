@@ -90,9 +90,10 @@ func PutGroupKeyForTest(t testing.TB, s *Server, group [16]byte, rekey uint32, c
 	return k
 }
 
-// AppendChainForTest appends r to s's chain, in the store and in
-// s.chainLeaves under s.mu, and returns its index (F11). Task 3's record
-// replaces it in the production paths.
+// AppendChainForTest appends r to s's chain, in the store, in
+// s.chainLeaves and in the chain's index under s.mu, and returns its index
+// (F11). Unlike record it keeps r.Time and has no failure hook; the
+// production paths use record.
 func (s *Server) AppendChainForTest(r chain.Record) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -102,5 +103,6 @@ func (s *Server) AppendChainForTest(r chain.Record) uint64 {
 		panic(err)
 	}
 	s.chainLeaves = append(s.chainLeaves, chain.LeafHash(rec))
+	s.chainIdx.add(i, r)
 	return i
 }

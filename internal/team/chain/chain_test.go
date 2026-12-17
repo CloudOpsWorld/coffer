@@ -182,12 +182,17 @@ func TestFilterRoundTrip(t *testing.T) {
 	if err != nil || got != f {
 		t.Fatalf("%+v %v", got, err)
 	}
+	if _, err := UnmarshalFilter(Filter{By: ByMember, Member: [32]byte{2}}.Marshal()); err != nil {
+		t.Fatal("a member filter refused")
+	}
 	for name, bad := range map[string][]byte{
 		"by 0":      Filter{}.Marshal(),
 		"by 4":      Filter{By: 4}.Marshal(),
 		"trailing":  append(b, 0),
 		"truncated": b[:len(b)-1],
 		"scope 129": Filter{By: ByScope, Scope: strings.Repeat("s", MaxScope+1)}.Marshal(),
+		// A zero member would match every record with no subject.
+		"by member, zero member": Filter{By: ByMember, Item: [16]byte{1}}.Marshal(),
 	} {
 		if _, err := UnmarshalFilter(bad); err == nil {
 			t.Errorf("%s accepted", name)

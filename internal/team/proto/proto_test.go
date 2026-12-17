@@ -71,6 +71,7 @@ func TestRoundTrips(t *testing.T) {
 			func(b []byte) (any, error) { return UnmarshalGrantView(b) }},
 		{PendingGrantList{Grants: []PendingGrant{{ID: [16]byte{1}, Group: [16]byte{7}, Approvals: 1}}}, func(b []byte) (any, error) { return UnmarshalPendingGrants(b) }},
 		{ChainProofsReq{Shard: [32]byte{1}, Size: 9, OldSize: 3, Indices: []uint64{1, 2}}, func(b []byte) (any, error) { return UnmarshalChainProofsReq(b) }},
+		{VersionResp{Signed: []byte("signed version"), Chain: 7}, func(b []byte) (any, error) { return UnmarshalVersionResp(b) }},
 		{ChainProofs{Consistency: [][32]byte{{3}}, Records: []ChainLeaf{{Index: 1, Leaf: []byte("rec"), Proof: [][32]byte{{4}, {5}}}, {Index: 2, Leaf: []byte("r2"), Proof: [][32]byte{}}}},
 			func(b []byte) (any, error) { return UnmarshalChainProofs(b) }},
 	}
@@ -467,4 +468,27 @@ func TestChainProofsCaps(t *testing.T) {
 	if n, _ := MaxBody(TypeCoSign); n < len(Blob{Data: ch.Server.Marshal()}.Marshal()) {
 		t.Fatal("co-sign request cap too small for the largest head")
 	}
+}
+
+// TestVersionRespStrict: VersionResp refuses an empty version, one over
+// items.MaxSignedVersion, a missing index and trailing bytes.
+func TestVersionRespStrict(t *testing.T) {
+	b := VersionResp{Signed: []byte("v"), Chain: 3}.Marshal()
+	for name, in := range map[string][]byte{
+		"empty version": VersionResp{Chain: 3}.Marshal(),
+		"too large":     VersionResp{Signed: make([]byte, items.MaxSignedVersion+1)}.Marshal(),
+		"no index":      b[:len(b)-1],
+		"trailing":      append(b, 0),
+	} {
+		if _, err := UnmarshalVersionResp(in); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	if r, err := UnmarshalVersionResp(VersionResp{Signed: make([]byte, items.MaxSignedVersion), Chain: 1}.Marshal()); err != nil || r.Chain != 1 {
+		t.Fatalf("largest version: %v", err)
+	}
+}
+
+func FuzzUnmarshalVersionResp(f *testing.F) {
+	fuzzRoundTrip(f, [][]byte{VersionResp{Signed: []byte("signed version"), Chain: 7}.Marshal(), nil}, UnmarshalVersionResp)
 }

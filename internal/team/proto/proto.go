@@ -300,7 +300,8 @@ func UnmarshalAppendLog(b []byte) (AppendLog, error) {
 	return AppendLog{Entry: b}, nil
 }
 
-// Index is the AppendLog response: the entry's position.
+// Index is the AppendLog response (the entry's position) and the PutVersion
+// and PostAudit response (the chain index of the action's record, P6-6).
 type Index struct{ Index uint64 }
 
 func (r Index) Marshal() []byte { var e wire.Enc; e.U64(r.Index); return e.Out() }
@@ -675,8 +676,38 @@ func UnmarshalGetVersion(b []byte) (GetVersion, error) {
 	return r, d.Done()
 }
 
-// Blob is a response carrying one signed object (GetVersion), or a request
-// carrying one (PostRequest, PostApproval, PostAudit, CoSign).
+// VersionResp is the GetVersion response: the signed version and the chain
+// index of its KindVersion record (P6-6), a receipt the client checks
+// once a head covers it.
+type VersionResp struct {
+	Signed []byte
+	Chain  uint64
+}
+
+// Marshal is Bytes(signed) ‖ U64 chain.
+func (r VersionResp) Marshal() []byte {
+	var e wire.Enc
+	e.Bytes(r.Signed)
+	e.U64(r.Chain)
+	return e.Out()
+}
+
+// UnmarshalVersionResp strictly decodes a VersionResp: a non-empty signed
+// version of at most items.MaxSignedVersion bytes, then the index.
+func UnmarshalVersionResp(b []byte) (VersionResp, error) {
+	d := wire.NewDec(b, 4+items.MaxSignedVersion+8)
+	r := VersionResp{Signed: d.Bytes(items.MaxSignedVersion), Chain: d.U64()}
+	if err := d.Done(); err != nil {
+		return VersionResp{}, err
+	}
+	if len(r.Signed) == 0 {
+		return VersionResp{}, wire.ErrTruncated
+	}
+	return r, nil
+}
+
+// Blob is a response carrying one signed object, or a request carrying one
+// (PostRequest, PostApproval, PostAudit, CoSign).
 type Blob struct{ Data []byte }
 
 func (r Blob) Marshal() []byte { var e wire.Enc; e.Bytes(r.Data); return e.Out() }

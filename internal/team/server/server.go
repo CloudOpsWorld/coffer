@@ -202,6 +202,8 @@ type Server struct {
 	// chainLeaves are the leaves of the server's shard chain (chain.go),
 	// loaded from the store and appended to only with it.
 	chainLeaves [][32]byte
+	// chainIdx indexes the chain's records (chain.go), rebuilt at load.
+	chainIdx chainIndex
 
 	view atomic.Pointer[peerView]
 	keys atomic.Pointer[[][]byte]
@@ -304,7 +306,9 @@ func (s *Server) load() error {
 		return fmt.Errorf("server: knock keys: %w (run init first)", err)
 	}
 	s.knock = ks
-	s.chainLeaves = s.st.ChainLeaves()
+	if err := s.loadChain(); err != nil {
+		return err
+	}
 	n := s.st.LogLen()
 	entries, err := s.st.LogRange(0, n)
 	if err != nil {
@@ -1028,7 +1032,7 @@ func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []b
 	case proto.TypeSync:
 		resp, perr = s.sync(ss, body)
 	case proto.TypePutVersion:
-		perr = s.putVersion(ss, body, now)
+		resp, perr = s.putVersion(ss, body, now)
 	case proto.TypeGetVersion:
 		resp, perr = s.getVersion(ss, body)
 	case proto.TypeGetShare:
@@ -1042,7 +1046,7 @@ func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []b
 	case proto.TypeFetchW:
 		resp, perr = s.fetchW(ss, body, now)
 	case proto.TypePostAudit:
-		perr = s.postAudit(ss, body)
+		resp, perr = s.postAudit(ss, body)
 	case proto.TypeInvite:
 		perr = s.invite(ss, body, now)
 	case proto.TypeInviteCancel:

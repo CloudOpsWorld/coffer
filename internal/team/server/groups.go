@@ -2,10 +2,12 @@ package server
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"slices"
 	"time"
 
+	"coffer/internal/team/chain"
 	"coffer/internal/team/groupkey"
 	"coffer/internal/team/items"
 	"coffer/internal/team/proto"
@@ -656,6 +658,11 @@ func (s *Server) putGroupKey(ss *session, body []byte, now time.Time) *proto.Err
 	if _, ok := s.keyJobFrom(grp, ss.id, now); !ok {
 		return proto.Errf(proto.CodeRefused, "put group key: only a member holding the group's latest key may re-key it")
 	}
+	// Recorded before it is stored: a key whose record fails is refused.
+	if _, perr := s.record(chain.Record{Kind: chain.KindGroupKey, Actor: ss.id, Scope: grp.Scope, Group: k.GroupID,
+		Digest: sha256.Sum256(b.Data)}); perr != nil {
+		return perr
+	}
 	rec := store.GroupKeyRec{Rekey: k.Rekey, KeyHash: k.Hash(), Signed: b.Data, Generator: ss.id, Started: now.Unix()}
 	switch err := s.st.PutGroupKey(k.GroupID, rec); {
 	case errors.Is(err, store.ErrExists), errors.Is(err, store.ErrConflict):
@@ -725,6 +732,19 @@ func (s *Server) putGroupWraps(ss *session, body []byte, now time.Time) *proto.E
 			return proto.Errf(proto.CodeRefused, "put wraps: two wraps for one member")
 		}
 		wraps[w.Member] = b
+	}
+	replay := true
+	for m := range wraps {
+		replay = replay && s.st.HasGroupWrap(r.Group, r.Rekey, m)
+	}
+	if replay {
+		return proto.Errf(proto.CodeConflict, "put wraps: every member in the batch is wrapped already")
+	}
+	// Recorded before they are stored: wraps whose record fails are
+	// refused.
+	if _, perr := s.record(chain.Record{Kind: chain.KindWraps, Actor: ss.id, Scope: grp.Scope, Group: r.Group,
+		Digest: sha256.Sum256(body)}); perr != nil {
+		return perr
 	}
 	// A failure after the batch file's rename leaves it stored and indexed
 	// (added > 0): the client retries, and tick checks the completion.
@@ -826,6 +846,12 @@ func (s *Server) putRewraps(ss *session, body []byte, now time.Time) *proto.Erro
 	ordered := make([][]byte, 0, len(ig.Approvals))
 	for _, a := range ig.Approvals {
 		ordered = append(ordered, by[a.Approver]) // one per approval: counted and distinct above
+	}
+	// Recorded before they are stored: re-wraps whose record fails are
+	// refused.
+	if _, perr := s.record(chain.Record{Kind: chain.KindRewraps, Actor: ss.id, Scope: grp.Scope, Item: g.ItemID,
+		V: g.V, Grant: g.ID, Group: g.Group, Digest: sha256.Sum256(body)}); perr != nil {
+		return perr
 	}
 	switch err := s.st.PutRewraps(g.ID, r.Rekey, ordered); {
 	case errors.Is(err, store.ErrExists):
@@ -942,7 +968,7 @@ func (s *Server) revokeOrphans(group [16]byte, rekey uint32, now time.Time) (ok 
 			now.Unix() >= g.NotAfter || s.st.CurrentV(g.ItemID) != g.V {
 			continue
 		}
-		if perr := s.revokeGrant(g); perr != nil {
+		if perr := s.revokeGrant(g, s.nodeID); perr != nil {
 			s.logf("group %x: revoke orphaned grant %x: %v", group[:4], g.ID[:4], perr)
 			ok = false
 		}
@@ -1028,7 +1054,7 @@ func (s *Server) tickGroups(now time.Time) {
 				if g.Revoked || now.Unix() >= g.NotAfter {
 					continue
 				}
-				if perr := s.revokeGrant(g); perr != nil {
+				if perr := s.revokeGrant(g, s.nodeID); perr != nil {
 					s.logf("group %x: revoke orphaned grant %x: %v", gid[:4], g.ID[:4], perr)
 				}
 			}
