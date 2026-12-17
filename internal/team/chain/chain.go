@@ -41,39 +41,43 @@ var (
 type Kind uint8
 
 const (
-	KindVersion   Kind = 1 + iota // a version was stored
-	KindRequest                   // a grant was requested
-	KindApproval                  // a grant was approved
-	KindGrant                     // a grant was completed
-	KindRelease                   // a grant's item was released
-	KindRevoke                    // a grant was revoked
-	KindDeny                      // a request was denied
-	KindEvent                     // a member's signed audit event
-	KindGroupKey                  // a group key was stored
-	KindWraps                     // wraps were stored
-	KindRewraps                   // re-wraps were stored
-	KindSetting                   // a setting changed
-	KindAlert                     // the server's own alert
-	KindFlag                      // the server's own flag
-	KindBadReport                 // a report the server refused
+	KindVersion    Kind = 1 + iota // a version was stored
+	KindRequest                    // a grant was requested
+	KindApproval                   // a grant was approved
+	KindGrant                      // a grant was completed
+	KindRelease                    // a grant's item was released
+	KindRevoke                     // a grant was revoked
+	KindDeny                       // a request was denied
+	KindEvent                      // a member's signed audit event
+	KindGroupKey                   // a group key was stored
+	KindWraps                      // wraps were stored
+	KindRewraps                    // re-wraps were stored
+	KindSetting                    // a setting changed
+	KindAlert                      // the server's own alert
+	KindFlag                       // the server's own flag
+	KindBadReport                  // a report the server refused
+	KindAlertBatch                 // the server's alerts about members, one batch per interval
+	KindFetch                      // a member's first fetch of a version
 )
 
 var kindNames = map[Kind]string{
-	KindVersion:   "version",
-	KindRequest:   "request",
-	KindApproval:  "approval",
-	KindGrant:     "grant",
-	KindRelease:   "release",
-	KindRevoke:    "revoke",
-	KindDeny:      "deny",
-	KindEvent:     "event",
-	KindGroupKey:  "group-key",
-	KindWraps:     "wraps",
-	KindRewraps:   "rewraps",
-	KindSetting:   "setting",
-	KindAlert:     "alert",
-	KindFlag:      "flag",
-	KindBadReport: "bad-report",
+	KindVersion:    "version",
+	KindRequest:    "request",
+	KindApproval:   "approval",
+	KindGrant:      "grant",
+	KindRelease:    "release",
+	KindRevoke:     "revoke",
+	KindDeny:       "deny",
+	KindEvent:      "event",
+	KindGroupKey:   "group-key",
+	KindWraps:      "wraps",
+	KindRewraps:    "rewraps",
+	KindSetting:    "setting",
+	KindAlert:      "alert",
+	KindFlag:       "flag",
+	KindBadReport:  "bad-report",
+	KindAlertBatch: "alert-batch",
+	KindFetch:      "fetch",
 }
 
 // Known reports whether k is a kind this version understands.

@@ -62,7 +62,7 @@ func TestRecordRefuses(t *testing.T) {
 	}
 	for name, mk := range map[string]func() []byte{
 		"kind 0":     func() []byte { r := good; r.Kind = 0; return r.Marshal() },
-		"kind 16":    func() []byte { r := good; r.Kind = 16; return r.Marshal() },
+		"kind 18":    func() []byte { r := good; r.Kind = KindFetch + 1; return r.Marshal() },
 		"scope 129":  func() []byte { r := good; r.Scope = strings.Repeat("s", MaxScope+1); return r.Marshal() },
 		"body 16K+1": func() []byte { r := good; r.Body = make([]byte, MaxBody+1); return r.Marshal() },
 		"trailing":   func() []byte { return append(good.Marshal(), 0) },
@@ -92,7 +92,7 @@ func TestRecordRefuses(t *testing.T) {
 	if _, err := Unmarshal(append(good.Marshal(), 0)); !errors.Is(err, wire.ErrTrailing) {
 		t.Errorf("trailing byte: %v", err)
 	}
-	if _, err := Unmarshal(func() []byte { r := good; r.Kind = 16; return r.Marshal() }()); !errors.Is(err, ErrKind) {
+	if _, err := Unmarshal(func() []byte { r := good; r.Kind = KindFetch + 1; return r.Marshal() }()); !errors.Is(err, ErrKind) {
 		t.Errorf("kind 16: %v", err)
 	}
 }

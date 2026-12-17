@@ -18,15 +18,15 @@ import (
 //     scope, and lists it with ItemInfo.Decoy to those who are;
 //   - a request for it, an approval of a grant of it to a non-admin, a
 //     release of its W and a fetch of its version by anyone who is not an
-//     admin of its scope each raise a decoy alert at once, never
-//     suppressed (noteDecoy), to the scope's admins and the team admins;
-//   - its KindVersion records are read by a member who is not an admin
-//     of its scope only once a decoy alert names that member for it
-//     (canRead, F2);
-//   - nothing else changes: the responses, their codes and their bytes
-//     are those of a normal item. The alert is raised after the response
-//     is written (handleFrame), so its chain record and mail writes do
-//     not lengthen the response either.
+//     admin of its scope each raise a decoy alert, never suppressed
+//     (noteDecoy), to the scope's admins and the team admins, sent with
+//     the next alert batch;
+//   - nothing else changes: the responses, their codes and their bytes,
+//     the chain records the use writes (canRead reads them as any item's)
+//     and the server's work at the use are those of a normal item. The
+//     alert waits for the next alert batch (batch.go), written every
+//     interval whatever happened; a crash before it re-derives the alert
+//     from the use's own record at load (rederiveDecoys).
 //
 // A mark follows its item's current scope (T6-5): the scope of the
 // item's current version, re-read when a version is stored.
@@ -88,13 +88,20 @@ func (s *Server) moveDecoy(item [16]byte, scope string) {
 // with s.mu held.
 func (s *Server) decoyScopeOf(item [16]byte) string { return s.decoyScope[item] }
 
-// noteDecoy queues a decoy alert (P6-13) when item is a decoy and caller
+// noteDecoy raises a decoy alert (P6-13) when item is a decoy and caller
 // is not an admin of its scope: Scope the item's scope, Subject caller,
 // Item item, Note what ("request", "approval", "release" or "version
-// fetch"). It is raised without cooldown (every request and use, at once)
-// once the response is written (raiseLate). It changes nothing the
-// caller is answered. Call with s.mu held.
+// fetch"), Time now (the use). It is raised without cooldown (every
+// request and use), so it waits for the next alert batch (raise): the
+// request costs what a normal item's costs, and its answer is the same.
+// Call with s.mu held.
 func (s *Server) noteDecoy(caller [32]byte, item [16]byte, what string, now time.Time) {
+	s.noteDecoyAt(caller, item, what, now.Unix(), uint64(len(s.chainLeaves)))
+}
+
+// noteDecoyAt is noteDecoy for a use at time at (Unix seconds) whose
+// record is at chain index src or later (raiseAt). Call with s.mu held.
+func (s *Server) noteDecoyAt(caller [32]byte, item [16]byte, what string, at int64, src uint64) {
 	if !s.decoys[item] {
 		return
 	}
@@ -102,35 +109,7 @@ func (s *Server) noteDecoy(caller [32]byte, item [16]byte, what string, now time
 	if s.isAdminOf(caller, scope) {
 		return
 	}
-	s.decoyLate = append(s.decoyLate, proto.Alert{Rule: proto.RuleDecoy, Scope: scope, Subject: caller, Item: item, Note: what})
-}
-
-// takeLate takes the decoy alerts queued during a request (noteDecoy) as
-// a function that raises them, nil when none are. Call with s.mu held;
-// call the function without it.
-func (s *Server) takeLate() func() {
-	if len(s.decoyLate) == 0 {
-		return nil
-	}
-	as := s.decoyLate
-	s.decoyLate = nil
-	return func() {
-		s.mu.Lock()
-		for _, a := range as {
-			s.raise(a, false)
-		}
-		post := s.post
-		s.post = nil
-		s.mu.Unlock()
-		runPost(post)
-	}
-}
-
-// decoyNamed reports whether a decoy alert in the chain names member for
-// item (the chain index's decoyNamed), so the member may read the item's
-// version records (canRead). Call with s.mu held.
-func (s *Server) decoyNamed(member [32]byte, item [16]byte) bool {
-	return s.chainIdx.decoyNamed[decoyKey{member, item}]
+	s.raiseAt(proto.Alert{Rule: proto.RuleDecoy, Time: at, Scope: scope, Subject: caller, Item: item, Count: 1, Note: what}, false, src)
 }
 
 // decoySettings is TypeSettings' answer for the decoys of q.Scope: for

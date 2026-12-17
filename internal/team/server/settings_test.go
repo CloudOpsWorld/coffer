@@ -526,9 +526,10 @@ func TestPendingSettingsBounded(t *testing.T) {
 
 // TestSettingRefusedAlerted (T6-2): an eligible admin's refused setting
 // (a loosening, or any other refusal) is alerted to the other team
-// admins, with the signer as its subject: never to the signer, who cannot
-// read its record, nor to a scope admin; at most once per AlertCooldown
-// per signer. A non-admin's refused post alerts no one.
+// admins, with the signer as its subject: never to the signer, nor to a
+// scope admin; it is sent in an alert batch, whose record no one reads;
+// at most once per AlertCooldown per signer. A non-admin's refused post
+// alerts no one.
 func TestSettingRefusedAlerted(t *testing.T) {
 	f := settingsFx(t)
 	from := f.s.ChainLen()
@@ -544,23 +545,26 @@ func TestSettingRefusedAlerted(t *testing.T) {
 		}
 	}
 	var rec *chain.Record
-	for _, r := range f.chainRecs(from) {
-		if r.Kind == chain.KindAlert {
+	for i, r := range f.chainRecs(from) {
+		if r.Kind == chain.KindAlertBatch && from+uint64(i) == l[0].Chain {
 			rec = &r
 		}
-		if r.Kind == chain.KindSetting {
-			t.Fatalf("a refused setting recorded as applied: %+v", r)
+		if r.Kind == chain.KindSetting || r.Kind == chain.KindAlert {
+			t.Fatalf("a refused setting recorded as a %s: %+v", r.Kind, r)
 		}
 	}
-	if rec == nil || rec.Subject != kid(f.f1) {
-		t.Fatalf("the refusal's record %+v", rec)
+	if rec == nil {
+		t.Fatalf("no batch record %d", l[0].Chain)
+	}
+	if b, err := proto.UnmarshalAlertBatch(rec.Body); err != nil || len(b.Alerts) != 1 || b.Alerts[0].Subject != kid(f.f1) {
+		t.Fatalf("the refusal's batch %+v", rec)
 	}
 	f.publish()
 	f.s.mu.Lock()
 	reads := []bool{f.s.canRead(kid(f.f2), *rec), f.s.canRead(kid(f.f1), *rec), f.s.canRead(kid(f.m1), *rec)}
 	f.s.mu.Unlock()
-	if !slices.Equal(reads, []bool{true, false, false}) {
-		t.Fatalf("the refusal's record read by the other team admin, the signer, a scope admin: %v", reads)
+	if !slices.Equal(reads, []bool{false, false, false}) {
+		t.Fatalf("the refusal's batch read by the other team admin, the signer, a scope admin: %v", reads)
 	}
 	// Within AlertCooldown, another refusal by f1 is counted, not sent.
 	f.wantRefused(f.f1, rulesAt(1, burst(22)), proto.CodeNotImplemented)

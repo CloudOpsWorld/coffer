@@ -224,6 +224,10 @@ type Server struct {
 	alertSweepAt  time.Time
 	alertDropped  map[[32]byte]uint32
 	alertUnsent   uint32
+	// alertQueue is the alerts about members waiting for the next alert
+	// batch, due at alertBatchAt (batch.go).
+	alertQueue   []queuedAlert
+	alertBatchAt time.Time
 	// rules are the alert thresholds in force: the defaults until a rules
 	// setting applies; settingSeq each setting target's applied sequence;
 	// settingPend the settings waiting for a second signature, in memory
@@ -239,12 +243,9 @@ type Server struct {
 	// scope (its current version's) of every item with an applied decoy
 	// setting, marked or not; decoyIdx those items by that scope, sorted
 	// by id (TypeSettings pages one scope without decoding the others).
-	// decoyLate is the decoy alerts noteDecoy queued during a request,
-	// raised once its response is written (handleFrame).
 	decoys     map[[16]byte]bool
 	decoyScope map[[16]byte]string
 	decoyIdx   map[string][][16]byte
-	decoyLate  []proto.Alert
 	// roles is when each key held each admin role, from the genesis
 	// (fed by the replay at load and by appendEntry): a setting's
 	// signers are judged at its LogSize on it.
@@ -480,6 +481,10 @@ func (s *Server) load() error {
 		_ = s.scheduleRotation(later(s.now(), coverBy)) // on failure, load sees it again
 	}
 	s.handovers = hs
+	s.alertBatchAt = nextAlertBatch(s.now())
+	if s.cur != nil {
+		s.rederiveDecoys() // the decoy alerts a crash before their batch lost
+	}
 	s.loadReleases(s.now())
 	s.rebuildJobs(s.now())
 	if s.cur != nil {
@@ -962,8 +967,9 @@ func (s *Server) tryPublish(now time.Time) (bool, error) {
 func (s *Server) Tick() { s.tick(s.now()) }
 
 // tick runs the timers at now: knock rotation (every 30 days, and after a
-// removal), dropping lapsed knock keys, and head republication (R18). It
-// also alerts on the sources due in rule 5's table: taken under refMu
+// removal), dropping lapsed knock keys, the alert batch (one per
+// AlertBatchInterval, batch.go) and head republication (R18). It also
+// alerts on the sources due in rule 5's table: taken under refMu
 // before s.mu, so the table is never walked under s.mu, and those the
 // tick's alert budget did not reach are put back after (flushRefusals).
 func (s *Server) tick(now time.Time) {
@@ -973,12 +979,8 @@ func (s *Server) tick(now time.Time) {
 	left := s.flushRefusals(now, due, lost)
 	post := s.post
 	s.post = nil
-	late := s.takeLate() // none: only requests queue them
 	s.mu.Unlock()
 	runPost(post)
-	if late != nil {
-		late()
-	}
 	s.returnRefusals(left)
 }
 
@@ -990,8 +992,9 @@ func (s *Server) tickLocked(now time.Time) {
 	s.retryOutbox()
 	s.planReshare(now) // retries a job change that failed
 	s.dropStaleGrants(now)
-	s.tickGroups(now)    // group key attempts: abandon, complete, orphaned grants (P3-9, P3-19)
-	s.completeReady(now) // a completion a crash or a full notice queue interrupted
+	s.tickGroups(now)     // group key attempts: abandon, complete, orphaned grants (P3-9, P3-19)
+	s.completeReady(now)  // a completion a crash or a full notice queue interrupted
+	s.tickAlertBatch(now) // before a new candidate, which then covers it
 	cur := s.knock[len(s.knock)-1]
 	if !now.Before(time.Unix(cur.Created, 0).Add(KnockRotation)) || (!s.rotateDue.IsZero() && !now.Before(s.rotateDue)) {
 		s.rotateKnock(now) // on failure, retried at the next tick
@@ -1088,42 +1091,26 @@ var allowed = map[class]map[uint16]bool{
 // handle runs one request frame. It returns the response (type 0: none)
 // and whether the session continues. A frame of an unknown type, over its
 // size cap, or not allowed for the peer's class closes the session with no
-// response. The work handleFrame leaves for after the response runs
-// before handle returns.
+// response.
 func (s *Server) handle(ss *session, typ uint16, body []byte) (uint16, []byte, bool) {
-	rt, rb, keep, late := s.handleFrame(ss, typ, body)
-	if late != nil {
-		late()
-	}
-	return rt, rb, keep
-}
-
-// handleFrame is handle, but returns the work to run once the response
-// is written (late, nil for none): the decoy alerts the request raised
-// (noteDecoy), so their chain record and mail writes never lengthen a
-// decoy's response (P6-13: its timing is a normal item's). serveConn runs
-// it after it writes the response; a crash in between loses the alert
-// (the request's own record, written before the response, remains).
-func (s *Server) handleFrame(ss *session, typ uint16, body []byte) (uint16, []byte, bool, func()) {
 	max, ok := proto.MaxBody(typ)
 	if !ok || len(body) > max {
-		return 0, nil, false, nil
+		return 0, nil, false
 	}
 	s.mu.Lock()
 	rt, rb, keep := s.handleLocked(ss, typ, body)
 	post, job := s.post, s.job
 	s.post, s.job = nil, nil
-	late := s.takeLate()
 	s.mu.Unlock()
 	runPost(post)
 	if job != nil { // a response computed without s.mu (GetProofs, ChainProofs)
 		resp, perr := job()
 		if perr != nil {
-			return proto.TypeError, perr.Marshal(), keep, late
+			return proto.TypeError, perr.Marshal(), keep
 		}
-		return proto.Resp(typ), resp, keep, late
+		return proto.Resp(typ), resp, keep
 	}
-	return rt, rb, keep, late
+	return rt, rb, keep
 }
 
 func (s *Server) handleLocked(ss *session, typ uint16, body []byte) (uint16, []byte, bool) {
@@ -1397,12 +1384,11 @@ func (s *Server) serveConn(c *transport.Conn, stranger bool) {
 		if err != nil {
 			return
 		}
-		rt, rb, keep, late := s.handleFrame(ss, typ, body)
-		if rt != 0 && c.WriteFrame(rt, rb) != nil {
-			keep = false
-		}
-		if late != nil {
-			late() // after the response: a decoy's alerts (handleFrame)
+		rt, rb, keep := s.handle(ss, typ, body)
+		if rt != 0 {
+			if c.WriteFrame(rt, rb) != nil {
+				return
+			}
 		}
 		if !keep {
 			return

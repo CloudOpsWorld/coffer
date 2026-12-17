@@ -778,3 +778,27 @@ func TestReceiptsUnknownScopeKept(t *testing.T) {
 		t.Fatalf("receipts %+v", rs)
 	}
 }
+
+// TestReceiptOldVersionConfirms (P6-7 as amended): carol fetches a
+// version whose record an earlier co-signed head already covers; her
+// fetch record is not co-signed yet, but it is what lets her read the
+// version record (the server takes it from its whole chain), so the
+// next sync, at the same head, confirms the receipt and reports nothing
+// missing.
+func TestReceiptOldVersionConfirms(t *testing.T) {
+	tm, _ := receiptTeam(t)
+	item := tm.put(items.TierStandard, "s3cret")
+	tm.cover()
+	carol := tm.cl["carol"]
+	if _, err := carol.Version(ctx(t), item); err != nil {
+		t.Fatal(err)
+	}
+	rs := carol.Receipts()
+	if len(rs) != 1 || rs[0].Kind != chain.KindVersion {
+		t.Fatalf("receipts %+v", rs)
+	}
+	r := tm.sync("carol")
+	if r.Confirmed != 1 || len(r.Missing) != 0 {
+		t.Fatalf("confirmed %d, missing %+v", r.Confirmed, r.Missing)
+	}
+}

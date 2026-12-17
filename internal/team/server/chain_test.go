@@ -30,6 +30,23 @@ func (f *fx) appendChain(n int) [][32]byte {
 	return f.s.st.ChainLeaves()
 }
 
+// leavesWith is the chain's leaves now, checked to be want followed by
+// alert batch records only (one is written each AlertBatchInterval, so a
+// tick past RepublishAfter may add one).
+func (f *fx) leavesWith(want [][32]byte) [][32]byte {
+	f.t.Helper()
+	got := f.s.st.ChainLeaves()
+	if len(got) < len(want) || !slices.Equal(got[:len(want)], want) {
+		f.t.Fatalf("the chain (%d records) does not start with the %d expected", len(got), len(want))
+	}
+	for i, r := range f.chainRecs(uint64(len(want))) {
+		if r.Kind != chain.KindAlertBatch {
+			f.t.Fatalf("record %d after the expected ones is a %s", len(want)+i, r.Kind)
+		}
+	}
+	return got
+}
+
 // ChainLen is the number of records in s's chain (tests).
 func (s *Server) ChainLen() uint64 {
 	s.mu.Lock()
@@ -68,7 +85,8 @@ func TestCandidateCarriesChain(t *testing.T) {
 	if f.s.cand == nil {
 		t.Fatal("no candidate after RepublishAfter")
 	}
-	want := chain.Ref{Shard: f.logChain(), Size: 3, Root: merkle.Root(leaves)}
+	leaves = f.leavesWith(leaves)
+	want := chain.Ref{Shard: f.logChain(), Size: uint64(len(leaves)), Root: merkle.Root(leaves)}
 	if c := f.s.cand.ch.Head.Chains; len(c) != 1 || c[0] != want {
 		t.Fatalf("candidate chains %+v, want %+v", c, want)
 	}
@@ -108,7 +126,8 @@ func (f *fx) stepRec(w edKey) int {
 	return n
 }
 
-// TestWitnessChainGrows: the chain grows 0 -> 2 -> 5 between candidates;
+// TestWitnessChainGrows: the chain grows by 2 then 3 records (and the
+// alert batches written meanwhile) between candidates;
 // the real witness fetches a consistency proof where one exists (not from
 // size 0) and co-signs each head.
 func TestWitnessChainGrows(t *testing.T) {
@@ -119,47 +138,52 @@ func TestWitnessChainGrows(t *testing.T) {
 	}
 	for _, c := range []struct {
 		add    int
-		size   uint64
 		proofs int
-	}{{2, 2, 0}, {3, 5, 1}} {
+	}{{2, 0}, {3, 1}} {
 		leaves := f.appendChain(c.add)
 		f.s.tick(f.clk.Add(RepublishAfter))
+		leaves = f.leavesWith(leaves)
 		if n := f.stepRec(f.wit); n != c.proofs {
-			t.Fatalf("size %d: %d chain proof requests, want %d", c.size, n, c.proofs)
+			t.Fatalf("size %d: %d chain proof requests, want %d", len(leaves), n, c.proofs)
 		}
 		p := f.published()
-		if want := (chain.Ref{Shard: f.logChain(), Size: c.size, Root: merkle.Root(leaves)}); len(p.Head.Chains) != 1 || p.Head.Chains[0] != want {
+		if want := (chain.Ref{Shard: f.logChain(), Size: uint64(len(leaves)), Root: merkle.Root(leaves)}); len(p.Head.Chains) != 1 || p.Head.Chains[0] != want {
 			t.Fatalf("published chains %+v, want %+v", p.Head.Chains, want)
 		}
 	}
 }
 
 // TestChainProofs: a member gets a consistency proof between two sizes of
-// the chain, and a record it may read (TestChainProofsAccess); another
+// the chain, and a record it may read (a version record of its scope it
+// fetched; TestChainProofsAccess), not one of its scope it did not; another
 // shard, a size past the chain and an old size above the size are not
 // found; a stranger may not ask.
 func TestChainProofs(t *testing.T) {
 	f := newFx(t)
 	f.team()
 	leaves := f.appendChain(5)
+	f.s.AppendChainForTest(chain.Record{Kind: chain.KindFetch, Time: f.clk.Now().Unix(), Actor: kid(f.m1), Scope: "ops", V: 1})
 	f.publishChain()
 	m := f.sess(f.m1)
 	pr, err := proto.UnmarshalChainProofs(f.ok(m, proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.logChain(), Size: 5, OldSize: 2}.Marshal()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := merkle.VerifyConsistency(2, 5, merkle.Root(leaves[:2]), merkle.Root(leaves), pr.Consistency); err != nil {
+	if err := merkle.VerifyConsistency(2, 5, merkle.Root(leaves[:2]), merkle.Root(leaves[:5]), pr.Consistency); err != nil {
 		t.Fatal(err)
 	}
 	if pr, err := proto.UnmarshalChainProofs(f.ok(m, proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.logChain(), Size: 5}.Marshal())); err != nil || len(pr.Consistency) != 0 {
 		t.Fatalf("old size 0: %v %+v", err, pr)
 	}
 	if pr, err := proto.UnmarshalChainProofs(f.ok(m, proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.logChain(), Size: 5, Indices: []uint64{1}}.Marshal())); err != nil || len(pr.Records) != 1 {
-		t.Fatalf("a version record of the member's scope: %v %+v", err, pr)
+		t.Fatalf("a version record of the member's scope it fetched: %v %+v", err, pr)
+	}
+	if pr, err := proto.UnmarshalChainProofs(f.ok(f.sess(f.m2), proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.logChain(), Size: 5, Indices: []uint64{1}}.Marshal())); err != nil || len(pr.Records) != 0 {
+		t.Fatalf("a version record of the member's scope it did not fetch: %v %+v", err, pr)
 	}
 	for _, r := range []proto.ChainProofsReq{
 		{Shard: [32]byte{1}, Size: 5, OldSize: 2},
-		{Shard: f.logChain(), Size: 6, OldSize: 2},
+		{Shard: f.logChain(), Size: f.s.ChainLen() + 1, OldSize: 2},
 		{Shard: f.logChain(), Size: 0},
 		{Shard: f.logChain(), Size: 3, OldSize: 4},
 	} {
@@ -420,6 +444,7 @@ func TestChainCrashBetweenRecordAndResponse(t *testing.T) {
 		t.Fatalf("releases after the restart: %v %d", err, len(rel))
 	}
 	f.s.tick(f.clk.Add(RepublishAfter))
+	leaves = f.leavesWith(leaves)
 	want := chain.Ref{Shard: f.logChain(), Size: uint64(len(leaves)), Root: merkle.Root(leaves)}
 	if c := f.s.cand; c == nil || len(c.ch.Head.Chains) != 1 || c.ch.Head.Chains[0] != want {
 		t.Fatal("the next candidate does not cover the record")
@@ -465,13 +490,15 @@ func (f *fx) chainRead(ss *session, indices ...uint64) []uint64 {
 	return out
 }
 
-// TestChainProofsAccess (P6-7 as amended, F2, F27): a member reads its own
-// event and the version records of its scope's items; another member's
-// event, an index past the chain and a version of another scope are left
-// out and the request still succeeds; so are an alert, a setting and a
-// flag record naming it, and another member's bad-wrap report (its own it
-// reads). A scope admin reads every record of its scope, a team admin
-// every record; a witness gets CodeRefused.
+// TestChainProofsAccess (P6-7 as amended, F27): a member reads its own
+// event, its own fetch record and the version record of its scope it
+// fetched; another member's event, an index past the chain, a version of
+// another scope, a version of its scope it did not fetch (m2) and an
+// alert batch are left out and the request still succeeds; so are an
+// alert, a setting and a flag record naming it, and another member's
+// bad-wrap report (its own it reads). A scope admin reads every record of
+// its scope, a team admin every record but the alert batch; a witness
+// gets CodeRefused.
 func TestChainProofsAccess(t *testing.T) {
 	f := newFx(t)
 	f.team()
@@ -493,16 +520,28 @@ func TestChainProofsAccess(t *testing.T) {
 	flag := f.s.AppendChainForTest(chain.Record{Kind: chain.KindFlag, Time: at, Actor: f.s.nodeID, Subject: m1, Scope: "ops"})
 	bad2 := f.s.AppendChainForTest(chain.Record{Kind: chain.KindBadReport, Time: at, Actor: m2, Subject: m1, Scope: "ops"})
 	bad1 := f.s.AppendChainForTest(chain.Record{Kind: chain.KindBadReport, Time: at, Actor: m1, Scope: "ops"})
-	all := []uint64{ev1, opsV, ev2, f.s.ChainLen() + 5, engV, alert, setting, flag, bad2, bad1}
+	fetch := f.s.ChainLen()
+	f.ok(f.sess(f.m1), proto.TypeGetVersion, proto.GetVersion{ItemID: [16]byte{0x65}}.Marshal())
+	if r := f.chainRecs(fetch); len(r) != 1 || r[0].Kind != chain.KindFetch || r[0].Actor != m1 || r[0].Item != [16]byte{0x65} || r[0].V != 1 {
+		t.Fatalf("the fetch's records: %+v", r)
+	}
+	f.s.mu.Lock()
+	f.s.alertBatch() // an empty one
+	f.s.mu.Unlock()
+	batch := f.s.ChainLen() - 1
+	all := []uint64{ev1, opsV, ev2, f.s.ChainLen() + 5, engV, alert, setting, flag, bad2, bad1, fetch, batch}
 
-	if got, want := f.chainRead(f.sess(f.m1), all...), []uint64{ev1, opsV, bad1}; !slices.Equal(got, want) {
+	if got, want := f.chainRead(f.sess(f.m1), all...), []uint64{ev1, opsV, bad1, fetch}; !slices.Equal(got, want) {
 		t.Fatalf("member reads %v, want %v", got, want)
 	}
+	if got, want := f.chainRead(f.sess(f.m2), all...), []uint64{ev2, bad2}; !slices.Equal(got, want) {
+		t.Fatalf("a member that fetched nothing reads %v, want %v", got, want)
+	}
 	f.scopeAdmin(f.m2, "ops", true)
-	if got, want := f.chainRead(f.sess(f.m2), all...), []uint64{opsV, ev2, alert, setting, flag, bad2, bad1}; !slices.Equal(got, want) {
+	if got, want := f.chainRead(f.sess(f.m2), all...), []uint64{opsV, ev2, alert, setting, flag, bad2, bad1, fetch}; !slices.Equal(got, want) {
 		t.Fatalf("scope admin reads %v, want %v", got, want)
 	}
-	if got, want := f.chainRead(f.sess(f.f1), all...), []uint64{ev1, opsV, ev2, engV, alert, setting, flag, bad2, bad1}; !slices.Equal(got, want) {
+	if got, want := f.chainRead(f.sess(f.f1), all...), []uint64{ev1, opsV, ev2, engV, alert, setting, flag, bad2, bad1, fetch}; !slices.Equal(got, want) {
 		t.Fatalf("team admin reads %v, want %v", got, want)
 	}
 	f.refused(newSession(f.wit.pub), proto.TypeChainProofs, proto.ChainProofsReq{Shard: f.logChain(), Size: f.s.ChainLen(), Indices: []uint64{opsV}}.Marshal(), proto.CodeRefused)
@@ -566,7 +605,10 @@ func TestChainProofsAfterDemotion(t *testing.T) {
 // TestVersionRespChain (P6-6): GetVersion answers the chain index of the
 // version's record, whose leaf is a KindVersion record of the same item
 // and version with the digest of the signed version. A version whose
-// record fails is not stored, and reading never writes a record.
+// record fails is not stored. A member's first read of a version writes
+// one KindFetch record (its own, the version's scope, item, number and
+// digest), a later read none, another member's read its own; a fetch
+// whose record fails is refused, and the retry records it.
 func TestVersionRespChain(t *testing.T) {
 	f := newFx(t)
 	f.team()
@@ -590,11 +632,35 @@ func TestVersionRespChain(t *testing.T) {
 		return vr.Chain
 	}
 	n := f.s.ChainLen()
+	storeFail = func(op string) bool { return op == "chain-fetch" }
+	f.refused(f.sess(f.m1), proto.TypeGetVersion, proto.GetVersion{ItemID: item, V: 1}.Marshal(), proto.CodeInternal)
+	storeFail = nil
+	if f.s.ChainLen() != n {
+		t.Fatal("a refused fetch wrote a record")
+	}
+	v1 := check(1, 1)
+	v2 := check(0, 2)
+	rs := f.chainRecs(n)
+	if len(rs) != 2 {
+		t.Fatalf("two first reads wrote %d records", len(rs))
+	}
+	for i, r := range rs {
+		vb, _ := f.s.st.ChainRecord([]uint64{v1, v2}[i])
+		vr, _ := chain.Unmarshal(vb)
+		if r.Kind != chain.KindFetch || r.Actor != kid(f.m1) || r.Scope != "ops" || r.Item != item || r.V != uint64(i+1) || r.Digest != vr.Digest {
+			t.Fatalf("fetch record %d: %+v", i, r)
+		}
+	}
 	check(1, 1)
 	check(0, 2)
-	if f.s.ChainLen() != n {
-		t.Fatal("a read wrote a record")
+	if f.s.ChainLen() != n+2 {
+		t.Fatal("a second read wrote a record")
 	}
+	f.ok(f.sess(f.m2), proto.TypeGetVersion, proto.GetVersion{ItemID: item, V: 1}.Marshal())
+	if rs := f.chainRecs(n + 2); len(rs) != 1 || rs[0].Kind != chain.KindFetch || rs[0].Actor != kid(f.m2) {
+		t.Fatalf("another member's first read: %+v", rs)
+	}
+	n = f.s.ChainLen()
 	// Version 3's record fails: the put is refused and nothing is stored.
 	storeFail = func(op string) bool { return op == "chain" }
 	f.refused(f.sess(f.f1), proto.TypePutVersion, f.putReq(f.newVersion(item, "ops", 3, items.TierStandard, []byte("three"), f.f1), nil), proto.CodeInternal)

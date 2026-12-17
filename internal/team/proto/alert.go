@@ -28,8 +28,9 @@ const (
 	MaxAlertNote = 256
 )
 
-// NoChain is Alert.Chain for an alert whose KindAlert record could not
-// be written (F22: it is delivered all the same).
+// NoChain is Alert.Chain for an alert whose chain record (its own
+// KindAlert, or the KindAlertBatch it was sent in) could not be written
+// (F22: it is delivered all the same).
 const NoChain = ^uint64(0)
 
 // Alert rule ids (spec §11.2, then this plan's own rules; P6-21).
@@ -82,8 +83,11 @@ func knownRule(r uint8) bool { return r >= RuleRequestBurst && r <= RuleSettingC
 // same key the cooldown held back since the last one delivered (rate
 // rules), and Dropped how many alerts to this recipient were evicted or
 // not delivered since the server started (0 in the chain's copy). Note is
-// a short line of facts. Chain is the index of the alert's own KindAlert
-// record in the server's chain, or NoChain.
+// a short line of facts. Time is when the action it is about happened.
+// Chain is the index of the chain record that holds it, or NoChain: for
+// an alert with a Subject, the KindAlertBatch it was sent in (an
+// AlertBatch, one per batch interval, P6-8 as amended); for any other,
+// its own KindAlert record.
 type Alert struct {
 	TeamID     [16]byte
 	Rule       uint8
@@ -155,4 +159,104 @@ func UnmarshalAlert(b []byte) (Alert, error) {
 		}
 	}
 	return a, nil
+}
+
+// MaxAlertSize is the largest encoded Alert: every text at its cap.
+const MaxAlertSize = 16 + 1 + 8 + 4 + chain.MaxScope + 32 + 3*16 + 4 + MaxAlertSource + 3*4 + 4 + MaxAlertNote + 8
+
+// AlertBatchSlots is how many alerts one AlertBatch holds; the rest wait
+// for the next batch (Carried).
+const AlertBatchSlots = 8
+
+// AlertBatchSize is the size of every encoded AlertBatch, empty or full.
+const AlertBatchSize = 8 + 4 + 1 + AlertBatchSlots*(2+MaxAlertSize)
+
+// AlertBatch is the body of a KindAlertBatch chain record (P6-8 as
+// amended): the alerts about members the server sends in one batch
+// interval, each as raised (Dropped 0, Chain the batch record's own
+// index, or NoChain when its write failed). Every batch has the same
+// size, so its record tells nothing of how many alerts it holds; no one
+// reads it through ChainProofs (canRead).
+//
+// High is the chain index below which every record's decoy alerts are in
+// this or an earlier batch: a server re-derives the decoy alerts of the
+// records from High on at load (a crash loses none). Carried is how many
+// alerts waited for the next batch when this one was full.
+type AlertBatch struct {
+	High    uint64
+	Carried uint32
+	Alerts  []Alert
+}
+
+// Marshal is U64 high ‖ U32 carried ‖ U8 n ‖ AlertBatchSlots slots, each
+// U16 length ‖ an encoded alert ‖ zeros to MaxAlertSize (an unused slot
+// is all zeros): AlertBatchSize bytes. It panics past AlertBatchSlots
+// alerts or for an alert above MaxAlertSize (the server raises only
+// alerts that decode).
+func (b AlertBatch) Marshal() []byte {
+	if len(b.Alerts) > AlertBatchSlots {
+		panic("proto: alert batch over its slots")
+	}
+	var e wire.Enc
+	e.U64(b.High)
+	e.U32(b.Carried)
+	e.U8(uint8(len(b.Alerts)))
+	slot := make([]byte, MaxAlertSize)
+	for i := range AlertBatchSlots {
+		clear(slot)
+		var n int
+		if i < len(b.Alerts) {
+			a := b.Alerts[i].Marshal()
+			if len(a) > MaxAlertSize {
+				panic("proto: alert over MaxAlertSize")
+			}
+			n = copy(slot, a)
+		}
+		e.U16(uint16(n))
+		e.Fixed(slot)
+	}
+	return e.Out()
+}
+
+// UnmarshalAlertBatch strictly decodes an AlertBatch: exactly
+// AlertBatchSize bytes, at most AlertBatchSlots alerts each decoding
+// (UnmarshalAlert), zero padding and unused slots.
+func UnmarshalAlertBatch(b []byte) (AlertBatch, error) {
+	if len(b) != AlertBatchSize {
+		return AlertBatch{}, fmt.Errorf("alert batch: %d bytes, want %d", len(b), AlertBatchSize)
+	}
+	d := wire.NewDec(b, AlertBatchSize)
+	var out AlertBatch
+	out.High = d.U64()
+	out.Carried = d.U32()
+	n := int(d.U8())
+	if n > AlertBatchSlots {
+		return AlertBatch{}, fmt.Errorf("alert batch: %d alerts", n)
+	}
+	for i := range AlertBatchSlots {
+		l := int(d.U16())
+		slot := d.Fixed(MaxAlertSize)
+		if d.Err() != nil {
+			break
+		}
+		if l > MaxAlertSize || (i >= n) != (l == 0) {
+			return AlertBatch{}, fmt.Errorf("alert batch: slot %d of length %d", i, l)
+		}
+		for _, c := range slot[l:] {
+			if c != 0 {
+				return AlertBatch{}, fmt.Errorf("alert batch: slot %d padding", i)
+			}
+		}
+		if i < n {
+			a, err := UnmarshalAlert(slot[:l])
+			if err != nil {
+				return AlertBatch{}, fmt.Errorf("alert batch: slot %d: %w", i, err)
+			}
+			out.Alerts = append(out.Alerts, a)
+		}
+	}
+	if err := d.Done(); err != nil {
+		return AlertBatch{}, err
+	}
+	return out, nil
 }

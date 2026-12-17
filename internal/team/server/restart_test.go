@@ -642,6 +642,7 @@ func TestWitnessChainAcrossRestart(t *testing.T) {
 	}
 	check := func(leaves [][32]byte) {
 		t.Helper()
+		leaves = f.leavesWith(leaves)
 		if !f.cosign(f.wit) {
 			t.Fatalf("head at chain size %d not published", len(leaves))
 		}
@@ -685,8 +686,9 @@ func TestLogKeyChangeKeepsChain(t *testing.T) {
 		Nodes: []teamlog.Node{{Key: newNode.pub, Role: teamlog.RoleLog, Addr: "127.0.0.1:7001"}}}.Marshal(), f.f1, f.f2))
 	f.node = newNode
 	f.reopen()
-	leaves = append(leaves, f.appendChain(1)[2])
+	leaves = f.appendChain(1)
 	f.s.tick(f.clk.Add(RepublishAfter))
+	leaves = f.leavesWith(leaves)
 	if !f.cosign(f.wit) {
 		t.Fatal("head after the log key change not published")
 	}
@@ -694,7 +696,7 @@ func TestLogKeyChangeKeepsChain(t *testing.T) {
 		t.Fatal("witness alarmed")
 	}
 	p := f.published()
-	want := chain.Ref{Shard: f.logChain(), Size: 3, Root: merkle.Root(leaves)}
+	want := chain.Ref{Shard: f.logChain(), Size: uint64(len(leaves)), Root: merkle.Root(leaves)}
 	if c := p.Head.Chains; len(c) != 1 || c[0] != want {
 		t.Fatalf("published chains %+v, want %+v", c, want)
 	}

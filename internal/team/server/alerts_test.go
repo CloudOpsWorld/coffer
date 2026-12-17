@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"slices"
 	"strings"
@@ -15,17 +16,21 @@ import (
 	"coffer/internal/team/wire"
 )
 
-// raise raises a under s.mu, as the server's own rules do.
+// raise raises a under s.mu, as the server's own rules do, then sends it
+// if it waits for a batch (FlushAlertsForTest).
 func (f *fx) raise(a proto.Alert, cooldown bool) {
 	f.s.mu.Lock()
-	defer f.s.mu.Unlock()
 	f.s.raise(a, cooldown)
+	f.s.mu.Unlock()
+	f.s.FlushAlertsForTest()
 }
 
 // alertsOf is the alerts id's mailbox holds, oldest first, each checked:
-// signed by the node key under DomainAlert, for this team.
+// signed by the node key under DomainAlert, for this team. The alerts
+// waiting for a batch are sent first (FlushAlertsForTest).
 func (f *fx) alertsOf(id *identity.Identity) []proto.Alert {
 	f.t.Helper()
+	f.s.FlushAlertsForTest()
 	ms, err := f.s.st.Mailbox(kid(id), 0, 1<<20, 1<<30)
 	if err != nil {
 		f.t.Fatal(err)
@@ -60,12 +65,27 @@ func (f *fx) checkAlert(b []byte) proto.Alert {
 	return a
 }
 
-// alertRecs is the alerts in the chain's KindAlert records from index
-// from on, each record's Body checked as an alert.
+// alertRecs is the alerts in the chain's KindAlert and KindAlertBatch
+// records from index from on, each KindAlert record's Body checked as an
+// alert, each batch's as an AlertBatch, each naming its record.
 func (f *fx) alertRecs(from uint64) []proto.Alert {
 	f.t.Helper()
 	var out []proto.Alert
 	for i, r := range f.chainRecs(from) {
+		if r.Kind == chain.KindAlertBatch {
+			b, err := proto.UnmarshalAlertBatch(r.Body)
+			if err != nil || r.Actor != f.s.nodeID || r.Digest != sha256.Sum256(r.Body) || r.Subject != ([32]byte{}) ||
+				r.Scope != "" || r.Item != ([16]byte{}) || r.V != 0 {
+				f.t.Fatalf("record %d: batch %v, header %+v", from+uint64(i), err, r)
+			}
+			for _, a := range b.Alerts {
+				if a.Chain != from+uint64(i) {
+					f.t.Fatalf("record %d: alert names record %d", from+uint64(i), a.Chain)
+				}
+				out = append(out, a)
+			}
+			continue
+		}
 		if r.Kind != chain.KindAlert {
 			continue
 		}
@@ -188,31 +208,42 @@ func TestAlertFloodThenAct(t *testing.T) {
 	}
 }
 
-// TestAlertRecordFailStillDelivered (F22): when the KindAlert record
-// fails, the failure is logged and the alert is still delivered, naming
-// no record (proto.NoChain).
+// TestAlertRecordFailStillDelivered (F22): when an alert's record fails
+// (its own KindAlert record, or the KindAlertBatch an alert about a member
+// is sent in), the failure is logged and the alert is still delivered,
+// naming no record (proto.NoChain); the next one names its record.
 func TestAlertRecordFailStillDelivered(t *testing.T) {
-	f := newFx(t)
-	f.team()
-	var logged []string
-	f.s.cfg.Logf = func(format string, a ...any) { logged = append(logged, fmt.Sprintf(format, a...)) }
-	n := f.s.ChainLen()
-	storeFail = func(op string) bool { return op == "chain-alert" }
-	f.raise(proto.Alert{Rule: proto.RuleDecoy, Scope: "ops", Subject: kid(f.m1)}, false)
-	storeFail = nil
-	if f.s.ChainLen() != n {
-		t.Fatal("a record was added although its write failed")
-	}
-	l := f.alertsOf(f.f1)
-	if len(l) != 1 || l[0].Chain != proto.NoChain || l[0].Rule != proto.RuleDecoy {
-		t.Fatalf("alerts %+v, want the decoy alert with no record", l)
-	}
-	if len(logged) != 1 || !strings.Contains(logged[0], "decoy") || !strings.Contains(logged[0], "chain record failed") {
-		t.Fatalf("logged %q", logged)
-	}
-	f.raise(proto.Alert{Rule: proto.RuleDecoy, Scope: "ops", Subject: kid(f.m1)}, false)
-	if l := f.alertsOf(f.f1); len(l) != 2 || l[1].Chain != n {
-		t.Fatalf("the next alert: %+v, want record %d", l[len(l)-1], n)
+	for _, c := range []struct {
+		name, op, log string
+		a             proto.Alert
+	}{
+		{"own record", "chain-alert", "stuck-tier", proto.Alert{Rule: proto.RuleStuckTier, Scope: "ops"}},
+		{"batch", "chain-alert-batch", "alert batch", proto.Alert{Rule: proto.RuleDecoy, Scope: "ops", Subject: [32]byte{0x61}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFx(t)
+			f.team()
+			var logged []string
+			f.s.cfg.Logf = func(format string, a ...any) { logged = append(logged, fmt.Sprintf(format, a...)) }
+			n := f.s.ChainLen()
+			storeFail = func(op string) bool { return op == c.op }
+			f.raise(c.a, false)
+			storeFail = nil
+			if f.s.ChainLen() != n {
+				t.Fatal("a record was added although its write failed")
+			}
+			l := f.alertsOf(f.f1)
+			if len(l) != 1 || l[0].Chain != proto.NoChain || l[0].Rule != c.a.Rule {
+				t.Fatalf("alerts %+v, want the alert with no record", l)
+			}
+			if len(logged) != 1 || !strings.Contains(logged[0], c.log) || !strings.Contains(logged[0], "chain record failed") {
+				t.Fatalf("logged %q", logged)
+			}
+			f.raise(c.a, false)
+			if l := f.alertsOf(f.f1); len(l) != 2 || l[1].Chain != n {
+				t.Fatalf("the next alert: %+v, want record %d", l[len(l)-1], n)
+			}
+		})
 	}
 }
 
@@ -393,25 +424,55 @@ func TestOverflowNote(t *testing.T) {
 	}
 }
 
-// TestAlertHiddenFromSubject (fix round 2, A): a team admin who is the
-// subject of an alert does not read its chain record; the other admin
-// does, and the subject still reads the alert about someone else.
+// TestAlertHiddenFromSubject (fix round 2, A; P6-8 as amended): a team
+// admin who is the subject of an alert sees nothing different: it gets
+// no mail, and the batch the alert is sent in grows the chain by the one
+// record an empty batch does, of the same size, which no one reads (the
+// other admin, mailed the alert naming it, included). A subjectless
+// KindAlert record about the subject (an old one) stays hidden from it.
 func TestAlertHiddenFromSubject(t *testing.T) {
 	f := newFx(t)
 	f.team()
-	f.raise(proto.Alert{Rule: proto.RuleDecoy, Subject: kid(f.f1)}, false)
-	f.raise(proto.Alert{Rule: proto.RuleDecoy, Subject: kid(f.f2)}, false)
+	batch := func() (uint64, []byte) {
+		t.Helper()
+		f.s.mu.Lock()
+		i := uint64(len(f.s.chainLeaves))
+		f.s.alertBatch()
+		f.s.mu.Unlock()
+		b, err := f.s.st.ChainRecord(i)
+		if err != nil || f.s.ChainLen() != i+1 {
+			t.Fatalf("batch %d: %v", i, err)
+		}
+		return i, b
+	}
+	mail := func(id *identity.Identity) int { return len(f.alertsOf(id)) }
+	empty, eb := batch()
+	f1Mail, f2Mail := mail(f.f1), mail(f.f2)
+	f.s.mu.Lock()
+	f.s.raise(proto.Alert{Rule: proto.RuleDecoy, Subject: kid(f.f1)}, false)
+	f.s.mu.Unlock()
+	about, ab := batch()
+	if len(ab) != len(eb) {
+		t.Fatalf("the batch with the alert is %d bytes, an empty one %d", len(ab), len(eb))
+	}
+	if mail(f.f1) != f1Mail {
+		t.Fatal("the subject was mailed")
+	}
 	l := f.alertsOf(f.f2)
-	if len(l) != 1 || l[0].Chain == proto.NoChain {
-		t.Fatalf("f2 holds %+v", l)
+	if mail(f.f2) != f2Mail+1 || l[len(l)-1].Chain != about {
+		t.Fatalf("the other admin holds %+v, want the alert naming %d", l, about)
 	}
-	about1 := l[0].Chain
-	about2 := f.alertsOf(f.f1)[0].Chain
-	if got := f.chainRead(f.sess(f.f1), about1, about2); !slices.Equal(got, []uint64{about2}) {
-		t.Fatalf("the subject read %v of %d and %d, want only %d", got, about1, about2, about2)
+	for _, id := range []*identity.Identity{f.f1, f.f2, f.m1} {
+		if got := f.chainRead(f.sess(id), empty, about); len(got) != 0 {
+			t.Fatalf("%x read the batches %v", kid(id), got)
+		}
 	}
-	if got := f.chainRead(f.sess(f.f2), about1, about2); !slices.Equal(got, []uint64{about1}) {
-		t.Fatalf("the other admin read %v, want only %d", got, about1)
+	old := f.s.AppendChainForTest(chain.Record{Kind: chain.KindAlert, Time: f.clk.Now().Unix(), Actor: f.s.nodeID, Subject: kid(f.f1)})
+	if got := f.chainRead(f.sess(f.f1), old); len(got) != 0 {
+		t.Fatal("the subject read a KindAlert record about it")
+	}
+	if got := f.chainRead(f.sess(f.f2), old); !slices.Equal(got, []uint64{old}) {
+		t.Fatal("the other admin did not read the KindAlert record")
 	}
 }
 
@@ -453,6 +514,7 @@ func TestAlertNotToSubject(t *testing.T) {
 	f.s.cur = only
 	n := len(f.s.chainLeaves)
 	f.s.raise(proto.Alert{Rule: proto.RuleDecoy, Subject: kid(f.f1)}, false)
+	f.s.alertBatch()
 	f.s.cur = cur
 	recorded, unsent := len(f.s.chainLeaves)-n, f.s.alertUnsent
 	f.s.mu.Unlock()

@@ -383,11 +383,12 @@ func (s *Server) decoyRoom(scope string, signer [32]byte) *proto.Error {
 
 // settingRefused alerts the other team admins that an eligible admin's
 // setting was refused (perr): setting-changed with the signer as its
-// subject (so the signer is neither alerted nor reads its record), scope
+// subject (so the signer is not alerted), scope
 // "" (team admins only, a decoy mark's too), no item (the item's id is
 // in the note), so the cooldown is keyed on the signer alone: one per
-// signer per AlertCooldown, the rest counted. Its chain record
-// (KindAlert) is the record of the refusal. Call with s.mu held.
+// signer per AlertCooldown, the rest counted. The alert batch it is sent
+// in (a KindAlertBatch record, read by no one) is the record of the
+// refusal. Call with s.mu held.
 func (s *Server) settingRefused(signer [32]byte, set proto.Setting, perr *proto.Error) {
 	what := "alert thresholds"
 	if set.Kind == proto.SettingDecoy {

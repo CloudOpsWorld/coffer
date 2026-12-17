@@ -500,7 +500,11 @@ with it:
       items of its scopes, **except** `KindAlert`, `KindSetting`,
       `KindFlag` and another member's `KindBadReport`, which only admins
       of their scope (team admins for scope "") read, even when they
-      name the member. Task 8 adds the decoy rule for `KindVersion`;
+      name the member. Task 8 narrows `KindVersion` (spec §21 P6-7 as
+      amended): a member who is not an admin of the scope reads a
+      version record only if it wrote it, or it fetched or requested
+      that version (its own `KindFetch` or `KindRequest` record); no one
+      reads a `KindAlertBatch` (P6-8 as amended);
     - a scope admin: every record whose `Scope` it administers;
     - a team admin: every record;
     - a witness: none (`CodeRefused` for the whole request).
@@ -1077,7 +1081,9 @@ with it:
     (F16);
   - `internal/team/server/ops.go`: `postRequest`, `postApproval`,
     `fetchW` and `getVersion` call `noteDecoy`;
-  - `internal/team/server/chain.go`: `canRead`'s decoy rule (F2);
+  - `internal/team/server/chain.go`: `canRead`'s version rule (P6-7 as
+    amended: fetched, requested or written) and `KindFetch`;
+  - `internal/team/server/batch.go` (fix round 1): alert batches;
   - `internal/team/client/settings.go`: `Decoys`;
   - `internal/agent/team.go`: ops `team-decoy-set` and `team-decoys`;
   - `internal/cli/team.go`: `team decoy mark|unmark SCOPE/NAME` and
@@ -1095,19 +1101,26 @@ with it:
     for a decoy, when the caller is not an admin of the item's scope, it
     raises `decoy` (scope, subject = caller, item, `Note` = `what`:
     "request", "approval", "release" or "version fetch") with
-    `raise(a, false)`: each request and each use is raised at once,
-    never suppressed.
+    `raise(a, false)`: each request and each use is raised, never
+    suppressed. (Amended by fix round 1, spec §21 P6-8: "raised at once"
+    became "queued with the use's time and sent with the next alert
+    batch", one fixed-size `KindAlertBatch` record per
+    `AlertBatchInterval` whether or not it holds alerts; at load the
+    decoy alerts of the use records past the last batch's high-water
+    index are re-derived.)
   - Approvals (F4): approvers are always scope admins, so `postApproval`
     tests the **grantee** instead: it calls `noteDecoy(grantee, item,
     "approval", now)`, which raises when the grantee is not an admin of
     the scope (`Subject` = grantee). For a group grant the grantee is the
     requester.
-  - Chain reads (F2): `canRead` lets a member who is not an admin of the
-    scope read a decoy's `KindVersion` record only once a `decoy` alert
-    names that member for that item (so its own fetch receipt still
-    confirms, and no decoy-only "missing" appears); otherwise the index
-    is left out as any unreadable one. `KindAlert` and `KindSetting`
-    records stay admin-only (Task 3).
+  - Chain reads (F2, superseded by fix round 1, spec §21 P6-7): a
+    member's first `GetVersion` of each version writes a `KindFetch`
+    record for every item, and `canRead` lets a member who is not an
+    admin of the scope read a `KindVersion` record only if it wrote,
+    fetched or requested that version: the same rule for decoys and
+    normal items, so its own fetch receipt confirms and nothing flips at
+    an alert. `KindAlert` and `KindSetting` records stay admin-only
+    (Task 3); `KindAlertBatch` is read by no one.
   - `listItems` leaves decoys out for every caller who is not an admin
     of the item's scope. For the scope's admins it includes them with
     `ItemInfo.Decoy` true (a format change of `ItemInfo`, every caller in
@@ -1151,19 +1164,19 @@ with it:
     decoy out, and `team edit ops/bait --from x` still resolves it.
   - `TestDecoyAlerts` (driving the server ops directly, F24): a
     member's request, an admin's approval of it (alert on the grantee,
-    F4), a release and a `GetVersion` each raise one `decoy` alert at
-    once to `ops`'s admins, with no suppression. An admin of `ops`
+    F4), a release and a `GetVersion` each raise one `decoy` alert
+    (sent with the next alert batch, fix round 1) to `ops`'s admins,
+    with no suppression. An admin of `ops`
     fetching the version, or approving a grant to another admin, raises
     none. (Through the client, `team request` also calls `GetVersion`,
     so it raises two.)
   - `TestDecoyNoTipOff` (Review Focus 3): the same request flow against a
     decoy and against a normal item gives the requester equal response
     types and codes, and equal mail kinds and counts. The requester's
-    mailbox never holds a `MailAlert`. Chain reads (F2): before any alert
-    names it, the requester's `TypeChainProofs` for the decoy's version
-    record leaves it out exactly as for another scope's version, and its
-    reads of the request's `KindAlert` record are left out too; after the
-    alert, its own version receipt confirms.
+    mailbox never holds a `MailAlert`. Chain (fix round 1): both flows
+    grow the chain by records of the same kinds and sizes, with no alert
+    record; the requester reads the version records of both items (it
+    requested and fetched them), never another scope's.
   - CLI `TestTeamDecoyMarkWarns` (F23): marking an item with an existing
     version prints the warning before the prompt.
   - `TestDecoySettingsAdminsOnly` (Review Focus 3): a member's

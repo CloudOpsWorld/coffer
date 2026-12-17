@@ -61,57 +61,84 @@ type alertCool struct {
 }
 
 // raise signs alert a and mails it to its recipients (alertRecipients),
-// stamped with the team and the time now; its texts are first made valid
+// stamped with the team and, unless a.Time is set (the time of the action
+// it is about), the time now; its texts are first made valid
 // (cleanAlertText). Call with s.mu held.
+//
+// An alert with a Subject (rules 1-4, a decoy, a bad wrap, a refused
+// setting: an action of a member) is not sent at once: it is queued
+// (queueAlert) and sent with the next alert batch, which the server
+// writes once per AlertBatchInterval whatever happened (alertBatch). So
+// neither the chain's growth nor the server's work at the action tells
+// the member an alert was raised about it (P6-8, P6-13 as amended). Any
+// other alert (a stuck tier, refused connections, a setting change: no
+// member's own action) is sent at once, as below.
 //
 // Hold time: raise signs (one Ed25519 signature for the chain and one per
 // recipient) and writes to the store (one chain record, one mail file per
-// recipient) under s.mu: disk only, never network I/O. Rules 1-4 and the
-// event rules raise only after a member's or an admin's authenticated
-// action, so their cost under s.mu follows those actions. Rule 5
-// (refused connections) is driven by outside peers, and is kept off s.mu
-// but for a bounded batch (Task 7): NoteRefusal counts under its own
-// mutex (refMu) in O(1), into a table of at most MaxRefusalSources; tick
-// takes the sources due under refMu before it takes s.mu; under s.mu each
-// due source costs one cooldown check (alertFateOf, O(1)) and, if only
-// counted, nothing more; at most MaxRefusalAlertsPerTick rule-5 alerts a
-// tick are signed and delivered, the rest wait in the table for the next
-// tick; once the rule's key share is full, the sources with no key are
-// summed into one alert a tick (flushRefusals, detect.go). The chain record stays under s.mu (its
-// index is the alert's Chain); so do the per-recipient signatures and
-// mail writes, which the per-tick budget bounds: about one write per
-// admin, plus one, per budgeted alert every TickInterval.
+// recipient) under s.mu: disk only, never network I/O. A queued alert
+// costs one append in memory; its batch costs one record and its
+// recipients' mail writes per AlertBatchInterval, at most
+// proto.AlertBatchSlots alerts each. Rule 5 (refused connections) is
+// driven by outside peers, and is kept off s.mu but for a bounded batch
+// (Task 7): NoteRefusal counts under its own mutex (refMu) in O(1), into
+// a table of at most MaxRefusalSources; tick takes the sources due under
+// refMu before it takes s.mu; under s.mu each due source costs one
+// cooldown check (alertFateOf, O(1)) and, if only counted, nothing more;
+// at most MaxRefusalAlertsPerTick rule-5 alerts a tick are signed and
+// delivered, the rest wait in the table for the next tick; once the
+// rule's key share is full, the sources with no key are summed into one
+// alert a tick (flushRefusals, detect.go). The chain record stays under
+// s.mu (its index is the alert's Chain); so do the per-recipient
+// signatures and mail writes, which the per-tick budget bounds: about one
+// write per admin, plus one, per budgeted alert every TickInterval.
 //
 // With cooldown (the rate rules 1-5) an alert whose key (alertKey) had an
 // alert within AlertCooldown is only counted; the next alert of that key
 // carries the count in Suppressed (alertCooldown, which also bounds the
-// keys). The event rules (7, 9, 10, 11) pass false and are raised each
-// time.
+// keys). The cooldown is applied when the alert is raised, not when it is
+// sent. The event rules (7, 9, 10, 11) pass false and are raised each
+// time. Counts a rule could not carry (alertOverflow) go in the note of
+// its next alert raised.
 //
-// The alert is recorded first (a KindAlert record whose Body is the alert
-// signed with Dropped 0, Chain naming the record itself). The action that
+// An alert sent at once is recorded first (a KindAlert record whose Body
+// is the alert signed with Dropped 0, Chain naming the record itself);
+// a queued one is recorded in its batch's record (Chain naming it), then
+// sent (F22's order: queue, batch record, delivery). The action that
 // raised it is already recorded, so a failed record is logged and the
 // alert still delivered, with Chain proto.NoChain (F22).
 //
 // Each recipient gets a body signed for it (F6), whose Dropped is the
 // number of alerts to it evicted or not delivered since the server
-// started (memory only, P6-23); see deliverAlert. An alert with no
-// recipient (its subject is the only admin) is recorded only, and
-// counted in alertUnsent. A delivery failure is logged and counted, not
-// retried; the chain keeps every alert (team report shows the dropped
-// ones).
+// started (memory only, P6-23), counted when it is sent; see
+// deliverAlert. An alert with no recipient (its subject is the only
+// admin) is recorded only, and counted in alertUnsent. A delivery failure
+// is logged and counted, not retried; the chain keeps every alert (team
+// report shows the dropped ones).
 func (s *Server) raise(a proto.Alert, cooldown bool) {
+	s.raiseAt(a, cooldown, uint64(len(s.chainLeaves)))
+}
+
+// raiseAt is raise for an alert about the action whose chain record is at
+// src or later (the chain's size when the action was taken): a batch's
+// High stays at or below the src of every alert it carries over, so a
+// restart re-derives a carried decoy alert from its record.
+func (s *Server) raiseAt(a proto.Alert, cooldown bool, src uint64) {
 	if s.cur == nil {
 		return
 	}
 	now := s.now()
-	a.TeamID, a.Time, a.Suppressed, a.Dropped = s.cur.TeamID, now.Unix(), 0, 0
+	if a.Time == 0 {
+		a.Time = now.Unix()
+	}
+	a.TeamID, a.Suppressed, a.Dropped = s.cur.TeamID, 0, 0
 	a.Scope = cleanAlertText(a.Scope, chain.MaxScope)
 	a.Source = cleanAlertText(a.Source, proto.MaxAlertSource)
 	a.Note = cleanAlertText(a.Note, proto.MaxAlertNote)
 	a.Chain = uint64(len(s.chainLeaves))
 	// Checked before the cooldown is stamped: an alert that cannot be
-	// raised (an unknown rule) holds back none after it.
+	// raised (an unknown rule) holds back none after it. The overflow
+	// note is at most MaxAlertNote too, so it cannot make it fail later.
 	if _, err := proto.UnmarshalAlert(a.Marshal()); err != nil {
 		s.logf("alert %s: not raised, it does not encode: %v", proto.RuleName(a.Rule), err)
 		return
@@ -119,6 +146,11 @@ func (s *Server) raise(a proto.Alert, cooldown bool) {
 	if cooldown && !s.alertCooldown(&a, now) {
 		return
 	}
+	if a.Subject != ([32]byte{}) {
+		s.queueAlert(a, src)
+		return
+	}
+	s.addOverflow(&a)
 	signed := s.signAlert(a)
 	if _, perr := s.record(chain.Record{Kind: chain.KindAlert, Actor: s.nodeID, Subject: a.Subject, Scope: a.Scope,
 		Item: a.Item, Grant: a.Grant, Group: a.Group, Digest: sha256.Sum256(signed), Body: signed}); perr != nil {
@@ -127,6 +159,13 @@ func (s *Server) raise(a proto.Alert, cooldown bool) {
 			a.Chain = proto.NoChain
 		}
 	}
+	s.sendAlert(a)
+}
+
+// sendAlert delivers a, recorded, to each of its recipients
+// (alertRecipients), or counts it in alertUnsent when it has none. Call
+// with s.mu held.
+func (s *Server) sendAlert(a proto.Alert) {
 	to := s.alertRecipients(a.Scope, a.Subject)
 	if len(to) == 0 {
 		s.alertUnsent = satAdd(s.alertUnsent, 1)
@@ -135,6 +174,15 @@ func (s *Server) raise(a proto.Alert, cooldown bool) {
 	}
 	for _, admin := range to {
 		s.deliverAlert(admin, a)
+	}
+}
+
+// addOverflow puts the count of a's rule that no alert carried
+// (alertOverflow) in a's note, and clears it. Call with s.mu held.
+func (s *Server) addOverflow(a *proto.Alert) {
+	if n := s.alertOverflow[a.Rule]; n > 0 {
+		a.Note = overflowNote(a.Note, n)
+		delete(s.alertOverflow, a.Rule)
 	}
 }
 
@@ -165,10 +213,6 @@ func (s *Server) alertCooldown(a *proto.Alert, now time.Time) bool {
 		}
 		s.alertCools[k] = &alertCool{last: now}
 		s.alertKeys[a.Rule]++
-	}
-	if n := s.alertOverflow[a.Rule]; n > 0 {
-		a.Note = overflowNote(a.Note, n)
-		delete(s.alertOverflow, a.Rule)
 	}
 	return true
 }

@@ -568,7 +568,9 @@ func (s *Server) isAdminOf(id [32]byte, scope string) bool { return s.scopeAdmin
 
 // getVersion serves version V of an item (0: the current one) to a member
 // who may see its scope, with the chain index of its KindVersion record
-// (P6-6: the client's receipt).
+// (P6-6: the client's receipt). A member's first fetch of a version is
+// recorded (KindFetch, recordFetch) before the answer: it is what lets the
+// member read that version record (canRead).
 func (s *Server) getVersion(ss *session, body []byte) ([]byte, *proto.Error) {
 	r, err := proto.UnmarshalGetVersion(body)
 	if err != nil {
@@ -600,7 +602,25 @@ func (s *Server) getVersion(ss *session, body []byte) ([]byte, *proto.Error) {
 		return nil, perr
 	}
 	s.noteDecoy(ss.id, body2.ItemID, "version fetch", s.now())
+	if perr := s.recordFetch(ss.id, body2, ver.Signed); perr != nil {
+		return nil, perr
+	}
 	return proto.VersionResp{Signed: ver.Signed, Chain: i}.Marshal(), nil
+}
+
+// recordFetch writes the KindFetch record of member's first fetch of
+// version ver (signed, its signed version): Actor the member, the
+// version's scope, item and number, Digest that of the signed version.
+// A later fetch of the same version by the same member writes none, for
+// every item alike (chainIndex.touched, rebuilt from the chain at load).
+// A record that fails refuses the fetch (P6-4). Call with s.mu held.
+func (s *Server) recordFetch(member [32]byte, ver items.Version, signed []byte) *proto.Error {
+	if s.chainIdx.touched[memberV{member, ver.ItemID, ver.V}]&touchFetched != 0 {
+		return nil
+	}
+	_, perr := s.record(chain.Record{Kind: chain.KindFetch, Actor: member, Scope: ver.Scope, Item: ver.ItemID, V: ver.V,
+		Digest: sha256.Sum256(signed)})
+	return perr
 }
 
 // getShare serves the caller's own share record of a version (V 0: the

@@ -11,28 +11,40 @@ import (
 	"coffer/internal/team/proto"
 	"coffer/internal/team/store"
 	"coffer/internal/team/teamlog"
-	"coffer/internal/team/wire"
 )
 
 // chainIndex is the in-memory index of the server's chain records, rebuilt
 // from the store at load and extended by record: the indices of the
 // records about each item, each member (as Actor or Subject) and each
 // scope ("" for team-wide records), in chain order, and the index and
-// digest of the latest KindVersion record of each item version; and each
-// (member, item) a decoy alert names (decoyNamed: canRead's decoy rule).
+// digest of the latest KindVersion record of each item version; the item
+// versions each member fetched (a KindFetch record) or requested (a
+// KindRequest record), which canRead lets it read the version records of;
+// the index of the latest KindSetting record of each item (its decoy
+// mark, or unmark); and, at load, the uses past the last alert batch's
+// High (decoyUse: rederiveDecoys takes them).
 type chainIndex struct {
-	byItem     map[[16]byte][]uint64
-	byMember   map[[32]byte][]uint64
-	byScope    map[string][]uint64
-	byVersion  map[itemV]versionRec
-	decoyNamed map[decoyKey]bool
+	byItem    map[[16]byte][]uint64
+	byMember  map[[32]byte][]uint64
+	byScope   map[string][]uint64
+	byVersion map[itemV]versionRec
+	touched   map[memberV]uint8
+	settingAt map[[16]byte]uint64
+	uses      []decoyUse
 }
 
-// decoyKey is a member a decoy alert names, and the decoy item.
-type decoyKey struct {
+// memberV names one version of an item a member touched.
+type memberV struct {
 	member [32]byte
 	item   [16]byte
+	v      uint64
 }
+
+// The ways a member touched a version (chainIndex.touched).
+const (
+	touchFetched   uint8 = 1 << iota // a KindFetch record by it
+	touchRequested                   // a KindRequest record by it
+)
 
 // versionRec is the latest KindVersion record of an item version: its
 // index and the digest of the signed version it names.
@@ -49,12 +61,15 @@ type itemV struct {
 
 func newChainIndex() chainIndex {
 	return chainIndex{byItem: make(map[[16]byte][]uint64), byMember: make(map[[32]byte][]uint64),
-		byScope: make(map[string][]uint64), byVersion: make(map[itemV]versionRec), decoyNamed: make(map[decoyKey]bool)}
+		byScope: make(map[string][]uint64), byVersion: make(map[itemV]versionRec), touched: make(map[memberV]uint8),
+		settingAt: make(map[[16]byte]uint64)}
 }
 
 // add indexes record i: under its item (none for a zero item), its Actor
-// and its Subject (each once, none for a zero key) and its scope.
-func (x chainIndex) add(i uint64, r chain.Record) {
+// and its Subject (each once, none for a zero key) and its scope, and as
+// above by kind. At load (loading) it also keeps the uses past the last
+// alert batch's High.
+func (x *chainIndex) add(i uint64, r chain.Record, loading bool) {
 	if r.Item != ([16]byte{}) {
 		x.byItem[r.Item] = append(x.byItem[r.Item], i)
 	}
@@ -68,13 +83,27 @@ func (x chainIndex) add(i uint64, r chain.Record) {
 	if r.Kind == chain.KindVersion {
 		x.byVersion[itemV{r.Item, r.V}] = versionRec{i, r.Digest}
 	}
-	// The rule is in the signed alert only, not in the record's header.
-	if r.Kind == chain.KindAlert && r.Subject != ([32]byte{}) && r.Item != ([16]byte{}) {
-		if sg, err := wire.UnmarshalSigned(r.Body); err == nil {
-			if a, err := proto.UnmarshalAlert(sg.Body); err == nil && a.Rule == proto.RuleDecoy {
-				x.decoyNamed[decoyKey{r.Subject, r.Item}] = true
-			}
+	switch r.Kind {
+	case chain.KindFetch:
+		x.touched[memberV{r.Actor, r.Item, r.V}] |= touchFetched
+	case chain.KindRequest:
+		x.touched[memberV{r.Actor, r.Item, r.V}] |= touchRequested
+	case chain.KindSetting:
+		if r.Item != ([16]byte{}) {
+			x.settingAt[r.Item] = i
 		}
+	}
+	if !loading {
+		return
+	}
+	if r.Kind == chain.KindAlertBatch {
+		// The store checked the record decodes, not its body; one that
+		// does not keeps every use (re-deriving too many, never too few).
+		if b, err := proto.UnmarshalAlertBatch(r.Body); err == nil {
+			x.uses = slices.DeleteFunc(x.uses, func(u decoyUse) bool { return u.index < b.High })
+		}
+	} else if u, ok := decoyUseOf(i, r); ok {
+		x.uses = append(x.uses, u)
 	}
 }
 
@@ -88,7 +117,7 @@ func (s *Server) loadChain() error {
 		if err != nil {
 			return fmt.Errorf("server: chain record %d: %w", i, err)
 		}
-		s.chainIdx.add(i, r)
+		s.chainIdx.add(i, r, true)
 	}
 	return nil
 }
@@ -141,7 +170,7 @@ func (s *Server) record(r chain.Record) (uint64, *proto.Error) {
 		return 0, internal("chain", err)
 	}
 	s.chainLeaves = append(s.chainLeaves, chain.LeafHash(rec))
-	s.chainIdx.add(i, r)
+	s.chainIdx.add(i, r, false)
 	if storeFail != nil && storeFail("chain-written") {
 		return 0, internal("chain", errors.New("injected after the record was written"))
 	}
@@ -170,19 +199,25 @@ func (s *Server) versionRecord(item [16]byte, v uint64, signed []byte) (uint64, 
 }
 
 // canRead reports whether member id may read chain record r (P6-7 as
-// amended, F2): a team admin every record; an admin of a scope every
+// amended): no one an alert batch (the alerts reach the admins by mail);
+// a team admin every other record; an admin of a scope every other
 // record of it; any other member the records it acted in or that are
-// about it, and the version records of its scopes' items, except alert,
-// setting, flag and deny records and another member's bad-wrap report, which
-// only the admins of their scope (team admins for scope "") read; an
-// alert record is never read by its own subject, an admin included
-// (ruling a of the Task 5 review: no alert tips off its subject). A
-// witness or a non-member reads none. A decoy's KindVersion record is
-// read by a member who is not an admin of its scope (nor its author) only
-// once a decoy alert names that member for the item (F2): its own fetch
-// receipt then confirms, and before, the record is left out as any
-// unreadable one is, so the chain does not tell a decoy from another
-// scope's item. Call with s.mu held, after genesis.
+// about it, except alert, setting, flag and deny records and another
+// member's bad-wrap report, which only the admins of their scope (team
+// admins for scope "") read; an alert record is never read by its own
+// subject, an admin included (ruling a of the Task 5 review: no alert
+// tips off its subject). A witness or a non-member reads none.
+//
+// A member who is not an admin of a version's scope reads its version
+// record only if it wrote the version, or it is in the scope and fetched
+// or requested that version (a KindFetch or KindRequest record of its
+// own, chainIndex.touched): the same rule for every item, so the records
+// a member reads tell a decoy from no other item, and its own fetch
+// receipt always confirms. The fetch or request is taken from the whole
+// chain written, not only the co-signed part: a version record under the
+// published head that the member fetches now is readable at its next
+// sync, before the fetch record is co-signed. Call with s.mu held, after
+// genesis.
 //
 // The rights are those of the team state at the latest co-signed head
 // (s.pub), not of s.cur: a member checks its receipts against the state
@@ -206,7 +241,8 @@ func (s *Server) canRead(id [32]byte, r chain.Record) bool {
 	switch {
 	// An alert about a member, or a denial of its request, is never
 	// shown to it, even when it is an admin of the record's scope (P6-11).
-	case !member, r.Kind == chain.KindAlert && r.Subject == id, r.Kind == chain.KindDeny && r.Subject == id:
+	case !member, r.Kind == chain.KindAlertBatch, r.Kind == chain.KindAlert && r.Subject == id,
+		r.Kind == chain.KindDeny && r.Subject == id:
 		return false
 	case st.TeamAdmins[id], r.Scope != "" && scopeAdmin(r.Scope):
 		return true
@@ -220,10 +256,7 @@ func (s *Server) canRead(id [32]byte, r chain.Record) bool {
 	if r.Actor == id || r.Subject == id {
 		return true
 	}
-	if r.Kind == chain.KindVersion && s.decoys[r.Item] && !s.decoyNamed(id, r.Item) {
-		return false
-	}
-	return r.Kind == chain.KindVersion && (scopeAdmin(r.Scope) || slices.Contains(m.Scopes, r.Scope))
+	return r.Kind == chain.KindVersion && slices.Contains(m.Scopes, r.Scope) && s.chainIdx.touched[memberV{id, r.Item, r.V}] != 0
 }
 
 // chainID is the id of the server's chain: the team's log chain id (P6-2),

@@ -122,8 +122,8 @@ func TestDecoyHiddenFromLists(t *testing.T) {
 
 // TestDecoyAlerts (F4, F24; the server's ops driven directly): a
 // member's request, an admin's approval of it (the alert names the
-// grantee), its release and a GetVersion each raise one decoy alert at
-// once to ops's admins and the team admins, none suppressed, a repeat
+// grantee), its release and a GetVersion each raise one decoy alert,
+// sent with the next alert batch, to ops's admins and the team admins, none suppressed, a repeat
 // fetch again; never to the member. An admin of ops fetching the version,
 // or approving a grant to another admin, raises none.
 func TestDecoyAlerts(t *testing.T) {
@@ -174,31 +174,6 @@ func TestDecoyAlerts(t *testing.T) {
 	}
 }
 
-// TestDecoyAlertAfterResponse (P6-13, timing): a decoy fetch's response
-// is produced before its alert is recorded or mailed; the work left for
-// after the response raises it.
-func TestDecoyAlertAfterResponse(t *testing.T) {
-	f := decoyFx(t)
-	f.putItem(baitItem, "ops", items.TierStandard)
-	f.mark(baitItem, 1, true)
-	before := f.s.ChainLen()
-	rt, _, _, late := f.s.handleFrame(f.sess(f.m2), proto.TypeGetVersion, proto.GetVersion{ItemID: baitItem}.Marshal())
-	if rt != proto.Resp(proto.TypeGetVersion) || late == nil {
-		t.Fatalf("response %#x, late work %v", rt, late != nil)
-	}
-	if f.s.ChainLen() != before || len(f.decoyAlerts(f.f1)) != 0 {
-		t.Fatal("the alert was raised before the response")
-	}
-	late()
-	if f.s.ChainLen() != before+1 || len(f.decoyAlerts(f.f1)) != 1 {
-		t.Fatal("the late work raised no alert")
-	}
-	_, _, _, late = f.s.handleFrame(f.sess(f.m1), proto.TypeGetVersion, proto.GetVersion{ItemID: baitItem}.Marshal())
-	if late != nil {
-		t.Fatal("an admin's fetch left work")
-	}
-}
-
 // requesterView is what a member sees of a request flow for item: each
 // response's type and code, and the mail kinds it received, in order.
 type requesterView struct {
@@ -238,13 +213,38 @@ func (f *fx) flowFor(ver items.Built, rid [16]byte) requesterView {
 	return v
 }
 
-// TestDecoyNoTipOff (Review Focus 3, F2): the same flow against a decoy
-// and a normal item gives the requester the same response codes and the
-// same mail, and never a MailAlert. In the chain, before any alert names
-// it, the requester's ChainProofs leaves out the decoy's version record
-// exactly as another scope's, and the request's decoy alert record is
-// always left out; once the alert names it, its own version receipt
-// confirms.
+// recShape is a chain record's kind and encoded length: what the chain's
+// growth tells a member that cannot read it.
+type recShape struct {
+	kind chain.Kind
+	size int
+}
+
+// shapes is the shape of each record from index from on.
+func (f *fx) shapes(from uint64) []recShape {
+	f.t.Helper()
+	var out []recShape
+	for i := from; i < f.s.ChainLen(); i++ {
+		b, err := f.s.st.ChainRecord(i)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		r, err := chain.Unmarshal(b)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		out = append(out, recShape{r.Kind, len(b)})
+	}
+	return out
+}
+
+// TestDecoyNoTipOff (Review Focus 3; P6-7, P6-13 as amended): the same
+// flow against a decoy and a normal item gives the requester the same
+// response codes, the same mail (never a MailAlert) and the same chain
+// growth (records of the same kinds and sizes, no alert record), and the
+// requester reads the version records of both (it requested and fetched
+// them) and of neither of eng's. The decoy alerts reach ops's admins with
+// the next batch.
 func TestDecoyNoTipOff(t *testing.T) {
 	f := decoyFx(t)
 	ix := func(b []byte) uint64 {
@@ -260,35 +260,74 @@ func TestDecoyNoTipOff(t *testing.T) {
 	realV := ix(f.ok(f.sess(f.f1), proto.TypePutVersion, f.putReq(real, nil)))
 	engV := ix(f.ok(f.sess(f.f1), proto.TypePutVersion, f.putReq(f.newVersion([16]byte{0xe9}, "eng", 1, items.TierStandard, []byte("x"), f.f1), nil)))
 	f.mark(baitItem, 1, true)
-	if got := f.chainRead(f.sess(f.m2), baitV, realV, engV); !slices.Equal(got, []uint64{realV}) {
-		t.Fatalf("before any alert, the member reads %v", got)
+	if got := f.chainRead(f.sess(f.m2), baitV, realV, engV); len(got) != 0 {
+		t.Fatalf("before any fetch, the member reads %v", got)
 	}
 	from := f.s.ChainLen()
 	got := f.flowFor(bait, [16]byte{0x51})
+	mid := f.s.ChainLen()
 	want := f.flowFor(real, [16]byte{0x52})
 	if !slices.Equal(got.codes, want.codes) || !slices.Equal(got.mail, want.mail) {
 		t.Fatalf("decoy %+v, normal %+v", got, want)
 	}
+	if gs, ws := f.shapes(from)[:mid-from], f.shapes(mid); !slices.Equal(gs, ws) {
+		t.Fatalf("the decoy's flow grew the chain by %v, the normal item's by %v", gs, ws)
+	}
+	for _, r := range f.chainRecs(from) {
+		if r.Kind == chain.KindAlert || r.Kind == chain.KindAlertBatch {
+			t.Fatalf("an alert recorded during the flow: %+v", r)
+		}
+	}
 	if slices.Contains(got.mail, proto.MailAlert) || len(f.alertsOf(f.m2)) != 0 {
 		t.Fatal("the requester was mailed an alert")
 	}
-	var alerts []uint64
-	for i, r := range f.chainRecs(from) {
-		if r.Kind == chain.KindAlert {
-			alerts = append(alerts, from+uint64(i))
-		}
+	if l := f.decoyAlerts(f.f1); len(l) == 0 {
+		t.Fatal("no decoy alert sent with the batch")
 	}
-	if len(alerts) == 0 {
-		t.Fatal("no decoy alert recorded")
+	if read := f.chainRead(f.sess(f.m2), baitV, realV, engV); !slices.Equal(read, []uint64{baitV, realV}) {
+		t.Fatalf("after the flows, the member reads %v", read)
 	}
-	read := f.chainRead(f.sess(f.m2), append([]uint64{baitV, realV, engV}, alerts...)...)
-	if !slices.Equal(read, []uint64{baitV, realV}) {
-		t.Fatalf("after the alerts, the member reads %v (alerts at %v)", read, alerts)
+	if got := f.chainRead(f.sess(f.m3), baitV, realV); len(got) != 0 {
+		t.Fatalf("another scope's admin reads %v", got)
 	}
-	// Another member, never named, still reads no decoy version record.
+}
+
+// TestDecoyFetchLooksReal (P6-13 as amended): two members fetch the same
+// version, one before the item is marked a decoy and one after: the two
+// answers are the same bytes and each fetch grows the chain by one record
+// of the same kind and size; the decoy's alert waits for the next batch,
+// so the fetch itself writes nothing else.
+func TestDecoyFetchLooksReal(t *testing.T) {
+	f := settingsFx(t)
 	f.addMember(f.m3, "m3", "ops")
-	if got := f.chainRead(f.sess(f.m3), baitV, realV); !slices.Equal(got, []uint64{realV}) {
-		t.Fatalf("another member reads %v", got)
+	f.publish()
+	f.putItem(baitItem, "ops", items.TierStandard)
+	fetch := func(id *identity.Identity) ([]byte, []recShape) {
+		t.Helper()
+		n := f.s.ChainLen()
+		resp, perr := f.getVersion(id, baitItem)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		return resp, f.shapes(n)
+	}
+	before, beforeGrowth := fetch(f.m2)
+	f.mark(baitItem, 1, true)
+	after, afterGrowth := fetch(f.m3)
+	if !bytes.Equal(before, after) {
+		t.Fatal("the decoy's answer differs from the same item's before the mark")
+	}
+	if len(beforeGrowth) != 1 || beforeGrowth[0].kind != chain.KindFetch || !slices.Equal(beforeGrowth, afterGrowth) {
+		t.Fatalf("growth before the mark %v, after %v", beforeGrowth, afterGrowth)
+	}
+	f.s.mu.Lock()
+	queued := len(f.s.alertQueue)
+	f.s.mu.Unlock()
+	if queued != 1 {
+		t.Fatalf("%d alerts waiting for the batch, want the decoy's", queued)
+	}
+	if l := f.decoyAlerts(f.f1); len(l) != 1 || l[0].Subject != kid(f.m3) {
+		t.Fatalf("decoy alerts %+v", l)
 	}
 }
 
