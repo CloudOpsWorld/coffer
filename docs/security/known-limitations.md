@@ -3427,7 +3427,10 @@ What it guarantees, and what it does not:
   the oldest is dropped and the first drop is reported) in its persisted
   team state and, at each sync, checks each one the newest co-signed head
   covers: the record must be its own event (or the version it fetched)
-  and must be included. A receipt not covered 15 minutes after it was
+  and must be included. A fetch receipt proves the version record, not
+  that the fetch itself was recorded: a dishonest server can leave out
+  the member's `fetch` record and the receipt still confirms. A receipt
+  not covered 15 minutes after it was
   made (`client.ReceiptGrace`), a record that does not match, or a
   covered receipt whose checks failed 3 times once past the grace, is a
   "missing record": audited locally and shown by `coffer team status`
@@ -3471,8 +3474,11 @@ What it guarantees, and what it does not:
   orphaned grants are recorded before they are made, so a failed record
   leaves the grant unrevoked (already unopenable) until the next tick
   retries it.
-- **The store grows for good (P6-5).** One atomic file per record, the
-  leaf hashes in memory, nothing pruned. Every member's first fetch of
+- **The store grows for good (P6-5).** One atomic file per record,
+  nothing pruned. In memory, each record costs its leaf hash and its
+  entries in the chain index (its kind and scope, and its place in the
+  lists by item, member and scope), and an event past the per-version
+  caps one entry more. Every member's first fetch of
   each version writes one record (for every item alike, so a decoy looks
   like any item, §87): fetch records are bounded only by members ×
   versions, the index of who fetched what lives in memory, and no rule
@@ -3510,7 +3516,9 @@ by them. `coffer team report verify FILE` checks one. What a report proves:
   size. So a record left out of a report was left out either by the
   server (its signed page lacks it) or by the report's maker (a signed
   page holds it), and which can be told. It does not detect an omission
-  by itself.
+  by itself. The cursor that resumes a page inside a batch is keyed by a
+  random key the server makes at each start: a report under way while
+  the server restarts can be refused, and is made again.
 - **Alerts in a report are proven.** The alerts about members a report
   holds (for an authorised admin, never their subject) are each proven
   in their batch's chain record: a batch is committed to by a Merkle tree
@@ -3587,11 +3595,11 @@ scope names, counts and times, never an item name.
   | 4 | `after-denial` | a member requests an item after `N` denials of that member for that item within `Window` |
   | 5 | `refused-connections` | one source has `N` connections refused within `Window` (to the team admins) |
   | 6 | `top-use` | reserved, never raised until plan 4 (§89) |
-  | 7 | `stuck-tier` | a tier has fewer admins than its `k` |
+  | 7 | `stuck-tier` | a tier comes to have fewer than `k`+1 admins, so it takes no new approvals |
   | 8 | `witness-alarm` | reserved: a witness alarm keeps its own `MailAlarm` path, which reaches every team admin |
   | 9 | `decoy` | a decoy is requested, approved, used or fetched by a non-admin (§87) |
   | 10 | `bad-wrap` | a member reports a wrap or re-wrap that does not open (below) |
-  | 11 | `setting-changed` | thresholds change, a settings change by an admin is refused, or a decoy is unmarked |
+  | 11 | `setting-changed` | thresholds change, a settings change by an admin is refused, or a decoy is marked or unmarked |
   | 12 | `alert-batch-lost` | at start, the latest alert batch file is lost or does not match its record (to the team admins) |
 
 - **Thresholds, defaults and bounds (P6-9).** Rules 1 to 5 have
@@ -3679,12 +3687,15 @@ scope names, counts and times, never an item name.
   - **non-decoy alerts queued before their batch is written are lost at
     a crash** (rules 1 to 4, refused settings, bad-wrap reports). The
     acts behind them are in the chain, where a report finds them;
-  - decoy alerts from a first fetch, a request, an approval, a release
-    or an edit are not lost: at start the server re-derives them from
-    those records past the last batch's high-water index. One may
-    arrive twice. **A decoy alert from a refused probe, or from a repeat
-    fetch of a version the member already fetched, writes no record of
-    its own and is lost at a crash like the others** (ruling T8-6);
+  - decoy alerts from a first fetch, a request, an approval, a release,
+    an edit or a recorded bad re-wrap report are not lost: at start the
+    server re-derives them from those records past the last batch's
+    high-water index, for the uses after the decoy mark that is in force
+    (a change that was recorded but could not be stored does not count).
+    One may arrive twice. **A decoy alert from a refused probe, from a
+    repeat fetch of a version the member already fetched, or from a bad
+    re-wrap report that is only counted (below) writes no record of its
+    own and is lost at a crash like the others** (ruling T8-6);
   - a batch whose mail was cut short is mailed again at start (its
     alerts may arrive twice, never not at all).
 - **The demote-and-re-promote gap (N4).** The re-derivation judges
@@ -3787,8 +3798,9 @@ scope names, counts and times, never an item name.
 
 A decoy is a team item that no one should use. `coffer team decoy mark
 SCOPE/NAME`, run by two admins of the item's scope, marks it; `coffer
-team decoy unmark SCOPE/NAME` (again two) unmarks it and alerts the
-scope's admins and the team admins; `coffer team decoys [SCOPE]` lists
+team decoy unmark SCOPE/NAME` (again two) unmarks it. Each, once applied,
+alerts the scope's admins and the team admins (`setting-changed`, §86).
+`coffer team decoys [SCOPE]` lists
 the decoys and the changes waiting. Any request for it, approval, use
 (`W_v` release), edit or version fetch by anyone who is not an admin of
 its scope raises a `decoy` alert, sent with the next alert batch (§86).
@@ -3821,6 +3833,17 @@ its scope raises a `decoy` alert, sent with the next alert batch (§86).
   team decoy mark` warns when the item has a version from before the
   mark ("members may have seen this item in their list; it will
   disappear from it"). New items, created as decoys, make better decoys.
+- **A decoy cannot be granted to a group.** The server refuses an
+  admin's approval of a group grant of a decoy, with the same error as
+  any approval that makes no valid grant ("no valid grant"); only an
+  admin of the scope can meet it, and the requester is told nothing, as
+  with any request not approved. The reason: each key job of the group
+  would fetch the decoy and raise a false alert, and the group's grant
+  list would show the decoy to its members. **A group grant completed
+  before the item was marked is not revoked:** until it ends, the
+  group's key jobs raise such false alerts, and a member can see in the
+  grant list an item its item list leaves out. What to do: revoke the
+  item's group grants before marking it, or use a new item as the decoy.
 - **A decoy found through the server's disk is not detected.** Only
   actions through the server's protocol raise the alert. Someone who
   reads the server's files (with the storage key, §42) learns which

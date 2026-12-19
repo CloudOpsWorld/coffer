@@ -68,7 +68,7 @@ change names its finding.
 
 The rulings are spec §21 (P6-1 to P6-21). The plan applies them and does
 not restate them. Two more rulings, made while writing the plan, cover
-only how the plan is carried out:
+only how the plan is carried out (added to spec §21 by the final review):
 
 - **Ruling P6-22 (pending settings in memory):** a setting that waits for
   its second signature is kept in the server's memory only. A restart
