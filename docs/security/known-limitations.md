@@ -691,14 +691,23 @@ the clock back extends both; moving it forward ends them early.
 
 **The idle clock starts when an unlock completes.** An unlock still under
 way is bounded separately: from the moment it has the vault open and its
-audit log checked, it has the idle timeout or 1 minute, whichever is
-longer, to write its own audit entry and save. No client activity extends
-that. Past it (a disk that does not answer) the vault is wiped without
-waiting for the write, and the unlock answers "locked" once the write
-returns. With the default idle timeout of 8 hours a hung unlock can thus
-keep the keys in memory for 8 hours, as a hung operation in an unlocked
-vault can; `coffer lock`, a screen lock and sleep wipe them at once. This
-bound, too, is compared by the wall clock.
+audit log checked, it has 1 minute, whatever the idle timeout, to write
+its own audit entry and save. No client activity extends that. Past it (a
+disk that does not answer) the vault is wiped without waiting for the
+write, and the unlock answers "locked" once the write returns; the user
+unlocks again. The audit log gives the lock's reason as "unlock did not
+finish in time". This bound, too, is compared by the wall clock.
+
+**On macOS a Keychain dialog can use up that minute.** The save reads the
+rollback counter from the login keychain (§16). For an unsigned or
+rebuilt coffer, macOS can ask the user for access to it. The vault's open
+reads the same counter first, so the dialog normally appears before the
+minute starts; a second one can appear during the save if the user chose
+"Allow" instead of "Always Allow", or if the login keychain was locked in
+between. If it stays open for more than a minute the vault is wiped, and
+the unlock answers "locked" once the dialog is closed. What to do: unlock
+again, and choose "Always Allow". This comes from reading the code; it has
+not been tested on a Mac.
 
 ## 11. Restore and audit-log ownership
 

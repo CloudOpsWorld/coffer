@@ -172,9 +172,12 @@ type Server struct {
 	// must end, set by attach (before unlocking) and by nothing else, so
 	// no activity extends it: past it the idle timer wipes the vault.
 	unlockBy atomic.Int64
-	// unlockBound (tests; 0: defaultUnlockBound) is the least time an
-	// unlock has from attach to its end; a longer IdleTimeout gives more.
+	// unlockBound (tests; 0: defaultUnlockBound) is the time an unlock has
+	// from attach to its end, whatever IdleTimeout is (F-9).
 	unlockBound time.Duration
+	// beforeIdleRearm (tests) runs in idleCheck just before it sets the
+	// timer again for a vault used since.
+	beforeIdleRearm func()
 	// wipe holds every secret a lock wipes without s.mu (wipe.go).
 	wipe wipeSet
 	// settling: the settler (settle) is running.
@@ -549,16 +552,21 @@ func (s *Server) lastUseTime() time.Time { return time.Unix(0, s.lastUse.Load())
 // defaultUnlockBound is unlockBound's default.
 const defaultUnlockBound = time.Minute
 
+// unlockOverran is the lock entry's reason for a vault wiped because the
+// unlock that installed it passed its bound (F-9).
+const unlockOverran = "unlock did not finish in time"
+
 // idleCheck is the idle timer: it decides without s.mu (installed,
 // lastUse, unlocking and unlockBy are atomic) and locks through lockAll,
 // so an operation stuck in file I/O cannot keep the vault unlocked past
 // its idle timeout, nor an unlock stuck in its own writes past unlockBy
-// (max(IdleTimeout, unlockBound) after the vault was installed, F-5).
+// (unlockBound after the vault was installed, F-5, F-9).
 func (s *Server) idleCheck() {
 	v := s.installed.Load()
 	if v == nil {
 		return
 	}
+	reason := "idle"
 	if s.unlocking.Load() {
 		if v.Wiped() {
 			return // a lock wiped it already; the unlock closes it when it ends
@@ -572,16 +580,30 @@ func (s *Server) idleCheck() {
 			}
 			return
 		}
-		// The unlock holds s.mu, so lockAll wipes at once, out of band. If
-		// it has just ended, lockAll checks the idle timeout again.
+		reason = unlockOverran // it holds s.mu: lockAll wipes at once, out of band
 	} else if left := s.IdleTimeout - wallNow().Sub(s.lastUseTime()); left > 0 {
+		if s.beforeIdleRearm != nil {
+			s.beforeIdleRearm()
+		}
 		s.idle.Reset(left)
+		if s.unlocking.Load() {
+			// The vault was locked and a new unlock installed one
+			// meanwhile: this Reset may have replaced the unlock's bound
+			// with the longer idle timeout. Decide again. (attach sets
+			// unlocking before its own Reset, so one not seen here sets
+			// the timer after this.)
+			s.idle.Reset(0)
+		}
 		return
 	}
 	if f := idleDecided.Load(); f != nil {
 		(*f)()
 	}
-	s.lockAll("idle", nil, true)
+	if reason == unlockOverran && !s.unlocking.Load() {
+		s.idle.Reset(0) // it has just ended: the idle timeout decides
+		return
+	}
+	s.lockAll(reason, nil, true)
 }
 
 // idleDecided (tests), when set, runs when the idle timer has decided to
@@ -918,14 +940,13 @@ func (s *Server) endLogOpen() {
 
 // attach installs a freshly opened vault whose audit log is open (see
 // openLogUnlocked). Until the unlock ends the idle timer holds it to
-// max(IdleTimeout, unlockBound) from now (F-5); the caller must run
-// unlockDone, which starts the idle clock.
+// unlockBound from now (F-5, F-9); the caller must run unlockDone, which
+// starts the idle clock.
 func (s *Server) attach(v *vault.Vault) {
 	bound := s.unlockBound
 	if bound <= 0 {
 		bound = defaultUnlockBound
 	}
-	bound = max(bound, s.IdleTimeout)
 	s.unlockBy.Store(wallNow().Add(bound).UnixNano())
 	s.unlocking.Store(true) // before installed: see unlocking
 	s.v, s.vaultID = v, v.ID()

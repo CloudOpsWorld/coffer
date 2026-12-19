@@ -606,8 +606,7 @@ func TestHungUnlockWipedAtBound(t *testing.T) {
 			t.Fatal("the next unlock did not idle-lock")
 		}
 	}
-	// One entry for the wipe at the bound, one for this idle lock. The
-	// entry is written after the vault is closed: wait for it.
+	// The entry is written after the vault is closed: wait for it.
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
 		n := 0
 		for _, ev := range e.events(t) {
@@ -615,32 +614,151 @@ func TestHungUnlockWipedAtBound(t *testing.T) {
 				n++
 			}
 		}
-		if n == 2 {
+		if n == 1 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("%d idle lock entries, want 2", n)
+			t.Fatalf("%d idle lock entries, want 1", n)
 		}
 	}
 }
 
-// F-5: an idle timeout longer than the bound gives an unlock that long.
-func TestUnlockBoundAtLeastIdleTimeout(t *testing.T) {
-	e := newEnv(t, soft.NewPresence(true), time.Minute, func(s *Server) {
-		s.unlockBound = 20 * time.Millisecond
-		s.beforeAppend = func(ev audit.Event) error {
-			if ev.Kind == audit.KindUnlock {
-				time.Sleep(300 * time.Millisecond)
-			}
-			return nil
+// hungUnlocks makes every unlock's audit write wait until free is called.
+func hungUnlocks(t *testing.T, s *Server) (free func()) {
+	release := make(chan struct{})
+	s.beforeAppend = func(ev audit.Event) error {
+		if ev.Kind == audit.KindUnlock {
+			<-release
 		}
+		return nil
+	}
+	var once sync.Once
+	free = func() { once.Do(func() { close(release) }) }
+	t.Cleanup(free)
+	return free
+}
+
+// waitBoundWipe waits until the unlock under way has been wiped.
+func waitBoundWipe(t *testing.T, e *env) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if v := e.srv.installed.Load(); v != nil && v.Wiped() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("a hung unlock was not wiped at its bound")
+		}
+	}
+}
+
+// F-9: the bound is the same however long the idle timeout is, and the
+// wipe has its own reason in the audit log, not "idle".
+func TestUnlockBoundIgnoresIdleTimeout(t *testing.T) {
+	var free func()
+	e := newEnv(t, soft.NewPresence(true), time.Hour, func(s *Server) {
+		s.unlockBound = 100 * time.Millisecond
+		free = hungUnlocks(t, s)
 	})
+	defer free()
+	c := e.client(t)
+	res := make(chan error, 1)
+	go func() { _, err := c.Unlock(pass); res <- err }()
+	waitBoundWipe(t, e)
+	free()
+	if err := <-res; !errors.Is(err, ErrLocked) {
+		t.Fatalf("the late unlock answered %v; want locked", err)
+	}
+	want := unlockOverran + "; recorded unkeyed"
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		found := false
+		for _, ev := range e.events(t) {
+			if ev.Kind == audit.KindLock && strings.HasPrefix(ev.Method, "idle") {
+				t.Fatalf("the wipe is recorded as idle: %+v", ev)
+			}
+			found = found || ev.Kind == audit.KindLock && strings.HasPrefix(ev.Method, want)
+		}
+		if found {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no lock entry %q", want)
+		}
+	}
+}
+
+// F-9: an unlock that ends just as its bound fires stands: the idle
+// timeout decides then, even with another operation holding s.mu.
+func TestUnlockEndsAsBoundFires(t *testing.T) {
+	var free func()
+	held := make(chan struct{})
+	e := newEnv(t, soft.NewPresence(true), time.Hour, func(s *Server) {
+		s.unlockBound = 50 * time.Millisecond
+		free = hungUnlocks(t, s)
+	})
+	defer free()
+	f := func() {
+		free()
+		for e.srv.unlocking.Load() {
+			time.Sleep(time.Millisecond)
+		}
+		e.srv.mu.Lock() // another operation
+		close(held)
+	}
+	idleDecided.Store(&f)
+	defer idleDecided.Store(nil)
+	defer time.AfterFunc(10*time.Second, free).Stop() // the bound never fired
+	if _, err := e.client(t).Unlock(pass); err != nil {
+		t.Fatalf("unlock: %v", err)
+	}
+	select {
+	case <-held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the bound did not fire")
+	}
+	v := e.srv.installed.Load()
+	time.Sleep(200 * time.Millisecond)
+	wiped := v == nil || v.Wiped()
+	e.srv.mu.Unlock()
+	if wiped {
+		t.Fatal("an unlock that had ended was wiped at its bound")
+	}
+}
+
+// F-9: an idle check that stalls before it sets the timer again, while the
+// vault is locked and a new unlock installs one, does not replace that
+// unlock's bound with the idle timeout.
+func TestStaleIdleCheckKeepsUnlockBound(t *testing.T) {
+	e := newEnv(t, soft.NewPresence(true), time.Hour)
 	c := e.client(t)
 	if _, err := c.Unlock(pass); err != nil {
-		t.Fatalf("an unlock within its idle timeout: %v", err)
+		t.Fatal(err)
 	}
-	if st, err := c.Status(); err != nil || !st.Unlocked {
-		t.Fatalf("status %+v, %v; want unlocked", st, err)
+	res := make(chan error, 1)
+	var free func()
+	e.srv.beforeIdleRearm = func() { // in this goroutine; the timer itself is an hour away
+		e.srv.beforeIdleRearm = nil
+		if err := c.Lock(); err != nil {
+			t.Error(err)
+		}
+		e.srv.mu.Lock()
+		e.srv.unlockBound = 300 * time.Millisecond
+		free = hungUnlocks(t, e.srv)
+		e.srv.mu.Unlock()
+		go func() { _, err := c.Unlock(pass); res <- err }()
+		for deadline := time.Now().Add(10 * time.Second); !e.srv.unlocking.Load() || e.srv.installed.Load() == nil; time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Error("the second unlock did not start")
+				return
+			}
+		}
+		time.Sleep(50 * time.Millisecond) // attach sets the timer last
+	}
+	e.srv.idleCheck()
+	defer free()
+	waitBoundWipe(t, e)
+	free()
+	if err := <-res; !errors.Is(err, ErrLocked) {
+		t.Fatalf("the late unlock answered %v; want locked", err)
 	}
 }
 
