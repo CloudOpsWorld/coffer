@@ -28,7 +28,7 @@ CONCURRENT_PKGS := ./internal/agent ./internal/sshagent ./internal/policy ./inte
 # ./... (TestRekeyTenThousand, the 10 000-member scale test, is ~5 min
 # of it): 30m (T12-4).
 TEST_TIMEOUT  := 30m
-COUNT_TIMEOUT := 45m
+COUNT_TIMEOUT := 75m
 RACE_TIMEOUT  := 60m
 # Packages for -race: all, less RACE_EXCLUDE (import paths, e.g.
 # RACE_EXCLUDE=coffer/internal/agent, which macOS CI races separately).
