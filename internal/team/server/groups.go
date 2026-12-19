@@ -149,8 +149,9 @@ func (s *Server) groupApprovable(ver items.Version, app items.Approval, need int
 // for each member that ran one, and the group's grant list would show
 // its members an item their lists leave out. The refusal is the plain
 // one of an approval that makes no valid grant and does not name the
-// decoy. It is checked after everything else, so only an admin of the
-// item's scope, who may list its decoys, can meet it; the requester is
+// decoy. A caller meets it only after its approvals were found valid on
+// the current state (postApproval, completeGrant), so only an admin of
+// the item's scope, who may list its decoys, can meet it (F-6); the requester is
 // told nothing, as of any approval refused. Call with s.mu held.
 func (s *Server) groupDecoyRefused(item, group [16]byte) *proto.Error {
 	if group == ([16]byte{}) || !s.isDecoy(item) {

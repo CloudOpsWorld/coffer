@@ -577,3 +577,36 @@ func TestDecoyGroupGrantNotCompleted(t *testing.T) {
 		t.Fatalf("once unmarked: complete %v, %v", g.Complete, err)
 	}
 }
+
+// TestDecoyRepeatedApprovalFormerAdmin (F-6): an admin approves two
+// pending group grants, loses the role, then one item is marked a decoy:
+// its approvals posted again get the same refusal, code and text, for
+// both items, the one of a caller who is no admin.
+func TestDecoyRepeatedApprovalFormerAdmin(t *testing.T) {
+	f, _, gk := groupFx(t, 2, true) // m3 an admin of ops
+	f.scopeAdmin(f.m1, "ops", true) // so that the tier stays approvable without m3
+	bait := f.putItem(baitItem, "ops", items.TierStandard)
+	real := f.putItem(realItem, "ops", items.TierStandard)
+	approve := func(ver items.Built, item [16]byte) []byte {
+		t.Helper()
+		rid := f.postGroupRequest(f.m2, item, oncall)
+		sg, envs, _ := f.groupApproval(ver, f.m3, f.m2, rid, gk, 0)
+		body := postBody(sg, envs)
+		f.ok(f.sess(f.m3), proto.TypePostApproval, body)
+		return body
+	}
+	b, r := approve(bait, baitItem), approve(real, realItem)
+	f.scopeAdmin(f.m3, "ops", false)
+	f.markByFounders(baitItem, 1, true)
+	post := func(body []byte) *proto.Error {
+		t.Helper()
+		_, perr, _ := call(t, f.s, f.sess(f.m3), proto.TypePostApproval, body)
+		if perr == nil || perr.Code != proto.CodeNotAdmin {
+			t.Errorf("a former admin's approval posted again: %v, want code %d", perr, proto.CodeNotAdmin)
+		}
+		return perr
+	}
+	if d, n := post(b), post(r); d == nil || n == nil || d.Code != n.Code || d.Msg != n.Msg {
+		t.Fatalf("decoy %v, normal %v", d, n)
+	}
+}
