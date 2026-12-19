@@ -368,7 +368,10 @@ func (s *Server) canReadAt(st *teamlog.State, id [32]byte, r chain.Record) bool 
 	switch {
 	// An alert about a member, a denial of its request, or a bad-wrap
 	// report naming it as a signer (P6-15), is never shown to it, even
-	// when it is an admin of the record's scope (P6-11).
+	// when it is an admin of the record's scope (P6-11). The
+	// KindAlert case is defensive: an alert with a subject is always
+	// batched, never a KindAlert record of its own (raiseAt), so it
+	// matches no record this server writes (final review M12).
 	case !member, r.Kind == chain.KindAlertBatch, r.Kind == chain.KindAlert && r.Subject == id,
 		r.Kind == chain.KindDeny && r.Subject == id, r.Kind == chain.KindBadReport && badReportNames(r.Body, id):
 		return false

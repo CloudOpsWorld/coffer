@@ -27,7 +27,8 @@ import (
 // which, once every copy of the key is gone (a backup or snapshot of the
 // server directory keeps one: review m-3), that month's tags name no
 // address anyone can find again (crypto-shredding). A key file of the
-// wrong size (a crash before its write was synced) is made again. The plain source goes only into the alert mailed to
+// wrong size, or of zero bytes only (a crash before its write was
+// synced), is made again. The plain source goes only into the alert mailed to
 // the admins and the in-memory table of refusals (refTable).
 const (
 	sourceKeyDir  = "source-keys"
@@ -68,10 +69,11 @@ func (s *Server) sourceKey(m string) ([]byte, error) {
 	}
 	p := filepath.Join(dir, m+".key")
 	k, err := readSourceKey(p)
-	if errors.Is(err, errSourceKeySize) {
-		// Left short by a crash before its write was synced (review
-		// m-1): it never held a key that tagged anything, so it is
-		// treated as absent and made again.
+	if errors.Is(err, errSourceKeySize) || errors.Is(err, errSourceKeyZero) {
+		// Left short, or its size without its data, by a crash before
+		// its write was synced (review m-1, final review M11): it never
+		// held a key that tagged anything, so it is treated as absent
+		// and made again.
 		s.logf("source keys: %v; made again", err)
 		if err := os.Remove(p); err != nil {
 			return nil, err
@@ -86,6 +88,7 @@ func (s *Server) sourceKey(m string) ([]byte, error) {
 		err = writeSourceKey(p, k)
 	}
 	if err != nil {
+		clear(k) // made, but not kept
 		return nil, err
 	}
 	clear(s.srcKey) // the last month's, no longer used (review m-4)
@@ -95,6 +98,14 @@ func (s *Server) sourceKey(m string) ([]byte, error) {
 
 // errSourceKeySize: a key file is not sourceKeySize bytes long.
 var errSourceKeySize = errors.New("a source key file of the wrong size")
+
+// errSourceKeyZero: a key file holds only zero bytes, a key anyone could
+// guess.
+var errSourceKeyZero = errors.New("a source key file of zero bytes")
+
+// sourceKeyFail, when set (tests), is called with each new key before it
+// is written; an error stands in for a failed write.
+var sourceKeyFail func(k []byte) error
 
 // pruneSourceKeys deletes the source keys of months that began more than
 // sourceKeyLife before now, and drops the one in memory if it is one.
@@ -144,10 +155,15 @@ func readSourceKey(p string) ([]byte, error) {
 	}
 	k, err := io.ReadAll(io.LimitReader(f, sourceKeySize+1))
 	if err != nil {
+		clear(k)
 		return nil, err
 	}
 	if len(k) != sourceKeySize {
+		clear(k)
 		return nil, fmt.Errorf("%w: %s: %d bytes, want %d", errSourceKeySize, p, len(k), sourceKeySize)
+	}
+	if [sourceKeySize]byte(k) == ([sourceKeySize]byte{}) {
+		return nil, fmt.Errorf("%w: %s", errSourceKeyZero, p)
 	}
 	return k, nil
 }
@@ -155,6 +171,11 @@ func readSourceKey(p string) ([]byte, error) {
 // writeSourceKey creates the new key file p, readable by the server's
 // user only.
 func writeSourceKey(p string, k []byte) error {
+	if sourceKeyFail != nil {
+		if err := sourceKeyFail(k); err != nil {
+			return err
+		}
+	}
 	f, err := fsx.CreatePrivate(p)
 	if err != nil {
 		return err
