@@ -689,6 +689,17 @@ spent suspended counts (Go's monotonic clock stops during suspend on
 Linux and macOS, and a timer can fire late). Consequence: a user who sets
 the clock back extends both; moving it forward ends them early.
 
+**The idle clock starts when an unlock completes.** An unlock still under
+way is bounded separately: from the moment it has the vault open and its
+audit log checked, it has the idle timeout or 1 minute, whichever is
+longer, to write its own audit entry and save. No client activity extends
+that. Past it (a disk that does not answer) the vault is wiped without
+waiting for the write, and the unlock answers "locked" once the write
+returns. With the default idle timeout of 8 hours a hung unlock can thus
+keep the keys in memory for 8 hours, as a hung operation in an unlocked
+vault can; `coffer lock`, a screen lock and sleep wipe them at once. This
+bound, too, is compared by the wall clock.
+
 ## 11. Restore and audit-log ownership
 
 **Status: still open** (behaviour to know about).
@@ -1638,8 +1649,9 @@ survives renames and works for a deleted item's ID). Its reach is limited:
   itself or the unlock entry after it failed.
   A `coffer lock`, a screen lock or sleep, the loss of the lock-event
   watcher and a shutdown count the lock before they wait for the agent's
-  lock (idle locking needs no count: it only fires while the vault is
-  unlocked, when no unlock is under way). Writing an
+  lock (idle locking needs no count: it fires only once an unlock has
+  installed its vault, and an unlock still under way then finds that
+  vault wiped and answers "locked", §10). Writing an
   entry never re-reads the log (the running log keeps the newest sequence
   number and MAC in memory). While the vault is locked the agent opens the
   log at its last line only (the next unlock checks all of it), and reads
@@ -1786,7 +1798,9 @@ I/O, a key derivation or a prompt; the vault's secrets have their own lock
 with the same rule. An operation that is stuck in a file write (a slow or
 hung filesystem, a FUSE mount, a network share) therefore does not delay
 the wipe, and its own write then fails. `coffer status` answers within
-1 s even then (saying only whether the vault is unlocked).
+1 s even then (saying only whether the vault is unlocked). An unlock that
+hangs after it has the vault open is wiped in the same way once its own
+time bound passes (§10), also with no lock event and no user action.
 
 **A new recovery key wiped by a lock.** If a lock lands while
 `rotate-recovery` saves or records the rotation, the new key is wiped and
@@ -1925,7 +1939,9 @@ full queue, but its notice is then lost (the grant is still revoked).
 **Knock keys in memory.** A dropped knock key is wiped in the server's own
 list once the new list is stored, and every key is wiped on `Close`. The
 copy handed to the knock checker for a dropped key is left to the garbage
-collector, because a handshake in progress may still read it.
+collector, because a handshake in progress may still read it. The month's
+source key in memory (§86) is wiped on `Close` too, and none is read or
+made after it; its file stays until its month is pruned.
 
 ## 43. Team witnesses
 
@@ -3518,7 +3534,8 @@ by them. `coffer team report verify FILE` checks one. What a report proves:
   page holds it), and which can be told. It does not detect an omission
   by itself. The cursor that resumes a page inside a batch is keyed by a
   random key the server makes at each start: a report under way while
-  the server restarts can be refused, and is made again.
+  the server restarts can be refused. Nothing runs it again by itself:
+  the user must run the report again.
 - **Alerts in a report are proven.** The alerts about members a report
   holds (for an authorised admin, never their subject) are each proven
   in their batch's chain record: a batch is committed to by a Merkle tree
