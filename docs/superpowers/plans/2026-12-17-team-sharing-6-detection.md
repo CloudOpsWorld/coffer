@@ -43,7 +43,7 @@ refused until plan 4, behind a seam.
 
 **Spec:** `docs/superpowers/specs/2026-12-13-team-sharing-design.md`. Read
 §9.1, §9.3, §9.4, §10.2, §10.6, §11, §13, §16, §17, §19, §20 and **§21**
-before any task. §21 holds this plan's rulings P6-1 to P6-21 and was
+before any task. §21 holds this plan's rulings P6-1 to P6-23 and was
 committed with this plan. Plans 2 and 3 bind
 (`docs/superpowers/plans/2026-12-14-team-sharing-2-threshold.md`,
 `docs/superpowers/plans/2026-12-15-team-sharing-3-groups.md`), as do
