@@ -370,9 +370,11 @@ type Server struct {
 	refOver   uint32
 	refOverAt time.Time
 	// srcKey is the source key of month srcKeyMonth (sourcekeys.go,
-	// T12-8), the latest used. Under s.mu.
+	// T12-8), the latest used. Under s.mu. Close wipes it and sets
+	// srcClosed: no key is read or made after it (F-8).
 	srcKey      []byte
 	srcKeyMonth string
+	srcClosed   bool
 	// srcPruned is when the source keys were last pruned. Under s.mu.
 	srcPruned time.Time
 }
@@ -696,8 +698,9 @@ func (s *Server) readCap(ss *session) uint64 {
 	return s.cur.Seq
 }
 
-// Close wipes the knock keys and closes the store. Call it after Serve
-// has returned (nothing reads the keys any more).
+// Close wipes the knock keys, the source key in memory and the report
+// cursor key, and closes the store. Call it after Serve has returned
+// (nothing reads the knock keys any more).
 func (s *Server) Close() error {
 	s.mu.Lock()
 	for _, k := range s.knock {
@@ -709,6 +712,8 @@ func (s *Server) Close() error {
 			wipe(k)
 		}
 	}
+	wipe(s.srcKey) // used only under s.mu, so by no tag being made now
+	s.srcKey, s.srcKeyMonth, s.srcClosed = nil, "", true
 	s.mu.Unlock()
 	s.cursorMu.Lock()
 	wipe(s.cursorK)

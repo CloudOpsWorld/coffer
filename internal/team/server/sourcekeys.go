@@ -58,8 +58,11 @@ func (s *Server) sourceTag(source string, t time.Time) string {
 }
 
 // sourceKey is month m's key, made when missing; the latest one used is
-// kept in memory. Call with s.mu held.
+// kept in memory, until Close. Call with s.mu held.
 func (s *Server) sourceKey(m string) ([]byte, error) {
+	if s.srcClosed {
+		return nil, errors.New("the server is closed")
+	}
 	if s.srcKeyMonth == m && s.srcKey != nil {
 		return s.srcKey, nil
 	}
