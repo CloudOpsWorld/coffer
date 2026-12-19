@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -377,5 +378,78 @@ func TestPruneFlagsMadeAndUnknown(t *testing.T) {
 	}
 	if n, err := s.PruneFlags(901, 0, written); err != nil || n != 1 {
 		t.Fatalf("before 901: %d %v", n, err)
+	}
+}
+
+// TestPruneFlagsWriteOutsideLock (final review M1): a planned prune
+// writes its files without the store's lock: while its write is held,
+// other store calls (a rotation page, a flag added, a version written)
+// complete. A flag the plan prunes that is stored again meanwhile (even
+// with the same times) stays, and both the kept flags and that one survive a reopen.
+func TestPruneFlagsWriteOutsideLock(t *testing.T) {
+	dir := t.TempDir()
+	k := key32(t)
+	s := open(t, dir, k)
+	done := chain.Flag{Item: testItem, V: 1, Scope: "db", Reason: chain.FlagReleased, Member: [32]byte{5}, Time: 100}
+	again := chain.Flag{Item: testItem, V: 1, Scope: "db", Reason: chain.FlagReleased, Member: [32]byte{7}, Time: 100}
+	open1 := chain.Flag{Item: [16]byte{9}, V: 1, Scope: "db", Reason: chain.FlagReleased, Member: [32]byte{5}, Time: 100}
+	if err := s.AddFlags([]chain.Flag{done, again, open1}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutVersion(version(1, []byte("w")), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PutVersion(version(2, []byte("w")), 1); err != nil {
+		t.Fatal(err)
+	}
+	written := func([16]byte, uint64) (int64, bool) { return 200, true }
+	p := s.PlanFlagPrune(300, 0, written)
+	if p == nil {
+		t.Fatal("nothing planned")
+	}
+	if s.PlanFlagPrune(300, 0, written) != nil {
+		t.Fatal("a second prune planned while one is not finished")
+	}
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	var held atomic.Bool
+	testHook = func(pt string, _ *os.File, tmp string) error {
+		if pt == pointTemp && filepath.Base(filepath.Dir(tmp)) == "flags" && held.CompareAndSwap(false, true) {
+			entered <- struct{}{}
+			<-release
+		}
+		return nil
+	}
+	t.Cleanup(func() { testHook = nil })
+	type res struct {
+		n   int
+		err error
+	}
+	fin := make(chan res, 1)
+	go func() { n, err := p.Finish(); fin <- res{n, err} }()
+	<-entered
+	within(t, "the store", release, func() {
+		if pg, _ := s.FlagPage(nil, nil, true, 10); len(pg) != 3 {
+			t.Errorf("page while the prune writes: %+v", pg)
+		}
+		if err := s.AddFlags([]chain.Flag{again}, 0); err != nil { // stored again, its times the same
+			t.Error(err)
+		}
+		if err := s.PutVersion(version(3, []byte("w")), 2); err != nil {
+			t.Error(err)
+		}
+	})
+	close(release)
+	if r := <-fin; r.err != nil || r.n != 1 {
+		t.Fatalf("finish: %d %v", r.n, r.err)
+	}
+	want := []chain.Flag{open1, again} // by item
+	if got := s.Flags(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("after the prune: %+v", got)
+	}
+	s.Close()
+	s = open(t, dir, k)
+	defer s.Close()
+	if got := s.Flags(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("reopened: %+v", got)
 	}
 }

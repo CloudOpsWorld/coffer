@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -11,6 +12,8 @@ import (
 	"coffer/internal/team/identity"
 	"coffer/internal/team/items"
 	"coffer/internal/team/proto"
+	"coffer/internal/team/store"
+	"coffer/internal/team/wire"
 )
 
 var (
@@ -487,5 +490,123 @@ func TestDecoyRefusedProbeAlerted(t *testing.T) {
 	}
 	if a := put(f.m1, realItem); a.Msg != "put version: the current version is 1" {
 		t.Fatalf("an admin is told %q", a.Msg)
+	}
+}
+
+// markByFounders has f1 and f2 sign the decoy setting of item in ops at
+// seq, at a fresh head.
+func (f *fx) markByFounders(item [16]byte, seq uint64, decoy bool) {
+	f.t.Helper()
+	f.publish()
+	st := f.decoyAt(seq, "ops", item, decoy)
+	f.wantResult(f.f1, st, false, 1)
+	f.wantResult(f.f2, st, true, 2)
+}
+
+// TestDecoyGroupApprovalRefused (final review M4): an eligible admin's
+// approval of a group grant of a decoy is refused as any approval that
+// makes no valid grant is (CodeNoGrant, the decoy not named), recorded
+// and stored nowhere, the requester told nothing; the same approval of a
+// normal item, and once the mark is taken back, is taken. A signer who is
+// no admin of the scope gets the same answer for both items.
+func TestDecoyGroupApprovalRefused(t *testing.T) {
+	f, _, gk := groupFx(t, 1, true)
+	bait := f.putItem(baitItem, "ops", items.TierStandard)
+	real := f.putItem(realItem, "ops", items.TierStandard)
+	f.markByFounders(baitItem, 1, true)
+	baitReq, realReq := f.postGroupRequest(f.m1, baitItem, oncall), f.postGroupRequest(f.m1, realItem, oncall)
+	// m2, no admin, signs f1's approval as its own.
+	forged := func(ver items.Built, rid [16]byte) []byte {
+		t.Helper()
+		sg, envs, _ := f.groupApproval(ver, f.f1, f.m1, rid, gk, 0)
+		app, err := items.UnmarshalApproval(sg.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		app.Approver = kid(f.m2)
+		_, perr, _ := call(t, f.s, f.sess(f.m2), proto.TypePostApproval, postBody(wire.Sign(f.m2.Sign, sg.Domain, app.Marshal()), envs))
+		if perr == nil {
+			t.Fatal("a non-admin's approval was taken")
+		}
+		return perr.Marshal()
+	}
+	if b, r := forged(bait, baitReq), forged(real, realReq); !bytes.Equal(b, r) {
+		t.Fatalf("a non-admin's approval: decoy %q, normal %q", b, r)
+	}
+	n, mail := f.s.ChainLen(), len(f.sync(f.m1, 0, 0).Mail)
+	perr, id := f.postGroupApproval(bait, f.f1, f.m1, baitReq, gk, 0)
+	f.wantCode(perr, proto.CodeNoGrant, "a group approval of a decoy")
+	if perr.Msg != items.ErrNoGrant.Error() {
+		t.Fatalf("refusal %q", perr.Msg)
+	}
+	if _, err := f.s.st.Grant(id); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("the refused approval was stored: %v", err)
+	}
+	if f.s.ChainLen() != n || len(f.sync(f.m1, 0, 0).Mail) != mail {
+		t.Fatal("the refusal left a record, or mailed the requester")
+	}
+	if perr, _ := f.postGroupApproval(real, f.f1, f.m1, realReq, gk, 0); perr != nil {
+		t.Fatalf("a normal item: %v", perr)
+	}
+	f.markByFounders(baitItem, 2, false)
+	if perr, _ := f.postGroupApproval(bait, f.f1, f.m1, baitReq, gk, 0); perr != nil {
+		t.Fatalf("once unmarked: %v", perr)
+	}
+}
+
+// TestDecoyGroupGrantNotCompleted (final review M4): a group grant that
+// holds its approvals but whose completion was cut short is not completed
+// by a tick or a repeated approval once its item is a decoy.
+func TestDecoyGroupGrantNotCompleted(t *testing.T) {
+	f, ver, gk := groupFx(t, 1, true)
+	rid := f.postGroupRequest(f.m1, gItem, oncall)
+	sg, envs, id := f.groupApproval(ver, f.f1, f.m1, rid, gk, 0)
+	storeFail = func(op string) bool { return op == "approval-stored" || op == "chain-grant" }
+	defer func() { storeFail = nil }()
+	f.refused(f.sess(f.f1), proto.TypePostApproval, postBody(sg, envs), proto.CodeInternal)
+	f.markByFounders(gItem, 1, true)
+	storeFail = nil
+	f.s.Tick()
+	f.refused(f.sess(f.f1), proto.TypePostApproval, postBody(sg, envs), proto.CodeNoGrant)
+	if g, err := f.s.st.Grant(id); err != nil || g.Complete {
+		t.Fatalf("the grant of a decoy: complete %v, %v", g.Complete, err)
+	}
+	f.markByFounders(gItem, 2, false)
+	f.s.Tick()
+	if g, err := f.s.st.Grant(id); err != nil || !g.Complete {
+		t.Fatalf("once unmarked: complete %v, %v", g.Complete, err)
+	}
+}
+
+// TestDecoyRepeatedApprovalFormerAdmin (F-6): an admin approves two
+// pending group grants, loses the role, then one item is marked a decoy:
+// its approvals posted again get the same refusal, code and text, for
+// both items, the one of a caller who is no admin.
+func TestDecoyRepeatedApprovalFormerAdmin(t *testing.T) {
+	f, _, gk := groupFx(t, 2, true) // m3 an admin of ops
+	f.scopeAdmin(f.m1, "ops", true) // so that the tier stays approvable without m3
+	bait := f.putItem(baitItem, "ops", items.TierStandard)
+	real := f.putItem(realItem, "ops", items.TierStandard)
+	approve := func(ver items.Built, item [16]byte) []byte {
+		t.Helper()
+		rid := f.postGroupRequest(f.m2, item, oncall)
+		sg, envs, _ := f.groupApproval(ver, f.m3, f.m2, rid, gk, 0)
+		body := postBody(sg, envs)
+		f.ok(f.sess(f.m3), proto.TypePostApproval, body)
+		return body
+	}
+	b, r := approve(bait, baitItem), approve(real, realItem)
+	f.scopeAdmin(f.m3, "ops", false)
+	f.markByFounders(baitItem, 1, true)
+	post := func(body []byte) *proto.Error {
+		t.Helper()
+		_, perr, _ := call(t, f.s, f.sess(f.m3), proto.TypePostApproval, body)
+		if perr == nil || perr.Code != proto.CodeNotAdmin {
+			t.Errorf("a former admin's approval posted again: %v, want code %d", perr, proto.CodeNotAdmin)
+		}
+		return perr
+	}
+	if d, n := post(b), post(r); d == nil || n == nil || d.Code != n.Code || d.Msg != n.Msg {
+		t.Fatalf("decoy %v, normal %v", d, n)
 	}
 }

@@ -270,9 +270,15 @@ func (s *Server) pruneDetect(now time.Time) {
 			return r.time, ok
 		}
 		// A flag whose resolving version has no record ages a second
-		// window from its own and its storing time (Minor 8).
-		if _, err := s.st.PruneFlags(from, now.Add(-2*RotationWindow).Unix(), written); err != nil {
-			s.logf("prune rotation flags: %v", err)
+		// window from its own and its storing time (Minor 8). Planned
+		// here (written reads the chain index); its files are written
+		// after s.mu is released, by tick's post (M1).
+		if p := s.st.PlanFlagPrune(from, now.Add(-2*RotationWindow).Unix(), written); p != nil {
+			s.post = append(s.post, func() {
+				if _, err := p.Finish(); err != nil {
+					s.logf("prune rotation flags: %v", err)
+				}
+			})
 		}
 	}
 	burst := now.Unix() - int64(s.rules[proto.RuleRequestBurst].Window)

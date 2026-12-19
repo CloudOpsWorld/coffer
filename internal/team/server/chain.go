@@ -25,8 +25,9 @@ import (
 // digest of the latest KindVersion record of each item version; the item
 // versions each member fetched (a KindFetch record) or requested (a
 // KindRequest record), which canRead lets it read the version records of;
-// the index of the latest KindSetting record of each item (its decoy
-// mark, or unmark); and, at load, the uses past the last alert batch's
+// at load, the index of the record of each item's applied decoy setting
+// (final review M6: the one stored, not a later one whose store write
+// failed); and, at load, the uses past the last alert batch's
 // High (decoyUse: rederiveDecoys takes them).
 type chainIndex struct {
 	byItem    map[[16]byte][]uint64
@@ -164,10 +165,6 @@ func (x *chainIndex) add(i uint64, r chain.Record, loading bool) {
 		x.touched[memberV{r.Actor, r.Item, r.V}] |= touchFetched
 	case chain.KindRequest:
 		x.touched[memberV{r.Actor, r.Item, r.V}] |= touchRequested
-	case chain.KindSetting:
-		if r.Item != ([16]byte{}) {
-			x.settingAt[r.Item] = i
-		}
 	}
 	if !loading {
 		return
@@ -213,12 +210,19 @@ func (s *Server) loadChain() error {
 	s.chainLeaves = s.st.ChainLeaves()
 	s.chainTree = merkle.NewTree(s.chainLeaves)
 	s.chainIdx = newChainIndex()
+	applied := make(map[[16]byte][32]byte) // by item, its applied decoy setting's digest
+	for _, st := range s.st.Settings(proto.SettingDecoy) {
+		applied[st.Target] = sha256.Sum256(st.Body)
+	}
 	for i := range uint64(len(s.chainLeaves)) {
 		r, err := s.chainRecord(i)
 		if err != nil {
 			return fmt.Errorf("server: chain record %d: %w", i, err)
 		}
 		s.chainIdx.add(i, r, true)
+		if d, ok := applied[r.Item]; ok && r.Kind == chain.KindSetting && r.Digest == d {
+			s.chainIdx.settingAt[r.Item] = i
+		}
 	}
 	// The latest batch's file gives its Log (N4) and, unless it is marked
 	// delivered, the alerts to mail again (R5). One that was lost or no
@@ -364,7 +368,10 @@ func (s *Server) canReadAt(st *teamlog.State, id [32]byte, r chain.Record) bool 
 	switch {
 	// An alert about a member, a denial of its request, or a bad-wrap
 	// report naming it as a signer (P6-15), is never shown to it, even
-	// when it is an admin of the record's scope (P6-11).
+	// when it is an admin of the record's scope (P6-11). The
+	// KindAlert case is defensive: an alert with a subject is always
+	// batched, never a KindAlert record of its own (raiseAt), so it
+	// matches no record this server writes (final review M12).
 	case !member, r.Kind == chain.KindAlertBatch, r.Kind == chain.KindAlert && r.Subject == id,
 		r.Kind == chain.KindDeny && r.Subject == id, r.Kind == chain.KindBadReport && badReportNames(r.Body, id):
 		return false
@@ -488,11 +495,12 @@ func (s *Server) chainProofs(ss *session, body []byte) (func() ([]byte, *proto.E
 			budget -= cost
 		}
 	}
-	leaves, tree := s.chainLeaves[:r.Size:r.Size], s.chainTree.Snapshot()
+	tree := s.chainTree.Snapshot()
 	return func() ([]byte, *proto.Error) {
 		out := proto.ChainProofs{Records: recs}
 		if r.OldSize > 0 {
-			p, err := merkle.ConsistencyProof(r.OldSize, leaves)
+			// From the cached tree: O(log² n) hashes, not O(chain) (M3).
+			p, err := tree.ConsistencyProof(r.OldSize, r.Size)
 			if err != nil {
 				return nil, proto.Errf(proto.CodeNotFound, "chain proofs: %v", err)
 			}
@@ -818,13 +826,6 @@ func (s *Server) recordsPage(p recordsPage) ([]byte, *proto.Error) {
 	return out.Marshal(), nil
 }
 
-// cursorKey is the key of report cursor tokens: derived from the node
-// key, so a token outlives a restart.
-func (s *Server) cursorKey() []byte {
-	k := sha256.Sum256(append([]byte("coffer report cursor\x00"), s.cfg.NodeKey.Seed()...))
-	return k[:]
-}
-
 // cursorBind is what a cursor token is bound to: the caller, the filter
 // and the batch's index.
 func cursorBind(id [32]byte, f chain.Filter, after uint64) []byte {
@@ -845,10 +846,10 @@ func (s *Server) cursorToken(id [32]byte, f chain.Filter, after uint64, skip uin
 		return nil
 	}
 	bind := cursorBind(id, f, after)
-	pad := cursorMAC(s.cursorKey(), "pad", bind, nil)
+	pad := s.cursorMAC("pad", bind, nil)
 	var sk [4]byte
 	binary.BigEndian.PutUint32(sk[:], skip)
-	tag := cursorMAC(s.cursorKey(), "tag", bind, sk[:])
+	tag := s.cursorMAC("tag", bind, sk[:])
 	out := make([]byte, 0, proto.CursorTokenSize)
 	for j := range 4 {
 		out = append(out, sk[j]^pad[j])
@@ -866,18 +867,23 @@ func (s *Server) cursorSkip(id [32]byte, f chain.Filter, after uint64, token []b
 		return 0, false
 	}
 	bind := cursorBind(id, f, after)
-	pad := cursorMAC(s.cursorKey(), "pad", bind, nil)
+	pad := s.cursorMAC("pad", bind, nil)
 	var sk [4]byte
 	for j := range 4 {
 		sk[j] = token[j] ^ pad[j]
 	}
-	tag := cursorMAC(s.cursorKey(), "tag", bind, sk[:])
+	tag := s.cursorMAC("tag", bind, sk[:])
 	skip := binary.BigEndian.Uint32(sk[:])
 	return skip, skip > 0 && hmac.Equal(tag[:16], token[4:])
 }
 
-func cursorMAC(key []byte, label string, bind, extra []byte) []byte {
-	m := hmac.New(sha256.New, key)
+// cursorMAC is the keyed MAC of cursor tokens, under the server's own
+// random cursor key (cursorK; F-1: never the node key, which no request
+// path reads).
+func (s *Server) cursorMAC(label string, bind, extra []byte) []byte {
+	s.cursorMu.RLock()
+	defer s.cursorMu.RUnlock()
+	m := hmac.New(sha256.New, s.cursorK)
 	m.Write([]byte(label))
 	m.Write(bind)
 	m.Write(extra)

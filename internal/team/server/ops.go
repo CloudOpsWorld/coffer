@@ -963,7 +963,8 @@ func (s *Server) postRequest(ss *session, body []byte, now time.Time) *proto.Err
 //   - for a group approval (groupApprovable): enough admins outside the
 //     group (items.CheckGroupApprovable: CodeStuck), the group's current
 //     rekey (CodeGroupChanged) and its complete key there
-//     (CodeGroupKeyPending; another key: CodeGroupChanged).
+//     (CodeGroupKeyPending; another key: CodeGroupChanged), and the item
+//     not a decoy (groupDecoyRefused: CodeNoGrant).
 //
 // A refused approval is never stored.
 func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Error {
@@ -1147,6 +1148,11 @@ func (s *Server) completeGrant(g store.Grant, now time.Time) *proto.Error {
 		if perr := s.groupKeyCurrent(first); perr != nil {
 			return perr
 		}
+		// After the approvals: one posted again by a former admin is
+		// refused as for any item (F-6).
+		if perr := s.groupDecoyRefused(g.ItemID, first.Group); perr != nil {
+			return perr
+		}
 	}
 	// The requester alone is told, a group grant's too (P3-8): members
 	// find it with GroupGrants.
@@ -1179,6 +1185,8 @@ func (s *Server) completeGrant(g store.Grant, now time.Time) *proto.Error {
 // (postApproval): the grant is not stale (pendingStale, and the item's
 // current version in the index is the grant's), and the tier takes
 // approvals (items.CheckApprovable: CodeStuck). A grant that fails waits.
+// A group grant of an item marked a decoy since is refused only by
+// completeGrant, once its approvals are valid (F-6).
 func (s *Server) readyToComplete(g store.Grant, now time.Time) *proto.Error {
 	m := s.idx[g.ItemID]
 	if m == nil || m.ver.V != g.V || s.pendingStale(g, now) {
@@ -1231,6 +1239,9 @@ func (s *Server) completeReady(now time.Time) {
 		m := s.idx[g.ItemID]
 		if m == nil || s.readyToComplete(g, now) != nil {
 			continue
+		}
+		if s.groupDecoyRefused(g.ItemID, g.Group) != nil {
+			continue // not marked unready: an unmark changes no log size
 		}
 		if g.Count < max(int(s.cur.Policy(m.ver.Scope, uint8(m.ver.Tier)).K), int(m.def.K)) {
 			continue

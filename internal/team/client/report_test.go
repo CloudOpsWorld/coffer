@@ -799,3 +799,34 @@ func runOne(t *testing.T, key ed25519.PrivateKey, pub ed25519.PublicKey, team [1
 	}
 	return pc, pc.done()
 }
+
+// TestPageChainRecordsBelowNext (final review M12): a page's records lie
+// below its Next, as its capped rows do: a signed page that holds a
+// record at or past it is refused, though the record is proven.
+func TestPageChainRecordsBelowNext(t *testing.T) {
+	team, item := [16]byte{3}, [16]byte{9}
+	var leaves [][]byte
+	var hashes [][32]byte
+	for v := range uint64(3) {
+		b := chain.Record{Kind: chain.KindVersion, Item: item, V: v + 1}.Marshal()
+		leaves, hashes = append(leaves, b), append(hashes, chain.LeafHash(b))
+	}
+	ref := chain.Ref{Size: 3, Root: merkle.Root(hashes)}
+	pub, key, _ := ed25519.GenerateKey(nil)
+	body := proto.ReportBody{TeamID: team, Requester: [32]byte{7}, Filter: chain.Filter{By: chain.ByItem, Item: item}, Head: []byte("head")}
+	for last, ok := range map[uint64]bool{1: true, 2: false} {
+		p := proto.ReportPage{More: true, Next: 2}
+		for _, i := range []uint64{0, last} {
+			proof, err := merkle.InclusionProof(i, hashes)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.Records = append(p.Records, proto.ChainLeaf{Index: i, Leaf: leaves[i], Proof: proof})
+		}
+		p.Sig = wire.Sign(key, proto.DomainReportPage, proto.PageSummary(team, body.Requester, body.Filter, body.Head, 0, nil, p)).Sig
+		err := newPageChain(body, ref, []teamlog.Node{{Key: pub, Role: teamlog.RoleLog}}).add(p)
+		if (err == nil) != ok {
+			t.Errorf("a record at %d on a page whose Next is 2: %v", last, err)
+		}
+	}
+}

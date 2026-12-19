@@ -69,7 +69,7 @@ type jobItem struct {
 // indexItem (re)reads item's current version and the def of its current
 // complete epoch into the job index.
 func (s *Server) indexItem(item [16]byte) error {
-	delete(s.idx, item)
+	s.unindexItem(item)
 	v := s.st.CurrentV(item)
 	if v == 0 {
 		return store.ErrNotFound
@@ -105,13 +105,35 @@ func (s *Server) indexItem(item [16]byte) error {
 	}
 	ver.Ciphertext, ver.W = nil, nil
 	s.idx[item] = &jobItem{ver: ver, vh: items.VersionHash(signed), def: def, bornK: born.K}
+	set := s.idxScope[ver.Scope]
+	if set == nil {
+		set = make(map[[16]byte]struct{})
+		s.idxScope[ver.Scope] = set
+	}
+	set[item] = struct{}{}
 	return nil
+}
+
+// unindexItem drops item from the job index and from idxScope.
+func (s *Server) unindexItem(item [16]byte) {
+	j := s.idx[item]
+	if j == nil {
+		return
+	}
+	delete(s.idx, item)
+	if set := s.idxScope[j.ver.Scope]; set != nil {
+		delete(set, item)
+		if len(set) == 0 {
+			delete(s.idxScope, j.ver.Scope)
+		}
+	}
 }
 
 // rebuildJobs rebuilds the job index from the store (load), finishes what
 // a restart interrupted (a freeze or a completion) and plans the jobs.
 func (s *Server) rebuildJobs(now time.Time) {
 	s.idx = make(map[[16]byte]*jobItem)
+	s.idxScope = make(map[string]map[[16]byte]struct{})
 	if s.cur == nil {
 		return
 	}

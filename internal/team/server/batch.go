@@ -639,8 +639,8 @@ type batchTree struct {
 var errBatchChanged = errors.New("server: alert batch changed")
 
 // decoyUse is a chain record that names a member's use of an item (its
-// fetch, request, approval to it, release or new version), past the last alert
-// batch's High: loadChain keeps them, and rederiveDecoys queues their
+// fetch, request, approval to it, release, new version or bad re-wrap
+// report), past the last alert batch's High: loadChain keeps them, and rederiveDecoys queues their
 // decoy alerts once the decoys are known.
 type decoyUse struct {
 	index  uint64
@@ -664,6 +664,8 @@ func decoyUseOf(i uint64, r chain.Record) (decoyUse, bool) {
 		u.member, u.what = r.Subject, "approval"
 	case chain.KindVersion:
 		u.what = "edit" // an admin's own version is not alerted (noteDecoyAt)
+	case chain.KindBadReport:
+		u.what = "bad re-wrap report" // a bad wrap's names no item
 	default:
 		return decoyUse{}, false
 	}

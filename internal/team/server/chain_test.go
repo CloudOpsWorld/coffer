@@ -1600,6 +1600,36 @@ func TestChainRecordsCursorToken(t *testing.T) {
 	}
 }
 
+// TestCursorKeyNotNodeKey (F-1): the cursor key is the server's own
+// random key, made in New: a token is cut and opened without reading the
+// node key (here removed, so a Seed() call would panic), a server on the
+// same node key does not open another's token, and Close wipes the key.
+func TestCursorKeyNotNodeKey(t *testing.T) {
+	f := newFx(t)
+	id := [32]byte{1}
+	flt := chain.Filter{By: chain.ByItem, Item: [16]byte{9}}
+	node := f.s.cfg.NodeKey
+	f.s.cfg.NodeKey = nil
+	tok := f.s.cursorToken(id, flt, 7, 3)
+	skip, ok := f.s.cursorSkip(id, flt, 7, tok)
+	f.s.cfg.NodeKey = node
+	if !ok || skip != 3 {
+		t.Fatalf("token opened to %d %v; want 3 true", skip, ok)
+	}
+	k := f.s.cursorK
+	if len(k) != 32 || bytes.Equal(k, make([]byte, 32)) {
+		t.Fatalf("cursor key %x", k)
+	}
+	old := f.s
+	f.reopen() // the same node key
+	if _, ok := f.s.cursorSkip(id, flt, 7, tok); ok {
+		t.Fatal("a server on the same node key opened another server's cursor token")
+	}
+	if !bytes.Equal(old.cursorK, make([]byte, 32)) {
+		t.Fatalf("Close left the cursor key: %x", old.cursorK)
+	}
+}
+
 // TestChainRecordsBatchSplit: a batch whose alerts run past a page is
 // split over pages, each alert served exactly once and its counts once;
 // and with maxPageBatches batches a page, every batch is still walked.

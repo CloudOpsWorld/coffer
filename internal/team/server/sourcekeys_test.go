@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"errors"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -167,5 +168,94 @@ func TestSourceKeyShortRemade(t *testing.T) {
 	f.tagOf("192.0.2.7", now.AddDate(0, 1, 0).Unix())
 	if !bytes.Equal(old, make([]byte, sourceKeySize)) {
 		t.Fatal("the last month's key is not wiped in memory")
+	}
+}
+
+// TestSourceKeyZeroRemade (final review M11): a month's key file of zero
+// bytes (a crash that kept its size but not its data) is refused and made
+// again; a new key whose write fails is wiped, the record naming no
+// source.
+func TestSourceKeyZeroRemade(t *testing.T) {
+	f := settingsFx(t)
+	now := f.clk.Now()
+	dir := filepath.Join(f.dir, sourceKeyDir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, sourceKeyMonth(now)+".key")
+	if err := writeSourceKey(p, make([]byte, sourceKeySize)); err != nil {
+		t.Fatal(err)
+	}
+	var made []byte
+	sourceKeyFail = func(k []byte) error { made = k; return errors.New("injected") }
+	defer func() { sourceKeyFail = nil }()
+	if tag := f.tagOf("192.0.2.7", now.Unix()); tag != "" {
+		t.Fatalf("tag %q with no key written", tag)
+	}
+	if len(made) != sourceKeySize || !bytes.Equal(made, make([]byte, sourceKeySize)) {
+		t.Fatalf("the key whose write failed is not wiped: %d bytes", len(made))
+	}
+	sourceKeyFail = nil
+	if err := writeSourceKey(p, make([]byte, sourceKeySize)); err != nil {
+		t.Fatal(err)
+	}
+	if tag := f.tagOf("192.0.2.7", now.Unix()); !sourceTagRE.MatchString(tag) {
+		t.Fatalf("tag %q with a zero key file", tag)
+	}
+	k, err := readSourceKey(p)
+	if err != nil || bytes.Equal(k, make([]byte, sourceKeySize)) {
+		t.Fatalf("the key file made again: %x, %v", k, err)
+	}
+}
+
+// TestSourceKeyWipedAtClose (F-8): Close wipes the source key in memory,
+// also while tags are being made, none of them under a wiped key, and no
+// key is read or made after it.
+func TestSourceKeyWipedAtClose(t *testing.T) {
+	f := settingsFx(t)
+	now := f.clk.Now()
+	want := f.tagOf("192.0.2.7", now.Unix())
+	if !sourceTagRE.MatchString(want) {
+		t.Fatalf("tag %q", want)
+	}
+	f.s.mu.Lock()
+	k := f.s.srcKey
+	f.s.mu.Unlock()
+	if len(k) != sourceKeySize || bytes.Equal(k, make([]byte, sourceKeySize)) {
+		t.Fatalf("source key of %d bytes before Close", len(k))
+	}
+	started, done, begun := make(chan struct{}), make(chan string, 1), time.Now()
+	go func() {
+		for i := 0; ; i++ {
+			f.s.mu.Lock()
+			tag := f.s.sourceTag("192.0.2.7", now)
+			f.s.mu.Unlock()
+			if i == 0 {
+				close(started)
+			}
+			if tag != want || time.Since(begun) > 20*time.Second {
+				done <- tag
+				return
+			}
+		}
+	}()
+	<-started
+	f.s.Close()
+	select {
+	case tag := <-done:
+		if tag != "" {
+			t.Fatalf("a tag made during Close: %q, want %q or none", tag, want)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("tags are still made after Close")
+	}
+	if !bytes.Equal(k, make([]byte, sourceKeySize)) {
+		t.Fatal("Close left the source key in memory")
+	}
+	f.s.mu.Lock()
+	tag, kept := f.s.sourceTag("192.0.2.7", now), f.s.srcKey
+	f.s.mu.Unlock()
+	if tag != "" || kept != nil {
+		t.Fatalf("after Close: tag %q, a key in memory: %v", tag, kept != nil)
 	}
 }

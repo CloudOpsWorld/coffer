@@ -1,7 +1,9 @@
 package server
 
 import (
+	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -573,4 +575,80 @@ func TestRotatePruneFromResolution(t *testing.T) {
 	if l := f.rotateList(f.f1, proto.RotateListReq{All: true}); len(l.Flags) != 0 {
 		t.Fatalf("91 days after its resolution: %+v", l)
 	}
+}
+
+// TestFlagPruneFilesOutsideLock (final review M1): pruneDetect, under
+// s.mu, only plans the flags prune: the flag and its file are as they
+// were until the work it queued runs, after s.mu is released.
+func TestFlagPruneFilesOutsideLock(t *testing.T) {
+	f := settingsFx(t)
+	db := f.putItem(dbItem, "ops", items.TierStandard)
+	f.release(f.longGrant(db, f.clk.Now().Add(-time.Minute).Unix(), 4*time.Hour))
+	f.leave(f.m2)
+	f.putV(dbItem, "ops", 2, f.f1)
+	f.s.Tick() // what is due now is done
+	files := func() []string {
+		t.Helper()
+		ps, err := filepath.Glob(filepath.Join(f.dir, "*", "flags", "*"))
+		if one, _ := filepath.Glob(filepath.Join(f.dir, "flags", "*")); err == nil {
+			ps = append(ps, one...)
+		}
+		return ps
+	}
+	before := files()
+	if len(f.s.st.Flags()) != 1 || len(before) != 1 {
+		t.Fatalf("flags %+v in %q", f.s.st.Flags(), before)
+	}
+	f.s.mu.Lock()
+	f.s.pruneDetect(f.clk.Add(91 * 24 * time.Hour))
+	post := f.s.post
+	f.s.post = nil
+	flags, held := f.s.st.Flags(), files()
+	f.s.mu.Unlock()
+	if len(flags) != 1 || !slices.Equal(held, before) || len(post) != 1 {
+		t.Fatalf("under s.mu: flags %+v, files %q, %d queued", flags, held, len(post))
+	}
+	runPost(post)
+	if l := f.s.st.Flags(); len(l) != 0 || len(files()) != 0 {
+		t.Fatalf("after the queued prune: %+v, files %q", l, files())
+	}
+}
+
+// TestIdxScope (final review M2): idxScope holds exactly idx's items by
+// scope, after versions, an item dropped from the index and a reload.
+func TestIdxScope(t *testing.T) {
+	f := settingsFx(t)
+	check := func(when string) {
+		t.Helper()
+		f.s.mu.Lock()
+		defer f.s.mu.Unlock()
+		want := make(map[string]map[[16]byte]struct{})
+		for item, j := range f.s.idx {
+			if want[j.ver.Scope] == nil {
+				want[j.ver.Scope] = make(map[[16]byte]struct{})
+			}
+			want[j.ver.Scope][item] = struct{}{}
+		}
+		if !reflect.DeepEqual(f.s.idxScope, want) {
+			t.Fatalf("%s: idxScope %v, want %v", when, f.s.idxScope, want)
+		}
+	}
+	f.putItem(dbItem, "ops", items.TierStandard)
+	f.putItem(webItem, "ops", items.TierStandard)
+	f.putItem(k1Item, "eng", items.TierStandard)
+	f.putV(dbItem, "ops", 2, f.f1)
+	if len(f.s.idxScope["ops"]) != 2 || len(f.s.idxScope["eng"]) != 1 {
+		t.Fatalf("idxScope %v", f.s.idxScope)
+	}
+	check("after the versions")
+	f.s.mu.Lock()
+	f.s.unindexItem(k1Item)
+	f.s.unindexItem(webItem)
+	f.s.mu.Unlock()
+	check("after two items were dropped")
+	f.reopen()
+	if len(f.s.idxScope["ops"]) != 2 || len(f.s.idxScope["eng"]) != 1 {
+		t.Fatalf("after a reload: idxScope %v", f.s.idxScope)
+	}
+	check("after a reload")
 }

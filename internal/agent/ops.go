@@ -394,14 +394,23 @@ func (s *Server) opUnlock(r policy.Requester, q *Request) Response {
 		return okData(UnlockInfo{AlreadyUnlocked: true})
 	}
 	s.attach(v)
+	defer s.unlockDone() // runs before the deferred s.mu.Unlock
 	ue := event(audit.KindUnlock, &r)
 	ue.Method = s.unlockMethod(v)
-	if err := s.appendKeyed(ue); err != nil {
+	if err = s.appendKeyed(ue); err == nil {
+		s.teamAtUnlockLocked() // the team session, and a sync in the background
+		if s.afterUnlockEntry != nil {
+			s.afterUnlockEntry()
+		}
+	}
+	if v.Wiped() {
+		err = ErrLocked // a lock, or the unlock's own bound (F-5), came meanwhile
+	}
+	if err != nil {
 		s.discardLocked("unlock", &r)
 		s.carryQuarantine(quarantined) // N2b: the move stays reported
 		return fail(err)
 	}
-	s.teamAtUnlockLocked() // the team session, and a sync in the background
 	// Earlier, refused unlocks' moves are reported too, never replaced.
 	earlier := s.missedQuarantine
 	s.missedQuarantine = nil

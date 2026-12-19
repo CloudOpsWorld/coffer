@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -688,5 +689,69 @@ func TestHeadIntervalConfig(t *testing.T) {
 	f.s.cfg.HeadInterval = time.Nanosecond
 	if d := f.s.headInterval(); d != time.Second {
 		t.Fatalf("a 1 ns head interval is %v, want 1s", d)
+	}
+}
+
+// queuedDecoys is the decoy alerts waiting for their batch.
+func (f *fx) queuedDecoys() []proto.Alert {
+	f.s.mu.Lock()
+	defer f.s.mu.Unlock()
+	var out []proto.Alert
+	for _, q := range f.s.decoyQueue {
+		out = append(out, q.a)
+	}
+	return out
+}
+
+// TestDecoyBadReportRederived (final review M5): the decoy alert of a
+// recorded bad re-wrap report (of a group grant made before its item was
+// marked) is re-derived after a crash before its batch.
+func TestDecoyBadReportRederived(t *testing.T) {
+	f, ver, gk := groupFx(t, 1, true)
+	id := f.groupGrant(ver, f.m1, gk, 0)
+	f.markByFounders(gItem, 1, true)
+	f.toNextBatch()
+	f.ok(f.sess(f.m1), proto.TypeReportBad, reportBody(f.m1, proto.BadReport{What: proto.BadRewrap, Group: oncall, Grant: id, Signers: [][32]byte{kid(f.f1)}}))
+	before := f.queuedDecoys()
+	if len(before) != 1 || before[0].Note != "bad re-wrap report" || before[0].Subject != kid(f.m1) {
+		t.Fatalf("queued at the report: %+v", before)
+	}
+	f.reopen() // the crash
+	got := f.queuedDecoys()
+	for i := range got {
+		got[i].Chain = before[0].Chain // set anew by its batch
+	}
+	if !reflect.DeepEqual(got, before) {
+		t.Fatalf("re-derived %+v, want %+v", got, before)
+	}
+}
+
+// TestDecoyRederivedUnmarkFailed (final review M6): an unmark that was
+// recorded but whose store write failed does not hold, so a use between
+// the mark and its record is still re-derived after a crash; a use before
+// the mark that holds is not.
+func TestDecoyRederivedUnmarkFailed(t *testing.T) {
+	f := decoyFx(t)
+	f.putItem(baitItem, "ops", items.TierStandard)
+	f.toNextBatch()
+	if _, perr := f.getVersion(f.m2, baitItem); perr != nil { // before the mark
+		t.Fatal(perr)
+	}
+	f.mark(baitItem, 1, true)
+	f.newRequest(f.m2, baitItem)
+	un := f.decoyAt(2, "ops", baitItem, false)
+	f.wantResult(f.m1, un, false, 1)
+	storeFail = func(op string) bool { return op == "put-setting" }
+	defer func() { storeFail = nil }()
+	n := f.s.ChainLen()
+	f.wantRefused(f.f1, un, proto.CodeInternal)
+	storeFail = nil
+	if rs := f.chainRecs(n); len(rs) != 1 || rs[0].Kind != chain.KindSetting {
+		t.Fatalf("records of the failed unmark: %+v", rs)
+	}
+	f.reopen() // the crash
+	got := f.queuedDecoys()
+	if len(got) != 1 || got[0].Note != "request" || got[0].Subject != kid(f.m2) {
+		t.Fatalf("re-derived %+v, want the request's alert", got)
 	}
 }

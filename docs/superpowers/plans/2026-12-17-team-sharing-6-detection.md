@@ -43,7 +43,7 @@ refused until plan 4, behind a seam.
 
 **Spec:** `docs/superpowers/specs/2026-12-13-team-sharing-design.md`. Read
 §9.1, §9.3, §9.4, §10.2, §10.6, §11, §13, §16, §17, §19, §20 and **§21**
-before any task. §21 holds this plan's rulings P6-1 to P6-21 and was
+before any task. §21 holds this plan's rulings P6-1 to P6-23 and was
 committed with this plan. Plans 2 and 3 bind
 (`docs/superpowers/plans/2026-12-14-team-sharing-2-threshold.md`,
 `docs/superpowers/plans/2026-12-15-team-sharing-3-groups.md`), as do
@@ -68,7 +68,7 @@ change names its finding.
 
 The rulings are spec §21 (P6-1 to P6-21). The plan applies them and does
 not restate them. Two more rulings, made while writing the plan, cover
-only how the plan is carried out:
+only how the plan is carried out (added to spec §21 by the final review):
 
 - **Ruling P6-22 (pending settings in memory):** a setting that waits for
   its second signature is kept in the server's memory only. A restart
@@ -155,7 +155,8 @@ with it:
     - mail kind 8 `MailAlert`;
     - no new error code;
     - domains `team/alert`, `team/setting`, `team/bad-report`,
-      `team/report` and `item/deny`;
+      `team/report`, `team/report-page` (Task 11 fix round 1) and
+      `item/deny`;
     - audit kind `team-alert`.
   - Alert rule ids, in the order of spec §11.2 and then this plan's own
     rules:
@@ -1051,9 +1052,17 @@ with it:
     knock still reads 0 bytes and closes within its deadline.
   - `TestRefusalFloodBounded` (Review Focus 2, F5): 100 000 refusals
     from 5000 sources keep the table at 4096. Each source over `N` raises
-    its own alert (the cooldown key holds `Source`); each admin holds at
-    most 256 alerts, and `Dropped` plus the held ones account for every
-    raised alert. The tick takes under 50 ms.
+    its own alert (the cooldown key holds `Source`). The test lowers the
+    held-alert cap to 16: each team admin holds at most 16 alerts, and
+    `Dropped` plus the held ones account for every raised alert. The
+    work under `s.mu` is bounded structurally, not by a timing (T8-11,
+    `refusalWorkHook`): a tick walks at most `MaxRefusalSources` due
+    sources, an O(1) cooldown check each, and raises at most
+    `MaxRefusalAlertsPerTick` alerts; one loose wall-clock sanity check
+    (2 s) stays on the walk. Every source over `N` is accounted for:
+    raised, still due in the table, or summed in the first tick's
+    aggregate alert. (Amended in Task 13, ruling T13-1, to what was
+    built.)
   - store `TestEachGrant`: lists complete and pending grants once each.
   - CLI `TestTeamDenyNotTold` (F15): with Data `server` `not told`, the
     CLI prints "Request denied (the server was not told: offline)".

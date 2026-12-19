@@ -4,14 +4,18 @@ import (
 	"context"
 	"crypto"
 	"crypto/ed25519"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"coffer/internal/audit"
+	"coffer/internal/hw"
+	"coffer/internal/team/chain"
 	"coffer/internal/team/client"
 )
 
@@ -117,5 +121,30 @@ func TestAgentReportAudited(t *testing.T) {
 	bad[len(bad)/2] ^= 1
 	if _, err := w.cl["bob"].Team("team-report-verify", nil, bad, nil); err == nil {
 		t.Fatal("a changed report verified")
+	}
+}
+
+// TestReportInfoCapped (ruling T12-9): a verified report's capped rows
+// map to ReportInfo.Capped one for one, in order: the member by name
+// (cleaned) or, with no name known, by hex id; the version from the
+// proven first event; K and the first event's chain index as verified.
+// A report with no capped rows has none.
+func TestReportInfoCapped(t *testing.T) {
+	carol, dave := [32]byte{0xca}, [32]byte{0xda}
+	v := client.VerifiedReport{Signer: [32]byte{0xa1}, SignerName: "alice", Capped: []client.CappedSummary{
+		{Index: 41, First: chain.Record{Kind: chain.KindFetch, Actor: carol, V: 3}, K: 17, MemberName: "carol\x1b[31m"},
+		{Index: 99, First: chain.Record{Kind: chain.KindFetch, Actor: dave, V: 1}, K: 200},
+	}}
+	got := reportInfo(v, func([32]byte) string { return "" }).Capped
+	want := []ReportCapped{
+		{Member: hw.CleanText("carol\x1b[31m"), V: 3, K: 17, Index: 41},
+		{Member: hex.EncodeToString(dave[:]), V: 1, K: 200, Index: 99},
+	}
+	if !slices.Equal(got, want) || strings.ContainsRune(got[0].Member, 0x1b) {
+		t.Fatalf("capped %+v, want %+v", got, want)
+	}
+	v.Capped = nil
+	if c := reportInfo(v, func([32]byte) string { return "" }).Capped; c != nil {
+		t.Fatalf("capped %+v from a report with none", c)
 	}
 }

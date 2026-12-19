@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -446,6 +447,9 @@ func (s *Server) applySetting(actor [32]byte, set proto.Setting, body []byte, si
 		stored[i] = sg.Marshal()
 	}
 	t := targetOf(set)
+	if storeFail != nil && storeFail("put-setting") {
+		return internal("setting", errors.New("injected before the setting was stored"))
+	}
 	if err := s.st.PutSetting(t.kind, t.target, body, stored); err != nil {
 		return internal("setting", err)
 	}

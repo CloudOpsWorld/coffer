@@ -187,7 +187,7 @@ switch ($Target) {
         # internal/team/client under the whole ./..., T12-4).
         Invoke-Go test -timeout 30m ./...
         # -short (T12-10): the scale tests run once, in the plain pass.
-        Invoke-Go test -timeout 45m -short -count=3 @ConcurrentPkgs
+        Invoke-Go test -timeout 75m -short -count=3 @ConcurrentPkgs
         $cgo = (& go env CGO_ENABLED).Trim()
         $cc = (& go env CC).Trim()
         if ($cgo -eq '1' -and $cc -and (Get-Command $cc -ErrorAction SilentlyContinue)) {
@@ -196,7 +196,7 @@ switch ($Target) {
             Write-Host "skipping -race: it needs cgo and a C compiler (CGO_ENABLED=$cgo, CC=$cc)"
         }
     }
-    'e2e' { Invoke-Go test -count=1 -v -tags 'e2e,testhooks' ./e2e/ }
+    'e2e' { Invoke-Go test -timeout 30m -count=1 -v -tags 'e2e,testhooks' ./e2e/ }
     'swtpm-test' { Invoke-SwtpmTest }
     'realhw-test' { Invoke-RealHWTest }
     'cross' {

@@ -217,6 +217,9 @@ type Server struct {
 	dueSaved   bool // rotateDue is on disk
 	everMember map[[32]byte]bool
 	idx        map[[16]byte]*jobItem // the re-share job index: each item's current version (reshare.go)
+	// idxScope is idx's items by scope (indexItem, unindexItem): a scope
+	// admin's loss walks that scope's items only (final review M2).
+	idxScope map[string]map[[16]byte]struct{}
 	// unready holds the pending grants completeReady found invalid on the
 	// current state (completeReady: skipped until the state or their
 	// approvals change).
@@ -330,6 +333,13 @@ type Server struct {
 	view atomic.Pointer[peerView]
 	keys atomic.Pointer[[][]byte]
 
+	// cursorK is the key of report cursor tokens (cursorMAC): 32 random
+	// bytes made in New, never derived from the node key, wiped at Close
+	// (F-1). A token so does not outlive a restart: the report restarts.
+	// cursorMu guards it, as pages are cut without s.mu.
+	cursorMu sync.RWMutex
+	cursorK  []byte
+
 	// post holds work queued under s.mu to run after it is released
 	// (the per-member seals of a knock rotation, R28).
 	post []func()
@@ -360,9 +370,11 @@ type Server struct {
 	refOver   uint32
 	refOverAt time.Time
 	// srcKey is the source key of month srcKeyMonth (sourcekeys.go,
-	// T12-8), the latest used. Under s.mu.
+	// T12-8), the latest used. Under s.mu. Close wipes it and sets
+	// srcClosed: no key is read or made after it (F-8).
 	srcKey      []byte
 	srcKeyMonth string
+	srcClosed   bool
 	// srcPruned is when the source keys were last pruned. Under s.mu.
 	srcPruned time.Time
 }
@@ -411,6 +423,7 @@ func New(cfg Config) (*Server, error) {
 		nodeID:        wire.KeyID(cfg.NodeKey.Public().(ed25519.PublicKey)),
 		everMember:    make(map[[32]byte]bool),
 		idx:           make(map[[16]byte]*jobItem),
+		idxScope:      make(map[string]map[[16]byte]struct{}),
 		sessions:      make(map[*transport.Conn]*sessInfo),
 		perPeer:       make(map[[32]byte]int),
 		alertCools:    make(map[alertKey]*alertCool),
@@ -444,6 +457,12 @@ func New(cfg Config) (*Server, error) {
 	}
 	s.st = st
 	if err := s.load(); err != nil {
+		st.Close()
+		return nil, err
+	}
+	// Last: no error path leaves the key unwiped.
+	s.cursorK = make([]byte, 32)
+	if _, err := rand.Read(s.cursorK); err != nil {
 		st.Close()
 		return nil, err
 	}
@@ -679,8 +698,9 @@ func (s *Server) readCap(ss *session) uint64 {
 	return s.cur.Seq
 }
 
-// Close wipes the knock keys and closes the store. Call it after Serve
-// has returned (nothing reads the keys any more).
+// Close wipes the knock keys, the source key in memory and the report
+// cursor key, and closes the store. Call it after Serve has returned
+// (nothing reads the knock keys any more).
 func (s *Server) Close() error {
 	s.mu.Lock()
 	for _, k := range s.knock {
@@ -692,7 +712,12 @@ func (s *Server) Close() error {
 			wipe(k)
 		}
 	}
+	wipe(s.srcKey) // used only under s.mu, so by no tag being made now
+	s.srcKey, s.srcKeyMonth, s.srcClosed = nil, "", true
 	s.mu.Unlock()
+	s.cursorMu.Lock()
+	wipe(s.cursorK)
+	s.cursorMu.Unlock()
 	return s.st.Close()
 }
 

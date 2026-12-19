@@ -147,8 +147,9 @@ type Server struct {
 	// Atomic, and bumped BEFORE taking s.mu by `lock`, lock events,
 	// events-lost, shutdown and the end of Serve, so an unlock under way
 	// sees it at once, and its log open, which runs without s.mu, stops at
-	// its next read. (Idle locking does not bump it: it fires only while
-	// unlocked, when no unlock is under way.)
+	// its next read. (Idle locking does not bump it: it fires only once a
+	// vault is installed; the unlock that installed it, if still under way,
+	// sees its vault wiped.)
 	lockEvents atomic.Uint64
 	// closes counts vault closes (closeVault; written under s.mu): a
 	// whole-log read that runs without s.mu stops at its next read once
@@ -160,6 +161,23 @@ type Server struct {
 	// installed is s.v, readable without s.mu (idle timer, wipeOutside):
 	// set by attach, cleared by closeVault, both under s.mu.
 	installed atomic.Pointer[vault.Vault]
+	// unlocking is set by attach until the unlock that installed the
+	// vault ends (unlockDone): the idle clock starts only then, so an
+	// unlock's own audit write under s.mu is not cut short by a short idle
+	// timeout (F-3). Until then the idle timer holds the unlock itself to
+	// unlockBy (F-5). Set before installed, so an idle timer that sees the
+	// vault installed sees this too.
+	unlocking atomic.Bool
+	// unlockBy is the wall time (UnixNano) by which an unlock under way
+	// must end, set by attach (before unlocking) and by nothing else, so
+	// no activity extends it: past it the idle timer wipes the vault.
+	unlockBy atomic.Int64
+	// unlockBound (tests; 0: defaultUnlockBound) is the time an unlock has
+	// from attach to its end, whatever IdleTimeout is (F-9).
+	unlockBound time.Duration
+	// beforeIdleRearm (tests) runs in idleCheck just before it sets the
+	// timer again for a vault used since.
+	beforeIdleRearm func()
 	// wipe holds every secret a lock wipes without s.mu (wipe.go).
 	wipe wipeSet
 	// settling: the settler (settle) is running.
@@ -207,6 +225,9 @@ type Server struct {
 	// beforeAppend (tests) runs before each keyed append; an error fails
 	// the append as a failed write would.
 	beforeAppend func(audit.Event) error
+	// afterUnlockEntry (tests) runs in unlock, s.mu held, once its audit
+	// entry is written.
+	afterUnlockEntry func()
 	// afterLogSnapshot (tests) runs when a whole-log read (item-history,
 	// audit-verify) has taken its snapshot, before it reads.
 	afterLogSnapshot func()
@@ -528,21 +549,61 @@ func (s *Server) touchLocked() { s.lastUse.Store(wallNow().UnixNano()) }
 // lastUseTime returns lastUse as a wall time.
 func (s *Server) lastUseTime() time.Time { return time.Unix(0, s.lastUse.Load()) }
 
-// idleCheck is the idle timer: it decides without s.mu (installed and
-// lastUse are atomic) and locks through lockAll, so an operation stuck in
-// file I/O cannot keep the vault unlocked past its idle timeout.
+// defaultUnlockBound is unlockBound's default.
+const defaultUnlockBound = time.Minute
+
+// unlockOverran is the lock entry's reason for a vault wiped because the
+// unlock that installed it passed its bound (F-9).
+const unlockOverran = "unlock did not finish in time"
+
+// idleCheck is the idle timer: it decides without s.mu (installed,
+// lastUse, unlocking and unlockBy are atomic) and locks through lockAll,
+// so an operation stuck in file I/O cannot keep the vault unlocked past
+// its idle timeout, nor an unlock stuck in its own writes past unlockBy
+// (unlockBound after the vault was installed, F-5, F-9).
 func (s *Server) idleCheck() {
-	if s.installed.Load() == nil {
+	v := s.installed.Load()
+	if v == nil {
 		return
 	}
-	if left := s.IdleTimeout - wallNow().Sub(s.lastUseTime()); left > 0 {
+	reason := "idle"
+	if s.unlocking.Load() {
+		if v.Wiped() {
+			return // a lock wiped it already; the unlock closes it when it ends
+		}
+		if left := time.Unix(0, s.unlockBy.Load()).Sub(wallNow()); left > 0 {
+			s.idle.Reset(left)
+			if !s.unlocking.Load() {
+				// The unlock ended meanwhile and this Reset may have
+				// replaced its idle timer: decide again.
+				s.idle.Reset(0)
+			}
+			return
+		}
+		reason = unlockOverran // it holds s.mu: lockAll wipes at once, out of band
+	} else if left := s.IdleTimeout - wallNow().Sub(s.lastUseTime()); left > 0 {
+		if s.beforeIdleRearm != nil {
+			s.beforeIdleRearm()
+		}
 		s.idle.Reset(left)
+		if s.unlocking.Load() {
+			// The vault was locked and a new unlock installed one
+			// meanwhile: this Reset may have replaced the unlock's bound
+			// with the longer idle timeout. Decide again. (attach sets
+			// unlocking before its own Reset, so one not seen here sets
+			// the timer after this.)
+			s.idle.Reset(0)
+		}
 		return
 	}
 	if f := idleDecided.Load(); f != nil {
 		(*f)()
 	}
-	s.lockAll("idle", nil, true)
+	if reason == unlockOverran && !s.unlocking.Load() {
+		s.idle.Reset(0) // it has just ended: the idle timeout decides
+		return
+	}
+	s.lockAll(reason, nil, true)
 }
 
 // idleDecided (tests), when set, runs when the idle timer has decided to
@@ -878,14 +939,32 @@ func (s *Server) endLogOpen() {
 }
 
 // attach installs a freshly opened vault whose audit log is open (see
-// openLogUnlocked) and arms the idle timer.
+// openLogUnlocked). Until the unlock ends the idle timer holds it to
+// unlockBound from now (F-5, F-9); the caller must run unlockDone, which
+// starts the idle clock.
 func (s *Server) attach(v *vault.Vault) {
+	bound := s.unlockBound
+	if bound <= 0 {
+		bound = defaultUnlockBound
+	}
+	s.unlockBy.Store(wallNow().Add(bound).UnixNano())
+	s.unlocking.Store(true) // before installed: see unlocking
 	s.v, s.vaultID = v, v.ID()
 	s.installed.Store(v)
 	s.lockFails = nil // spec §6: an unlock with the passphrase resets item-lock failures
 	s.epoch++
 	s.touchLocked()
-	s.idle.Reset(s.IdleTimeout)
+	s.idle.Reset(bound)
+}
+
+// unlockDone ends the unlock that attach began, whether it succeeded or
+// not: the idle clock starts now. s.mu held.
+func (s *Server) unlockDone() {
+	s.touchLocked() // first: a stale timer that fires next sees a fresh lastUse
+	s.unlocking.Store(false)
+	if s.v != nil {
+		s.idle.Reset(s.IdleTimeout)
+	}
 }
 
 // Use authorises (policy gate, presence) and reveals the Main field of an

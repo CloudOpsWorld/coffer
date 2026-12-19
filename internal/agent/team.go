@@ -5543,6 +5543,13 @@ func (s *Server) opTeamReportVerify(ctx context.Context, r policy.Requester, q *
 	if err != nil {
 		return teamFail(err)
 	}
+	return okData(reportInfo(v, ts.c.MemberName))
+}
+
+// reportInfo maps a verified report to what the agent returns: members
+// by name (memberName for an alert's subject), or by hex id when no name
+// is known.
+func reportInfo(v client.VerifiedReport, memberName func([32]byte) string) ReportInfo {
 	who := func(name string, id [32]byte) string {
 		if id == ([32]byte{}) {
 			return ""
@@ -5576,7 +5583,7 @@ func (s *Server) opTeamReportVerify(ctx context.Context, r policy.Requester, q *
 			out.Alerts = append(out.Alerts, ReportAlert{Batch: b.Index, Gap: "changed"})
 		}
 		for _, a := range b.Alerts {
-			ra := ReportAlert{Batch: b.Index, Time: a.Time, Rule: proto.RuleName(a.Rule), Subject: who(ts.c.MemberName(a.Subject), a.Subject),
+			ra := ReportAlert{Batch: b.Index, Time: a.Time, Rule: proto.RuleName(a.Rule), Subject: who(memberName(a.Subject), a.Subject),
 				Scope: hw.CleanText(a.Scope), Note: hw.CleanText(a.Note)}
 			if a.Item != ([16]byte{}) {
 				ra.ItemID = hex.EncodeToString(a.Item[:])
@@ -5587,5 +5594,5 @@ func (s *Server) opTeamReportVerify(ctx context.Context, r policy.Requester, q *
 			out.Alerts = append(out.Alerts, ReportAlert{Batch: b.Index, Overflow: fmt.Sprintf("%s: %d not named", proto.RuleName(rule), b.Overflow[rule])})
 		}
 	}
-	return okData(out)
+	return out
 }

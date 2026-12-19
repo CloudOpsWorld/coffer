@@ -252,9 +252,13 @@ func (pc *pageChain) add(p proto.ReportPage) error {
 	if !signed {
 		return fmt.Errorf("after %d is not signed by a log node with its request", pc.after)
 	}
+	end := p.Next // the page's records and capped rows are below it
+	if !p.More {
+		end = pc.ref.Size
+	}
 	for _, r := range p.Records {
-		if r.Index < pc.after || int64(r.Index) <= pc.lastRec {
-			return fmt.Errorf("repeats a record or goes back (%d)", r.Index)
+		if r.Index < pc.after || r.Index >= end || int64(r.Index) <= pc.lastRec {
+			return fmt.Errorf("has a record out of its range or order (%d)", r.Index)
 		}
 		rec, err := checkReportRecord(r, pc.ref, pc.body.Filter)
 		if err != nil {
@@ -286,10 +290,6 @@ func (pc *pageChain) add(p proto.ReportPage) error {
 			pc.batches, pc.root = append(pc.batches, rb), root
 		}
 		pc.n += len(rb.Alerts)
-	}
-	end := p.Next
-	if !p.More {
-		end = pc.ref.Size
 	}
 	type memberV struct {
 		member [32]byte
