@@ -98,6 +98,9 @@ func decodeFlags(b []byte) ([]chain.Flag, []int64, error) {
 // s.mu held.
 func (s *Store) addFlagLocked(f chain.Flag, made int64) {
 	k := keyOfFlag(f)
+	if s.flagPrune != nil {
+		delete(s.flagPrune.gone, k) // stored again since the plan, in a file the prune keeps
+	}
 	s.flagMade[k] = max(s.flagMade[k], made)
 	cur, had := s.flagAll[k]
 	if had && f.Time <= cur.Time {
@@ -231,23 +234,41 @@ func (s *Store) FlagPage(scopes []string, after *chain.Flag, all bool, n int) (p
 	return page, more
 }
 
-// PruneFlags deletes the resolved flags resolved before before (the
-// rotation window's start): a flag of version v is resolved when version
-// v+1 of its item is written, at written(item, v+1), and its age runs
-// from the latest of that, the flag's own Time and the time it was stored
-// (a release's flag made at a removal after the release was superseded
-// runs from the removal, Minor 7). A flag whose resolving version's time
-// is not known (written reports false: a version with no chain record)
-// is pruned only when its own Time and stored time are both before
-// unknownBefore (a second window, Minor 8). The remaining flags are written anew, one file per
-// maxFlagBatch, then the older files removed (a crash between leaves
-// both, merged at Open: the pruned flags back, to be pruned again). It
-// walks every resolved flag: call it rarely (hourly). written is called
-// with the store's lock held: it must not call the store. It returns the
-// number pruned; on error nothing is pruned in memory.
+// PruneFlags plans a prune (PlanFlagPrune) and finishes it at once
+// (FlagPrune.Finish): for tests and callers that hold no other lock.
 func (s *Store) PruneFlags(before, unknownBefore int64, written func(item [16]byte, v uint64) (int64, bool)) (int, error) {
+	return s.PlanFlagPrune(before, unknownBefore, written).Finish()
+}
+
+// FlagPrune is a planned flags prune (PlanFlagPrune), finished by Finish.
+type FlagPrune struct {
+	s     *Store
+	gone  map[flagKey]bool // the flags to delete; one stored again since is taken out (addFlagLocked)
+	rest  []chain.Flag     // the flags kept, in chain.CompareFlags order
+	made  []int64          // rest's stored times
+	first uint64           // the first file number reserved for rest
+}
+
+// PlanFlagPrune picks, under the store's lock, the resolved flags
+// resolved before before (the rotation window's start): a flag of version
+// v is resolved when version v+1 of its item is written, at
+// written(item, v+1), and its age runs from the latest of that, the
+// flag's own Time and the time it was stored (a release's flag made at a
+// removal after the release was superseded runs from the removal, Minor
+// 7). A flag whose resolving version's time is not known (written reports
+// false: a version with no chain record) is pruned only when its own Time
+// and stored time are both before unknownBefore (a second window, Minor
+// 8). It snapshots the flags kept and reserves their file numbers; it
+// does no file I/O, so the caller may hold its own lock (M1). written is
+// called with the store's lock held: it must not call the store. It walks
+// every flag: call it rarely (hourly). It returns nil (Finish: nothing)
+// when nothing is to be pruned or a planned prune is not finished.
+func (s *Store) PlanFlagPrune(before, unknownBefore int64, written func(item [16]byte, v uint64) (int64, bool)) *FlagPrune {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.flagPrune != nil {
+		return nil
+	}
 	gone := make(map[flagKey]bool)
 	for k, f := range s.flagAll {
 		age := max(f.Time, s.flagMade[k])
@@ -259,22 +280,51 @@ func (s *Store) PruneFlags(before, unknownBefore int64, written func(item [16]by
 		}
 	}
 	if len(gone) == 0 {
+		return nil
+	}
+	p := &FlagPrune{s: s, gone: gone, first: s.flagN}
+	p.rest, _ = flagset.Page(s.flagSets, nil, nil, len(s.flagAll), func(f chain.Flag) bool { return !gone[keyOfFlag(f)] }, nil)
+	p.made = make([]int64, len(p.rest))
+	for j, f := range p.rest {
+		p.made[j] = s.flagMade[keyOfFlag(f)]
+	}
+	s.flagN += uint64((len(p.rest) + maxFlagBatch - 1) / maxFlagBatch)
+	s.flagPrune = p
+	return p
+}
+
+// Finish carries out the prune p (nil: nothing to do), holding the
+// store's lock only to swap the result in: the flags kept are written
+// anew, one file per maxFlagBatch under the numbers p reserved, without
+// the lock; then the pruned flags are dropped from memory, unless stored
+// again meanwhile (a newer file holds those); then the files older than
+// p's are removed, without the lock (a crash before that leaves both,
+// merged at Open: the pruned flags back, to be pruned again). It returns
+// the number pruned; on a write error nothing is pruned in memory.
+func (p *FlagPrune) Finish() (n int, err error) {
+	if p == nil {
 		return 0, nil
 	}
-	old, err := names(s.flagsDir())
-	if err != nil {
+	s := p.s
+	defer func() {
+		s.mu.Lock()
+		s.flagPrune = nil
+		s.mu.Unlock()
+	}()
+	if err := ensureDir(s.flagsDir()); err != nil {
 		return 0, err
 	}
-	rest, _ := flagset.Page(s.flagSets, nil, nil, len(s.flagAll), func(f chain.Flag) bool { return !gone[keyOfFlag(f)] }, nil)
-	for len(rest) > 0 {
-		part := rest[:min(len(rest), maxFlagBatch)]
-		rest = rest[len(part):]
-		if err := writeAtomic(filepath.Join(s.flagsDir(), num(s.flagN)), encodeFlags(part, func(f chain.Flag) int64 { return s.flagMade[keyOfFlag(f)] })); err != nil {
+	for i, rest, made := p.first, p.rest, p.made; len(rest) > 0; i++ {
+		c := min(len(rest), maxFlagBatch)
+		j := 0
+		b := encodeFlags(rest[:c], func(chain.Flag) int64 { j++; return made[j-1] })
+		if err := writeAtomic(filepath.Join(s.flagsDir(), num(i)), b); err != nil {
 			return 0, err // the old files hold every flag still
 		}
-		s.flagN++
+		rest, made = rest[c:], made[c:]
 	}
-	for k := range gone {
+	s.mu.Lock()
+	for k := range p.gone {
 		f := s.flagAll[k]
 		delete(s.flagAll, k)
 		delete(s.flagMade, k)
@@ -284,11 +334,19 @@ func (s *Store) PruneFlags(before, unknownBefore int64, written func(item [16]by
 				delete(s.flagSets, k.scope)
 			}
 		}
+		n++
 	}
-	for _, n := range old {
-		if err := os.Remove(filepath.Join(s.flagsDir(), n)); err != nil && !os.IsNotExist(err) {
-			return len(gone), err
+	s.mu.Unlock()
+	ns, err := names(s.flagsDir())
+	if err != nil {
+		return n, err
+	}
+	for _, name := range ns {
+		if i, ok := parseNum(name); ok && i < p.first {
+			if err := os.Remove(filepath.Join(s.flagsDir(), name)); err != nil && !os.IsNotExist(err) {
+				return n, err
+			}
 		}
 	}
-	return len(gone), nil
+	return n, nil
 }

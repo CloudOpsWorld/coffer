@@ -112,3 +112,33 @@ func (t *Tree) InclusionProof(index, size uint64) ([][32]byte, error) {
 	}
 	return out, nil
 }
+
+// ConsistencyProof is the proof that the tree of the first m leaves is a
+// prefix of the tree of the first size leaves (1 ≤ m ≤ size ≤ Len), as
+// ConsistencyProof over those leaves, at O(log² n) hashes (final review
+// M3).
+func (t *Tree) ConsistencyProof(m, size uint64) ([][32]byte, error) {
+	if m < 1 || m > size || size > t.Len() {
+		return nil, ErrRange
+	}
+	if m == size {
+		return nil, nil
+	}
+	return t.subproof(m, 0, size, true), nil
+}
+
+// subproof is RFC 9162 SUBPROOF(m, D[a:b], complete) on t's nodes.
+func (t *Tree) subproof(m, a, b uint64, complete bool) [][32]byte {
+	n := b - a
+	if m == n {
+		if complete {
+			return nil
+		}
+		return [][32]byte{t.rangeRoot(a, b)}
+	}
+	k := split(n)
+	if m <= k {
+		return append(t.subproof(m, a, a+k, complete), t.rangeRoot(a+k, b))
+	}
+	return append(t.subproof(m-k, a+k, b, false), t.rangeRoot(a, a+k))
+}

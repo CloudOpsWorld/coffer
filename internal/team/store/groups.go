@@ -750,15 +750,14 @@ func (s *Store) GroupKeys() []GroupKeyRef {
 }
 
 // GroupGrants returns the metadata of the complete grants to group (no
-// approvals; Count set), ascending by id.
+// approvals; Count set), ascending by id. It costs the group's own
+// complete grants (groupDone), not every grant stored.
 func (s *Store) GroupGrants(group [16]byte) []Grant {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []Grant
-	for id, m := range s.grants {
-		if m.group == group && m.complete {
-			out = append(out, m.grant(id))
-		}
+	for id := range s.groupDone[group] {
+		out = append(out, s.grants[id].grant(id))
 	}
 	slices.SortFunc(out, func(a, b Grant) int { return bytes.Compare(a.ID[:], b.ID[:]) })
 	return out
@@ -766,7 +765,8 @@ func (s *Store) GroupGrants(group [16]byte) []Grant {
 
 // GroupGrantsIn returns the metadata of the complete grants (revoked ones
 // included) to any group in groups whose id is above after, ascending by
-// id: one pass over the grants, and a sort of the ones it keeps.
+// id: one pass over those groups' complete grants (groupDone), and a sort
+// of the ones it keeps.
 func (s *Store) GroupGrantsIn(groups map[[16]byte]bool, after [16]byte) []Grant {
 	if len(groups) == 0 {
 		return nil
@@ -774,9 +774,14 @@ func (s *Store) GroupGrantsIn(groups map[[16]byte]bool, after [16]byte) []Grant 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []Grant
-	for id, m := range s.grants {
-		if m.complete && m.group != ([16]byte{}) && groups[m.group] && bytes.Compare(id[:], after[:]) > 0 {
-			out = append(out, m.grant(id))
+	for g, in := range groups {
+		if !in || g == ([16]byte{}) {
+			continue
+		}
+		for id := range s.groupDone[g] {
+			if bytes.Compare(id[:], after[:]) > 0 {
+				out = append(out, s.grants[id].grant(id))
+			}
 		}
 	}
 	slices.SortFunc(out, func(a, b Grant) int { return bytes.Compare(a.ID[:], b.ID[:]) })

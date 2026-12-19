@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 
 	"coffer/internal/team/groupkey"
@@ -755,4 +756,69 @@ func TestHasRewrapsKeptOnPruneError(t *testing.T) {
 	if !s.HasRewraps(a, 1) {
 		t.Fatal("a failed prune dropped a stored re-wrap from the index")
 	}
+}
+
+// TestGroupDoneIndex (final review M2): GroupGrants and GroupGrantsIn,
+// which read the per-group index of complete grants, answer what a scan
+// of every grant answers, for grants completed at once, completed later,
+// still pending and not to a group, and the same after a reopen.
+func TestGroupDoneIndex(t *testing.T) {
+	dir := t.TempDir()
+	k := key32(t)
+	s := open(t, dir, k)
+	other := [16]byte{8, 8}
+	add := func(id byte, group [16]byte, complete bool) [16]byte {
+		g := grantMeta0(2000)
+		g.Group = group
+		gid := [16]byte{id}
+		if _, err := s.AddApproval(gid, g, StoredApproval{Signed: signedBy(t, "a")}); err != nil {
+			t.Fatal(err)
+		}
+		if complete {
+			if err := s.MarkComplete(gid); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return gid
+	}
+	add(1, testGroup, true)
+	late := add(2, testGroup, false)
+	add(3, other, true)
+	add(4, [16]byte{}, true) // not a group grant
+	add(5, other, false)
+	scan := func(groups map[[16]byte]bool, after [16]byte) []Grant {
+		var out []Grant
+		s.EachGrant(func(g Grant) bool {
+			if g.Complete && g.Group != ([16]byte{}) && groups[g.Group] && bytes.Compare(g.ID[:], after[:]) > 0 {
+				out = append(out, g)
+			}
+			return true
+		})
+		slices.SortFunc(out, func(a, b Grant) int { return bytes.Compare(a.ID[:], b.ID[:]) })
+		return out
+	}
+	check := func(when string) {
+		t.Helper()
+		for _, g := range [][16]byte{testGroup, other, {}, {9}} {
+			want := scan(map[[16]byte]bool{g: true}, [16]byte{})
+			if got := s.GroupGrants(g); !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s: GroupGrants(%x) = %+v, want %+v", when, g[:2], got, want)
+			}
+		}
+		both := map[[16]byte]bool{testGroup: true, other: true}
+		for _, after := range [][16]byte{{}, {1}, {3}} {
+			if got, want := s.GroupGrantsIn(both, after), scan(both, after); !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s: GroupGrantsIn after %x = %+v, want %+v", when, after[:1], got, want)
+			}
+		}
+	}
+	check("before")
+	if err := s.MarkComplete(late); err != nil {
+		t.Fatal(err)
+	}
+	check("completed later")
+	s.Close()
+	s = open(t, dir, k)
+	defer s.Close()
+	check("reopened")
 }

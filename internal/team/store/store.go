@@ -329,17 +329,21 @@ type Store struct {
 	items  map[[16]byte]uint64
 	grants map[[16]byte]*grantMeta
 	pendN  int // grants not complete
-	reqs   map[[16]byte]storedRequest
-	reqN   map[[32]byte]int // stored requests per requester
-	mail   map[[32]byte]*mailbox
-	audit  map[[32]byte]uint64 // next audit sequence number
-	auditB map[[32]byte]uint64 // audit bytes held
-	inv    map[[32]byte]invite
-	out    map[outKey]bool
-	outN   map[[32]byte]int
-	pend   map[[32]byte]PendingEntry
-	epochs map[epochKey]*epochState
-	groups map[[16]byte]*groupState
+	// groupDone indexes the complete grants by group (never deleted, as
+	// a complete grant is not; final review M2): a group's walk costs its
+	// own grants, not every grant stored.
+	groupDone map[[16]byte]map[[16]byte]struct{}
+	reqs      map[[16]byte]storedRequest
+	reqN      map[[32]byte]int // stored requests per requester
+	mail      map[[32]byte]*mailbox
+	audit     map[[32]byte]uint64 // next audit sequence number
+	auditB    map[[32]byte]uint64 // audit bytes held
+	inv       map[[32]byte]invite
+	out       map[outKey]bool
+	outN      map[[32]byte]int
+	pend      map[[32]byte]PendingEntry
+	epochs    map[epochKey]*epochState
+	groups    map[[16]byte]*groupState
 	// settings indexes the latest applied setting of each target (settings.go).
 	settings map[settingKey]*settingState
 	// The rotation flags (flags.go): each once (flagAll), ordered by
@@ -353,6 +357,7 @@ type Store struct {
 	flagByItem map[[16]byte][]flagKey
 	flagN      uint64
 	flagSteps  int
+	flagPrune  *FlagPrune // the planned prune not finished yet, if any (PlanFlagPrune)
 
 	chainLeaves [][32]byte // the Merkle leaf of each chain record, in order
 }
@@ -370,19 +375,20 @@ func Open(dir string) (*Store, error) {
 	}
 	s := &Store{
 		dir: dir, unlock: unlock,
-		items:  make(map[[16]byte]uint64),
-		grants: make(map[[16]byte]*grantMeta),
-		reqs:   make(map[[16]byte]storedRequest),
-		reqN:   make(map[[32]byte]int),
-		mail:   make(map[[32]byte]*mailbox),
-		audit:  make(map[[32]byte]uint64),
-		auditB: make(map[[32]byte]uint64),
-		out:    make(map[outKey]bool),
-		outN:   make(map[[32]byte]int),
-		inv:    make(map[[32]byte]invite),
-		pend:   make(map[[32]byte]PendingEntry),
-		epochs: make(map[epochKey]*epochState),
-		groups: make(map[[16]byte]*groupState),
+		items:     make(map[[16]byte]uint64),
+		grants:    make(map[[16]byte]*grantMeta),
+		groupDone: make(map[[16]byte]map[[16]byte]struct{}),
+		reqs:      make(map[[16]byte]storedRequest),
+		reqN:      make(map[[32]byte]int),
+		mail:      make(map[[32]byte]*mailbox),
+		audit:     make(map[[32]byte]uint64),
+		auditB:    make(map[[32]byte]uint64),
+		out:       make(map[outKey]bool),
+		outN:      make(map[[32]byte]int),
+		inv:       make(map[[32]byte]invite),
+		pend:      make(map[[32]byte]PendingEntry),
+		epochs:    make(map[epochKey]*epochState),
+		groups:    make(map[[16]byte]*groupState),
 
 		settings:   make(map[settingKey]*settingState),
 		flagAll:    make(map[flagKey]chain.Flag),
@@ -1214,8 +1220,24 @@ func (s *Store) indexGrant(id []byte, dir string) error {
 	s.grants[[16]byte(id)] = m
 	if !m.complete {
 		s.pendN++
+	} else {
+		s.indexDone([16]byte(id), m)
 	}
 	return nil
+}
+
+// indexDone adds the complete grant id to groupDone (a group grant
+// only). s.mu held.
+func (s *Store) indexDone(id [16]byte, m *grantMeta) {
+	if m.group == ([16]byte{}) {
+		return
+	}
+	set := s.groupDone[m.group]
+	if set == nil {
+		set = make(map[[16]byte]struct{})
+		s.groupDone[m.group] = set
+	}
+	set[id] = struct{}{}
 }
 
 // removeDir deletes dir as one step: it is renamed to a temp name first
@@ -1329,6 +1351,7 @@ func (s *Store) MarkComplete(id [16]byte) error {
 	}
 	m.complete = true
 	s.pendN--
+	s.indexDone(id, m)
 	return nil
 }
 

@@ -9,7 +9,6 @@ import (
 	"coffer/internal/team/chain"
 	"coffer/internal/team/flagset"
 	"coffer/internal/team/proto"
-	"coffer/internal/team/store"
 	"coffer/internal/team/teamlog"
 	"coffer/internal/team/wire"
 )
@@ -107,9 +106,11 @@ func (s *Server) removalFlags(old, ns *teamlog.State, now time.Time) []chain.Fla
 		if len(lost) == 0 {
 			continue
 		}
-		for item, j := range s.idx {
-			if j.bornK == 1 && lost[j.ver.Scope] {
-				add(chain.Flag{Item: item, V: j.ver.V, Scope: j.ver.Scope, Reason: chain.FlagAdminK1, Member: id, Time: t})
+		for sc := range lost {
+			for item := range s.idxScope[sc] { // the scope's items only (M2)
+				if j := s.idx[item]; j != nil && j.bornK == 1 {
+					add(chain.Flag{Item: item, V: j.ver.V, Scope: j.ver.Scope, Reason: chain.FlagAdminK1, Member: id, Time: t})
+				}
 			}
 		}
 	}
@@ -125,17 +126,15 @@ func (s *Server) removalFlags(old, ns *teamlog.State, now time.Time) []chain.Fla
 			}
 		}
 	}
-	if len(left) > 0 {
-		s.st.EachGrant(func(g store.Grant) bool {
-			ms := left[g.Group]
-			if len(ms) == 0 || g.Group == ([16]byte{}) || !g.Complete || g.Created > t || g.NotAfter != 0 && g.NotAfter < from {
-				return true
+	for gid, ms := range left {
+		for _, g := range s.st.GroupGrants(gid) { // the group's complete grants only (M2)
+			if g.Created > t || g.NotAfter != 0 && g.NotAfter < from {
+				continue
 			}
 			for _, m := range ms {
 				add(chain.Flag{Item: g.ItemID, V: g.V, Scope: g.Scope, Reason: chain.FlagGroupGrant, Member: m, Time: t})
 			}
-			return true
-		})
+		}
 	}
 	out := make([]chain.Flag, 0, len(set))
 	for _, f := range set {

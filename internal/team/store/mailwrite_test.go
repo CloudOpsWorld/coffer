@@ -39,7 +39,7 @@ func within(t *testing.T, what string, release chan struct{}, f func()) {
 	case <-done:
 	case <-time.After(10 * time.Second):
 		close(release)
-		t.Fatalf("%s blocked while a mail file was being written", what)
+		t.Fatalf("%s blocked while a file was being written", what)
 	}
 }
 

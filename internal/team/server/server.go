@@ -217,6 +217,9 @@ type Server struct {
 	dueSaved   bool // rotateDue is on disk
 	everMember map[[32]byte]bool
 	idx        map[[16]byte]*jobItem // the re-share job index: each item's current version (reshare.go)
+	// idxScope is idx's items by scope (indexItem, unindexItem): a scope
+	// admin's loss walks that scope's items only (final review M2).
+	idxScope map[string]map[[16]byte]struct{}
 	// unready holds the pending grants completeReady found invalid on the
 	// current state (completeReady: skipped until the state or their
 	// approvals change).
@@ -418,6 +421,7 @@ func New(cfg Config) (*Server, error) {
 		nodeID:        wire.KeyID(cfg.NodeKey.Public().(ed25519.PublicKey)),
 		everMember:    make(map[[32]byte]bool),
 		idx:           make(map[[16]byte]*jobItem),
+		idxScope:      make(map[string]map[[16]byte]struct{}),
 		sessions:      make(map[*transport.Conn]*sessInfo),
 		perPeer:       make(map[[32]byte]int),
 		alertCools:    make(map[alertKey]*alertCool),
