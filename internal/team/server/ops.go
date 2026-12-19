@@ -963,7 +963,8 @@ func (s *Server) postRequest(ss *session, body []byte, now time.Time) *proto.Err
 //   - for a group approval (groupApprovable): enough admins outside the
 //     group (items.CheckGroupApprovable: CodeStuck), the group's current
 //     rekey (CodeGroupChanged) and its complete key there
-//     (CodeGroupKeyPending; another key: CodeGroupChanged).
+//     (CodeGroupKeyPending; another key: CodeGroupChanged), and the item
+//     not a decoy (groupDecoyRefused: CodeNoGrant).
 //
 // A refused approval is never stored.
 func (s *Server) postApproval(ss *session, body []byte, now time.Time) *proto.Error {
@@ -1177,8 +1178,9 @@ func (s *Server) completeGrant(g store.Grant, now time.Time) *proto.Error {
 // readyToComplete is the one gate in front of completeGrant for a stored
 // pending grant, shared by tick (completeReady) and a repeated approval
 // (postApproval): the grant is not stale (pendingStale, and the item's
-// current version in the index is the grant's), and the tier takes
-// approvals (items.CheckApprovable: CodeStuck). A grant that fails waits.
+// current version in the index is the grant's), the tier takes approvals
+// (items.CheckApprovable: CodeStuck), and it is not a group's of an item
+// marked a decoy since (groupDecoyRefused). A grant that fails waits.
 func (s *Server) readyToComplete(g store.Grant, now time.Time) *proto.Error {
 	m := s.idx[g.ItemID]
 	if m == nil || m.ver.V != g.V || s.pendingStale(g, now) {
@@ -1187,7 +1189,7 @@ func (s *Server) readyToComplete(g store.Grant, now time.Time) *proto.Error {
 	if err := items.CheckApprovable(s.cur, m.ver.Scope, m.ver.Tier); err != nil {
 		return itemErr(err, false)
 	}
-	return nil
+	return s.groupDecoyRefused(g.ItemID, g.Group)
 }
 
 // completeReady completes every pending grant that holds the approvals it

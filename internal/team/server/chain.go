@@ -25,8 +25,9 @@ import (
 // digest of the latest KindVersion record of each item version; the item
 // versions each member fetched (a KindFetch record) or requested (a
 // KindRequest record), which canRead lets it read the version records of;
-// the index of the latest KindSetting record of each item (its decoy
-// mark, or unmark); and, at load, the uses past the last alert batch's
+// at load, the index of the record of each item's applied decoy setting
+// (final review M6: the one stored, not a later one whose store write
+// failed); and, at load, the uses past the last alert batch's
 // High (decoyUse: rederiveDecoys takes them).
 type chainIndex struct {
 	byItem    map[[16]byte][]uint64
@@ -164,10 +165,6 @@ func (x *chainIndex) add(i uint64, r chain.Record, loading bool) {
 		x.touched[memberV{r.Actor, r.Item, r.V}] |= touchFetched
 	case chain.KindRequest:
 		x.touched[memberV{r.Actor, r.Item, r.V}] |= touchRequested
-	case chain.KindSetting:
-		if r.Item != ([16]byte{}) {
-			x.settingAt[r.Item] = i
-		}
 	}
 	if !loading {
 		return
@@ -213,12 +210,19 @@ func (s *Server) loadChain() error {
 	s.chainLeaves = s.st.ChainLeaves()
 	s.chainTree = merkle.NewTree(s.chainLeaves)
 	s.chainIdx = newChainIndex()
+	applied := make(map[[16]byte][32]byte) // by item, its applied decoy setting's digest
+	for _, st := range s.st.Settings(proto.SettingDecoy) {
+		applied[st.Target] = sha256.Sum256(st.Body)
+	}
 	for i := range uint64(len(s.chainLeaves)) {
 		r, err := s.chainRecord(i)
 		if err != nil {
 			return fmt.Errorf("server: chain record %d: %w", i, err)
 		}
 		s.chainIdx.add(i, r, true)
+		if d, ok := applied[r.Item]; ok && r.Kind == chain.KindSetting && r.Digest == d {
+			s.chainIdx.settingAt[r.Item] = i
+		}
 	}
 	// The latest batch's file gives its Log (N4) and, unless it is marked
 	// delivered, the alerts to mail again (R5). One that was lost or no
@@ -488,11 +492,12 @@ func (s *Server) chainProofs(ss *session, body []byte) (func() ([]byte, *proto.E
 			budget -= cost
 		}
 	}
-	leaves, tree := s.chainLeaves[:r.Size:r.Size], s.chainTree.Snapshot()
+	tree := s.chainTree.Snapshot()
 	return func() ([]byte, *proto.Error) {
 		out := proto.ChainProofs{Records: recs}
 		if r.OldSize > 0 {
-			p, err := merkle.ConsistencyProof(r.OldSize, leaves)
+			// From the cached tree: O(log² n) hashes, not O(chain) (M3).
+			p, err := tree.ConsistencyProof(r.OldSize, r.Size)
 			if err != nil {
 				return nil, proto.Errf(proto.CodeNotFound, "chain proofs: %v", err)
 			}
@@ -817,7 +822,6 @@ func (s *Server) recordsPage(p recordsPage) ([]byte, *proto.Error) {
 	out.Sig = wire.Sign(s.cfg.NodeKey, proto.DomainReportPage, sum).Sig
 	return out.Marshal(), nil
 }
-
 
 // cursorBind is what a cursor token is bound to: the caller, the filter
 // and the batch's index.

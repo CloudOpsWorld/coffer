@@ -132,12 +132,31 @@ func (s *Server) groupKeyCurrent(app items.Approval) *proto.Error {
 // of ver that items.ValidPending accepted with the stored approvals, where
 // need = max(policy k, the stored epoch def's K) (PF3-6): enough admins of
 // the scope outside the group (items.CheckGroupApprovable: CodeStuck), and
-// the group's current rekey and complete key (groupKeyCurrent).
+// the group's current rekey and complete key (groupKeyCurrent), and last
+// the item is not a decoy (groupDecoyRefused).
 func (s *Server) groupApprovable(ver items.Version, app items.Approval, need int) *proto.Error {
 	if err := items.CheckGroupApprovable(s.cur, ver.Scope, ver.Tier, app.Group, need); err != nil {
 		return itemErr(err, false)
 	}
-	return s.groupKeyCurrent(app)
+	if perr := s.groupKeyCurrent(app); perr != nil {
+		return perr
+	}
+	return s.groupDecoyRefused(app.ItemID, app.Group)
+}
+
+// groupDecoyRefused refuses a grant of a decoy to a group (final review
+// M4): every key job of the group would fetch the decoy, a false alert
+// for each member that ran one, and the group's grant list would show
+// its members an item their lists leave out. The refusal is the plain
+// one of an approval that makes no valid grant and does not name the
+// decoy. It is checked after everything else, so only an admin of the
+// item's scope, who may list its decoys, can meet it; the requester is
+// told nothing, as of any approval refused. Call with s.mu held.
+func (s *Server) groupDecoyRefused(item, group [16]byte) *proto.Error {
+	if group == ([16]byte{}) || !s.isDecoy(item) {
+		return nil
+	}
+	return itemErr(items.ErrNoGrant, false)
 }
 
 // groupGrants lists the ids of the complete, unrevoked, unexpired grants
